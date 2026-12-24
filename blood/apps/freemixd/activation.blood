@@ -19,6 +19,7 @@ priv struct InputRoster {
     aliases: Vec<AliasBinding> = []
     /// Read once at launch.
     secrets: Vec<NetworkSecret> = []
+    admitted: AdmissionMount = AdmissionMount {}
 }
 
 /// The only engine-side state an activation can install. Feedback is
@@ -111,15 +112,16 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
     if row.kind is .Title { .. } && show.title_index(id).is_some() { return false }
     let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown source") }
     let paused = !freemix.live_video.acquisition_needed(show, id)
-    let granted = grant_index(live.roster, row)
-    if row.kind is .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } | .NetworkStream { .. } {
-        if granted.is_none() { fail input_error(id, "missing runtime grant") }
+    if runs_on_grant(row.kind) && !source_granted(live.roster, row) {
+        live.roster.admitted.barred.push(ticket)
+        fail input_error(id, "missing runtime grant")
     }
     if row.kind is .NetworkStream { .. } && (dedicated_network(live.roster, ticket)? || browser_provides(live.browser, ticket)?) {
         live.roster.owners.push(ticket)
         return false
     }
     live.roster.owners.push(ticket)
+    if mount_admitted(mut live, row, ticket) { return false }
     if is_timed_image(row.kind) {
         register_timed_image(mut live.images, row, ticket, canvas)?
         return false
@@ -225,7 +227,7 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
             .Some(.Title { ticket, title: move title })
         },
         .Capture { device, mic } => {
-            if grant_index(live.roster, row).is_none() { fail input_error(id, "missing capture grant") }
+            if !source_granted(live.roster, row) { fail input_error(id, "missing capture grant") }
             match row.kind {
                 .Device { stable_key, capture } => {
                     if device.kind != .Camera || device.key != stable_key || mic.is_some() != capture.audio_device.is_some() {

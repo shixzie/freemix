@@ -7,6 +7,8 @@ Package {
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.server" }
         Dep { name: "freemix.types" }
+        // Only as the state that `freemix.webui` draws the control room from.
+        Dep { name: "freemix.ui" }
         // Its Wasm exports are declared as foreign symbols.
         Dep { name: "freemix.webui", allow_ffi: true }
         Dep { name: "freemix.web_access", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

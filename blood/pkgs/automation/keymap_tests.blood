@@ -1,0 +1,279 @@
+namespace freemix.automation
+
+priv fn kt_map(rows: [(str, str, str)]) -> Keymap { keymap_rows(rows) }
+
+priv fn kt_key(text: str) -> KeymapPress {
+    KeymapPress { stroke: keymap_stroke(text) ?? KeyStroke.new("", Modifiers.none()) }
+}
+
+priv fn kt_show() -> KeymapShow {
+    KeymapShow { inputs: [(11, "Cam 1"), (12, "Cam 2"), (15, "Guest"), (16, "Guest")], program: 11, preview: 12,
+        levels: .Some([KeymapDeskLevel { fader: .Master, millidb: -1_000, muted: false },
+            KeymapDeskLevel { fader: .Strip(freemix.types.InputId { value: 12 }), millidb: 11_500, muted: true }]) }
+}
+
+priv fn kt_order(text: str, show: KeymapShow) -> Result<KeymapOrder, KeymapRefusal> {
+    let .Some(action) = keymap_action(text) else { return .Err(.NoFader) }
+    keymap_order(action, show)
+}
+
+priv fn kt_hard(map: Keymap, on: KeymapPlatform) -> Vec<KeymapIssue> { keymap_issues(map, on, []).filter { i => !i.problem.warns_only() } }
+
+priv fn kt_first(keys: str, does: str, place: str) -> Option<KeymapIssue> { keymap_blocker(keymap_issues(kt_map([(keys.clone(), does.clone(), place.clone())]), .Linux, [])) }
+
+priv fn kt_click(keys: str, tile: Option<u64>) -> KeymapPress {
+    let press = kt_key(keys)
+    press.tile = tile
+    press
+}
+
+priv fn kt_does(name: str, keys: str) -> str {
+    let .Some(map) = keymap_template(name, 25) else { return "" }
+    for b in map.bindings { if keymap_chord_text(b.chord) == keys { return keymap_action_text(b.action) } }
+    ""
+}
+
+priv const KT_ACTIONS: [str; 24] = ["cut", "preview 3", "preview id:7", "preview name:Cam 1", "preview next", "preview previous", "take pointed", "take selected",
+    "auto 30", "fade 15 name:A b  c", "black 0", "black 60", "overlay 8 program", "overlay-off 1", "level +1.5 master", "level -0.125 bus.3", "level =-96 aux.7",
+    "level =12 input name:Host", "mute input 4", "mute master", "play preview", "restart id:9", "replay last.10", "shortcut 44"]
+
+priv const KT_STROKES: [str; 12] = ["A", "F12", "Primary+K", "Ctrl+Meta+Alt+Shift+Left", "Shift+MouseMiddle", "WheelUp", "Alt+Minus", "Primary+Ctrl+7", "Space", "Meta+F24", "Backquote", "MouseBack"]
+
+test "keymap: every action and stroke has one spelling, and others are refused" {
+    for text in KT_ACTIONS {
+        let .Some(action) = keymap_action(text) else { assert false; return }
+        assert keymap_action_text(action) == text
+    }
+    for text in KT_STROKES {
+        let .Some(stroke) = keymap_stroke(text) else { assert false; return }
+        assert keymap_stroke_text(stroke) == text
+    }
+    assert keymap_stroke("k") == keymap_stroke("K") && keymap_stroke("Cmd+K") == keymap_stroke("Meta+K") && keymap_stroke("Option+K") == keymap_stroke("Alt+K")
+    for bad in ["", " ", "Cut", "cut 1", "cut ", "preview", "preview 0", "preview 01", "preview -1", "preview name:", "preview name:a\nb", "auto 0", "auto 3601", "auto x",
+        "fade 30", "fade 0 1", "overlay 9 1", "overlay 1", "overlay-off 0", "level 1 master", "level +0 master", "level +25 master", "level =13 master", "level =-97 master",
+        "level +1.2345 master", "level +1. master", "level + master", "level +1 strip.3", "level +1 bus.0", "level +1 aux.8", "mute", "mute input", "replay play-pause",
+        "replay last.7", "replay speed.50", "shortcut 0", "shortcut x", "shortcut 99999999999999999999999"] {
+        assert keymap_action(bad).is_none()
+    }
+    for bad in ["", "+", "K+", "+K", "Foo+K", "Shift+Shift+K", "F0", "F25", "f1", "é", "[", "Mouse", "WheelUpward", "Shift K"] { assert keymap_stroke(bad).is_none() }
+    assert keymap_chord("G 1 2 3").is_some() && keymap_chord("G 1 2 3 4").is_none() && keymap_chord("G  1").is_none() && keymap_chord(" G").is_none()
+}
+
+test "keymap: any keymap written is read back the same" (seed: u64, mut t: std.Tape) {
+    for _ in 0..6 {
+        let map = Keymap {}
+        for _ in 0..t.uint_span(0, 8) {
+            let keys = KT_STROKES[t.uint_span(0, 11)].clone()
+            for _ in 0..t.uint_span(0, 3) { keys.push(" ${KT_STROKES[t.uint_span(0, 11)]}") }
+            let page = match t.uint_span(0, 3) { 0 => "", 1 => "system", _ => KEYMAP_PAGES[t.uint_span(0, 12)].clone() }
+            let name = match t.uint_span(0, 2) { 0 => "", 1 => "Say \"hi\" \\ ñ", _ => "Cut" }
+            let .Ok(b) = keymap_binding(keys, KT_ACTIONS[t.uint_span(0, 23)], page, if t.uint_span(0, 1) == 0 { "" } else { "tile" }, name) else { assert false; return }
+            b.repeats = t.uint_span(0, 1) == 1
+            b.enabled = t.uint_span(0, 1) == 1
+            map.bindings.push(b)
+        }
+        let text = map.text()
+        let again = Keymap.read(text)?
+        assert again == map && again.text() == text
+    }
+}
+
+test "keymap: a hostile or foreign file is refused whole, without repeating it" {
+    let row = "{\"keys\":\"A\",\"do\":\"cut\"}"
+    let ok = "{\"kind\":\"freemix-keymap\",\"version\":1,\"bindings\":[${row}]}"
+    assert Keymap.read(ok)?.bindings.len() == 1
+    let many: Vec<str> = []
+    for _ in 0..=KEYMAP_MAX_BINDINGS { many.push(row.clone()) }
+    let deep = ""
+    for _ in 0..5_000 { deep.push("[") }
+    let cases: [(str, KeymapFileError); 14] = [("", .Invalid), ("SECRET", .Invalid), (deep, .Invalid), ("[]", .Invalid),
+        (ok.replace("freemix-keymap", "SECRET"), .Kind), (ok.replace("1,", "2,"), .Version),
+        (ok.replace("\"version\"", "\"SECRET\":1,\"version\""), .Invalid), (ok.replace("\"version\"", "\"version\":1,\"version\""), .Invalid),
+        ("{\"kind\":\"freemix-keymap\",\"version\":1,\"bindings\":[${std.text.join(many, ",")}]}", .TooMany),
+        (ok.replace("\"A\"", "\"SECRET\""), .Row { row: 1, field: .Keys }), (ok.replace("cut", "SECRET"), .Row { row: 1, field: .Action }),
+        (ok.replace("\"do\"", "\"page\":\"SECRET\",\"do\""), .Row { row: 1, field: .Page }), (ok.replace("\"do\"", "\"on\":\"SECRET\",\"do\""), .Row { row: 1, field: .Region }),
+        (ok.replace("\"do\"", "\"name\":\"SECRET\\n\",\"do\""), .Row { row: 1, field: .Name })]
+    for c in cases {
+        let .Err(why) = (try Keymap.read(c.0)) else { assert false; return }
+        assert why == c.1 && !why.message().contains("SECRET")
+    }
+    let large = ""
+    for _ in 0..KEYMAP_MAX_FILE_BYTES / 8 + 1 { large.push("        ") }
+    assert (try Keymap.read(large)) == .Err(.TooLarge)
+}
+
+test "keymap: conflicts name both bindings, and more precise places are none" {
+    let map = kt_map([("G", "cut", ""), ("G 1", "preview 1", ""), ("G", "auto 30", "mixer"), ("Primary+K", "cut", ""), ("Meta+K", "cut", ""),
+        ("Shift+F9", "cut", "mixer"), ("Shift+F9", "cut", "cues"), ("MouseMiddle", "cut", ""), ("MouseMiddle", "mute input pointed", "tile"), ("Shift+F9", "auto 9", "cues")])
+    assert kt_hard(map, .Mac) == [KeymapIssue { binding: 1, problem: .Prefix, other: .Some(0) }, KeymapIssue { binding: 2, problem: .Prefix, other: .Some(1) },
+        KeymapIssue { binding: 4, problem: .Same, other: .Some(3) }, KeymapIssue { binding: 9, problem: .Same, other: .Some(6) }]
+    // Off a Mac, Primary is Control, and the system owns the Meta key.
+    assert kt_hard(map, .Linux)[2] == KeymapIssue { binding: 4, problem: .Reserved }
+    map.bindings[0].enabled = false
+    assert !(kt_hard(map, .Mac).any { i => i.binding < 2 })
+}
+
+test "keymap: keys of the system, the menus and text fields are told apart" {
+    let menus = [keymap_stroke("Primary+S") ?? KeyStroke.new("", Modifiers.none())]
+    for row in [("Meta+Q", true, true), ("Ctrl+Q", false, false), ("Alt+F4", false, true), ("Meta+Shift+4", true, true), ("Primary+S", true, true), ("Meta+J", false, true),
+        ("Escape", true, true), ("F9", false, false), ("Ctrl+Up", true, false)] {
+        let stroke = keymap_stroke(row.0) ?? KeyStroke.new("", Modifiers.none())
+        assert keymap_reserved(stroke, .Mac, menus) == row.1 && keymap_reserved(stroke, .Linux, menus) == row.2
+    }
+    for good in [("K", "cut", ""), ("F9", "cut", "system"), ("Ctrl+Shift+K", "cut", "system"), ("MouseLeft", "take pointed", "tile"), ("Shift+MouseLeft", "cut", ""), ("WheelUp", "level +1 master", "")] {
+        assert kt_first(good.0, good.1, good.2).is_none()
+    }
+    for bad in [("K", "cut", "system", KeymapProblem.System), ("Shift+K", "cut", "system", .System), ("Ctrl+K 1", "cut", "system", .System), ("MouseMiddle", "cut", "system", .System),
+        ("MouseLeft", "cut", "", .Click), ("K", "take pointed", "", .Region), ("K", "cut", "tile", .Region), ("G WheelUp", "cut", "", .Wheel)] {
+        assert kt_first(bad.0, bad.1, bad.2) is .Some(issue) && issue.problem == bad.3
+    }
+    let typing = keymap_issues(kt_map([("K", "cut", ""), ("Shift+K", "cut", ""), ("Ctrl+K", "cut", ""), ("F9", "cut", "")]), .Linux, [])
+    assert typing.map({ i => i.binding }) == [0, 1] && typing.all { i => i.problem == .Typing }
+}
+
+test "keymap: scripted keys run once, by page, focus and modifier" {
+    let map = kt_map([("K", "cut", ""), ("K", "auto 30", "mixer"), ("Primary+J", "cut", ""), ("Shift+Up", "level +1 master", ""), ("Space", "cut", ""), ("F9", "cut", "system")])
+    let h = KeymapHand {}
+    let k = kt_key("K")
+    assert h.press(map, k, .None, .Free, .Linux, 0) == .Run(0) && h.press(map, k, .Some("mixer"), .Free, .Linux, 0) == .Run(1)
+    // Typing takes a plain key, but not one with a command key.
+    assert h.press(map, k, .None, .Typing, .Linux, 0) == .Pass && h.press(map, kt_key("Ctrl+J"), .None, .Typing, .Linux, 0) == .Run(2)
+    assert h.press(map, kt_key("Meta+J"), .None, .Free, .Mac, 0) == .Run(2) && h.press(map, kt_key("Ctrl+J"), .None, .Free, .Mac, 0) == .Pass
+    // A focused button keeps the keys that press it.
+    assert h.press(map, kt_key("Space"), .None, .Control, .Linux, 0) == .Pass && h.press(map, kt_key("Space"), .None, .Free, .Linux, 0) == .Run(4)
+    let held = kt_key("K")
+    held.repeated = true
+    assert h.press(map, held, .None, .Free, .Linux, 0) == .Used
+    held = kt_key("Shift+Up")
+    held.repeated = true
+    assert h.press(map, held, .None, .Free, .Linux, 0) == .Run(3)
+    // System-wide keys come only from the system, and nothing else does.
+    let far = kt_key("F9")
+    assert h.press(map, far, .None, .Free, .Linux, 0) == .Pass
+    far.system = true
+    assert h.press(map, far, .None, .Typing, .Linux, 0) == .Run(5)
+    far = kt_key("K")
+    far.system = true
+    assert h.press(map, far, .None, .Free, .Linux, 0) == .Pass
+}
+
+test "keymap: a sequence waits for its next stroke, times out and lets go" {
+    let map = kt_map([("G 1", "preview 1", ""), ("G 1 2", "cut", "cues"), ("G 2 3", "preview 2", ""), ("1", "cut", "")])
+    map.bindings.push(KeymapBinding { enabled: false, ..map.bindings[3].clone() })
+    let h = KeymapHand {}
+    let g = kt_key("G")
+    let one = kt_key("1")
+    assert h.press(map, g, .None, .Free, .Mac, 1_000) == .Used && h.press(map, one, .None, .Free, .Mac, 2_500) == .Run(0) && h.begun.is_empty()
+    // Too late: the stroke stands for itself.
+    assert h.press(map, g, .None, .Free, .Mac, 1_000) == .Used && h.press(map, one, .None, .Free, .Mac, 2_501) == .Run(3)
+    // A held first key does not end it, and a wrong one does.
+    let held = kt_key("G")
+    held.repeated = true
+    assert h.press(map, g, .None, .Free, .Mac, 0) == .Used && h.press(map, held, .None, .Free, .Mac, 100) == .Used && h.press(map, one, .None, .Free, .Mac, 200) == .Run(0)
+    assert h.press(map, g, .None, .Free, .Mac, 0) == .Used && h.press(map, kt_key("Z"), .None, .Free, .Mac, 1) == .Pass && h.begun.is_empty()
+    // The wrong one can begin again.
+    assert h.press(map, g, .None, .Free, .Mac, 0) == .Used && h.press(map, g, .None, .Free, .Mac, 1) == .Used && h.press(map, one, .None, .Free, .Mac, 2) == .Run(0)
+    assert h.press(map, g, .None, .Free, .Mac, 0) == .Used && h.press(map, kt_key("2"), .None, .Free, .Mac, 1_400) == .Used && h.press(map, kt_key("3"), .None, .Free, .Mac, 2_800) == .Run(2)
+    // Typing or leaving the window ends it.
+    assert h.press(map, g, .None, .Free, .Mac, 0) == .Used && h.press(map, one, .None, .Typing, .Mac, 1) == .Pass && h.press(map, one, .None, .Free, .Mac, 2) == .Run(3)
+    assert h.press(map, g, .None, .Free, .Mac, 0) == .Used
+    h.calm()
+    assert h.press(map, one, .None, .Free, .Mac, 1) == .Run(3)
+}
+
+test "mouse bindings: buttons, wheel and modifiers act on the tile under the pointer" {
+    let map = kt_map([("MouseLeft", "preview pointed", "tile"), ("Shift+MouseLeft", "take pointed", "tile"), ("WheelUp", "level +1 input pointed", "tile"),
+        ("WheelUp", "level +1 master", ""), ("MouseBack", "preview previous", "")])
+    assert keymap_blocker(keymap_issues(map, .Mac, [])).is_none()
+    let h = KeymapHand {}
+    let show = kt_show()
+    // Without a tile the click stays the window's own, and the wheel means something else.
+    assert h.press(map, kt_click("MouseLeft", .None), .None, .Free, .Mac, 0) == .Pass && h.press(map, kt_click("MouseLeft", .Some(15)), .None, .Typing, .Mac, 0) == .Run(0)
+    assert h.press(map, kt_click("Shift+MouseLeft", .Some(15)), .None, .Free, .Mac, 0) == .Run(1)
+    show.pointed = .Some(15)
+    assert keymap_order(map.bindings[0].action, show) == .Ok(.Preview(15)) && keymap_order(map.bindings[1].action, show) == .Ok(.Take(15))
+    assert h.press(map, kt_click("WheelUp", .Some(12)), .None, .Free, .Mac, 0) == .Run(2) && h.press(map, kt_click("WheelUp", .None), .None, .Free, .Mac, 0) == .Run(3)
+    show.pointed = .Some(12)
+    assert keymap_order(map.bindings[2].action, show) == .Ok(.Level { fader: .Strip(freemix.types.InputId { value: 12 }), millidb: 12_000 })
+    assert h.press(map, kt_click("MouseBack", .None), .None, .Control, .Mac, 0) == .Run(4)
+    show.pointed = .None
+    assert keymap_order(map.bindings[0].action, show) == .Err(.NothingPointed)
+}
+
+test "keymap: inputs and levels are looked up at the moment of the press" {
+    let show = kt_show()
+    for row in [("preview 1", KeymapOrder.Preview(11)), ("take 2", .Take(12)), ("take preview", .Take(12)), ("take name:Cam 2", .Take(12)), ("fade 9 id:15", .Fade { frames: 9, input: 15 }),
+        ("preview next", .Preview(15)), ("preview previous", .Preview(11)), ("cut", .Cut), ("auto 30", .Auto(30)), ("black 5", .Black { on: true, frames: 5 }),
+        ("overlay 2 program", .Overlay { channel: 2, input: 11 }), ("level =-6 bus.2", .Level { fader: .Bus(freemix.types.BusId { value: 2 }), millidb: -6_000 }),
+        ("level -1.5 master", .Level { fader: .Master, millidb: -2_500 }), ("level +3 input 2", .Level { fader: .Strip(freemix.types.InputId { value: 12 }), millidb: 12_000 }),
+        ("mute master", .Mute { fader: .Master, on: true }), ("mute input preview", .Mute { fader: .Strip(freemix.types.InputId { value: 12 }), on: false }),
+        ("pause name:Cam 1", .Media { does: .Pause, input: 11 }), ("replay mark-in", .Replay(.MarkIn)), ("shortcut 4", .Shortcut(4))] {
+        assert kt_order(row.0, show) == .Ok(row.1)
+    }
+    for row in [("preview 2", KeymapRefusal.OnPreview), ("take 1", .OnProgram), ("fade 5 program", .OnProgram), ("preview 9", .NoInput), ("preview id:9", .NoInput),
+        ("preview name:cam 1", .NoInput), ("take name:Guest", .Ambiguous), ("take selected", .NothingSelected), ("take pointed", .NothingPointed), ("overlay-off 1", .OverlayIsOff),
+        ("mute bus.1", .NoFader)] {
+        assert kt_order(row.0, show) == .Err(row.1)
+    }
+    // The same key means the other thing once the show has moved.
+    show.preview = 16
+    show.black = true
+    show.overlays = [(2, 11)]
+    assert kt_order("preview next", show) == .Ok(.Preview(11)) && kt_order("black 5", show) == .Ok(.Black { on: false, frames: 5 })
+    assert kt_order("overlay 2 program", show) == .Ok(.OverlayOff(2)) && kt_order("overlay 2 2", show) == .Ok(.Overlay { channel: 2, input: 12 })
+    show.levels = .None
+    assert kt_order("level +1 master", show) == .Err(.NoLevels) && kt_order("level =0 master", show) == .Ok(.Level { fader: .Master, millidb: 0 })
+    show.levels = .Some([KeymapDeskLevel { fader: .Master, millidb: 12_000, muted: false }])
+    assert kt_order("level +1 master", show) == .Err(.AtEnd)
+    assert keymap_order_text(.Take(12), show) == "Cut to input 2 (Cam 2)" && keymap_order_text(.Level { fader: .Master, millidb: -2_500 }, show) == "Set the master to -2.5 dB"
+}
+
+test "keymap: each template is whole, without conflicts, and does what its switcher does" {
+    for name in KEYMAP_TEMPLATES {
+        let .Some(map) = keymap_template(name, 30) else { assert false; return }
+        for on in [KeymapPlatform.Mac, .Linux, .Windows] { assert keymap_blocker(keymap_issues(map, on, [])).is_none() }
+        assert Keymap.read(map.text())? == map
+        // Every binding fires by its own strokes.
+        for i in 0..map.bindings.len() {
+            let h = KeymapHand {}
+            let b = map.bindings[i]
+            let last = KeymapAnswer.Pass
+            for s in b.chord.strokes { last = h.press(map, KeymapPress { stroke: keymap_on(s, .Mac), tile: if b.spot == .Tile { .Some(1) } else { .None } }, .None, .Free, .Mac, 0) }
+            assert last == .Run(i)
+        }
+    }
+    assert kt_does("vmix", "F2") == "auto 50" && kt_does("vmix", "0") == "preview 10" && kt_does("vmix", "O") == "take 9" && kt_does("vmix", "J") == "fade 25 7"
+    assert kt_does("atem", "Shift+1") == "preview 11" && kt_does("atem", "Ctrl+0") == "take 10" && kt_does("atem", "Enter") == "auto 25" && kt_does("freemix", "V 4") == "overlay 4 preview"
+    assert keymap_template("vmix", 25) is .Some(map) && map.bindings.len() == 36 && keymap_template("other", 25).is_none()
+}
+
+test "keymap: a merge replaces the same keys in the same place and keeps the rest" {
+    let map = kt_map([("K", "cut", ""), ("K", "cut", "mixer"), ("Primary+J", "cut", "")])
+    assert map.merge(kt_map([("K", "auto 5", ""), ("Meta+J", "auto 6", ""), ("L", "cut", "")]), .Mac) == .Ok(2)
+    assert map.bindings.map({ b => keymap_action_text(b.action) }) == ["cut", "auto 5", "auto 6", "cut"] && map.bindings[0].scope == .Page("mixer")
+    let full = Keymap {}
+    for _ in 0..KEYMAP_MAX_BINDINGS { full.bindings.push(map.bindings[0].clone()) }
+    let before = full.clone()
+    assert full.merge(kt_map([("Z", "cut", "")]), .Mac) == .Err(.TooMany) && full == before
+}
+
+test "keymap: whatever has no conflict can always be fired" (seed: u64, mut t: std.Tape) {
+    let keys = ["A", "B", "Shift+A", "F9", "Primary+B"]
+    for _ in 0..40 {
+        let map = Keymap {}
+        for _ in 0..t.uint_span(1, 7) {
+            let chord = keys[t.uint_span(0, 4)].clone()
+            for _ in 0..t.uint_span(0, 2) { chord.push(" ${keys[t.uint_span(0, 4)]}") }
+            if keymap_binding(chord, "cut", ["", "mixer", "cues"][t.uint_span(0, 2)], "", "") is .Ok(b) { map.bindings.push(b) }
+        }
+        if keymap_blocker(keymap_issues(map, .Mac, [])).is_some() { continue }
+        for i in 0..map.bindings.len() {
+            let b = map.bindings[i]
+            let page: Option<str> = match b.scope { .Page(name) => .Some(name.clone()), _ => .None }
+            let h = KeymapHand {}
+            let last = KeymapAnswer.Pass
+            for s in b.chord.strokes { last = h.press(map, KeymapPress { stroke: keymap_on(s, .Mac) }, page, .Free, .Mac, 0) }
+            assert last == .Run(i)
+        }
+    }
+}

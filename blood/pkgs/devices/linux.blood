@@ -190,7 +190,7 @@ priv fn desktop_screens(report: str, portal: bool) -> Vec<Device> fails { Device
 }
 
 /// The monitors of an X11 desktop come first and keep their numbers. The rest needs a PipeWire server
-/// and `freemix-desktop` in PATH, and is left out without them.
+/// and `freemix-desktop` beside this program, and is left out without them.
 priv fn linux_screens() -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
     let out: Vec<Device> = []
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_)

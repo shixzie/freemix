@@ -170,6 +170,8 @@ priv fn guide_fields() -> Vec<GuideEntry> {
     relay_page_fields(mut out)
     surface_page_fields(mut out)
     scripts_page_fields(mut out)
+    keys_page_fields(mut out)
+    intercom_page_fields(mut out)
     guide_production_fields(mut out)
     settings_guide_fields(mut out)
     guide_author_fields(mut out)

@@ -98,6 +98,8 @@ priv fn run(file: str, place: freemix.raw_midi.RawPlace, limit_ms: u64) -> u8
                 .Changed { id } => for i in 0..links.len() {
                     if links[i].source == .Some(id) || links[i].destination == .Some(id) { drop_link(mut links[i], mut ports, ms) }
                 }
+                // This probe has no clock.
+                .Place { .. } => ()
                 .Short { tag, count, first, second, third } => for i in 0..links.len() {
                     if links[i].generation != .Some(tag) { continue }
                     let bytes: [u8; 3] = [first, second, third]

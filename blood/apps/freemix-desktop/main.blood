@@ -8,7 +8,8 @@ priv const USAGE: str = "usage: freemix-desktop nodes
        freemix-desktop sound (SINK|default)
        freemix-desktop screen (node NAME | portal SLOT) WxH FPS (cursor|bare) [X,Y,W,H]
        freemix-desktop x11 DISPLAY (root|WINDOW) WxH FPS (cursor|bare) X,Y,W,H
-       freemix-desktop freemix-device-bridge VERSION"
+       freemix-desktop freemix-device-bridge VERSION
+       freemix-desktop --version"
 
 /// Why this process ends. The words on stderr are the ones that `freemix.live_source` knows.
 @derive(Copy, Eq, Show)
@@ -149,6 +150,9 @@ priv fn list_nodes() needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     if args.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+    if args.len() == 1 && args[0] == "--version" {
+        return freemix.install.tell_version("freemix-desktop", [("desktop-bridge", "${freemix.io.BRIDGE_VERSION}")])
+    }
     provide { freemix.devices.PipewireSys, std.os.Libc, std.sys.Unix.Live, std.sys.FsSys } {
         let result: Result<(), Ending> = .Err(.Unsupported)
         if args.len() == 1 && args[0] == "nodes" { result = try list_nodes() }

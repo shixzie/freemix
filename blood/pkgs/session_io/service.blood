@@ -286,6 +286,9 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     if s.listeners.len() == 0 && s.webs.len() == 0 { return 0 }
     for listener in s.listeners {
         for _ in 0..4 {
+            // A control client waits in the queue of the listener until a
+            // connection is free: hung up on, it could not tell why.
+            if listener.kind == .Control && !admits(s, listener.kind, config) { break }
             let .Some(raw) = accept_socket(listener.raw) else { break }
             if admits(s, listener.kind, config) {
                 s.peers.push(new_peer(raw, listener.kind, config.max_pending_bytes, now))
@@ -311,6 +314,8 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
         }
     }
     for web in mut s.webs { receive_web(mut web, now) }
+    // Fades and the like go on without the client that began them.
+    if s.ports.vmix_tcp is .Some(_) || s.ports.vmix_http is .Some(_) { freemix.api.vmix_tick(mut s.vmix.presets, now) }
     let kept: Vec<Peer> = []
     let cache = PageCache { after: 0, page: .None }
     let shared = VmixShared { state: .None }

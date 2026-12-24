@@ -35,7 +35,7 @@ priv fn anl_spec(own: Option<freemix.titles.TitleAnimation>) -> freemix.model.Ti
 }
 
 priv fn anl_load(id: freemix.types.InputId, spec: freemix.model.TitleInput) -> freemix.engine.ShowTitle
-    needs { std.sys.Fs } fails { MediaError } {
+    needs { Vetting, std.sys.Fs } fails { MediaError } {
     let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
     load_title(mut assets, "show", id, spec, id.value)?
 }
@@ -56,7 +56,7 @@ priv fn anl_close(id: freemix.types.InputId) -> freemix.engine.EngineCommand {
 }
 
 test "animation load: a stored project opens with its own animation, its fields and a fresh intro" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         let template = anl_template(2)
         anl_store(template)?
         // A project's intro may be longer than the template's, or absent.
@@ -86,7 +86,7 @@ test "animation load: a stored project opens with its own animation, its fields 
 }
 
 test "animation load: undo and redo of an unloaded title decide what it opens with" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         let template = anl_template(2)
         anl_store(template)?
         let p = default_demo_project()?
@@ -124,7 +124,7 @@ test "animation load: undo and redo of an unloaded title decide what it opens wi
 }
 
 test "animation load: inputs of one template and a duplicate keep separate animations" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         let template = anl_template(2)
         anl_store(template)?
         let stored = std.sys.Fs.read_text(ANL_FILE)?
@@ -161,7 +161,7 @@ test "animation load: inputs of one template and a duplicate keep separate anima
 }
 
 test "animation load: an animation that does not fit the design is refused and nothing saved is lost" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         anl_store(anl_template(2))?
         let own = anl_motion(900, 77)
         let spec = anl_spec(.Some(own.clone()))?
@@ -195,7 +195,7 @@ test "animation load: an animation that does not fit the design is refused and n
 }
 
 test "animation load: an undo while the title loads is applied before it joins the show" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         let template = anl_template(2)
         anl_store(template)?
         let p = default_demo_project()?
@@ -230,7 +230,7 @@ test "animation load: an undo while the title loads is applied before it joins t
 }
 
 test "animation load: a title that only exists in memory still saves its own animation and fields" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         anl_store(anl_template(2))?
         let p = default_demo_project()?
         let id = p.inputs[2].id

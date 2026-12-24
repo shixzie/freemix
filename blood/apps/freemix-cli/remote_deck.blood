@@ -25,6 +25,8 @@ pub struct RemoteReplayStatus {
     pub players: Vec<freemix.protocol.ReplayPlayerStatus>
     pub storage: Option<freemix.protocol.ReplayStorageStatus>
     @std.Json(omit_empty: true) pub bins: Vec<freemix.protocol.ReplayBin> = []
+    /// How much the library has when that is more than is listed here. `replay find` finds the rest.
+    @std.Json(omit_empty: true) pub library: Option<freemix.protocol.ReplayLibraryPart> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -58,6 +60,7 @@ pub struct RemoteReelStatus {
     pub revision: u64
     pub reels: Vec<RemoteReelRow>
     pub exports: Vec<RemoteExportRow>
+    @std.Json(omit_empty: true) pub library: Option<freemix.protocol.ReelLibraryPart> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -106,12 +109,13 @@ priv fn deck_export_name(path: str) -> str {
 
 /// Asks for one status, `.None` if no answer came by `until`. Edits build on the
 /// answer, so the regular reports, which may be older than this session, never replace it.
-priv fn deck_ask(fd: std.os.Fd, mut w: RemoteWire, reels: bool, until: u64) -> Option<freemix.protocol.ServerMessage>
+priv fn deck_ask(fd: std.os.Fd, mut w: RemoteWire, reels: bool, until: u64,
+    page: Option<freemix.protocol.ReplayPage> = .None, reel_page: Option<freemix.protocol.ReelPage> = .None) -> Option<freemix.protocol.ServerMessage>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let id = remote_id()?
     let request: freemix.protocol.ClientMessage = if reels {
-        .ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: id.clone() })
-    } else { .ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: id.clone() }) }
+        .ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: id.clone(), page: reel_page })
+    } else { .ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: id.clone(), page: page.clone() }) }
     let line = freemix.protocol.encode_client_line(request) catch { _ => fail CliFailure.domain("invalid status request") }
     remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
@@ -143,6 +147,49 @@ priv fn deck_reels_or_fail(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> free
     s
 }
 
+/// One reel, also one that a status has no room for.
+priv fn deck_reel_or_fail(fd: std.os.Fd, mut w: RemoteWire, reel: u64, until: u64) -> freemix.protocol.ReelSpec
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let .Some(.ReelStatus(s)) = deck_ask(fd, mut w, true, until, .None, .Some(freemix.protocol.ReelPage { only: .Some(reel) }))? else {
+        fail CliFailure.domain("the daemon did not report its reels in time; nothing was changed")
+    }
+    for r in s.reels { if r.id == reel { return r.spec.clone() } }
+    fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
+}
+
+/// An ID above that of every reel.
+priv fn deck_new_reel(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let s = deck_reels_or_fail(fd, mut w, until)?
+    let used = s.reels.map { r => r.id }
+    if s.library is .Some(l) { used.push(l.newest) }
+    deck_next_id(used)?
+}
+
+/// Every event that matches, page by page.
+priv fn deck_find(fd: std.os.Fd, mut w: RemoteWire, filter: freemix.protocol.ReplayEventFilter, json: bool, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let found: Vec<freemix.protocol.ReplayEventStatus> = []
+    let page = freemix.protocol.ReplayPage { filter: .Some(filter.clone()), bins_after: 4_294_967_295 }
+    let total: u64 = 0
+    while true {
+        let .Some(.ReplayStatus(s)) = deck_ask(fd, mut w, false, until, .Some(page.clone()))? else {
+            fail CliFailure.domain("the daemon did not report its replay status in time")
+        }
+        let .Some(part) = s.library else { fail CliFailure.domain("the daemon did not report its replay status in time") }
+        for e in s.events { found.push(e.clone()) }
+        total = part.events
+        let .Some(next) = part.next_event else { break }
+        if next <= page.after { fail CliFailure.domain("the daemon did not report its replay status in time") }
+        page.after = next
+    }
+    found = filter.pick(found)
+    if json { return "${std.json.encode(found)}\n" }
+    let out = "events=${found.len()} of=${total}\n"
+    for e in found { out.push(deck_event_text(e)) }
+    out
+}
+
 priv fn deck_export_row(w: RemoteWire, x: freemix.protocol.ReelExportStatus) -> RemoteExportRow {
     RemoteExportRow {
         job: x.job, reel: x.reel, destination: deck_export_name(x.destination), state: x.state.token(),
@@ -157,7 +204,7 @@ priv fn deck_replay_view(snapshot: freemix.protocol.SnapshotMessage, s: freemix.
         sources: s.settings.sources.clone(), retention_seconds: s.settings.retention_seconds,
         transition: s.settings.transition, auto_return: s.settings.auto_return,
         live_frame: s.live_frame, mark_in: s.mark_in, mark_out: s.mark_out, recorded: s.recorded.clone(),
-        events: s.events.clone(), lists: s.lists.clone(), players: s.players.clone(), storage: s.storage, bins: s.bins.clone(),
+        events: s.events.clone(), lists: s.lists.clone(), players: s.players.clone(), storage: s.storage, bins: s.bins.clone(), library: s.library,
     }
 }
 
@@ -169,7 +216,7 @@ priv fn deck_music(m: Option<freemix.protocol.ReelMusic>) -> Option<freemix.prot
 
 /// Leaves out any path in an error or export.
 priv fn deck_reel_view(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, s: freemix.protocol.ReelStatusMessage) -> RemoteReelStatus {
-    let status = RemoteReelStatus { show: snapshot.show_name.clone(), revision: snapshot.revision, reels: [], exports: [] }
+    let status = RemoteReelStatus { show: snapshot.show_name.clone(), revision: snapshot.revision, reels: [], exports: [], library: s.library }
     for r in s.reels {
         status.reels.push(RemoteReelRow {
             reel: r.id, name: r.spec.name.clone(), clips: r.spec.clips.clone(), music: r.spec.music is .Some(_),
@@ -185,16 +232,10 @@ priv fn deck_status(
     fd: std.os.Fd, mut w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, reels: bool, json: bool, until: u64,
     find: Option<freemix.protocol.ReplayEventFilter> = .None,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    if find is .Some(filter) { return deck_find(fd, mut w, filter, json, until)? }
     match deck_ask(fd, mut w, reels, until)? {
         .Some(.ReplayStatus(s)) => {
             let status = deck_replay_view(snapshot, s)
-            if find is .Some(filter) {
-                let found = filter.pick(s.events)
-                if json { return "${std.json.encode(found)}\n" }
-                let out = "events=${found.len()} of=${s.events.len()}\n"
-                for e in found { out.push(deck_event_text(e)) }
-                return out
-            }
             if json { "${std.json.encode(status)}\n" } else { deck_replay_text(status, snapshot.inputs) }
         }
         .Some(.ReelStatus(s)) => {
@@ -254,7 +295,7 @@ priv fn deck_players_text(players: Vec<freemix.protocol.ReplayPlayerStatus>, inp
 
 /// One `watch` report: what moves, without the event library.
 priv fn deck_replay_brief(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.InputStatus>) -> str {
-    let out: str = "replay sources=${deck_ids(s.sources)} live_frame=${deck_number(s.live_frame)} mark_in=${deck_number(s.mark_in)} mark_out=${deck_number(s.mark_out)} events=${s.events.len()}\n"
+    let out: str = "replay sources=${deck_ids(s.sources)} live_frame=${deck_number(s.live_frame)} mark_in=${deck_number(s.mark_in)} mark_out=${deck_number(s.mark_out)} events=${if s.library is .Some(l) { l.events } else { s.events.len() }}\n"
     out.push(deck_storage_text(s.storage))
     out.push(deck_players_text(s.players, inputs))
     out
@@ -284,6 +325,7 @@ pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.Inpu
         out.push("source input=${r.input.value} name=\"${deck_input_name(inputs, r.input)}\" bytes=${r.bytes} first_frame=${deck_number(r.first_frame)} last_frame=${deck_number(r.last_frame)}\n")
     }
     out.push(deck_players_text(s.players, inputs))
+    if s.library is .Some(l) { out.push("library events=${l.events} bins=${l.bins} reels=${l.reels} shown_events=${s.events.len()} shown_bins=${s.bins.len()}\n") }
     for b in s.bins { out.push("bin id=${b.id} name=\"${remote_clean(b.name)}\"\n") }
     for e in s.events { out.push(deck_event_text(e)) }
     for l in s.lists {
@@ -318,12 +360,13 @@ priv fn deck_exports_text(exports: Vec<RemoteExportRow>) -> str {
 
 /// One `watch` report: the exports, without the clips.
 priv fn deck_reel_brief(s: RemoteReelStatus) -> str {
-    "reels count=${s.reels.len()} exports=${s.exports.len()}\n${deck_exports_text(s.exports)}"
+    "reels count=${if s.library is .Some(l) { l.reels } else { s.reels.len() }} exports=${s.exports.len()}\n${deck_exports_text(s.exports)}"
 }
 
 /// Clips are printed the way `reel create` takes them.
 pub fn deck_reel_text(s: RemoteReelStatus) -> str {
-    let out: str = "show=\"${remote_clean(s.show)}\" revision=${s.revision} reels=${s.reels.len()} exports=${s.exports.len()}\n"
+    let out: str = "show=\"${remote_clean(s.show)}\" revision=${s.revision} reels=${if s.library is .Some(l) { l.reels } else { s.reels.len() }} exports=${s.exports.len()}\n"
+    if s.library is .Some(l) { out.push("library reels=${l.reels} shown_reels=${s.reels.len()}\n") }
     for r in s.reels {
         let clips: Vec<str> = []
         for c in r.clips { clips.push(deck_clip_text(c)) }
@@ -384,43 +427,27 @@ priv fn deck_reel_operation(
     match edit {
         .Create { name, clips } => {
             for c in clips { deck_known(snapshot, [c.angle].to_vec())? }
-            let listed = deck_reels_or_fail(fd, mut w, until)?
-            if listed.reels.len() >= freemix.protocol.MAX_REELS { fail CliFailure.domain("the show already has ${freemix.protocol.MAX_REELS} reels; nothing was changed") }
-            let used: Vec<u64> = []
-            for r in listed.reels { used.push(r.id) }
-            .Set { spec: freemix.protocol.ReelSpec { id: deck_next_id(used)?, name: name.clone(), clips: clips.clone(), music: .None } }
+            .Set { spec: freemix.protocol.ReelSpec { id: deck_new_reel(fd, mut w, until)?, name: name.clone(), clips: clips.clone(), music: .None } }
         }
         .Replace { reel, name, clips } => {
             for c in clips { deck_known(snapshot, [c.angle].to_vec())? }
-            let listed = deck_reels_or_fail(fd, mut w, until)?
-            for r in listed.reels {
-                if r.id != reel { continue }
-                return .Set { spec: freemix.protocol.ReelSpec { id: reel, name: name.clone(), clips: clips.clone(), music: r.spec.music.clone() } }
-            }
-            fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
+            let old = deck_reel_or_fail(fd, mut w, reel, until)?
+            .Set { spec: freemix.protocol.ReelSpec { id: reel, name: name.clone(), clips: clips.clone(), music: old.music.clone() } }
         }
         .Clip { reel, clip, position, change } => {
             if change is .Replace { clip: c } { deck_known(snapshot, [c.angle].to_vec())? }
             if clip is .Some(id) { return .Clip { edit: freemix.protocol.ReelClipEdit { reel, clip: .Id { id }, change } } }
-            for r in deck_reels_or_fail(fd, mut w, until)?.reels {
-                if r.id != reel { continue }
-                if position.to_u64() >= r.spec.clips.len() { fail CliFailure.domain("reel ${reel} has no clip at ${position}; nothing was changed") }
-                return .Clip { edit: freemix.protocol.ReelClipEdit { reel, clip: .Position { position, fingerprint: r.spec.fingerprint() }, change } }
-            }
-            fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
+            let old = deck_reel_or_fail(fd, mut w, reel, until)?
+            if position.to_u64() >= old.clips.len() { fail CliFailure.domain("reel ${reel} has no clip at ${position}; nothing was changed") }
+            .Clip { edit: freemix.protocol.ReelClipEdit { reel, clip: .Position { position, fingerprint: old.fingerprint() }, change } }
         }
         .Build { build } => {
             if build.angle is .Some(a) { deck_known(snapshot, [a].to_vec())? }
-            let used: Vec<u64> = []
-            for r in deck_reels_or_fail(fd, mut w, until)?.reels { used.push(r.id) }
-            .Build { build: freemix.protocol.ReelBuild { reel: deck_next_id(used)?, ..build.clone() } }
+            .Build { build: freemix.protocol.ReelBuild { reel: deck_new_reel(fd, mut w, until)?, ..build.clone() } }
         }
         .Music { reel, music } => {
-            for r in deck_reels_or_fail(fd, mut w, until)?.reels {
-                if r.id != reel { continue }
-                return .Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint: r.spec.fingerprint(), music: music.clone() } }
-            }
-            fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
+            let old = deck_reel_or_fail(fd, mut w, reel, until)?
+            .Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint: old.fingerprint(), music: music.clone() } }
         }
         .Undo => .Undo,
         .Redo => .Redo,

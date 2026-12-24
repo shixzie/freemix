@@ -67,7 +67,8 @@ def convert(work, tag, name):
                 lines.append(f"T {act} > {c['text']}")
         elif kind in ("assert_malformed", "assert_invalid", "assert_unlinkable", "assert_uninstantiable"):
             if c.get("module_type") == "text":
-                skip("text format")
+                # wast2json writes the text inside `(module quote ...)` to a file. wat_load must refuse it.
+                lines.append(f"Q {blob(c)} {c['text']}")
             else:
                 letter = {"assert_malformed": "B", "assert_invalid": "V", "assert_unlinkable": "L", "assert_uninstantiable": "U"}[kind]
                 lines.append(f"{letter} {blob(c)} {c['text']}")

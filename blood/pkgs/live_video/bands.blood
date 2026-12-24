@@ -17,6 +17,8 @@ priv enum BandWork {
     Copy(view freemix.compositor.FloatPicture)
     Resize { from: view freemix.compositor.FloatPicture, area: freemix.compositor.CropRect, height: u64 }
     Read { job: view ReadJob, frame: view freemix.types.RawVideo }
+    /// A frame whose signal is the one that `by` grades.
+    ReadGraded { job: view ReadJob, frame: view freemix.types.RawVideo, by: view freemix.color.CompiledGrade }
     Paint { layer: freemix.compositor.LayerSpec, from: view freemix.compositor.FloatPicture, gain: f32, height: u64 }
     Under { color: [f32; 4], gain: f32 }
     Opaque
@@ -31,8 +33,11 @@ priv enum BandWork {
     Set { plan: view freemix.virtualset.LightPlan, sources: view Vec<freemix.virtualset.LightSource> }
 }
 
-/// What is done to the bytes of an output.
+/// What is done to the bytes of an output, or of a straight RGBA8 picture.
 priv enum CodeWork {
+    /// Every pixel alone, so the cut into bands cannot be seen.
+    Grade { by: view freemix.color.CompiledGrade }
+    DeepGrade { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable }
     /// Packed pixels.
     Packed { job: view WriteJob, from: view freemix.compositor.FloatPicture }
     /// Two lines of luma and their line of chroma, one after the other.
@@ -129,6 +134,7 @@ priv fn band_rows(work: BandWork, width: u64, row: u64, mut band: [f32]) -> bool
         }
         .Resize { from, area, height } => resize_rows(from, area, width, height, row, mut band)
         .Read { job, frame } => return (try read_rows(job, frame, row, mut band)).is_ok()
+        .ReadGraded { job, frame, by } => return read_graded(job, frame, by, row, mut band)
         .Paint { layer, from, gain, height } =>
             return (try freemix.compositor.paint_float_layer(mut band, width, height, row, layer, from, gain)).is_ok()
         .Under { color, gain } => freemix.compositor.float_under(mut band, color, gain)
@@ -217,6 +223,25 @@ priv fn read_rows(job: ReadJob, f: freemix.types.RawVideo, row: u64, mut band: [
     }
 }
 
+/// `read_rows` and then the grade, without going through light in between.
+priv fn read_graded(job: ReadJob, f: freemix.types.RawVideo, by: freemix.color.CompiledGrade, row: u64, mut band: [f32]) -> bool {
+    let .Some(reader) = job.deep else { return false }
+    let (line, stride, r) = (f.format.dims.width * 8, job.width * 4, job.area)
+    let last: Option<u64> = .None
+    for n in 0..band.len() / stride {
+        let sy = r.y + std.num.min((row + n) * r.height / job.height, r.height - 1)
+        let at = n * stride
+        if last == .Some(sy) {
+            for i in 0..stride { band[at + i] = band[at - stride + i] }
+            continue
+        }
+        last = .Some(sy)
+        reader.signal_row(f.data[sy * line..(sy + 1) * line], r.x, r.width, mut band[at..at + stride])
+        by.apply_signal_row(job.signal, mut band[at..at + stride])
+    }
+    true
+}
+
 priv struct WriteJob {
     writer: freemix.color.LightWriter
     tone_map: freemix.color.ToneMapPolicy
@@ -230,6 +255,8 @@ priv fn write_line(job: WriteJob, p: freemix.compositor.FloatPicture, y: u64, mu
 
 priv fn band_codes(work: CodeWork, piece: u64, first: u64, mut band: [u8]) -> bool {
     match work {
+        .Grade { by } => by.apply_rgba8_in_place(mut band)
+        .DeepGrade { by, lut } => by.apply_rgba8(lut, mut band)
         .Packed { job, from } => {
             let stride = from.width * 4
             let mapped = !(job.tone_map is .None)

@@ -21,7 +21,7 @@ pub struct RawOutbox {
 /// Bytes at the start that name the control.
 priv fn raw_key(bytes: [u8]) -> u64 {
     let status = bytes[0]
-    let size: u64 = if status == 0xF0 { RAW_EXCLUSIVE_KEY } else if status >= 0xC0 { 1 } else { 2 }
+    let size: u64 = if status == 0xF0 { RAW_EXCLUSIVE_KEY } else if status == 0xF1 { 2 } else if status >= 0xC0 { 1 } else { 2 }
     std.num.min(size, bytes.len)
 }
 

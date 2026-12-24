@@ -28,7 +28,7 @@ test "record tracks mount: a native audio session alone sees private track names
         rtm_tick(mut live, mut show, project, 0.25)
         let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), project)?
         provide { DaemonControlLayer(core, move live), freemix.api.TokenAuthenticator.Memory(tokens), RtmInner,
-            MonitorRoutes, http.Exchange.FromApp } {
+            RoomPictures.Off, MonitorRoutes, http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             for token in ["viewer", "web", "audio", "viewer"] {
                 let response = server.call(http.TestReq.get("/api/media/status").header("Authorization", "Bearer ${token}"))

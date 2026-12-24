@@ -303,7 +303,7 @@ pub fn CaptureSupervisor.update_selected(
     if s.closed {
         return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
     }
-    if s.phase is .Refused { 
+    if s.phase is .Refused {
         return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
     }
     if s.phase is .Stopped {

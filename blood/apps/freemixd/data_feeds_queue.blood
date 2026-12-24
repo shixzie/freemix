@@ -868,8 +868,7 @@ priv fn feed_client_config(launch: FeedLaunch) -> http.ClientFetchConfig {
 }
 
 /// One lane for each stream from `at` on, one for pictures, and the desk.
-priv fn feed_desk_lanes(launch: FeedLaunch, streams: Vec<freemix.data.StreamGrant>, at: u64) needs {
-    DataFeeds, freemix.data.ProviderStreams, freemix.data.ProviderSecrets, http.Client, http.HostLookup, std.tasks.Tasks,
+priv fn feed_desk_lanes(launch: FeedLaunch, streams: Vec<freemix.data.StreamGrant>, at: u64) needs { Vetting, DataFeeds, freemix.data.ProviderStreams, freemix.data.ProviderSecrets, http.Client, http.HostLookup, std.tasks.Tasks,
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
 } {
     scope {
@@ -887,8 +886,7 @@ priv fn feed_desk_lanes(launch: FeedLaunch, streams: Vec<freemix.data.StreamGran
 
 /// Owns the provider until [[DataFeeds.close]], and with it the connections
 /// that stay open and the pictures. Fork exactly one.
-pub fn feed_desk_worker(launch: FeedLaunch) needs {
-    DataFeeds, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+pub fn feed_desk_worker(launch: FeedLaunch) needs { Vetting, DataFeeds, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
 } {
     provide { http.DnsLookup, http.ClientFetch(feed_client_config(launch)), FeedSecrets(launch), freemix.data.ProviderStreams.Live } {
         feed_desk_lanes(launch, launch.grants.streams(), 0)

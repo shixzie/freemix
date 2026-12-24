@@ -1,0 +1,53 @@
+namespace freemix_browser
+
+// freemixd starts this program for one browser input, with one argument and
+// its settings in the environment. Nothing else runs it.
+
+pub const HELP: str = "freemix-browser shows one web page of a FreeMix show with Chromium, on Linux.\nIt is not a command: pass its absolute path to freemixd as --browser-helper FILE.\nChromium must be installed, and freemixd must not run as root."
+
+pub fn helper_asked(args: Vec<str>) -> bool { args.len() == 1 && args[0] == freemix.browser.BROWSER_WIRE_ARGUMENT }
+
+priv fn serve(sandbox: bool) -> u8
+    needs { freemix.browser.WebkitEngine, freemix.browser.ChromiumState, freemix.browser.WebkitNet, freemix.browser.WebkitHost,
+        std.sys.Random, std.sys.Stdio } {
+    let reason = freemix.browser.run_webkit_helper(freemix.browser.WebkitWays { holds: true, sandbox })
+    let ended = freemix.browser.ChromiumState.ended()
+    freemix.browser.ChromiumState.finish()
+    if reason == .Done { return 0 }
+    // Fixed words only: the page's address never leaves through here.
+    std.sys.Stdio.eprintln("freemix-browser: ${reason.token()}")
+    match ended { .Some(end) => end.exit_code(), .None => 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = []
+    for word in std.os.args() { args.push(word.clone()) }
+    if args == ["--version"].to_vec() {
+        return freemix.install.tell_version("freemix-browser", [("browser-wire", "${freemix.browser.BROWSER_WIRE_VERSION}")])
+    }
+    if !helper_asked(args) {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    if !(std.os.target() is .Linux) {
+        std.sys.Stdio.eprintln("freemix-browser: this helper is for Linux; on macOS use freemix-capture-node")
+        return 2
+    }
+    let plan = freemix.browser.chromium_plan { name => std.sys.Env.var(name) }
+    let .Some(ready) = plan else {
+        std.sys.Stdio.eprintln("freemix-browser: freemixd did not say where to work")
+        return 2
+    }
+    let .Some(engine) = find_engine(ready) else {
+        std.sys.Stdio.eprintln("freemix-browser: no Chromium found; name it with --browser-engine FILE")
+        return 25
+    }
+    let sandbox = ready.sandbox
+    provide { std.os.Libc, std.sys.ProcSys } {
+        provide { freemix.process.Processes.Posix } {
+            provide { ChromiumRig(ready, engine), HostPipes, PngPixels } {
+                provide { freemix.browser.ChromiumEngineLayer } { serve(sandbox) }
+            }
+        }
+    }
+}

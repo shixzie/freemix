@@ -1,0 +1,372 @@
+/// Two gateways on a scripted wire: what one sends reaches the other later, or never.
+namespace freemix.sip
+
+priv const TK_MEDIA: u16 = 4_000
+
+priv struct TkFlight { due_ms: u64, side: u64, arrival: SipArrival }
+
+priv struct TkWorld {
+    sides: Vec<SipSwitch>
+    air: Vec<TkFlight> = []
+    now: u64 = 1_000
+    delay_ms: u64 = 1
+    jitter_ms: u64 = 0
+    /// Of a hundred: sound lost, and signalling lost.
+    drop_sound: u64 = 0
+    drop_signal: u64 = 0
+    noise: u64 = 88_172_645_463_325_252
+    tcp: bool = false
+    /// Signalling datagrams, as text, in the order they were sent.
+    said: Vec<str> = []
+    heard: Vec<Vec<f32>>
+    /// The second side's sample clock is wrong by this many parts in a million.
+    drift_ppm: i64 = 0
+    owed: f64 = 0.0
+    tone: Vec<f32> = [440.0, 1_000.0]
+    phase: Vec<f32> = [0.0, 0.0]
+}
+
+priv fn tk_at(side: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x0a00_0001 + side.to_u32()), 5_060) }
+
+priv fn tk_config(side: u64) -> SipConfig {
+    SipConfig { user: if side == 0 { "studio" } else { "phone" }, at: tk_at(side), allow: [SipNet.V4 { base: 0x0a00_0000, bits: 8 }], codecs: [.Pcmu, .Pcma], media_port: TK_MEDIA, max_calls: 4 }
+}
+
+priv fn tk_world() -> TkWorld {
+    let sides: Vec<SipSwitch> = []
+    for side in 0..2u64 { sides.push(SipSwitch.new(SipSetup { agent: tk_config(side) }, [side.to_u8() + 7; 32][..])) }
+    TkWorld { sides: move sides, heard: [[], []] }
+}
+
+priv fn tk_chance(mut w: TkWorld, n: u64) -> u64 {
+    w.noise = w.noise ^ (w.noise << 13)
+    w.noise = w.noise ^ (w.noise >> 7)
+    w.noise = w.noise ^ (w.noise << 17)
+    w.noise % n
+}
+
+priv fn tk_post(mut w: TkWorld, side: u64, out: SipOut) {
+    let other = 1 - side
+    let due = w.now + w.delay_ms + if w.jitter_ms > 0 { tk_chance(mut w, w.jitter_ms + 1) } else { 0 }
+    match out {
+        .Signal { flow, bytes } => {
+            w.said.push(std.text.from_utf8_lossy(bytes.view_of()))
+            if flow.at != tk_at(other) || tk_chance(mut w, 100) < w.drop_signal { return }
+            w.air.push(TkFlight { due_ms: due, side: other, arrival: .Signal { flow: SipFlow { tcp: flow.tcp, at: tk_at(side) }, bytes: bytes.clone() } })
+        }
+        .Sound { place, rtcp, to, bytes } => {
+            if tk_chance(mut w, 100) < w.drop_sound || to.port() < TK_MEDIA { return }
+            let slot = (to.port() - TK_MEDIA).to_u64()
+            let from = tk_at(side).with_port(TK_MEDIA + place.to_u16() * 2 + if rtcp { 1u16 } else { 0u16 })
+            w.air.push(TkFlight { due_ms: due, side: other, arrival: .Sound { place: slot / 2, rtcp: slot % 2 == 1, from, bytes: bytes.clone() } })
+        }
+    }
+}
+
+priv fn tk_flush(mut w: TkWorld) { for side in 0..2u64 { for out in w.sides[side].take_outs() { tk_post(mut w, side, out.clone()) } } }
+
+priv fn tk_tone(mut w: TkWorld, side: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    for _ in 0..frames {
+        let v = std.f32.sin(w.phase[side]) * 0.25
+        w.phase[side] += 2.0 * std.f32.PI * w.tone[side] / 48_000.0
+        if w.phase[side] > 2.0 * std.f32.PI { w.phase[side] -= 2.0 * std.f32.PI }
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+/// Both sides for `ms`, in rounds of 10 ms, each saying its tone in every call it has.
+priv fn tk_run(mut w: TkWorld, ms: u64) {
+    for _ in 0..ms / 10 {
+        w.now += 10
+        let i: u64 = 0
+        while i < w.air.len() {
+            if w.air[i].due_ms > w.now { i += 1; continue }
+            let f = w.air.remove(i) catch { _ => break }
+            w.sides[f.side].receive(w.now, f.arrival)
+        }
+        for side in 0..2u64 {
+            let frames: u64 = 480
+            if side == 1 {
+                w.owed += 480.0 * (1.0 + w.drift_ppm.to_f64() / 1_000_000.0)
+                frames = w.owed.to_u64()
+                w.owed -= frames.to_f64()
+            }
+            let tone = tk_tone(mut w, side, frames)
+            for c in w.sides[side].status(0).calls {
+                w.sides[side].speak(c.call.id, tone.view_of())
+                for v in w.sides[side].hear(c.call.id, 480) { w.heard[side].push(v) }
+            }
+            w.sides[side].tick(w.now)
+        }
+        tk_flush(mut w)
+    }
+}
+
+priv fn tk_do(mut w: TkWorld, side: u64, command: SipCommand) -> u64 needs { std.test.Asserts } {
+    let got = try w.sides[side].run(w.now, command)
+    tk_flush(mut w)
+    let .Ok(id) = got else {
+        assert false
+        return 0
+    }
+    id
+}
+
+/// Side 1 calls side 0, which answers after 200 ms.
+priv fn tk_call(mut w: TkWorld) -> (u64, u64) needs { std.test.Asserts } {
+    let there = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1${if w.tcp { ";transport=tcp" } else { "" }}" })
+    tk_run(mut w, 200)
+    let calls = w.sides[0].status(0).calls
+    assert calls.len() == 1 && calls[0].call.state == .Ringing && calls[0].call.incoming
+    let here = calls[0].call.id
+    let _ = tk_do(mut w, 0, .Answer { id: here })
+    tk_run(mut w, 200)
+    (here, there)
+}
+
+priv fn tk_state(w: TkWorld, side: u64) -> Option<SipCallState> {
+    let calls = w.sides[side].status(0).calls
+    if calls.is_empty() { .None } else { .Some(calls[0].call.state) }
+}
+
+priv fn tk_has(w: TkWorld, side: u64, event: SipEvent) -> bool { w.sides[side].status(0).events.any { r => r.event == event } }
+
+/// The level of the tone near `hz`, that of everything, and the tone's pitch, over the last `ms`.
+priv fn tk_level(samples: Vec<f32>, ms: u64, hz: f32) -> (f32, f32, f32) {
+    let n = std.num.min(ms * 48, samples.len())
+    if n == 0 { return (0.0, 0.0, 0.0) }
+    let from = samples.len() - n
+    let power: f64 = 0.0
+    for i in 0..n { power += samples[from + i].to_f64() * samples[from + i].to_f64() }
+    let best: f64 = 0.0
+    let pitch = 0.0f32
+    for step in 0..17u64 {
+        // Half a percent to either side.
+        let f = hz.to_f64() * (1.0 + (step.to_f64() - 8.0) / 1_600.0)
+        let turn = 2.0 * std.f64.PI * f / 48_000.0
+        let c: f64 = 0.0
+        let s: f64 = 0.0
+        for i in 0..n {
+            let v = samples[from + i].to_f64()
+            c += v * std.f64.cos(turn * i.to_f64())
+            s += v * std.f64.sin(turn * i.to_f64())
+        }
+        let level = 2.0 * std.f64.sqrt(c * c + s * s) / n.to_f64()
+        if level > best {
+            best = level
+            pitch = f.to_f32()
+        }
+    }
+    (best.to_f32(), std.f64.sqrt(2.0 * power / n.to_f64()).to_f32(), pitch)
+}
+
+test "sip: a call is answered, both hear the other's tone at its level and pitch, and BYE ends it from either side" {
+    for ender in 0..2u64 {
+        let w = tk_world()
+        let (here, there) = tk_call(mut w)
+        assert tk_state(w, 0) == .Some(.Talking) && tk_state(w, 1) == .Some(.Talking)
+        tk_run(mut w, 2_000)
+        let (at0, all0, pitch0) = tk_level(w.heard[0], 200, 1_000.0)
+        let (at1, all1, pitch1) = tk_level(w.heard[1], 200, 440.0)
+        // 0.25 within 0.3 dB, and nothing else 30 dB below it.
+        assert at0 > 0.241 && at0 < 0.259 && at1 > 0.241 && at1 < 0.259
+        assert all0 < at0 * 1.01 && all1 < at1 * 1.01
+        assert pitch0 > 996.0 && pitch0 < 1_004.0 && pitch1 > 438.0 && pitch1 < 442.0
+        let _ = tk_do(mut w, ender, .HangUp { id: if ender == 0 { here } else { there } })
+        tk_run(mut w, 100)
+        assert tk_state(w, 0) is .None && tk_state(w, 1) is .None
+        assert tk_has(w, ender, .Ended { id: if ender == 0 { here } else { there }, why: .HungUp }) && tk_has(w, 1 - ender, .Ended { id: if ender == 0 { there } else { here }, why: .TheyHungUp })
+        tk_run(mut w, 40_000)
+        assert w.sides[0].status(0).remembered == 0 && w.sides[1].status(0).remembered == 0
+    }
+}
+
+test "sip: hold silences the caller but not the studio, and both come back" {
+    let w = tk_world()
+    let (here, _) = tk_call(mut w)
+    let _ = tk_do(mut w, 0, .Hold { id: here, on: true })
+    tk_run(mut w, 1_000)
+    let (_, silent, _) = tk_level(w.heard[0], 200, 1_000.0)
+    let (tone, _, _) = tk_level(w.heard[1], 200, 440.0)
+    assert silent == 0.0 && tone > 0.24
+    assert w.said.any { m => m.contains("a=sendonly") } && w.said.any { m => m.contains("a=recvonly") }
+    // No sound is expected on hold, so silence for longer than the limit is no loss.
+    tk_run(mut w, 40_000)
+    assert tk_state(w, 0) == .Some(.Talking)
+    let _ = tk_do(mut w, 0, .Hold { id: here, on: false })
+    tk_run(mut w, 1_500)
+    let (back, _, _) = tk_level(w.heard[0], 200, 1_000.0)
+    assert back > 0.24
+    // The other side's hold is told.
+    let _ = tk_do(mut w, 1, .Hold { id: w.sides[1].status(0).calls[0].call.id, on: true })
+    tk_run(mut w, 200)
+    assert w.sides[0].status(0).calls[0].call.their_hold && tk_has(w, 0, .TheirHold { id: here, on: true })
+}
+
+test "sip: a phone that holds in silence keeps its call, and is missed when it no longer answers" {
+    for ours in [false, true] {
+        let w = tk_world()
+        let (here, there) = tk_call(mut w)
+        let _ = tk_do(mut w, if ours { 0 } else { 1 }, .Hold { id: if ours { here } else { there }, on: true })
+        tk_run(mut w, 100)
+        w.drop_sound = 100
+        tk_run(mut w, 120_000)
+        assert tk_state(w, 0) == .Some(.Talking)
+        w.drop_signal = 100
+        tk_run(mut w, 100_000)
+        assert tk_state(w, 0) is .None && tk_has(w, 0, .Ended { id: here, why: .Lost })
+    }
+}
+
+test "sip: dialled digits arrive once each, also when packets are lost" {
+    let w = tk_world()
+    let (here, there) = tk_call(mut w)
+    w.drop_sound = 20
+    let _ = tk_do(mut w, 1, .Press { id: there, digits: "19*#0D" })
+    tk_run(mut w, 3_000)
+    let got = ""
+    for row in w.sides[0].status(0).events { if row.event is .Digit { id, digit } && id == here { got = "${got}${digit}" } }
+    assert got == "19*#0D"
+}
+
+test "sip: 5% loss with 30 ms of jitter leaves the tone, and what is lost is made up" {
+    let w = tk_world()
+    w.drop_sound = 5
+    w.jitter_ms = 30
+    let _ = tk_call(mut w)
+    tk_run(mut w, 20_000)
+    let (tone, all, _) = tk_level(w.heard[0], 200, 1_000.0)
+    assert tone > 0.2 && all < 0.3
+    let calls = w.sides[0].status(0).calls
+    let .Some(sound) = calls[0].sound else { assert false; return }
+    assert sound.lost > 20 && sound.play.concealed > 4_000 && sound.play.concealed < 20_000
+    // Late packets are rare once it waits long enough.
+    assert sound.play.late < 40 && sound.play.jumps <= 1
+}
+
+test "sip: a caller whose clock runs differently is followed for ten minutes" {
+    for ppm in [-300i64, 300] {
+        let w = tk_world()
+        w.drift_ppm = ppm
+        let _ = tk_call(mut w)
+        for _ in 0..60u64 {
+            tk_run(mut w, 10_000)
+            w.heard = [w.heard[0][w.heard[0].len() - 48_000..].to_vec(), []]
+        }
+        let (tone, _, _) = tk_level(w.heard[0], 100, 1_000.0)
+        assert tone > 0.23
+        let .Some(sound) = w.sides[0].status(0).calls[0].sound else { assert false; return }
+        assert sound.play.stalled < 16_000 && sound.play.jumps <= 1 && sound.play.late < 20
+    }
+}
+
+test "sip: signalling survives heavy loss in every part of a call" {
+    for seed in 1..30u64 {
+        let w = tk_world()
+        w.noise = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
+        w.drop_signal = 30
+        let there = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1" })
+        let waited: u64 = 0
+        while tk_state(w, 0) is .None && waited < 40 { tk_run(mut w, 500); waited += 1 }
+        assert w.sides[0].status(0).calls.len() == 1
+        let _ = tk_do(mut w, 0, .Answer { id: w.sides[0].status(0).calls[0].call.id })
+        waited = 0
+        while tk_state(w, 1) != .Some(.Talking) && waited < 60 { tk_run(mut w, 500); waited += 1 }
+        assert tk_state(w, 1) == .Some(.Talking)
+        let _ = tk_do(mut w, 1, .HangUp { id: there })
+        tk_run(mut w, 90_000)
+        assert tk_state(w, 0) is .None && tk_state(w, 1) is .None
+        assert w.sides[0].status(0).remembered == 0 && w.sides[1].status(0).remembered == 0
+    }
+}
+
+test "sip: a caller that vanishes is gone after the silence limit" {
+    let w = tk_world()
+    let (here, _) = tk_call(mut w)
+    w.drop_sound = 100
+    w.drop_signal = 100
+    tk_run(mut w, 29_000)
+    assert tk_state(w, 0) == .Some(.Talking)
+    tk_run(mut w, 2_000)
+    assert tk_state(w, 0) is .None && tk_has(w, 0, .Ended { id: here, why: .Lost })
+    tk_run(mut w, 70_000)
+    assert w.sides[0].status(0).remembered == 0
+}
+
+test "sip: over TCP nothing but the 200 is repeated, and every place says so" {
+    let w = tk_world()
+    w.tcp = true
+    let _ = tk_call(mut w)
+    tk_run(mut w, 1_000)
+    assert tk_state(w, 0) == .Some(.Talking)
+    assert w.said.all { m => !m.contains("SIP/2.0/UDP") }
+    assert w.said[0].contains("Via: SIP/2.0/TCP 10.0.0.2:5060;") && w.said[0].contains("Contact: <sip:phone@10.0.0.2:5060;transport=tcp>")
+    let quiet = tk_world()
+    quiet.tcp = true
+    quiet.drop_signal = 100
+    let _ = tk_do(mut quiet, 1, .Dial { target: "sip:studio@10.0.0.1;transport=tcp" })
+    tk_run(mut quiet, 31_000)
+    assert quiet.said.len() == 1
+    tk_run(mut quiet, 2_000)
+    assert tk_state(quiet, 1) is .None
+}
+
+test "sip: calls that ring are refused, cancelled, or given up, and there is a limit" {
+    let w = tk_world()
+    let there = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1" })
+    tk_run(mut w, 100)
+    let _ = tk_do(mut w, 1, .HangUp { id: there })
+    tk_run(mut w, 100)
+    assert tk_state(w, 0) is .None && tk_has(w, 0, .Ended { id: 1, why: .Cancelled })
+    let second = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1" })
+    tk_run(mut w, 100)
+    let _ = tk_do(mut w, 0, .HangUp { id: 2 })
+    tk_run(mut w, 100)
+    assert tk_has(w, 1, .Ended { id: second, why: .Failed { status: 603 } })
+    let third = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1" })
+    tk_run(mut w, 181_000)
+    assert tk_state(w, 0) is .None && tk_state(w, 1) is .None && (tk_has(w, 1, .Ended { id: third, why: .Failed { status: 480 } }) || tk_has(w, 1, .Ended { id: third, why: .NoAnswer }))
+    for _ in 0..4u64 { let _ = tk_do(mut w, 1, .Dial { target: "sip:studio@10.0.0.1" }) }
+    assert (try w.sides[1].run(w.now, .Dial { target: "sip:studio@10.0.0.1" })) == .Err(SipRefusal.Busy)
+    for bad in ["studio", "sip:10.0.0.1", "sip:a@192.0.2.1", "sip:a@name.example", "sip:a b@10.0.0.1", "", "sip:a@0.0.0.0"] {
+        assert (try w.sides[1].run(w.now, .Dial { target: bad.clone() })).is_err()
+    }
+}
+
+/// The wire of `SipDesk.Live` in a test: what was sent, and what comes next.
+priv service TkScript {
+    fn put(arrival: SipArrival)
+    fn sent() -> u64
+}
+
+priv layer TkWire(): SipWire, TkScript {
+    let waiting: std.sync.Mutex<Vec<SipArrival>> = std.sync.Mutex.new([])
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn poll() -> Vec<SipArrival> { waiting.with { mut w => std.mem.replace(mut w, []) } }
+    fn send(_out: SipOut) { let _ = count.fetch_add(1, .AcqRel) }
+    fn close() {}
+    fn put(arrival: SipArrival) { waiting.with { mut w => w.push(arrival.clone()) } }
+    fn sent() -> u64 { count.load(.Acquire) }
+}
+
+test "sip: the service answers a scripted call by the simulated clock, and the default one refuses" {
+    provide { SipDesk.Off } { assert !SipDesk.status(0).on && (try SipDesk.run(.Dial { target: "1" })) == .Err(SipRefusal.Off) && SipDesk.hear(1, 480).is_empty() }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, TkWire() } {
+        provide { SipDesk.Live(SipSetup { agent: tk_config(0) }, Vec.filled(32, 9u8)) } {
+            TkScript.put(.Signal { flow: SipFlow { tcp: false, at: tk_at(1) }, bytes: sip_raw(sq_invite(1, "one", SQ_SDP)) })
+            SipDesk.step()
+            let calls = SipDesk.status(0).calls
+            assert calls.len() == 1 && calls[0].call.state == .Ringing && TkScript.sent() == 1
+            assert (try SipDesk.run(.Answer { id: calls[0].call.id })) == .Ok(calls[0].call.id) && TkScript.sent() == 2
+            std.sim.ClockCtrl.advance(500_000_000)
+            SipDesk.step()
+            // The 200 again, sound that was due, and its report.
+            assert TkScript.sent() > 3 && SipDesk.hear(calls[0].call.id, 480).len() == 480
+            SipDesk.close()
+            assert SipDesk.status(0).calls.is_empty()
+        }
+    }
+}

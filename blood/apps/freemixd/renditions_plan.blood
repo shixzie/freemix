@@ -95,7 +95,7 @@ priv fn reserve_renditions(mut reserved: IsoReserved, desk: RenditionDesk) {
 /// the ladders, and opens nothing.
 priv fn prepare_renditions(
     live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
-    config: freemix.daemon_arguments.DaemonConfig, launch: RenditionLaunch, cwd: str,
+    config: freemix.daemon_arguments.DaemonConfig, launch: RenditionLaunch, cwd: str, strict: bool = false,
 ) -> RenditionDesk needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
     if launch.grants.is_empty() { return RenditionDesk {} }
     let dirs: Vec<str> = []
@@ -122,9 +122,10 @@ priv fn prepare_renditions(
         for i in 0..plan.ladder.rungs.len() {
             caps.require_spec(plan.ladder.spec(i)) catch { error => fail rendition_error(plan.target, iso_sink_token(error)) }
         }
-        check_new_path(plan.ladder.dir, mut seen, plan.target)?
+        check_place(plan.ladder.dir, mut seen, plan.target, strict)?
+        let place = hls_place(plan.ladder.dir, strict)
         arm_renditions(mut show, p, plan.target)
-        desk.runs.push(RenditionRun { plan: move plan })
+        desk.runs.push(RenditionRun { plan: move plan, place })
     }
     move desk
 }

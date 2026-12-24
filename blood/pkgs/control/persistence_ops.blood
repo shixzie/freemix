@@ -225,6 +225,13 @@ priv fn failed_append(mut core: ControlCore, error: freemix.persistence.Persiste
     if error is .Io { .. } { core.uncertain_checkpoint = .Some(core.project_sha256.clone()) }
 }
 
+priv fn authority_error_words(error: freemix.ingress.AuthorityError) -> str {
+    match error {
+        .Unavailable { detail } | .OutcomeUnknown { detail } | .Internal { detail } => detail.clone(),
+        _ => "the project could not be read again",
+    }
+}
+
 /// A save may fail after the atomic manifest rename, including during
 /// journal compaction. Resolve which base won before accepting another edit.
 /// Keep the live show, in-flight work and retry table intact.
@@ -250,6 +257,7 @@ priv fn confirm_checkpoint(mut core: ControlCore, root: str)
     core.project_template = move disk.project
     core.project_sha256 = move digest
     core.uncertain_checkpoint = .None
+    core.uncertain_key = .None
 }
 
 /// Persists the current show state into the bundle: `checkpoint` (manifest +

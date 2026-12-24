@@ -233,8 +233,10 @@ priv fn find_recordings(mut s: ReplayStore, mut observed: Vec<freemix.replay.Obs
 /// the file is new unless it is known by its identity.
 pub fn ReplayStore.capture_recorded(mut s: ReplayStore, files: Vec<freemix.replay.RecordingRef>, event: freemix.replay.ReplayEvent)
     needs { std.sys.Fs } fails { ReplayIoError } {
-    let state = s.state.clone()
+    let catalog = s.state.catalog.clone()
+    let recordings = s.state.recordings.clone()
     let next = s.next_segment
+    let used: Vec<freemix.replay.RecordingRef> = []
     let done = try {
         for r in files {
             let entry = r.clone()
@@ -242,7 +244,8 @@ pub fn ReplayStore.capture_recorded(mut s: ReplayStore, files: Vec<freemix.repla
                 if !old.is_file(r.path, r.volume, r.file, r.file_high) || old.session != r.session { continue }
                 entry.segment = old.segment
                 // A newer look at a file never takes anything back.
-                if old.end > entry.end {
+                // A direct recording moves when somebody corrects its delay; then its end is another one too.
+                if old.start == entry.start && old.skip == entry.skip && old.end > entry.end {
                     entry.end = old.end
                     entry.gaps = old.gaps.clone()
                 }
@@ -255,32 +258,29 @@ pub fn ReplayStore.capture_recorded(mut s: ReplayStore, files: Vec<freemix.repla
                 s.next_segment += 1
             }
             freemix.replay.ReplayState.put_recording(mut s.state, entry)?
+            used.push(entry)
         }
-        // The timeline describes what events show, so the event has to be there first.
-        s.state.events.events.push(event.clone())
-        let described = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
-        let _ = s.state.events.events.try_pop()
-        if described is .Err(e) { fail e }
+        s.describe_recordings()
         let _ = freemix.replay.EventDatabase.capture_event(mut s.state.events, event, mut s.state.catalog, s.timeline)?
     }
     if done is .Err(error) {
-        s.state = move state
+        s.state.catalog = move catalog
+        s.state.recordings = move recordings
         s.next_segment = next
-        let _ = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
+        s.describe_recordings()
         fail ReplayIoError.Replay { error }
     }
-    s.save()?
+    freemix.replay.ReplayState.note_captured(mut s.state, event, used)
+    s.save_library()?
 }
 
-/// Lists again what events show of recordings, after events came back.
-pub fn ReplayStore.describe_recordings(mut s: ReplayStore) {
-    let _ = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
-}
+/// Lets decks and exports find the frames of the recordings that are entered now.
+pub fn ReplayStore.describe_recordings(mut s: ReplayStore) { freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline) }
 
 /// Forgets recordings that no event or export needs any more. Their files stay where they are.
 pub fn ReplayStore.release_recordings(mut s: ReplayStore) {
     if freemix.replay.ReplayState.release_recordings(mut s.state) == 0 { return }
-    let _ = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
+    s.describe_recordings()
     let kept: Vec<u64> = s.state.recordings.map { r => r.segment.value }
     s.decoded.frames.retain { f => kept.contains(f.segment.value) }
     s.decoded.bytes = 0

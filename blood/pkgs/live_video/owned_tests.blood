@@ -113,9 +113,9 @@ test "owned video: grades in place equal the copying grades and share their comp
         grades.set_input(id.value, grade, 0)
         grades.set_layer(scene.value, layer.value, grade, 0)
         let cache = Cache.new()
-        let program = program_graded(mut cache, show, source.clone())?
-        let input = grade_source(mut cache, show, id, source.clone())?
-        let own = graded_layer(mut cache, show, scene, layer, source.clone())?
+        let program = provide { Bands.Inline } { program_graded(mut cache, show, source.clone())? }
+        let input = provide { Bands.Inline } { grade_source(mut cache, show, id, source.clone())? }
+        let own = provide { Bands.Inline } { graded_layer(mut cache, show, scene, layer, source.clone())? }
         let compiled: u64 = if grade.is_identity() { 0 } else { 3 }
         assert cache.grades.compiles == compiled && cache.grades.reuses == 0
         assert program == freemix.render.grade_program_frame(mut cache.grades, grades, source)?

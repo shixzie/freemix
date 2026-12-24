@@ -80,7 +80,7 @@ def left_behind(when):
 def refused(name, path, wanted, limit, extra=()):
     """The daemon must not start, must say why without the path, and must leave the project and the machine clean."""
     bundle = "%s/refused-%s.freemix" % (RUN, name); began = time.monotonic()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}; env.update({"FREEMIX_%s_TOKEN" % r.upper(): k for r, k in p.keys.items()}); env.update(TMP, HOME=RUN + "/home"); env.update(extra)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}; env.update({"FREEMIX_%s_TOKEN" % r.upper(): k for r, k in p.keys.items() if r != "admin"}); env.update(TMP, HOME=RUN + "/home"); env.update(extra)
     port = data_daemon.free_ports(1)[0]
     try: r = subprocess.run([BIN + "/freemixd", "serve", bundle, "--native-media", "--port", str(port), "--presentation", "40=" + path], capture_output=True, text=True, env=env, timeout=limit)
     except subprocess.TimeoutExpired: fail("%s: no answer in %d s" % (name, limit))
@@ -122,7 +122,7 @@ def show():
         first = first or bundle
 
     # ---- on air: notes, turning, a changed file
-    deck = RUN + "/air.pptx"; shutil.copy(made[40], deck); bundle = RUN + "/air.freemix"; film = RUN + "/air.mp4"
+    deck = RUN + "/air.pptx"; shutil.copy(made[40], deck); bundle = RUN + "/air.freemix"; film = RUN + "/air.mp4"; data_daemon.new_show(bundle)
     d = data_daemon.Daemon(p, bundle, "--presentation", "40=" + deck, "--record-program", film, "--record-on-start", extra=TMP, wait=90)
     marks = []
     d.cut(1); time.sleep(1); marks.append((d.cut(40), refs[40][0], "page 1")); time.sleep(1.2)
@@ -135,9 +135,9 @@ def show():
         if k: marks.append((time.monotonic(), refs[40][k], "page %d" % (k + 1))); time.sleep(1.2)
     if page(d, 40, "2")["title"] != decks.SLIDES[1][0] or page(d, 40, "2")["on_air"] != 5: d.bad("reading page 2 while page 5 is on air")
     if d.cli("remote", "127.0.0.1:%d" % d.control, "page", "40", "show", key="viewer", ok=False).strip(): d.bad("a viewer reads the notes")
-    got = d.agent("pages.get", {"input": "40", "page": 3}) if os.environ.get("FM_AGENT_PAGES", "1") == "1" else None
-    if got and (got.get("title"), got.get("next")) != (decks.SLIDES[2][0], decks.SLIDES[3][0]): d.bad("the agent reads %r" % got)
-    passed("notes: titles and presenter notes, Arabic ones too, follow the page on air in the CLI%s, and a viewer gets none" % (" and for an agent" if got else ""))
+    got = d.agent("pages.get", {"input": "40", "page": 3})
+    if (got.get("title"), got.get("next")) != (decks.SLIDES[2][0], decks.SLIDES[3][0]): d.bad("the agent reads %r" % got)
+    passed("notes: titles and presenter notes, Arabic ones too, follow the page on air in the CLI and for an agent, and a viewer gets none")
     d.feed("page", "40", "2", key="operator"); time.sleep(0.8)
 
     began = time.monotonic(); shutil.copy(RUN + "/new.pptx", deck + "~"); os.replace(deck + "~", deck); before = began + 0.2; end = began + 60; seen = {x for x in saved(bundle, 40)}
@@ -177,16 +177,19 @@ def show():
     say.append(("no PDF tool", *refused("tool", made[43], "poppler", 30, {"FREEMIX_PDFTOPPM": "/nowhere", "FREEMIX_MUTOOL": "/nowhere"})))
     for what, why, took in say: passed("refused in %.1f s: %s: %s" % (took, what, why))
     decks.make_linked(RUN + "/linked.pptx", "http://127.0.0.1:%d" % web.server_port); hits = Web.hits
-    d = data_daemon.Daemon(p, RUN + "/hostile.freemix", "--presentation", "40=%s/linked.pptx" % RUN, "--presentation", "41=%s/macro.odp" % RUN, extra=TMP, wait=120); d.stop(); left_behind("the hostile decks")
+    Image.new("RGB", (64, 48), (255, 0, 0)).save(RUN + "/spy.png"); decks.make_linked(RUN + "/local.pptx", "file://" + RUN)
+    d = data_daemon.Daemon(p, RUN + "/hostile.freemix", "--presentation", "40=%s/linked.pptx" % RUN, "--presentation", "41=%s/macro.odp" % RUN, "--presentation", "42=%s/local.pptx" % RUN, extra=TMP, wait=120); d.stop(); left_behind("the hostile decks")
+    seen = gray(saved(RUN + "/hostile.freemix", 42)[0]); red = float(((seen[:, :, 0] > 200) & (seen[:, :, 1] < 60)).mean())
+    if red > 0.001: fail("a picture linked from the server's own disk is on the slide (%.1f%% of it)" % (100 * red))
     if Web.hits != hits: fail("a linked picture was fetched")
     if os.path.exists(RUN + "/pwned"): fail("a macro ran")
-    passed("a deck with a picture linked from the web is drawn without a single request, and one with a macro on opening is drawn without running it (the same file runs it in an office that allows macros)")
+    passed("a deck with a picture linked from the web is drawn without a single request, one linked from the server's own disk stays empty, and one with a macro on opening is drawn without running it (opened in a window by an office that allows macros, the same file runs it)")
 
 
 def look(film, marks, before, taken, old, new):
     """The recording at each mark, and every frame of the change: it shows the old page or the new one, never anything else."""
     w, h = 480, 270
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", film, "-vf", "fps=20,scale=%d:%d:flags=area" % (w, h), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", film, "-vf", "fps=20,scale=%d:%d:flags=area+accurate_rnd+full_chroma_int" % (w, h), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
     frames = numpy.frombuffer(raw, dtype=numpy.uint8).reshape(-1, h, w, 3).astype(numpy.int16)
     ref = {x: gray(x, w, h) for x in {m[1] for m in marks} | {old, new}}
     start = next((i for i in range(len(frames)) if differ(frames[i], ref[marks[0][1]])[0] < 4), None)
@@ -197,12 +200,14 @@ def look(film, marks, before, taken, old, new):
         k = index(at) + 14
         if k >= len(frames): fail("the recording ends before %s" % what)
         mean, _ = differ(frames[k], ref[name]); worst = max(worst, mean)
-        if mean > 4: fail("%s on Program is off by %.2f of 255" % (what, mean))
+        if mean > 3: fail("%s on Program is off by %.2f of 255" % (what, mean))
+        side = float(numpy.abs(frames[k][:, [0, -1]] - ref[name][:, [0, -1]]).mean())
+        if side > 12: fail("%s has a line at the side of Program (%.1f of 255)" % (what, side))
     span = [(differ(f, ref[old])[0], differ(f, ref[new])[0]) for f in frames[index(before):index(taken)]]
     odd = max(min(a, b) for a, b in span); turned = next((i for i, (a, b) in enumerate(span) if b < a), None)
     apart = differ(ref[old], ref[new])[0]
     if turned is None or any(b > a for a, b in span[turned:]): fail("the changed page did not come, or went away again")
-    if odd > max(4, apart * 0.75): fail("a frame during the change shows something else (%.2f)" % odd)
+    if odd > apart / 2: fail("a frame during the change shows something else (%.2f)" % odd)
     passed("Program in FFmpeg's recording: %d moments match LibreOffice's export (worst mean difference %.2f of 255)" % (len(marks), worst))
     passed("a changed file replaces the deck on air %.1f s after it was saved, on the same page: each of %d frames shows the old or the new slide (at most %.2f off; the two differ by %.2f)" % (turned / 20 + 0.2, len(span), odd, apart))
 

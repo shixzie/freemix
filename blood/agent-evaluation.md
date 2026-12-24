@@ -26,6 +26,21 @@ To run the tests, from `blood/`:
 blood test --engine vm --db "$TMPDIR/blood-db-agent-eval" apps/freemix-cli -k "agent evaluation:"
 ```
 
+### With a real daemon
+
+`tools/e2e/agent_evaluation.sh` puts the same ten programs to a real `freemixd --sim` over TCP. It first adds
+a title, `Name strap`, and the list of three cues, then works out each expected answer from single `agent call`
+reads. That show differs from the test show, so six answers do too:
+
+| Question | Answer there | Why |
+| --- | --- | --- |
+| 4 | the program stops with `code_stopped` | ISO lanes need `--native-media`, so `iso.lanes` is empty |
+| 5 | `4` | the title has a strip too |
+| 7 | `["Camera 3","Camera 4","Name strap"]` | the title is free |
+| 8 | `"2"` | two edits prepared the show |
+| 9 | `[]` | no data feeds were granted at launch |
+| 10 | `["Name strap",0]` | the title is the last input |
+
 ## Questions
 
 ### 1. The next cut
@@ -89,6 +104,7 @@ The ISO desk knows only the input ID; the name and tally come from the input.
 ```js
 const iso = await fm.iso.status({});
 const lane = iso.lanes[0];
+if (!lane) throw new Error('no input has an ISO lane');
 const input = await fm.inputs.get({ input: lane.input });
 return [input.name, input.live ? 'program' : input.preview ? 'preview' : 'idle', lane.state];
 ```
@@ -206,9 +222,9 @@ Answer: `["Camera 4",0]` (3 calls)
 
 ## Limits
 
-- The daemon is a model for tests. It uses the real wire codec, show state and most desk projections, but its
+- In the tests, the daemon is a model. It uses the real wire codec, show state and most desk projections, but its
   ISO lane and feed source are fixed test rows.
 - The show has no clocks, scripts, streams, feed mappings or overlays on air, so some checks pass over
   empty lists.
-- Graphics and replay methods are not covered, because this daemon does not answer them.
+- Graphics and replay methods are not covered, because the model daemon does not answer them.
 - The tests check the programs and answers. They do not score a language model.

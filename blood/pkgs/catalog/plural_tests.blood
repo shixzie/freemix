@@ -24,6 +24,21 @@ test "catalogs: a counting message uses all six Arabic forms and both of Spanish
     }
 }
 
+test "catalogs: a counting message may hold other values, and the count decides" {
+    let source = "fn f(n: u64, one: str, many: str, uno: str, varios: str) {}\nfn g() { f(3, \"$${p.size} wide, {n} cat\", \"$${p.size} wide, {n} cats\", \"$${p.size} de ancho, {n} gato\", \"$${p.size} de ancho, {n} gatos\") }\n"
+    let found = scan_catalog("studio", [("a.blood", source)])
+    assert found.len() == 1 && found[0].en == "{size} wide, {n} cat" && found[0].varios == "{size} de ancho, {n} gatos"
+    let entries = catalog_entries(found.view_of())
+    let text = write_po(catalog_file(entries.view_of(), "es"))
+    let (count, problems) = check_catalog("es.po", "es", text, entries.view_of())
+    assert count == 1 && problems.is_empty()
+    let (loaded, bad) = catalog_from_po("es.po", "es", text)
+    assert bad.is_empty()
+    let .Some(file) = loaded else { return }
+    let speech = catalog_speech(file, "studio")
+    assert speech.say("8 wide, 1 cat") == "8 de ancho, 1 gato" && speech.say("1 wide, 8 cats") == "1 de ancho, 8 gatos"
+}
+
 test "catalogs: too few forms, a missing form and a new value are refused" {
     let head = "${ARABIC_FORMS}\nmsgctxt \"${catalog_id("web", "{n} input")}\"\nmsgid \"{n} input\"\nmsgid_plural \"{n} inputs\"\n"
     for (forms, why) in [(["a", "b"].to_vec(), "6 plural forms"), (["a", "", "c", "d", "e", "f"].to_vec(), "missing"), (["{x}", "b", "c", "d", "e", "f"].to_vec(), "values differ")] {

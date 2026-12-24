@@ -41,7 +41,7 @@ test "operator guidance: every list of page fields names real entries" {
     let fields = guide_fields()
     let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
         GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(), GUIDE_CLIP_FIELDS.to_vec(),
-        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec(), GUIDE_BROWSER_FIELDS.to_vec(), GUIDE_SCRIPTS_FIELDS.to_vec(), GUIDE_SURFACE_FIELDS.to_vec(), GUIDE_STATION_FIELDS.to_vec(), GUIDE_FEED_FIELDS.to_vec(), GUIDE_RELAY_FIELDS.to_vec(), CHANNEL_PATCH_FIELDS.to_vec(),
+        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec(), GUIDE_BROWSER_FIELDS.to_vec(), GUIDE_SCRIPTS_FIELDS.to_vec(), GUIDE_INTERCOM_FIELDS.to_vec(), GUIDE_KEYS_FIELDS.to_vec(), GUIDE_SURFACE_FIELDS.to_vec(), GUIDE_STATION_FIELDS.to_vec(), GUIDE_FEED_FIELDS.to_vec(), GUIDE_RELAY_FIELDS.to_vec(), CHANNEL_PATCH_FIELDS.to_vec(),
         GUIDE_MIC_FIELDS.to_vec(), GUIDE_SCORE_FIELDS.to_vec(), GUIDE_SCORE_CELLS.to_vec(), SETTINGS_GUIDE_FIELDS.to_vec(), guide_author_field_ids()]
     let used: Vec<str> = ["mix.target", "layer.scene", "layer.section", "matte.x", "matte.y", "matte.feather", "title.filter", "title.channel", "title.field",
         "audio.bank", "audio.section", "cue.list", "cue.input", "cue.wait"]
@@ -301,7 +301,7 @@ test "operator guidance: every button with words has a Spanish title" {
         "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "anim.wider", "anim.closer", "anim.previous", "anim.next",
         "anim.back", "anim.ahead", "quad.angle", "devices.row", "guide.language", "guide.here", "guide.next", "guide.back", "clip.save", "clip.keep"].to_vec()
     let self_titled = ["guest.", "virtual.", "plugin.", "patch.", "clock.", "mic.", "scoreboard.", "settings.",
-        "grade.", "dsp.", "trigger.", "overlay.", "highlights.", "author.", "medialist.", "template.", "browser.", "surface.", "feeds.", "nodes.", "station.", "scripts."]
+        "grade.", "dsp.", "trigger.", "overlay.", "highlights.", "author.", "medialist.", "template.", "browser.", "surface.", "feeds.", "nodes.", "station.", "scripts.", "console-keys.", "intercom."]
     for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || (self_titled.any { page => e.id.starts_with(page) }))) }
 }
 

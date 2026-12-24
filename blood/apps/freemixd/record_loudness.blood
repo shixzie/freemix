@@ -1,0 +1,45 @@
+namespace freemixd_main
+
+// EBU R128 loudness of what each recorder wrote in its current take (AU-010).
+// It is that of the output's stereo mix, also when the file has other tracks.
+
+/// `None` until there was enough sound above the gate.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordingLoudness {
+    pub integrated_lufs: Option<f64>
+    pub range_lu: Option<f64>
+    pub max_true_peak_dbtp: Option<f64>
+}
+
+/// The integrated value goes over the whole take, so it is not made anew for every tick.
+priv const RECORD_LOUDNESS_HOPS: u64 = 10
+
+priv struct RecordMeter { meter: freemix.audio.LoudnessMeter, read_at: u64 = 0 }
+
+/// `block` was accepted by the recorder. 48 kHz stereo.
+priv fn record_loudness(mut d: Destination, block: [f32]) {
+    if d.loudness.is_none() {
+        let made: Option<freemix.audio.LoudnessMeter> = try freemix.audio.LoudnessMeter.new(48_000, .Stereo, 2)
+        let .Some(meter) = made else { return }
+        d.loudness = .Some(RecordMeter { meter })
+    }
+    let .Some(m) = d.loudness.take() else { return }
+    let _ = try m.meter.push_interleaved(block, 2, 48_000)
+    let due = m.meter.measured_hops >= m.read_at + RECORD_LOUDNESS_HOPS
+    d.loudness = .Some(move m)
+    if due { read_record_loudness(mut d) }
+}
+
+/// Also at the end of a file, for its last second.
+priv fn read_record_loudness(mut d: Destination) {
+    let .Some(m) = d.loudness.take() else { return }
+    let now = m.meter.reading()
+    m.read_at = now.measured_hops
+    d.status.loudness = .Some(RecordingLoudness { integrated_lufs: now.integrated_lufs, range_lu: now.lra_lu, max_true_peak_dbtp: now.max_true_peak_dbtp })
+    d.loudness = .Some(move m)
+}
+
+priv fn new_record_take(mut d: Destination) {
+    d.loudness = .None
+    d.status.loudness = .None
+}

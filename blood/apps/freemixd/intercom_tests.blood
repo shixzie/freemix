@@ -122,3 +122,63 @@ test "intercom: a listen-only page gets every packet once, and none of a channel
     let _ = guest_render(mut live, mut mixer, show, project, [])?
     assert intercom_packet(live.intercom.feeds, 3, 1).is_none()
 }
+
+test "intercom: the route of the listen-only page needs a sign-in, lists only marked channels and sends each packet once" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let project = default_demo_project()?
+        let private = icd_channel(.None)
+        private.number = 4
+        private.page = false
+        project.intercom = [icd_channel(.None), private]
+        let options = daemon_options("intercom.freemix")?
+        let core = freemix.control.ControlCore.from_project(control_config_for(options, project), project)?
+        provide {
+            freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+            DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+            StaticTokens(options.keys), PublicTokens,
+            freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        } {
+            provide { RoomPictures.Off, MonitorRoutes } { provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                for path in [INTERCOM_PATH.clone(), "${INTERCOM_PATH}?channel=3"] {
+                    assert server.get(path).status == 401
+                    assert server.call(http.TestReq.get(path).header("Authorization", "Bearer bad")).status == 401
+                }
+                for i in 1..=30u64 { let _ = DaemonMaintenance.tick(i, i * 33) }
+                let list = server.call(monitor_request(INTERCOM_PATH)).json<IntercomPageList>()?
+                assert list.channels == [IntercomPageRow { channel: 3, name: "Cameras" }] && list.packet == TALK_PACKET && list.kept == INTERCOM_KEEP
+                for bad in ["channel=0", "channel=9", "channel=x", "channel=3&after=x"] {
+                    assert server.call(monitor_request("${INTERCOM_PATH}?${bad}")).status == 400
+                }
+                for closed in ["4", "1"] { assert server.call(monitor_request("${INTERCOM_PATH}?channel=${closed}")).status == 404 }
+                let first = server.call(monitor_request("${INTERCOM_PATH}?channel=3"))
+                assert first.status == 200 && first.body.len() == INTERCOM_RECORD && first.header("Cache-Control") == .Some("private, no-store")
+                let serial = std.bytes.load_u64_le(first.body.view_of(), 0)
+                let named = "${serial}"
+                assert (first.header("X-FreeMix-Serial") ?? "") == named
+                // Nothing new, then three packets late, then far too late.
+                assert server.call(monitor_request("${INTERCOM_PATH}?channel=3&after=${serial}")).status == 204
+                let late = server.call(monitor_request("${INTERCOM_PATH}?channel=3&after=${serial - 3}"))
+                assert late.body.len() == 3 * INTERCOM_RECORD
+                for i in 0..3u64 { assert std.bytes.load_u64_le(late.body.view_of(), i * INTERCOM_RECORD) == serial - 2 + i }
+                assert std.bytes.load_u64_le(late.body.view_of(), INTERCOM_RECORD + 8) == std.bytes.load_u64_le(late.body.view_of(), 8) + TALK_PACKET
+                assert server.call(monitor_request("${INTERCOM_PATH}?channel=3&after=1")).body.len() == INTERCOM_KEEP * INTERCOM_RECORD
+                // A number from before the server restarted does not end in silence.
+                assert server.call(monitor_request("${INTERCOM_PATH}?channel=3&after=${serial + 500}")).body.len() == INTERCOM_RECORD
+            } }
+        }
+    }
+}
+
+test "intercom: a page gets the sound as mono samples, both sides added at half" {
+    let feeds = IntercomFeeds { rows: [IntercomFeed { channel: 3 }] }
+    let block: Vec<f32> = []
+    for _ in 0..TALK_PACKET { block.push(0.5); block.push(-0.25) }
+    for row in mut feeds.rows { push_intercom(mut row, block, 960) }
+    let .Some(got) = intercom_window(feeds, 3, 0) else { assert false; return }
+    assert got.serial == 1 && got.body.len() == INTERCOM_RECORD && std.bytes.load_u64_le(got.body.view_of(), 8) == 960
+    assert std.bytes.load_u16_le(got.body.view_of(), 16) == 4095 || std.bytes.load_u16_le(got.body.view_of(), 16) == 4096
+    for row in mut feeds.rows { push_intercom(mut row, block.map { v => 0.0 - v }, 1920) }
+    let .Some(low) = intercom_window(feeds, 3, 1) else { assert false; return }
+    assert std.bytes.load_u16_le(low.body.view_of(), 16) >= 61_440
+}

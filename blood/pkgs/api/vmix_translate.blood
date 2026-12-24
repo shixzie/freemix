@@ -256,7 +256,6 @@ fn vmix_translate(function: str, parameters: Vec<VmixParameter>) -> VmixTranslat
     let .Some(row) = vmix_function(function) else { fail VmixParseError.UnknownFunction { function: function.clone() } }
     match row.support {
         .Mapped(op) => .Call(VmixCall { function: function.clone(), op, parameters: parameters.clone() }),
-        .NotMapped(gap) => .Unsupported(VmixUnsupportedReport { function: function.clone(), reason: gap.reason() }),
         .NoEquivalent(why) => .Unsupported(VmixUnsupportedReport { function: function.clone(), reason: why.reason() }),
     }
 }

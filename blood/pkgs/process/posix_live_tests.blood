@@ -180,6 +180,21 @@ test "posix live: floods on stdout and stderr pass a small reader without deadlo
     } }
 }
 
+test "posix live: with a wide pipe a child sends a picture ahead that nobody reads yet" {
+    if !std.os.linux() { return }
+    provide { LiveRig } { provide { Processes.Posix } {
+        for wide in [false, true] {
+            let spec = live_sh("head -c 900000 /dev/zero; echo sent >&2", [])
+            spec.stdout_bytes = if wide { 1_048_576 } else { 0 }
+            let id = Processes.start(spec)?
+            let since = std.sys.Clock.now()
+            while live_ms(since) < (if wide { 5_000 } else { 300 }) && Processes.poll_once(id)?.stderr_bytes == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            assert (Processes.poll_once(id)?.stderr_bytes == 5) == wide
+            assert live_text(id)?.len() == 900_000 && finish(id)? == .Some(.Code { code: 0 })
+        }
+    } }
+}
+
 test "posix live: the kept stderr never grows past twice its limit" {
     let c = Child { id: 1, pid: 0, has_stdin: false, has_stdout: false, extra_kind: .Off, limit: 1000 }
     let piece: [u8; 700] = [7u8; 700]
@@ -333,7 +348,8 @@ test "posix live: failed and finished spawns leak no descriptor and no zombie" {
         for round in 0..60 {
             for spec in bad {
                 let code: i32 = try { let _ = Processes.start(spec)?; 0 } catch {
-                    ProcError.SpawnFailed { program, code } if program == spec.program => code,
+                    // A program of FreeMix is looked for beside this one only.
+                    ProcError.SpawnFailed { program, code } if program == spec.program || (program.starts_with("/") && program.ends_with("/freemix-no-such-program")) => code,
                     _ => -1,
                 }
                 if round == 0 { codes.push(code) }

@@ -151,7 +151,11 @@ pub fn CompiledClip.output_end(clip: CompiledClip) -> u64 {
     clip.output_start + clip.frame_count
 }
 
-/// Exact synchronized source time for a clip-local output frame.
+/// Marks, trims and frame times are whole nanoseconds, each rounded down. Sums of them can lie this far
+/// before the frame that is meant, which would show the frame before it, or make a clip a frame too long.
+pub const FRAME_ROUNDING_NS: u64 = 4
+
+/// Synchronized source time for a clip-local output frame, just inside the frame it shows.
 pub fn CompiledClip.source_time(
     clip: CompiledClip,
     local_frame: u64,
@@ -181,10 +185,10 @@ pub fn CompiledClip.source_time(
     }
     if clip.reverse {
         let last = clip.source.end_ns - 1i64
-        let candidate = saturating_sub_i64(last, offset)
+        let candidate = saturating_sub_i64(last, saturating_add_i64(offset, FRAME_ROUNDING_NS.to_i64()))
         max_i64(clip.source.start_ns, candidate)
     } else {
-        let candidate = saturating_add_i64(clip.source.start_ns, offset)
+        let candidate = saturating_add_i64(clip.source.start_ns, saturating_add_i64(offset, FRAME_ROUNDING_NS.to_i64()))
         min_i64(clip.source.end_ns - 1i64, candidate)
     }
 }
@@ -577,7 +581,7 @@ priv fn reel_output_frames(
     speed: ReelSpeed,
 ) -> Option<u64> {
     let numerator = wide128_mul_u64(
-        match wide128_mul_u64(wide128_from_u64(duration_nanos), rate.numerator) {
+        match wide128_mul_u64(wide128_from_u64(max_u64(duration_nanos.saturating_sub(FRAME_ROUNDING_NS), 1)), rate.numerator) {
             Option.Some(value) => value,
             Option.None => return Option.None,
         },

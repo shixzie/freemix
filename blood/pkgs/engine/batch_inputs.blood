@@ -1,0 +1,45 @@
+namespace freemix.engine
+
+/// One input of a list that is added as a whole. Unlike a media import, one
+/// bad row refuses the list, and the refusal names the row counted from 1.
+@derive(Eq, Show)
+pub struct BatchInput {
+    pub input: freemix.types.InputId
+    pub name: str
+    pub source: freemix.model.InputSourceSpec
+    pub category: Option<u64> = .None
+    pub color: Option<freemix.model.InputColorLabel> = .None
+}
+
+priv fn batch_refused(i: u64, why: freemix.command.Rejection) -> freemix.command.Rejection {
+    let out = why.clone()
+    out.message = "row ${i + 1}: ${why.message}"
+    out
+}
+
+priv fn add_batch_row(mut show: ShowState, item: BatchInput) -> Result<(), freemix.command.Rejection> {
+    let definition = checked_source(show, item.source)?
+    if definition.source is .Replay { return .Err(reject_invalid("source", "not_in_batch", "add a replay deck by itself")) }
+    if item.category is .Some(id) && !(show.categories.any { c => c.id == id }) {
+        return .Err(reject_invalid("category", "unknown_category", "category ${id} does not exist"))
+    }
+    let ignored: Vec<EngineEvent> = []
+    add_input_impl(mut show, item.input, item.name, definition.source, mut ignored)?
+    let i = show.inputs.len() - 1
+    set_definition(mut show.inputs[i], definition)
+    show.inputs[i].lifecycle.category = item.category
+    show.inputs[i].lifecycle.color = item.color
+    .Ok(())
+}
+
+/// The caller works on a draft, so a refusal leaves nothing behind.
+priv fn add_input_batch(mut show: ShowState, items: Vec<BatchInput>, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    check_batch_size(items.len())?
+    let inputs: Vec<freemix.types.InputId> = []
+    for i in 0..items.len() {
+        if add_batch_row(mut show, items[i]) is .Err(why) { return .Err(batch_refused(i, why)) }
+        inputs.push(items[i].input)
+    }
+    events.push(.CatalogueChanged { operation: .Import, inputs: move inputs, refused: [] })
+    .Ok(())
+}

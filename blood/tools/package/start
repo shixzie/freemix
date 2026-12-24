@@ -1,0 +1,36 @@
+#!/bin/sh
+# Starts freemixd with everything it keeps in one private folder. Both services
+# use it, and it works the same without systemd.
+#   start STATE_DIR [options of freemixd serve]
+# The show is $FREEMIX_SHOW, or show.freemix in that folder; freemixd makes a new
+# one. The access tokens are made once and lie in STATE_DIR/tokens.
+set -eu
+umask 077
+state=${1:?usage: start STATE_DIR [freemixd options]}
+shift
+case "$state" in /*) ;; *) echo "freemix start: the state folder needs an absolute path" >&2; exit 2 ;; esac
+here=$(dirname "$(readlink -f "$0")")
+# lib/freemix/start on Linux, Contents/Resources/start on macOS.
+if [ -x "$here/../../bin/freemixd" ]; then bin=$(cd "$here/../../bin" && pwd); else bin=$(cd "$here/../MacOS" && pwd); fi
+mkdir -p "$state"
+cd "$state"
+if [ ! -e tokens ]; then
+    new=$(mktemp tokens.XXXXXX)
+    for role in OPERATOR VIEWER ADMIN; do
+        key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+        [ "${#key}" = 64 ] || { echo "freemix start: no random numbers" >&2; exit 1; }
+        echo "FREEMIX_${role}_TOKEN=$key"
+    done >"$new"
+    # Never replaces tokens that another start has just made.
+    ln "$new" tokens 2>/dev/null || [ -e tokens ]
+    rm -f "$new"
+fi
+while IFS='=' read -r name value; do
+    case "$name" in FREEMIX_OPERATOR_TOKEN | FREEMIX_VIEWER_TOKEN | FREEMIX_ADMIN_TOKEN) export "$name=$value" ;; esac
+done <tokens
+# Without tokens freemixd would take the ones for development, which everybody knows.
+for name in "${FREEMIX_OPERATOR_TOKEN:-}" "${FREEMIX_VIEWER_TOKEN:-}" "${FREEMIX_ADMIN_TOKEN:-}"; do
+    [ "${#name}" -ge 32 ] || { echo "freemix start: $state/tokens lacks a token; remove the file to make new ones" >&2; exit 2; }
+done
+export XDG_STATE_HOME="$state"
+exec "$bin/freemixd" serve "${FREEMIX_SHOW:-$state/show.freemix}" "$@"

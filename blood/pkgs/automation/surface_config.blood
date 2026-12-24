@@ -66,6 +66,8 @@ pub struct SurfaceDevice {
     pub replay: bool = false
     /// The deck its controls drive.
     pub deck: SurfaceDeckRef = .Selected
+    /// A Launchpad: put into programmer mode when it connects, and back.
+    pub launchpad: bool = false
 }
 
 /// Whether it may drive the replay desk and be told about it.
@@ -165,6 +167,7 @@ priv struct SurfaceFileDevice {
     group: bool = false
     role: str = "audio"
     deck: Option<str> = .None
+    launchpad: bool = false
 }
 
 @derive(std.Json)
@@ -372,10 +375,10 @@ priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceP
     let given: u64 = if row.send_to.is_empty() { 0 } else { 1 }
     if row.midi.is_some() { given += 1 }
     if row.osc.is_some() { given += 1 }
-    if given != 1 || (row.group && row.send_to.is_empty()) { return .Err(.Link) }
+    if given != 1 || (row.group && row.send_to.is_empty()) || (row.launchpad && row.midi.is_none()) { return .Err(.Link) }
     if row.midi is .Some(name) {
         if !surface_name(name, SURFACE_MAX_NAME_BYTES) { return .Err(.Link) }
-        return .Ok(SurfaceDevice { link: .Midi { name: name.clone() }, operator, replay, deck })
+        return .Ok(SurfaceDevice { link: .Midi { name: name.clone() }, operator, replay, deck, launchpad: row.launchpad })
     }
     if row.osc is .Some(text) {
         let host = "127.0.0.1:"

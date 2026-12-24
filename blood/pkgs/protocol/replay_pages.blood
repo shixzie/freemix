@@ -1,0 +1,51 @@
+namespace freemix.protocol
+
+// A status lists the newest part of the library. A request can name another
+// part, which the same status then has instead, so a client reads a library of
+// any size page by page. A page is up to date when it is read; events keep
+// their order, so what is added meanwhile comes at the end.
+
+/// Events and bins after a place, in the order of their IDs.
+@derive(Eq, Show, std.Json)
+pub struct ReplayPage {
+    /// Only events with a higher ID.
+    pub after: u32 = 0
+    /// 1 to `MAX_REPLAY_EVENTS`.
+    pub limit: u32 = 64
+    @std.Json(omit_empty: true) pub filter: Option<ReplayEventFilter> = .None
+    /// Only bins with a higher ID.
+    pub bins_after: u32 = 0
+}
+
+pub fn ReplayPage.is_valid(p: ReplayPage) -> bool {
+    if p.filter is .Some(f) { if !f.is_valid() { return false } }
+    p.limit > 0 && p.limit.to_u64() <= MAX_REPLAY_EVENTS
+}
+
+/// How much there is, and where the next page begins.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayLibraryPart {
+    pub events: u64
+    pub bins: u64
+    pub reels: u64
+    /// `after` for the next page of events, and nothing after the last one. With a filter a page may
+    /// be short or empty although others follow.
+    @std.Json(omit_empty: true) pub next_event: Option<u32> = .None
+    @std.Json(omit_empty: true) pub next_bin: Option<u32> = .None
+}
+
+/// Reels after a place, in the order of their IDs.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelPage {
+    pub after: u64 = 0
+    /// Only this reel.
+    @std.Json(omit_empty: true) pub only: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelLibraryPart {
+    pub reels: u64
+    /// The highest ID that a reel has, so that a client can choose a free one.
+    pub newest: u64
+    @std.Json(omit_empty: true) pub next: Option<u64> = .None
+}

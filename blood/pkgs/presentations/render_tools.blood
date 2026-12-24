@@ -112,13 +112,14 @@ pub fn drawn_page(name: str) -> Option<u64> {
     if number == 0 { .None } else { .Some(number) }
 }
 
-/// The fresh LibreOffice profile: no macro runs, no active content loads, no link is followed, and
-/// what would still use the network is sent to a closed port of this machine.
+/// The fresh LibreOffice profile: no macro runs, no link is followed, and what would still use the
+/// network is sent to a closed port of this machine. `DisableActiveContent` is left out on purpose:
+/// it also removes every chart from the slides.
 pub fn office_settings() -> str {
     let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n"
     let groups: Vec<(str, Vec<(str, str)>)> = [
         ("org.openoffice.Office.Common/Security/Scripting", [("DisableMacrosExecution", "true"), ("MacroSecurityLevel", "3"),
-            ("DisableActiveContent", "true"), ("BlockUntrustedRefererLinks", "true"), ("DisableOLEAutomation", "true")]),
+            ("BlockUntrustedRefererLinks", "true"), ("DisableOLEAutomation", "true")]),
         ("org.openoffice.Office.Common/Misc", [("FirstRun", "false")]),
         ("org.openoffice.Office.Java/VirtualMachine", [("Enable", "false")]),
         ("org.openoffice.Inet/Settings", [("ooInetProxyType", "2"), ("ooInetHTTPProxyName", "127.0.0.1"), ("ooInetHTTPProxyPort", "9"),

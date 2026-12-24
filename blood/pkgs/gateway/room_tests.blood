@@ -1,0 +1,237 @@
+namespace freemix.gateway
+
+// The control room against the real control core and engine, all in memory.
+
+/// A picture for everyone, numbered from 1.
+priv layer RoomShots: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if (std.bytes.to_str(req.path()) ?? "") == "/api/monitor/room/desk" {
+            if req.bearer() != .Some("switch") { return http.Response.status(401) }
+            let camera = "{\"input\":2,\"state\":\"ready\",\"run\":7,\"generation\":1,\"epoch\":5,\"presets\":3,\"recalling\":null}"
+            let refused = if req.method() == .Post && (std.bytes.to_str(req.query()) ?? "") != "input=2&slot=1&run=7&generation=1&epoch=5" { "conflict" } else { "" }
+            return http.Response.ok("{\"cameras\":[${camera}],\"rows\":[{\"metric\":\"cpu.system\",\"unit\":\"permille\",\"value\":125}],\"refused\":\"${refused}\"}").with_content_type("application/json")
+        }
+        if (std.bytes.to_str(req.path()) ?? "") != "/api/monitor/room" { return http.App.handle(mut req) }
+        if req.bearer() is .None { return http.Response.status(401) }
+        if (std.bytes.to_str(req.query()) ?? "") == "after=1" { return http.Response.no_content() }
+        http.Response.bytes(200, [255u8, 216]).with_content_type("image/jpeg").with_header("X-FreeMix-Sequence", "1")
+    }
+    ..
+}
+
+priv fn rm_crew() -> Vec<freemix.api.TokenBinding> {
+    let out: Vec<freemix.api.TokenBinding> = []
+    for (id, token, role) in [(1u64, "watch", freemix.protocol.Role.Viewer), (2u64, "switch", .Operator), (3u64, "mixer", .Audio), (4u64, "boss", .Admin)] {
+        out.push(freemix.api.TokenBinding { token: token.clone(), caller: freemix.ingress.CallerContext { principal_id: id, session_id: id, role } })
+    }
+    out
+}
+
+/// A press as the page's script sends it. `n` makes its id.
+priv fn rm_do(server: http.TestServer, jar: str, csrf: str, n: u64, form: str) -> (u16, RoomReply) needs { http.Exchange } {
+    let once = std.enc.hex_32(std.crypto.sha256("${n}"))[0..32]
+    let res = server.call(post("/room/do", jar, "csrf=${csrf}&once=${once}&${form}"))
+    let reply = std.json.decode<RoomReply>(res.body_text() ?? "") catch { _ => RoomReply { ok: false, why: "unreadable" } }
+    (res.status, move reply)
+}
+
+priv fn rm_state(server: http.TestServer, jar: str) -> Option<RoomState> needs { http.Exchange } {
+    (try std.json.decode<RoomState>(server.call(get("/room/state", jar)).body_text() ?? "")).ok()
+}
+
+priv fn rm_key(html: str) -> str { tag_value(html, "data-key") ?? "" }
+
+test "web room: every control of the page is explained in both languages, and a viewer sees why it is off" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(20, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            for lang in ["en", "es"] {
+                let html = page_text(server, "/room?lang=${lang}", jar)
+                assert wg_check("room ${lang}", html) > 60
+                wg_help("room ${lang}", html)
+                assert html.contains(if lang == "es" { "<h1>Sala de control</h1>" } else { "<h1>Control room</h1>" })
+                // Names of the show stay text, the picture has 16 places and the rest are buttons beside it.
+                assert !html.contains("<b>Ana") && std.text.count(html, "data-op='preview'") == 20 && html.contains("height='540'")
+                assert !html.contains("http-equiv='refresh'") && !html.contains("Bearer") && !html.contains(jar[COOKIE.len() + 1..jar.len()])
+            }
+            let page = server.call(get("/room", jar))
+            let policy = page.header("Content-Security-Policy") ?? ""
+            assert policy.contains(std.enc.base64_str(std.crypto.sha256(ROOM_SCRIPT), .Standard)) && policy.contains("connect-src 'self'") && policy.contains("default-src 'none'")
+
+            let looking = extract(authenticate(server, "watch"), COOKIE)
+            let .Some(seen) = rm_state(server, looking) else { assert false; return }
+            assert seen.view.why[seen.view.cut] == "Your role may not switch the show or run outputs.|Tu rol no puede conmutar la producción ni manejar las salidas."
+            assert seen.view.output == seen.view.cut && seen.view.inputs[2].off != 0 && seen.sound.off == 1
+            let html = page_text(server, "/room", looking)
+            let (status, refused) = rm_do(server, looking, rm_key(html), 1, "op=cut")
+            assert status == 200 && !refused.ok && refused.why == seen.view.why[seen.view.cut] && MixerProbe.sent().is_empty()
+            let (_, loud) = rm_do(server, looking, rm_key(html), 2, "op=mute&target=master&on=1")
+            assert !loud.ok && loud.why.starts_with("Your role") && MixerProbe.revision() == seen.view.revision
+        } } }
+    }
+}
+
+test "web room: presses become the commands of Studio's reducer, act once, and answer with the show's own state" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let next = before.view.inputs[3].id
+            let (_, cued) = rm_do(server, jar, key, 1, "op=preview&input=${next}")
+            let .Some(state) = cued.state else { assert false; return }
+            assert cued.ok && state.view.preview == next && state.view.program == before.view.program && state.view.inputs[3].light == "preview"
+            let (_, cut) = rm_do(server, jar, key, 2, "op=cut")
+            let .Some(aired) = cut.state else { assert false; return }
+            assert cut.ok && cut.frame == .Some(aired.view.frame) && cut.revision > cued.revision && aired.view.program == next && aired.view.inputs[3].light == "program"
+            // The same press again, as after a lost answer, is the same command.
+            let (_, again) = rm_do(server, jar, key, 2, "op=cut")
+            assert again.ok && again.revision == cut.revision && MixerProbe.revision() == cut.revision
+            assert MixerProbe.show().switcher.mix(1) is .Some(main) && main.program == .Input(freemix.types.InputId { value: next })
+
+            // The input on Program cannot be previewed: the reducer says so, and nothing is sent.
+            let sent = MixerProbe.sent().len()
+            let (_, twice) = rm_do(server, jar, key, 3, "op=preview&input=${next}")
+            assert !twice.ok && twice.why.starts_with("This input is already on Program.|") && MixerProbe.sent().len() == sent
+            for bad in ["op=auto&kind=fade&ms=0", "op=auto&kind=nope&ms=500", "op=auto&kind=fade&ms=10001", "op=preview", "op=overlay-on&slot=0&input=2", "op=undo", "op=gain&target=strip-2&at=1001", "op=gain&target=desk&at=1"] {
+                let (status, answer) = rm_do(server, jar, key, 4, bad)
+                assert status == 400 && !answer.ok
+            }
+            let (_, faded) = rm_do(server, jar, key, 5, "op=auto&kind=wipe&ms=500")
+            assert faded.ok && MixerProbe.sent()[sent].payload is .Transition { kind: .Wipe, duration_frames } && duration_frames > 1
+            // While it runs, the reducer holds back a second one.
+            let (_, busy) = rm_do(server, jar, key, 6, "op=stinger&slot=1&ms=500")
+            assert !busy.ok && busy.why.starts_with("This Stinger slot is empty.|")
+            let (_, over) = rm_do(server, jar, key, 7, "op=overlay-on&slot=2&input=3")
+            let .Some(layered) = over.state else { assert false; return }
+            assert over.ok && layered.view.overlays.any({ o => o.slot == 2 && o.on && o.source == 3 })
+            assert MixerProbe.all_web()
+        } } }
+    }
+}
+
+test "web room: a camera goes to a preset only from where the page saw it, and statistics are Studio's lines" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let html = page_text(server, "/room", jar)
+            assert std.text.count(html, "data-op='recall'") == 3 && html.contains("id='cameras'")
+            wg_help("room with a camera", html)
+            let .Some(state) = rm_state(server, jar) else { assert false; return }
+            assert state.stats.len() == 1 && state.stats[0] == "Processor, whole machine: 12.5 %|Procesador, todo el equipo: 12.5 %"
+            let (_, moved) = rm_do(server, jar, rm_key(html), 1, "op=recall&input=2&slot=1&run=7&generation=1&epoch=5")
+            assert moved.ok
+            let (_, late) = rm_do(server, jar, rm_key(html), 2, "op=recall&input=2&slot=1&run=7&generation=1&epoch=4")
+            assert !late.ok && late.why.starts_with("The camera has moved")
+            let (_, bad) = rm_do(server, jar, rm_key(html), 3, "op=recall&input=2&slot=1")
+            assert !bad.ok
+            // Nobody without that right sees a camera, and the script gets no list to press.
+            let looking = extract(authenticate(server, "watch"), COOKIE)
+            assert !page_text(server, "/room", looking).contains("id='cameras'")
+        } } }
+    }
+}
+
+test "web room: a fader keeps Studio's scale, and its moves are the sound desk's" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "mixer"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            for (n, at) in [(1u64, 0u64), (2u64, 400u64), (3u64, 1_000u64)] {
+                let (_, moved) = rm_do(server, jar, key, n, "op=gain&target=strip-2&at=${at}")
+                let gain = freemix.webui.room_fader_gain(at)
+                let .Some(state) = moved.state else { assert false; return }
+                assert moved.ok && MixerProbe.show().inputs[1].strip.gain_millidb == gain.to_i64() && moved.db == freemix.webui.room_gain_text(gain)
+                assert state.sound.strips.any({ s => s.key == "strip-2" && s.at == at && s.db == moved.db })
+            }
+            let (_, muted) = rm_do(server, jar, key, 4, "op=mute&target=strip-2&on=1")
+            assert muted.ok && MixerProbe.show().inputs[1].strip.muted
+            let (_, solo) = rm_do(server, jar, key, 5, "op=solo&target=strip-2&on=1")
+            assert solo.ok && MixerProbe.show().inputs[1].strip.soloed
+            // The same strip as the send to an aux bus: another level, and Mute is the send's switch.
+            let (_, sent) = rm_do(server, jar, key, 7, "op=gain&target=strip-2&at=500&aux=3")
+            let level = freemix.webui.room_fader_gain(500)
+            let .Some(aux) = sent.state else { assert false; return }
+            assert sent.ok && aux.sound.aux == 3 && aux.sound.strips.any({ s => s.key == "strip-2" && s.at == freemix.webui.room_fader_at(level) })
+            assert MixerProbe.sent()[5].payload is .Mixer { operation: .Strip { change: .AuxSend { aux: 3, change: .Level { level_millidb } }, .. } } && level_millidb == level
+            assert MixerProbe.show().inputs[1].strip.gain_millidb == freemix.webui.room_fader_gain(1_000).to_i64()
+            let (_, closed) = rm_do(server, jar, key, 8, "op=mute&target=strip-2&on=1&aux=3")
+            assert closed.ok && MixerProbe.sent()[6].payload is .Mixer { operation: .Strip { change: .AuxSend { aux: 3, change: .Enabled { enabled: false } }, .. } }
+            // Someone who mixes sound may not switch.
+            let (_, cut) = rm_do(server, jar, key, 6, "op=cut")
+            assert !cut.ok && cut.why.starts_with("Your role may not switch")
+            // Meters are never above the scale, and only for this role's token.
+            let .Some(heard) = rm_state(server, jar) else { assert false; return }
+            assert heard.sound.strips.all({ s => s.peak >= -60 && s.peak <= 0 })
+        } } }
+    }
+}
+
+test "web room: the addresses need a session, the page's key and its origin" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for path in ["/room/state", "/room/picture?ticket=a"] { assert server.get(path).status == 401 }
+            let door = server.get("/room")
+            assert door.status == 200 && door.body_text()?.contains("name='page' value='/room'")
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let good = "csrf=${key}&once=0123456789abcdef0123456789abcdef&op=cut"
+            assert server.call(post("/room/do", jar, good, "https://evil.test")).status == 403
+            assert server.call(post("/room/do", jar, good.replace(key, "00"))).status == 403
+            assert server.call(post("/room/do", "", good)).status == 401 && server.call(get("/room/do", jar)).status == 405
+            for path in ["/room/state", "/room/picture?ticket=a"] {
+                assert server.call(get(path, jar).header("Sec-Fetch-Site", "cross-site")).status == 403
+                assert server.call(post(path, jar, good)).status == 405
+            }
+            assert server.call(post("/room/do", jar, good.replace("0123456789abcdef0123456789abcdef", "x"))).status == 400
+            assert MixerProbe.sent().is_empty()
+
+            // One picture, and then none before the next is due.
+            let shot = server.call(get("/room/picture?ticket=a", jar))
+            assert shot.status == 200 && shot.header("Content-Type") == .Some("image/jpeg") && shot.header("X-FreeMix-Sequence") == .Some("1")
+            assert server.call(get("/room/picture?ticket=a", jar)).status == 204 && server.call(get("/room/picture", jar)).status == 400
+            assert server.call(get("/room/picture?ticket=b&after=1", jar)).status == 204
+        } } }
+    }
+}
+
+test "web room: places for pictures and presses are bounded" {
+    let desk = RoomDesk {}
+    // One sign-in has at most four pages with pictures, the newest ones.
+    for n in 0..6 { assert room_seat(mut desk, "one", "p${n}", 10_000 + n) is .Go }
+    assert desk.viewers.len() == MAX_ROOM_PAGES && desk.viewers[0].ticket == "p2"
+    room_sent(mut desk, "one", "p5", 10_010)
+    assert room_seat(mut desk, "one", "p5", 10_010 + ROOM_PICTURE_MS - 1) is .Early && room_seat(mut desk, "one", "p5", 10_010 + ROOM_PICTURE_MS) is .Go
+    for n in 0..12 { assert room_seat(mut desk, "s${n}", "p", 10_200) is .Go }
+    assert desk.viewers.len() == MAX_ROOM_VIEWERS && room_seat(mut desk, "late", "p", 10_210) is .Full
+    // Who stops asking gives the place up.
+    assert room_seat(mut desk, "late", "p", 10_200 + ROOM_VIEWER_MS) is .Go
+
+    for _ in 0..MAX_ROOM_PRESSES { assert room_allows(mut desk, "one", 20_000) }
+    assert !room_allows(mut desk, "one", 20_999) && room_allows(mut desk, "two", 20_999) && room_allows(mut desk, "one", 21_000)
+    assert desk.pace.len() == 2
+}
+
+test "web room: every reason that the server answers with is in the script's table of words" {
+    let known = freemix.catalog.catalog_script_texts(ROOM_SCRIPT)
+    for (en, es) in freemix.webui.room_reasons() { assert known.contains((en.clone(), es.clone())) }
+    for error in [freemix.api.ApiError.Unavailable { detail: "" }, .Forbidden { detail: "" }, .CommandRejected { code: "conflict", message: "", current_revision: 0, retryable: false }, .CommandRejected { code: "invalid_command", message: "", current_revision: 0, retryable: false }] {
+        let parts = std.text.split(room_refused(error).why, "|")
+        assert parts.len() == 2 && known.contains((parts[0].clone(), parts[1].clone()))
+    }
+}

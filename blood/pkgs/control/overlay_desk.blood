@@ -170,6 +170,7 @@ priv fn overlay_desk_channel(show: freemix.engine.ShowState, number: u8, ch: fre
         position: overlay_position_wire(ch.position), border: overlay_border_wire(ch.border),
         queued: ch.queue.len().to_u32(),
         locked: show.project_locked || freemix.engine.overlay_desk_lock(show, number).is_some(),
+        project_locked: if show.project_locked { .Some(true) } else { .None },
         outputs: overlay_inclusion_outputs(ch),
     }
 }

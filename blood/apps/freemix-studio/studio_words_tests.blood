@@ -177,14 +177,14 @@ priv fn wt_pages(mut w: WordsCheck) {
     let score = ScorePageState {}
     for tag in SCORE_TAGS { for t in [score_page_title(score, tag), score_page_help(tag), score_page_name(tag), score_page_off(score, tag), score_page_header(score), score_page_hint(score)] { wt_both(mut w, "score", t) } }
     for tag in wt_tags() {
-        for pair in [scripts_page_button(tag), relay_page_button(tag), feed_page_button(tag), surface_page_words(tag), station_words(tag), browser_desk_words(tag)] {
+        for pair in [scripts_page_button(tag), ir_button(tag), relay_page_button(tag), feed_page_button(tag), surface_page_words(tag), station_words(tag), browser_desk_words(tag)] {
             wt_both(mut w, "pages", pair.0)
             wt_both(mut w, "pages", pair.1)
         }
-        for t in [scripts_page_off(ScriptsPageState {}, ScriptsPageData {}, tag), relay_page_off(RelayPageState {}, RelayPageData {}, tag), feed_page_off(FeedPageState {}, FeedPageData {}, tag),
+        for t in [scripts_page_off(ScriptsPageState {}, ScriptsPageData {}, tag), ir_off(IrState {}, IrData {}, tag), relay_page_off(RelayPageState {}, RelayPageData {}, tag), feed_page_off(FeedPageState {}, FeedPageData {}, tag),
             surface_page_off(SurfacePageState {}, SurfacePageData {}, tag), settings_desk_title(tag), settings_desk_help(tag), channel_patch_title(tag)] { wt_both(mut w, "pages", t) }
     }
-    for t in [scripts_page_line(ScriptsPageState {}, ScriptsPageData {}), relay_page_line(RelayPageData {}), feed_page_line(FeedPageState {}, FeedPageData {}), surface_page_line(SurfacePageState {}, SurfacePageData {})] { wt_both(mut w, "pages", t) }
+    for t in [scripts_page_line(ScriptsPageState {}, ScriptsPageData {}), ir_line(IrState {}, IrData {}), ir_patch_line(IrData {}), relay_page_line(RelayPageData {}), feed_page_line(FeedPageState {}, FeedPageData {}), surface_page_line(SurfacePageState {}, SurfacePageData {})] { wt_both(mut w, "pages", t) }
     let data = mixt_data(3)
     for tag in wt_tags() {
         let s = mixt_open(data)
@@ -220,4 +220,28 @@ test "catalogs: Studio writes its numbers as the language does, and leaves what 
         assert StudioWords.say("-6.5 dB, 50%") == "-6.5 dB, 50%"
     }
     provide { StudioWords.BuiltIn } { assert StudioWords.say("Cut 6.5 dB") == "Cut 6.5 dB" }
+}
+
+test "catalogs: menus written in English only are in Spanish when Studio is" {
+    let rows = studio_spanish()
+    let seen: std.Map<str, bool> = std.Map.new()
+    for row in rows {
+        assert freemix.catalog.catalog_same_slots(row.0, row.1)
+        assert !seen.contains(row.0)
+        let _ = seen.insert(row.0.clone(), true)
+    }
+    let speech = studio_own("es")
+    assert speech.say("Remove Input…") == "Quitar entrada…"
+    assert speech.say("Player 2, input 14") == "Reproductor 2, entrada 14"
+    // What is Spanish already stays, and so does everything in English.
+    assert speech.say("Quitar entrada…") == "Quitar entrada…"
+    let english = studio_own("en")
+    assert english.say("Remove Input…") == "Remove Input…"
+    provide { StudioWords.Loaded(studio_speech(GuideFiles {}, .En)) } {
+        assert StudioWords.say("Outputs") == "Outputs"
+        StudioWords.built_in("es")
+        assert StudioWords.say("Outputs") == "Salidas"
+        StudioWords.built_in("en")
+        assert StudioWords.say("Outputs") == "Outputs"
+    }
 }

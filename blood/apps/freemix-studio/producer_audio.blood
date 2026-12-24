@@ -32,6 +32,8 @@ priv struct ProducerWish {
     mic: Option<ProducerPick> = .None
     monitor: Option<ProducerPick> = .None
     talk: Vec<freemix.protocol.TalkGuest> = []
+    /// Intercom channels the operator talks on, by number.
+    channels: Vec<u8> = []
     listen: Vec<freemix.protocol.TalkGuest> = []
 }
 
@@ -129,7 +131,10 @@ priv fn new_producer_port() -> ProducerPort { ProducerPort {} }
 priv fn producer_say(mut p: ProducerPort, text: str) { p.note = text.clone() }
 
 /// Every talk key goes up.
-priv fn producer_hush(mut p: ProducerPort) { p.wish.talk.clear() }
+priv fn producer_hush(mut p: ProducerPort) {
+    p.wish.talk.clear()
+    p.wish.channels.clear()
+}
 
 priv fn producer_line(p: ProducerPort, guest: u64) -> Option<freemix.protocol.TalkGuest> {
     let .Some(status) = p.frame.status else { return .None }
@@ -190,6 +195,16 @@ priv fn producer_talk(mut p: ProducerPort, guest: u64, on: bool) {
     if p.wish.mic.is_none() || p.frame.mic != .On { return producer_say(mut p, "Switch the microphone on first. / Activa antes el micrófono.") }
     let .Some(line) = producer_line(p, guest) else { return producer_say(mut p, PRODUCER_NO_LINE) }
     p.wish.talk.push(line)
+}
+
+/// Presses or releases the talk key for one intercom channel.
+priv fn producer_talk_channel(mut p: ProducerPort, channel: u8, on: bool) {
+    p.wish.channels.retain { n => n != channel }
+    if !on { return }
+    producer_say(mut p, "")
+    if !p.wish.focused || !p.wish.shown { return producer_say(mut p, "Click this window first. / Haz clic antes en esta ventana.") }
+    if p.wish.mic.is_none() || p.frame.mic != .On { return producer_say(mut p, "Switch the microphone on first. / Activa antes el micrófono.") }
+    p.wish.channels.push(channel)
 }
 
 /// Listens to one guest off air.

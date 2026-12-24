@@ -1,0 +1,366 @@
+/// The user agent against messages written by hand, and against rubbish.
+namespace freemix.sip
+
+priv const SQ_SDP: str = "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=-\r\nc=IN IP4 10.0.0.2\r\nt=0 0\r\nm=audio 6000 RTP/AVP 8 0 101\r\na=rtpmap:101 telephone-event/8000\r\n"
+
+priv fn sq_message(method: str, cseq: u64, tag: str, to: str, body: str) -> str {
+    let kind = if body.is_empty() { "" } else { "Content-Type: application/sdp\r\n" }
+    "${method} sip:studio@10.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5060;branch=z9hG4bK${tag}${cseq};rport\r\nMax-Forwards: 70\r\nFrom: \"Ana\" <sip:ana@10.0.0.2>;tag=${tag}\r\nTo: <sip:studio@10.0.0.1>${to}\r\nCall-ID: ${tag}@10.0.0.2\r\nCSeq: ${cseq} ${method}\r\nContact: <sip:ana@10.0.0.2:5060>\r\n${kind}Content-Length: ${body.len()}\r\n\r\n${body}"
+}
+priv fn sq_invite(cseq: u64, tag: str, body: str) -> str { sq_message("INVITE", cseq, tag, "", body) }
+
+priv fn sq_registrar(expires_s: u64 = 300) -> SipRegistrar {
+    SipRegistrar { domain: "pbx.example", flow: SipFlow { tcp: false, at: tk_at(9) }, user: "100", login: "alice", secret: SipSecret.new("wonder"), expires_s }
+}
+
+priv fn sq_agent(registrar: bool = false) -> SipAgent {
+    let config = tk_config(0)
+    if registrar { config.registrar = .Some(sq_registrar()) }
+    SipAgent.new(move config, [3u8; 32][..])
+}
+
+priv fn sq_hear(mut u: SipAgent, now: u64, text: str) { u.receive(now, SipFlow { tcp: false, at: tk_at(1) }, sip_raw(text).view_of()) }
+
+/// Everything sent since, one text a datagram.
+priv fn sq_said(mut u: SipAgent) -> Vec<str> { u.take_sends().map { s => std.text.from_utf8_lossy(s.bytes.view_of()) } }
+
+/// The answer a server would give to the request `text`.
+priv fn sq_reply(text: str, status: str, more: str, body: str = "") -> str needs { std.test.Asserts } {
+    let out = "SIP/2.0 ${status}\r\n"
+    for line in text.split("\r\n") {
+        if line.is_empty() { break }
+        if line.starts_with("Via:") || line.starts_with("From:") || line.starts_with("Call-ID:") || line.starts_with("CSeq:") { out = "${out}${line}\r\n" }
+        if line.starts_with("To:") { out = "${out}${line}${if line.contains("tag=") { "" } else { ";tag=far" }}\r\n" }
+    }
+    "${out}${more}Content-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+test "sip: digest answers are those of the standards" {
+    // RFC 2617 §3.5 and RFC 7616 §3.9.1.
+    let .Some(c) = SipChallenge.parse("Digest realm=\"testrealm@host.com\", qop=\"auth,auth-int\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"") else { assert false; return }
+    let said = c.answer("Mufasa", SipSecret.new("Circle Of Life"), "GET", "/dir/index.html", "0a4f113b", 1)
+    assert said.contains("response=\"6629fae49393a05397450978507c4ef1\"") && said.contains("nc=00000001") && said.contains("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"")
+    let .Some(d) = SipChallenge.parse("digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=SHA-256, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\"") else { assert false; return }
+    assert d.answer("Mufasa", SipSecret.new("Circle of Life"), "GET", "/dir/index.html", "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ", 1).contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"")
+    for bad in ["", "Basic realm=\"a\"", "Digest realm=\"a\"", "Digest nonce=\"a\", algorithm=SHA-512-256", "Digest nonce=\"a\", qop=\"auth-int\""] { assert SipChallenge.parse(bad) is .None }
+}
+
+test "sip: addresses, networks and lists are read exactly" {
+    let .Some(u) = SipUri.parse("sip:+3491@[2001:db8::1]:5070;transport=TCP") else { assert false; return }
+    assert u.user == "+3491" && u.host == "[2001:db8::1]" && u.port == 5_070 && u.tcp && u.text() == "sip:+3491@[2001:db8::1]:5070;transport=tcp"
+    assert SipUri.parse("sip:a:secret@h?x=y") == .Some(SipUri { user: "a", host: "h" })
+    for bad in ["", "sip:", "tel:12", "sips:a@b", "sip:a@", "sip:a@h:0", "sip:a@h:70000", "sip:a@h:x", "sip:a\r\n@h", "sip:a@[::1"] { assert SipUri.parse(bad) is .None }
+    let .Some(net) = SipNet.parse("192.168.4.77/22") else { assert false; return }
+    let inside = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc0a8_07ff), 9)
+    assert net.holds(inside) && !net.holds(tk_at(0)) && !net.holds(std.sys.SocketAddr.localhost_v6(9))
+    let .Some(all) = SipNet.parse("0.0.0.0/0") else { assert false; return }
+    assert all.holds(inside) && sip_loopback().any { n => n.holds(std.sys.SocketAddr.localhost_v6(1)) } && sip_loopback().any { n => n.holds(std.sys.SocketAddr.localhost(1)) }
+    let .Some(six) = SipNet.parse("2001:db8::/33") else { assert false; return }
+    let .Some(there) = sip_place("[2001:db8:7fff::1]", 5) else { assert false; return }
+    let .Some(not) = sip_place("2001:db8:8000::1", 5) else { assert false; return }
+    assert six.holds(there) && !six.holds(not)
+    for bad in ["", "10.0.0.0/33", "::/129", "10.0.0/8", "a/8", "10.0.0.0/8/8"] { assert SipNet.parse(bad) is .None }
+    assert sip_list("\"a, \\\" b\" <sip:x,y>;q=1, <sip:z>") == ["\"a, \\\" b\" <sip:x,y>;q=1", "<sip:z>"].to_vec()
+}
+
+test "sip: sound is agreed in either law, with digits, and other sections are declined" {
+    let s = SipSound.parse("v=0\r\nc=IN IP4 10.0.0.2\r\nm=video 7000 RTP/AVP 96\r\nm=audio 6000 RTP/AVP 111 8 0 97\r\na=rtpmap:97 telephone-event/8000\r\na=sendonly\r\n")?
+    assert s.codecs == [freemix.network.PhoneCodec.Pcma, .Pcmu].to_vec() && s.digits == .Some(97) && s.sends && !s.hears
+    assert s.choose([freemix.network.PhoneCodec.Pcmu][..]) == .Some(.Pcmu)
+    let a = s.answer("10.0.0.1", 4_000, 5, 1, .Pcma, true)
+    assert a.contains("m=video 0 RTP/AVP 96\r\nm=audio 4000 RTP/AVP 8 97\r\n") && a.ends_with("a=recvonly\r\n")
+    assert SipSound.parse("c=IN IP4 0.0.0.0\r\nm=audio 6000 RTP/AVP 0\r\n")?.hears == false
+    for bad in ["", "m=audio 1 RTP/AVP 0\r\n", "c=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/SAVP 0\r\n", "c=IN IP4 pbx\r\nm=audio 6000 RTP/AVP 0\r\n", "c=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 18\r\n", "m=audio\r\n"] {
+        assert (try SipSound.parse(bad)).is_err()
+    }
+}
+
+test "sip: a stream is cut into messages wherever its pieces end" {
+    let one = sq_invite(1, "a", SQ_SDP)
+    let two = sq_message("OPTIONS", 2, "b", "", "")
+    let all = sip_raw("${one}\r\n\r\n${two}")
+    for size in [1u64, 7, 100, 5_000] {
+        let s = SipStream.new()
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.num.min(at + size, all.len())
+            s.push(all[at..end])
+            at = end
+            while true { match s.next() { .Message { bytes } => got.push(std.text.from_utf8_lossy(bytes.view_of())), .Ping => {}, .Wait => break, .Broken => { assert false; break } } }
+        }
+        assert got == [one.clone(), two.clone()].to_vec() && s.len() == 0
+    }
+    for bad in ["INVITE x\r\nContent-Length: 99999999999999999999\r\n\r\n", "INVITE x\r\nContent-Length: 9000\r\n\r\n", "A".repeat(9_000)] {
+        let s = SipStream.new()
+        s.push(sip_raw(bad).view_of())
+        assert s.next() is .Broken
+    }
+}
+
+test "sip: an INVITE is answered once however often it comes, and an unconfirmed answer ends in BYE" {
+    let u = sq_agent()
+    sq_hear(mut u, 0, sq_invite(1, "a", SQ_SDP))
+    let ring = sq_said(mut u)
+    assert ring.len() == 1 && ring[0].starts_with("SIP/2.0 180 ") && u.calls().len() == 1 && u.calls()[0].name == "Ana" && u.dialled(1) == "studio"
+    sq_hear(mut u, 100, sq_invite(1, "a", SQ_SDP))
+    assert sq_said(mut u) == ring && u.calls().len() == 1
+    u.answer(200, 1)?
+    let ok = sq_said(mut u)
+    assert ok.len() == 1 && ok[0].starts_with("SIP/2.0 200 ") && ok[0].contains("m=audio 4000 RTP/AVP 8 101\r\n")
+    assert (try u.answer(200, 1)).is_err()
+    let sent: u64 = 0
+    let now: u64 = 200
+    while now < 32_100 {
+        now += 100
+        u.tick(now)
+        sent += sq_said(mut u).filter { m => m.starts_with("SIP/2.0 200 ") }.len()
+    }
+    // Every 0.5, 1, 2, 4, 4 … seconds.
+    assert sent == 10
+    u.tick(32_300)
+    let bye = sq_said(mut u)
+    assert bye.len() == 1 && bye[0].starts_with("BYE sip:ana@10.0.0.2:5060 SIP/2.0\r\n") && u.take_events().contains(.Ended { id: 1, why: .Lost })
+    sq_hear(mut u, 32_400, sq_reply(bye[0], "200 OK", ""))
+    assert u.sizes() == (0, 1)
+    u.tick(70_000)
+    assert u.sizes() == (0, 0)
+}
+
+test "sip: what cannot be done is said with the right status" {
+    let u = sq_agent()
+    let tagged = sq_invite(1, "a", SQ_SDP).replace("To: <sip:studio@10.0.0.1>", "To: <sip:studio@10.0.0.1>;tag=zz")
+    for (text, status) in [
+        (tagged, "481"), (sq_message("BYE", 2, "b", ";tag=x", ""), "481"), (sq_message("CANCEL", 2, "c", "", ""), "481"), (sq_message("OPTIONS", 3, "d", "", ""), "200"),
+        (sq_message("REGISTER", 4, "e", "", ""), "405"), (sq_message("DANCE", 5, "f", "", ""), "501"), (sq_invite(1, "g", "v=0\r\nc=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 18\r\n"), "488"),
+        (sq_invite(1, "h", SQ_SDP).replace("c=IN IP4 10.0.0.2", "c=IN IP4 192.0.2.9"), "488"), (sq_invite(1, "i", SQ_SDP).replace("Max-Forwards: 70", "Max-Forwards: 0"), "483"),
+        (sq_invite(1, "j", SQ_SDP).replace("Max-Forwards: 70", "Require: 100rel"), "420"), (sq_invite(1, "k", SQ_SDP).replace("CSeq: 1 INVITE", "CSeq: 1 BYE"), "400"),
+        (sq_invite(1, "l", SQ_SDP).replace("Contact: <sip:ana@10.0.0.2:5060>", "X: y"), "400")] {
+        sq_hear(mut u, 0, text)
+        let said = sq_said(mut u)
+        assert said.len() == 1 && said[0].starts_with("SIP/2.0 ${status} ")
+    }
+    assert u.sizes() == (0, 0)
+    // An ACK is never answered, and nobody else is.
+    sq_hear(mut u, 0, sq_message("ACK", 1, "a", ";tag=x", ""))
+    u.receive(0, SipFlow { tcp: false, at: std.sys.SocketAddr.localhost(5_060) }, sip_raw(sq_invite(1, "m", SQ_SDP)).view_of())
+    assert sq_said(mut u).is_empty() && u.refused == 1
+    for n in 0..5u64 { sq_hear(mut u, 0, sq_invite(1, "n${n}", SQ_SDP)) }
+    let said = sq_said(mut u)
+    assert said.len() == 5 && said[4].starts_with("SIP/2.0 486 ") && u.sizes() == (4, 0)
+}
+
+test "sip: an INVITE without an offer gets ours, and the ACK brings the answer" {
+    let u = sq_agent()
+    sq_hear(mut u, 0, sq_invite(1, "a", ""))
+    let _ = sq_said(mut u)
+    u.answer(10, 1)?
+    let ok = sq_said(mut u)
+    assert ok[0].contains("m=audio 4000 RTP/AVP 0 8 101\r\n") && u.calls()[0].media is .None
+    let at = std.text.find(ok[0], ";tag=")?
+    let tail = ok[0][at + 5..].clone()
+    // `To` comes after `From`, whose tag is ours to them.
+    let to = freemix.network.sip_param(sip_read(sip_raw(ok[0]).view_of())?.header("to") ?? "", "tag") ?? ""
+    assert !tail.is_empty() && !to.is_empty()
+    sq_hear(mut u, 20, sq_message("ACK", 1, "a", ";tag=${to}", SQ_SDP))
+    assert u.calls()[0].state == .Talking && u.calls()[0].media is .Some(m) && m.codec == .Pcma && m.at.port() == 6_000
+    // A digit by INFO counts once, however often it comes.
+    let info = sq_message("INFO", 2, "a", ";tag=${to}", "Signal=5\r\nDuration=160\r\n").replace("application/sdp", "application/dtmf-relay")
+    sq_hear(mut u, 30, info)
+    sq_hear(mut u, 40, info)
+    assert u.take_events().filter { e => e == .Digit { id: 1, digit: "5" } }.len() == 1 && sq_said(mut u).len() == 2
+}
+
+test "sip: registration proves itself, is renewed before it ends, and is taken back" {
+    let u = sq_agent(true)
+    u.tick(0)
+    let first = sq_said(mut u)
+    assert first.len() == 1 && first[0].starts_with("REGISTER sip:pbx.example SIP/2.0\r\n") && first[0].contains("To: <sip:100@pbx.example>\r\n") && !first[0].contains("Authorization")
+    let ask = "WWW-Authenticate: Digest realm=\"pbx\", nonce=\"n1\", qop=\"auth\"\r\n"
+    let from = SipFlow { tcp: false, at: tk_at(9) }
+    u.receive(10, from, sip_raw(sq_reply(first[0], "401 Unauthorized", ask)).view_of())
+    let second = sq_said(mut u)
+    assert second.len() == 1 && second[0].contains("CSeq: 2 REGISTER\r\n") && second[0].contains("Authorization: Digest username=\"alice\", realm=\"pbx\", nonce=\"n1\"") && !second[0].contains("wonder")
+    u.receive(20, from, sip_raw(sq_reply(second[0], "200 OK", "Contact: <sip:studio@10.0.0.1:5060>;expires=60\r\n")).view_of())
+    assert u.registration() == .Registered && u.take_events() == [SipEvent.Registered { expires_s: 60 }].to_vec()
+    u.tick(45_000)
+    assert sq_said(mut u).is_empty()
+    u.tick(45_100)
+    let again = sq_said(mut u)
+    assert again.len() == 1 && again[0].contains("CSeq: 3 REGISTER\r\n") && again[0].contains("nc=00000002")
+    // The nonce went stale.
+    u.receive(45_110, from, sip_raw(sq_reply(again[0], "401 Unauthorized", ask.replace("n1", "n2"))).view_of())
+    let fresh = sq_said(mut u)
+    assert fresh[0].contains("nonce=\"n2\"") && fresh[0].contains("nc=00000001")
+    u.receive(45_120, from, sip_raw(sq_reply(fresh[0], "200 OK", "Expires: 60\r\n")).view_of())
+    u.close(50_000)
+    let bye = sq_said(mut u)
+    assert bye.len() == 1 && bye[0].contains("Expires: 0\r\n")
+    u.receive(50_010, from, sip_raw(sq_reply(bye[0], "200 OK", "")).view_of())
+    assert u.registration() == .None
+}
+
+test "sip: a wrong password stops asking, a short time is lengthened, and silence is tried again" {
+    let from = SipFlow { tcp: false, at: tk_at(9) }
+    let u = sq_agent(true)
+    u.tick(0)
+    for n in 0..3u64 {
+        let said = sq_said(mut u)
+        assert said.len() == 1
+        u.receive(n, from, sip_raw(sq_reply(said[0], "401 Unauthorized", "WWW-Authenticate: Digest realm=\"pbx\", nonce=\"n${n}\"\r\n")).view_of())
+    }
+    assert sq_said(mut u).is_empty() && u.registration() == .Failed { status: 401 } && u.take_events() == [SipEvent.RegisterFailed { status: 401 }].to_vec()
+    u.tick(29_000)
+    assert sq_said(mut u).is_empty()
+    u.tick(30_100)
+    let said = sq_said(mut u)
+    assert said.len() == 1
+    u.receive(30_110, from, sip_raw(sq_reply(said[0], "423 Interval Too Brief", "Min-Expires: 900\r\n")).view_of())
+    let longer = sq_said(mut u)
+    assert longer.len() == 1 && longer[0].contains("Expires: 900\r\n")
+    let now: u64 = 30_110
+    while now < 62_200 { now += 100; u.tick(now) }
+    assert u.registration() == .Failed { status: 408 } && sq_said(mut u).len() == 10
+}
+
+test "sip: dialling through the registrar proves itself there and nowhere else" {
+    let u = sq_agent(true)
+    let id = u.dial(0, "200")?
+    let first = sq_said(mut u)
+    assert first.len() == 1 && first[0].starts_with("INVITE sip:200@pbx.example SIP/2.0\r\n") && first[0].contains("From: \"FreeMix\" <sip:studio@pbx.example>;tag=")
+    let from = SipFlow { tcp: false, at: tk_at(9) }
+    u.receive(5, from, sip_raw(sq_reply(first[0], "407 Proxy Authentication Required", "Proxy-Authenticate: Digest realm=\"pbx\", nonce=\"n\", qop=\"auth\"\r\n")).view_of())
+    let next = sq_said(mut u)
+    assert next.len() == 2 && next[0].starts_with("ACK ") && next[1].starts_with("INVITE ") && next[1].contains("CSeq: 2 INVITE") && next[1].contains("Proxy-Authorization: Digest username=\"alice\"")
+    u.receive(6, from, sip_raw(sq_reply(next[1], "180 Ringing", "")).view_of())
+    let more = "Contact: <sip:bob@10.0.0.7:5080>\r\nRecord-Route: <sip:10.0.0.10;lr>\r\nRecord-Route: <sip:10.0.0.11;lr>\r\nContent-Type: application/sdp\r\n"
+    let ok = sq_reply(next[1], "200 OK", more, SQ_SDP)
+    u.receive(7, from, sip_raw(ok).view_of())
+    let sends = u.take_sends()
+    // The ACK goes to the last proxy that asked to stay, by way of all of them.
+    assert sends.len() == 1 && sends[0].flow.at == tk_at(10)
+    let ack = std.text.from_utf8_lossy(sends[0].bytes.view_of())
+    assert ack.starts_with("ACK sip:bob@10.0.0.7:5080 SIP/2.0\r\n") && ack.contains("Route: <sip:10.0.0.11;lr>\r\nRoute: <sip:10.0.0.10;lr>\r\n") && ack.contains("CSeq: 2 ACK")
+    assert u.take_events() == [SipEvent.Ringing { id }, .Talking { id }].to_vec()
+    // Repeated because the ACK got lost.
+    u.receive(500, from, sip_raw(ok).view_of())
+    assert sq_said(mut u) == [ack].to_vec()
+    // Somebody else asks for a password.
+    let other = u.dial(0, "sip:x@10.0.0.2")?
+    let said = sq_said(mut u)
+    sq_hear(mut u, 5, sq_reply(said[0], "401 Unauthorized", "WWW-Authenticate: Digest realm=\"pbx\", nonce=\"n\"\r\n"))
+    assert sq_said(mut u).len() == 1 && u.take_events().contains(.Ended { id: other, why: .Failed { status: 401 } })
+}
+
+/// A copy of a good message with some of it changed, cut out or doubled.
+priv fn sq_spoil(mut t: std.Tape, text: str) -> Vec<u8> {
+    let out = sip_raw(text)
+    for _ in 0..t.uint_span(0, 6) {
+        if out.len() < 4 { break }
+        let at = t.pick(out.len())
+        match t.pick(4) {
+            0 => { out[at] = t.pick(256).to_u8() }
+            1 => out.drop_front(at / 8),
+            2 => out.truncate(at),
+            _ => {
+                let piece = out[at..std.num.min(at + 40, out.len())].to_vec()
+                for b in piece { out.push(b) }
+            }
+        }
+    }
+    out
+}
+
+test "sip: fuzz: no bytes trap the readers, and nothing malformed gets more than one short answer" {
+    verify.property(.{ seed: 11, trials: 400 }) { mut t =>
+        let base = match t.pick(4) { 0 => sq_invite(1, "a", SQ_SDP), 1 => sq_message("BYE", 2, "a", ";tag=b", ""), 2 => sq_reply_plain(), _ => "" }
+        let bytes = if base.is_empty() { t.bytes(600) } else { sq_spoil(mut t, base) }
+        let _ = try sip_read(bytes.view_of())
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        let _ = try SipSound.parse(text)
+        let _ = SipUri.parse(text)
+        let _ = SipChallenge.parse("Digest ${text}")
+        let _ = SipNet.parse(text)
+        let s = SipStream.new()
+        s.push(bytes.view_of())
+        for _ in 0..4u64 { let _ = s.next() }
+        let u = sq_agent()
+        u.receive(0, SipFlow { tcp: false, at: tk_at(1) }, bytes.view_of())
+        let sent = u.take_sends()
+        sent.len() <= 1 && sent.all { x => x.bytes.len() <= bytes.len() + 400 }
+    }
+}
+
+priv fn sq_tag(text: str) -> str {
+    let m = sip_read(sip_raw(text).view_of()) catch { _ => return "" }
+    freemix.network.sip_param(m.header("to") ?? "", "tag") ?? ""
+}
+
+priv fn sq_reply_plain() -> str { "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bKx\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:c@d>;tag=2\r\nCall-ID: x\r\nCSeq: 1 INVITE\r\nContact: <sip:c@10.0.0.2>\r\nContent-Length: 0\r\n\r\n" }
+
+test "sip: fuzz: any order of messages, answers and commands keeps the agent bounded and ends quiet" {
+    verify.property(.{ seed: 23, trials: 150 }) { mut t =>
+        let u = sq_agent(t.bool())
+        let now: u64 = 0
+        let last: Vec<str> = []
+        let good = true
+        for _ in 0..60u64 {
+            now += t.uint_span(0, 9_000)
+            let tag = ["a", "b", "c", "d", "e", "f"][t.pick(6)].clone()
+            let cseq = t.uint_span(1, 3)
+            let id = t.uint_span(1, 8)
+            let flow = SipFlow { tcp: t.bool(), at: tk_at(t.uint_span(1, 9)) }
+            match t.pick(11) {
+                0 | 1 => u.receive(now, flow, sip_raw(sq_invite(cseq, tag, if t.bool() { SQ_SDP } else { "" })).view_of()),
+                2 => {
+                    let method = ["ACK", "BYE", "CANCEL", "INFO", "OPTIONS", "INVITE"][t.pick(6)].clone()
+                    // With our own tag as often as the last thing we said has one.
+                    let ours = if last.is_empty() { "" } else { sq_tag(last[t.pick(last.len())]) }
+                    u.receive(now, flow, sip_raw(sq_message(method, cseq, tag, if ours.is_empty() { "" } else { ";tag=${ours}" }, if t.bool() { SQ_SDP } else { "" })).view_of())
+                }
+                3 | 4 => if !last.is_empty() {
+                    let status = ["100 Trying", "180 Ringing", "200 OK", "401 No", "404 No", "491 Wait", "481 Gone", "302 Moved"][t.pick(8)].clone()
+                    let asked = last[t.pick(last.len())].clone()
+                    if !asked.starts_with("SIP/") {
+                        u.receive(now, flow, sip_raw(sq_reply(asked, status, "Contact: <sip:q@10.0.0.4>\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"\r\nContent-Type: application/sdp\r\n", if t.bool() { SQ_SDP } else { "" })).view_of())
+                    }
+                },
+                5 => { let _ = try u.answer(now, id) }
+                6 => { let _ = try u.hang_up(now, id) }
+                7 => { let _ = try u.hold(now, id, t.bool()) }
+                8 => { let _ = try u.dial(now, "sip:z@10.0.0.4") }
+                9 => u.receive(now, flow, t.bytes(200).view_of()),
+                _ => u.tick(now),
+            }
+            for m in sq_said(mut u) { last.push(m.clone()) }
+            if last.len() > 12 { last.drop_front(last.len() - 12) }
+            let (live, _) = u.sizes()
+            if live > 4 { good = false }
+        }
+        // Everybody goes away: within the timers nothing is left.
+        u.close(now)
+        for _ in 0..400u64 { now += 500; u.tick(now) }
+        let _ = u.take_sends()
+        good && u.sizes() == (0, 0)
+    }
+}
+
+test "sip: fuzz: no packet traps a line, and it always gives as much sound as is asked for" {
+    verify.property(.{ seed: 37, trials: 120 }) { mut t =>
+        let media = SipMedia { codec: .Pcmu, at: tk_at(1).with_port(6_000), digits: .Some(101), sends: true, hears: true }
+        let l = SipLine.new(media, tk_at(1), [5u8; 32][..], 0)
+        let now: u64 = 0
+        let good = true
+        for _ in 0..80u64 {
+            now += t.uint_span(0, 60)
+            let packet = freemix.network.RtpPacket { marker: t.bool(), payload_type: [0u8, 8, 101, 13, 96][t.pick(5)], sequence: t.pick(65_536).to_u16(), timestamp: t.uint_span(0, 0xffff_ffff).to_u32(), ssrc: t.pick(3).to_u32(), csrc: [], extension: .None, payload: t.bytes(1_300) }
+            let bytes = if t.bool() { t.bytes(300) } else { packet.build() catch { _ => [] } }
+            if t.pick(5) == 0 { l.report(now, media.at, bytes.view_of()) } else { l.packet(now, media.at, bytes.view_of()) }
+            let frames = t.uint_span(0, 1_500)
+            if l.hear(frames).len() != frames { good = false }
+            let _ = l.sends(now)
+        }
+        for v in l.hear(4_800) { if !(v > -4.0 && v < 4.0) { good = false } }
+        good
+    }
+}

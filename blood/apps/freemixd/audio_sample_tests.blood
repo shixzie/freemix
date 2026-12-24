@@ -36,9 +36,9 @@ test "audio sample: Master keeps its sides and an input is one truthful channel 
     meter_tick(mut live, mut show, project, 0.5, -0.25)
     let .Some(next) = audio_sample(meter_server(), show, live) else { assert false; return }
     assert next.sequence == m.sequence + 1 && next.start_sample == 1600 && next.end_sample == 3200
-    // Muting shows at once, although the mixer's own RMS still falls.
+    // Muting shows after its one block, although the mixer's own RMS still falls.
     show.inputs[0].strip.muted = true
-    meter_tick(mut live, mut show, project, 0.5, -0.25)
+    for _ in 0..2 { meter_tick(mut live, mut show, project, 0.5, -0.25) }
     let .Some(quiet) = audio_sample(meter_server(), show, live) else { assert false; return }
     assert quiet.inputs[0].channels[0].peak_millionths == 0 && quiet.inputs[0].channels[0].rms_millionths == 0
     assert quiet.master[0].peak_millionths == 0

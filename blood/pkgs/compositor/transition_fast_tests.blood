@@ -1,0 +1,46 @@
+namespace freemix.compositor
+
+priv fn perf_noise(width: u64, height: u64, seed: u32) -> freemix.types.RawVideo {
+    let format = default_output_format(width, height, [])
+    let data: Vec<u8> = Vec.with_capacity<u8>(width * height * 4)
+    let v = seed
+    for _ in 0..width * height * 4 {
+        v = v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        data.push((v >> 24).to_u8())
+    }
+    freemix.types.RawVideo { data, format, pts_ns: 7, duration_ns: 9, keyframe: true }
+}
+
+test "perf: every transition by rows gives the bytes of the plain one" {
+    let kinds: Vec<TransitionKind> = [.Cut, .Fade, .AlphaFade, .Zoom, .Merge, .DipThroughColor { color: Rgba8.new(9, 20, 30, 255) }]
+    for direction in [WipeDirection.LeftToRight, .RightToLeft, .TopToBottom, .BottomToTop] {
+        kinds.push(.Wipe { direction, soft_edge: 0 })
+        kinds.push(.Wipe { direction, soft_edge: 5 })
+        kinds.push(.Slide { direction })
+    }
+    for (width, height) in [(37u64, 11u64), (64u64, 9u64), (3u64, 2u64), (1u64, 1u64)] {
+        let a = perf_noise(width, height, 1)
+        let b = perf_noise(width, height, 2)
+        for kind in kinds {
+            for (n, d) in [(0u64, 30u64), (1u64, 30u64), (13u64, 30u64), (29u64, 30u64), (30u64, 30u64), (4_999u64, 10_000u64), (7u64, 65_535u64)] {
+                let plan = TransitionPlan.compile(kind, n, d)?
+                assert(execute_transition_fast(plan, a, b)? == execute_transition(plan, a, b)?)
+            }
+        }
+    }
+}
+
+test "perf: a mix is exact for all pairs of codes" {
+    // Every code against every code, as one row.
+    let a: Vec<u8> = Vec.with_capacity<u8>(65_536)
+    let b: Vec<u8> = Vec.with_capacity<u8>(65_536)
+    for i in 0..65_536u64 {
+        a.push((i / 256).to_u8())
+        b.push((i % 256).to_u8())
+    }
+    let out = Vec.zeroed_u8(65_536)
+    for (n, d) in [(1u64, 2u64), (1u64, 3u64), (22u64, 45u64), (59u64, 60u64), (1_799u64, 3_600u64), (3_571u64, 3_593u64), (1u64, 9_973u64), (3_333u64, 10_000u64), (9_999u64, 10_000u64)] {
+        mix_row(a, b, n, d, mut out)
+        for i in 0..65_536u64 { assert(out[i] == blend_channel_u8(a[i], b[i], n, d)) }
+    }
+}

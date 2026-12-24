@@ -1,0 +1,13 @@
+namespace freemix.devices
+
+/// The display that a launch grant would choose, for a source that an Admin
+/// admits while the show runs. Linux only, so a worker may call it: a Mac's
+/// displays are chosen on the main thread. `node` names a PipeWire node;
+/// without one `number` counts the displays from 1.
+pub fn linux_display(number: u64, node: str) -> Device needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    if !(std.os.target() is .Linux) { fail DeviceError.Unsupported }
+    if !node.is_empty() { return probe_linux(.Screen, node)? }
+    let found = linux_devices(.Screen)?
+    if number == 0 || number > found.len() { fail DeviceError.Lost }
+    probe_linux(.Screen, found[number - 1].key)?
+}

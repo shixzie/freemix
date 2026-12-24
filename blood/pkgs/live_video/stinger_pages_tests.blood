@@ -1,0 +1,31 @@
+namespace freemix.live_video
+
+test "stinger paging: an ordinal shows its own picture or the newest earlier one, whichever pass brought it" {
+    let cache = Cache.new()
+    let show = test_show()
+    let id = freemix.switcher.input(3)
+    let c = Canvas { width: 8, height: 4, design: freemix.model.Project {}.settings.video.dims, rate: show.frame_rate, frame: 0 }
+    let shade = [solid(c, 0, 0, 0, 90), solid(c, 1, 0, 0, 90)].to_vec()
+    assert !cache.install_stinger_paged(id, shade.clone(), 2)
+    assert cache.install_stinger_paged(id, move shade, 10)
+    assert cache.stinger_ordinal(id, 0) == .Some(0) && cache.stinger_ordinal(id, 7) == .Some(1)
+    // Resident ordinals, ordinals past the end and other sizes are not pages.
+    assert !cache.page_stinger(id, 1, 1, solid(c, 9, 0, 0, 90)) && !cache.page_stinger(id, 1, 10, solid(c, 9, 0, 0, 90))
+    let big = c
+    big.width = 16
+    assert !cache.page_stinger(id, 1, 4, solid(big, 9, 0, 0, 90))
+    assert cache.page_stinger(id, 1, 7, solid(c, 7, 0, 0, 90)) && cache.page_stinger(id, 2, 4, solid(c, 4, 0, 0, 90))
+    for (at, shown) in [(1u64, 1u64), (3, 1), (4, 4), (6, 4), (7, 7), (9, 7), (500, 7)] {
+        assert cache.stinger_ordinal(id, at) == .Some(shown)
+        assert stinger_tags(cache, id, at)[0].0 == shown
+    }
+    // A pass has one picture here, and giving it up takes that one only.
+    assert cache.page_stinger(id, 1, 8, solid(c, 8, 0, 0, 90))
+    assert cache.stinger_ordinal(id, 7) == .Some(4) && cache.stinger_ordinal(id, 9) == .Some(8)
+    cache.forget_stinger_pass(id, 1)
+    cache.forget_stinger_pass(id, 77)
+    assert cache.stinger_ordinal(id, 9) == .Some(4) && stinger_tags(cache, id, 9)[0].0 == 4
+    // Another clip under the same input starts without the pages of the old one.
+    assert cache.install_stinger(id, [solid(c, 50, 0, 0, 90)].to_vec())
+    assert stinger_tags(cache, id, 4)[0].0 == 50 && !cache.page_stinger(id, 2, 5, solid(c, 5, 0, 0, 90))
+}

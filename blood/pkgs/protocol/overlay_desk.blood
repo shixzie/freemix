@@ -118,6 +118,8 @@ pub struct OverlayDeskChannel {
     pub queued: u32
     /// A padlock holds its transition, appearance and outputs.
     pub locked: bool
+    /// The project's own padlock is closed: it holds the queue too.
+    @std.Json(omit_empty: true) pub project_locked: Option<bool> = .None
     /// The project outputs that show it when they route their own overlays.
     @std.Json(omit_empty: true) pub outputs: Vec<WireOutputId> = []
 }

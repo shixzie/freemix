@@ -9,7 +9,7 @@ pick_ports
 make_tokens
 
 conformance() {
-    FREEMIX_CONTROL_TOKEN="$OPERATOR" python3 -u tools/e2e/mcp_conformance.py "$FM_BIN/freemix-cli" "$CONTROL" "$1" || fail "conformance $1"
+    FREEMIX_CONTROL_TOKEN="$OPERATOR" FM_EDITOR_TOKEN="$ADMIN" python3 -u tools/e2e/mcp_conformance.py "$FM_BIN/freemix-cli" "$CONTROL" "$1" || fail "conformance $1"
 }
 
 conformance offline

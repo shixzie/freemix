@@ -1,0 +1,268 @@
+namespace freemixd_main
+
+// Plays long Stinger clips from their first quarter of a second in memory and a decoder pass behind it. The next
+// pass is always PARKED: its file is probed and watched, but no FFmpeg runs, since one that waits holds 200 to
+// 600 MB of 1080p pictures itself. The take starts it, and the pictures in memory cover the time it needs (60 to
+// 180 ms measured). The pass after it is ordered at once, so the slot is ready again long before the take is over.
+// Everything here runs once a frame, before the render, and never waits.
+//
+// LATE DECODER: hold last. The run goes on in the switcher's own time, so the cut falls on its frame; the
+// picture that is due shows as soon as it comes, and those that were missed are skipped. Each Program frame
+// that shows a held picture counts in `StingerBuffer.late`.
+
+/// A clip that is no larger than this stays whole.
+priv const STINGER_WHOLE_BYTES: u64 = 48 * 1024 * 1024
+/// What a longer one keeps, unless that is more than the bytes: 8 pictures at 1080p30, 12 at 1080p60.
+priv const STINGER_HEAD_MS: u64 = 250
+priv const STINGER_HEAD_BYTES: u64 = 96 * 1024 * 1024
+/// Pictures a running pass may be ahead.
+priv const STINGER_RING: u64 = 4
+/// Pictures of a running pass beside its ring: two queued, one arriving, one overdue and the one on
+/// air. A parked one has none.
+priv const STINGER_RUN_PLACES: u64 = 5
+/// Passes of all clips together: one parked for each of eight slots and four more on air.
+priv const MAX_STINGER_PASSES: u64 = 12
+
+@derive(Copy)
+priv struct StingerPass {
+    ticket: u64
+    running: bool = false
+    /// The last ordinal taken from it.
+    at: Option<u64> = .None
+    ended: bool = false
+    reserved: u64 = 0
+}
+
+/// A take of the clip on one mix.
+@derive(Copy)
+priv struct StingerRun {
+    mix: u8
+    ordinal: u64
+    ticket: Option<u64> = .None
+}
+
+priv struct StingerRoll {
+    next: u64 = 0
+    /// Passes of all clips, and their bytes.
+    count: u64 = 0
+    bytes: u64 = 0
+    /// Tickets of withdrawn clips, to be cancelled on the next frame.
+    dead: Vec<u64> = []
+}
+
+priv fn stinger_head_places(frame_bytes: u64, rate: freemix.types.FrameRate) -> u64 {
+    let one = std.num.max<u64>(frame_bytes, 1)
+    let cover = (rate.num * STINGER_HEAD_MS + rate.den * 1000 - 1) / (rate.den * 1000)
+    std.num.clamp(std.num.max(STINGER_WHOLE_BYTES / one, std.num.min(cover, STINGER_HEAD_BYTES / one)), 2u64, 3600u64)
+}
+
+/// The clip's own pictures again, without its sound, which stays in memory.
+priv fn stinger_pass_spec(whole: freemix.live_source.SourceSpec) -> freemix.live_source.SourceSpec {
+    let spec = whole.clone()
+    spec.audio = false
+    spec.audio_stream = .None
+    spec.require_video = true
+    spec.paused = true
+    spec.parked = true
+    spec.buffer_frames = 2
+    move spec
+}
+
+/// Where each mix is in the clip of `input` on this frame, as the renderer will ask for it.
+priv fn stinger_positions(show: freemix.engine.ShowState, input: freemix.types.InputId, total: u64) -> Vec<StingerRun> {
+    let out: Vec<StingerRun> = []
+    for mix in show.switcher.mixes {
+        let (kind, num, den) = if mix.t_bar is .Some(bar) { (bar.kind, bar.mix_numerator(), bar.mix_denominator()) }
+            else if mix.transition is .Some(run) { (run.kind, run.mix_numerator(), run.duration_frames) }
+            else { continue }
+        let .Stinger { slot } = kind else { continue }
+        if num >= den { continue }
+        let .Some(state) = show.switcher.stinger_slot(slot) else { continue }
+        let .Some(desc) = state.descriptor else { continue }
+        if freemix.live_video.open_source(show, desc.media_input) != .Some(input) { continue }
+        out.push(StingerRun { mix: mix.number, ordinal: std.num.min(num.to_u64(), total - 1) })
+    }
+    move out
+}
+
+priv fn reserve_roll(mut roll: StingerRoll, resident: u64, held: u64, bytes: u64) -> bool needs { freemix.live_source.Sources } {
+    let total = roll.bytes - held + bytes
+    if (try freemix.live_source.Sources.reserve_stinger_bytes(resident + total)).is_err() && bytes > held { return false }
+    roll.bytes = total
+    true
+}
+
+priv fn end_pass(mut clip: StingerLoad, mut roll: StingerRoll, resident: u64, mut video: freemix.live_video.Cache, index: u64)
+    needs { StingerPasses, freemix.live_source.Sources } {
+    let .Some(pass) = clip.passes.try_remove(index) else { return }
+    StingerPasses.cancel(pass.ticket)
+    video.forget_stinger_pass(clip.input, pass.ticket)
+    let _ = reserve_roll(mut roll, resident, pass.reserved, 0)
+    roll.count -= 1
+}
+
+/// Orders one more pass. It stays parked until `run_pass`.
+priv fn order_pass(mut clip: StingerLoad, mut roll: StingerRoll) -> bool needs { StingerPasses } {
+    let .Some(spec) = clip.spec else { return false }
+    if roll.count >= MAX_STINGER_PASSES { return false }
+    let ticket = roll.next + 1
+    if !StingerPasses.order(StingerOrder { ticket, spec: stinger_pass_spec(spec), skip: clip.head }) { return false }
+    roll.next = ticket
+    roll.count += 1
+    clip.passes.push(StingerPass { ticket })
+    true
+}
+
+/// Gives a take its pass: the parked one, or a new one that has to catch up. None without memory for it; the
+/// take then holds, and asks again on the next frame.
+priv fn run_pass(mut clip: StingerLoad, mut roll: StingerRoll, resident: u64) -> Option<u64>
+    needs { StingerPasses, freemix.live_source.Sources } {
+    if !(clip.passes.any { pass => !pass.running }) && !order_pass(mut clip, mut roll) { return .None }
+    for i in 0..clip.passes.len() {
+        if clip.passes[i].running { continue }
+        let places = STINGER_RING
+        if !reserve_roll(mut roll, resident, 0, clip.frame_bytes * (STINGER_RUN_PLACES + places)) {
+            places = 1
+            if !reserve_roll(mut roll, resident, 0, clip.frame_bytes * (STINGER_RUN_PLACES + places)) { return .None }
+        }
+        clip.passes[i].reserved = clip.frame_bytes * (STINGER_RUN_PLACES + places)
+        clip.passes[i].running = true
+        StingerPasses.start(clip.passes[i].ticket, places)
+        return .Some(clip.passes[i].ticket)
+    }
+    .None
+}
+
+priv fn pass_index(clip: StingerLoad, ticket: Option<u64>) -> Option<u64> {
+    let .Some(id) = ticket else { return .None }
+    for i in 0..clip.passes.len() { if clip.passes[i].ticket == id { return .Some(i) } }
+    .None
+}
+
+/// Follows the takes of one clip. A take that starts over or runs backwards gets a new pass, never what is
+/// left of its old one. Takes at the same place share a pass.
+priv fn follow_runs(mut clip: StingerLoad, mut roll: StingerRoll, resident: u64, mut video: freemix.live_video.Cache,
+    show: freemix.engine.ShowState) needs { StingerPasses, freemix.live_source.Sources } {
+    let now = stinger_positions(show, clip.input, clip.report.frames)
+    for run in mut now {
+        for old in clip.runs {
+            if old.mix != run.mix { continue }
+            let kept = pass_index(clip, old.ticket) is .Some(i) && old.ordinal <= run.ordinal &&
+                (clip.passes[i].at ?? 0) <= run.ordinal
+            if kept { run.ticket = old.ticket }
+        }
+    }
+    // Before new ones are ordered, so that their memory and places are free.
+    let i = 0u64
+    while i < clip.passes.len() {
+        let pass = clip.passes[i]
+        if pass.running && !(now.any { run => run.ticket == Option.Some(pass.ticket) }) {
+            end_pass(mut clip, mut roll, resident, mut video, i)
+        } else { i += 1 }
+    }
+    for i in 0..now.len() {
+        if now[i].ticket.is_some() { continue }
+        for other in now {
+            if other.ticket.is_some() && other.ordinal == now[i].ordinal { now[i].ticket = other.ticket; break }
+        }
+        if now[i].ticket.is_none() { now[i].ticket = run_pass(mut clip, mut roll, resident) }
+    }
+    clip.runs = move now
+}
+
+/// Brings the due pictures to the renderer and counts the takes that have to hold.
+priv fn page_runs(mut clip: StingerLoad, mut video: freemix.live_video.Cache) needs { StingerPasses } {
+    for pass in mut clip.passes {
+        if !pass.running { continue }
+        let due = 0u64
+        for run in clip.runs { if run.ticket == Option.Some(pass.ticket) { due = std.num.max(due, run.ordinal) } }
+        if due < clip.head { continue }
+        if StingerPasses.take(pass.ticket, due) is .Some(next) {
+            let ordinal = next.ordinal
+            if video.page_stinger(clip.input, pass.ticket, ordinal, move next.frame) { pass.at = .Some(ordinal) }
+        }
+        let state = StingerPasses.state(pass.ticket)
+        // Sound that outlasts the pictures counts as frames of the clip; they show the last picture.
+        pass.ended = state.ended && state.fault.is_none()
+    }
+    for run in clip.runs {
+        if run.ordinal < clip.head { continue }
+        let over = pass_index(clip, run.ticket) is .Some(i) && clip.passes[i].ended
+        if !over && video.stinger_ordinal(clip.input, run.ordinal) != .Some(run.ordinal) { clip.report.late += 1 }
+    }
+}
+
+/// Keeps one pass parked. The answer is a fault that means the clip can no longer be read.
+priv fn keep_waiting(mut clip: StingerLoad, mut roll: StingerRoll, resident: u64, mut video: freemix.live_video.Cache,
+    show: freemix.engine.ShowState) -> Option<freemix.live_source.SourceError> needs { StingerPasses, freemix.live_source.Sources } {
+    if clip.lost.is_some() { return .None }
+    for i in 0..clip.passes.len() {
+        if clip.passes[i].running { continue }
+        let state = StingerPasses.state(clip.passes[i].ticket)
+        if state.fault is .Some(error) {
+            end_pass(mut clip, mut roll, resident, mut video, i)
+            // The system was short of something; the file may be fine.
+            if error == .Capacity || error == .Process || error == .Busy {
+                clip.retry_frame = show.current_frame + 5 * show.frame_rate.fps_nominal()
+                clip.report.state = "ready"
+                return .None
+            }
+            return .Some(error)
+        }
+        if state.ready { clip.report.state = "ready" }
+        return .None
+    }
+    if show.current_frame < clip.retry_frame { return .None }
+    if !order_pass(mut clip, mut roll) {
+        // Too many passes on air. A take then opens its pass itself and may hold.
+        clip.retry_frame = show.current_frame + show.frame_rate.fps_nominal()
+        clip.report.state = "ready"
+    }
+    .None
+}
+
+/// Once a frame, after the switcher moved on and before anything is drawn.
+priv fn roll_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState)
+    needs { StingerPasses, freemix.live_source.Sources } {
+    while pool.roll.dead.try_pop() is .Some(ticket) { StingerPasses.cancel(ticket) }
+    let i = 0u64
+    while i < pool.loads.len() {
+        if pool.loads[i].head == 0 { i += 1; continue }
+        let resident = pool.bytes
+        follow_runs(mut pool.loads[i], mut pool.roll, resident, mut video, show)
+        page_runs(mut pool.loads[i], mut video)
+        let fault = keep_waiting(mut pool.loads[i], mut pool.roll, resident, mut video, show)
+        let rolling = 0u64
+        for pass in pool.loads[i].passes { rolling += pass.reserved }
+        pool.loads[i].report.rolling = rolling
+        if fault is .Some(error) { pool.loads[i].lost = .Some(error) }
+        // A take on air keeps what there is. After it the slot says why it cannot play again.
+        if pool.loads[i].lost is .Some(error) && pool.loads[i].runs.is_empty() {
+            let report = StingerBuffer { input: pool.loads[i].input.value, generation: pool.loads[i].report.generation
+                late: pool.loads[i].report.late, state: "failed", fault: .Some(std.text.show(error)) }
+            empty_clip(mut pool, mut video, i)
+            pool.loads[i].report = move report
+        }
+        i += 1
+    }
+}
+
+/// Gives back everything a clip holds. Its passes are cancelled on the next frame, or when the worker ends.
+priv fn empty_clip(mut pool: StingerPool, mut video: freemix.live_video.Cache, index: u64) needs { freemix.live_source.Sources } {
+    let input = pool.loads[index].input
+    while pool.loads[index].passes.try_pop() is .Some(pass) {
+        pool.roll.dead.push(pass.ticket)
+        pool.roll.bytes -= pass.reserved
+        pool.roll.count -= 1
+    }
+    pool.loads[index].runs = []
+    pool.loads[index].head = 0
+    pool.loads[index].lost = .None
+    video.drop_stinger(input)
+    for i in 0..pool.tracks.len() {
+        if pool.tracks[i].input == input { let _ = pool.tracks.try_remove(i); break }
+    }
+    pool.bytes -= pool.loads[index].report.bytes
+    pool.loads[index].report.bytes = 0
+    let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes + pool.roll.bytes)
+}

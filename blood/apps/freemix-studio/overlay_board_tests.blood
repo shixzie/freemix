@@ -328,6 +328,24 @@ test "overlay board: a padlock holds the settings but not the channel" {
     assert s.drafts.is_empty() && ob_form_off(s).en == ob_padlocked().en && ob_enabled(s, data, OB_OFF)
 }
 
+test "overlay board: the project's padlock turns the queue off and says why, but not Next" {
+    let data = obt_data(.Admin)
+    let row = obt_first(data)
+    row.locked = true
+    row.project_locked = .Some(true)
+    obt_row(mut data, 5, row)
+    let s = obt_state(data)
+    ob_choose_input(mut s, 2)
+    for tag in [OB_ADD, OB_INSERT, OB_REMOVE, OB_CLEAR] { assert ob_off(s, data, tag).en == "The project's padlock is closed." && !ob_enabled(s, data, tag) }
+    assert ob_enabled(s, data, OB_NEXT)
+    // An input's padlock leaves the queue alone.
+    row.project_locked = .None
+    obt_row(mut data, 6, row)
+    let open = obt_state(data)
+    ob_choose_input(mut open, 2)
+    assert ob_enabled(open, data, OB_ADD) && ob_enabled(open, data, OB_CLEAR)
+}
+
 test "overlay board: a change in doubt repeats with its first token, and off still works" {
     let data = obt_data(.Operator)
     let s = obt_state(data)

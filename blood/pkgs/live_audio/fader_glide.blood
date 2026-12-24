@@ -64,24 +64,40 @@ priv fn glide_bus(mut block: [f32], g: Ramp) {
 }
 
 /// Master and the aux buses: the level the last block ended on, and this
-/// one's. A mute is a cut in both directions.
+/// one's. A mute is a level of zero, so it goes over one block both ways.
 priv fn bus_glides(last: Option<[f32; 8]>, show: freemix.engine.ShowState) -> [Ramp; 8] {
     let to = bus_gains(show)
     let out: [Ramp; 8] = [Ramp {}; 8]
-    for k in 0..8 {
-        let muted = if k == 0 { show.master_muted } else { k <= show.aux_buses.len() && show.aux_buses[k - 1].muted }
-        let from = if last is .Some(held) && !muted && held[k] >= 0.0 { held[k] } else { to[k] }
-        out[k] = Ramp { from, to: to[k] }
+    for k in 0..8 { out[k] = Ramp { from: if last is .Some(held) { held[k] } else { to[k] }, to: to[k] } }
+    out
+}
+
+/// What to remember for the next block.
+priv fn bus_levels(gains: [Ramp; 8]) -> [f32; 8] {
+    let out: [f32; 8] = [0.0f32; 8]
+    for k in 0..8 { out[k] = gains[k].to }
+    out
+}
+
+/// A strip's mute, apart from its fader: one that is moved behind a mute is
+/// heard at its new level when the strip comes back.
+priv fn mute_fade(last: Option<f32>, muted: bool) -> Ramp {
+    let to: f32 = if muted { 0.0 } else { 1.0 }
+    Ramp { from: last ?? to, to }
+}
+
+/// The aux sends of a strip. One that is off has the level zero.
+priv fn send_glides(last: Option<[f32; 7]>, strip: freemix.engine.EngineStrip) -> [Ramp; 7] {
+    let out: [Ramp; 7] = [Ramp { from: 0.0, to: 0.0 }; 7]
+    for j in 0..strip.aux_sends.len() {
+        let to: f32 = if strip.aux_sends[j].enabled { linear(strip.aux_sends[j].level_millidb) } else { 0.0 }
+        out[j] = Ramp { from: if last is .Some(held) { held[j] } else { to }, to }
     }
     out
 }
 
-/// What to remember for the next block. A muted bus has no level.
-priv fn bus_levels(gains: [Ramp; 8], show: freemix.engine.ShowState) -> [f32; 8] {
-    let out: [f32; 8] = [0.0f32; 8]
-    for k in 0..8 {
-        let muted = if k == 0 { show.master_muted } else { k <= show.aux_buses.len() && show.aux_buses[k - 1].muted }
-        out[k] = if muted { -1.0 } else { gains[k].to }
-    }
+priv fn send_levels(glides: [Ramp; 7]) -> [f32; 7] {
+    let out: [f32; 7] = [0.0f32; 7]
+    for j in 0..7 { out[j] = glides[j].to }
     out
 }

@@ -92,3 +92,24 @@ class WebKit(Page):
         except ProcessLookupError:
             pass
         self.child.wait()
+
+
+class Shelf:
+    """The interface of the other browsers: here every page is a browser of its own."""
+
+    def __init__(self, trust=None):
+        self.open, self.version = [], "WebKitGTK"
+        if trust:
+            raise Failed("trust the root in a mount namespace, as web_webkit.sh does")
+
+    def context(self):
+        return None
+
+    def page(self, context, width=390, height=844, phone=True):
+        self.open.append(WebKit(width, height))
+        self.version = self.open[-1].version
+        return self.open[-1]
+
+    def close(self):
+        for one in self.open:
+            one.close()

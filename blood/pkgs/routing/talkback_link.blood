@@ -147,7 +147,8 @@ pub fn TalkLink.answer(mut link: TalkLink, message: freemix.protocol.TalkbackMes
             if link.lease != .Some(lease) || link.key != status.key { talk_drop_mic(mut link) }
             link.lease = .Some(lease)
             link.key = status.key
-            link.talking = false
+            // A guest or an intercom channel.
+            link.talking = !status.channels.is_empty()
             for line in status.lines { if line.talking { link.talking = true } }
         },
         .Sound(reply) => {

@@ -1,0 +1,106 @@
+namespace freemixd_main
+
+// The daemon's timecode desk on real LTC sound, frame by frame, as the driver
+// calls it. The sound comes from this project's writer; files of another
+// maker's are in tools/e2e/ltc_files.sh and ltc_daemon.sh.
+
+priv fn td_show(rate: freemix.types.FrameRate) -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = rate
+    show.current_frame = 1_000
+    show.utc_ms = .Some(1_798_106_400_000)
+    move show
+}
+
+priv fn td_setup(show: freemix.engine.ShowState) -> freemix.model.HouseTimecode fails { std.NotFound } {
+    let zone = freemix.clock.ZoneRules.fixed("UTC") ?? fail std.NotFound {}
+    freemix.model.HouseTimecode { input: .Some(show.inputs[0].id), channel: 2, zone, hold_ms: 400 }
+}
+
+/// Samples of a frame, as the mixer counts them.
+priv fn td_samples(frame: u64, rate: freemix.types.FrameRate) -> u64 {
+    (frame + 1) * 48_000 * rate.den / rate.num - frame * 48_000 * rate.den / rate.num
+}
+
+/// Stereo with the timecode on the right and a tone on the left.
+priv fn td_block(show: freemix.engine.ShowState, one: [f32]) -> freemix.live_audio.SourceBlock {
+    let samples: Vec<f32> = []
+    for i in 0..one.len { samples.push(if i % 100 < 50 { 0.3 } else { -0.3 }); samples.push(one[i]) }
+    freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples, channels: 2 }
+}
+
+test "timecode desk: the next frame's label is exact, a dropout is held and then lost, and a missing channel says so" {
+    let show = td_show(freemix.types.FPS_25)
+    show.house.setup = .Some(td_setup(show)?)
+    let desk = TimecodeDesk {}
+    let encoder = freemix.timecode_ltc.LtcEncoder.new(48_000, 0.1)
+    let first = 10u64 * 90_000 - 20
+    for i in 0..40u64 {
+        let sound: Vec<f32> = []
+        encoder.render(freemix.timecode_ltc.LtcLabel { timecode: freemix.timecode_ltc.ltc_label(first + i, 25, false) }, 25, 0, 1, 1920, mut sound)
+        timecode_tick(mut desk, show, [td_block(show, sound)], 1920)
+        let s = desk.sample ?? fail std.NotFound {}
+        assert s.frame == show.current_frame + 1
+        if i >= 4 {
+            assert s.phase == .Locked && s.rate == 25 && s.speed_permille == 1000
+            assert s.label_us == .Some((first + i + 1).to_i64() * 40_000)
+            // What a recording that begins on this frame gets.
+            assert timecode_at(desk, show.current_frame, show.frame_rate) == .Some(first + i)
+        }
+        show.current_frame += 1
+    }
+    for i in 0..20u64 {
+        timecode_tick(mut desk, show, [], 1920)
+        let s = desk.sample ?? fail std.NotFound {}
+        if i >= 3 && i < 9 { assert s.phase == .Holding && s.label_us == .Some((first + 41 + i).to_i64() * 40_000) }
+        if i > 11 { assert s.phase == .Lost && s.label_us.is_none() }
+        // The show's own count goes on.
+        assert timecode_at(desk, show.current_frame, show.frame_rate) == .Some(first + 40 + i)
+        show.current_frame += 1
+    }
+    let mono = freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: [0.0, 0.0], channels: 1 }
+    timecode_tick(mut desk, show, [mono], 2)
+    assert desk.sample is .Some(s) && s.phase == .NoChannel
+    show.house.setup = .None
+    timecode_tick(mut desk, show, [], 1920)
+    assert desk.sample.is_none() && desk.sound.is_empty()
+}
+
+test "timecode desk: the output reads back as the show's time at every rate, also at two pictures to a frame" {
+    for row in [(freemix.types.FPS_25, 25u64), (freemix.types.FPS_30, 30), (freemix.types.FPS_2997, 30), (freemix.types.FPS_2398, 24), (freemix.types.FPS_50, 25), (freemix.types.FPS_5994, 30)] {
+        let (rate, count) = row
+        let show = td_show(rate)
+        let setup = td_setup(show)?
+        setup.input = .None
+        setup.output = .Some(freemix.model.TimecodeOutput { bus: 1, side: .Left })
+        show.house.setup = .Some(setup)
+        let desk = TimecodeDesk {}
+        let decoder = freemix.timecode_ltc.LtcDecoder.new(48_000)
+        let rows: Vec<freemix.timecode_ltc.LtcRead> = []
+        for _ in 0..90 {
+            let samples = td_samples(show.current_frame, rate)
+            timecode_tick(mut desk, show, [], samples)
+            assert desk.sound.len() == samples && desk.sample is .Some(s) && s.sent.is_some()
+            decoder.push(desk.sound, 1, 0, mut rows)
+            show.current_frame += 1
+        }
+        assert rows.len() >= 90 / (rate.fps_nominal() / count) - 3
+        // 1 798 106 400 is ten in the morning, UTC.
+        let start = freemix.record.timecode_at_time(36_000_000_000_000, rate.num, rate.den) / (rate.fps_nominal() / count)
+        for i in 0..rows.len() {
+            let n = freemix.timecode_ltc.ltc_number(rows[i].label.timecode, count) ?? fail std.NotFound {}
+            assert n - start < 3 + i && n >= start + i && rows[i].label.timecode.drop_frame == rate.is_drop_frame()
+            if i > 0 { assert freemix.timecode_ltc.ltc_number(rows[i - 1].label.timecode, count) == .Some(n - 1) }
+        }
+    }
+}
+
+test "timecode desk: labels of another rate become the show's own numbers" {
+    let t = freemix.types.Timecode { hours: 1, minutes: 1, seconds: 0, frames: 0, drop_frame: false }
+    // 01:01:00:00 has no such label at 29.97: it is 01:01:00;02.
+    let n = timecode_number_of(t, 25, 0.0, freemix.types.FPS_2997) ?? fail std.NotFound {}
+    assert freemix.record.timecode_text(n, 30_000, 1001) == .Some("01:01:00;02")
+    let half = freemix.types.Timecode { hours: 1, minutes: 0, seconds: 0, frames: 12, drop_frame: false }
+    assert timecode_number_of(half, 25, 0.5, freemix.types.FPS_50) == .Some(3600 * 50 + 25)
+    assert timecode_number_of(half, 24, 0.0, freemix.types.FPS_60) == .Some(3600 * 60 + 30)
+}

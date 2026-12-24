@@ -1,0 +1,44 @@
+namespace freemix.install
+
+priv layer At(path: str): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { let _ = cmd; fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn self_path() -> str fails { std.sys.IoError } { if path.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, "") }; path.clone() }
+    fn pid() -> u32 { 1 }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; fail std.os.Errno { code: std.os.ESRCH } }
+}
+
+test "install: a program of FreeMix is taken from the executable's own folder" {
+    assert program_path(.Some("/opt/freemix/bin"), "freemix-desktop") == "/opt/freemix/bin/freemix-desktop"
+    assert program_path(.Some("/"), "freemixd") == "/freemixd"
+    // Others come from PATH, and a path is a path.
+    for name in ["ffmpeg", "/usr/bin/freemix-desktop", "./freemix-desktop", "x/freemixd", "freemix-", "freemix"] {
+        assert program_path(.Some("/opt/freemix/bin"), name) == name
+    }
+    assert program_path(.None, "freemix-desktop") == "freemix-desktop"
+    assert dir_of("/usr/bin/freemixd (deleted)") == .Some("/usr/bin") && dir_of("/freemixd") == .Some("/") && dir_of("bin/freemixd").is_none()
+}
+
+test "install: data comes from an option, the installation, then an absolute variable" {
+    provide { std.sys.MemFs } {
+        provide { At("/usr/bin/freemixd") } {
+            // Nothing installed: a relative variable would mean the current directory.
+            assert data_place("locale", .None, .None).is_none() && data_place("locale", .None, .Some("locale")).is_none()
+            assert data_place("locale", .None, .Some("/else")) == .Some("/else")
+            std.sys.Fs.make_dir_all("/usr/share/freemix/locale")?
+            assert data_place("locale", .None, .Some("/else")) == .Some("/usr/share/freemix/locale")
+            assert data_place("locale", .Some("mine"), .Some("/else")) == .Some("mine")
+        }
+        provide { At("") } { assert data_place("locale", .None, .None).is_none() && own_dir().is_none() }
+    }
+}
+
+test "install: programs tell their release and wires, and a stranger is told apart" {
+    let mine = version_answer("freemixd", [("protocol", "2.197"), ("desktop-bridge", "1")])
+    let .Some(a) = read_version(mine) else { assert false; return }
+    assert a.name == "freemixd" && a.release == RELEASE && a.wires.len() == 2
+    let .Some(b) = read_version("freemix-desktop 0.0.9\ndesktop-bridge 2\n") else { assert false; return }
+    assert wire_conflict(a, b) == .Some("desktop-bridge") && wire_conflict(a, a).is_none()
+    for text in ["", "ffmpeg 8.1\n", "freemixd\n", "freemixd 1 2\n", "usage: freemix-desktop nodes\n"] { assert read_version(text).is_none() }
+}

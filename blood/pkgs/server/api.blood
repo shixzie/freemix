@@ -41,8 +41,25 @@ pub fn AdmissionError.to_structured(
     let code = error.code()
     let message = error.message()
     let retryable = error.is_retryable()
-    freemix.protocol.StructuredError.new(code, message, retryable)
+    let plain = freemix.protocol.StructuredError.new(code, message, retryable)
+    if error.retry_after_ms() is .Some(ms) {
+        return plain.with_field(freemix.protocol.FieldIssue.new(freemix.protocol.SESSION_LIMIT_FIELD, freemix.protocol.SESSION_LIMIT_WORD, "${ms}"))
+    }
+    plain
 }
+
+/// When to try again, for a client whose token was good.
+pub fn AdmissionError.retry_after_ms(error: AdmissionError) -> Option<u64> {
+    match error {
+        .RateLimited { retry_after_ns } => .Some(std.num.clamp<u64>(retry_after_ns.saturating_add(999_999) / 1_000_000, 1, 10_000)),
+        .Busy { retryable, .. } => if retryable { .Some(BUSY_RETRY_MS) } else { .None },
+        .Unauthorized { .. } => .None,
+    }
+}
+
+/// Sessions end when their clients are done, so nobody can say when. Short, as
+/// most of the clients that come and go stay for one question.
+priv const BUSY_RETRY_MS: u64 = 100
 
 /// Successful admission: a Handshaking session bound to a granted principal
 /// and role ceiling.

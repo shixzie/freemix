@@ -37,7 +37,7 @@ priv fn above(free: Option<u64>, minimum: u64, need: u64) -> bool {
 priv fn check_start_space(c: LiveReplayConfig) -> Floor needs { freemix.live_sink.Volume } fails { LiveReplayError } {
     if c.minimum_free_bytes == 0 { return Floor {} }
     let free = freemix.live_sink.Volume.available(c.store.dir)
-    if !above(free, c.minimum_free_bytes, 0) { refuse("replay storage is low: ${space_text(free, c.minimum_free_bytes)}")? }
+    if !above(free, c.minimum_free_bytes, 0) { refuse("storage_full", "replay storage is low: ${space_text(free, c.minimum_free_bytes)}")? }
     Floor { free }
 }
 
@@ -78,11 +78,11 @@ priv fn need_space(mut w: Worker, action: ReplayAction) needs { ReplayFeed, free
         .SetReelMusic { .. } | .BuildReel { .. } |
         .EditReel { .. } => {
             measure_store(mut w)
-            if !above(w.floor.free, minimum, 0) { refuse("replay storage is low: ${space_text(w.floor.free, minimum)}")? }
+            if !above(w.floor.free, minimum, 0) { refuse("storage_full", "replay storage is low: ${space_text(w.floor.free, minimum)}")? }
         }
         .Export { .. } | .ExportAs { .. } => {
             let free = freemix.live_sink.Volume.available(w.config.export_dir)
-            if !above(free, minimum, 0) { refuse("export storage is low: ${space_text(free, minimum)}")? }
+            if !above(free, minimum, 0) { refuse("export_storage_full", "export storage is low: ${space_text(free, minimum)}")? }
         }
         _ => (),
     }

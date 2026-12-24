@@ -1,0 +1,108 @@
+namespace freemix_cli_main
+
+// Changes that are not in the project: capture nodes, alert rules, data feeds,
+// script modules, support bundles, cameras and control surfaces. They name the
+// run of the daemon by its log ID instead of a show revision, and what they
+// change by a code, version, serial or digest of their own. The daemon keeps
+// the answer under the retry key, so a request sent twice acts once.
+
+/// The request with the key that makes it safe to repeat. `None` for one that
+/// the daemon would carry out again.
+priv fn agent_keyed(ask: freemix.protocol.ClientMessage, key: str) -> Option<freemix.protocol.ClientMessage> {
+    let retry_key: Option<str> = .Some("agent-key-${freemix.persistence.sha256_text(key)}")
+    match ask {
+        .RelayDeskRequest(r) => .Some(.RelayDeskRequest(freemix.protocol.RelayDeskRequest { retry_key, ..r.clone() })),
+        .StatisticsRequest(r) => .Some(.StatisticsRequest(freemix.protocol.StatisticsRequest { retry_key, ..r.clone() })),
+        .HealthAlertRequest(r) => .Some(.HealthAlertRequest(freemix.protocol.HealthAlertRequest { retry_key, ..r.clone() })),
+        .FeedDeskRequest(r) => .Some(.FeedDeskRequest(freemix.protocol.FeedDeskRequest { retry_key, ..r.clone() })),
+        .ScriptDeskRequest(r) => .Some(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { retry_key, ..r.clone() })),
+        .SurfaceDeskRequest(r) => .Some(.SurfaceDeskRequest(freemix.protocol.SurfaceDeskRequest { retry_key, ..r.clone() })),
+        .PtzControlRequest(r) => .Some(.PtzControlRequest(freemix.protocol.PtzControlRequest { retry_key, ..r.clone() })),
+        _ => .None,
+    }
+}
+
+/// The plan of a call. A desk request that changes something gets its key here,
+/// so that no method can forget it.
+priv fn agent_planned(spec: AgentSpec, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let plan = agent_plan(spec.path, args, id)?
+    if !spec.write { return move plan }
+    let key = agent_text(args, "retryKey")?
+    let keyless = agent_error("internal", "This change cannot be repeated safely.")
+    match plan {
+        .Ask(ask) => {
+            let .Some(keyed) = agent_keyed(ask, key) else { fail keyless }
+            .Page(.Desk(keyed))
+        }
+        .Page(.Ptz(req)) => {
+            let .Some(.PtzControlRequest(keyed)) = agent_keyed(.PtzControlRequest(req.clone()), key) else { fail keyless }
+            .Page(.Ptz(keyed))
+        }
+        .Page(.Surface(req)) => {
+            let .Some(.SurfaceDeskRequest(keyed)) = agent_keyed(.SurfaceDeskRequest(req.clone()), key) else { fail keyless }
+            .Page(.Surface(keyed))
+        }
+        .Change(_) | .Console | .Page(_) | .Snapshot | .Outputs => plan.clone(),
+    }
+}
+
+/// Sends a change to a desk. Its receipt also has what the desk answers.
+priv fn agent_desk_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
+    path: str, args: std.json.Value, id: str, order: freemix.protocol.ClientMessage, basis: u64, until: u64)
+    -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    if agent_text(args, "project")? != server.project_id || agent_text(args, "log")? != server.log_id { fail agent_foreign() }
+    let line = freemix.protocol.encode_client_line(order) catch { _ => fail agent_bad("request") }
+    if remote_now() >= until { fail agent_refusal("deadline_exceeded", .None, .Some(basis), true) }
+    wire.sent = true
+    remote_write(fd, wire, line, until) catch { _ => fail agent_unknown() }
+    loop {
+        let next = remote_next(fd, mut wire, until) catch { _ => fail agent_unknown() }
+        let .Some(frame) = next else { fail agent_unknown() }
+        if frame is .CommandResult(.Rejected { id: got, code, message, current_revision, retryable, reason, fields }) && got == id {
+            if message.contains("outcome unknown") { fail agent_unknown() }
+            wire.sent = false
+            fail agent_reasoned(agent_refusal(code, reason, .Some(current_revision), retryable), wire, fields)
+        }
+        let .Server(msg) = frame else { continue }
+        if msg is .Error(error) {
+            // The server answers so before a desk has seen the request.
+            if error.request_id != .Some(id.clone()) { fail agent_unknown() }
+            wire.sent = false
+            fail agent_reasoned(agent_refusal(error.error.code, .None, error.current_revision, error.error.retryable), wire, error.error.fields)
+        }
+        if msg is .HandshakeResponse(_) | .Snapshot(_) { fail agent_unknown() }
+        let .Some(reply) = agent_reply(path, args, id, server, msg)? else { continue }
+        wire.sent = false
+        let .Object { keys, values } = reply.data else { fail agent_unknown() }
+        let receipt = std.json.object()
+        receipt.push("accepted", .Bool { value: true })
+        receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
+        for i in 0..keys.len() { receipt.push(keys.get(i), values.get(i)) }
+        return agent_annotate(path, server, std.num.max<u64>(basis, reply.revision), receipt.finish())?
+    }
+}
+
+// ---- What a client may assume of a method ---------------------------------
+
+/// Takes something away that was there: a pairing, a rule, an input, a mark, or
+/// what a page or a recording holds.
+priv fn agent_destructive(spec: AgentSpec) -> bool {
+    if !spec.write { return false }
+    if spec.path is "relay.approve" | "keys.set" | "history.undo" | "inputs.replaceSource" | "browser.action" { return true }
+    let word = spec.path.split(".")[1].clone()
+    for start in ["remove", "clear", "revoke", "reset", "delete", "unbind", "unplace", "replace", "close", "disc"] { if word.starts_with(start) { return true } }
+    false
+}
+
+/// The hints of the MCP specification, for one method. The three tools carry
+/// their own, which are those of the strongest method that they may run.
+priv fn agent_annotations(spec: AgentSpec) -> std.json.Value {
+    let hints = std.json.object()
+    hints.push("readOnlyHint", .Bool { value: !spec.write })
+    if spec.write {
+        hints.push("destructiveHint", .Bool { value: agent_destructive(spec) })
+        // The same arguments include the same retry key, which acts once.
+        hints.push("idempotentHint", .Bool { value: true })
+    }
+    hints.finish()
+}

@@ -34,6 +34,7 @@ priv layer DeskFixture: freemix.server.ReplayHost, DeskProbe {
 
     fn completed(now_ms: u64) -> Vec<freemix.server.ReplayReply> { [] }
 
+    fn page(_request_id: str, _ask: freemix.server.ReplayAsk) -> Option<freemix.protocol.ServerMessage> { .None }
     fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
         let settings = freemix.protocol.ReplaySettings.default()
         settings.sources = [wire(1), wire(2)]

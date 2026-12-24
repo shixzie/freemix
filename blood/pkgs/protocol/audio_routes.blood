@@ -11,6 +11,7 @@ pub const MAX_AUDIO_ROUTE_CHANNELS: u64 = 8
 pub const MAX_AUDIO_ROUTE_MEMBERS: u64 = 8
 pub const MAX_AUDIO_ROUTE_PATCHES: u64 = 64
 pub const MAX_AUDIO_ROUTE_DEVICE_CHANNELS: u32 = 16
+pub const MAX_AUDIO_ROUTE_MICROPHONES: u64 = 256
 /// A client repeats a held key well within this time.
 pub const MAX_AUDIO_ROUTE_HOLD_MS: u32 = 4_000
 
@@ -66,6 +67,48 @@ pub struct AudioPatch {
     pub routes: Vec<AudioPatchRoute>
 }
 
+/// What the daemon's headphone bus plays.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MonitorSource {
+    Program
+    /// Before Fade to Black.
+    Master
+    /// 1 through 7.
+    Aux { number: u8 }
+    /// 1 through 16.
+    Mix { number: u8 }
+    Output { output: WireOutputId }
+}
+
+/// Live, as a key: no revision, no undo and never saved.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MonitorEdit {
+    Source { source: MonitorSource }
+    Level { gain_millidb: i32 }
+    Dim { on: bool }
+    Mute { on: bool }
+    /// Hear cues after the fader (AFL) instead of before it (PFL).
+    AfterFader { on: bool }
+    /// While any input is cued, the cues are heard instead of the source.
+    Cue { input: WireInputId, on: bool }
+    ClearCues
+}
+
+/// `None` is what the daemon was launched with or the project says.
+@derive(Eq, Show, std.Json)
+pub struct MonitorDesk {
+    pub source: Option<MonitorSource>
+    pub gain_millidb: Option<i32>
+    pub dimmed: Option<bool>
+    pub muted: Option<bool>
+    pub after_fader: bool
+    pub cues: Vec<WireInputId>
+    /// How the daemon's headphone device does: off, waiting, opening or playing. `None` without one. No name and no path.
+    @std.Json(omit_empty: true) pub device: Option<str> = .None
+    /// Why it waits, as one word.
+    @std.Json(omit_empty: true) pub fault: Option<str> = .None
+}
+
 @derive(Eq, Show, std.Json)
 pub enum AudioRouteCommand {
     /// Adds a channel or replaces the one with its number.
@@ -75,13 +118,14 @@ pub enum AudioRouteCommand {
     Key { channel: u8, input: WireInputId, generation: u64, down: bool, hold_ms: Option<u32> }
     /// `None` plays nothing on the patched device.
     SetPatch { patch: Option<AudioPatch> }
+    Monitor { edit: MonitorEdit }
 }
 
 /// The durable event. It says only that something changed; those with the
 /// permission read it again.
 @derive(Copy, Eq, Show, std.Json)
 pub struct AudioRouteChange {
-    /// The intercom channel, or `None` for the patch.
+    /// The intercom channel, or `None` for the patch or the monitor.
     pub channel: Option<u8>
 }
 
@@ -96,6 +140,10 @@ pub struct IntercomTalker {
     pub held: bool
 }
 
+/// An open input that may talk, with the generation that a key names.
+@derive(Copy, Eq, Show, std.Json)
+pub struct IntercomMicrophone { pub input: WireInputId, pub generation: u64 }
+
 @derive(Eq, Show, std.Json)
 pub struct AudioRoutesMessage {
     pub request_id: str
@@ -106,6 +154,9 @@ pub struct AudioRoutesMessage {
     pub channels: Vec<IntercomChannel>
     pub talkers: Vec<IntercomTalker>
     pub patch: Option<AudioPatch>
+    /// In the show's order, up to `MAX_AUDIO_ROUTE_MICROPHONES`.
+    @std.Json(omit_empty: true) pub microphones: Vec<IntercomMicrophone> = []
+    @std.Json(omit_empty: true) pub monitor: Option<MonitorDesk> = .None
 }
 
 priv fn bad_route(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid audio route" } }
@@ -116,11 +167,11 @@ pub fn audio_routes_allowed(role: Role, web: bool) -> bool { !web && role.allows
 pub fn AudioRouteCommand.token(command: AudioRouteCommand) -> str {
     match command {
         .PutChannel { .. } => "intercom_put", .RemoveChannel { .. } => "intercom_remove", .Key { .. } => "intercom_key",
-        .SetPatch { .. } => "audio_patch_set",
+        .SetPatch { .. } => "audio_patch_set", .Monitor { .. } => "audio_monitor",
     }
 }
 
-pub fn AudioRouteCommand.is_live(command: AudioRouteCommand) -> bool { command is .Key { .. } }
+pub fn AudioRouteCommand.is_live(command: AudioRouteCommand) -> bool { command is .Key { .. } | .Monitor { .. } }
 
 priv fn route_channel(number: u8) fails { WireError } {
     if number == 0 || number.to_u64() > MAX_AUDIO_ROUTE_CHANNELS { fail bad_route("number") }
@@ -157,6 +208,31 @@ pub fn AudioPatch.validate(p: AudioPatch) fails { WireError } {
     }
 }
 
+priv fn monitor_source(source: MonitorSource) fails { WireError } {
+    let known = match source {
+        .Program | .Master => true, .Aux { number } => number >= 1 && number <= DSP_DESK_AUX_BUSES,
+        .Mix { number } => number >= 1 && number <= 16, .Output { output } => output.value != 0,
+    }
+    if !known { fail bad_route("source") }
+}
+
+pub fn MonitorEdit.validate(edit: MonitorEdit) fails { WireError } {
+    match edit {
+        .Source { source } => monitor_source(source)?,
+        .Level { gain_millidb } => route_gain(gain_millidb)?,
+        .Cue { input, .. } => if input.value == 0 { fail bad_route("input") },
+        _ => (),
+    }
+}
+
+pub fn MonitorDesk.validate(m: MonitorDesk) fails { WireError } {
+    if m.source is .Some(source) { monitor_source(source)? }
+    if m.gain_millidb is .Some(gain) { route_gain(gain)? }
+    if m.cues.len() > 64 || m.cues.any({ id => id.value == 0 }) { fail bad_route("cues") }
+    if m.device is .Some(word) && !(word is "off" | "waiting" | "opening" | "playing") { fail bad_route("device") }
+    if m.fault is .Some(word) && (word.is_empty() || !valid_label(word, 32)) { fail bad_route("fault") }
+}
+
 pub fn AudioRouteCommand.validate(command: AudioRouteCommand) fails { WireError } {
     match command {
         .PutChannel { channel } => channel.validate()?,
@@ -167,6 +243,7 @@ pub fn AudioRouteCommand.validate(command: AudioRouteCommand) fails { WireError 
             if hold_ms is .Some(ms) && (ms == 0 || ms > MAX_AUDIO_ROUTE_HOLD_MS) { fail bad_route("hold_ms") }
         },
         .SetPatch { patch } => if patch is .Some(p) { p.validate()? },
+        .Monitor { edit } => edit.validate()?,
     }
 }
 
@@ -186,4 +263,6 @@ pub fn AudioRoutesMessage.validate(m: AudioRoutesMessage) fails { WireError } {
     if m.talkers.len() > MAX_AUDIO_ROUTE_CHANNELS * 64 { fail bad_route("talkers") }
     for t in m.talkers { if t.input.value == 0 || !(m.channels.any { c => c.number == t.channel }) { fail bad_route("talkers") } }
     if m.patch is .Some(p) { p.validate()? }
+    if m.microphones.len() > MAX_AUDIO_ROUTE_MICROPHONES || m.microphones.any({ row => row.input.value == 0 }) { fail bad_route("microphones") }
+    if m.monitor is .Some(monitor) { monitor.validate()? }
 }

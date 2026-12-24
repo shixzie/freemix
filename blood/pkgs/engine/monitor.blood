@@ -1,0 +1,109 @@
+namespace freemix.engine
+
+// The operator's own monitoring (AU-008): what the headphone bus of the daemon
+// plays, how loud, and which strips are cued. It is live: never saved, not an
+// undo step, and no padlock holds it. Nothing here reaches a mix.
+
+pub const MAX_MONITOR_CUES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum MonitorSource {
+    /// After Fade to Black; `Master` is before it.
+    Program
+    Master
+    /// 1 through 7.
+    Aux { bus: u8 }
+    /// 1 through 16. Mix 1 is Program.
+    Mix { number: u8 }
+    Output { output: freemix.types.OutputId }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MonitorCue {
+    pub input: freemix.types.InputId
+    /// A source that comes instead is not cued.
+    pub generation: u64
+}
+
+/// `None` is what the launch or the project says.
+@derive(Eq, Show)
+pub struct MonitorDesk {
+    pub source: Option<MonitorSource> = .None
+    pub gain_millidb: Option<i64> = .None
+    pub dimmed: Option<bool> = .None
+    pub muted: Option<bool> = .None
+    /// Cues are heard after the fader instead of before it.
+    pub after_fader: bool = false
+    pub cues: Vec<MonitorCue> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum MonitorEdit {
+    Source { source: MonitorSource }
+    Level { gain_millidb: i64 }
+    Dim { on: bool }
+    Mute { on: bool }
+    AfterFader { on: bool }
+    /// While any strip is cued, the cues are heard instead of the source.
+    Cue { input: freemix.types.InputId, on: bool }
+    ClearCues
+}
+
+/// The strips that are cued now.
+pub fn monitor_cues(show: ShowState) -> Vec<MonitorCue> {
+    let out: Vec<MonitorCue> = []
+    for c in show.monitor.cues {
+        if (show.inputs.any { row => row.id == c.input && row.generation == c.generation && !row.lifecycle.closed }) { out.push(c) }
+    }
+    move out
+}
+
+/// Checks an edit and changes nothing.
+pub fn check_monitor(show: ShowState, edit: MonitorEdit) -> Result<(), freemix.command.Rejection> {
+    match edit {
+        .Source { source } => {
+            let known = match source {
+                .Program | .Master => true,
+                .Aux { bus } => bus >= 1 && bus <= 7,
+                .Mix { number } => number >= 1 && number <= 16,
+                .Output { output } => show.outputs.any { o => o.id == output },
+            }
+            if !known { return .Err(reject_not_found("source", "unknown_source", "the show has no such bus, mix or output")) }
+        },
+        .Level { gain_millidb } => if gain_millidb < freemix.audio.MIN_GAIN_MILLIDB || gain_millidb > freemix.audio.MAX_GAIN_MILLIDB {
+            return .Err(reject_invalid("gain_millidb", "out_of_range", "the monitor level is -96 to 12 dB"))
+        },
+        .Cue { input, on: true } => {
+            let .Some(at) = show.input_index(input) else { return .Err(reject_unknown_input(input)) }
+            if show.inputs[at].lifecycle.closed { return .Err(reject_conflict("input", "input_closed", "a closed input cannot be cued")) }
+            if monitor_cues(show).len() >= MAX_MONITOR_CUES { return .Err(reject_conflict("input", "too_many_cues", "${MAX_MONITOR_CUES} inputs are cued already")) }
+        },
+        _ => (),
+    }
+    .Ok(())
+}
+
+priv fn apply_monitor(mut show: ShowState, edit: MonitorEdit, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    check_monitor(show, edit)?
+    let next = show.monitor.clone()
+    next.cues = monitor_cues(show)
+    match edit {
+        .Source { source } => next.source = .Some(source),
+        .Level { gain_millidb } => next.gain_millidb = .Some(gain_millidb),
+        .Dim { on } => next.dimmed = .Some(on),
+        .Mute { on } => next.muted = .Some(on),
+        .AfterFader { on } => next.after_fader = on,
+        .Cue { input, on } => {
+            let was = next.cues.any { c => c.input == input }
+            if on && !was {
+                if show.input_index(input) is .Some(at) { next.cues.push(MonitorCue { input, generation: show.inputs[at].generation }) }
+            } else if !on { next.cues.retain { c => c.input != input } }
+        },
+        .ClearCues => next.cues.clear(),
+    }
+    if next != show.monitor {
+        show.monitor = move next
+        events.push(.MonitorChanged)
+    }
+    .Ok(())
+}

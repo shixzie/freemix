@@ -42,11 +42,11 @@ test "project sends sum Program paths through full width IDs and live faders wit
     assert near(left(a, 1)[0], 0.375*(1.0+gain)) && near(left(a, 4)[0], 0.125*(1.0+gain))
     assert near(left(a, 3)[0], 0.375*gain) && near(left(a, 2)[0], 0.125)
     show.buses[1].muted = true
-    let _ = a.render(show, blocks)?
+    for _ in 0..2 { let _ = a.render(show, blocks)? }
     assert near(a.master()[0], 0.375) && near(left(a, 1)[0], 0.0) && near(left(a, 4)[0], 0.0)
     show.buses[1].muted = false
     show.buses[3].muted = true
-    let _ = a.render(show, blocks)?
+    for _ in 0..2 { let _ = a.render(show, blocks)? }
     assert near(a.master()[0], 0.375) && near(left(a, 1)[0], 0.0) && near(left(a, 2)[0], 0.125)
 }
 

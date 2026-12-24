@@ -300,6 +300,33 @@ test "relay host: pictures, stereo sound and tally pass, and status names nothin
     }
 }
 
+/// As the node's host does: the pictures leave only after they were encoded.
+priv fn relay_play_coded(mut r: RelayRig, shade: u8)
+    needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate, std.tasks.Tasks } {
+    for _ in 0..12 {
+        relay_send(mut r, shade, 0.25)
+        while r.node.next_encode(r.now_ns) is .Some(job) { r.node.finish_encode(freemix.capture_node.RelayEncode.run(move job), r.now_ns) }
+        relay_step(mut r)
+    }
+}
+
+test "relay pictures: the daemon shows compressed pictures from the wire with their sound" {
+    provide { std.sys.SystemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock, MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
+        // Asking the real system makes this run as machine code: it moves many bytes.
+        assert std.sys.Fs.exists("/")?
+        let r = relay_rig(RELAY_SECRET, .Compressed)?
+        for _ in 0..6 { relay_step(mut r) }
+        assert r.starts == 1 && r.stream != 0
+        relay_play_coded(mut r, 77)
+        let blue = relay_blue(r)
+        assert relay_test_state(r).state == "playing" && blue >= 72 && blue <= 82
+        assert r.blocks.len() == 1 && r.blocks[0].samples.len() == 3200
+        relay_play_coded(mut r, 200)
+        assert relay_blue(r) >= 195 && relay_blue(r) <= 205
+        close_relay(mut r.host)
+    }
+}
+
 test "relay host: a lost node shows the slate, and a new session starts with nothing old" {
     provide { MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
         let r = relay_rig(RELAY_SECRET)?

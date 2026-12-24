@@ -2,7 +2,8 @@ namespace freemix.live_source
 
 // Playlist-like and pattern demuxers are left out for files, so one file cannot name others.
 priv const FILE_FORMATS: str = "mov,mp4,m4a,matroska,webm,avi,mpegts,mpeg,mpegvideo,h264,hevc,flv,wav,w64,aiff,caf,mp3,aac,ac3,eac3,flac,ogg,mxf,gif,apng,asf,dv,ivf,nut"
-priv const URL_FORMATS: str = "rtsp,rtp,sdp,flv,live_flv,mpegts,hls,mov,mp4,matroska,webm,mp3,aac,ac3,eac3,ogg,flac,wav,webvtt"
+/// Without `hls`: a playlist is opened another way, see `url_script`.
+priv const URL_FORMATS: str = "rtsp,rtp,sdp,flv,live_flv,mpegts,mov,mp4,matroska,webm,mp3,aac,ac3,eac3,ogg,flac,wav,webvtt"
 
 priv fn pair(mut args: Vec<str>, key: str, value: str) {
     args.push(key.clone())
@@ -61,7 +62,12 @@ priv struct Span {
     audio_late_us: u64 = 0
     /// Where the file says its sound ends, if that is before the span's end.
     audio_len_us: Option<u64> = .None
+    /// Sound that is decoded and cut off instead of sought past, as `lead_us` is for pictures.
+    audio_cut_us: u64 = 0
 }
+
+/// FFmpeg cannot seek an FLV file to a place before its first key frame, and then gives neither pictures nor sound.
+priv const FLASH_CUT_US: u64 = 500_000
 
 /// Sound that starts up to this much before the first picture is cut, so that the picture is frame 0.
 /// Encoders put up to 0.1 s of their own there.
@@ -80,6 +86,11 @@ priv fn placed(span: Span, found: Streams, start_us: u64) -> Span {
         let picture = from - span.lead_us.to_i64()
         if found.video_start_us is .Some(at) && at > picture { out.video_late_us = (at - picture).to_u64() }
         if found.audio_start_us is .Some(at) && at > from { out.audio_late_us = (at - from).to_u64() }
+    }
+    if found.flash && found.shift_us > 10 && start_us + found.shift_us < FLASH_CUT_US {
+        out.audio_cut_us = start_us + found.shift_us
+        out.lead_us = start_us / 1000 * 1000 + found.shift_us - 10
+        out.held = false
     }
     out.audio_len_us = span.len_us
     if found.audio_end_us is .Some(end) {
@@ -163,8 +174,10 @@ priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
 
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes, and
 /// `channels` how many of a discrete source's channels.
-priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}) -> Vec<str> fails { SourceError } {
-    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
+priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false) -> Vec<str> fails { SourceError } {
+    // SRT says why it refused a caller only as a warning.
+    let level = if spec.input is .Url(url) && url.starts_with("srt://") && !spec.srt_listener { "warning" } else { "error" }
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", level.clone(), "-filter_threads", "2"]
     if spec.require_video { args.push("-xerror") }
     let audio_input = 0u64
     match spec.input {
@@ -177,11 +190,14 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
                 if look.turn != .Auto { args.push("-noautorotate") }
                 // The same for the shift, which the probe rounds.
                 let shift = if span.shift_us > 10 { span.shift_us - 10 } else { 0 }
-                clip_input(mut args, clips[clip].path, start / 1000 * 1000 - span.lead_us + shift, len, span.video_late_us)
+                clip_input(mut args, clips[clip].path, start / 1000 * 1000 + shift - span.lead_us, len, span.video_late_us)
             }
             // A second demuxer lets either stream run ahead however the file interleaves them.
             if audio {
-                clip_input(mut args, clips[clip].path, start + span.shift_us, if span.audio_len_us.is_some() { span.audio_len_us } else { span.len_us }, span.audio_late_us)
+                let len = span.audio_len_us
+                if len.is_none() { len = span.len_us }
+                if len is .Some(us) { len = .Some(us + span.audio_cut_us) }
+                clip_input(mut args, clips[clip].path, start + span.shift_us - span.audio_cut_us, len, span.audio_late_us)
                 if video { audio_input = 1 }
             }
         }
@@ -193,7 +209,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
         }
         .Url(url) => {
             let .Some(allowed) = protocols(url) else { fail SourceError.InvalidSpec }
-            url_input(mut args, url, allowed)
+            url_input(mut args, url, allowed, listed)
         }
     }
     if video && spec.video is .Some(c) {
@@ -231,8 +247,9 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
                 "aresample=50000:async=1:first_pts=0,asetrate=${spec.speed_basis_points * 5},aresample=48000${mute}"
             }
         let discrete = spec.audio_channels is .Discrete { .. }
+        let cut = if span.audio_cut_us == 0 { "" } else { "atrim=start=${seconds(span.audio_cut_us)},asetpts=PTS-${seconds(span.audio_cut_us)}/TB," }
         let map = if !discrete { "" } else if spec.input is .Clips { .. } { channel_map(channels) } else { channel_pan(channels) }
-        pair(mut args, "-af", "${map}${filter}")
+        pair(mut args, "-af", "${cut}${map}${filter}")
         pair(mut args, "-ar", "48000")
         if !discrete { pair(mut args, "-ac", "2") }
         pair(mut args, "-c:a", "pcm_f32le")
@@ -301,6 +318,7 @@ priv struct Streams {
     layout: Option<freemix.types.ChannelLayout> = .None
     /// An MPEG stream, where seeking ignores key frames.
     unindexed: bool = false
+    flash: bool = false
     turn: Turn = .Auto
     /// The picture has a display matrix or a rotate tag, whether or not `turn` can express it.
     turned: bool = false
@@ -424,6 +442,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
         } else if line.starts_with("format_name=") {
             container = true
             if line.starts_with("format_name=mpeg") { out.unindexed = true }
+            if line == "format_name=flv" { out.flash = true }
             if line.starts_with("format_name=mov") && sound_us is .Some(length) { out.audio_end_us = .Some((out.audio_start_us ?? 0) + length) }
         } else if line.starts_with("start_time=") {
             let at = micros(line[11..])
@@ -463,6 +482,8 @@ priv fn classify(log: str, code: u8) -> SourceError {
         "authentication failed", "BADSECRET", "UNSECURE"]) {
         return .Denied
     }
+    // An SRT server answers this to a wrong login and to a stream nobody sends yet, so it is worth another try.
+    if mentions(log, ["Peer rejected connection"]) { return .Unreachable }
     if mentions(log, ["resource busy"]) { return .Busy }
     if mentions(log, ["Connection refused", "timed out", "unreachable", "Failed to resolve", "No route to host",
         "Connection reset", "Server returned 5"]) { return .Unreachable }
@@ -492,7 +513,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         let .Url(url) = spec.input else { fail SourceError.InvalidSpec }
         if !url.starts_with("rtsp://") && !url.starts_with("rtsps://") { fail SourceError.InvalidSpec }
     }
-    if spec.buffer_frames < 2 || spec.buffer_frames > MAX_BUFFER_FRAMES || spec.retries > 1000 ||
+    if spec.buffer_frames < 2 || spec.buffer_frames > MAX_BUFFER_FRAMES || spec.retries > 10_000 ||
         spec.stall_ms < 100 || spec.stall_ms > 600_000 { fail SourceError.InvalidSpec }
     if spec.video is .Some(c) {
         if c.width < 2 || c.height < 2 || c.width > 8192 || c.height > 8192 || c.width * c.height > 4096 * 2160 {

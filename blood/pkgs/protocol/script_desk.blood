@@ -70,10 +70,14 @@ pub struct ScriptDeskRequest {
     @std.Json(omit_empty: true) pub module: Option<ScriptModulePiece> = .None
     /// Log lines numbered above this, of one script or of every one.
     @std.Json(omit_empty: true) pub log: Option<u64> = .None
+    /// Names this change, so that one sent twice is made once and gets the
+    /// first answer again. The daemon forgets it when it stops.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
 }
 
 pub fn ScriptDeskRequest.validate(req: ScriptDeskRequest) fails { WireError } {
     validate_request_id(req.request_id)?
+    validate_retry_key(req.retry_key)?
     if req.module is .Some(piece) {
         piece.validate()?
         if req.script.is_some() || req.log.is_some() { fail bad_script_desk("module") }

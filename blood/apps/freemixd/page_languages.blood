@@ -36,9 +36,19 @@ priv fn with_locales(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions need
     DaemonRuntimeOptions { locales: freemix.catalog_files.locale_dir(options.locales, std.sys.Env.var("FREEMIX_LOCALE_DIR")), ..options.clone() }
 }
 
-priv fn page_catalogs(dir: Option<str>, quiet: bool = false) -> Vec<freemix.catalog.Catalog> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn page_catalogs(dir: Option<str>, quiet: bool = false) -> Vec<freemix.catalog.Catalog> needs { std.sys.Fs, std.sys.Stdio, Vetting } {
     let .Some(path) = dir else { return [] }
-    let (files, problems) = freemix.catalog_files.load_catalogs(path)
+    let files: Vec<freemix.catalog.Catalog> = []
+    let (texts, problems) = freemix.catalog_files.catalog_texts(path)
+    for row in texts {
+        if Vetting.check(.Catalogue, std.bytes.of_str(row.text).view_of()) is .Some(fault) {
+            problems.push(freemix.catalog.CatalogProblem { file: row.file.clone(), detail: fault.message() })
+            continue
+        }
+        let (loaded, faults) = freemix.catalog.catalog_from_po(row.file, row.tag, row.text)
+        for p in faults { problems.push(p.clone()) }
+        if loaded is .Some(c) { files.push(move c) }
+    }
     if quiet { return files }
     for problem in problems { std.sys.Stdio.eprintln("freemixd: language file ${problem.message()}") }
     files

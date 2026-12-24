@@ -1,0 +1,16 @@
+namespace freemix.live_web
+
+test "catalogs: the viewer page follows the browser, and its script keeps its hash in every language" {
+    let text = "msgid \"\"\nmsgstr \"\"\n\"Language: ar\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\nmsgctxt \"${freemix.catalog.catalog_id("web", "Watch")}\"\nmsgid \"Watch\"\nmsgstr \"مشاهدة <b>\"\n"
+    text.push("\nmsgctxt \"${freemix.catalog.catalog_id("web", "Enter the PIN to watch.")}\"\nmsgid \"Enter the PIN to watch.\"\nmsgstr \"أدخل رمز PIN للمشاهدة.\"\n")
+    let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", text)
+    assert bad.is_empty()
+    let .Some(file) = loaded else { assert false; return }
+    let languages = viewer_languages([file])
+    for row in [("/", "", "en"), ("/", "es-MX,es", "es"), ("/", "ar-EG,ar;q=0.9", "ar"), ("/?lang=es", "ar", "es"), ("/?lang=en", "ar", "en"), ("/?lang=zz", "ar", "en")] {
+        let page = viewer_page(true, viewer_tag(row.0, row.1, languages), languages)
+        assert page.starts_with("<!doctype html><html lang=\"${row.2}\" dir=\"${if row.2 == "ar" { "rtl" } else { "ltr" }}\">")
+        assert page.contains("<script>${PAGE_SCRIPT}</script>") && page.contains("id='page-words'") == (row.2 == "ar")
+        assert page.contains(if row.2 == "ar" { "مشاهدة &lt;b&gt;" } else if row.2 == "es" { ">Ver<" } else { ">Watch<" })
+    }
+}

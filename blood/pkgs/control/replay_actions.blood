@@ -15,7 +15,25 @@ pub struct ReplayPermit {
 
 priv fn replay_decision(core: ControlCore, key: str, permit: ReplayPermit) -> Option<freemix.protocol.CommandResult> {
     let .Some(receipt) = core.engine.receipt(freemix.command.IdempotencyKey.new(key.clone())) else { return .None }
-    .Some(peer_reply(permit.id, permit.fingerprint, command_result_from_receipt(receipt), core.revision()))
+    .Some(with_replay_reason(peer_reply(permit.id, permit.fingerprint, command_result_from_receipt(receipt), core.revision())))
+}
+
+/// The journal keeps a refusal as one text, `sentence [reason]`. Answers have the two apart, before and
+/// after a restart alike.
+priv fn with_replay_reason(result: freemix.protocol.CommandResult) -> freemix.protocol.CommandResult {
+    let .Rejected { id, code, message, current_revision, retryable, reason, .. } = result else { return result.clone() }
+    if !message.ends_with("]") { return result.clone() }
+    let at = std.text.rfind(message, " [") ?? return result.clone()
+    let word = message[at + 2..message.len() - 1].clone()
+    if !replay_reason_is_valid(word) || at == 0 { return result.clone() }
+    let text = message[..at].clone()
+    .Rejected { id: id.clone(), code: code.clone(), message: text, fields: [freemix.protocol.FieldIssue.new("replay", word, text)], current_revision, retryable, reason }
+}
+
+priv fn replay_reason_is_valid(word: str) -> bool {
+    if word.is_empty() || word.len() > 32 { return false }
+    for b in std.bytes.of_str(word) { if !(b >= 'a' && b <= 'z' || b == '_') { return false } }
+    true
 }
 
 priv fn replay_identity(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
@@ -25,7 +43,7 @@ priv fn replay_identity(core: ControlCore, caller: freemix.ingress.CallerContext
         .Reel { operation } => operation.token(),
         _ => return .None,
     }
-    let digest = freemix.persistence.sha256_text("${caller.principal_id}:${cmd.idempotency_key}")
+    let digest = caller.scoped_key(cmd.idempotency_key)
     .Some(ReplayPermit { id: cmd.id.clone(), fingerprint: peer_fingerprint(cmd.payload),
         digest, operation, server: core.server.clone() })
 }
@@ -53,6 +71,9 @@ priv fn write_decision(
     let .Some(root) = core.bundle_root.clone() else { return false }
     if (try confirm_checkpoint(mut core, root)).is_err() { return false }
     let .Ok(mark) = (try journal_position(core)) else { return false }
+    // Moved timer anchors stay out of the journal, where an older daemon would
+    // refuse them. The next progress mark, within a second, has them again.
+    if mark is .Some(whole) { mark = .Some(freemix.persistence.JournalProgress { timers: [], ..whole.clone() }) }
     let digest = ""
     if mark is .Some(position) {
         let projected = core.project_template.clone()
@@ -122,8 +143,9 @@ pub fn reserve_replay_action(
 
 /// Only worker-confirmed outcomes reach this point. Project commands may
 /// have advanced the show while the worker was busy, so use today's revision.
+/// `why` is the stable word for a failure.
 pub fn finish_replay_action(
-    mut core: ControlCore, permit: ReplayPermit, failure: Option<str>, now_ms: u64,
+    mut core: ControlCore, permit: ReplayPermit, failure: Option<str>, now_ms: u64, why: str = "",
 ) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
     if core.server != permit.server { return unknown_action(core, permit.id) }
     let key = "replay result ${permit.digest}"
@@ -132,6 +154,7 @@ pub fn finish_replay_action(
         let detail = if reason.is_empty() || reason.len() > freemix.persistence.MAX_RECEIPT_MESSAGE_BYTES {
             "replay action refused"
         } else { reason.clone() }
+        if replay_reason_is_valid(why) && detail.len() + why.len() + 3 <= freemix.persistence.MAX_RECEIPT_MESSAGE_BYTES { detail = "${detail} [${why}]" }
         .Some(simple_rejected(permit.id, "conflict", detail, core.revision(), false, .Some(.Conflict)))
     } else { .None }
     if !write_decision(mut core, permit, key, refusal, now_ms) { return unknown_action(core, permit.id) }

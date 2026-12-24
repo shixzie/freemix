@@ -46,7 +46,7 @@ test "embedded live: one 16-channel block fans out to independently patched pre-
     assert aux_is(a, 1, level(0), level(1)) && aux_is(a, 2, level(14), level(15)) && aux_is(a, 3, level(6), level(6))
     // Muting one strip leaves the others of the same device alone.
     show.inputs[row_of(show, 30)].strip.muted = true
-    let _ = a.render(show, [sixteen()])?
+    for _ in 0..2 { let _ = a.render(show, [sixteen()])? }
     assert aux_is(a, 1, level(0), level(1)) && aux_is(a, 2, 0.0, 0.0) && aux_is(a, 3, level(6), level(6))
 }
 

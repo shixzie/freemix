@@ -14,6 +14,8 @@ import time
 
 CLI, CONTROL, PHASE = sys.argv[1:]
 TOKEN = os.environ["FREEMIX_CONTROL_TOKEN"]
+# Editing needs more than the operator's role.
+EDITOR = os.environ.get("FM_EDITOR_TOKEN", TOKEN)
 MODERN = "2026-07-28"
 SECRET = "typed-marker-7f3a"
 VERSION = "io.modelcontextprotocol/protocolVersion"
@@ -25,16 +27,18 @@ count = 0
 def check(name, good, detail=None):
     global count
     if not good:
-        text = json.dumps(detail, default=repr)[:1500].replace(TOKEN, "[token]")
+        text = json.dumps(detail, default=repr)[:1500].replace(TOKEN, "[token]").replace(EDITOR, "[token]")
         print("FAIL conformance %s: %s: %s" % (PHASE, name, text), file=sys.stderr)
         sys.exit(1)
     count += 1
 
 
 class Server:
-    def __init__(self, *more):
+    def __init__(self, *more, token=TOKEN):
         self.proc = subprocess.Popen([CLI, "mcp", "--control", CONTROL, *more], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     env=dict(os.environ, FREEMIX_CONTROL_TOKEN=token))
+        self.token = token
         self.rest = b""
         self.seen = b""
 
@@ -94,7 +98,7 @@ class Server:
         noise = self.proc.stderr.read()
         self.seen += self.proc.stdout.read()
         check("closing stdin ends the server", got == code, got)
-        check("no output holds the access token", TOKEN.encode() not in self.seen + noise)
+        check("no output holds the access token", self.token.encode() not in self.seen + noise)
         return noise
 
 
@@ -231,14 +235,19 @@ def catalogue():
         check("%s has a description, a grant and an example" % name, row["description"] and row["grant"] and schema["examples"], row)
         check("%s: the example fits the schema" % name, valid(schema, schema["examples"][0]) is None, valid(schema, schema["examples"][0]))
         check("%s: every argument is explained" % name, all(p.get("description") and p.get("type") for p in schema["properties"].values()), name)
+        hints = row["annotations"]
+        check("%s: the hints say what it does" % name, hints["readOnlyHint"] is not row["write"]
+              and set(hints) == ({"readOnlyHint", "destructiveHint", "idempotentHint"} if row["write"] else {"readOnlyHint"}), hints)
         if row["write"]:
-            check("%s names what it is bound to" % name, {"project", "log", "revision", "retryKey"} <= set(schema["required"]), name)
+            bound = set(schema["required"])
+            check("%s names what it is bound to" % name, {"project", "retryKey"} <= bound
+                  and ("log" in bound or name.startswith("keys.")), name)
             check("%s is off without its grant" % name, row["enabled"] is False, name)
     for words, method in [("start recording", "recorders.set"), ("lower third", "titles.list"), ("fade to black", "switcher.black")]:
         got = s.tool("q", "freemix_search", {"query": words, "all": True})["structuredContent"]["items"]
         check("'%s' finds %s" % (words, method), method in [i["method"] for i in got], [i["method"] for i in got])
     s.close()
-    return len(rows)
+    return rows
 
 
 # What a program must not be able to do. None of these may reach a method.
@@ -258,13 +267,14 @@ def code_mode():
     for n, program in enumerate(ESCAPES):
         got = s.tool(n, "freemix_execute", {"code": program})
         check("a program is refused: " + program, got["isError"] is True
-              and got["structuredContent"]["code"] in ("invalid_code", "unknown_method", "unknown_field", "code_failed"), got)
+              and got["structuredContent"]["code"] in (
+                  "invalid_code", "unknown_method", "unknown_field", "invalid_argument", "code_failed"), got)
         check("nothing ran: " + program, got["structuredContent"]["completed"] == [], got)
     bomb = "const a='" + "x" * 4000 + "'; const b=a+a+a+a+a+a+a+a; const c=b+b+b+b+b+b+b+b; const d=c+c+c+c+c+c+c+c; const e=d+d+d+d+d+d+d+d; return e;"
     got = s.tool("bomb", "freemix_execute", {"code": bomb})
     check("a growing text is stopped", got["isError"] and got["structuredContent"]["code"] == "code_limit", str(got)[:400])
     got = s.tool("big", "freemix_execute", {"code": "return '" + "x" * 17000 + "';"})
-    check("a long program is refused", got["structuredContent"]["code"] == "too_large", got)
+    check("a long program is refused", got["structuredContent"]["code"] in ("too_large", "invalid_argument"), got)
     got = s.tool("nest", "freemix_execute", {"code": "return " + "(" * 3000 + "1" + ")" * 3000 + ";"})
     check("a deep program is refused", got["isError"] is True, got)
     calls = "".join("const v%d = await fm.show.get({});" % i for i in range(17))
@@ -293,6 +303,77 @@ def refusals():
         check("an absent daemon is said to be absent", got["structuredContent"]["code"] == "unavailable"
               and got["structuredContent"]["retryable"] is True, got)
     s.close()
+
+
+def answers(rows):
+    """What each read that can be asked without more knowledge answers with, against what the catalogue says."""
+    s = Server(token=EDITOR)
+    project = s.tool(1, "freemix_call", {"method": "show.get"})["structuredContent"]["project"]
+    s.close()
+    s = Server("--project", project, "--grant", "graphics-read", token=EDITOR)
+    always = {"method", "engine", "project", "log", "epoch", "revision"}
+    told = 0
+
+    def state():
+        """All that a read could have changed and that a read can see."""
+        out = {}
+        for n, method in enumerate(["shortcuts.list", "alerts.rules", "scripts.list", "feeds.mappings", "cues.list", "clocks.list", "history.get", "surfaces.list"]):
+            if method in rows and not rows[method]["write"]:
+                data = dict(s.tool("state%d" % n, "freemix_call", {"method": method})["structuredContent"])
+                data.pop("frame", None)
+                out[method] = data
+        return out
+    before = state()
+    for name, row in rows.items():
+        needs = set(row["inputSchema"]["required"])
+        if row["write"] or needs or row["grant"] not in ("inspect", "graphics-read"):
+            continue
+        got = s.tool(name, "freemix_call", {"method": name})
+        data = got["structuredContent"]
+        if got["isError"]:
+            check(name + " is unavailable, not broken", data["code"] in ("unavailable", "not_found", "invalid_argument"), data)
+            continue
+        check(name + " carries its identity", always <= set(data), data)
+        if row.get("returns"):
+            fields = ", ".join(k + ("[]" if isinstance(v, list) else "") for k, v in data.items() if k not in always)
+            stated = set(row["returns"].split(", "))
+            check(name + " answers as described", set(fields.split(", ")) <= stated, [fields, row["returns"]])
+            told += 1
+    after = state()
+    check("no read changed anything", after == before, [k for k in before if after[k] != before[k]])
+    s.close()
+    return told
+
+
+def load():
+    """Many quick calls. The daemon admits 32 new sessions at once and then 64 a second; no call may be lost to that."""
+    ask = {"name": "freemix_call", "arguments": {"method": "show.get"}}
+    s = Server()
+    begun = time.monotonic()
+    for n in range(1000):
+        got = s.tool(n, "freemix_call", {"method": "show.get" if n % 3 else "cues.list"})
+        check("call %d of 1000 in a row is answered" % (n + 1), got["isError"] is False, got)
+    row = time.monotonic() - begun
+    for n in range(200):
+        s.post("c%d" % n, "tools/call", dict(ask, _meta=META))
+    for n in range(200):
+        got = s.line()
+        check("call %d of 200 at once is answered in turn" % (n + 1), got is not None and got.get("id") == "c%d" % n
+              and got["result"]["isError"] is False, got)
+    # The daemon ends a session after 15 seconds of rest.
+    time.sleep(17)
+    check("a call after a long rest is answered", s.tool("rest", "freemix_call", {"method": "show.get"})["isError"] is False)
+    s.close()
+    begun = time.monotonic()
+    many = [subprocess.Popen([CLI, "agent", "call", "show.get", "--control", CONTROL], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN)) for _ in range(200)]
+    failed = []
+    for one in many:
+        out, err = one.communicate(timeout=120)
+        if one.returncode != 0 or json.loads(out)["method"] != "show.get":
+            failed.append([one.returncode, err.decode()[:300]])
+    check("200 agent calls at once are all answered", not failed, [len(failed), failed[:3]])
+    return row, time.monotonic() - begun
 
 
 def live():
@@ -324,10 +405,16 @@ def live():
     check("a late cancellation changes nothing", s.line(0.4) is None)
     s.close()
 
-    s = Server("--project", show["project"], "--grant", "edit,switch,media")
+    s = Server("--project", show["project"], "--grant", "edit")
+    guard = {"project": show["project"], "log": show["log"], "revision": show["revision"]}
+    denied = s.tool(1, "freemix_call", {"method": "shortcuts.remove", "args": dict(guard, retryKey="conf.0", shortcut="1")})
+    check("a token without the role is told which one", denied["structuredContent"]["code"] == "permission_denied"
+          and "'graphics'" in denied["structuredContent"]["message"], denied)
+    s.close()
+
+    s = Server("--project", show["project"], "--grant", "edit,switch,media", token=EDITOR)
     tools = s.modern(1, "tools/list")["result"]["tools"]
     check("a launch that may write says so", any(t["annotations"]["readOnlyHint"] is False for t in tools), tools)
-    guard = {"project": show["project"], "log": show["log"], "revision": show["revision"]}
     shortcut = {"shortcut": "901", "create": True, "name": "Conformance", "enabled": True, "steps": ["title:3:1:" + SECRET]}
     first = s.tool(2, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.1", **shortcut)})
     check("a granted change has a receipt", first["isError"] is False and first["structuredContent"]["accepted"] is True, first)
@@ -355,12 +442,15 @@ older_protocol()
 print("PASS conformance %s: the older handshake" % PHASE)
 framing()
 print("PASS conformance %s: framing, broken and oversized messages" % PHASE)
-print("PASS conformance %s: %d methods with schemas, examples and guards" % (PHASE, catalogue()))
+rows = catalogue()
+print("PASS conformance %s: %d methods with schemas, examples and guards" % (PHASE, len(rows)))
 code_mode()
 print("PASS conformance %s: %d programs that must not run, and the limits" % (PHASE, len(ESCAPES)))
 refusals()
 print("PASS conformance %s: refusals as tool errors" % PHASE)
 if PHASE == "live":
+    print("PASS conformance live: %d reads answer with the fields they state" % answers(rows))
     live()
     print("PASS conformance live: progress, cancellation, receipts and secrets")
+    print("PASS conformance live: 1000 calls in a row in %.1f s, 200 at once, 200 programs at once in %.1f s, none lost" % load())
 print("PASS conformance %s: %d checks" % (PHASE, count))

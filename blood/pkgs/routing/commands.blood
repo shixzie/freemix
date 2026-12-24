@@ -44,6 +44,8 @@ pub fn Action.role(action: Action) -> freemix.protocol.Role {
         .Playlist(_) => .Operator,
         .Bank(op) if op.action() != .Edit => .Operator,
         .Inputs(op) if op.is_live() => .Operator,
+        // The daemon takes files of its own computer only from the local Admin.
+        .Inputs(op) if op.requests_import() => .Admin,
         _ => .Graphics,
     }
 }

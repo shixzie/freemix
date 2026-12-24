@@ -13,7 +13,7 @@ namespace freemix_web_probe
 // With --admin it serves nothing: it pairs and revokes at a running daemon, as
 // Studio does and through the same code, where Studio itself does not run.
 
-priv const USAGE: str = "usage: freemix-web-probe --port PORT --state-dir DIR | --admin 127.0.0.1:PORT devices|pair-viewer|pair-graphics|pair-operator|revoke DEVICE"
+priv const USAGE: str = "usage: freemix-web-probe --port PORT --state-dir DIR [--locale-dir DIR] | --admin 127.0.0.1:PORT devices|pair-viewer|pair-graphics|pair-operator|revoke DEVICE"
 
 /// One action at the daemon's control socket; the key is in FREEMIX_ADMIN_TOKEN.
 priv fn administer(address: str, verb: str, device: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
@@ -205,7 +205,13 @@ priv fn staff(viewer: str, graphics: str, operator: str) -> Vec<freemix.api.Toke
     ].to_vec()
 }
 
-priv fn serve(port: u16, state_dir: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+priv fn serve(port: u16, state_dir: str, locale_dir: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let languages: Vec<freemix.catalog.Catalog> = []
+    if !locale_dir.is_empty() {
+        let (files, problems) = freemix.catalog_files.load_catalogs(locale_dir)
+        for problem in problems { std.sys.Stdio.eprintln("freemix-web-probe: language file ${problem.message()}") }
+        languages = files
+    }
     let viewer = secret()
     let graphics = secret()
     let operator = secret()
@@ -216,14 +222,14 @@ priv fn serve(port: u16, state_dir: str) -> u8 needs { std.sys.Host, std.tasks.T
     let still = std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg=="), .Standard) catch { _ => [] }
     provide { WorkStudio, OrderQueue, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         freemix.web_access.WebAccess.Live(seed), freemix.web_access.ClientAddress.Shared,
-        ProbeReplay, freemix.ingress.Editors.Unavailable,
+        freemix.catalog.Catalogs.Loaded(languages), ProbeReplay, freemix.ingress.Editors.Unavailable,
         freemix.gateway.TallyDesk.Live, freemix.gateway.WebPreviews.Live,
         freemix.api.TokenAuthenticator.Memory(staff(viewer, graphics, operator)) } {
         provide { ProbeShow(core), freemix.web_access.DeviceTokens } {
             provide { ProbeEditors, freemix.gateway.BrowserPreviews, freemix.gateway.TallySource.Snapshot,
                 freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
                 provide { StillMonitors(still), freemix.web_access.PairingApi } {
-                    provide { freemix.gateway.PairedBrowser, Driver, freemix.gateway.TallyTicker } {
+                    provide { freemix.gateway.LocalizedBrowser, Driver, freemix.gateway.TallyTicker } {
                         provide { http.Exchange.FromApp, freemix.gateway.TallyPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                             scope {
                                 let painter = fork { draw_worker() }
@@ -267,9 +273,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     let port: u16 = 0
     let state_dir: str = ""
+    let locale_dir: str = ""
     for i in 0..args.len() {
         if args[i] == "--port" && i + 1 < args.len() { port = (std.num.parse_u64(args[i + 1]) ?? 0).to_u16() }
         if args[i] == "--state-dir" && i + 1 < args.len() { state_dir = args[i + 1].clone() }
+        if args[i] == "--locale-dir" && i + 1 < args.len() { locale_dir = args[i + 1].clone() }
     }
     if args.len() >= 3 && args[0] == "--admin" {
         return provide { std.os.Libc, std.tasks.PoolTasks } { administer(args[1], args[2], if args.len() > 3 { args[3].clone() } else { "" }) }
@@ -278,5 +286,5 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    provide { std.os.Libc, std.tasks.PoolTasks } { serve(port, state_dir) }
+    provide { std.os.Libc, std.tasks.PoolTasks } { serve(port, state_dir, locale_dir) }
 }

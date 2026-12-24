@@ -217,7 +217,7 @@ priv fn guide_menu_text(locale: freemix.ui.GuideLocale, title: str, tag: i64, ac
         "Edit" => "Edición", "Inputs" => "Entradas", "T-Bar" => "Palanca", "Shortcuts" => "Atajos", "Layers" => "Capas", "Titles" => "Títulos", "Mixer" => "Mezclador",
         "Outputs" => "Salidas", "Actions" => "Acciones", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
         "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos", "Virtual Set" => "Set virtual", "Plugins" => "Plugins", "Devices" => "Dispositivos",
-        "Clocks" => "Relojes", "Mic Mix" => "Mezcla de micrófonos", "Scoreboard" => "Marcador", "Settings" => "Ajustes", "Data Feeds" => "Fuentes de datos", "Capture Nodes" => "Nodos de captura", "Control Surfaces" => "Superficies de control", "Scripts" => "Guiones",
+        "Clocks" => "Relojes", "Mic Mix" => "Mezcla de micrófonos", "Scoreboard" => "Marcador", "Settings" => "Ajustes", "Data Feeds" => "Fuentes de datos", "Capture Nodes" => "Nodos de captura", "Control Surfaces" => "Superficies de control", "Scripts" => "Guiones", "Console Keys" => "Teclas de consola", "Intercom & Output Patch" => "Intercomunicador y salidas",
         _ => guide_author_menu_es(title) ?? title.clone(),
     }
 }

@@ -1,0 +1,322 @@
+namespace freemix_cli_main
+
+// `keymap` and the `keys.` agent methods (RC-004): the keys, clicks and turns
+// of the wheel of one console, kept in its `keymap.json`. A running Studio
+// takes a change within a second. An agent sees only the file that its launch
+// named with --keymap; nothing here can send a command to the show.
+
+pub const KEYMAP_WORD: str = "keymap"
+
+@derive(Eq, Show)
+pub enum KeymapEdit {
+    /// Replaces the binding of the same keys in the same place.
+    Set(freemix.automation.KeymapBinding)
+    Remove { keys: freemix.automation.Chord, page: freemix.automation.KeymapScope, tile: bool }
+    Add(freemix.automation.Keymap)
+}
+
+@derive(Eq, Show)
+pub enum KeymapVerb { List, Edit(KeymapEdit), Import(str), Export(str) }
+
+@derive(Eq, Show)
+pub struct KeymapCli { pub file: str, pub verb: KeymapVerb, pub platform: freemix.automation.KeymapPlatform = .Mac }
+
+priv fn keymap_usage(detail: str) -> CliUsageError { remote_usage("keymap: ${detail}") }
+
+priv fn keymap_field(field: freemix.automation.KeymapField) -> str {
+    match field {
+        .Keys => "keys are written as F9, Primary+Shift+K, WheelUp, or \"G 2\" for a sequence"
+        .Action => "an action is cut, auto FRAMES, preview INPUT, take INPUT, fade FRAMES INPUT, black FRAMES, level +DB|-DB|=DB FADER, mute FADER and so on"
+        .Page => "page= is one of ${std.text.join(freemix.automation.KEYMAP_PAGES.to_vec(), ", ")} or system"
+        .Region => "tile stands alone"
+        .Name => "the name is too long"
+    }
+}
+
+/// `args` follow argv[0], so `args[0]` is `keymap` itself.
+pub fn parse_keymap_cli(args: [str]) -> KeymapCli fails { CliUsageError } {
+    let words: Vec<str> = []
+    let page = ""
+    let name = ""
+    let tile = false
+    let repeats = false
+    let off = false
+    let fps: u64 = 30
+    let on: freemix.automation.KeymapPlatform = .Mac
+    let used = 0u64
+    for word in args[1..] {
+        used += 1
+        if word.starts_with("page=") { page = word[5..].clone() }
+        else if word.starts_with("name=") { name = word[5..].clone() }
+        else if word.starts_with("fps=") { fps = remote_number(word[4..], "fps", 1, 240)? }
+        else if word.starts_with("on=") {
+            on = match word[3..] { "mac" => .Mac, "linux" => .Linux, "windows" => .Windows, _ => fail keymap_usage("on= is mac, linux or windows") }
+        }
+        else if word == "--tile" { tile = true }
+        else if word == "--repeat" { repeats = true }
+        else if word == "--off" { off = true }
+        else if word.starts_with("--") { fail keymap_usage("unknown option") }
+        else { words.push(word.clone()); used -= 1 }
+    }
+    if words.len() < 2 { fail keymap_usage("give the file, then list, set, remove, template, import or export") }
+    let count = words.len()
+    let place = if tile { "tile" } else { "" }
+    let set = words[1] == "set"
+    if !set && (repeats || off || !name.is_empty()) { fail keymap_usage("name=, --repeat and --off belong to set") }
+    if !(set || words[1] == "remove") && (tile || !page.is_empty()) { fail keymap_usage("page= and --tile belong to set and remove") }
+    let verb: KeymapVerb = match words[1] {
+        "list" if count == 2 => .List,
+        "set" if count == 4 => match freemix.automation.keymap_binding(words[2], words[3], page, place, name) {
+            .Ok(b) => {
+                b.repeats = repeats
+                b.enabled = !off
+                .Edit(.Set(b))
+            }
+            .Err(field) => fail keymap_usage(keymap_field(field)),
+        },
+        "remove" if count == 3 => match freemix.automation.keymap_binding(words[2], "cut", page, place, "") {
+            .Ok(b) => .Edit(.Remove { keys: b.chord.clone(), page: b.scope.clone(), tile }),
+            .Err(field) => fail keymap_usage(keymap_field(field)),
+        },
+        "template" if count == 3 => match freemix.automation.keymap_template(words[2], fps.to_u32()) {
+            .Some(map) => .Edit(.Add(map)),
+            .None => fail keymap_usage("the sets are ${std.text.join(freemix.automation.KEYMAP_TEMPLATES.to_vec(), ", ")}"),
+        },
+        "import" if count == 3 => .Import(words[2].clone()),
+        "export" if count == 3 => .Export(words[2].clone()),
+        _ => fail keymap_usage("say list, set KEYS ACTION, remove KEYS, template NAME, import FILE or export FILE"),
+    }
+    KeymapCli { file: words[0].clone(), verb, platform: on }
+}
+
+priv fn keymap_help() -> str {
+    let out: str = "  freemix-cli keymap FILE list | set KEYS ACTION [page=PAGE] [--tile] [name=TEXT] [--repeat] [--off] | remove KEYS [page=PAGE] [--tile]\n"
+    out.push("  freemix-cli keymap FILE template freemix|vmix|atem [fps=N] | import OTHER | export OTHER\n")
+    out.push("  freemix-cli keymap FILE press KEYS... --control 127.0.0.1:PORT [page=PAGE] [selected=ID] [pointed=ID]\n")
+    out.push("  Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change.\n")
+    out.push("  Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused.\n")
+    out
+}
+
+// ------------------------------------------------------------------ the file
+
+priv fn keymap_same(a: freemix.automation.KeymapBinding, b: freemix.automation.KeymapBinding, on: freemix.automation.KeymapPlatform) -> bool {
+    if a.scope != b.scope || a.spot != b.spot || a.chord.strokes.len() != b.chord.strokes.len() { return false }
+    for i in 0..a.chord.strokes.len() { if freemix.automation.keymap_on(a.chord.strokes[i], on) != freemix.automation.keymap_on(b.chord.strokes[i], on) { return false } }
+    true
+}
+
+priv fn keymap_issue_text(map: freemix.automation.Keymap, i: freemix.automation.KeymapIssue) -> str {
+    let other = if i.other is .Some(j) { ", ${freemix.automation.keymap_chord_text(map.bindings[j].chord)}" } else { "" }
+    "${freemix.automation.keymap_chord_text(map.bindings[i.binding].chord)}${other}: ${i.problem.message()}"
+}
+
+/// The map after an edit, or why it stays as it is. A conflict that was there
+/// before does not stand in the way.
+pub fn keymap_edited(old: freemix.automation.Keymap, edit: KeymapEdit, on: freemix.automation.KeymapPlatform) -> Result<freemix.automation.Keymap, str> {
+    let map = old.clone()
+    match edit {
+        .Set(b) => {
+            let at: Option<u64> = .None
+            for i in 0..map.bindings.len() { if keymap_same(map.bindings[i], b, on) { at = .Some(i); break } }
+            if at is .Some(i) { map.bindings[i] = b.clone() }
+            else if map.bindings.len() >= freemix.automation.KEYMAP_MAX_BINDINGS { return .Err("the file has as many keys as it can hold") }
+            else { map.bindings.push(b.clone()) }
+        }
+        .Remove { keys, page, tile } => {
+            let want = freemix.automation.KeymapBinding { chord: keys.clone(), action: .Cut, scope: page.clone(), spot: if tile { .Tile } else { .Anywhere } }
+            let before = map.bindings.len()
+            map.bindings.retain { b => !keymap_same(b, want, on) }
+            if map.bindings.len() == before { return .Err("no such key here") }
+        }
+        .Add(other) => match map.merge(other, on) { .Ok(_) => {}, .Err(why) => return .Err(why.message()) }
+    }
+    let known: Vec<str> = []
+    for i in freemix.automation.keymap_issues(old, on, []) { known.push(keymap_issue_text(old, i)) }
+    for i in freemix.automation.keymap_issues(map, on, []) {
+        let text = keymap_issue_text(map, i)
+        if !i.problem.warns_only() && !known.contains(text) { return .Err(text) }
+    }
+    .Ok(map)
+}
+
+/// An absent file has no keys yet.
+priv fn keymap_load(path: str) -> Result<freemix.automation.Keymap, str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) catch { _ => return .Err("the key file cannot be read") }) { return .Ok(freemix.automation.Keymap {}) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.automation.KEYMAP_MAX_FILE_BYTES) catch { _ => return .Err("the key file cannot be read, or is too large") }
+    let text = bytes.to_str() catch { _ => return .Err("the key file is not text") }
+    match (try freemix.automation.Keymap.read(text)) { .Ok(map) => .Ok(map), .Err(why) => .Err("the key file cannot be used: ${why.message()}") }
+}
+
+priv fn keymap_store(path: str, map: freemix.automation.Keymap) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, map.text()) catch { _ => return .Err("the key file cannot be written") }
+    .Ok(())
+}
+
+priv fn keymap_listing(map: freemix.automation.Keymap, on: freemix.automation.KeymapPlatform) -> str {
+    let out = "keys=${map.bindings.len()}\n"
+    for b in map.bindings {
+        out.push(freemix.automation.keymap_chord_text(b.chord))
+        out.push("\t${freemix.automation.keymap_action_text(b.action)}")
+        let page = freemix.automation.keymap_scope_word(b.scope)
+        if !page.is_empty() { out.push("\tpage=${page}") }
+        if b.spot == .Tile { out.push("\ttile") }
+        if b.repeats { out.push("\trepeat") }
+        if !b.enabled { out.push("\toff") }
+        if !b.name.is_empty() { out.push("\tname=${b.name}") }
+        out.push("\n")
+    }
+    for i in freemix.automation.keymap_issues(map, on, []) { out.push("${if i.problem.warns_only() { "note" } else { "conflict" }}\t${keymap_issue_text(map, i)}\n") }
+    out
+}
+
+pub fn run_keymap(call: KeymapCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let map = match keymap_load(call.file) { .Ok(map) => map, .Err(why) => fail CliFailure.domain(why) }
+    let edit: KeymapEdit = match call.verb {
+        .List => return CliOutcome.success(keymap_listing(map, call.platform)),
+        .Export(to) => {
+            if map.bindings.is_empty() { fail CliFailure.domain("there are no keys to export") }
+            if std.sys.Fs.exists(to) ?? true { fail CliFailure.domain("the file exists already") }
+            if keymap_store(to, map) is .Err(why) { fail CliFailure.domain(why) }
+            return CliOutcome.success("keys=${map.bindings.len()}\n")
+        }
+        .Import(from) => {
+            let other = match keymap_load(from) { .Ok(other) => other, .Err(why) => fail CliFailure.domain(why) }
+            if other.bindings.is_empty() { fail CliFailure.domain("there are no keys in that file") }
+            .Add(other)
+        }
+        .Edit(edit) => edit.clone(),
+    }
+    match keymap_edited(map, edit, call.platform) {
+        .Ok(next) => {
+            if keymap_store(call.file, next) is .Err(why) { fail CliFailure.domain(why) }
+            CliOutcome.success(keymap_listing(next, call.platform))
+        }
+        .Err(why) => fail CliFailure.domain("keymap not changed: ${why}")
+    }
+}
+
+// -------------------------------------------------------------------- agents
+
+priv const AGENT_KEYS_WHERE: str = "Page of Studio, system for a key that works in every program, or empty for all of Studio."
+
+priv fn agent_keys_specs(mut out: Vec<AgentSpec>) {
+    let version = agent_param("version", .Text { bytes: 64 }, "version from keys.list. The edit is refused if the file changed since.")
+    let keys = agent_param("keys", .Text { bytes: 128 }, "Such as F9, Primary+Shift+K, WheelUp, or G 2 for a sequence.")
+    let page = agent_param("page", .Text { bytes: 16 }, AGENT_KEYS_WHERE, true)
+    let tile = agent_param("tile", .Flag, "Only with the pointer on an input of the multiview.", true)
+    let does = agent_param("does", .Text { bytes: freemix.automation.KEYMAP_MAX_ACTION_BYTES }, "Such as cut, take 3, fade 30 preview, overlay 1 selected, level -1 master, mute strip 2 or shortcut 5.")
+    out.push(agent_spec("keys.list", "Keys, clicks and wheel turns of this one console, with what they do and any conflict. The show's own shortcuts are in shortcuts.list. Needs --keymap at launch.", .Viewer, "inspect", false))
+    out.push(agent_console_spec("keys.set", "Binds keys of this console, or changes what they do. A conflict is refused and named. It sends nothing to the show.",
+        [version.clone(), keys.clone(), does.clone(), page.clone(), tile.clone(), agent_param("name", .Text { bytes: freemix.automation.KEYMAP_MAX_NAME_BYTES }, "Shown in the list.", true),
+            agent_param("repeats", .Flag, "Goes on while the key is held.", true), agent_param("enabled", .Flag, "False keeps it without effect.", true)]))
+    out.push(agent_console_spec("keys.remove", "Removes a key of this console.", [version, keys, page, tile]))
+    out.push(agent_spec("keys.test", "Says what an action would do in the show right now. It sends nothing. A level step needs the mixer and is not worked out here.", .Viewer, "inspect", false,
+        [does, agent_param("selected", .Id, "Input that counts as selected.", true), agent_param("pointed", .Id, "Input that counts as under the pointer.", true)]))
+}
+
+/// The methods that work on the file and never reach the daemon.
+priv fn agent_keys_local(path: str) -> bool { path is "keys.list" | "keys.set" | "keys.remove" }
+
+@derive(std.Json)
+priv struct AgentKey { keys: str, does: str, page: str, tile: bool, name: str, repeats: bool, enabled: bool }
+
+@derive(std.Json)
+priv struct AgentKeys { version: str, keys: Vec<AgentKey> = [], conflicts: Vec<str> = [], notes: Vec<str> = [] }
+
+priv fn agent_keys_page(map: freemix.automation.Keymap) -> AgentKeys {
+    let out = AgentKeys { version: freemix.persistence.sha256_text(map.text()) }
+    for b in map.bindings {
+        out.keys.push(AgentKey { keys: freemix.automation.keymap_chord_text(b.chord), does: freemix.automation.keymap_action_text(b.action),
+            page: freemix.automation.keymap_scope_word(b.scope), tile: b.spot == .Tile, name: b.name.clone(), repeats: b.repeats, enabled: b.enabled })
+    }
+    for i in freemix.automation.keymap_issues(map, .Mac, []) { if i.problem.warns_only() { out.notes.push(keymap_issue_text(map, i)) } else { out.conflicts.push(keymap_issue_text(map, i)) } }
+    out
+}
+
+/// The daemon has no part in it, so any token will do.
+priv fn agent_console_spec(path: str, about: str, params: Vec<AgentParam>) -> AgentSpec {
+    AgentSpec { bind: .Console, ..agent_spec(path, about, .Viewer, "automation", true, params) }
+}
+
+/// Edits by agents of this file, beside it, so that one sent twice is made once.
+@derive(std.Json)
+priv struct AgentKeyEdit { key: str, edit: str, before: str, after: str }
+@derive(std.Json)
+priv struct AgentKeyEdits { edits: Vec<AgentKeyEdit> = [] }
+priv const MAX_AGENT_KEY_EDITS: u64 = 64
+
+/// One that cannot be read is begun anew: `version` still guards every edit.
+priv fn agent_key_edits(file: str) -> AgentKeyEdits needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("${file}.agent", 64 * 1_024) catch { _ => return AgentKeyEdits {} }
+    let text = bytes.to_str() catch { _ => return AgentKeyEdits {} }
+    std.json.decode<AgentKeyEdits>(text) catch { _ => AgentKeyEdits {} }
+}
+
+priv fn agent_key_receipt(key: str, version: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("accepted", .Bool { value: true })
+    out.push("retryKey", agent_string(key))
+    out.push("version", agent_string(version))
+    out.finish()
+}
+
+priv fn agent_keys_file(file: str, path: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { AgentError } {
+    if file.is_empty() { fail agent_error("unavailable", "The operator has to name this console's file with --keymap at launch.") }
+    let map = match keymap_load(file) { .Ok(map) => map, .Err(why) => fail agent_error("unavailable", why) }
+    if path == "keys.list" { return agent_value(agent_keys_page(map))? }
+    let key = agent_text(args, "retryKey")?
+    let now = freemix.persistence.sha256_text(map.text())
+    let digest = freemix.persistence.sha256_text("${path}:${args.encode()}")
+    let made = agent_key_edits(file)
+    for row in made.edits {
+        if row.key != key { continue }
+        if row.edit != digest { fail agent_error("conflict", "This retry key belongs to another edit. Nothing was changed.") }
+        // The row is written first: without the edit itself, it is made now.
+        if row.before != now { return agent_key_receipt(key, row.after) }
+    }
+    if agent_text(args, "version")? != now { fail agent_error("revision_conflict", "The keys changed. Read keys.list again.") }
+    let tile = agent_optional_flag(args, "tile")?
+    let does = if path == "keys.set" { agent_text(args, "does")? } else { "cut" }
+    let binding = match freemix.automation.keymap_binding(agent_text(args, "keys")?, does, agent_optional_text(args, "page")?, if tile { "tile" } else { "" }, agent_optional_text(args, "name")?) {
+        .Ok(b) => b
+        .Err(field) => fail agent_error("invalid_argument", "${keymap_field(field)}.")
+    }
+    let edit: KeymapEdit = if path == "keys.set" {
+        binding.repeats = agent_optional_flag(args, "repeats")?
+        binding.enabled = !agent_has(args, "enabled") || agent_optional_flag(args, "enabled")?
+        .Set(binding)
+    } else { .Remove { keys: binding.chord.clone(), page: binding.scope.clone(), tile } }
+    match keymap_edited(map, edit, .Mac) {
+        .Ok(next) => {
+            let after = freemix.persistence.sha256_text(next.text())
+            made.edits = made.edits.filter { row => row.key != key }
+            if made.edits.len() >= MAX_AGENT_KEY_EDITS { let _ = made.edits.try_remove(0) }
+            made.edits.push(AgentKeyEdit { key: key.clone(), edit: digest, before: now, after: after.clone() })
+            std.sys.Fs.write_atomic("${file}.agent", std.json.encode(made)) catch { _ => fail agent_error("unavailable", "The key file's folder cannot be written. Nothing was changed.") }
+            if keymap_store(file, next) is .Err(why) { fail agent_error("unavailable", why) }
+            agent_key_receipt(key, after)
+        }
+        .Err(why) => fail agent_error("conflict", "${why}. Nothing was changed.")
+    }
+}
+
+@derive(std.Json)
+priv struct AgentKeyTest { sends: bool, would: str }
+
+/// `keys.test`: the action against the show as it is.
+priv fn agent_keys_test(args: std.json.Value, s: freemix.protocol.SnapshotMessage) -> std.json.Value fails { AgentError } {
+    let .Some(action) = freemix.automation.keymap_action(agent_text(args, "does")?) else { fail agent_error("invalid_argument", "${keymap_field(.Action)}.") }
+    let overlays: Vec<(u8, u64)> = []
+    for row in s.overlays { if row.active && row.source is .Some(id) { overlays.push((row.channel.number, id.value)) } }
+    let show = freemix.automation.KeymapShow {
+        inputs: s.inputs.map { row => (row.input.value, row.name.clone()) }, program: s.desired_program.value, preview: s.desired_preview.value, overlays,
+        selected: if agent_has(args, "selected") { .Some(agent_id(args, "selected")?) } else { .None },
+        pointed: if agent_has(args, "pointed") { .Some(agent_id(args, "pointed")?) } else { .None }, black: s.desired_fade_to_black.target_active,
+    }
+    let answer = match freemix.automation.keymap_order(action, show) {
+        .Ok(order) => AgentKeyTest { sends: true, would: freemix.automation.keymap_order_text(order, show) }
+        .Err(why) => AgentKeyTest { sends: false, would: why.message() }
+    }
+    agent_value(answer)?
+}

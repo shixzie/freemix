@@ -1,0 +1,28 @@
+[Unit]
+Description=FreeMix live production daemon of this user
+Documentation=man:freemixd(1)
+# Screens, windows and desktop sound need the session of the desktop.
+After=graphical-session.target pipewire.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+StateDirectory=freemix
+StateDirectoryMode=0700
+Environment="FREEMIX_OPTIONS=--native-media --listen 127.0.0.1:8870 --control-listen 127.0.0.1:8871"
+EnvironmentFile=-%E/freemix/options
+ExecStart=@PREFIX@/lib/freemix/start %S/freemix $FREEMIX_OPTIONS
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2 126 127
+KillMode=mixed
+TimeoutStopSec=60
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

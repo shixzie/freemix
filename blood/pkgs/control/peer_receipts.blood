@@ -31,13 +31,14 @@ pub fn read_peer_receipt(core: ControlCore, caller: freemix.ingress.CallerContex
 }
 
 /// Each principal gets a separate retry namespace, stable across sessions.
+/// Its name says whether an agent signed in, whatever the client's ids say.
 /// A staged import supplies its fingerprint before host paths were replaced.
 pub fn peer_command(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
     original: Option<str> = .None) -> freemix.protocol.CommandMessage {
     let copy = cmd.clone()
     if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() &&
         (try freemix.protocol.validate_request_id(cmd.id)).is_ok() {
-        copy.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
+        copy.idempotency_key = caller.scoped_key(cmd.idempotency_key)
         copy.id = original.clone() ?? peer_fingerprint(cmd.payload)
     }
     move copy

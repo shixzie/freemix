@@ -41,7 +41,8 @@ priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine
     // frame rechecks this before taking the entry at its scheduled offset.
     if !freemix.engine.authority_show_view(core.engine).main_settled() { return }
     let revision = core.revision()
-    let id = "playlist-clock-${revision}-${frame}"
+    let adapter: freemix.protocol.Adapter = if op is .TimedStart { .. } { .Schedule } else { .Playlist }
+    let id = automation_key(adapter, "${revision}-${frame}")
     if core.playlist_retry is .Some(retry) && retry.revision == revision {
         if frame < retry.next_frame { return }
         id.push("-retry-${retry.attempts}")
@@ -50,6 +51,7 @@ priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine
     let plan = ControlCommandPlan { commands: [command] }
     let intent = Submission {
         id: id.clone(), idempotency_key: id, expected_revision: .Some(revision), origin: .PlaylistClock(op),
+        actor: .Some(.Automation(adapter)),
     }
     let now = core.now_ms
     match (try submit_plan(mut core, intent, plan, now)) {

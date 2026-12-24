@@ -668,6 +668,15 @@ pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fa
     }
 }
 
+/// A picture that misses the output's shape by a rounding error, such as a slide drawn at 1920x1081,
+/// would get a black line one pixel wide on two sides. It fills the output instead.
+pub fn without_hairline(scaling: freemix.types.OutputScaling, source: freemix.types.VideoDimensions, output: freemix.types.VideoDimensions)
+    -> freemix.types.OutputScaling {
+    if scaling != .Fit || output.width < 480 || output.height < 480 { return scaling }
+    let .Some(at) = output_scaling_viewport(.Fit, source.width, source.height, output.width, output.height) else { return scaling }
+    if output.width - at.width <= 2 && output.height - at.height <= 2 { .Stretch } else { scaling }
+}
+
 /// Decodes and places a raster still into `output` with `scaling`; SVG is
 /// rasterised directly in the placement viewport, never resampled.
 pub fn decode_still_for_output(
@@ -680,7 +689,8 @@ pub fn decode_still_for_output(
         return decode_svg(encoded, limits, .Some(output), scaling)?
     }
     let still = decode_still(encoded, limits)?
-    let placed = fit_frame(still.frame, output.width.to_u32(), output.height.to_u32(), scaling)?
+    let upright = freemix.types.VideoDimensions { width: still.frame.width.to_u64(), height: still.frame.height.to_u64() }
+    let placed = fit_frame(still.frame, output.width.to_u32(), output.height.to_u32(), without_hairline(scaling, upright, output))?
     DecodedStill {
         frame: placed,
         format: still.format,

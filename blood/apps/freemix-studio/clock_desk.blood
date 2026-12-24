@@ -388,7 +388,7 @@ priv fn clock_page_named(command: freemix.protocol.ClockDeskCommand) -> u64 {
     match command {
         .Operate { clock, .. } | .Remove { clock, .. } => clock,
         .Create { definition } | .Replace { definition, .. } => definition.clock,
-        .RefreshZones { .. } => 0,
+        .RefreshZones { .. } | .Timecode { .. } => 0,
     }
 }
 
@@ -399,6 +399,8 @@ priv fn clock_page_verdict(s: ClockPageState, data: ClockPageData) -> ClockPageV
     if !clock_page_home(picture.server, doubt.server) { return .Gone }
     let row = clock_page_row_of(s, clock_page_named(doubt.order.command))
     match doubt.order.command {
+        // This page never sends one.
+        .Timecode { .. } => .Changed,
         .RefreshZones { zones } => if (zones.any { z => picture.zones.any({ left => left == z }) }) { .Untouched } else { .Looks },
         .Create { definition } => {
             let .Some(now) = row else { return .Untouched }
@@ -564,7 +566,7 @@ priv fn clock_page_plan(s: ClockPageState, data: ClockPageData, tag: i64) -> Res
 priv fn clock_page_twice(s: ClockPageState, command: freemix.protocol.ClockDeskCommand) -> bool {
     match command {
         .Remove { .. } => true,
-        .Create { .. } | .RefreshZones { .. } => false,
+        .Create { .. } | .RefreshZones { .. } | .Timecode { .. } => false,
         .Operate { operation, .. } => operation is .Reset && clock_page_row(s) is .Some(row) && clock_page_running(row),
         // Another way of counting returns the timer to its start.
         .Replace { definition, .. } => clock_page_row(s) is .Some(row) && clock_page_timer(row) && !(row.state is .Idle) && !clock_counts_like(row.definition.kind, definition.kind),
@@ -723,7 +725,7 @@ priv fn clock_page_answer(mut s: ClockPageState, token: u64, outcome: ClockPageO
         .Accepted { revision } => {
             let done = freemix.ui.guide_text("Done.", "Hecho.")
             match flight.order.command {
-                .Operate { .. } => {}
+                .Operate { .. } | .Timecode { .. } => {}
                 .RefreshZones { .. } => done = freemix.ui.guide_text("Zone rules saved. Undo Show Edit brings the old ones back.", "Reglas guardadas. Deshacer edición recupera las anteriores."),
                 .Create { definition } => {
                     s.own = .Some(ClockPageOwn { revision, clock: definition.clock, removed: false })

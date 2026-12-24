@@ -41,6 +41,8 @@ Package {
             "NSText", "NSControl", "isKindOfClass:", "isKeyWindow", "firstResponder", "makeFirstResponder:",
             "NSAlert", "init", "setMessageText:", "setInformativeText:", "addButtonWithTitle:",
             "modifierFlags", "keyCode", "isARepeat", "characters", "charactersIgnoringModifiers", "buttonNumber",
+            "scrollingDeltaX", "scrollingDeltaY", "hasPreciseScrollingDeltas", "subtype", "data1",
+            "GetApplicationEventTarget", "RegisterEventHotKey", "UnregisterEventHotKey",
             "objc_release", "sel_registerName", "NSApplication", "NSWindow", "NSString", "NSTextField",
             "NSSecureTextField", "NSButton", "NSPopUpButton", "NSMutableArray", "NSMenu", "NSMenuItem", "NSDate",
             "NSSlider", "sliderWithValue:minValue:maxValue:target:action:", "setContinuous:", "setIntegerValue:", "integerValue",
@@ -67,6 +69,6 @@ Package {
             "setImage:", "setImageScaling:", "type", "locationInWindow", "window", "windowNumber",
             "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
         ]
-        macos: Link { frameworks: ["AppKit", "Foundation"] }
+        macos: Link { frameworks: ["AppKit", "Foundation", "Carbon"] }
     }
 }

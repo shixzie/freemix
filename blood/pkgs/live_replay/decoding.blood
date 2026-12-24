@@ -13,6 +13,16 @@ priv const LANE_IDLE_NS: u64 = 3_000_000_000
 priv const DECODE_STALL_NS: u64 = 15_000_000_000
 /// Decoding up to here is cheaper than starting again.
 priv const DECODE_SKIP: u64 = 48
+/// A decoder that starts inside a file gives broken sound first: an AAC packet needs the one before it.
+/// So it starts this much earlier, and what comes before the wanted frame is thrown away.
+priv const DECODE_RUN_IN_NS: u64 = 60_000_000
+
+/// `live_source` begins a clip at the first picture if no more sound than this comes before it.
+priv const SOURCE_LEAD_MS: u64 = 500
+
+priv fn run_in(r: freemix.replay.RecordingRef, frame: u64) -> u64 {
+    std.num.min<u64>(frame, DECODE_RUN_IN_NS * r.fps_num / (1_000_000_000 * r.fps_den) + 1)
+}
 
 pub enum RecordingRead {
     Frame { rgba: Vec<u8>, audio: Vec<f32> }
@@ -54,11 +64,21 @@ pub layer RecordingReader.Sources: RecordingReader needs { freemix.live_source.S
         let .Some(id) = st.file_id() else { return .None }
         if st.kind != .File || st.len < r.bytes || !r.is_file(r.path, id.dev, id.low, id.high) { return .None }
         let rate = freemix.types.FrameRate { num: r.fps_num, den: r.fps_den }
-        // Rounded down, a start is still after the frame before it.
+        // `mark_rate` finds the frames' own times again. Without it all sound of one decoder would lie up to
+        // a millisecond beside the next one's.
         let start_ms = frame * r.fps_den * 1000 / r.fps_num
-        let end_ms = (r.frames() * r.fps_den * 1000 + r.fps_num - 1) / r.fps_num
+        let end_ms = r.frames() * r.fps_den * 1000 / r.fps_num
+        let marks: Option<freemix.types.FrameRate> = .Some(rate)
+        // A source counts from the first picture only if that comes soon. Its times are the sender's, in whole
+        // milliseconds, so no frame rate describes the marks then.
+        let lead = r.lead_ms ?? 0
+        if lead > SOURCE_LEAD_MS {
+            start_ms += lead
+            end_ms += lead + 1
+            marks = .None
+        }
         let spec = freemix.live_source.SourceSpec {
-            input: .Clips { clips: [freemix.live_source.Clip { path: r.path.clone(), start_ms, end_ms: .Some(end_ms) }], repeat: false }
+            input: .Clips { clips: [freemix.live_source.Clip { path: r.path.clone(), start_ms, end_ms: .Some(end_ms), mark_rate: marks }], repeat: false }
             video: .Some(freemix.live_source.Canvas { width: r.width, height: r.height, rate }), audio: true, buffer_frames: 4
         }
         match (try freemix.live_source.Sources.open(spec)) { .Ok(source) => .Some(source), .Err(_) => .None }
@@ -92,6 +112,8 @@ priv struct DecodeLane {
     source: Option<u64> = .None
     /// The frame that `source` gives next.
     next: u64 = 0
+    /// From here on `source` gives whole sound.
+    whole: u64 = 0
     moved_ns: u64
 }
 
@@ -181,8 +203,9 @@ priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader 
             }
         }
         if lanes[i].source is .None {
-            lanes[i].source = RecordingReader.open(r, frame)
-            lanes[i].next = frame
+            lanes[i].whole = frame
+            lanes[i].next = frame - run_in(r, frame)
+            lanes[i].source = RecordingReader.open(r, lanes[i].next)
             lanes[i].moved_ns = now_ns
             if lanes[i].source is .None { w.store.undecodable(lanes[i].segment, frame, now_ns) }
         }
@@ -198,6 +221,7 @@ priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader 
                 .Frame { rgba, audio } => {
                     lanes[i].next += 1
                     lanes[i].moved_ns = now_ns
+                    if frame < lanes[i].whole { continue }
                     if rgba.len() != files[i].width * files[i].height * 4 {
                         w.store.undecodable(lanes[i].segment, frame, now_ns)
                     } else {

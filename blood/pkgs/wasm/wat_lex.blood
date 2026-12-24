@@ -1,0 +1,340 @@
+namespace freemix.wasm
+
+// The text format. A text becomes the bytes of a binary module, which the
+// decoder then checks like any other: this file and `wat_parse.blood` decide
+// only what the text says. Nothing here recurses, and what a text can make
+// grow is bounded by its length.
+
+/// Longer texts are refused before they are read.
+pub const MAX_WAT_BYTES: u64 = 4 * 1_048_576
+/// Parentheses inside each other.
+priv const WAT_DEPTH: u64 = 10_000
+
+/// Why a text is not a module this runtime runs, for somebody who has to
+/// correct it. Lines and columns start at 1 and count characters.
+@derive(Eq, Show)
+pub struct WatError {
+    pub line: u64
+    pub column: u64
+    pub what: str
+    /// The text is well formed and breaks a rule of validation, uses a feature
+    /// that is left out or is over a limit.
+    pub checked: Option<WasmError> = .None
+}
+
+pub fn WatError.describe(e: WatError) -> str { "line ${e.line}, column ${e.column}: ${e.what}" }
+
+/// Where something is wrong, before anyone counted lines.
+priv struct WatFault { at: u64, what: str, cause: Option<WasmError> = .None }
+
+priv fn wat_fault(at: u64, what: str) -> WatFault { WatFault { at, what: what.clone() } }
+
+priv fn wat_unsupported(at: u64, feature: str) -> WatFault {
+    WatFault { at, what: "${feature} is not supported", cause: .Some(unsupported(at, feature)) }
+}
+
+/// Line and column of a byte.
+priv fn wat_place(src: [u8], at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(at, src.len()) {
+        if src[i] == '\n' {
+            line += 1
+            column = 1
+        } else if (src[i] & 0xc0) != 0x80 { column += 1 }
+    }
+    (line, column)
+}
+
+@derive(Copy, Eq)
+priv enum WatKind { End, Open, Close, Word, Text }
+
+/// `pair` is the number of the token that closes an opening parenthesis.
+@derive(Copy)
+priv struct WatToken { kind: WatKind, start: u32, end: u32, pair: u32 = 0 }
+
+priv fn wat_word_byte(b: u8) -> bool {
+    b > 0x20 && b < 0x7f && !(b == '"' || b == '(' || b == ')' || b == ',' || b == ';' || b == '[' || b == ']' || b == '{' || b == '}')
+}
+
+/// The end of a string's text, which starts behind its first quote.
+priv fn wat_string_end(src: [u8], start: u64) -> u64 fails { WatFault } {
+    let i = start + 1
+    while i < src.len() {
+        let b = src[i]
+        if b == '"' { return i + 1 }
+        if b < 0x20 || b == 0x7f { fail wat_fault(i, "a string may not hold a line break or another control character; write \\n, \\t or \\ and two hexadecimal digits") }
+        i += if b == '\\' { 2 } else { 1 }
+    }
+    fail wat_fault(start, "this string has no closing quote")
+}
+
+priv fn wat_tokens(src: [u8]) -> Vec<WatToken> fails { WatFault } {
+    let out: Vec<WatToken> = []
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == ';' {
+            if i + 1 >= n || src[i + 1] != ';' { fail wat_fault(i, "a comment starts with ;; or (;") }
+            while i < n && src[i] != '\n' { i += 1 }
+            continue
+        }
+        if b == '(' && i + 1 < n && src[i + 1] == ';' {
+            let start = i
+            let depth: u64 = 1
+            i += 2
+            while depth > 0 {
+                if i + 1 >= n { fail wat_fault(start, "this comment is never closed with ;)") }
+                if src[i] == '(' && src[i + 1] == ';' {
+                    depth += 1
+                    i += 2
+                } else if src[i] == ';' && src[i + 1] == ')' {
+                    depth -= 1
+                    i += 2
+                } else { i += 1 }
+            }
+            continue
+        }
+        let start = i.to_u32()
+        if b == '(' {
+            if i + 1 < n && src[i + 1] == '@' { fail wat_unsupported(i, "an annotation") }
+            if open.len() >= WAT_DEPTH { fail wat_fault(i, "more than ${WAT_DEPTH} parentheses inside each other") }
+            open.push(out.len())
+            i += 1
+            out.push(WatToken { kind: .Open, start, end: i.to_u32() })
+            continue
+        }
+        if b == ')' {
+            let from = open.pop() catch { _ => fail wat_fault(i, "this ) closes nothing") }
+            out[from].pair = out.len().to_u32()
+            i += 1
+            out.push(WatToken { kind: .Close, start, end: i.to_u32() })
+            continue
+        }
+        let kind: WatKind = if b == '"' { .Text } else { .Word }
+        if kind is .Text { i = wat_string_end(src, i)? } else {
+            if !wat_word_byte(b) { fail wat_fault(i, "this character has no meaning here") }
+            while i < n && wat_word_byte(src[i]) { i += 1 }
+        }
+        if i < n && (src[i] == '"' || wat_word_byte(src[i])) { fail wat_fault(i, "a space is missing here") }
+        out.push(WatToken { kind, start, end: i.to_u32() })
+    }
+    if !open.is_empty() { fail wat_fault(out[open[open.len() - 1]].start.to_u64(), "this ( is never closed") }
+    out.push(WatToken { kind: .End, start: n.to_u32(), end: n.to_u32() })
+    out
+}
+
+/// The bytes of the string between `start` and `end`, quotes included.
+priv fn wat_push_string(mut out: Vec<u8>, src: [u8], start: u64, end: u64) fails { WatFault } {
+    let i = start + 1
+    while i < end - 1 {
+        let b = src[i]
+        if b != '\\' {
+            out.push(b)
+            i += 1
+            continue
+        }
+        let c = src[i + 1]
+        let plain: Option<u8> = match c { 't' => .Some(9), 'n' => .Some(10), 'r' => .Some(13), '"' => .Some('"'), '\'' => .Some('\''), '\\' => .Some('\\'), _ => .None }
+        if plain is .Some(byte) {
+            out.push(byte)
+            i += 2
+            continue
+        }
+        let bad_escape = "an escape is \\n, \\t, \\r, \\\", \\', \\\\, \\u{...} or \\ and two hexadecimal digits"
+        if c == 'u' {
+            let k = i + 3
+            let value: u64 = 0
+            let digits: u64 = 0
+            if i + 2 >= end - 1 || src[i + 2] != '{' { fail wat_fault(i, bad_escape) }
+            while k < end - 1 && src[k] != '}' {
+                let .Some(d) = std.enc.hex_nibble(src[k]) else { fail wat_fault(i, bad_escape) }
+                value = (value << 4) | d.to_u64()
+                if value > 0x10ffff { fail wat_fault(i, "there is no such character") }
+                digits += 1
+                k += 1
+            }
+            if k >= end - 1 || digits == 0 { fail wat_fault(i, bad_escape) }
+            if value >= 0xd800 && value < 0xe000 { fail wat_fault(i, "there is no such character") }
+            if value < 0x80 { out.push(value.to_u8()) } else if value < 0x800 {
+                out.push((0xc0 | (value >> 6)).to_u8())
+                out.push((0x80 | (value & 0x3f)).to_u8())
+            } else if value < 0x10000 {
+                out.push((0xe0 | (value >> 12)).to_u8())
+                out.push((0x80 | ((value >> 6) & 0x3f)).to_u8())
+                out.push((0x80 | (value & 0x3f)).to_u8())
+            } else {
+                out.push((0xf0 | (value >> 18)).to_u8())
+                out.push((0x80 | ((value >> 12) & 0x3f)).to_u8())
+                out.push((0x80 | ((value >> 6) & 0x3f)).to_u8())
+                out.push((0x80 | (value & 0x3f)).to_u8())
+            }
+            i = k + 1
+            continue
+        }
+        if i + 2 >= end - 1 { fail wat_fault(i, bad_escape) }
+        let .Some(high) = std.enc.hex_nibble(c) else { fail wat_fault(i, bad_escape) }
+        let .Some(low) = std.enc.hex_nibble(src[i + 2]) else { fail wat_fault(i, bad_escape) }
+        out.push((high << 4) | low)
+        i += 3
+    }
+}
+
+// ---------------------------------- numbers ----------------------------------
+
+@derive(Copy, Eq)
+priv enum WatNumber { Good(u64), OutOfRange, NotOne }
+
+/// The digits from `at` on, up to the first byte that is none. Underscores may
+/// stand only between two digits. Gives the end and pushes the bare digits.
+priv fn wat_digits(b: [u8], at: u64, hex: bool, mut out: Vec<u8>) -> Option<u64> {
+    let i = at
+    let last = false
+    while i < b.len() {
+        if b[i] == '_' {
+            if !last { return .None }
+            last = false
+        } else {
+            let digit = if hex { std.enc.hex_nibble(b[i]).is_some() } else { b[i] >= '0' && b[i] <= '9' }
+            if !digit { break }
+            out.push(b[i])
+            last = true
+        }
+        i += 1
+    }
+    if last { .Some(i) } else { .None }
+}
+
+/// An integer of `bits` bits, with a sign only if `signed`, as that many bits.
+priv fn wat_integer(text: str, bits: u64, signed: bool = true) -> WatNumber {
+    let b: [u8] = text
+    let sign: u8 = if !b.is_empty() && (b[0] == '+' || b[0] == '-') { b[0] } else { 0 }
+    if sign != 0 && !signed { return .NotOne }
+    let at: u64 = if sign != 0 { 1 } else { 0 }
+    let hex = b.len() > at + 2 && b[at] == '0' && b[at + 1] == 'x'
+    if hex { at += 2 }
+    let digits: Vec<u8> = []
+    if wat_digits(b, at, hex, mut digits) != .Some(b.len()) { return .NotOne }
+    let most: u64 = if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+    let base: u64 = if hex { 16 } else { 10 }
+    let value: u64 = 0
+    for d in digits {
+        let v = (std.enc.hex_nibble(d) ?? 0).to_u64()
+        if value > (most - v) / base { return .OutOfRange }
+        value = value * base + v
+    }
+    let half = 1u64 << (bits - 1)
+    if sign == '+' && value >= half { return .OutOfRange }
+    if sign == '-' {
+        if value > half { return .OutOfRange }
+        return .Good(if value == 0 { 0 } else { (most - value) + 1 })
+    }
+    .Good(value)
+}
+
+/// `m * 2^e`, and a little more if `sticky`, as the nearest float.
+priv fn wat_binary_float(mantissa: u64, exponent: i64, sticky: bool, wide: bool) -> Option<u64> {
+    if mantissa == 0 { return .Some(0) }
+    let precision: i64 = if wide { 53 } else { 24 }
+    let lowest: i64 = if wide { -1074 } else { -149 }
+    let highest: i64 = if wide { 971 } else { 104 }
+    let m = mantissa
+    let bits = 64 - std.u64.leading_zeros(m).to_i64()
+    // The place of the last bit that is kept.
+    let q = std.num.max(exponent + bits - precision, lowest)
+    let shift = q - exponent
+    if shift <= 0 { m = m << (0 - shift).to_u64() } else if shift > 64 { m = 0 } else {
+        let lost = if shift == 64 { m } else { m & ((1u64 << shift.to_u64()) - 1) }
+        let half = 1u64 << (shift.to_u64() - 1)
+        m = if shift == 64 { 0 } else { m >> shift.to_u64() }
+        if lost > half || (lost == half && (sticky || (m & 1) == 1)) { m += 1 }
+        if m == (1u64 << precision.to_u64()) {
+            m = m >> 1
+            q += 1
+        }
+    }
+    if q > highest { return .None }
+    let hidden = 1u64 << (precision.to_u64() - 1)
+    if m < hidden { return .Some(m) }
+    .Some(((q - lowest + 1).to_u64() << (precision.to_u64() - 1)) | (m & (hidden - 1)))
+}
+
+priv fn wat_exponent(b: [u8], at: u64) -> Option<i64> {
+    let i = at
+    let minus = i < b.len() && b[i] == '-'
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let digits: Vec<u8> = []
+    if wat_digits(b, i, false, mut digits) != .Some(b.len()) { return .None }
+    let value: i64 = 0
+    for d in digits { if value < 1_000_000_000 { value = value * 10 + (d - '0').to_i64() } }
+    .Some(if minus { 0 - value } else { value })
+}
+
+/// A float as its bits.
+priv fn wat_float(text: str, wide: bool) -> WatNumber {
+    let b: [u8] = text
+    let at: u64 = if !b.is_empty() && (b[0] == '+' || b[0] == '-') { 1 } else { 0 }
+    let top: u64 = if wide { 1u64 << 63 } else { 1u64 << 31 }
+    let sign: u64 = if at == 1 && b[0] == '-' { top } else { 0 }
+    let fraction: u64 = if wide { 52 } else { 23 }
+    let infinite: u64 = if wide { 0x7ff0_0000_0000_0000 } else { 0x7f80_0000 }
+    let rest = text[at..text.len()].clone()
+    if rest == "inf" { return .Good(sign | infinite) }
+    if rest == "nan" { return .Good(sign | infinite | (1u64 << (fraction - 1))) }
+    if rest.starts_with("nan:0x") {
+        return match wat_integer(rest[4..rest.len()].clone(), 64, false) {
+            .Good(payload) => if payload == 0 || payload >= (1u64 << fraction) { .OutOfRange } else { .Good(sign | infinite | payload) },
+            other => other,
+        }
+    }
+    let hex = b.len() > at + 2 && b[at] == '0' && b[at + 1] == 'x'
+    if hex { at += 2 }
+    let whole: Vec<u8> = []
+    let .Some(end) = wat_digits(b, at, hex, mut whole) else { return .NotOne }
+    let parts: Vec<u8> = []
+    if end < b.len() && b[end] == '.' {
+        end += 1
+        if end < b.len() && (if hex { std.enc.hex_nibble(b[end]).is_some() } else { b[end] >= '0' && b[end] <= '9' }) {
+            let .Some(after) = wat_digits(b, end, hex, mut parts) else { return .NotOne }
+            end = after
+        }
+    }
+    let power: i64 = 0
+    if end < b.len() {
+        let mark = b[end] | 0x20
+        if mark != (if hex { 'p' } else { 'e' }) { return .NotOne }
+        let .Some(value) = wat_exponent(b, end + 1) else { return .NotOne }
+        power = value
+    }
+    if hex {
+        let m: u64 = 0
+        let sticky = false
+        for (digits, counted) in [(whole, false), (parts, true)] {
+            for d in digits {
+                if m >> 60 == 0 {
+                    m = (m << 4) | (std.enc.hex_nibble(d) ?? 0).to_u64()
+                    if counted { power -= 4 }
+                } else {
+                    if d != '0' { sticky = true }
+                    if !counted { power += 4 }
+                }
+            }
+        }
+        return match wat_binary_float(m, power, sticky, wide) { .Some(bits) => .Good(sign | bits), .None => .OutOfRange }
+    }
+    let plain = "${std.bytes.to_str(whole) ?? "0"}.${if parts.is_empty() { "0" } else { std.bytes.to_str(parts) ?? "0" }}e${power}"
+    let bits: Option<u64> = if wide {
+        let x: Option<f64> = try std.num.parse_f64(plain)
+        match x { .Some(v) => .Some(v.to_bits()), .None => .None }
+    } else {
+        let x: Option<f32> = try std.num.parse_f32(plain)
+        match x { .Some(v) => .Some(v.to_bits().to_u64()), .None => .None }
+    }
+    match bits { .None => .NotOne, .Some(v) => if v == infinite { .OutOfRange } else { .Good(sign | v) } }
+}

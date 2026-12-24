@@ -31,12 +31,12 @@ priv fn clip_place(t: freemix.replay.ReelTimeline, clip: freemix.protocol.ReelCl
     match clip {
         .Id { id } => {
             for i in 0..t.clips.len() { if t.clips[i].id.value == id { return i } }
-            refuse("clip ${id} is not in the reel")?
+            refuse("unknown_clip", "clip ${id} is not in the reel")?
         }
         .Position { position, fingerprint: read } => {
-            if fingerprint != .Some(read) { refuse("the reel was changed; read it again")? }
+            if fingerprint != .Some(read) { refuse("reel_changed", "the reel was changed; read it again")? }
             if position.to_u64() < t.clips.len() { return position.to_u64() }
-            refuse("the reel has ${t.clips.len()} clips")?
+            refuse("clip_place", "the reel has ${t.clips.len()} clips")?
         }
     }
     0
@@ -51,11 +51,11 @@ priv fn clip_edited(reel: freemix.replay.NamedReel, edit: freemix.protocol.ReelC
     let at = clip_place(next, edit.clip, shown)?
     match edit.change {
         .Remove => {
-            if next.clips.len() == 1 { refuse("it is the reel's only clip; delete the reel instead")? }
+            if next.clips.len() == 1 { refuse("last_clip", "it is the reel's only clip; delete the reel instead")? }
             let _ = next.clips.try_remove(at)
         }
         .Move { to } => {
-            if to.to_u64() >= next.clips.len() { refuse("the reel has ${next.clips.len()} clips")? }
+            if to.to_u64() >= next.clips.len() { refuse("clip_place", "the reel has ${next.clips.len()} clips")? }
             let moved = next.clips[at]
             let rest: Vec<freemix.replay.ReelClipSpec> = []
             for i in 0..next.clips.len() { if i != at { rest.push(next.clips[i]) } }
@@ -69,7 +69,7 @@ priv fn clip_edited(reel: freemix.replay.NamedReel, edit: freemix.protocol.ReelC
             let old = reel.timeline
             let speed = match (try freemix.replay.ReelSpeed.new(clip.speed_percent.to_u64(), 100)) {
                 .Ok(x) => x,
-                .Err(_) => fail LiveReplayError.Refused { detail: "the clip's speed is not valid" },
+                .Err(_) => fail LiveReplayError.Refused { code: "invalid_value", detail: "the clip's speed is not valid" },
             }
             next.clips[at] = freemix.replay.ReelClipSpec {
                 id: old.clips[at].id, event_id: wire_event(clip.event), angle: freemix.replay.CameraId { value: clip.angle.value }
@@ -86,10 +86,10 @@ priv fn clip_edited(reel: freemix.replay.NamedReel, edit: freemix.protocol.ReelC
 }
 
 priv fn edit_clip(mut w: Worker, edit: freemix.protocol.ReelClipEdit) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
-    if !edit.is_valid() { refuse("the clip edit is not valid")? }
+    if !edit.is_valid() { refuse("invalid_value", "the clip edit is not valid")? }
     let id = freemix.replay.ReelId { value: edit.reel }
     let .Some(reel) = freemix.replay.ReplayState.reel(w.store.state, id) else {
-        fail LiveReplayError.Refused { detail: "there is no reel ${edit.reel}" }
+        fail LiveReplayError.Refused { code: "unknown_reel", detail: "there is no reel ${edit.reel}" }
     }
     let changed = edit
     if edit.change is .Replace { clip } {

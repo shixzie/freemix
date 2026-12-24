@@ -1,5 +1,17 @@
 namespace freemix.playback
 
+// M3U has no escapes: a line is a path, and a backslash in it belongs to a
+// Windows path. Only a list that FreeMix wrote with `M3U_ESCAPED` in it is
+// unescaped, and FreeMix writes that line only when some text needs it, so
+// that other players can read every ordinary export. In any other list:
+// - lines end with LF, CRLF or a lone CR (iTunes on a Mac);
+// - a path stands as it is written, percent signs too;
+// - only `file:` URLs are decoded, to the path they name;
+// - `#EXTINF:SECONDS attributes,Title`; seconds may have a fraction.
+
+/// The line that says that backslashes in this list are escapes.
+pub const M3U_ESCAPED: str = "#FREEMIX-ESCAPED:1"
+
 /// Largest accepted playlist document, in bytes.
 pub const MAX_M3U_BYTES: u64 = 1_048_576
 /// Most entries one playlist may name.
@@ -12,11 +24,11 @@ pub const MAX_M3U_TITLE_BYTES: u64 = 128
 /// One playlist line that names a local media file.
 @derive(Eq, Show, std.Json)
 pub struct M3uEntry {
-    /// The path exactly as the playlist wrote it, after unescaping.
+    /// The path as the playlist wrote it, or the one that its `file:` URL names.
     pub path: str,
     /// The `#EXTINF` title, when one was given and non-empty.
     pub title: Option<str>,
-    /// The `#EXTINF` duration in whole seconds; negative values (`-1`)
+    /// The `#EXTINF` duration in whole seconds, rounded; negative values (`-1`)
     /// denote live/stream items per HLS convention.
     pub duration_seconds: Option<i64>,
 }
@@ -55,6 +67,7 @@ pub enum M3uError {
     PathTooLong { line: u64, bytes: u64 }
     TitleTooLong { line: u64, bytes: u64 }
     ControlCharacter { line: u64 }
+    InvalidFileUrl { line: u64 }
     UrlUnsupported { line: u64 }
     MissingPath { line: u64 }
 }
@@ -201,6 +214,109 @@ priv fn m3u_find_unescaped_comma(s: str) -> Option<u64> {
     .None
 }
 
+/// The first comma that is not inside a quoted attribute value.
+priv fn m3u_title_comma(s: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b == ',' { return .Some(i) }
+        if b == '=' && i + 1 < s.len && s.byte(i + 1) == '"' {
+            let end = i + 2
+            while end < s.len && s.byte(end) != '"' { end += 1 }
+            if end < s.len { i = end }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The path in a `file:` URL: `file:///C:/a%20b.mp4`, `file://server/share/a.mp4`,
+/// `file://localhost/Users/a.mp4` or `file:/Users/a.mp4`. A `?` or `#` in it is
+/// part of the name: writers that forget to encode them are common, and files
+/// have neither query nor fragment.
+priv fn m3u_file_path(url: str) -> Option<str> {
+    let rest = url[5..url.len].clone()
+    let host = ""
+    if rest.starts_with("//") {
+        rest = rest[2..rest.len].clone()
+        let at = 0u64
+        while at < rest.len && rest.byte(at) != '/' && rest.byte(at) != '\\' { at += 1 }
+        host = rest[..at].clone()
+        rest = rest[at..rest.len].clone()
+        // `file://C:/a.mp4`, which some writers mean by three slashes.
+        if host.len == 2 && host.byte(1) == ':' { rest = "/${host}${rest}"; host = "" }
+    }
+    let raw = std.bytes.of_str(rest)
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == '%' {
+            if i + 2 >= raw.len() { return .None }
+            let (.Some(hi), .Some(lo)) = (m3u_hex_value(raw[i + 1]), m3u_hex_value(raw[i + 2])) else { return .None }
+            bytes.push((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            bytes.push(raw[i])
+            i += 1
+        }
+    }
+    let path = m3u_plain_text(bytes)
+    if path.len < 2 { return .None }
+    if !host.is_empty() && !(host.len == 9 && m3u_begins(host, "localhost")) {
+        return .Some("\\\\${host}${path.replace("/", "\\")}")
+    }
+    // A drive letter follows the slash of a Windows path, in old ones as `C|`.
+    let drive = path.byte(1)
+    if path.len > 2 && ((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')) && (path.byte(2) == ':' || path.byte(2) == '|') {
+        return .Some("${path[1..2]}:${path[3..path.len]}")
+    }
+    .Some(path)
+}
+
+/// What the bytes 0x80 to 0x9f mean in Windows-1252. Five of them mean nothing.
+priv const M3U_WINDOWS: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8d, 0x017d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d, 0x017e, 0x0178,
+]
+
+/// UTF-8 if it is that, and Windows-1252 otherwise, which holds Latin-1.
+priv fn m3u_plain_text(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { return text.clone() }
+    let out = ""
+    for b in bytes {
+        out.push_scalar(if b >= 0x80 && b < 0xa0 { M3U_WINDOWS[(b - 0x80).to_u64()] } else { b.to_u32() })
+    }
+    out
+}
+
+/// The text of a playlist file. `.m3u` files have no encoding of their own:
+/// a byte order mark decides, then whether the bytes are valid UTF-8, and
+/// what is left is Windows-1252. An `#EXTENC:` line is not needed for that.
+pub fn decode_m3u(bytes: [u8]) -> str fails { M3uError } {
+    if bytes.len() > MAX_M3U_BYTES { fail M3uError.TooLarge { bytes: bytes.len() } }
+    let wide = bytes.len() >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff))
+    if !wide { return m3u_plain_text(bytes) }
+    if bytes.len() % 2 != 0 { fail M3uError.InvalidUtf8 }
+    let little = bytes[0] == 0xff
+    let out = ""
+    let high = 0u32
+    let i = 2u64
+    while i < bytes.len() {
+        let (a, b) = (bytes[i].to_u32(), bytes[i + 1].to_u32())
+        let unit = if little { b * 256 + a } else { a * 256 + b }
+        i += 2
+        if high != 0 {
+            if unit < 0xdc00 || unit > 0xdfff { fail M3uError.InvalidUtf8 }
+            out.push_scalar(0x10000 + (high - 0xd800) * 1024 + unit - 0xdc00)
+            high = 0
+        } else if unit >= 0xd800 && unit <= 0xdbff { high = unit }
+        else if unit >= 0xdc00 && unit <= 0xdfff { fail M3uError.InvalidUtf8 }
+        else { out.push_scalar(unit) }
+    }
+    if high != 0 { fail M3uError.InvalidUtf8 }
+    out
+}
+
 /// Parses an M3U or M3U8 document into its local-file entries.
 pub fn parse_m3u(text: str) -> Vec<M3uEntry> fails { M3uError } {
     if text.len > MAX_M3U_BYTES {
@@ -208,7 +324,9 @@ pub fn parse_m3u(text: str) -> Vec<M3uEntry> fails { M3uError } {
     }
     let bom = text.starts_with("\u{feff}")
     let content: str = if bom { text[3..text.len].clone() } else { text.clone() }
-    let lines = content.split("\n")
+    let lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    // Only at the top, where FreeMix writes it.
+    let escaped = lines.len() > 1 && lines[0] == "#EXTM3U" && lines[1] == M3U_ESCAPED
     let entries: Vec<M3uEntry> = []
     let pending_title: Option<str> = Option.None
     let pending_duration: Option<i64> = Option.None
@@ -222,12 +340,9 @@ pub fn parse_m3u(text: str) -> Vec<M3uEntry> fails { M3uError } {
             let rest: str = trimmed[8..trimmed.len].clone()
             let before: str = rest.clone()
             let after: str = ""
-            match m3u_find_unescaped_comma(rest) {
-                .Some(at) => {
-                    before = rest[..at].clone()
-                    after = rest[at + 1..rest.len].clone()
-                },
-                .None => {},
+            if (if escaped { m3u_find_unescaped_comma(rest) } else { m3u_title_comma(rest) }) is .Some(at) {
+                before = rest[..at].clone()
+                after = rest[at + 1..rest.len].clone()
             }
             let raw_title = m3u_trim(after)
             if raw_title.len > MAX_M3U_TITLE_BYTES {
@@ -236,12 +351,10 @@ pub fn parse_m3u(text: str) -> Vec<M3uEntry> fails { M3uError } {
             if m3u_has_control(raw_title) {
                 fail M3uError.ControlCharacter { line: line_number }
             }
-            let title_text = unescape_m3u_text(raw_title)
+            let title_text = if escaped { unescape_m3u_text(raw_title) } else { raw_title }
             pending_title = if title_text.len == 0 { Option.None } else { Option.Some(title_text) }
             // Duration is the first whitespace-separated token before the comma.
-            let duration_text = m3u_trim(before)
-            let token: str = first_token(duration_text)
-            pending_duration = parse_optional_i64(token)
+            pending_duration = m3u_seconds(first_token(m3u_trim(before)))
             pending_line = Option.Some(line_number)
             continue
         }
@@ -257,10 +370,14 @@ pub fn parse_m3u(text: str) -> Vec<M3uEntry> fails { M3uError } {
         if m3u_has_control(trimmed) {
             fail M3uError.ControlCharacter { line: line_number }
         }
-        if std.text.contains(trimmed, "://") {
+        let path = trimmed.clone()
+        if !escaped && trimmed.len > 5 && m3u_begins(trimmed, "file:") {
+            let .Some(named) = m3u_file_path(trimmed) else { fail M3uError.InvalidFileUrl { line: line_number } }
+            if m3u_has_control(named) { fail M3uError.ControlCharacter { line: line_number } }
+            path = named
+        } else if std.text.contains(trimmed, "://") {
             fail M3uError.UrlUnsupported { line: line_number }
-        }
-        let path = unescape_m3u_text(trimmed)
+        } else if escaped { path = unescape_m3u_text(trimmed) }
         if path.len == 0 {
             fail M3uError.BlankPath { line: line_number }
         }
@@ -281,6 +398,23 @@ pub fn parse_m3u(text: str) -> Vec<M3uEntry> fails { M3uError } {
     entries
 }
 
+/// `path` as names below the folder of the list, with `/` between them, for a
+/// list in `folder`. `None` if it is absolute (`/a`, `\a`, `C:\a`, `C:a`,
+/// `\\server\share\a`) or if its `..` lead out of the root of `folder`.
+pub fn m3u_below(folder: str, path: str) -> Option<str> {
+    let drive = path.len > 1 && path.byte(1) == ':'
+    if path.is_empty() || drive || path.starts_with("/") || path.starts_with("\\") { return .None }
+    let out: Vec<str> = []
+    for part in folder.split("/") { if !part.is_empty() { out.push(part.clone()) } }
+    for part in path.replace("\\", "/").split("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." { if (try out.pop()).is_err() { return .None } }
+        else { out.push(part.clone()) }
+    }
+    if out.is_empty() { return .None }
+    .Some(std.text.join(out, "/"))
+}
+
 priv fn first_token(s: str) -> str {
     let i: u64 = 0
     while i < s.len {
@@ -291,40 +425,52 @@ priv fn first_token(s: str) -> str {
     s.clone()
 }
 
-priv fn parse_optional_i64(s: str) -> Option<i64> {
-    if s.len == 0 { return .None }
-    let parsed: Option<i64> = try { Option.Some(std.text.parse_i64(s)?) } catch {
-        _ => Option.None
-    }
-    parsed
+priv fn m3u_seconds(s: str) -> Option<i64> {
+    if s.len == 0 || s.len > 24 { return .None }
+    let whole: Option<i64> = try std.text.parse_i64(s)
+    if whole.is_some() { return whole }
+    let value = std.num.parse_f64(s) ?? return .None
+    if !(value > -1_000_000_000.0 && value < 1_000_000_000.0) { return .None }
+    .Some(if value < 0.0 { (value - 0.5).to_i64() } else { (value + 0.5).to_i64() })
 }
 
-/// Serializes entries to an M3U document with an `#EXTM3U` header.
+/// Whether a reader would not give `text` back from a plain line.
+priv fn m3u_needs_escape(text: str, path: bool) -> bool {
+    text != text.trim() || m3u_has_control(text) ||
+        (path && (text.starts_with("#") || (text.len > 5 && m3u_begins(text, "file:"))))
+}
+
+priv fn m3u_line(text: str, escaped: bool) -> str { if escaped { escape_m3u_text(text) } else { text.clone() } }
+
+/// Whether `text` begins with the lower-case ASCII `word`, in any case. By
+/// bytes: a slice may not end inside a character.
+priv fn m3u_begins(text: str, word: str) -> bool {
+    if text.len < word.len { return false }
+    for i in 0..word.len {
+        let b = text.byte(i)
+        if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// Serializes entries to an M3U document with an `#EXTM3U` header. Text that
+/// no plain line can hold makes it a list with escapes, marked as such.
 pub fn serialize_m3u(entries: Vec<M3uEntry>) -> str {
-    let out: str = "#EXTM3U\n"
+    let escaped = false
     for entry in entries {
-        let has_title = match entry.title {
-            .Some(_) => true,
-            .None => false,
-        }
-        let has_duration = match entry.duration_seconds {
-            .Some(_) => true,
-            .None => false,
-        }
-        if has_title || has_duration {
+        if m3u_needs_escape(entry.path, true) || (entry.title is .Some(title) && m3u_needs_escape(title, false)) { escaped = true }
+    }
+    let out: str = if escaped { "#EXTM3U\n${M3U_ESCAPED}\n" } else { "#EXTM3U\n" }
+    for entry in entries {
+        if entry.title.is_some() || entry.duration_seconds.is_some() {
             out.push("#EXTINF:")
-            match entry.duration_seconds {
-                .Some(seconds) => out.push("${seconds}"),
-                .None => {},
-            }
+            if entry.duration_seconds is .Some(seconds) { out.push("${seconds}") }
             out.push(",")
-            match entry.title {
-                .Some(title) => out.push(escape_m3u_text(title)),
-                .None => {},
-            }
+            if entry.title is .Some(title) { out.push(m3u_line(title, escaped)) }
             out.push("\n")
         }
-        out.push(escape_m3u_text(entry.path))
+        let path = m3u_line(entry.path, escaped)
+        out.push(if escaped && path.starts_with("#") { "\\x23${path[1..path.len]}" } else { path })
         out.push("\n")
     }
     out

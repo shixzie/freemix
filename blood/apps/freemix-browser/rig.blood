@@ -1,0 +1,410 @@
+namespace freemix_browser
+
+// The real sockets, processes and pipes behind `freemix.browser`'s helper.
+
+priv const PROC_TEXT: u64 = 4_194_304
+priv const NAME_MS: u64 = 8_000
+/// How long an answer is used again. A page asks for many things at one host.
+priv const NAME_KEEP_MS: u64 = 30_000
+priv const NAMES: u64 = 256
+
+priv struct RigSocket { id: u64, raw: i32, dialing: bool }
+
+priv enum NameState { Asking { child: u64, out: Vec<u8> }, Known { addresses: Vec<std.sys.IpAddr> }, Failed }
+
+priv struct RigName { host: str, state: NameState, since_ms: u64 }
+
+priv struct Rig {
+    listener: i32 = -1
+    port: u16 = 0
+    child: Option<u64> = .None
+    pid: u64 = 0
+    user: u64 = 0
+    next: u64 = 1
+    sockets: Vec<RigSocket> = []
+    names: Vec<RigName> = []
+    lookups: Map<u64, str> = Map.new()
+}
+
+priv fn proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    let bytes = std.bytes.Bytes.with_capacity(4_096)
+    let good = true
+    while bytes.len() <= PROC_TEXT {
+        let n = std.sys.Fs.read_some(fd, mut bytes) catch { _ => { good = false; 0 } }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close(move fd) catch { _ => good = false }
+    if good { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The engine the host named, or the first that is installed.
+priv fn find_engine(plan: freemix.browser.ChromiumPlan) -> Option<str> needs { std.sys.Fs } {
+    if plan.engine is .Some(path) { return if (try std.sys.Fs.stat(path)).is_ok() { .Some(path.clone()) } else { .None } }
+    for path in freemix.browser.CHROMIUM_PLACES { if (try std.sys.Fs.stat(path)).is_ok() { return .Some(path.clone()) } }
+    .None
+}
+
+priv fn rig_listen(mut r: Rig) -> bool needs { std.sys.Net } {
+    let made: Result<(i32, u16), std.sys.IoError> = try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+        let set = try std.sys.Net.set_nonblocking(fd, true)
+        let port = try std.sys.Net.local_port(fd)
+        let raw = std.os.into_raw(move fd)
+        let known: u16 = match port { .Ok(n) => if set.is_ok() { n } else { 0 }, .Err(_) => 0 }
+        .Ok((raw, known))
+    } catch { e => .Err(e) }
+    let .Ok((raw, port)) = made else { return false }
+    r.listener = raw
+    r.port = port
+    port != 0
+}
+
+priv fn clear_profile(plan: freemix.browser.ChromiumPlan) needs { std.sys.Fs } {
+    if !plan.keep || plan.renew {
+        let _ = try std.sys.Fs.remove_tree(plan.profile())
+        return
+    }
+    // A kept profile may still carry the lock of a process that was killed.
+    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] { let _ = try std.sys.Fs.remove("${plan.profile()}/${name}") }
+}
+
+priv fn rig_start(mut r: Rig, plan: freemix.browser.ChromiumPlan, engine: str) -> bool
+    needs { std.sys.Net, std.sys.Fs, freemix.process.Processes } {
+    if !rig_listen(mut r) { return false }
+    clear_profile(plan)
+    let status = proc_text("/proc/self/status") ?? ""
+    let .Some(user) = freemix.browser.status_user(status) else { return false }
+    r.user = user
+    let spec = freemix.browser.chromium_start(plan, engine, r.port, freemix.browser.status_cores(status))
+    let child = freemix.process.Processes.start(spec) catch { _ => return false }
+    r.child = .Some(child)
+    if (try freemix.process.Processes.poll_once(child)) is .Ok(s) { r.pid = s.pid.to_u64() }
+    r.pid > 0
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn rig_keep(mut r: Rig, raw: i32, dialing: bool) -> u64 {
+    let id = r.next
+    r.next += 1
+    r.sockets.push(RigSocket { id, raw, dialing })
+    id
+}
+
+priv fn rig_socket(r: Rig, id: u64) -> Option<u64> {
+    for i in 0..r.sockets.len() { if r.sockets[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the other end of a connection to the proxy belongs to this user.
+/// Others on this machine could otherwise use the approvals of the page.
+priv fn own_peer(raw: i32, port: u16, user: u64) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let from = try {
+        let address = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+        let size = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getpeername(raw, mut address, mut size)?
+        std.os.htons(address.port)
+    } catch { std.os.Errno { .. } => 0u16 }
+    let .Some(table) = proc_text("/proc/net/tcp") else { return false }
+    from != 0 && freemix.browser.socket_owner(table, from, port) == .Some(user)
+}
+
+priv fn rig_accept(mut r: Rig) -> Option<u64> needs { std.sys.Net, std.os.Libc, std.sys.Fs } {
+    if r.listener < 0 { return .None }
+    let fd = std.os.from_raw(r.listener)
+    let got: Result<i32, std.sys.IoError> = try { std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?) }
+    let _ = std.os.into_raw(move fd)
+    let .Ok(raw) = got else { return .None }
+    if !own_peer(raw, r.port, r.user) {
+        close_raw(raw)
+        return .None
+    }
+    .Some(rig_keep(mut r, raw, false))
+}
+
+priv fn rig_dial(mut r: Rig, address: std.sys.IpAddr, port: u16) -> Option<u64> needs { std.sys.Net } {
+    let started = std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(address, port)) catch { _ => return .None }
+    match move started {
+        .Connected { fd } => .Some(rig_keep(mut r, std.os.into_raw(move fd), false)),
+        .InProgress { fd } => .Some(rig_keep(mut r, std.os.into_raw(move fd), true)),
+    }
+}
+
+priv fn raw_ready(raw: i32, events: i16, wait_ms: u64) -> bool needs { std.os.Libc } {
+    let set = std.os.poll_batch(raw, events)
+    try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), wait_ms.to_i32())? > 0 } catch { std.os.Errno { .. } => false }
+}
+
+priv fn rig_dialed(mut r: Rig, id: u64) -> freemix.browser.WebkitDial needs { std.sys.Net, std.os.Libc } {
+    let .Some(i) = rig_socket(r, id) else { return .Failed }
+    if !r.sockets[i].dialing { return .Open }
+    if !raw_ready(r.sockets[i].raw, std.os.POLLOUT, 0) { return .Pending }
+    let fd = std.os.from_raw(r.sockets[i].raw)
+    let done = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    if done.is_err() { return .Failed }
+    r.sockets[i].dialing = false
+    .Open
+}
+
+priv fn raw_read(raw: i32, mut into: [u8]) -> freemix.process.Transfer needs { std.os.Libc } {
+    let got: Result<i64, i32> = try { .Ok(std.os.Libc.read(raw, mut into)?) } catch { std.os.Errno { code } => .Err(code) }
+    match got {
+        .Ok(n) => if n > 0 { .Moved { bytes: n.to_u64() } } else { .Closed },
+        .Err(code) => if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Closed },
+    }
+}
+
+priv fn raw_write(raw: i32, bytes: [u8]) -> freemix.process.Transfer needs { std.os.Libc } {
+    let got: Result<i64, i32> = try { .Ok(std.os.Libc.write(raw, bytes)?) } catch { std.os.Errno { code } => .Err(code) }
+    match got {
+        .Ok(n) => .Moved { bytes: n.to_u64() },
+        .Err(code) => if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Closed },
+    }
+}
+
+// ------------------------------------------------------------------- names
+
+/// `getent ahosts` prints one address first on each line.
+priv fn name_answers(text: str) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = []
+    for line in freemix.browser.split_char(text, 10) {
+        let word = line[0..std.text.find(line, " ") ?? line.len()]
+        if (try std.sys.IpAddr.parse(word)) is .Ok(ip) { if !out.contains(ip) { out.push(ip) } }
+    }
+    out
+}
+
+/// The system's resolver blocks, so it runs in a process of its own.
+priv fn rig_resolve(mut r: Rig, host: str, now: u64) -> Option<u64> needs { freemix.process.Processes } {
+    let i: u64 = 0
+    let found = false
+    while i < r.names.len() {
+        let old = now.saturating_sub(r.names[i].since_ms) >= NAME_KEEP_MS && !(r.names[i].state is .Asking { .. })
+        // A name that failed is asked again at once.
+        if old || (r.names[i].host == host && r.names[i].state is .Failed) {
+            let _ = r.names.try_remove(i)
+            continue
+        }
+        if r.names[i].host == host { found = true }
+        i += 1
+    }
+    if !found {
+        if r.names.len() >= NAMES { return .None }
+        let child = freemix.process.Processes.start(freemix.process.ProcSpec {
+            program: "getent", args: ["ahosts", "--", host.clone()], cwd: .Some("/"),
+            env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]), stdout: true, stderr_limit: 1_024,
+        }) catch { _ => return .None }
+        r.names.push(RigName { host: host.clone(), state: .Asking { child, out: [] }, since_ms: now })
+    }
+    let id = r.next
+    r.next += 1
+    r.lookups.insert(id, host.clone())
+    .Some(id)
+}
+
+/// Moves one question along.
+priv fn step_name(mut n: RigName, now: u64) needs { freemix.process.Processes } {
+    let .Asking { child, out } = n.state.clone() else { return }
+    let part: [u8; 4096] = [0u8; 4096]
+    let ended = false
+    loop {
+        match (try freemix.process.Processes.read(child, .Stdout, mut part[0..])) {
+            .Ok(.Moved { bytes }) => out.push_bytes(part[0..bytes]),
+            .Ok(.Blocked) => break,
+            _ => {
+                ended = true
+                break
+            }
+        }
+        if out.len() > 65_536 { break }
+        continue
+    }
+    if !ended && out.len() <= 65_536 && now.saturating_sub(n.since_ms) < NAME_MS {
+        n.state = .Asking { child, out }
+        return
+    }
+    let _ = try freemix.process.Processes.abort(child)
+    let addresses = if ended { name_answers(std.text.from_utf8_lossy(out)) } else { [] }
+    n.state = if addresses.is_empty() { .Failed } else { .Known { addresses } }
+    n.since_ms = now
+}
+
+priv fn rig_resolved(mut r: Rig, id: u64, now: u64) -> freemix.browser.WebkitLookup needs { freemix.process.Processes } {
+    let .Some(host) = r.lookups.lookup(id) else { return .Failed }
+    for i in 0..r.names.len() {
+        if r.names[i].host != host { continue }
+        step_name(mut r.names[i], now)
+        return match r.names[i].state {
+            .Asking { .. } => .Pending,
+            .Known { addresses } => .Done { addresses: addresses.clone() },
+            .Failed => .Failed,
+        }
+    }
+    .Failed
+}
+
+// --------------------------------------------------------------- processes
+
+priv fn tree_of(root: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let rows: Vec<freemix.browser.ProcessRow> = []
+    let entries = std.sys.Fs.list("/proc") catch { _ => return [root] }
+    for entry in entries {
+        // A child of Chromium can have a lower number once numbers wrap.
+        if freemix.browser.parse_u64_opt(entry.name).is_none() { continue }
+        if proc_text("/proc/${entry.name}/stat") is .Some(text) && freemix.browser.process_row(text) is .Some(row) { rows.push(row) }
+    }
+    freemix.browser.process_tree(rows, root)
+}
+
+priv fn rig_health(r: Rig, plan: freemix.browser.ChromiumPlan, page: bool) -> freemix.browser.ChromiumHealth needs { std.sys.Fs } {
+    let alone: u64 = 0
+    let shared: u64 = 0
+    let pages: u64 = 0
+    for id in tree_of(r.pid) {
+        if proc_text("/proc/${id}/statm") is .Some(text) && freemix.browser.process_pages(text) is .Some((own, common)) {
+            alone += own
+            shared = std.num.max<u64>(shared, common)
+        }
+        let named = proc_text("/proc/${id}/cmdline") ?? ""
+        if !named.contains("--type=renderer") { continue }
+        let .Some(status) = proc_text("/proc/${id}/status") else { continue }
+        if !freemix.browser.process_confined(status) && plan.sandbox { return .Bare }
+        pages += 1
+    }
+    if page && pages == 0 { return .Bare }
+    // Linux on x86-64 and most ARM systems counts pages of 4 KiB here.
+    if (alone + shared) / 256 > plan.memory_mib { .Heavy } else { .Good }
+}
+
+priv fn rig_finish(mut r: Rig, plan: freemix.browser.ChromiumPlan) needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
+    let .Some(child) = r.child.take() else { return }
+    let until = now_ms() + 800
+    let part: [u8; 4096] = [0u8; 4096]
+    // Chromium was told to close. It cannot while its pipe is full.
+    while now_ms() < until {
+        while (try freemix.process.Processes.read(child, .Stdout, mut part[0..])) is .Ok(.Moved { .. }) { continue }
+        match (try freemix.process.Processes.poll_once(child)) {
+            .Ok(status) => if status.phase is .Exited { .. } { break },
+            .Err(_) => break,
+        }
+        let _ = try freemix.process.Processes.wait(child, false, 5)
+    }
+    let _ = try freemix.process.Processes.abort(child)
+    if !plan.keep { clear_profile(plan) }
+}
+
+priv fn rig_close(state: std.sync.Mutex<Rig>) needs { std.sys.Net } {
+    state.with { mut r =>
+        for s in r.sockets { close_raw(s.raw) }
+        r.sockets = []
+        if r.listener >= 0 { close_raw(r.listener) }
+        r.listener = -1
+    }
+}
+
+pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str): freemix.browser.WebkitNet, freemix.browser.ChromiumLink
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, freemix.process.Processes } {
+    let state: std.sync.Mutex<Rig> = std.sync.Mutex.new(Rig {})
+    defer rig_close(state)
+
+    fn start() -> bool { state.with { mut r => rig_start(mut r, plan, engine) } }
+    fn receive(mut into: [u8]) -> freemix.process.Transfer {
+        let child = state.with { r => r.child }
+        let .Some(id) = child else { return .Closed }
+        freemix.process.Processes.read(id, .Stdout, mut into) catch { _ => .Closed }
+    }
+    fn send(bytes: [u8]) -> freemix.process.Transfer {
+        let child = state.with { r => r.child }
+        let .Some(id) = child else { return .Closed }
+        freemix.process.Processes.write(id, .Stdin, bytes) catch { _ => .Closed }
+    }
+    fn pause(wait_ms: u64) {
+        let child = state.with { r => r.child }
+        if child is .Some(id) { let _ = try freemix.process.Processes.wait(id, false, wait_ms) }
+    }
+    fn now_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
+    fn health(page: bool) -> freemix.browser.ChromiumHealth { state.with { r => rig_health(r, plan, page) } }
+    fn unconfined() -> bool {
+        let child = state.with { r => r.child }
+        let .Some(id) = child else { return false }
+        let _ = try freemix.process.Processes.poll_once(id)
+        let tail = freemix.process.Processes.stderr(id) catch { _ => return false }
+        freemix.browser.sandbox_complaint(std.text.from_utf8_lossy(tail.bytes))
+    }
+    fn end_engine() { state.with { mut r => rig_finish(mut r, plan) } }
+
+    fn accept() -> Option<u64> { state.with { mut r => rig_accept(mut r) } }
+    fn resolve(host: str) -> Option<u64> {
+        let now = std.sys.Clock.now() / 1_000_000
+        state.with { mut r => rig_resolve(mut r, host, now) }
+    }
+    fn resolved(lookup: u64) -> freemix.browser.WebkitLookup {
+        let now = std.sys.Clock.now() / 1_000_000
+        state.with { mut r => rig_resolved(mut r, lookup, now) }
+    }
+    fn forget(lookup: u64) { state.with { mut r => let _ = r.lookups.remove(lookup) } }
+    fn dial(address: std.sys.IpAddr, port: u16) -> Option<u64> { state.with { mut r => rig_dial(mut r, address, port) } }
+    fn dialed(socket: u64) -> freemix.browser.WebkitDial { state.with { mut r => rig_dialed(mut r, socket) } }
+    fn read(socket: u64, mut into: [u8]) -> freemix.process.Transfer {
+        let raw = state.with { r => match rig_socket(r, socket) { .Some(i) => r.sockets[i].raw, .None => -1 } }
+        if raw < 0 { .Closed } else { raw_read(raw, mut into) }
+    }
+    fn write(socket: u64, bytes: [u8]) -> freemix.process.Transfer {
+        let raw = state.with { r => match rig_socket(r, socket) { .Some(i) => r.sockets[i].raw, .None => -1 } }
+        if raw < 0 { .Closed } else { raw_write(raw, bytes) }
+    }
+    fn finish(socket: u64) {
+        state.with { r =>
+            if rig_socket(r, socket) is .Some(i) {
+                let fd = std.os.from_raw(r.sockets[i].raw)
+                let _ = try std.sys.Net.shutdown_write(fd)
+                let _ = std.os.into_raw(move fd)
+            }
+        }
+    }
+    fn close(socket: u64) {
+        state.with { mut r =>
+            if rig_socket(r, socket) is .Some(i) {
+                close_raw(r.sockets[i].raw)
+                let _ = r.sockets.try_remove(i)
+            }
+        }
+    }
+}
+
+/// The host's two pipes: descriptors 0 and 1.
+pub layer HostPipes: freemix.browser.WebkitHost needs { std.os.Libc, std.sys.Clock } {
+    let ready: bool = host_pipes_ready()
+    fn receive(mut into: [u8]) -> freemix.process.Transfer { if ready { raw_read(0, mut into) } else { .Closed } }
+    fn send(bytes: [u8]) -> freemix.process.Transfer { if ready { raw_write(1, bytes) } else { .Closed } }
+    fn wait_send() { let _ = raw_ready(1, std.os.POLLOUT, 1) }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+}
+
+/// A picture is several megabytes, so its pipe is made as large as is allowed.
+priv fn host_pipes_ready() -> bool needs { std.os.Libc } {
+    let _ = try std.os.Libc.fcntl(1, 1_031, 1_048_576)
+    try {
+        std.os.fcntl_nonblocking(0, true)?
+        std.os.fcntl_nonblocking(1, true)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+pub layer PngPixels: freemix.browser.ChromiumPixels {
+    fn decode(png: [u8], width: u64, height: u64) -> Option<Vec<u8>> { decode_png(png, width, height) }
+}
+
+/// The size is read before anything is made for the picture.
+priv fn decode_png(png: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
+    let caps = image.Caps { max_pixels: width * height }
+    let .Some(head) = image.probe(png, caps) else { return .None }
+    if head.w.to_u64() != width || head.h.to_u64() != height { return .None }
+    let out: Vec<u8> = []
+    let _ = image.decode_into(png, caps, mut out) catch { _ => return .None }
+    if out.len() == width * height * 4 { .Some(move out) } else { .None }
+}

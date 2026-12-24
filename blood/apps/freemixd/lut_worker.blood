@@ -119,6 +119,12 @@ pub layer LutQueue.Live: LutQueue {
 
 // ---- The worker --------------------------------------------------------------
 
+/// `parse_lut` once a child has read the same bytes.
+priv fn parse_new_lut(bytes: Vec<u8>) -> freemix.color.CubeLut needs { Vetting } fails { freemix.control.LutFileFault } {
+    if Vetting.check(.Lut, bytes.view_of()) is .Some(fault) { fail freemix.control.LutFileFault.Malformed { detail: fault.message() } }
+    parse_lut(bytes)?
+}
+
 priv fn parse_lut(bytes: Vec<u8>) -> freemix.color.CubeLut fails { freemix.control.LutFileFault } {
     let text = std.text.from_utf8(bytes) catch { _ => fail freemix.control.LutFileFault.Malformed { detail: "the LUT file is not text" } }
     freemix.color.parse_cube(text) catch { why => fail freemix.control.LutFileFault.Malformed { detail: why.message() } }
@@ -126,22 +132,22 @@ priv fn parse_lut(bytes: Vec<u8>) -> freemix.color.CubeLut fails { freemix.contr
 
 /// `asset` was checked as `asset://` with a plain relative path.
 priv fn import_lut(root: str, asset: str) -> (str, freemix.control.LutFileFacts, freemix.color.LutTable)
-    needs { std.sys.Fs } fails { freemix.control.LutFileFault } {
+    needs { std.sys.Fs, Vetting } fails { freemix.control.LutFileFault } {
     let path = freemix.persistence.join_path(freemix.persistence.assets_root(root), asset[8..asset.len()].clone())
     // Not a link, which could lead out of the project.
     let stat = std.sys.Fs.lstat(path) catch { _ => fail freemix.control.LutFileFault.Missing }
     if stat.kind != .File { fail freemix.control.LutFileFault.Missing }
     if stat.len > freemix.persistence.MAX_LUT_FILE_BYTES { fail freemix.control.LutFileFault.TooLarge }
     let bytes = freemix.persistence.read_bytes_bounded(path, freemix.persistence.MAX_LUT_FILE_BYTES, "LUT file") catch { _ => fail freemix.control.LutFileFault.Missing }
-    let lut = parse_lut(bytes)?
+    let lut = parse_new_lut(bytes)?
     let hash = freemix.persistence.keep_lut(root, bytes) catch { _ => fail freemix.control.LutFileFault.NotStored }
     let facts = freemix.control.LutFileFacts { kind: if lut.is_3d() { .ThreeD } else { .OneD }, size: lut.size.to_u32() }
     (hash, facts, freemix.color.LutTable.new(lut))
 }
 
-priv fn load_lut_table(root: str, file: str) -> Result<freemix.color.LutTable, str> needs { std.sys.Fs } {
+priv fn load_lut_table(root: str, file: str) -> Result<freemix.color.LutTable, str> needs { std.sys.Fs, Vetting } {
     let bytes = freemix.persistence.read_lut(root, file) catch { _ => return .Err("its file is missing or damaged") }
-    match (try parse_lut(bytes)) {
+    match (try parse_new_lut(bytes)) {
         .Ok(lut) => .Ok(freemix.color.LutTable.new(lut)),
         .Err(.Malformed { detail }) => .Err(detail.clone()),
         .Err(_) => .Err("its file cannot be used"),
@@ -149,7 +155,7 @@ priv fn load_lut_table(root: str, file: str) -> Result<freemix.color.LutTable, s
 }
 
 /// Does one piece of work. False once the queue is closed.
-priv fn lut_step(root: str) -> bool needs { LutQueue, std.sys.Fs, std.sys.Stdio } {
+priv fn lut_step(root: str) -> bool needs { LutQueue, std.sys.Fs, std.sys.Stdio, Vetting } {
     let .Some(work) = LutQueue.next() else { return false }
     match work {
         .Import { caller, command, asset } => match (try import_lut(root, asset)) {
@@ -174,7 +180,7 @@ priv fn lut_step(root: str) -> bool needs { LutQueue, std.sys.Fs, std.sys.Stdio 
 }
 
 /// Runs until `LutQueue.close`.
-priv fn lut_worker(root: str) needs { LutQueue, std.sys.Fs, std.sys.Stdio } { while lut_step(root) {} }
+priv fn lut_worker(root: str) needs { LutQueue, std.sys.Fs, std.sys.Stdio, Vetting } { while lut_step(root) {} }
 
 // ---- The foreground ----------------------------------------------------------
 
@@ -215,6 +221,7 @@ priv fn end_lut_import(active: bool, now_ms: u64) -> Option<freemix.protocol.Com
         return .Some(import_refusal(id, revision, .DeadlineExceeded, "import deadline exceeded", true))
     }
     .Some(DaemonMaintenance.commit_lut(move done) catch {
+        freemix.ingress.AuthorityError.OutcomeUnknown { .. } => freemix.control.import_outcome_unknown(id, DaemonMaintenance.revision()),
         _ => import_refusal(id, DaemonMaintenance.revision(), .Unavailable,
             "the import could not be confirmed; retry with the same key", true),
     })

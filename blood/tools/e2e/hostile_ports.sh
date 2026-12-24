@@ -1,0 +1,15 @@
+#!/bin/sh
+# A minute of damaged traffic at each port of real daemons that show and record. Two daemons at once, each with half of the doors.
+set -eu
+: "${FM_BIN:?}" "${FM_WORK:?}"
+command -v ffprobe >/dev/null || { echo "FAIL this script needs ffmpeg"; exit 1; }
+export PYTHONDONTWRITEBYTECODE=1
+trap 'pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" 2>/dev/null || true' EXIT
+mkdir -p "$FM_WORK/a" "$FM_WORK/b"
+FM_WORK="$FM_WORK/a" timeout 800 python3 tools/e2e/hostile_ports.py "${HOSTILE_SECONDS:-60}" tls web ws control lan vmix >"$FM_WORK/a.out" 2>&1 & A=$!
+FM_WORK="$FM_WORK/b" timeout 800 python3 tools/e2e/hostile_ports.py "${HOSTILE_SECONDS:-60}" rtc osc omt rtmp vmixhttp status >"$FM_WORK/b.out" 2>&1 & B=$!
+code=0
+wait "$A" || code=1
+wait "$B" || code=1
+cat "$FM_WORK/a.out" "$FM_WORK/b.out"
+exit "$code"

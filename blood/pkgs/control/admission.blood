@@ -1,0 +1,101 @@
+namespace freemix.control
+
+// What an Admin admitted while the daemon runs, as the authority sees it: a
+// number and one exact source. The daemon hands over the whole list whenever
+// it changes. An input may use a camera, screen or network source if its
+// launch granted that input, or if a listed admission is this very source.
+
+@derive(Eq, Show)
+pub struct AdmittedSource {
+    pub id: u64
+    pub kind: freemix.model.InputKind
+}
+
+pub fn ControlCore.admit_sources(mut core: ControlCore, sources: Vec<AdmittedSource>) { core.admitted = sources.clone() }
+
+priv fn source_admitted(core: ControlCore, row: freemix.engine.ShowInput) -> bool {
+    let .Some(kind) = row.saved_kind else { return false }
+    core.admitted.any { a => a.kind == kind }
+}
+
+/// The open inputs that use a source, for the station's list.
+pub fn ControlCore.inputs_using(core: ControlCore, kind: freemix.model.InputKind) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in freemix.engine.authority_show_view(core.engine).inputs {
+        if row.saved_kind == .Some(kind.clone()) { out.push(row.id.value) }
+    }
+    out
+}
+
+priv fn admitted_spec(core: ControlCore, id: u64) -> Result<freemix.model.InputSourceSpec, ControlRefusal> {
+    for a in core.admitted {
+        if a.id != id { continue }
+        match a.kind {
+            .Device { stable_key, capture } => return .Ok(.Device { stable_key: stable_key.clone(), capture: capture.clone() })
+            .NetworkStream { config } => return .Ok(.Network { config: config.clone() })
+            .SystemAudio { config } => return .Ok(.SystemAudio { config: config.clone() })
+            .ScreenCapture { config } => return .Ok(.ScreenCapture { config: config.clone() })
+            _ => break
+        }
+    }
+    .Err(ControlRefusal {
+        code: "unavailable", field: "source", issue: "not_admitted",
+        message: "admission ${id} does not exist or is not ready; ask an Admin to admit the source",
+        retryable: false, reason: .Some(.Unavailable),
+    })
+}
+
+/// `catalogue_plan` with every admission number replaced by its source.
+priv fn inputs_plan(core: ControlCore, operation: freemix.protocol.InputCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    let plan = catalogue_plan(operation)?
+    if !operation.names_admission() { return .Ok(plan) }
+    let edit: freemix.engine.CatalogueEdit = match operation {
+        .Create { input, name, source: .Admitted { admission } } => .Create { input: wire_input(input)?, name: name.clone(), source: admitted_spec(core, admission)? }
+        .Replace { input, source: .Admitted { admission } } => .Replace { input: wire_input(input)?, source: admitted_spec(core, admission)? }
+        .Batch { items } => {
+            let rows: Vec<freemix.engine.BatchInput> = []
+            for item in items {
+                let row = batch_input(item)?
+                if item.source is .Admitted { admission } { row.source = admitted_spec(core, admission)? }
+                rows.push(row)
+            }
+            .Batch { items: rows }
+        }
+        _ => return .Ok(plan)
+    }
+    .Ok(ControlCommandPlan { commands: [.Catalogue { edit }] })
+}
+
+priv fn batch_input(item: freemix.protocol.WireBatchInput) -> Result<freemix.engine.BatchInput, ControlRefusal> {
+    .Ok(freemix.engine.BatchInput { input: wire_input(item.input)?, name: item.name.clone(), source: input_source(item.source), category: item.category,
+        color: if item.color is .Some(c) { freemix.model.InputColorLabel.from_token(c.token()) } else { .None } })
+}
+
+priv fn batch_plan(items: Vec<freemix.protocol.WireBatchInput>) -> Result<ControlCommandPlan, ControlRefusal> {
+    let rows: Vec<freemix.engine.BatchInput> = []
+    for item in items { rows.push(batch_input(item)?) }
+    .Ok(ControlCommandPlan { commands: [.Catalogue { edit: .Batch { items: rows } }] })
+}
+
+/// Reading is for the desk and whoever edits inputs, a change for a native Admin session. The daemon
+/// also asks that it is this station's own Admin and not a paired device.
+pub fn authorize_admission(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.AdmissionRequest)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let id = request.request_id
+    if authorize_diagnostic(core, caller, id, if request.action.changes() { .EditProject } else { .ViewStatus }) is .Some(refusal) { return .Some(refusal) }
+    if caller.web || !(caller.role is .Operator | .Graphics | .Admin) || (request.action.changes() && caller.role != .Admin) {
+        return .Some(diagnostic_denied(core, id, "caller role is not authorized for this command"))
+    }
+    if (try request.validate()).is_err() {
+        return .Some(simple_rejected(id, "invalid_command", "invalid source admission", core.revision(), false, .Some(.InvalidCommand)))
+    }
+    .None
+}
+
+/// `retry`: the same request may succeed later or after reading again.
+pub fn admission_refused(core: ControlCore, id: str, code: str, message: str, retry: bool) -> freemix.protocol.CommandResult {
+    simple_rejected(id, code, message, core.revision(), retry, .Some(match code {
+        "unavailable" => .Unavailable, "admissions_changed" | "conflict" => .Conflict, "not_found" => .NotFound, "forbidden" => .PermissionDenied,
+        "resource_exhausted" => .ResourceExhausted, _ => .InvalidCommand
+    }))
+}

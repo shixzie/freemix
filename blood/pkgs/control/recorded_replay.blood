@@ -96,8 +96,8 @@ pub fn automatic_replay_return(mut core: ControlCore, deck: freemix.types.InputI
     let .Some(main) = show.switcher.mix(1) else { return .Cancelled }
     if main.transition.is_some() || main.t_bar.is_some() { return .Cancelled }
     let token = freemix.persistence.sha256_text("${core.server.log_id}:${generation}:${deck.value}:${core.revision()}")
-    let id = "return-${token}"
-    let caller = freemix.ingress.CallerContext { principal_id: 6, session_id: 6, role: .Operator }
+    let caller = freemix.ingress.CallerContext { principal_id: 6, session_id: 6, role: .Operator, via: .Some(.Playout) }
+    let id = caller.scoped_key("return-${token}")
     let command = freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id,
         expected_revision: .Some(core.revision()), deadline_ms: .None,

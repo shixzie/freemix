@@ -31,6 +31,10 @@ pub fn clock_zones_wanted(caller: freemix.ingress.CallerContext, cmd: freemix.pr
             if (try freemix.protocol.ClockDeskCommand.RefreshZones { zones: zones.clone() }.validate()).is_err() { return none }
             zones.filter { zone => freemix.clock.zone_needs_file(zone) }
         },
+        .ProductionClock { operation: .Timecode { source: .Some(t) } } => {
+            let zone = t.zone.clone()
+            if (try t.validate()).is_err() || !freemix.clock.zone_needs_file(zone) { none } else { [zone] }
+        },
         .Playlist { operation: .Times { starts } } => timed_zones_wanted(starts),
         _ => none,
     }

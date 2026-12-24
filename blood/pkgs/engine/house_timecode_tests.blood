@@ -1,0 +1,91 @@
+namespace freemix.engine
+
+priv fn ht_setup(show: ShowState) -> freemix.model.HouseTimecode fails { freemix.clock.ZoneError } {
+    freemix.model.HouseTimecode { input: .Some(show.inputs[3].id), zone: zk_york()? }
+}
+
+/// The next frame, whose label begins at `label_us`.
+priv fn ht_tick(mut show: ShowState, utc: i64, phase: HousePhase, label_us: Option<i64>) {
+    observe_house_timecode(mut show, .Some(HouseSample { phase, frame: show.current_frame + 1, label_us }))
+    ts_tick(mut show, utc)
+}
+
+test "timecode source: a label is the nearest such time in its zone, over midnight and a change of the clocks" {
+    let york = zk_york()?
+    let ten = zk_utc(2027, 1, 12, 15)
+    assert house_utc(york, ten + 4_321, 36_000_000_000) == ten
+    // 23:59:59 on the label when the machine is already past midnight, and the other way.
+    let midnight = zk_utc(2027, 1, 12, 5)
+    assert house_utc(york, midnight + 2_000, 86_399_000_000) == midnight - 1_000
+    assert house_utc(york, midnight - 2_000, 1_000_000) == midnight + 1_000
+    // On 14 March 2027 New York goes from 02:00 to 03:00 at 07:00 UTC.
+    let change = zk_utc(2027, 3, 14, 7)
+    assert house_utc(york, change - 1_000, 3 * 3_600_000_000 + 500_000) == change + 500
+}
+
+test "timecode source: a timed start goes by the label, runs on when it is lost, and by the machine before it was read" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    let label = 36_000_000_000i64
+    let base = ts_show()
+    // The timecode says 10:00 when the machine says 13:20.
+    let wrong = ten + 200 * TS_MINUTE
+    ts_tick(mut base, wrong - 1_000)
+    let events: Vec<EngineEvent> = []
+    assert edit_production_clock(mut base, .Timecode { setup: .Some(ht_setup(base)?) }, mut events) is .Ok(())
+    ht_tick(mut base, wrong - 960, .Locked, .Some(label - 1_000_000))
+    assert ts_set(mut base, [ts_row(1, 10)], 0)? == "ok"
+    let show = base.clone()
+    // The machine's samples are uneven; the label is exact.
+    ht_tick(mut show, wrong - 77, .Locked, .Some(label - 80_000))
+    ht_tick(mut show, wrong - 3, .Locked, .Some(label - 40_000))
+    assert show.playlist.state is .Stopped
+    assert next_timed_start(show) == .Some(NextTimedStart { start: 1, at_ms: ten, frame: show.current_frame + 1 })
+    ht_tick(mut show, wrong + 1, .Locked, .Some(label))
+    assert ts_air(show) == (10, 0) && show.playlist.joined.is_none()
+    // Lost before the time: it still comes when it would have come.
+    let lost = base.clone()
+    ht_tick(mut lost, wrong - 80, .Locked, .Some(label - 80_000))
+    ht_tick(mut lost, wrong - 40, .Lost, .None)
+    assert lost.playlist.state is .Stopped && lost.house.offset_ms == .Some(-200 * TS_MINUTE)
+    ht_tick(mut lost, wrong, .Lost, .None)
+    assert ts_air(lost) == (10, 0)
+    // Not selected for starts, or never read: the machine's clock.
+    let clock = ts_show()
+    ts_tick(mut clock, ten - 1_000)
+    assert edit_production_clock(mut clock, .Timecode { setup: .Some(ht_setup(clock)?) }, mut events) is .Ok(())
+    assert ts_set(mut clock, [ts_row(1, 10)], 0)? == "ok"
+    ht_tick(mut clock, ten, .Waiting, .None)
+    assert ts_air(clock) == (10, 0)
+}
+
+test "timecode source: wall clocks follow it, timers do not, and it edits with undo and the padlock" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    let show = ts_show()
+    let events: Vec<EngineEvent> = []
+    let zone: Option<freemix.clock.ZoneRules> = .Some(zk_york()?)
+    assert edit_production_clock(mut show, .Put { clock: freemix.model.ProductionClock { id: 1, name: "Wall", kind: .ZoneTime },
+        setup: freemix.model.ProductionClockSetup { clock: 1 }, zone }, mut events) is .Ok(())
+    assert edit_production_clock(mut show, .Put { clock: freemix.model.ProductionClock { id: 2, name: "Timer", kind: .ShowElapsed },
+        setup: freemix.model.ProductionClockSetup { clock: 2 } }, mut events) is .Ok(())
+    ts_tick(mut show, ten)
+    let edit = ProductionClockEdit.Timecode { setup: .Some(ht_setup(show)?) }
+    let back = production_clock_inverse(show, edit) ?? return
+    assert back == .Timecode { setup: .None }
+    show.project_locked = true
+    assert edit_production_clock(mut show, edit, mut events).is_err()
+    show.project_locked = false
+    assert edit_production_clock(mut show, edit, mut events) is .Ok(())
+    assert house_timecode_uses_input(show, show.inputs[3].id)
+    show.clocks[1].running = true
+    ts_tick(mut show, ten + 40)
+    let before = show.clocks[1].value_ms
+    ht_tick(mut show, ten + 80, .Locked, .Some(20 * 3_600_000_000))
+    assert read_production_clock(show, "Wall", show.utc_ms) is .Some(wall) && wall.text == "20:00:00"
+    assert show.clocks[1].value_ms - before == 40
+    assert edit_production_clock(mut show, back, mut events) is .Ok(())
+    ts_tick(mut show, ten + 120)
+    assert read_production_clock(show, "Wall", show.utc_ms) is .Some(wall) && wall.text == "10:00:00"
+    let bad = ht_setup(show)?
+    bad.input = .Some(freemix.types.InputId { value: 999 })
+    assert edit_production_clock(mut show, .Timecode { setup: .Some(bad) }, mut events).is_err()
+}

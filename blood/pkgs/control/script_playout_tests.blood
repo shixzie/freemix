@@ -35,7 +35,7 @@ test "script playout: parts are saved before they show, wait on the frame clock 
         }
         let first = sp_tick(mut core, 2)
         assert first.show.current_program() == .Some(tk_input(3)) && core.revision() == base + 1
-        assert core.receipt_exists("script-clock-${base}-2-1")
+        assert core.receipt_exists("automation:script:1-${base}-2-1")
         assert script_playout_status(core.show(), 1, 2) ==
             .Waiting { run: 1, started_frame: 2, due_frame: 7, waits: 1, wait_frames: 5, line: 2 }
         assert sp_tick(mut core, 6).show.current_program() == .Some(tk_input(3)) && core.revision() == base + 1

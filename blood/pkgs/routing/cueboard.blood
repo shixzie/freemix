@@ -3,7 +3,7 @@ namespace freemix.routing
 // Cue list control shared by the CLI, the Studio console and the Studio Cue
 // page (RC-017): the grammar, the checks to make before sending, and the text.
 
-pub const CUE_BOARD_USAGE: str = "cues | cues LIST | cue go LIST [CUE] [selected:INPUT] | cue arm LIST [CUE] in:TIME [selected:INPUT] | cue standby LIST CUE | cue back|skip|stop|reset|hold|confirm LIST | cue preview LIST [CUE] [selected:INPUT]"
+pub const CUE_BOARD_USAGE: str = "cues | cues LIST | cue go LIST [CUE] [selected:INPUT] | cue arm LIST [CUE] in:TIME [selected:INPUT] | cue standby LIST CUE | cue back|skip|stop|reset|hold|release LIST | cue preview LIST [CUE] [selected:INPUT]"
 pub const CUE_BOARD_TIME_USAGE: str = "TIME = 1500ms, 90s or 2.5s, up to 24 hours. Without CUE, the one on standby fires. selected: gives the input that a cue marked needs=selection acts on."
 
 @derive(Copy, Eq, Show)

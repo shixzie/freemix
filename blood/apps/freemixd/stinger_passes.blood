@@ -1,0 +1,301 @@
+namespace freemixd_main
+
+// Decoder passes of long Stinger clips. The frame thread orders a pass, starts it at the take and takes its
+// pictures; one worker owns the FFmpeg children and fills a small ring per pass. A pass has a ticket that is
+// never used again, and a picture is only accepted while its ticket is open: once a take, a slot or a file is
+// given up, nothing decoded for it can come back.
+
+pub struct StingerOrder {
+    ticket: u64
+    spec: freemix.live_source.SourceSpec
+    /// Pictures the clip keeps in memory. The pass decodes them and throws them away, which keeps every
+    /// ordinal exact at every rate; a seek would have to round.
+    skip: u64
+}
+
+pub struct StingerPicture {
+    ordinal: u64
+    frame: freemix.types.RawVideo
+}
+
+@derive(Copy, Eq, Show)
+pub struct StingerPassState {
+    /// Probed, and ready to start at once.
+    ready: bool = false
+    /// Every picture was made and taken.
+    ended: bool = false
+    fault: Option<freemix.live_source.SourceError> = .None
+}
+
+pub shareable service StingerPasses default StingerPasses.Off {
+    /// Whether anybody works here. Without a worker clips are kept whole.
+    fn working() -> bool
+    fn order(move order: StingerOrder) -> bool
+    /// Starts a parked pass, which then stays up to `places` pictures ahead.
+    fn start(ticket: u64, places: u64)
+    fn cancel(ticket: u64)
+    fn state(ticket: u64) -> StingerPassState
+    /// The newest picture up to `ordinal`. Earlier ones are dropped, later ones stay.
+    fn take(ticket: u64, ordinal: u64) -> Option<StingerPicture>
+    /// The worker's side.
+    fn orders() -> Vec<StingerOrder>
+    /// Free places in the ring; zero while the pass is parked. None once cancelled.
+    fn room(ticket: u64) -> Option<u64>
+    fn put(ticket: u64, move picture: StingerPicture) -> bool
+    fn stands(ticket: u64)
+    fn finish(ticket: u64, fault: Option<freemix.live_source.SourceError>)
+    fn open() -> bool
+    fn close()
+}
+
+pub layer StingerPasses.Off: StingerPasses {
+    fn working() -> bool { false }
+    fn order(move order: StingerOrder) -> bool { false }
+    fn start(ticket: u64, places: u64) {}
+    fn cancel(ticket: u64) {}
+    fn state(ticket: u64) -> StingerPassState { StingerPassState {} }
+    fn take(ticket: u64, ordinal: u64) -> Option<StingerPicture> { .None }
+    fn orders() -> Vec<StingerOrder> { [] }
+    fn room(ticket: u64) -> Option<u64> { .None }
+    fn put(ticket: u64, move picture: StingerPicture) -> bool { false }
+    fn stands(ticket: u64) {}
+    fn finish(ticket: u64, fault: Option<freemix.live_source.SourceError>) {}
+    fn open() -> bool { false }
+    fn close() {}
+}
+
+priv struct StingerTape {
+    ticket: u64
+    places: u64 = 0
+    /// The last ordinal asked for. A picture up to it replaces what is queued, so a late pass catches up as fast
+    /// as it decodes and not a ring at a time.
+    due: Option<u64> = .None
+    ring: Vec<StingerPicture> = []
+    ready: bool = false
+    done: bool = false
+    fault: Option<freemix.live_source.SourceError> = .None
+}
+
+priv struct StingerTapes {
+    orders: Vec<StingerOrder> = []
+    tapes: Vec<StingerTape> = []
+    closed: bool = false
+}
+
+priv fn empty_tapes() -> std.sync.Mutex<StingerTapes> { std.sync.Mutex.new(StingerTapes {}) }
+
+priv fn tape_order(state: std.sync.Mutex<StingerTapes>, move order: StingerOrder) -> bool {
+    let held: Option<StingerOrder> = .Some(move order)
+    state.with { mut s =>
+        let done = false
+        if !s.closed && held.take() is .Some(item) {
+            s.tapes.push(StingerTape { ticket: item.ticket })
+            s.orders.push(move item)
+            done = true
+        }
+        done
+    }
+}
+
+priv fn tape_start(state: std.sync.Mutex<StingerTapes>, ticket: u64, places: u64) {
+    state.with { mut s => for tape in mut s.tapes { if tape.ticket == ticket { tape.places = places } } }
+}
+
+priv fn tape_cancel(state: std.sync.Mutex<StingerTapes>, ticket: u64) {
+    state.with { mut s =>
+        s.tapes.retain { tape => tape.ticket != ticket }
+        s.orders.retain { order => order.ticket != ticket }
+    }
+}
+
+priv fn tape_state(state: std.sync.Mutex<StingerTapes>, ticket: u64) -> StingerPassState {
+    state.with { mut s =>
+        let out = StingerPassState {}
+        for tape in s.tapes {
+            if tape.ticket == ticket {
+                out = StingerPassState { ready: tape.ready, ended: tape.done && tape.ring.is_empty(), fault: tape.fault }
+            }
+        }
+        out
+    }
+}
+
+priv fn tape_take(state: std.sync.Mutex<StingerTapes>, ticket: u64, ordinal: u64) -> Option<StingerPicture> {
+    state.with { mut s =>
+        let out: Option<StingerPicture> = .None
+        for tape in mut s.tapes {
+            if tape.ticket != ticket { continue }
+            tape.due = .Some(ordinal)
+            while !tape.ring.is_empty() && tape.ring[0].ordinal <= ordinal { out = tape.ring.try_remove(0) }
+        }
+        move out
+    }
+}
+
+priv fn tape_orders(state: std.sync.Mutex<StingerTapes>) -> Vec<StingerOrder> {
+    state.with { mut s =>
+        let out: Vec<StingerOrder> = []
+        std.mem.swap(mut out, mut s.orders)
+        move out
+    }
+}
+
+/// Queued pictures that are not due yet. At most one more is queued: the newest that is overdue.
+priv fn tape_ahead(tape: StingerTape) -> u64 {
+    let ahead = 0u64
+    for picture in tape.ring { if tape.due.is_none() || picture.ordinal > (tape.due ?? 0) { ahead += 1 } }
+    ahead
+}
+
+priv fn tape_room(state: std.sync.Mutex<StingerTapes>, ticket: u64) -> Option<u64> {
+    state.with { mut s =>
+        let out: Option<u64> = .None
+        for tape in s.tapes {
+            if tape.ticket != ticket { continue }
+            out = .Some(tape.places.saturating_sub(tape_ahead(tape)))
+        }
+        out
+    }
+}
+
+priv fn tape_put(state: std.sync.Mutex<StingerTapes>, ticket: u64, move picture: StingerPicture) -> bool {
+    let held: Option<StingerPicture> = .Some(move picture)
+    state.with { mut s =>
+        let kept = false
+        for tape in mut s.tapes {
+            if tape.ticket != ticket { continue }
+            if held.take() is .Some(item) {
+                if tape.due is .Some(due) && item.ordinal <= due { tape.ring = [] }
+                if tape_ahead(tape) >= tape.places { continue }
+                tape.ring.push(move item)
+                kept = true
+            }
+        }
+        kept
+    }
+}
+
+priv fn tape_stands(state: std.sync.Mutex<StingerTapes>, ticket: u64) {
+    state.with { mut s => for tape in mut s.tapes { if tape.ticket == ticket { tape.ready = true } } }
+}
+
+priv fn tape_finish(state: std.sync.Mutex<StingerTapes>, ticket: u64, fault: Option<freemix.live_source.SourceError>) {
+    state.with { mut s =>
+        for tape in mut s.tapes {
+            if tape.ticket == ticket {
+                tape.done = true
+                tape.fault = fault
+            }
+        }
+    }
+}
+
+priv fn tape_open(state: std.sync.Mutex<StingerTapes>) -> bool { state.with { mut s => !s.closed } }
+
+priv fn tape_close(state: std.sync.Mutex<StingerTapes>) {
+    state.with { mut s =>
+        s.closed = true
+        s.orders = []
+        s.tapes = []
+    }
+}
+
+pub layer StingerPasses.Live: StingerPasses {
+    let desk: std.sync.Mutex<StingerTapes> = empty_tapes()
+
+    fn working() -> bool { true }
+    fn order(move order: StingerOrder) -> bool { tape_order(desk, move order) }
+    fn start(ticket: u64, places: u64) { tape_start(desk, ticket, places) }
+    fn cancel(ticket: u64) { tape_cancel(desk, ticket) }
+    fn state(ticket: u64) -> StingerPassState { tape_state(desk, ticket) }
+    fn take(ticket: u64, ordinal: u64) -> Option<StingerPicture> { tape_take(desk, ticket, ordinal) }
+    fn orders() -> Vec<StingerOrder> { tape_orders(desk) }
+    fn room(ticket: u64) -> Option<u64> { tape_room(desk, ticket) }
+    fn put(ticket: u64, move picture: StingerPicture) -> bool { tape_put(desk, ticket, move picture) }
+    fn stands(ticket: u64) { tape_stands(desk, ticket) }
+    fn finish(ticket: u64, fault: Option<freemix.live_source.SourceError>) { tape_finish(desk, ticket, fault) }
+    fn open() -> bool { tape_open(desk) }
+    fn close() { tape_close(desk) }
+}
+
+/// One pass in the worker's hands.
+@derive(Copy)
+priv struct StingerHand {
+    ticket: u64
+    handle: u64
+    skip: u64
+    next: u64 = 0
+    started: bool = false
+    told: bool = false
+}
+
+/// Moves one pass on as far as it goes without waiting. False once it is over.
+priv fn work_stinger(mut hand: StingerHand) -> bool needs { StingerPasses, freemix.live_source.Sources }
+    fails { freemix.live_source.SourceError } {
+    loop {
+        let .Some(room) = StingerPasses.room(hand.ticket) else { return false }
+        if !hand.started && room == 0 {
+            let status = freemix.live_source.Sources.status(hand.handle)?
+            if status.state is .Failed { error } { fail error }
+            if status.parked && !hand.told {
+                hand.told = true
+                StingerPasses.stands(hand.ticket)
+            }
+            return true
+        }
+        if !hand.started {
+            hand.started = true
+            freemix.live_source.Sources.resume(hand.handle)?
+        }
+        if hand.next >= hand.skip && room == 0 { return true }
+        let block = freemix.live_source.Sources.read(hand.handle, 0)?
+        match block.state {
+            .Playing => (),
+            .Ended => {
+                StingerPasses.finish(hand.ticket, .None)
+                return false
+            }
+            .Failed { error } | .Recovering { error, .. } => fail error,
+            .Buffering | .Paused => return true,
+        }
+        let .Some(frame) = block.image.take() else { fail freemix.live_source.SourceError.MissingStream }
+        let ordinal = hand.next
+        hand.next += 1
+        if ordinal >= hand.skip && !StingerPasses.put(hand.ticket, StingerPicture { ordinal, frame: move frame }) { return false }
+    }
+}
+
+/// One turn of the worker over every pass.
+priv fn stinger_turn(mut hands: Vec<StingerHand>) needs { StingerPasses, freemix.live_source.Sources } {
+    for order in move StingerPasses.orders() {
+        match (try freemix.live_source.Sources.open(order.spec)) {
+            .Ok(handle) => hands.push(StingerHand { ticket: order.ticket, handle, skip: order.skip }),
+            .Err(error) => StingerPasses.finish(order.ticket, .Some(error)),
+        }
+    }
+    if hands.is_empty() { return }
+    freemix.live_source.Sources.poll(2)
+    let i = 0u64
+    while i < hands.len() {
+        let more = match (try work_stinger(mut hands[i])) {
+            .Ok(value) => value,
+            .Err(error) => {
+                StingerPasses.finish(hands[i].ticket, .Some(error))
+                false
+            }
+        }
+        if more { i += 1; continue }
+        let _ = try freemix.live_source.Sources.close(hands[i].handle)
+        let _ = hands.try_remove(i)
+    }
+}
+
+/// Runs until `StingerPasses.close`. Its `Sources` layer ends the children.
+priv fn stinger_worker() needs { StingerPasses, freemix.live_source.Sources, std.sys.Clock } {
+    let hands: Vec<StingerHand> = []
+    while StingerPasses.open() {
+        stinger_turn(mut hands)
+        // `poll` itself waits while a pass wants data, so this is the rest of an idle worker.
+        std.sys.Clock.sleep(if hands.is_empty() { std.time.millis(10) } else { std.time.millis(1) })
+    }
+}

@@ -55,6 +55,8 @@ pub struct SessionLog {
     switches_full: Option<u64> = .None
     /// A transition on air, with the frame it began.
     moving: Option<(u64, str)> = .None
+    /// The session before a restart, with the earlier files of the same recordings.
+    pub continues: Option<str> = .None
 }
 
 /// `unix_ms` is the wall clock at show frame `first`, `zone_s` the local
@@ -65,6 +67,9 @@ pub fn SessionLog.begin(id: str, first: u64, unix_ms: u64, zone_s: i64, fps_num:
     let number = timecode_at_time(local.to_u64() % 86_400_000 * 1_000_000, fps_num, fps_den)
     .Some(SessionLog { id: id.clone(), fps_num, fps_den, first, number, start_ms: unix_ms, zone: zone_s })
 }
+
+/// Another timecode for the session's first frame than the time of day there.
+pub fn SessionLog.start_at(mut log: SessionLog, number: u64) { log.number = number % timecode_day(log.fps_num, log.fps_den) }
 
 /// The timecode number of a show frame, for a file that starts there.
 pub fn SessionLog.number_at(log: SessionLog, frame: u64) -> u64 {
@@ -327,7 +332,7 @@ pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> Sessio
         fps_num: log.fps_num, fps_den: log.fps_den, drop_frame: timecode_drops(log.fps_num, log.fps_den),
         start_timecode: timecode_text(log.number, log.fps_num, log.fps_den) ?? "",
         start_unix_ms: .Some(log.start_ms), utc_offset_s: .Some(log.zone), files: move files,
-        switches: log.switches.clone(), switches_known_to: log.switches_full ?? log.next,
+        switches: log.switches.clone(), switches_known_to: log.switches_full ?? log.next, continues: log.continues.clone(),
     }
 }
 

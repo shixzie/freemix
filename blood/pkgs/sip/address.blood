@@ -1,0 +1,146 @@
+/// Addresses: who may talk to us, SIP URIs, and lists inside one header.
+namespace freemix.sip
+
+pub const SIP_PORT: u16 = 5060
+priv const MAX_URI_BYTES: u64 = 256
+
+/// A block of addresses, as in `192.168.1.0/24`.
+@derive(Copy, Eq, Show)
+pub enum SipNet {
+    V4 { base: u32, bits: u64 }
+    V6 { hi: u64, lo: u64, bits: u64 }
+}
+
+priv fn mask64(bits: u64) -> u64 { if bits == 0 { 0 } else if bits >= 64 { 0xffff_ffff_ffff_ffff } else { 0xffff_ffff_ffff_ffff << (64 - bits) } }
+
+pub fn SipNet.parse(text: str) -> Option<SipNet> {
+    let parts = text.split("/")
+    if parts.len() > 2 { return .None }
+    if (try std.sys.Ipv4Addr.parse(parts[0])) is .Ok(ip) {
+        let bits: u64 = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { _ => return .None } } else { 32 }
+        if bits > 32 { return .None }
+        return .Some(.V4 { base: (ip.addr.to_u64() & (mask64(bits + 32) & 0xffff_ffff)).to_u32(), bits })
+    }
+    let ip = std.sys.Ipv6Addr.parse(parts[0]) catch { _ => return .None }
+    let bits: u64 = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { _ => return .None } } else { 128 }
+    if bits > 128 { return .None }
+    .Some(.V6 { hi: ip.hi & mask64(std.num.min(bits, 64)), lo: ip.lo & mask64(bits.saturating_sub(64)), bits })
+}
+
+pub fn SipNet.holds(n: SipNet, a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip, port } => match n {
+            .V4 { base, bits } => (ip.addr.to_u64() & mask64(bits + 32) & 0xffff_ffff) == base.to_u64(),
+            .V6 { .. } => false,
+        },
+        .V6 { ip, port, scope_id } => match n {
+            .V4 { .. } => false,
+            .V6 { hi, lo, bits } => (ip.hi & mask64(std.num.min(bits, 64))) == hi && (ip.lo & mask64(bits.saturating_sub(64))) == lo,
+        },
+    }
+}
+
+/// This computer only.
+pub fn sip_loopback() -> Vec<SipNet> { [SipNet.V4 { base: 0x7f00_0000, bits: 8 }, SipNet.V6 { hi: 0, lo: 1, bits: 128 }] }
+
+pub fn sip_same_host(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool { a.with_port(1) == b.with_port(1) }
+
+/// One computer's address and a port, not a name and not a group.
+pub fn sip_place(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if port == 0 { return .None }
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) {
+        return if ip.addr == 0 || ip.addr >> 28 >= 14 { .None } else { .Some(std.sys.SocketAddr.v4(ip, port)) }
+    }
+    let bare = if host.len() > 2 && host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let ip = std.sys.Ipv6Addr.parse(bare) catch { _ => return .None }
+    if (ip.hi == 0 && ip.lo == 0) || ip.hi >> 56 == 0xff { return .None }
+    .Some(std.sys.SocketAddr.v6(ip, port))
+}
+
+/// `IP:PORT` or `[IP]:PORT`.
+pub fn sip_listen_address(text: str) -> Option<std.sys.SocketAddr> {
+    let a = std.sys.SocketAddr.parse(text) catch { _ => return .None }
+    sip_place(sip_host_of(a), a.port())
+}
+
+/// The address without its port, as it stands in SDP.
+pub fn sip_host_of(a: std.sys.SocketAddr) -> str {
+    match a {
+        .V4 { ip, port } => ip.text(),
+        .V6 { ip, port, scope_id } => ip.text(),
+    }
+}
+
+/// `sip:user@host:port;transport=tcp`. Other parameters are dropped.
+@derive(Eq, Show)
+pub struct SipUri {
+    pub user: str
+    pub host: str
+    pub port: u16 = SIP_PORT
+    pub tcp: bool = false
+}
+
+priv fn uri_text_good(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b >= 127 || b == 34 || b == 60 || b == 62 || b == 44 || b == 92 { return false }
+    }
+    !text.is_empty() && text.len() <= MAX_URI_BYTES
+}
+
+pub fn SipUri.parse(text: str) -> Option<SipUri> {
+    if !uri_text_good(text) || !std.text.ascii_lower_str(text[..std.num.min(text.len(), 4)].clone()).starts_with("sip:") { return .None }
+    let rest = text[4..].clone()
+    rest = rest[..std.text.find(rest, "?") catch { _ => rest.len() }].clone()
+    let user = ""
+    // The user part may itself hold semicolons, so `@` comes first.
+    if (try std.text.find(rest, "@")) is .Ok(at) {
+        user = rest[..at].clone()
+        user = user[..std.text.find(user, ":") catch { _ => user.len() }].clone()
+        user = user[..std.text.find(user, ";") catch { _ => user.len() }].clone()
+        rest = rest[at + 1..].clone()
+    }
+    let parts = rest.split(";")
+    let tcp = false
+    for i in 1..parts.len() { if std.text.ascii_lower_str(parts[i]) == "transport=tcp" { tcp = true } }
+    let host = parts[0].clone()
+    let port: u64 = SIP_PORT.to_u64()
+    let from: u64 = if host.starts_with("[") { std.text.find(host, "]") catch { _ => return .None } } else { 0 }
+    let tail = host[from..].clone()
+    if (try std.text.find(tail, ":")) is .Ok(colon) {
+        port = std.num.parse_u64(tail[colon + 1..].clone()) catch { _ => return .None }
+        host = host[..from + colon].clone()
+    }
+    if host.is_empty() || port == 0 || port > 65_535 { return .None }
+    .Some(SipUri { user, host, port: port.to_u16(), tcp })
+}
+
+pub fn SipUri.text(u: SipUri) -> str {
+    let who = if u.user.is_empty() { "" } else { "${u.user}@" }
+    let port = if u.port == SIP_PORT { "" } else { ":${u.port}" }
+    "sip:${who}${u.host}${port}${if u.tcp { ";transport=tcp" } else { "" }}"
+}
+
+/// Splits at commas that are in no quotes and in no angle brackets.
+pub fn sip_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let quoted = false
+    let angle = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if quoted {
+            if b == 92 { i += 1 } else if b == 34 { quoted = false }
+        } else if b == 34 { quoted = true }
+        else if b == 60 { angle = true }
+        else if b == 62 { angle = false }
+        else if b == 44 && !angle {
+            out.push(std.text.trim(text[from..i].clone()))
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(std.text.trim(text[from..].clone()))
+    out
+}

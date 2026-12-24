@@ -103,9 +103,10 @@ test "clients capture, rename and delete events in frames" {
 
             assert refused(tell(mut w, .Configure { settings: freemix.protocol.ReplaySettings.default() }))
             assert refused(tell(mut w, .Return { input: wid(11), to: wid(1) }))
-            for n in 0..62 { assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_)) }
-            assert refused(tell(mut w, .CaptureLast { seconds: 5 }))
-            assert status_now(mut w)?.events.len() == 64
+            for n in 0..70 { assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_)) }
+            // A status lists the newest, and says that there are more.
+            let many = status_now(mut w)?
+            assert many.events.len() == 64 && many.events[63].id == 73 && many.library is .Some(l) && l.events == 72
             stop_worker(mut w)?
             assert mount_worker(c)?.store.state.events.events[0].name == "goal"
         }
@@ -282,14 +283,14 @@ test "restart refuses unfinished exports outside this run's grant, including the
     }
 }
 
-test "the largest library still fits one protocol line" {
-    provide { ReplayDesk.Live(test_config("/t")) } {
+test "the largest library still fits one protocol line, also with every tag, mark, bin and approximate angle" {
+    for filed in [false, true] { provide { ReplayDesk.Live(test_config("/t")) } {
         let w = wiring("/t")
         let big = 18_446_744_073_709_551_615u64
         let angles: Vec<freemix.replay.CameraId> = []
         w.settings.sources = []
         for n in 0..8 {
-            angles.push(cam(big - n))
+            angles.push(if filed { freemix.replay.recorded_camera(freemix.replay.RECORDED_CAMERA_BASE - 1 - n) ?? cam(1) } else { cam(big - n) })
             w.settings.sources.push(wid(big - n))
         }
         let library = ReplayLibrary {}
@@ -298,7 +299,7 @@ test "the largest library still fits one protocol line" {
         let name = quotes.to_str()?
         for n in 0..100 {
             library.events.push(freemix.replay.ReplayEvent {
-                id: freemix.replay.EventId { value: 4_294_967_295 - n }, name: name.clone()
+                id: freemix.replay.EventId { value: 4_294_967_196 + n }, name: name.clone()
                 timeline: freemix.replay.TimelineRange { start_ns: 2_999_999_000_000_000_000, end_ns: 3_000_000_000_000_000_000 }
                 angles: angles.clone(), preferred_angle: angles[0], tags: [], note: "", folders: []
             })
@@ -312,7 +313,7 @@ test "the largest library still fits one protocol line" {
             let r = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(10, 1)?)
             for i in 0..32 {
                 freemix.replay.ReelTimeline.push(mut r, freemix.replay.ReelClipSpec {
-                    id: freemix.replay.HighlightId { value: freemix.replay.MAX_CLIP_ID - i }, event_id: library.events[i].id, angle: angles[0]
+                    id: freemix.replay.HighlightId { value: freemix.replay.MAX_CLIP_ID - i }, event_id: library.events[68 + i].id, angle: angles[0]
                     trim_in_nanos: 21_600_000_000_000, trim_out_nanos: 21_600_000_000_000, speed: freemix.replay.REEL_SPEED_REAL_TIME
                     reverse: false, transition_in: if i == 0 { .Cut } else { .Dissolve { frames: 600 } }, program_audio: true
                 })?
@@ -326,15 +327,52 @@ test "the largest library still fits one protocol line" {
                 progress: freemix.replay.RecordExportProgress { completed_frames: 0, total_frames: 1 }
             })
         }
-        ReplayFeed.publish_library(move library)
+        if filed {
+            for n in 1u64..9 { library.bins.push(freemix.replay.EventFolder { id: freemix.replay.FolderId { value: 4_294_967_295 - n }, name: name.clone() }) }
+            for i in 36..100 {
+                let e = library.events[i].clone()
+                e.grade = .Some(freemix.replay.EventGrade { rating: 5, colour: .Some(.Green), keeper: true })
+                e.preferred_angle = angles[7]
+                if e.id.value > 4_294_967_285 { for f in library.bins { e.folders.push(f.id) } }
+                library.events[i] = move e
+            }
+            // Tags take what is left of the budget.
+            let n = 0u64
+            while sizes(library) < LIBRARY_BUDGET - BINS_BUDGET - 80 {
+                library.events[99 - n % 64].tags.push("tag ${n}")
+                n += 1
+            }
+            for a in angles {
+                library.recordings.push(freemix.replay.RecordingRef {
+                    segment: freemix.replay.SegmentId { value: big }, input: a.input(), session: "s", reel: "r", path: "/t/x.mp4", volume: 1, file: 1, file_high: 0
+                    codec: "avc1", width: 64, height: 48, fps_num: 10, fps_den: 1, zero_ns: 2_999_999_000_000_000_000, zero_timecode: 0, start: 0, end: 10_000, bytes: 1
+                    loose: .Some(15)
+                })
+            }
+        }
+        ReplayFeed.publish_library(whole_library(library))
         let s = replay_status(w, server_id(), big, .Some("bad id"), .None)
         assert freemix.protocol.encode_server_line(.ReplayStatus(s.clone()))?.len() > 30_000
-        assert s.events.len() == 64 && s.events[63].id == 4_294_967_196 && s.lists.len() > 0 && s.request_id == .None
+        assert s.events.len() == 64 && s.events[63].id == 4_294_967_295 && s.lists.len() > 0 && s.request_id == .None
         let t = reel_status(w, server_id(), big, .None)
         let line = freemix.protocol.encode_server_line(.ReelStatus(t.clone()))?
         assert !line.contains("/t/") && t.reels.len() == 8 && t.exports.len() == 8
         for x in t.exports { assert x.state == .Queued && x.reel == 0 }
         assert t.reels[0].error == .Some("the trims of clip ${freemix.replay.MAX_CLIP_ID} leave nothing")
+        if filed { assert s.events.all { e => e.loose.len() == 8 && !e.tags.is_empty() && e.rating == .Some(5u8) } && s.events[63].bins.len() == 8 && s.bins.len() == 8 }
+    } }
+}
+
+priv fn sizes(l: ReplayLibrary) -> u64 {
+    let size: u64 = 0
+    for i in l.events.len().saturating_sub(64)..l.events.len() { size += event_size(l.events[i]) }
+    size
+}
+
+priv fn whole_library(l: ReplayLibrary) -> LibraryNews {
+    LibraryNews {
+        whole: true, exports: l.exports.clone(), lists: l.lists.clone(), list_overrides: l.list_overrides.clone(), incomplete: l.incomplete.clone(), recordings: l.recordings.clone()
+        events: l.events.map { e => (e.id, Option.Some(e.clone())) }, bins: l.bins.map { b => (b.id, Option.Some(b.clone())) }, reels: l.reels.map { r => (r.id, Option.Some(r.clone())) }
     }
 }
 
@@ -342,7 +380,7 @@ test "errors for clients never tell a path" {
     let io = freemix.replay_io.ReplayIoError.Io { operation: "write", path: "/secret/x", kind: .NotFound }
     let all: Vec<LiveReplayError> = [
         .Store { error: io.clone() }, .Edge { detail: "/secret/edge.json: gone" }, .InvalidConfig { detail: "/secret" }, .Busy, .NotRunning
-        .Unsaved { done: .Done, detail: "/secret/x" }, .Refused { detail: store_text(io) }, .Refused { detail: "" }, .BadPath { detail: "already exists" }
+        .Unsaved { done: .Done, detail: "/secret/x" }, .Refused { code: "store_failed", detail: store_text(io) }, .Refused { code: "invalid_value", detail: "" }, .BadPath { detail: "already exists" }
     ]
     for e in all {
         let text = replay_error_text(e)

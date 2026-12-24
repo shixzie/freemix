@@ -1,0 +1,547 @@
+namespace freemix.gateway
+
+// The addresses of the control room (RC-007). `/room` is the page,
+// `/room/state` what it shows, `/room/picture` the multiview, and `/room/do`
+// takes its presses. One state is made for all pages of the same role, and one
+// picture for everybody, so that another viewer costs no more than its bytes.
+
+priv const ROOM: str = "/room"
+priv const ROOM_STATE: str = "/room/state"
+priv const ROOM_PICTURE: str = "/room/picture"
+priv const ROOM_DO: str = "/room/do"
+
+/// Pages that get pictures at once, over all sign-ins.
+pub const MAX_ROOM_VIEWERS: u64 = 16
+/// Pages of one sign-in among them. A further one replaces the oldest.
+pub const MAX_ROOM_PAGES: u64 = 4
+/// A page that asks for no picture for this long gives up its place.
+pub const ROOM_VIEWER_MS: u64 = 5_000
+/// Shortest time between two pictures for one page.
+pub const ROOM_PICTURE_MS: u64 = 150
+/// How long one state is good for.
+pub const ROOM_STATE_MS: u64 = 100
+priv const ROOM_OUTPUT_MS: u64 = 1_000
+/// Presses and fader moves of one sign-in in each second.
+pub const MAX_ROOM_PRESSES: u64 = 40
+
+/// The picture: Preview and Program side by side, then rows of four inputs.
+pub const ROOM_SHEET_WIDTH: u64 = 640
+pub const ROOM_BIG_HEIGHT: u64 = 180
+pub const ROOM_TILE_HEIGHT: u64 = 90
+/// Inputs in the picture, the first ones of the show.
+pub const ROOM_TILES: u64 = freemix.webui.ROOM_TILES
+
+@derive(Eq, Show, std.Json)
+priv struct RoomStrip { key: str, name: str, at: u64, db: str, muted: bool, soloed: bool, peak: i64 }
+
+@derive(Eq, Show, std.Json)
+priv struct RoomSound {
+    /// The faders of the strips are their sends to this aux bus; 0 is the mix.
+    aux: u64 = 0
+    strips: Vec<RoomStrip> = []
+    lufs: Option<i64> = .None
+    /// 1 where the role may not change the sound.
+    off: u64 = 0
+}
+
+/// The parts of the daemon's media report that the page shows.
+@derive(Eq, Show, std.Json)
+priv struct RoomSink {
+    kind: str
+    id: u64
+    state: str = ""
+    fault: Option<str> = .None
+    dropped: u64 = 0
+    repeated: u64 = 0
+    elapsed_ms: u64 = 0
+    bitrate_kbps: u32 = 0
+}
+
+@derive(std.Json)
+priv struct RoomMedia { destinations: Vec<RoomSink> = [], disk_free_bytes: Option<u64> = .None }
+
+@derive(Eq, Show, std.Json)
+priv struct RoomOut { kind: str, slot: u64, state: str, fault: str, dropped: u64, repeated: u64, elapsed_ms: u64, bitrate_kbps: u64 }
+
+@derive(Eq, Show, std.Json)
+priv struct RoomState {
+    /// Milliseconds of the server, to put answers in order.
+    at: u64
+    shape: str
+    view: freemix.webui.RoomView
+    sound: RoomSound
+    outs: Vec<RoomOut>
+    free: Option<u64>
+    cues: Vec<RoomCueList>
+    cameras: Vec<RoomCamera>
+    /// The statistics page's lines, "en|es".
+    stats: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RoomCue { id: u64, name: str }
+
+@derive(Eq, Show, std.Json)
+priv struct RoomCueList {
+    list: u64
+    name: str
+    cues: Vec<RoomCue>
+    live: u64
+    standby: u64
+    /// A step or an armed GO is still to come.
+    waiting: bool
+    fault: bool
+}
+
+/// The parts of the daemon's crew report that the page shows.
+@derive(Eq, Show, std.Json)
+priv struct RoomCamera {
+    input: u64
+    state: str = ""
+    run: u64 = 0
+    generation: u64 = 0
+    /// Moves on with every recall, so that a late one does nothing.
+    epoch: u64 = 0
+    presets: u64 = 0
+    recalling: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct RoomCrew { cameras: Vec<RoomCamera> = [], rows: Vec<freemix.protocol.StatisticsRow> = [], refused: str = "" }
+
+priv struct RoomCrewKept { role: str, made_ms: u64, cameras: Vec<RoomCamera>, stats: Vec<str> }
+
+/// Cue lists on the page, and cues of each.
+priv const ROOM_LISTS: u64 = 4
+priv const ROOM_CUES: u64 = 100
+/// Presets of a camera with a button.
+priv const ROOM_PRESETS: u64 = 12
+priv const ROOM_DESK_ADDRESS: str = "/api/monitor/room/desk"
+
+priv struct RoomViewer { session: str, ticket: str, seen_ms: u64, sent_ms: u64 }
+priv struct RoomKept { role: str, aux: u64, made_ms: u64, state: RoomState }
+priv struct RoomPace { session: str, window_ms: u64, count: u64 }
+
+priv struct RoomDesk {
+    viewers: Vec<RoomViewer> = []
+    kept: Vec<RoomKept> = []
+    pace: Vec<RoomPace> = []
+    outs: Vec<RoomOut> = []
+    free: Option<u64> = .None
+    outs_ms: Option<u64> = .None
+    crew: Vec<RoomCrewKept> = []
+}
+
+priv fn room_desk() -> std.sync.Mutex<RoomDesk> { std.sync.Mutex.new(RoomDesk {}) }
+
+priv fn room_path(path: str) -> bool { path == ROOM || path == ROOM_STATE || path == ROOM_PICTURE || path == ROOM_DO }
+
+/// The most of what `now` can be behind a remembered time.
+priv fn room_within(now: u64, since: u64, ms: u64) -> bool { now >= since && now - since < ms }
+
+priv enum RoomSeat { Full, Early, Go }
+
+/// A place for this page, and whether its next picture is due.
+priv fn room_seat(mut desk: RoomDesk, session: str, ticket: str, now_ms: u64) -> RoomSeat {
+    desk.viewers.retain { v => room_within(now_ms, v.seen_ms, ROOM_VIEWER_MS) }
+    for i in 0..desk.viewers.len() {
+        if desk.viewers[i].session != session || desk.viewers[i].ticket != ticket { continue }
+        desk.viewers[i].seen_ms = now_ms
+        return if room_within(now_ms, desk.viewers[i].sent_ms, ROOM_PICTURE_MS) { .Early } else { .Go }
+    }
+    let own: u64 = 0
+    let oldest: u64 = 0
+    for i in 0..desk.viewers.len() {
+        if desk.viewers[i].session != session { continue }
+        if own == 0 { oldest = i }
+        own += 1
+    }
+    if own >= MAX_ROOM_PAGES { let _ = desk.viewers.try_remove(oldest) }
+    if desk.viewers.len() >= MAX_ROOM_VIEWERS { return .Full }
+    desk.viewers.push(RoomViewer { session: session.clone(), ticket: ticket.clone(), seen_ms: now_ms, sent_ms: 0 })
+    .Go
+}
+
+priv fn room_sent(mut desk: RoomDesk, session: str, ticket: str, now_ms: u64) {
+    for v in mut desk.viewers { if v.session == session && v.ticket == ticket { v.sent_ms = now_ms } }
+}
+
+priv fn room_allows(mut desk: RoomDesk, session: str, now_ms: u64) -> bool {
+    desk.pace.retain { p => room_within(now_ms, p.window_ms, 1_000) }
+    for i in 0..desk.pace.len() {
+        if desk.pace[i].session != session { continue }
+        if desk.pace[i].count >= MAX_ROOM_PRESSES { return false }
+        desk.pace[i].count += 1
+        return true
+    }
+    desk.pace.push(RoomPace { session: session.clone(), window_ms: now_ms, count: 1 })
+    true
+}
+
+// ---------------------------------- state ----------------------------------
+
+/// What a new session of Studio would be sent now, in Studio's reducer.
+priv fn room_read(caller: freemix.ingress.CallerContext) -> Option<(freemix.ui.StudioModel, freemix.protocol.SnapshotMessage)>
+    needs { freemix.ingress.Authority, std.sys.Clock } {
+    let hello = freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "web", client_type: .Web, desired_role: caller.role, resume_cursor: .None,
+    }
+    let .Ok(reply) = (try freemix.ingress.Authority.handshake(caller, hello)) else { return .None }
+    let .Some(.SnapshotData(snapshot)) = reply.initial else { return .None }
+    let model = freemix.webui.room_studio(reply.response, snapshot, reply.playlist, std.sys.Clock.now() / 1_000_000)?
+    .Some((model, snapshot.clone()))
+}
+
+priv fn room_strip(seat: MixerSeat, levels: Option<AudioLevels>, aux: u64) -> RoomStrip {
+    let peak: i64 = -60
+    if levels is .Some(sound) {
+        match seat.target {
+            .Master => peak = whole_db(sound.peak_dbfs),
+            .Strip(id) => for row in sound.inputs { if row.input == id { peak = whole_db(row.peak_dbfs) } },
+            _ => (),
+        }
+    }
+    let gain = seat.gain
+    let muted = seat.muted
+    if aux != 0 && seat.target is .Strip(_) && aux <= seat.sends.len() {
+        gain = seat.sends[aux - 1].level_millidb
+        muted = !seat.sends[aux - 1].enabled
+    }
+    RoomStrip {
+        key: mixer_key(seat.target), name: if seat.name.is_empty() { "Aux" } else { seat.name.clone() }, at: freemix.webui.room_fader_at(gain),
+        db: freemix.webui.room_gain_text(gain), muted, soloed: seat.soloed, peak: std.num.min(peak, 0),
+    }
+}
+
+priv fn room_sound(caller: freemix.ingress.CallerContext, token: str, aux: u64) -> RoomSound needs { http.App, freemix.ingress.Editors } {
+    let sound = RoomSound { aux, off: if caller.role.allows_audio() { 0 } else { 1 } }
+    let .Some(page) = mixer_load(caller, "/mixer", 0) else { return sound }
+    let levels = audio_levels(token)
+    sound.strips.push(room_strip(page.master, levels, aux))
+    for seat in page.rows { sound.strips.push(room_strip(seat, levels, aux)) }
+    for seat in page.auxiliary { sound.strips.push(room_strip(seat, levels, aux)) }
+    if levels is .Some(heard) && heard.momentary_lufs is .Some(loud) { sound.lufs = .Some(whole_db(loud)) }
+    sound
+}
+
+priv fn room_outs(token: str) -> (Vec<RoomOut>, Option<u64>) needs { http.App } {
+    let res = http.call(.Get, "/api/media/status", "Authorization: Bearer ${token}\r\n")
+    if res.status != 200 { return ([], .None) }
+    let .Ok(media) = (try std.json.decode<RoomMedia>(std.bytes.to_str(res.body.as_bytes()) ?? "")) else { return ([], .None) }
+    let outs: Vec<RoomOut> = []
+    for d in media.destinations {
+        let kind = if d.kind == "recorder" { "record" } else if d.kind == "stream" { "stream" } else { continue }
+        outs.push(RoomOut { kind, slot: d.id, state: d.state.clone(), fault: d.fault.clone() ?? "", dropped: d.dropped, repeated: d.repeated,
+            elapsed_ms: d.elapsed_ms, bitrate_kbps: d.bitrate_kbps.to_u64() })
+    }
+    (outs, media.disk_free_bytes)
+}
+
+/// The cue lists as they stand. Reading them changes nothing.
+priv fn room_cues(caller: freemix.ingress.CallerContext) -> Vec<RoomCueList> needs { freemix.ingress.Editors } {
+    let out: Vec<RoomCueList> = []
+    let index = freemix.protocol.CueDeskRequest { request_id: "web-cues", query: .Index }
+    let .Some(answer) = freemix.ingress.Editors.cue_desk(caller, index) else { return out }
+    let .Index { lists } = answer.reply else { return out }
+    for row in lists {
+        if out.len() == ROOM_LISTS { break }
+        let query = freemix.protocol.CueDeskRequest { request_id: "web-cues", query: .List { list: row.list } }
+        let .Some(sheet) = freemix.ingress.Editors.cue_desk(caller, query) else { continue }
+        let .List { status, cues } = sheet.reply else { continue }
+        let names: Vec<RoomCue> = []
+        for cue in cues {
+            if names.len() == ROOM_CUES { break }
+            names.push(RoomCue { id: cue.id, name: cue.name.clone() })
+        }
+        out.push(RoomCueList { list: status.list, name: status.name.clone(), cues: names, live: status.live ?? 0, standby: status.standby ?? 0,
+            waiting: status.waiting.is_some() || status.armed.is_some(), fault: status.fault.is_some() || status.unavailable.is_some() })
+    }
+    out
+}
+
+/// Cameras and statistics, once a second for each role.
+priv fn room_crew(room: std.sync.Mutex<RoomDesk>, role: str, token: str, now: u64) -> (Vec<RoomCamera>, Vec<str>) needs { http.App } {
+    let kept: Option<(Vec<RoomCamera>, Vec<str>)> = room.with { desk =>
+        let found: Option<(Vec<RoomCamera>, Vec<str>)> = .None
+        for k in desk.crew { if k.role == role && room_within(now, k.made_ms, ROOM_OUTPUT_MS) { found = .Some((k.cameras.clone(), k.stats.clone())) } }
+        found
+    }
+    if kept is .Some(crew) { return crew }
+    let res = http.call(.Get, ROOM_DESK_ADDRESS, "Authorization: Bearer ${token}\r\n")
+    let crew = RoomCrew {}
+    if res.status == 200 { crew = std.json.decode<RoomCrew>(std.bytes.to_str(res.body.as_bytes()) ?? "") catch { _ => RoomCrew {} } }
+    let stats = freemix.webui.room_statistics(crew.rows)
+    let cameras = crew.cameras.clone()
+    room.with { mut desk =>
+        desk.crew.retain { k => k.role != role }
+        desk.crew.push(RoomCrewKept { role: role.clone(), made_ms: now, cameras: cameras.clone(), stats: stats.clone() })
+    }
+    (cameras, stats)
+}
+
+/// `fresh` never answers from what another page was told.
+priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.CallerContext, token: str, fresh: bool, aux: u64) -> Option<RoomState>
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    let role = caller.role.token()
+    if !fresh {
+        let kept: Option<RoomState> = room.with { desk =>
+            let found: Option<RoomState> = .None
+            for k in desk.kept { if k.role == role && k.aux == aux && room_within(now, k.made_ms, ROOM_STATE_MS) { found = .Some(k.state.clone()) } }
+            found
+        }
+        if kept is .Some(state) { return .Some(state) }
+    }
+    let (model, snapshot) = room_read(caller)?
+    let status = freemix.api.api_status_view(snapshot)
+    let lit: Vec<u64> = []
+    let cued: Vec<u64> = []
+    for item in status.inputs {
+        if on_air(status, item.id) { lit.push(item.id) }
+        if status.realized_preview == item.id { cued.push(item.id) }
+    }
+    let old = room.with { desk => if desk.outs_ms is .Some(at) { !room_within(now, at, ROOM_OUTPUT_MS) } else { true } }
+    if old {
+        let (outs, free) = room_outs(token)
+        room.with { mut desk =>
+            desk.outs = outs.clone()
+            desk.free = free
+            desk.outs_ms = .Some(now)
+        }
+    }
+    let (outs, free) = room.with { desk => (desk.outs.clone(), desk.free) }
+    let (cameras, stats) = room_crew(room, role, token, now)
+    let state = RoomState { at: now, shape: "", view: freemix.webui.room_view(model, snapshot, lit, cued), sound: room_sound(caller, token, aux), outs, free, cues: room_cues(caller), cameras, stats }
+    state.shape = room_shape(state, role)
+    room.with { mut desk =>
+        desk.kept.retain { k => (k.role != role || k.aux != aux) && room_within(now, k.made_ms, ROOM_OUTPUT_MS) }
+        desk.kept.push(RoomKept { role: role.clone(), aux, made_ms: now, state: state.clone() })
+    }
+    .Some(state)
+}
+
+// --------------------------------- presses ---------------------------------
+
+@derive(std.Json)
+priv struct RoomReply {
+    ok: bool
+    /// The frame the show gave the command. What acts at once has none, and
+    /// gets the show's frame at the answer, which is the same one or the next.
+    frame: Option<u64> = .None
+    revision: u64 = 0
+    /// Why not, in the page's two languages.
+    why: str = ""
+    /// The level of a moved fader.
+    db: str = ""
+    state: Option<RoomState> = .None
+}
+
+priv fn room_json(status: u16, reply: RoomReply) -> http.Response {
+    http.Response.text(status, std.json.encode(reply)).with_content_type("application/json; charset=utf-8")
+}
+
+priv fn room_no(en: str, es: str) -> RoomReply { RoomReply { ok: false, why: "${en}|${es}" } }
+
+/// A refusal by the show itself, never in its own words.
+priv fn room_refused(error: freemix.api.ApiError) -> RoomReply {
+    match http.status_of(error) {
+        401 | 403 => room_no("Your role may not do this.", "Tu rol no puede hacer esto."),
+        409 => room_no("The show changed or does not allow this now. Look and try again.", "La producción ha cambiado o no permite esto ahora. Mira e inténtalo de nuevo."),
+        503 => room_no("The show did not confirm this. Look before you repeat it.", "La producción no lo confirmó. Mira antes de repetirlo."),
+        _ => room_no("The show refused this. Check its settings.", "La producción lo rechazó. Comprueba su configuración."),
+    }
+}
+
+/// The aux bus that the page's faders show, or 0.
+priv fn room_aux(form: str) -> u64 {
+    let aux = std.num.parse_u64(field(form, "aux")) ?? 0
+    if aux <= freemix.protocol.MIXER_AUX_SENDS.to_u64() { aux } else { 0 }
+}
+
+/// GO and its neighbours on a cue list.
+priv fn room_cue(form: str) -> Option<freemix.protocol.CommandPayload> {
+    let list = std.num.parse_u64(field(form, "slot")) ?? 0
+    if list == 0 { return .None }
+    let operation: freemix.protocol.CueDeskCommand = match field(form, "op") {
+        "cue-go" => .Go { list, cue: .None, selected: .None },
+        "cue-back" => .Back { list },
+        "cue-skip" => .Skip { list },
+        "cue-stop" => .Stop { list },
+        _ => return .None,
+    }
+    .Some(.Cue { operation })
+}
+
+/// Sends a camera to a preset, if it is still where the page saw it.
+priv fn room_recall(token: str, form: str) -> RoomReply needs { http.App } {
+    let numbers = ""
+    for name in ["input", "slot", "run", "generation", "epoch"] {
+        let sent: Option<u64> = try std.num.parse_u64(field(form, name))
+        let .Some(n) = sent else { return room_no("Reload this page.", "Vuelve a cargar esta página.") }
+        numbers.push("${if numbers.is_empty() { "" } else { "&" }}${name}=${n}")
+    }
+    let res = http.call(.Post, "${ROOM_DESK_ADDRESS}?${numbers}", "Authorization: Bearer ${token}\r\n")
+    if res.status != 200 { return room_no("The camera desk did not answer.", "El control de cámaras no respondió.") }
+    let crew = std.json.decode<RoomCrew>(std.bytes.to_str(res.body.as_bytes()) ?? "") catch { _ => RoomCrew { refused: "unavailable" } }
+    match crew.refused {
+        "" => RoomReply { ok: true },
+        "conflict" => room_no("The camera has moved, or someone else is moving it. Look and try again.", "La cámara se ha movido u otra persona la está moviendo. Mira e inténtalo de nuevo."),
+        "unavailable" => room_no("The camera does not answer.", "La cámara no responde."),
+        "permission_denied" | "forbidden" => room_no("Your role may not move cameras.", "Tu rol no puede mover las cámaras."),
+        _ => room_no("The camera desk refused this.", "El control de cámaras lo rechazó."),
+    }
+}
+
+/// The command for a move of the sound desk, and the new level's text.
+priv fn room_mix(form: str) -> Option<(freemix.protocol.MixerCommand, str)> {
+    let target = mixer_target(field(form, "target"))?
+    if target is .Desk { return .None }
+    let on = field(form, "on") == "1"
+    let aux = room_aux(form)
+    let level = ""
+    let wish: MixerWish = match field(form, "op") {
+        "gain" => {
+            let at = std.num.parse_u64(field(form, "at")) ?? 1_001
+            if at > 1_000 { return .None }
+            let gain = freemix.webui.room_fader_gain(at)
+            level = freemix.webui.room_gain_text(gain)
+            .Gain(gain)
+        }
+        "mute" => .Mute(on),
+        "solo" => .Solo(on),
+        _ => return .None,
+    }
+    let command = if aux != 0 && target is .Strip(id) {
+        let change: freemix.protocol.MixerSendChange = match wish {
+            .Gain(gain) => .Level { level_millidb: gain },
+            .Mute(quiet) => .Enabled { enabled: !quiet },
+            _ => return .None,
+        }
+        freemix.protocol.MixerCommand.Strip { input: freemix.protocol.WireInputId { value: id }, change: .AuxSend { aux: aux.to_u8(), change } }
+    } else { mixer_command(target, wish)? }
+    if (try command.validate()).is_err() { return .None }
+    .Some((command, level))
+}
+
+/// Answers `/room/do`, whose session and form key were checked.
+priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
+        return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
+    }
+    let once = field(form, "once")
+    if once.len() != 32 { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    let op = field(form, "op")
+    let level = ""
+    let payload: Option<freemix.protocol.CommandPayload> = .None
+    let reply = RoomReply { ok: false }
+    if op == "recall" {
+        reply = room_recall(session.token, form)
+        room.with { mut desk => desk.crew.clear() }
+    } else if op.starts_with("cue-") {
+        payload = room_cue(form)
+        if payload is .None { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    } else if op == "gain" || op == "mute" || op == "solo" {
+        if room_mix(form) is .Some((command, text)) {
+            level = text
+            payload = .Some(.Mixer { operation: command })
+        } else { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    } else {
+        let .Some((model, _)) = room_read(caller) else { return room_json(503, room_refused(.Unavailable { detail: "" })) }
+        let press = freemix.webui.RoomPress {
+            op, slot: std.num.parse_u64(field(form, "slot")) ?? 0, input: std.num.parse_u64(field(form, "input")) ?? 0,
+            ms: std.num.parse_u64(field(form, "ms")) ?? 0, kind: field(form, "kind"),
+        }
+        match freemix.webui.room_answer(model, press) {
+            .Send(command) => payload = .Some(command),
+            .Refused { en, es } => reply = room_no(en, es),
+            .Invalid => return room_json(400, room_no("Check the duration and the choices of this control.", "Comprueba la duración y las opciones de este control.")),
+        }
+    }
+    if payload is .Some(command) {
+        // The page sends a press without an answer once more. It acts once.
+        let id = "web-${std.enc.hex_32(std.crypto.sha256("${caller.principal_id}\n${once}"))}"
+        reply = match (try freemix.api.submit_api_command(caller, command, id, .None)) {
+            .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: level },
+            .Err(error) => room_refused(error),
+        }
+    }
+    reply.state = room_state(room, caller, session.token, true, room_aux(form))
+    if reply.ok && reply.frame is .None && reply.state is .Some(state) { reply.frame = .Some(state.view.frame) }
+    room_json(200, reply)
+}
+
+/// `/room/state` and `/room/picture`, for a signed-in page.
+priv fn room_look(req: http.Request, room: std.sync.Mutex<RoomDesk>, path: str, session: Session, caller: freemix.ingress.CallerContext, query: str) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
+    if !tally_same_site(req) { return tally_plain(403) }
+    if path == ROOM_STATE {
+        let .Some(state) = room_state(room, caller, session.token, false, room_aux(query)) else { return tally_plain(503) }
+        return http.Response.text(200, std.json.encode(state)).with_content_type("application/json; charset=utf-8")
+    }
+    let ticket = field(query, "ticket")
+    if ticket.is_empty() || ticket.len() > 64 { return tally_plain(400) }
+    let now = std.sys.Clock.now() / 1_000_000
+    match room.with({ mut desk => room_seat(mut desk, session.key, ticket, now) }) {
+        .Full => return tally_plain(503).with_header("Retry-After", "3"),
+        .Early => return tally_plain(204),
+        .Go => (),
+    }
+    let after = std.num.parse_u64(field(query, "after")) ?? 0
+    let res = http.call(.Get, "/api/monitor/room?after=${after}", "Authorization: Bearer ${session.token}\r\n")
+    if res.status == 202 || res.status == 204 { return tally_plain(204) }
+    if res.status != 200 || res.content_type != "image/jpeg" { return tally_plain(502) }
+    room.with { mut desk => room_sent(mut desk, session.key, ticket, now) }
+    res
+}
+
+priv fn room_open(ctx: Context, room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.CallerContext, token: str) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random } {
+    let .Some(ticket) = nonce() else { return problem(503, ctx.es) }
+    let .Some(state) = room_state(room, caller, token, true, 0) else { return problem(503, ctx.es) }
+    room_page(ctx, state, ticket[0..16].clone())
+}
+
+// ------------------------------ explanations ------------------------------
+
+priv fn guide_room_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "page./room", "Opens the control room: pictures, switcher, sound and outputs on one page.", "Abre la sala de control: imágenes, mezclador, sonido y salidas en una página.")
+    web_guide(mut o, "room.preview", "Puts this input on Preview.", "Pone esta entrada en vista previa.")
+    web_guide(mut o, "room.cut", "Puts the picture of Preview on air at once.", "Saca al aire de inmediato la imagen de vista previa.")
+    web_guide(mut o, "room.auto", "Puts Preview on air with the chosen transition and duration.", "Saca al aire la vista previa con la transición y la duración elegidas.")
+    web_guide(mut o, "room.kind", "The transition that Auto uses.", "La transición que usa Automática.")
+    web_guide(mut o, "room.ms", "How long a transition takes, in thousandths of a second.", "Cuánto dura una transición, en milésimas de segundo.")
+    web_guide(mut o, "room.black", "Fades the program to black. Press it twice.", "Funde el programa a negro. Púlsalo dos veces.")
+    web_guide(mut o, "room.restore", "Brings the program back from black.", "Recupera el programa desde el negro.")
+    web_guide(mut o, "room.source", "The input for the buttons beside it.", "La entrada para los botones de al lado.")
+    web_guide(mut o, "room.overlay-on", "Shows the chosen input over the program.", "Muestra la entrada elegida sobre el programa.")
+    web_guide(mut o, "room.overlay-off", "Takes this overlay off the program.", "Quita esta superposición del programa.")
+    web_guide(mut o, "room.stinger", "Plays this Stinger and changes to Preview behind it.", "Reproduce este stinger y cambia a la vista previa detrás de él.")
+    web_guide(mut o, "room.mix-take", "Puts the chosen input on this mix.", "Pone la entrada elegida en esta mezcla.")
+    web_guide(mut o, "room.mix-preview", "Puts the chosen input on the Preview of this mix.", "Pone la entrada elegida en la vista previa de esta mezcla.")
+    web_guide(mut o, "room.mix-cut", "Cuts this mix to its own Preview.", "Corta esta mezcla a su propia vista previa.")
+    web_guide(mut o, "room.mix-auto", "Changes this mix to its own Preview with the chosen transition.", "Cambia esta mezcla a su propia vista previa con la transición elegida.")
+    web_guide(mut o, "room.fader", "Moves the level at once, on air.", "Mueve el nivel de inmediato, al aire.")
+    web_guide(mut o, "room.mute", "Silences this channel, or lets it be heard again.", "Silencia este canal o deja que vuelva a oírse.")
+    web_guide(mut o, "room.solo", "Listens to this channel alone. It can silence the others on air, so press it twice.", "Escucha solo este canal. Puede silenciar los demás al aire, así que púlsalo dos veces.")
+    web_guide(mut o, "room.aux", "Chooses what the faders of the inputs move: the mix, or what goes to one aux bus.", "Elige qué mueven los faders de las entradas: la mezcla o lo que va a un bus auxiliar.")
+    web_guide(mut o, "room.stats", "Shows how the machine and the outputs keep up.", "Muestra cómo rinden el equipo y las salidas.")
+    web_guide(mut o, "room.cue-go", "Fires the cue on standby.", "Dispara la cue preparada.")
+    web_guide(mut o, "room.cue-back", "Puts the cue before this one on standby.", "Prepara la cue anterior.")
+    web_guide(mut o, "room.cue-skip", "Puts the next cue on standby without firing this one.", "Prepara la cue siguiente sin disparar esta.")
+    web_guide(mut o, "room.cue-stop", "Drops the steps that still wait. Press it twice.", "Descarta los pasos que aún esperan. Púlsalo dos veces.")
+    web_guide(mut o, "room.recall", "Moves the camera to this stored position.", "Mueve la cámara a esta posición guardada.")
+    web_guide(mut o, "room.record", "Starts this recorder.", "Inicia este grabador.")
+    web_guide(mut o, "room.record-stop", "Ends this recording. Press it twice.", "Termina esta grabación. Púlsalo dos veces.")
+    web_guide(mut o, "room.record-retry", "Starts this recorder again after an error.", "Vuelve a iniciar este grabador tras un error.")
+    web_guide(mut o, "room.stream", "Starts this stream.", "Inicia esta transmisión.")
+    web_guide(mut o, "room.stream-stop", "Ends this stream for its viewers. Press it twice.", "Termina esta transmisión para sus espectadores. Púlsalo dos veces.")
+    web_guide(mut o, "room.stream-retry", "Connects this stream again after an error.", "Vuelve a conectar esta transmisión tras un error.")
+    web_guide(mut o, "room.list-go", "Starts the playlist from its first entry.", "Inicia la lista desde su primera entrada.")
+    web_guide(mut o, "room.list-pause", "Holds the playlist at this entry.", "Detiene la lista en esta entrada.")
+    web_guide(mut o, "room.list-resume", "Goes on with the playlist.", "Continúa con la lista.")
+    web_guide(mut o, "room.list-back", "Goes back one entry of the playlist.", "Retrocede una entrada de la lista.")
+    web_guide(mut o, "room.list-next", "Goes on to the next entry of the playlist.", "Pasa a la siguiente entrada de la lista.")
+    web_guide(mut o, "room.list-stop", "Ends the playlist. Press it twice.", "Termina la lista. Púlsalo dos veces.")
+}

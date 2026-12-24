@@ -31,7 +31,7 @@ priv fn pws_ints(values: [u64]) -> freemix.io.PipewireWriter {
 }
 
 /// Everything a server says before the first cycle of a node with one port and two buffers of 256 bytes.
-priv fn PwServer.start(s: PwServer, output: bool, shared: bool) needs { PipewireSys } fails { PipewireSysError } {
+priv fn PwServer.start(s: PwServer, output: bool, shared: bool, crop: bool = false) needs { PipewireSys } fails { PipewireSysError } {
     let side = if output { 1u64 } else { 0u64 }
     let memory = pws_ints([0])
     memory.id(2)
@@ -50,7 +50,16 @@ priv fn PwServer.start(s: PwServer, output: bool, shared: bool) needs { Pipewire
     // An output port gets its buffers for all links together.
     let buffers = pws_ints([side, 0, if shared { freemix.io.PIPEWIRE_NONE } else { 0 }, 0, 2])
     for i in 0..2 {
-        for v in [0u64, PWS_BUFFER + i * 1024, 1024, 0, 1] { buffers.int(v) }
+        for v in [0u64, PWS_BUFFER + i * 1024, 1024] { buffers.int(v) }
+        if crop {
+            // Another block of 24 bytes comes first.
+            buffers.int(2)
+            buffers.id(1)
+            buffers.int(24)
+            buffers.id(2)
+            buffers.int(16)
+        } else { buffers.int(0) }
+        buffers.int(1)
         buffers.id(1)
         for v in [64u64, 3, 0, 256] { buffers.int(v) }
     }
@@ -231,5 +240,29 @@ test "pipewire: areas outside their memory and unknown memory end the connection
             server.close()
             assert pws_lowest() == lowest
         }
+    }
+}
+
+test "portal: the part of a picture that holds the shared window is told with it" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let (s, server) = pws_pair(false)?
+        server.start(false, false, true)?
+        let _ = pws_serve(mut s)?
+        let chunk = PWS_BUFFER + 24 + 16
+        for (area, want) in [([4u32, 6, 30, 20], Option<(u64, u64, u64, u64)>.Some((4u64, 6u64, 30u64, 20u64))), ([0u32, 0, 0, 0], .None),
+            ([0xffff_ffffu32, 0, 2, 2], .Some((0xffff_ffffu64, 0u64, 2u64, 2u64)))] {
+            for i in 0..4 { server.map.store(PWS_BUFFER + 24 + i * 4, area[i]) }
+            for i in 0..4 { server.map.store(chunk + i * 4, [0u32, 8, 4, 0][i]) }
+            server.map.store(PWS_IO + 4, 0)
+            server.map.store(PWS_IO, 2)
+            server.trigger()
+            assert s.begin(1)
+            let blocks = s.take(0)
+            s.finish(2)
+            assert blocks.len() == 1 && blocks[0].crop == want && blocks[0].bytes.len() == 8
+        }
+        server.close()
+        s.close()
     }
 }

@@ -391,8 +391,11 @@ priv fn answer_statistics(media: std.sync.Mutex<MediaState>, health: std.sync.Mu
             .Page(move page)
         },
         .Alerts => .Alerts(alert_page(health, StatisticsDesk.keeps(), now_ms)),
-        .SetRule { config } => .Alerts(change_rule(health, config, now_ms)),
-        .ResetRule { rule } => .Alerts(change_rule(health, freemix.protocol.default_alert_rule(rule), now_ms)),
+        .SetRule { .. } | .ResetRule { .. } => {
+            let config = match request.action { .SetRule { config: given } => given, .ResetRule { rule } => freemix.protocol.default_alert_rule(rule), _ => return .Err(freemix.control.alert_rules_moved(core, id)) }
+            let .Some(page) = change_rule(health, config, request.rules_version, now_ms) else { return .Err(freemix.control.alert_rules_moved(core, id)) }
+            .Alerts(move page)
+        },
         .TestWebhook => {
             if !StatisticsDesk.test_webhook(wall_ms) { return .Err(freemix.control.statistics_refused(core, id, "unavailable", "no webhook is configured, or its queue is full")) }
             .Alerts(alert_page(health, StatisticsDesk.keeps(), now_ms))
@@ -418,14 +421,19 @@ priv fn alert_page(health: std.sync.Mutex<DiagnosticWatch>, saved: bool, now_ms:
     }
 }
 
-priv fn change_rule(health: std.sync.Mutex<DiagnosticWatch>, config: freemix.protocol.AlertRuleConfig, now_ms: u64) -> freemix.protocol.AlertPage
+/// `None` when the rules are no longer those of `version`.
+priv fn change_rule(health: std.sync.Mutex<DiagnosticWatch>, config: freemix.protocol.AlertRuleConfig, version: Option<str>, now_ms: u64) -> Option<freemix.protocol.AlertPage>
     needs { StatisticsDesk } {
-    let rules = health.with { mut watch =>
+    let rules: Option<Vec<freemix.protocol.AlertRuleConfig>> = health.with { mut watch =>
         begin_health(mut watch, now_ms)
-        let _ = watch.desk.configure(config, now_ms)
-        watch.desk.rules()
+        if version is .Some(seen) && seen != freemix.control.alert_rules_version(watch.desk.rules()) { Option<Vec<freemix.protocol.AlertRuleConfig>>.None }
+        else {
+            let _ = watch.desk.configure(config, now_ms)
+            Option<Vec<freemix.protocol.AlertRuleConfig>>.Some(watch.desk.rules())
+        }
     }
-    alert_page(health, StatisticsDesk.keep_rules(rules), now_ms)
+    let .Some(now) = rules else { return .None }
+    .Some(alert_page(health, StatisticsDesk.keep_rules(now), now_ms))
 }
 
 @derive(std.Json)

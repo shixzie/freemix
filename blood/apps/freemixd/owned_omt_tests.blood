@@ -71,26 +71,26 @@ priv layer OwnedOmtPeers: OmtPeers needs { OwnedOmtTape } {
 /// Program and Preview have different pixels. No project output has a source.
 priv layer OwnedOmtRenderer: PictureRenderer needs { OwnedOmtTape } {
     fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        mut frames: Vec<freemix.render.SourceFrame>, route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
         fail freemix.live_video.VideoError.MissingBus
     }
     fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
-        project: freemix.model.Project, frames: [freemix.render.SourceFrame]) {}
+        project: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>) {}
     fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64)
+        mut frames: Vec<freemix.render.SourceFrame>, id: freemix.types.OutputId, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
         OwnedOmtTape.draw()
         fail freemix.live_video.VideoError.ProviderRequired(id.value)
     }
     fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
+        mut frames: Vec<freemix.render.SourceFrame>, bus: freemix.live_video.Bus, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
         OwnedOmtTape.draw()
         owned_omt_picture(width, height, if bus == .Program { 1 } else { 2 })
     }
     fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        mut frames: Vec<freemix.render.SourceFrame>, wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
         -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
         fail freemix.live_video.MultiviewRenderError.EmptySlot(0)
     }

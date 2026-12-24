@@ -1,0 +1,17 @@
+#!/bin/sh
+# An intercom for camera operators whose cameras are network sources (AU-008): camera A comes and gets its return over
+# OMT, from and to libomtnet, camera B over SRT, from and to FFmpeg. Each return carries whoever talks to that camera,
+# the other camera's operator too, but never its own microphone, and nothing of it is on air.
+#   FM_RUNS (3) times over. Needs root, freemixd and freemix-cli in $FM_BIN, ffmpeg with SRT, and what omt_lib.sh needs.
+. tools/e2e/omt_lib.sh
+if [ "${1:-}" != inside ]; then
+    for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || omt_fail "$name is not built"; done
+    ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw srt || omt_fail "this ffmpeg has no SRT"
+    omt_tools
+    omt_build
+    exec unshare -n -m -u sh "$0" inside
+fi
+hostname omt-host
+omt_inside
+export PYTHONPATH=tools/e2e
+python3 -B tools/e2e/camera_intercom.py

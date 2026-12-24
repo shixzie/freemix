@@ -89,7 +89,7 @@ priv fn dlt_show() -> freemix.engine.ShowState {
 test "data live: a mapped logo reaches the drawn title, follows its row and never comes from a private address" {
     let .Ok(launch) = dlt_plan("\"push\":{\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"format\":\"csv\",\"pictures\":{\"hosts\":[\"cdn.example.net\"],\"folder\":\"/srv/logos\"}", DLT_FACE) else { return assert false }
     launch.run = 995
-    provide { DataFeeds.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+    provide { Vetting.Off, DataFeeds.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.example.net/ana" }, 200, pic_file(8, 203))
         std.sys.Fs.make_dir_all("/srv/logos")?

@@ -1,0 +1,231 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Intercom & Output Patch page. Main thread only. The
+// host builds it in an empty page that fills the window, and calls
+// `ir_pane_turn` once per pass, also while another page is shown.
+
+priv struct IrPane {
+    lang: freemix.ui.GuideLanguage = .En
+    channels: Picker<u8>
+    shown: u8 = 0
+    line: TextLine
+    talk: TextLine
+    hear: TextLine
+    talkers: Picker<u64>
+    mics: Picker<str>
+    mic_shown: str = ""
+    own: TextLine
+    captions: Vec<TextLine>
+    name: Ref
+    feeds: Picker<u8>
+    feed_gain: Ref
+    talk_gain: Ref
+    outputs: Picker<u64>
+    listeners: Picker<u64>
+    dims: Picker<bool>
+    pages: Picker<bool>
+    hearers: Picker<u64>
+    patch: TextLine
+    widths: Picker<u32>
+    buses: Picker<u8>
+    sides: Picker<freemix.protocol.AudioRouteSide>
+    tos: Picker<u32>
+    gain: Ref
+    buttons: Vec<PluginDeskButton>
+    routes: Vec<TextLine>
+    note: TextLine
+}
+
+priv fn build_ir_pane(root: Ref, picks: Ref) -> IrPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let channels = picker<u8>(root, "Channel", "Intercom channel. / Canal de intercomunicación.", 16.0, 68.0, 420.0)
+    plugin_desk_button(mut b, root, picks, IR_REFRESH, 510.0, 67.0, 154.0)
+    let line = text_line(root, 20.0, 100.0, 640.0, true)
+    let talk = text_line(root, 20.0, 120.0, 640.0)
+    let hear = text_line(root, 20.0, 138.0, 640.0)
+    let talkers = picker<u64>(root, "Talker", "Who talks. / Quién habla.", 16.0, 164.0, 270.0)
+    plugin_desk_button(mut b, root, picks, IR_TALK, 295.0, 163.0, 120.0)
+    plugin_desk_button(mut b, root, picks, IR_LATCH, 415.0, 163.0, 120.0)
+    plugin_desk_button(mut b, root, picks, IR_END, 535.0, 163.0, 130.0)
+    let mics = picker<str>(root, "Your microphone", "Choosing one does not switch it on. / Elegirlo no lo enciende.", 16.0, 198.0, 150.0)
+    plugin_desk_button(mut b, root, picks, IR_MIC, 165.0, 197.0, 115.0)
+    plugin_desk_button(mut b, root, picks, IR_OWN, 280.0, 197.0, 125.0)
+    let own = text_line(root, 410.0, 202.0, 255.0)
+    let captions: Vec<TextLine> = []
+    for at in [(20.0f64, 232.0f64, 200.0f64), (232.0, 232.0, 200.0), (450.0, 232.0, 90.0), (560.0, 232.0, 90.0), (20.0, 276.0, 200.0), (232.0, 276.0, 200.0), (20.0, 470.0, 200.0), (300.0, 470.0, 140.0), (450.0, 470.0, 120.0)] {
+        captions.push(text_line(root, at.0, at.1, at.2))
+    }
+    let name = input_field(root, "Name", "Name of the channel. / Nombre del canal.", 20.0, 250.0, 200.0)
+    let feeds = picker<u8>(root, "Sound", "Heard besides the talk. / Se oye además de la voz.", 228.0, 248.0, 210.0)
+    let feed_gain = input_field(root, "dB", "Gain of that sound in dB. / Ganancia de ese sonido en dB.", 450.0, 250.0, 90.0)
+    let talk_gain = input_field(root, "dB", "Gain of the talk in dB. / Ganancia de la voz en dB.", 560.0, 250.0, 90.0)
+    let outputs = picker<u64>(root, "Output", "Output of the channel. / Salida del canal.", 16.0, 292.0, 206.0)
+    let listeners = picker<u64>(root, "Left out", "Voice that is left out. / Voz que se omite.", 228.0, 292.0, 210.0)
+    let dims = picker<bool>(root, "Dim", "Dim while somebody talks. / Atenuar mientras alguien habla.", 446.0, 292.0, 218.0)
+    let pages = picker<bool>(root, "Page", "Listen-only page. / Página de solo escucha.", 446.0, 326.0, 218.0)
+    plugin_desk_button(mut b, root, picks, IR_SAVE, 15.0, 325.0, 140.0)
+    plugin_desk_button(mut b, root, picks, IR_REVERT, 155.0, 325.0, 140.0)
+    plugin_desk_button(mut b, root, picks, IR_REMOVE, 295.0, 325.0, 140.0)
+    let hearers = picker<u64>(root, "Guest", "Guest who hears. / Invitado que oye.", 16.0, 366.0, 270.0)
+    plugin_desk_button(mut b, root, picks, IR_HEAR, 295.0, 365.0, 120.0)
+    plugin_desk_button(mut b, root, picks, IR_MUTE, 415.0, 365.0, 120.0)
+    plugin_desk_button(mut b, root, picks, IR_UNHEAR, 535.0, 365.0, 130.0)
+    let patch = text_line(root, 20.0, 412.0, 640.0, true)
+    let widths = picker<u32>(root, "Channels", "Channels of the device. / Canales del dispositivo.", 16.0, 436.0, 206.0)
+    plugin_desk_button(mut b, root, picks, IR_WIDTH, 225.0, 435.0, 170.0)
+    plugin_desk_button(mut b, root, picks, IR_CLEAR, 395.0, 435.0, 170.0)
+    let buses = picker<u8>(root, "Bus", "Bus of the route. / Bus de la ruta.", 16.0, 486.0, 140.0)
+    let sides = picker<freemix.protocol.AudioRouteSide>(root, "Side", "Side of the bus. / Lado del bus.", 160.0, 486.0, 126.0)
+    let tos = picker<u32>(root, "To", "Device channel, from 1. / Canal del dispositivo, desde 1.", 296.0, 486.0, 140.0)
+    let gain = input_field(root, "dB", "Gain of the route in dB. / Ganancia de la ruta en dB.", 450.0, 488.0, 90.0)
+    plugin_desk_button(mut b, root, picks, IR_ROUTE, 15.0, 518.0, 170.0)
+    plugin_desk_button(mut b, root, picks, IR_UNROUTE, 185.0, 518.0, 170.0)
+    let routes: Vec<TextLine> = []
+    for i in 0..IR_ROUTE_LINES { routes.push(text_line(root, 20.0, 554.0 + i.to_f64() * 18.0, 640.0)) }
+    let note = text_line(root, 20.0, 638.0, 640.0)
+    IrPane { channels, line, talk, hear, talkers, mics, own, captions: move captions, name, feeds, feed_gain, talk_gain, outputs, listeners, dims, pages, hearers, patch, widths, buses, sides, tos, gain,
+        buttons: move b, routes: move routes, note }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn ir_pane_language(mut p: IrPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn ir_pane_collect(p: IrPane, mut s: IrState, d: IrData) needs { OutputKit } {
+    // Nothing was painted yet, so nothing was chosen.
+    if p.shown == 0 { return }
+    s.form.name = exact_text(p.name)
+    s.form.feed_gain = exact_text(p.feed_gain)
+    s.form.talk_gain = exact_text(p.talk_gain)
+    s.gain = exact_text(p.gain)
+    if selected(p.feeds) is .Some(v) { s.form.feed = v }
+    if selected(p.outputs) is .Some(v) { s.form.output = v }
+    if selected(p.listeners) is .Some(v) { s.form.listener = v }
+    if selected(p.dims) is .Some(v) { s.form.dim = v }
+    if selected(p.pages) is .Some(v) { s.form.page = v }
+    if selected(p.talkers) is .Some(v) { s.talker = v }
+    if selected(p.hearers) is .Some(v) { s.hearer = v }
+    if selected(p.widths) is .Some(v) { s.width = v }
+    if selected(p.buses) is .Some(v) { s.bus = v }
+    if selected(p.sides) is .Some(v) { s.side = v }
+    if selected(p.tos) is .Some(v) { s.to = v }
+    // A new choice drops what was typed for the old channel, so it comes last.
+    if selected(p.channels) is .Some(n) && n != p.shown { ir_choose(mut s, d, n) }
+}
+
+priv fn paint_ir(mut p: IrPane, mut m: IrMount, v: ProducerDesk) needs { OutputKit, StudioWords } {
+    let s = m.state
+    let lang = p.lang
+    fill_picker(mut p.mics, producer_panel_choices(v.port.frame.devices, .Microphone, ir_text("Your microphone", "Tu micrófono").pick(lang)))
+    pick_value(p.mics, v.mic_key)
+    p.mic_shown = selected(p.mics) ?? ""
+    OutputKit.enable(p.mics.view, !v.port.frame.devices.is_empty())
+    tool_line(mut p.own, ir_own_line(m.data, v).pick(lang))
+    fill_picker(mut p.channels, ir_channel_rows(m.data, lang))
+    pick_value(p.channels, s.channel)
+    p.shown = s.channel
+    tool_line(mut p.line, ir_line(s, m.data).pick(lang))
+    tool_line(mut p.talk, ir_talk_line(s, m.data).pick(lang))
+    tool_line(mut p.hear, ir_hear_line(s, m.data).pick(lang))
+    fill_picker(mut p.talkers, ir_microphone_rows(s, m.data, lang))
+    pick_value(p.talkers, s.talker)
+    let captions = ir_captions()
+    for i in 0..p.captions.len() { tool_line(mut p.captions[i], captions[i].pick(lang)) }
+    put_field(p.name, s.form.name)
+    put_field(p.feed_gain, s.form.feed_gain)
+    put_field(p.talk_gain, s.form.talk_gain)
+    put_field(p.gain, s.gain)
+    let feeds: Vec<(u8, str)> = []
+    for row in 0..9u8 { feeds.push((row, ir_feed_words(row).pick(lang).clone())) }
+    fill_picker(mut p.feeds, feeds)
+    pick_value(p.feeds, s.form.feed)
+    fill_picker(mut p.outputs, ir_id_rows(s.outputs, s.form.output, ir_text("No output", "Ninguna salida").pick(lang)))
+    pick_value(p.outputs, s.form.output)
+    fill_picker(mut p.listeners, ir_id_rows(s.inputs, s.form.listener, ir_text("Nobody", "Nadie").pick(lang)))
+    pick_value(p.listeners, s.form.listener)
+    fill_picker(mut p.dims, ir_switch_rows(ir_text("Dim while talking", "Atenuar al hablar"), ir_text("Do not dim", "Sin atenuar"), lang))
+    pick_value(p.dims, s.form.dim)
+    fill_picker(mut p.pages, ir_switch_rows(ir_text("Listening page allowed", "Con página de escucha"), ir_text("No listening page", "Sin página de escucha"), lang))
+    pick_value(p.pages, s.form.page)
+    fill_picker(mut p.hearers, ir_id_rows(s.inputs, s.hearer, ir_text("Guest", "Invitado").pick(lang)))
+    pick_value(p.hearers, s.hearer)
+    tool_line(mut p.patch, ir_patch_line(m.data).pick(lang))
+    let widths: Vec<(u32, str)> = []
+    for n in 1..=freemix.protocol.MAX_AUDIO_ROUTE_DEVICE_CHANNELS { widths.push((n, freemix.ui.guide_count(n.to_u64(), "{n} channel", "{n} channels", "{n} canal", "{n} canales").pick(lang).clone())) }
+    fill_picker(mut p.widths, widths)
+    pick_value(p.widths, s.width)
+    let buses: Vec<(u8, str)> = []
+    for bus in 0..8u8 { buses.push((bus, ir_bus_words(bus).pick(lang).clone())) }
+    fill_picker(mut p.buses, buses)
+    pick_value(p.buses, s.bus)
+    fill_picker(mut p.sides, [(freemix.protocol.AudioRouteSide.Left, ir_side_words(.Left).pick(lang).clone()), (freemix.protocol.AudioRouteSide.Right, ir_side_words(.Right).pick(lang).clone())].to_vec())
+    pick_value(p.sides, s.side)
+    let tos: Vec<(u32, str)> = []
+    for n in 0..s.width { tos.push((n, ir_text("Channel ${n + 1}", "Canal ${n + 1}").pick(lang).clone())) }
+    fill_picker(mut p.tos, tos)
+    pick_value(p.tos, s.to)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let own = ir_own_tag(tag)
+        OutputKit.enable(p.buttons[i].view, (if own { ir_own_off(s, m.data, v, tag) } else { ir_off(s, m.data, tag) }).en.is_empty())
+        let (named, help) = ir_button(tag)
+        let title = if own { ir_own_title(s, v, tag) } else { named }
+        let said = "${title.pick(lang)}. ${help.pick(lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    let routes = ir_route_lines(m.data)
+    for i in 0..p.routes.len() { tool_line(mut p.routes[i], if i < routes.len() { routes[i].pick(lang) } else { "" }) }
+    tool_line(mut p.note, s.note.pick(lang))
+    ir_own_looked(mut m.own, m.state, v)
+}
+
+/// Another microphone was picked since the last pass. It has to be switched on.
+priv fn ir_pane_own(mut p: IrPane, mut v: ProducerDesk) needs { OutputKit } {
+    if p.shown == 0 { return }
+    if selected(p.mics) is .Some(key) && key != p.mic_shown {
+        producer_panel_pick_mic(mut v, key)
+        p.mic_shown = key
+    }
+}
+
+priv fn ir_pane_turn(mut p: IrPane, mut m: IrMount, mut v: ProducerDesk, shown: bool, view: freemix.studio_admin.OutputView,
+    jobs: std.sync.Channel<IrJob>, frames: std.sync.Channel<IrFrame>) needs { OutputKit, StudioWords } {
+    if shown {
+        ir_pane_collect(p, mut m.state, m.data)
+        ir_pane_own(mut p, mut v)
+        m.state.inputs = media_names(view)
+        m.state.outputs = view.outputs.map { row => (row.id, row.name.clone()) }
+    }
+    ir_mount_pull(mut m, shown, jobs, frames)
+    if shown {
+        ir_own_follow(mut m.own, m.data, mut v)
+        paint_ir(mut p, mut m, v)
+    }
+}
+
+priv fn ir_pane_pressed(p: IrPane, mut m: IrMount, tag: i64, jobs: std.sync.Channel<IrJob>) needs { OutputKit } {
+    ir_pane_collect(p, mut m.state, m.data)
+    ir_sync(mut m.state, m.data)
+    ir_mount_press(mut m, tag, jobs)
+}
+
+priv fn guide_bind_intercom(mut g: GuideDesk, l: GuideLists, p: IrPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Intercom)
+    guide_pair(mut g, l, page, GUIDE_INTERCOM_FIELDS, [p.channels.view, p.talkers.view, p.name, p.feeds.view, p.feed_gain, p.talk_gain, p.outputs.view, p.listeners.view,
+        p.dims.view, p.pages.view, p.hearers.view, p.widths.view, p.buses.view, p.sides.view, p.tos.view, p.gain, p.mics.view])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+/// The talk key, while this window has the keyboard and no text field does.
+priv fn ir_own_event(mut n: NativeState, win: Ref, event: Ref) -> bool needs { OutputKit, KeyKit } {
+    let kind = OutputKit.kind(event)
+    if kind != EVENT_KEY && kind != EVENT_KEY_UP && kind != EVENT_KEY_FLAGS { return false }
+    let typing = focus_for(window_responder(win)) == .Text || !KeyKit.is_key(win)
+    let repeated = kind == EVENT_KEY && KeyKit.repeated(event)
+    let key = ir_own_reading(kind, KeyKit.code(event), KeyKit.flags(event), repeated, typing)
+    // The system goes on with the modifier itself.
+    ir_own_key(mut n.intercom.own, n.intercom.state, n.intercom.data, mut n.voice, key) && kind != EVENT_KEY_FLAGS
+}

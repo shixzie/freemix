@@ -4,6 +4,9 @@ namespace freemix_cli_main
 
 priv const ARCHIVED_FIXTURE: str = "<UserControl x:Class=\"Old.Title\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" Width=\"40\" Height=\"20\"><Canvas><Rectangle Fill=\"#FF102030\" Width=\"40\" Height=\"10\"/><Image x:Name=\"Logo\" Source=\"file:///secret/logo.png\" Width=\"8\" Height=\"8\" Canvas.Top=\"12\"/><TextBlock x:Name=\"Headline\" Text=\"Hi\"/></Canvas></UserControl>"
 
+/// A Flash movie of 40 by 20 pixels whose first frame is a dark box in the upper half.
+priv const ARCHIVED_MOVIE: [u8; 69] = b"\x46\x57\x53\x08\x45\x00\x00\x00\x60\x00\x19\x00\x00\x0c\x80\x00\x19\x01\x00\xbf\x00\x1c\x00\x00\x00\x01\x00\x60\x00\x19\x00\x00\x06\x40\x01\x00\x10\x20\x30\x00\x10\x0c\x27\x91\x90\x72\x8c\x8e\x49\xc1\xcb\xce\x00\xbf\x06\x06\x00\x00\x00\x06\x01\x00\x01\x00\x00\x40\x00\x00\x00"
+
 /// Runs the commands the way `run_cli` will once they are mounted.
 priv fn archived_run(args: [str]) -> CliOutcome needs { std.sys.Fs } {
     match (try parse_archived_cli(args)) {
@@ -76,11 +79,37 @@ test "archived import: cli stores a drawable title once per key" {
     }
 }
 
+test "archived import: cli adds the first frame of a Flash movie once per key" {
+    provide { std.sys.MemFs } {
+        let p = archived_rig()?
+        std.sys.Fs.write_atomic("/art/Old.swf", ARCHIVED_MOVIE)?
+        let args = ["archived-import", p.clone(), "/art/Old.swf", "--key", "one", "--json"].to_vec()
+        let out = archived_run(args)
+        assert out.stderr == "" && out.exit_code == 0
+        let saved = std.json.decode<ArchivedCliReport>(out.stdout)?
+        assert saved.revision == 1 && saved.input == .Some(5) && saved.name == .Some("Old") && !saved.replayed
+        let again = std.json.decode<ArchivedCliReport>(archived_run(args).stdout)?
+        assert again.replayed && again.revision == 1
+        assert archived_run(["archived-import", p.clone(), "/art/Old.swf", "--key", "one", "--id", "8"]).stderr.contains("different change")
+        let session = load_session(p)?
+        let .Some(kept) = freemix.engine.saved_title_design(session.show, freemix.types.InputId { value: 5 }) else { assert false; return }
+        let .Some(design) = freemix.engine.live_title_design(kept) else { assert false; return }
+        assert design.template.name == "Old" && design.template.width == 40 && design.template.height == 20
+        let runtime = freemix.titles.TitleRuntime.load(design.template, freemix.titles.TitleId.new(1))?
+        let frame = freemix.titles.render_scene_with(runtime.scene, freemix.titles.TitleAssets.empty(), freemix.titles.RenderOptions.hold(0))?
+        assert freemix.titles.rgba_at(frame.video, 20, 5) == freemix.titles.Color.rgb(0x10, 0x20, 0x30)
+        assert freemix.titles.rgba_at(frame.video, 20, 15).a == 0
+        // A movie that ends in the middle adds nothing.
+        std.sys.Fs.write_atomic("/art/cut.swf", ARCHIVED_MOVIE[0..30])?
+        assert archived_run(["archived-import", p.clone(), "/art/cut.swf"]).exit_code == 1 && load_session(p)?.revision == 1
+    }
+}
+
 test "archived import: cli reports media and refuses it without a change" {
     provide { std.sys.MemFs } {
         let p = archived_rig()?
         let shown = archived_run(["archived-report", "/art/old.flv"])
-        assert shown.exit_code == 0 && shown.stdout.starts_with("FLV version=1 size=0x0\n")
+        assert shown.exit_code == 0 && shown.stdout.starts_with("FLV version=1 size=0x0\n") && shown.stdout.contains("as a video input")
         let refused = archived_run(["archived-import", p.clone(), "/art/old.flv"])
         assert refused.exit_code == 1 && refused.stderr.contains("not changed") && refused.stdout == shown.stdout
         std.sys.Fs.symlink("/art/Old.xaml", "/art/link.xaml")?

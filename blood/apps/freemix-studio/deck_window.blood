@@ -472,7 +472,6 @@ priv fn playlist_reel(view: DeckView, p: freemix.protocol.ReplayPlayerStatus, na
     let .Some(reels) = view.reels else { return .Err("the reels are not known yet") }
     if p.playlist.is_empty() { return .Err("the playlist is empty") }
     if !freemix.protocol.reel_name_is_valid(name) { return .Err("enter a name of 1 to 64 bytes") }
-    if reels.reels.len() >= freemix.protocol.MAX_REELS { return .Err("the show already has ${freemix.protocol.MAX_REELS} reels") }
     let clips: Vec<freemix.protocol.ReelClip> = []
     for entry in p.playlist {
         let .Some(event) = deck_event(view, entry.event.to_u64()) else { return .Err("event ${entry.event} no longer exists") }

@@ -433,7 +433,7 @@ test "input trigger: a failed append keeps the action, and refusals end" {
             InputTriggerReply { result: .Err(.Internal { detail: "disk" }), signals: [] }
         })
         // Rule 2 did not overtake rule 1, and the picture did not move.
-        assert keys == ["input-trigger-1-2-1-1"] && rig.core.show() == shown && tick.diagnostics.len() == 1
+        assert keys == ["automation:trigger:1-4294967295-1-2-1"] && rig.core.show() == shown && tick.diagnostics.len() == 1
         assert rig.triggers.pending_len() == 2
         for frame in 3..=9u64 {
             let next = rig.core.tick_in_place(frame, frame * 33)

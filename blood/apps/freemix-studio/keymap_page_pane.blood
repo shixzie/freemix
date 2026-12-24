@@ -1,0 +1,148 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Console Keys page. Main thread only. The host builds
+// it in an empty page that fills the window, and calls `keys_pane_turn` once
+// per pass, also while another page is shown.
+
+priv struct KeysLine { button: Ref, keys: TextLine, does: TextLine, place: TextLine, said: str = "" }
+
+priv struct KeysPane {
+    lang: freemix.ui.GuideLanguage = .En
+    find: Ref
+    keys: Ref
+    does: Ref
+    place: Picker<str>
+    tile: Ref
+    name: Ref
+    repeats: Ref
+    on: Ref
+    set: Picker<str>
+    file: Ref
+    buttons: Vec<PluginDeskButton>
+    lines: Vec<KeysLine>
+    hint: TextLine
+    note: TextLine
+}
+
+priv fn build_keys_pane(root: Ref, picks: Ref) -> KeysPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let find = input_field(root, "Find a key", "Part of the keys, the action, the page or the name. / Parte de las teclas, la acción, la página o el nombre.", 20.0, 68.0, 430.0)
+    plugin_desk_button(mut b, root, picks, KY_BACK, 455.0, 65.0, 104.0)
+    plugin_desk_button(mut b, root, picks, KY_MORE, 560.0, 65.0, 104.0)
+    let lines: Vec<KeysLine> = []
+    for i in 0..KY_ROWS {
+        let top = 98.0 + i.to_f64() * 21.0
+        lines.push(KeysLine { button: push_button(root, picks, "", KY_ROW + i.to_i64(), spot(15.0, top - 2.0, 56.0, 22.0)),
+            keys: text_line(root, 76.0, top, 150.0), does: text_line(root, 232.0, top, 270.0), place: text_line(root, 508.0, top, 152.0) })
+    }
+    let keys = input_field(root, "Keys, click or wheel", "Such as F9, Primary+K, G 2 or WheelUp. / Como F9, Primary+K, G 2 o WheelUp.", 20.0, 318.0, 200.0)
+    plugin_desk_button(mut b, root, picks, KY_RECORD, 224.0, 315.0, 130.0)
+    let does = input_field(root, "What the key does", "Such as cut, take 3 or level -1 master. / Como cut, take 3 o level -1 master.", 358.0, 318.0, 302.0)
+    let place = picker<str>(root, "Where the key works", "Where the key works. / Dónde funciona la tecla.", 16.0, 346.0, 210.0)
+    let name = input_field(root, "Name of the key", "Only for the list. / Solo para la lista.", 230.0, 348.0, 430.0)
+    let tile = check_box(root, picks, "Only on a multiview tile", spot(20.0, 376.0, 215.0, 20.0))
+    let repeats = check_box(root, picks, "Repeat while held", spot(240.0, 376.0, 215.0, 20.0))
+    let on = check_box(root, picks, "Key is on", spot(460.0, 376.0, 200.0, 20.0))
+    for at in [(KY_SAVE, 15.0f64, 150.0f64), (KY_NEW, 165.0, 150.0), (KY_TEST, 315.0, 190.0), (KY_REMOVE, 505.0, 159.0)] { plugin_desk_button(mut b, root, picks, at.0, at.1, 402.0, at.2) }
+    let hint = text_line(root, 20.0, 436.0, 640.0)
+    let note = text_line(root, 20.0, 456.0, 640.0, true)
+    let set = picker<str>(root, "Ready-made set", "Keys for the habits of another switcher. / Teclas para las costumbres de otro mezclador.", 16.0, 482.0, 200.0)
+    plugin_desk_button(mut b, root, picks, KY_TEMPLATE, 220.0, 481.0, 190.0)
+    let file = input_field(root, "File to import or export", "Full path of a keymap file. / Ruta completa de un archivo de teclas.", 20.0, 516.0, 340.0)
+    plugin_desk_button(mut b, root, picks, KY_IMPORT, 364.0, 513.0, 150.0)
+    plugin_desk_button(mut b, root, picks, KY_EXPORT, 514.0, 513.0, 150.0)
+    KeysPane { find, keys, does, place, tile, name, repeats, on, set, file, buttons: move b, lines: move lines, hint, note }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn keys_pane_language(mut p: KeysPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn keys_pane_collect(p: KeysPane, mut s: KeysPage) needs { OutputKit } {
+    // Until the first paint there is nothing to read, and what the page just
+    // wrote is not in the fields yet.
+    if s.fresh || p.place.values.is_empty() { return }
+    s.find = exact_text(p.find)
+    s.path = exact_text(p.file)
+    s.template = selected(p.set) ?? "freemix"
+    s.draft = KeysDraft { keys: exact_text(p.keys), does: exact_text(p.does), page: selected(p.place) ?? "", tile: OutputKit.state(p.tile) == 1,
+        name: exact_text(p.name), repeats: OutputKit.state(p.repeats) == 1, on: OutputKit.state(p.on) == 1 }
+}
+
+// A box is set only when it differs, so that a click in between is not lost.
+priv fn keys_tick(view: Ref, on: bool) needs { OutputKit } {
+    let want: i64 = if on { 1 } else { 0 }
+    if OutputKit.state(view) != want { OutputKit.set_state(view, want) }
+}
+
+priv fn paint_keys(mut p: KeysPane, mut s: KeysPage, d: KeysData) needs { OutputKit, StudioWords } {
+    let places: Vec<str> = ["", "system"]
+    for at in freemix.automation.KEYMAP_PAGES { places.push(at.clone()) }
+    fill_picker(mut p.place, places.map { at => (at.clone(), keys_scope_word(at).pick(p.lang)) })
+    fill_picker(mut p.set, freemix.automation.KEYMAP_TEMPLATES.to_vec().map { at => (at.clone(), keys_template_word(at).pick(p.lang)) })
+    put_field(p.find, s.find)
+    put_field(p.keys, s.draft.keys)
+    put_field(p.does, s.draft.does)
+    pick_value(p.place, s.draft.page)
+    put_field(p.name, s.draft.name)
+    keys_tick(p.tile, s.draft.tile)
+    keys_tick(p.repeats, s.draft.repeats)
+    keys_tick(p.on, s.draft.on)
+    pick_value(p.set, s.template)
+    put_field(p.file, s.path)
+    for i in 0..p.lines.len() {
+        let row = keys_row(s, i)
+        let (keys, does, place) = if row is .Some(at) { keys_line(s, at, p.lang) } else { ("", "", "") }
+        tool_line(mut p.lines[i].keys, keys)
+        tool_line(mut p.lines[i].does, does)
+        tool_line(mut p.lines[i].place, place)
+        OutputKit.hide(p.lines[i].button, row.is_none())
+        let title = if row.is_some() && row == s.chosen { "●" } else { "${s.page * KY_ROWS + i + 1}" }
+        let said = "${title}. ${keys}. ${does}. ${place}"
+        if row.is_none() || p.lines[i].said == said { continue }
+        p.lines[i].said = said.clone()
+        OutputKit.title(p.lines[i].button, given(title))
+        OutputKit.speak(p.lines[i].button, given(said))
+    }
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, keys_off(s, d, tag).en.is_empty())
+        let (title, help) = keys_words(tag)
+        if tag == KY_RECORD && s.recording_until > 0 { title = freemix.ui.guide_text("Stop recording", "Terminar captura") }
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.hint, keys_hint(s, d).pick(p.lang))
+    tool_line(mut p.note, s.note.pick(p.lang))
+    s.fresh = false
+}
+
+priv fn keys_pane_turn(mut p: KeysPane, mut s: KeysPage, d: KeysData, shown: bool, now_ms: u64) needs { OutputKit, StudioWords } {
+    if shown && s.recording_until == 0 { keys_pane_collect(p, mut s) }
+    // Recording belongs to the page that shows it.
+    if !shown && s.recording_until > 0 { keys_recorded(mut s) }
+    keys_sync(mut s, now_ms)
+    if shown { paint_keys(mut p, mut s, d) }
+}
+
+priv fn keys_pane_pressed(p: KeysPane, mut s: KeysPage, d: KeysData, tag: i64, now_ms: u64) needs { OutputKit } {
+    keys_pane_collect(p, mut s)
+    keys_press(mut s, d, tag, now_ms)
+    s.fresh = true
+}
+
+/// What the window knows, for the page.
+priv fn keys_data(s: KeysPage, view: freemix.studio_admin.OutputView, feed: NativeFeed, chosen: u64) -> KeysData {
+    KeysData { view: view.clone(), selected: if chosen == 0 { .None } else { .Some(chosen) }, platform: s.platform,
+        levels: if feed.mixer is .Some(desk) { .Some(freemix.studio_admin.keymap_desk_levels(desk)) } else { .None } }
+}
+
+priv fn guide_bind_keys(mut g: GuideDesk, l: GuideLists, p: KeysPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.ConsoleKeys)
+    guide_pair(mut g, l, page, GUIDE_KEYS_FIELDS, [p.find, p.keys, p.does, p.place.view, p.tile, p.name, p.repeats, p.on, p.set.view, p.file])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+    for row in p.lines { guide_bind(mut g, l, page, [row.button]) }
+}

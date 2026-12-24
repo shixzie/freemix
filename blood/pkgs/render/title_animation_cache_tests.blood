@@ -54,11 +54,11 @@ test "animation cache: a playing title keeps one copy of its keyframes, and an e
         let (_, hit) = render_title_cached(mut cache, scene, frame * 5, .In, 4, 4)?
         assert !hit
     }
-    assert cache.entries.len() == 20 && cache.animations.len() == 1
+    assert cache.entries.len() == 20 && cache.sources.len() == 1
     let other = scene.clone()
     other.id = freemix.titles.TitleId.new(8)
     let (_, hit) = render_title_cached(mut cache, other, 0, .In, 4, 4)?
-    assert !hit && cache.entries.len() == 21 && cache.animations.len() == 1
+    assert !hit && cache.entries.len() == 21 && cache.sources.len() == 1
 }
 
 test "animation cache: old animations go with their last frame and are never matched again" {
@@ -68,12 +68,12 @@ test "animation cache: old animations go with their last frame and are never mat
     for edit in 0u64..10u64 {
         scene.animation.stagger_ms = edit
         let _ = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
-        assert cache.entries.len() <= 2 && cache.animations.len() == cache.entries.len()
+        assert cache.entries.len() <= 2 && cache.sources.len() == cache.entries.len()
     }
     // Live video clears the frames itself when the canvas size changes.
     cache.entries = []
     let (_, stale) = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
-    assert !stale && cache.entries.len() == 1 && cache.animations.len() == 1
+    assert !stale && cache.entries.len() == 1 && cache.sources.len() == 1
     scene.animation.stagger_ms = 0
     let (_, evicted) = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
     assert !evicted
@@ -84,7 +84,7 @@ test "animation cache: old animations go with their last frame and are never mat
         let (_, hit) = render_title_cached(mut off, scene, 0, .Hold, 4, 4)?
         assert !hit
     }
-    assert off.entries.is_empty() && off.animations.is_empty()
+    assert off.entries.is_empty() && off.sources.is_empty()
 }
 
 test "animation cache: clock readings and animations invalidate independently" {
@@ -96,7 +96,7 @@ test "animation cache: clock readings and animations invalidate independently" {
     let (_, c) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:14")?
     assert !a && b && !c
     // A tick alone needs no second copy of the keyframes.
-    assert cache.animations.len() == 1
+    assert cache.sources.len() == 1
     scene.animation.stagger_ms = 5
     let (_, d) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:14")?
     let (_, e) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:14")?

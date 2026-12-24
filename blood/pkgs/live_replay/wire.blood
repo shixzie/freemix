@@ -27,22 +27,22 @@ priv const EXPORT_ROOT: str = "/exports/"
 priv const MAX_EXPORT_NAME: u64 = 200
 /// Bytes of JSON that the event lists or reels of one status may take, so that it fits
 /// `freemix.protocol.MAX_LINE_BYTES` with everything else in it.
-priv const LISTS_BUDGET: u64 = 24_000
+priv const LISTS_BUDGET: u64 = 20_000
 priv const REELS_BUDGET: u64 = 53_000
-/// Reels and exports together. Reels come first, because a client has to see every one it can set;
+/// Reels and exports together. Reels come first, because a client edits those that it sees;
 /// the oldest finished exports are left out when both are at their largest.
 priv const REEL_STATUS_BUDGET: u64 = 63_000
 
 priv fn wire_deck(w: ReplayWiring, input: freemix.protocol.WireInputId) -> freemix.replay.ReplayChannelId fails { LiveReplayError } {
     if w.decks.len() > 0 { if w.decks[0] == input { return .A } }
     if w.decks.len() > 1 { if w.decks[1] == input { return .B } }
-    fail LiveReplayError.Refused { detail: "input ${input.value} is not one of the first two Replay inputs" }
+    fail LiveReplayError.Refused { code: "not_a_deck", detail: "input ${input.value} is not one of the first two Replay inputs" }
 }
 
 priv fn wire_angle(w: ReplayWiring, input: freemix.protocol.WireInputId) -> freemix.replay.CameraId fails { LiveReplayError } {
     let allowed = if w.cameras.is_empty() { w.settings.sources.contains(input) } else { w.cameras.contains(input) }
     // The worker checks that the event has the angle.
-    if !allowed && !(w.recorded && input.value > 0) { refuse("input ${input.value} is not recorded for replay")? }
+    if !allowed && !(w.recorded && input.value > 0) { refuse("input_not_recorded", "input ${input.value} is not recorded for replay")? }
     freemix.replay.CameraId { value: input.value }
 }
 
@@ -67,11 +67,11 @@ priv fn speed_of(permille: i64) -> Option<freemix.protocol.ReplaySpeed> {
 }
 
 priv fn need_sources(w: ReplayWiring) fails { LiveReplayError } {
-    if w.settings.sources.len() == 0 { refuse("no input is recorded for replay")? }
+    if w.settings.sources.len() == 0 { refuse("no_replay_inputs", "no input is recorded for replay")? }
 }
 
 priv fn check_event_name(name: str) fails { LiveReplayError } {
-    if !freemix.protocol.replay_event_name_is_valid(name) { refuse("an event name must be 1 to 64 bytes without control characters")? }
+    if !freemix.protocol.replay_event_name_is_valid(name) { refuse("invalid_value", "an event name must be 1 to 64 bytes without control characters")? }
 }
 
 /// Queues a client's command. The ticket's `ReplayDesk.answer` tells what became of it;
@@ -81,8 +81,8 @@ priv fn check_event_name(name: str) fails { LiveReplayError } {
 pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u64
     needs { ReplayDesk } fails { LiveReplayError } {
     let action: ReplayAction = match op {
-        .Configure { .. } => fail LiveReplayError.Refused { detail: "replay settings are not changed through the replay desk" },
-        .Return { .. } => fail LiveReplayError.Refused { detail: "only the server returns Program from a Replay input" },
+        .Configure { .. } => fail LiveReplayError.Refused { code: "invalid_value", detail: "replay settings are not changed through the replay desk" },
+        .Return { .. } => fail LiveReplayError.Refused { code: "invalid_value", detail: "only the server returns Program from a Replay input" },
         .MarkIn => {
             need_sources(w)?
             .MarkLive { out: false }
@@ -98,7 +98,7 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u
         }
         .CaptureLast { seconds } => {
             need_sources(w)?
-            if seconds != 5 && seconds != 10 && seconds != 20 { refuse("only the last 5, 10 or 20 seconds can be captured")? }
+            if seconds != 5 && seconds != 10 && seconds != 20 { refuse("invalid_value", "only the last 5, 10 or 20 seconds can be captured")? }
             .CaptureLast { seconds: seconds.to_u64() }
         }
         .CaptureRecorded { range, inputs, name } => {
@@ -118,20 +118,20 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u
         .Pause { input } => .Pause { deck: wire_deck(w, input)? },
         .Step { input, frames } => {
             let deck = wire_deck(w, input)?
-            if !freemix.protocol.replay_step_is_valid(frames) { refuse("a step is 1 to 600 frames either way")? }
+            if !freemix.protocol.replay_step_is_valid(frames) { refuse("invalid_value", "a step is 1 to 600 frames either way")? }
             .Jog { deck, frames: frames.to_i64() }
         }
         .Link { input, linked } => {
             let deck = wire_deck(w, input)?
             if linked is .Some(other) {
-                if wire_deck(w, other)? == deck { refuse("a Replay input cannot be linked to itself")? }
+                if wire_deck(w, other)? == deck { refuse("invalid_value", "a Replay input cannot be linked to itself")? }
                 .LinkFrom { deck }
             } else { .Link { on: false } }
         }
         .Live { input, live } => .ShowLive { deck: wire_deck(w, input)?, live },
         .PlaylistSet { input, entries } => {
             let deck = wire_deck(w, input)?
-            if entries.len() > freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { refuse("a playlist holds at most 16 entries")? }
+            if entries.len() > freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { refuse("limit_reached", "a playlist holds at most 16 entries")? }
             let items: Vec<ReplayPlaylistItem> = []
             for e in entries {
                 items.push(ReplayPlaylistItem {
@@ -146,7 +146,7 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u
         .PlaylistNext { input } => .StepPlaylist { deck: wire_deck(w, input)?, forward: true },
         .PlaylistPrev { input } => .StepPlaylist { deck: wire_deck(w, input)?, forward: false },
         .Library { change } => {
-            if !change.is_valid() { refuse("the change is not valid")? }
+            if !change.is_valid() { refuse("invalid_value", "the change is not valid")? }
             .Library { change: change.clone() }
         }
     }
@@ -168,14 +168,14 @@ priv fn wire_export_path(dir: str, destination: str) -> str fails { LiveReplayEr
 }
 
 priv fn wire_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec) -> freemix.replay.ReelTimeline fails { LiveReplayError } {
-    if spec.id == 0 { refuse("the reel id must not be zero")? }
-    if (try freemix.protocol.ReelSpec.validate(spec.clone())) is .Err(_) { refuse("the reel's name or a clip is not valid")? }
+    if spec.id == 0 { refuse("invalid_value", "the reel id must not be zero")? }
+    if (try freemix.protocol.ReelSpec.validate(spec.clone())) is .Err(_) { refuse("invalid_value", "the reel's name or a clip is not valid")? }
     let rate = wire_rate(w)?
     // Refused here rather than in the middle of building.
     for c in spec.clips { let _ = wire_angle(w, c.angle)? }
     match (try build_reel(w, spec, rate)) {
         .Ok(r) => r,
-        .Err(e) => fail LiveReplayError.Refused { detail: reel_text(e) },
+        .Err(e) => fail LiveReplayError.Refused { code: reel_code(e), detail: reel_text(e) },
     }
 }
 
@@ -215,14 +215,14 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
         }
         .Music { edit } => .ReelMusic { edit: edit.clone() },
         .Build { build } => {
-            if !build.is_valid() { refuse("the reel's name, filter or speed is not valid")? }
+            if !build.is_valid() { refuse("invalid_value", "the reel's name, filter or speed is not valid")? }
             .BuildReel { build: build.clone() }
         }
         .Undo => .ReelHistory { forward: false },
         .Redo => .ReelHistory { forward: true },
         .Delete { reel } => .RemoveReel { reel: freemix.replay.ReelId { value: reel } },
         .Export { job, reel, destination } => {
-            if job == 0 { refuse("the export job must not be zero")? }
+            if job == 0 { refuse("invalid_value", "the export job must not be zero")? }
             .ExportAs {
                 job: freemix.replay.ExportJobId { value: job }, reel: freemix.replay.ReelId { value: reel }
                 path: wire_export_path(w.export_dir, destination)?
@@ -252,6 +252,33 @@ priv fn reel_text(e: freemix.replay.ReelError) -> str {
     }
 }
 
+priv fn reel_code(e: freemix.replay.ReelError) -> str {
+    match e {
+        .UnknownEvent(_) => "unknown_event",
+        .AngleNotInEvent { .. } => "unknown_angle",
+        .TrimLeavesNoMedia(_) => "trims_leave_nothing",
+        .TransitionTooLong { .. } | .FirstClipTransition(_) => "dissolve_too_long",
+        .UnknownClip(_) => "unknown_clip",
+        .ReelTooLong { .. } => "limit_reached",
+        _ => "reel_invalid",
+    }
+}
+
+/// The reason of a failure as one stable word, for programs. `replay_error_text` has the sentence.
+pub fn replay_error_code(e: LiveReplayError) -> str {
+    match e {
+        .Refused { code, .. } => code.clone(),
+        .NotYet { .. } => "not_recorded_yet",
+        .BadPath { .. } => "export_path",
+        .ReelInUse { .. } => "event_in_reel",
+        .Busy => "replay_busy",
+        .NotRunning | .AlreadyRun => "replay_off",
+        .Unsaved { .. } => "not_saved_yet",
+        .InvalidConfig { .. } => "replay_settings",
+        .Store { .. } | .Edge { .. } => "store_failed",
+    }
+}
+
 /// At most 160 bytes without control characters, never empty.
 priv fn wire_text(s: str) -> str {
     let clean = std.bytes.Bytes.new()
@@ -264,7 +291,7 @@ priv fn wire_text(s: str) -> str {
 /// A failure as text for a client: one short line that never holds a path of this machine.
 pub fn replay_error_text(e: LiveReplayError) -> str {
     match e {
-        .Refused { detail } | .NotYet { detail } => wire_text(detail),
+        .Refused { detail, .. } | .NotYet { detail } => wire_text(detail),
         .BadPath { detail } => wire_text("export destination: ${detail}"),
         .ReelInUse { reel } => "reel ${reel.value} uses this event",
         .Busy => "too many replay commands are waiting",
@@ -276,7 +303,7 @@ pub fn replay_error_text(e: LiveReplayError) -> str {
 }
 
 priv fn wire_rate(w: ReplayWiring) -> TickRate fails { LiveReplayError } {
-    if w.fps_den == 0 || w.fps_den > 1001 || w.fps_num < w.fps_den || w.fps_num > w.fps_den * 240 { refuse("the frame rate is not valid")? }
+    if w.fps_den == 0 || w.fps_den > 1001 || w.fps_num < w.fps_den || w.fps_num > w.fps_den * 240 { refuse("invalid_value", "the frame rate is not valid")? }
     TickRate { num: w.fps_num, den: w.fps_den }
 }
 
@@ -297,6 +324,11 @@ priv fn frames_of(r: TickRate, range: freemix.replay.TimelineRange) -> (u64, u64
 }
 
 priv fn fits_u32(x: u64) -> bool { x <= 4_294_967_295 }
+
+priv fn some_u32(x: Option<u64>) -> Option<u32> {
+    let .Some(n) = x else { return .None }
+    if fits_u32(n) { .Some(n.to_u32()) } else { .None }
+}
 
 priv fn wire_input(c: freemix.replay.CameraId) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: c.input() } }
 
@@ -371,16 +403,16 @@ priv fn wire_list(
     .Some(freemix.protocol.ReplayListStatus { id: list.id.value.to_u32(), name: list.name.clone(), entries })
 }
 
-/// What the desk last reported, always valid and within one protocol line. The newest
-/// `freemix.protocol.MAX_REPLAY_EVENTS` events are listed. `root` is only a label and
+/// What the desk last reported, always valid and within one protocol line. The newest events are
+/// listed, or those of `page`, as many as fit. `root` is only a label and
 /// `settings.storage_root` is left out, because both would tell a path of this machine.
 pub fn replay_status(
     w: ReplayWiring, server: freemix.protocol.ServerIdentity, sequence: u64, request_id: Option<str>,
-    storage: Option<freemix.protocol.ReplayStorageStatus>,
+    storage: Option<freemix.protocol.ReplayStorageStatus>, page: Option<freemix.protocol.ReplayPage> = .None,
 ) -> freemix.protocol.ReplayStatusMessage needs { ReplayDesk } {
     let r = status_rate(w)
     let v = ReplayDesk.health().view
-    let library = ReplayDesk.library()
+    let library = if page is .Some(p) { ReplayDesk.page(.Events { page: p.clone(), fps_num: r.num, fps_den: r.den }) } else { ReplayDesk.library() }
     let settings = w.settings.clone()
     settings.storage_root = .None
 
@@ -395,16 +427,22 @@ pub fn replay_status(
     }
 
     let events: Vec<freemix.protocol.ReplayEventStatus> = []
-    let skip = library.events.len().saturating_sub(freemix.protocol.MAX_REPLAY_EVENTS)
-    for i in skip..library.events.len() {
-        let e = library.events[i].clone()
+    for e in library.events {
         if !fits_u32(e.id.value) { continue }
         events.push(event_row(r, e, library.recordings, !library.incomplete.contains(e.id)))
     }
 
     let lists: Vec<freemix.protocol.ReplayListStatus> = []
     // Bins and marks are always listed, so lists get what is left.
-    let used = library_size(library.events, library.bins, library.reels)
+    let used: u64 = 0
+    let bins: Vec<freemix.protocol.ReplayBin> = []
+    for i in 0..library.bins.len() {
+        used += bin_size(library.bins[i])
+        bins.push(freemix.protocol.ReplayBin {
+            id: library.bins[i].id.value.to_u32(), name: library.bins[i].name.clone(), events: library.bin_events.get_cloned(i)
+        })
+    }
+    for e in library.events { used += event_size(e) }
     for l in library.lists {
         let .Some(status) = wire_list(r, l, library.list_overrides) else { continue }
         let size = std.json.encode<freemix.protocol.ReplayListStatus>(status).len() + 1
@@ -429,7 +467,13 @@ pub fn replay_status(
         server: server.clone(), sequence, request_id: good_request(request_id), feed: .Recorded, settings, root: "replay"
         live_frame: frame_option(r, v.live_edge_ns), mark_in: frame_option(r, v.marks.mark_in_ns)
         mark_out: frame_option(r, v.marks.mark_out_ns), recorded, events, lists, players, storage
-        bins: library.bins.map { b => freemix.protocol.ReplayBin { id: b.id.value.to_u32(), name: b.name.clone() } }
+        bins
+        library: if page is .None && library.event_total == library.events.len() && library.bin_total == library.bins.len() { .None } else {
+            .Some(freemix.protocol.ReplayLibraryPart {
+                events: library.event_total, bins: library.bin_total, reels: library.reel_total
+                next_event: some_u32(library.next_event), next_bin: some_u32(library.next_bin)
+            })
+        }
     }
 }
 
@@ -499,17 +543,20 @@ priv fn wire_export(w: ReplayWiring, x: ReplayExportInfo, step: freemix.replay_i
     }
 }
 
-/// Reels and exports as last reported, always valid and within one protocol line. Everything set
-/// through `submit_reel` is listed. Exports still at work come before finished ones, newest first
+/// Reels and exports as last reported, always valid and within one protocol line. The reels with the
+/// highest IDs are listed, or those of `page`, as many as fit. Exports still at work come before finished ones, newest first
 /// among those; `reel` is 0 when it is not known any more.
 pub fn reel_status(
     w: ReplayWiring, server: freemix.protocol.ServerIdentity, sequence: u64, request_id: Option<str>,
+    page: Option<freemix.protocol.ReelPage> = .None,
 ) -> freemix.protocol.ReelStatusMessage needs { ReplayDesk } {
     let r = status_rate(w)
     let step = ReplayDesk.health().view.export
-    let library = ReplayDesk.library()
+    let library = if page is .Some(p) { ReplayDesk.page(.Reels { page: p }) } else { ReplayDesk.library() }
     let events = freemix.replay.EventDatabase.new()
-    events.events = library.events.clone()
+    events.events = library.used.clone()
+    let next: Option<u64> = .None
+    let last: u64 = 0
     let reels: Vec<freemix.protocol.ReelStatus> = []
     let used: u64 = 0
     for reel in library.reels {
@@ -520,8 +567,13 @@ pub fn reel_status(
             .Err(e) => { status.error = .Some(wire_text(reel_text(e))) }
         }
         let size = std.json.encode<freemix.protocol.ReelStatus>(status).len() + 1
-        if reels.len() >= freemix.protocol.MAX_REELS || used + size > REELS_BUDGET { continue }
+        if reels.len() >= freemix.protocol.MAX_REELS || used + size > REELS_BUDGET {
+            if page is .None { continue }
+            next = .Some(last)
+            break
+        }
         used += size
+        last = reel.id.value
         reels.push(status)
     }
     let exports: Vec<freemix.protocol.ReelExportStatus> = []
@@ -536,5 +588,9 @@ pub fn reel_status(
             exports.push(row)
         }
     }
-    freemix.protocol.ReelStatusMessage { server: server.clone(), sequence, request_id: good_request(request_id), reels, exports }
+    let part: Option<freemix.protocol.ReelLibraryPart> = .None
+    if page is .Some(_) || library.reel_total != reels.len() {
+        part = .Some(freemix.protocol.ReelLibraryPart { reels: library.reel_total, newest: library.newest_reel, next })
+    }
+    freemix.protocol.ReelStatusMessage { server: server.clone(), sequence, request_id: good_request(request_id), reels, exports, library: part }
 }

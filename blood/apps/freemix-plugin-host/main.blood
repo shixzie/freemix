@@ -184,7 +184,7 @@ priv fn run_program() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys
             EXIT_OK
         }
         .Version => {
-            write_line("freemix-plugin-host ${PLUGIN_HOST_VERSION}")?
+            write_line(plugin_host_version().trim())?
             EXIT_OK
         }
         .Run(config) => run_stdin_loop(config)?,

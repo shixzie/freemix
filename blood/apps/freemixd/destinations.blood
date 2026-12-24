@@ -44,6 +44,10 @@ pub struct DestinationStatus {
     pub srt: Option<freemix.protocol.StreamSrtStatus> = .None
     /// Only for an adaptive stream; `renditions` in the media status says more.
     pub renditions: Vec<freemix.protocol.StreamRendition> = []
+    /// Only for a recorder that has written sound, of its current or last take.
+    pub loudness: Option<RecordingLoudness> = .None
+    /// An earlier launch left output here: the number of this launch's first file or HLS segment.
+    @std.Json(omit_empty: true) pub continues: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -75,6 +79,11 @@ priv struct Destination {
     retries_seen: u64 = 0
     /// A completed public HLS directory belongs to its original take.
     hls_base: Option<str> = .None
+    hls: HlsPlace = HlsPlace {}
+    /// For the first take of an HLS stream that goes on.
+    resume: Option<freemix.live_sink.HlsResume> = .None
+    /// Numbers of a recording's names that earlier launches used up.
+    used: u64 = 0
     confirmed: bool = false
     completed_frames: u64 = 0
     completed_bytes: u64 = 0
@@ -95,6 +104,7 @@ priv struct Destination {
     timecode: Option<u64> = .None
     /// Present exactly when `spec.tracks` is. Opened once, at launch.
     tracks: Option<RecordTrackDesk> = .None
+    loudness: Option<RecordMeter> = .None
 }
 
 priv fn destination_error(id: u64, reason: str) -> MediaError {
@@ -257,7 +267,7 @@ priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_argumen
 priv fn prepare_destinations(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig, cwd: str, srt: SrtLaunch, formats: RecorderFormats,
-    tracks: RecordTrackRequests = RecordTrackRequests {},
+    tracks: RecordTrackRequests = RecordTrackRequests {}, strict: bool = false,
 ) needs { freemix.live_sink.Sinks, std.sys.Fs, freemix.live_sink.Volume } fails { MediaError } {
     if show.recording_desired.len() != 2 || show.switcher.recorders.len() != 2 {
         fail MediaError { message: "expected two recorder slots" }
@@ -324,18 +334,23 @@ priv fn prepare_destinations(
         }
         match slot.spec.target {
             .File { path, wav, .. } => {
-                check_new_path(path, mut paths, id)?
-                if wav is .Some(sidecar) { check_new_path(sidecar, mut paths, id)? }
+                check_place(path, mut paths, id, strict)?
+                if wav is .Some(sidecar) { check_place(sidecar, mut paths, id, strict)? }
                 if slot.spec.recording is .Some(plan) && plan.fallback is .Some(backup) {
                     let folder = freemix.persistence.path_parent(path)
                     check_roots(folder, backup, id)?
-                    check_new_path(std.path.join(backup, freemix.persistence.path_leaf(path)), mut paths, id)?
+                    check_place(std.path.join(backup, freemix.persistence.path_leaf(path)), mut paths, id, strict)?
                     if wav is .Some(w) {
-                        check_new_path(std.path.join(backup, freemix.persistence.path_leaf(w)), mut paths, id)?
+                        check_place(std.path.join(backup, freemix.persistence.path_leaf(w)), mut paths, id, strict)?
                     }
                 }
+                slot.used = target_numbers_used(slot.spec, strict)
+                if slot.used > 0 { slot.status.continues = .Some(slot.used + 1) }
             },
-            .Hls { dir, .. } => check_new_path(dir, mut paths, id)?,
+            .Hls { dir, .. } => {
+                check_place(dir, mut paths, id, strict)?
+                slot.hls = hls_place(slot.hls_base ?? dir, strict)
+            },
             _ => (),
         }
         preflight_storage(mut slot)?

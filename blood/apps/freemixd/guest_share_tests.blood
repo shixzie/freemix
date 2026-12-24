@@ -1,0 +1,87 @@
+namespace freemixd_main
+
+// Where a guest's shared screen goes, with the real lobby and JPEG code.
+
+priv fn gs_allow(lobby: u64, guest: freemix.guest.GuestId, to: u64) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+        .Allow { guest, allows: freemix.guest.LobbyAllows { audio: true, video: true, screen: .Some(freemix.types.InputId { value: to }) } })?
+}
+
+/// The middle's red.
+priv fn gs_red(frame: freemix.render.SourceFrame) -> u8 {
+    let d = frame.frame.format.dims
+    frame.frame.data[(d.height / 2 * d.width + d.width / 2) * 4]
+}
+
+test "guest screen: it covers the camera on the same input, and the camera comes back" {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token.clone()
+        pull_guest_sound(mut rig.t, 960)
+        let input = rig.show.inputs[0].id
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: link.guest, input: .Some(input) })?
+        gs_allow(lobby, link.guest, input.value)?
+        let g = new_guest_pictures()
+        g.open = [input.value]
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let format = rig.project.settings.video
+        let _ = freemix.guest.MediaLinks.picture(key, 1, gm_jpeg(200)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 0)
+        assert guest_picture_step()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 10)
+        assert frames.len() == 1 && gs_red(frames[0]) > 190
+
+        let _ = freemix.guest.MediaLinks.receive_share(key, 1, gm_jpeg(90)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 20)
+        assert guest_picture_step()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 30)
+        assert frames.len() == 1 && gs_red(frames[0]) > 80 && gs_red(frames[0]) < 100
+
+        // The permission ends: the screen goes at once and the camera is there again.
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Allow { guest: link.guest, allows: freemix.guest.LobbyAllows { audio: true, video: true } })?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 40)
+        gm_wait(200)
+        let _ = freemix.guest.MediaLinks.picture(key, 2, gm_jpeg(200)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 210)
+        assert guest_picture_step()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 220)
+        assert g.shares.is_empty() && frames.len() == 1 && gs_red(frames[0]) > 190
+        close_guest_pictures(mut g, mut frames)
+        GuestPictureQueue.close()
+    } } }
+}
+
+test "guest screen: only inputs that are open to guests take one, and the lower slot has it" {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, seat) = gm_join(lobby, "Ana")?
+        let (bo, bo_seat) = gm_join(lobby, "Bo")?
+        let _ = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(ana)?.token)?
+        let _ = freemix.guest.MediaLinks.open(bo_seat, freemix.guest.GuestLobby.ticket(bo)?.token)?
+        let (one, two) = (rig.show.inputs[0].id.value, rig.show.inputs[1].id.value)
+        gs_allow(lobby, ana.guest, one)?
+        gs_allow(lobby, bo.guest, one)?
+        let g = new_guest_pictures()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        guest_pictures_in(mut g, rig.t, rig.show, rig.project.settings.video, mut frames, 0)
+        assert g.shares.is_empty()
+        g.open = [one, two]
+        guest_pictures_in(mut g, rig.t, rig.show, rig.project.settings.video, mut frames, 10)
+        assert g.shares.len() == 1 && g.shares[0].guest == ana.guest.value && g.shares[0].input == one
+        gs_allow(lobby, bo.guest, two)?
+        guest_pictures_in(mut g, rig.t, rig.show, rig.project.settings.video, mut frames, 20)
+        assert g.shares.len() == 2 && g.shares[1].guest == bo.guest.value && g.shares[1].input == two
+        close_guest_pictures(mut g, mut frames)
+        GuestPictureQueue.close()
+    } } }
+}
+
+test "guest screen: the input a request opens is known, so one that was not granted can be refused" {
+    let grant = freemix.protocol.GuestGrantSet { audio: true, video: true, chat: true, screen: .Some(20) }
+    assert guest_screen_asked(.Run { lobby: 1, command: .Admit { guest: 3, grant } }) == .Some(20)
+    assert guest_screen_asked(.Run { lobby: 1, command: .Allow { guest: 3, grant } }) == .Some(20)
+    assert guest_screen_asked(.Run { lobby: 1, command: .Remove { guest: 3 } }) is .None
+}

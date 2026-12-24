@@ -1,0 +1,290 @@
+namespace freemix.replay
+
+// Events, bins, reels and their undo history on disk: one line for each change,
+// appended and flushed, so that a change costs the same however large the
+// library is. Only the disk bounds how many there are. The replay document
+// names the file that counts and how far it had read it.
+
+/// The library file that belongs to a document.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LibraryMark {
+    pub generation: u64
+    /// The document's list of recordings has everything up to this line.
+    pub line: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum LibraryEntry {
+    /// The first line of every file.
+    Start { version: u64 }
+    /// A captured event. Captures are not part of the undo history.
+    Event { event: ReplayEvent }
+    Bin { bin: EventFolder }
+    Reel { reel: NamedReel }
+    Lists { lists: Vec<EventList>, overrides: Vec<ListOverrideEntry> }
+    /// A change that `Undo` takes back.
+    Step { step: LibraryStep }
+    Undo
+    Redo
+    /// So many of the oldest steps cannot be taken back any more.
+    Drop { done: u64, undone: u64 }
+    /// A step made before the file was begun. The entries above it have its effect.
+    Past { step: LibraryStep, undone: bool }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LibraryRecord {
+    pub entry: LibraryEntry
+    /// Recordings that the change entered, or that had grown by then.
+    @std.Json(omit_empty: true) pub recordings: Vec<RecordingRef> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LibraryLine { line: u64, record: LibraryRecord }
+
+priv const LIBRARY_VERSION: u64 = 1
+priv const LIBRARY_READ_BYTES: u64 = 1024 * 1024
+/// No change is larger. A file without a line end for this long is not a library.
+priv const LIBRARY_LINE_BYTES: u64 = 64 * 1024 * 1024
+
+pub struct LibraryLog {
+    path: str
+    pub generation: u64
+    /// Whole lines, also the first one.
+    pub lines: u64 = 0
+    pub bytes: u64 = 0
+    /// Something behind `bytes` has to be cut before the next line.
+    torn: bool = false
+    /// The event lists as the file has them.
+    lists: u32 = 0
+}
+
+pub fn library_path(dir: str, generation: u64) -> str { "${dir}/library-${generation}.log" }
+
+/// The generation in a file name that this gives, or nothing.
+pub fn library_generation(name: str) -> Option<u64> {
+    if !name.starts_with("library-") || !name.ends_with(".log") || name.len() <= 12 { return .None }
+    let n = std.num.parse_u64(name[8..name.len() - 4]) ?? { return .None }
+    if "library-${n}.log" == name { .Some(n) } else { .None }
+}
+
+priv fn lists_sum(db: EventDatabase) -> u32 {
+    let text = std.json.encode<LibraryEntry>(.Lists { lists: db.lists.clone(), overrides: db.overrides.clone() })
+    std.hash.crc32c(std.bytes.of_str(text))
+}
+
+priv fn library_line(line: u64, record: LibraryRecord) -> str {
+    let text = std.json.encode<LibraryLine>(LibraryLine { line, record: record.clone() })
+    "${std.hash.crc32c(std.bytes.of_str(text))} ${text}\n"
+}
+
+/// The record of a line without its end, or nothing if it is not whole.
+priv fn read_line(bytes: [u8]) -> Option<LibraryLine> {
+    let space: u64 = 0
+    while space < bytes.len() && bytes[space] != ' ' { space += 1 }
+    if space == 0 || space > 10 || space + 1 >= bytes.len() { return .None }
+    let sum: u64 = 0
+    for b in bytes[0..space] {
+        if b < '0' || b > '9' { return .None }
+        sum = sum * 10 + (b - '0').to_u64()
+    }
+    let body = bytes[space + 1..]
+    if sum != std.hash.crc32c(body).to_u64() { return .None }
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(body)
+    let text = copy.to_str() catch { _ => return .None }
+    match (try std.json.decode<LibraryLine>(text)) { .Ok(x) => .Some(x), .Err(_) => .None }
+}
+
+/// Appends lines and waits until they are on the disk. After a failure nothing counts as written.
+pub fn LibraryLog.append(mut log: LibraryLog, records: Vec<LibraryRecord>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if records.is_empty() { return }
+    let text = std.bytes.Bytes.new()
+    let lines = log.lines
+    for r in records {
+        text.push_bytes(std.bytes.of_str(library_line(lines, r)))
+        lines += 1
+    }
+    let fd = std.sys.Fs.open(log.path, .ReadWriteNoFollow)?
+    let was_torn = log.torn
+    let at = log.bytes
+    let done = try {
+        if was_torn { std.sys.Fs.truncate(fd, at)? }
+        let _ = std.sys.Fs.write_at(fd, at, text.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch { e => Result<(), std.sys.IoError>.Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) {
+        log.torn = true
+        fail e.clone()
+    }
+    log.torn = false
+    log.bytes += text.len()
+    log.lines = lines
+}
+
+/// Appends what changed since the last call. Events of lists that somebody made count as changed too.
+pub fn LibraryLog.save(mut log: LibraryLog, mut s: ReplayState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lists = lists_sum(s.events)
+    let more = s.unsaved.clone()
+    if lists != log.lists { more.push(LibraryRecord { entry: .Lists { lists: s.events.lists.clone(), overrides: s.events.overrides.clone() } }) }
+    log.append(more)?
+    log.lists = lists
+    s.unsaved = []
+}
+
+/// Writes a whole library to a new file of its generation. It counts once a document names it.
+pub fn LibraryLog.create(dir: str, generation: u64, s: ReplayState) -> LibraryLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = library_path(dir, generation)
+    // One that no document names, from a process that died here.
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    std.sys.Fs.close(move fd)?
+    let log = LibraryLog { path, generation, lists: lists_sum(s.events) }
+    let part: Vec<LibraryRecord> = [LibraryRecord { entry: .Start { version: LIBRARY_VERSION } }]
+    for f in s.events.folders { part.push(LibraryRecord { entry: .Bin { bin: f.clone() } }) }
+    for e in s.events.events {
+        part.push(LibraryRecord { entry: .Event { event: e.clone() } })
+        if part.len() >= 4096 { log.append(std.mem.take(mut part))? }
+    }
+    for r in s.reels {
+        part.push(LibraryRecord { entry: .Reel { reel: r.clone() } })
+        if part.len() >= 4096 { log.append(std.mem.take(mut part))? }
+    }
+    if !s.events.lists.is_empty() { part.push(LibraryRecord { entry: .Lists { lists: s.events.lists.clone(), overrides: s.events.overrides.clone() } }) }
+    for x in s.history.done { part.push(LibraryRecord { entry: .Past { step: x.clone(), undone: false } }) }
+    for x in s.history.undone { part.push(LibraryRecord { entry: .Past { step: x.clone(), undone: true } }) }
+    log.append(part)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    log
+}
+
+/// Lines that a new file of the same library would not have.
+pub fn LibraryLog.stale(log: LibraryLog, s: ReplayState) -> u64 {
+    let live = 2 + s.events.events.len() + s.events.folders.len() + s.reels.len() + s.history.done.len() + s.history.undone.len()
+    log.lines.saturating_sub(live)
+}
+
+priv fn note_reel_ids(mut s: ReplayState, reel: Option<NamedReel>) {
+    let .Some(r) = reel else { return }
+    for c in r.timeline.clips { if c.id.is_named() { s.last_clip = max_u64(s.last_clip, c.id.value) } }
+    if r.music is .Some(m) { s.last_cue = max_u64(s.last_cue, m.id) }
+}
+
+/// No ID that a step names is given out again, also if what had it is gone.
+priv fn note_step_ids(mut s: ReplayState, x: LibraryStep) {
+    for e in x.events { s.last_event = max_u64(s.last_event, e.id.value) }
+    for b in x.bins { s.last_bin = max_u64(s.last_bin, b.id.value) }
+    for r in x.reels {
+        note_reel_ids(mut s, r.before)
+        note_reel_ids(mut s, r.after)
+    }
+}
+
+/// Makes one recorded change again. False if it does not follow from what was read before it.
+pub fn LibraryRecord.replay(r: LibraryRecord, mut s: ReplayState) -> bool {
+    match r.entry {
+        .Start { .. } => return false,
+        .Event { event } => {
+            s.last_event = max_u64(s.last_event, event.id.value)
+            place_event(mut s.events, event)
+        }
+        .Bin { bin } => {
+            s.last_bin = max_u64(s.last_bin, bin.id.value)
+            set_bin(mut s.events, bin.id, .Some(bin.clone()))
+        }
+        .Reel { reel } => {
+            note_reel_ids(mut s, .Some(reel.clone()))
+            // Read in order, so the search for an old one is not worth its time.
+            s.reels.push(reel.clone())
+        }
+        .Lists { lists, overrides } => {
+            s.events.lists = lists.clone()
+            s.events.overrides = overrides.clone()
+        }
+        .Step { step } => {
+            if !step.fits(s, true) { return false }
+            step.put(mut s, true)
+            note_step_ids(mut s, step)
+            s.history.undone = []
+            s.history.done.push(step.clone())
+        }
+        .Undo => return replay_turn(mut s, false),
+        .Redo => return replay_turn(mut s, true),
+        .Drop { done, undone } => {
+            if done > s.history.done.len() || undone > s.history.undone.len() { return false }
+            s.history.done = s.history.done[done..].to_vec()
+            s.history.undone = s.history.undone[undone..].to_vec()
+        }
+        .Past { step, undone } => {
+            note_step_ids(mut s, step)
+            if undone { s.history.undone.push(step.clone()) } else { s.history.done.push(step.clone()) }
+        }
+    }
+    true
+}
+
+priv fn replay_turn(mut s: ReplayState, forward: bool) -> bool {
+    let .Some(step) = ReplayState.next_step(s, forward) else { return false }
+    if !step.fits(s, forward) { return false }
+    step.put(mut s, forward)
+    s.history.turn(forward)
+    true
+}
+
+/// Reads the library that `mark` names into a state without one. A last line that a crash cut short is
+/// cut off, since nobody was told that it was saved. Anything else that is wrong fails and changes no file.
+pub fn LibraryLog.open(dir: str, mark: LibraryMark, mut s: ReplayState) -> LibraryLog
+    needs { std.sys.Fs } fails { std.sys.IoError, ReplayError } {
+    let path = library_path(dir, mark.generation)
+    let log = LibraryLog { path: path.clone(), generation: mark.generation }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    read_library(fd, mark, mut log, mut s)?
+    // The document was saved after these lines, so all of them have to be there.
+    if log.lines <= mark.line { fail ReplayError.LibraryDamaged { at: log.bytes } }
+    log.lists = lists_sum(s.events)
+    log
+}
+
+priv fn read_library(fd: std.os.Fd, mark: LibraryMark, mut log: LibraryLog, mut s: ReplayState)
+    needs { std.sys.Fs } fails { std.sys.IoError, ReplayError } {
+    let size = std.sys.Fs.size(fd)?
+    let rest = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let bad: Option<u64> = .None
+    while at < size {
+        let part = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, at, min_u64(LIBRARY_READ_BYTES, size - at), mut part)?
+        if n == 0 { break }
+        at += n
+        // Only the new bytes can hold the end of the line that is being read.
+        let searched = rest.len()
+        rest.push_bytes(part.view_of())
+        let from: u64 = 0
+        let all = rest.view_of()
+        for i in searched..all.len() {
+            if all[i] != '\n' { continue }
+            let got = read_line(all[from..i])
+            let begin = at - all.len() + from
+            from = i + 1
+            if got is .Some(x) {
+                if bad is .Some(where) { fail ReplayError.LibraryDamaged { at: where } }
+                if x.line != log.lines { fail ReplayError.LibraryDamaged { at: begin } }
+                if x.line == 0 {
+                    let .Start { version } = x.record.entry else { fail ReplayError.LibraryDamaged { at: begin } }
+                    if version != LIBRARY_VERSION { fail ReplayError.UnsupportedDocumentVersion { found: version, expected: LIBRARY_VERSION } }
+                } else if !x.record.replay(mut s) { fail ReplayError.LibraryDamaged { at: begin } }
+                if x.line > mark.line { for r in x.record.recordings { ReplayState.put_recording(mut s, r)? } }
+                log.lines += 1
+                log.bytes = at - all.len() + from
+            } else if bad is .None { bad = .Some(begin) }
+        }
+        let left = std.bytes.Bytes.new()
+        left.push_bytes(all[from..])
+        rest = move left
+        if rest.len() > LIBRARY_LINE_BYTES { fail ReplayError.LibraryDamaged { at: log.bytes } }
+    }
+    log.torn = log.bytes < size
+}

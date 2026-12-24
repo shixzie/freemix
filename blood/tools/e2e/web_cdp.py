@@ -41,6 +41,7 @@ def free_port():
 
 
 MADE = []
+MORE = []      # further options for the server, the same for the probe and the daemon
 
 
 def server():
@@ -67,7 +68,7 @@ class Probe:
     def start(self):
         self.log = open(os.path.join(WORK, self.name + ".err"), "ab")
         self.child = subprocess.Popen(
-            [os.path.join(BIN, "freemix-web-probe"), "--port", str(self.port), "--state-dir", self.state],
+            [os.path.join(BIN, "freemix-web-probe"), "--port", str(self.port), "--state-dir", self.state, *MORE],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         line = self.child.stdout.readline()
         if not line:
@@ -391,7 +392,7 @@ def story(run):
             make = web_bidi.Firefox
         elif kind == "webkit":
             import web_webkit
-            make = web_webkit.WebKit
+            make = web_webkit.Shelf
         else:
             make = Browser
         more = {}

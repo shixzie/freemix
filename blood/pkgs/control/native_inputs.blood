@@ -79,12 +79,14 @@ priv fn native_input_restriction(core: ControlCore, draft: freemix.engine.ShowSt
     // Offline projects may have closed, ungranted sources. An edit or
     // history replay cannot activate one, or arm a new capture on restart.
     for row in draft.inputs {
-        if !needs_grant(row) || ids.contains(row.id) { continue }
-        if row.lifecycle.closed && current.input_index(row.id) is .Some(i) &&
-            current.inputs[i].generation == row.generation && current.inputs[i].lifecycle.closed { continue }
+        if !needs_grant(row) || ids.contains(row.id) || source_admitted(core, row) { continue }
+        // An input whose admission ended stays on the show, dark. It may be
+        // closed; only an edit that would open it again is refused.
+        if current.input_index(row.id) is .Some(i) && current.inputs[i].saved_kind == row.saved_kind &&
+            (row.lifecycle.closed || (current.inputs[i].generation == row.generation && !current.inputs[i].lifecycle.closed)) { continue }
         return .Some(ControlRefusal {
             code: "unavailable", field: "input", issue: "runtime_unsupported",
-            message: "this source needs an explicit capture or network grant at startup",
+            message: "this source is not granted; an Admin can admit it, or grant it at startup",
             retryable: false, reason: .Some(.Unavailable),
         })
     }

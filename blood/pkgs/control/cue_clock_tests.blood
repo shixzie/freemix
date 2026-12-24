@@ -81,7 +81,8 @@ test "cue clock: due lists commit earliest first, each once and in its own revis
         // A stalled host comes back with everything overdue.
         let tick = cc_run(mut core, 20, mut retries)
         assert core.revision() == 6 && core.journal_sequence == 6 && tick.diagnostics.is_empty()
-        assert core.receipt_exists("cue-clock-3-20-2") && core.receipt_exists("cue-clock-4-20-1") && core.receipt_exists("cue-clock-5-20-3")
+        assert core.receipt_exists("automation:cue:2-3-20") && core.receipt_exists("automation:cue:1-4-20") && core.receipt_exists("automation:cue:3-5-20")
+        assert acr_seen(core) == .Some(.Automation(.Cue(3)))
         assert cc_program(tick.show) == 2 && tick.show == core.show()
         // List 2 waits again from here instead of catching up at once.
         assert freemix.engine.next_cue_frame(tick.show) == .Some(22)
@@ -126,14 +127,14 @@ test "cue clock: a failed append shows nothing, holds later lists back and retri
             }
         }
         assert failures == [2, 3, 4, 5, 6, 31, 56]
-        assert core.revision() == 2 && core.journal_sequence == 2 && !core.receipt_exists("cue-clock-2-2-1")
+        assert core.revision() == 2 && core.journal_sequence == 2 && !core.receipt_exists("automation:cue:1-2-2")
         let disk = cc_recover()?
         assert disk.revision() == 2 && cc_program(disk.show()) == cc_program(before) && cc_held(disk.show(), 1) == .Some(1)
         // The disk works again, but the next attempt keeps its place.
         assert cc_run(mut core, 80, mut retries).diagnostics.is_empty() && core.revision() == 2
         let tick = cc_run(mut core, 81, mut retries)
         assert core.revision() == 4 && cc_program(tick.show) == 4 && retries == CueClockRetries {}
-        assert core.receipt_exists("cue-clock-2-81-1") && core.receipt_exists("cue-clock-3-81-2")
+        assert core.receipt_exists("automation:cue:1-2-81") && core.receipt_exists("automation:cue:2-3-81")
     }
 }
 
@@ -161,7 +162,7 @@ test "cue clock: an append with a lost answer is never run twice" {
             assert cc_program(cc_run(mut core, 2, mut retries).show) != 3 && core.uncertain_checkpoint.is_some()
         }
         let back = cc_recover()?
-        assert back.revision() == 2 && cc_program(back.show()) == 3 && back.receipt_exists("cue-clock-1-2-1")
+        assert back.revision() == 2 && cc_program(back.show()) == 3 && back.receipt_exists("automation:cue:1-1-2")
         assert freemix.engine.next_cue_frame(back.show()).is_none() && cc_held(back.show(), 1).is_none()
     }
 }

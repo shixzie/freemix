@@ -1,0 +1,162 @@
+namespace freemix.data
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+priv const HZ_WORDS: [str; 24] = ["", "0", "-1", "1e999", "18446744073709551616", "null", "[", "[[[[[[[[", "{\"a\":", "\"", "\"\"", ",", "\n", "\r", "\\ud800", "\\u0000", "é", "<a>", "</a>", "<![CDATA[", "]]>", "&#x110000;", "&#xD800;", "<!DOCTYPE a [<!ENTITY b 'c'>]>"]
+
+test "hostile: 24000 damaged tables and feeds are read or refused inside their limits" {
+    let m = HzMeter { state: 0x5eed_0701 }
+    let csv = "name,score,\"said, once\"\r\nAna,1,\"a \"\"b\"\"\nc\"\r\nZoë,2.5,\r\n"
+    let json = "{\"rows\":[{\"name\":\"Ana\",\"goals\":[1,-2.5e3,true,null]},{\"name\":\"\\u00e9\\ud83c\\udfc6\",\"goals\":{}}]}"
+    let xml = "<?xml version=\"1.0\"?><t a='1'><row n=\"x &amp; y\">A&#233;<![CDATA[<b>]]></row><!-- c --><row/></t>"
+    let html = "<html><table><tr><th>Team</th><th>P</th></tr><tr><td>A &amp; B</td><td>3</td></tr></table></html>"
+    let rss = "<rss version=\"2.0\"><channel><title>News</title><item><title>One</title><link>https://example.com/1</link><description>First</description></item></channel></rss>"
+    let samples: [str; 5] = [csv, json, xml, html, rss]
+    for round in 0..24_000u64 {
+        let kind = round % 5
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(std.bytes.of_str(hz_text(mut m, samples[kind], HZ_WORDS)))
+        if round % 4 == 0 { bytes = hz_bend(mut m, bytes.view_of()) }
+        hz_begin(mut m)
+        let ok = match kind {
+            0 => (try parse_csv(bytes, CsvOptions.default())).is_ok(),
+            1 => (try parse_json(bytes, ParseLimits.default())).is_ok(),
+            2 => (try parse_xml(bytes, ParseLimits.default())).is_ok(),
+            3 => (try parse_html_table(bytes, ParseLimits.default())).is_ok(),
+            _ => (try parse_feed(bytes, ParseLimits.default())).is_ok(),
+        }
+        hz_end(mut m, ok, 16 * 1024 * 1024)
+    }
+    hz_done(m, 3_000, 24_000)
+}
+
+test "hostile: 4000 damaged workbooks are read or refused, whether the package or a sheet is broken" {
+    let m = HzMeter { state: 0x5eed_0702 }
+    let samples: [Vec<u8>; 3] = [xlsx_package(true), xlsx_package(false), ods_package()]
+    let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Name</t></is></c><c r=\"B1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>0</v></c><c r=\"B2\" s=\"1\"><v>45293.5</v></c></row></sheetData></worksheet>"
+    for round in 0..4_000u64 {
+        let kind = round % 4
+        let bytes = if kind == 3 { one_sheet(hz_text(mut m, sheet, HZ_WORDS)) } else { hz_bend(mut m, samples[kind].view_of()) }
+        hz_begin(mut m)
+        let ok = if kind == 2 { (try parse_ods(bytes)).is_ok() } else { (try parse_xlsx(bytes)).is_ok() }
+        hz_end(mut m, ok, 64 * 1024 * 1024)
+    }
+    hz_done(m, 100, 4_000)
+}
+
+test "hostile: 20000 damaged dates, numbers and paths are read or refused" {
+    let m = HzMeter { state: 0x5eed_0703 }
+    let words: [str] = ["", "0", "-", "+", ".", "e", "é", "99999999999999999999", "yyyy", "'", "[", "]", "[-1]", "Z", "24", "60", "::", "$"]
+    for round in 0..20_000u64 {
+        hz_begin(mut m)
+        let ok = match round % 4 {
+            0 => (try parse_iso8601(hz_text(mut m, "2024-02-29T23:59:59.123456789+02:00", words), .None)).is_ok(),
+            1 => (try DataDecimal.parse(hz_text(mut m, "-12345.6789", words))).is_ok(),
+            2 => (try DataPath.parse(hz_text(mut m, "$.rows[0].name", words))).is_ok(),
+            _ => (try DatePattern.parse(hz_text(mut m, "yyyy-MM-dd 'at' HH:mm", words))).is_ok(),
+        }
+        hz_end(mut m, ok, 256 * 1024)
+    }
+    hz_done(m, 2_000, 20_000)
+}

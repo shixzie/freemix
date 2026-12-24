@@ -74,6 +74,13 @@ priv fn agent_recorded_capture(args: std.json.Value) -> freemix.protocol.ReplayO
     let range = freemix.protocol.RecordedRange {
         session: agent_text(args, "session")?, in_timecode: agent_text(args, "in")?, out_timecode: agent_text(args, "out")?
     }
+    if agent_has(args, "direct_delays") {
+        for i in 0..agent_replay_rows(args, "direct_delays", freemix.protocol.MAX_REPLAY_RECORD_SOURCES)? {
+            let .Str { value: text } = agent_replay_row(args, "direct_delays", i)? else { fail agent_bad("direct_delays") }
+            let .Some(d) = freemix.protocol.direct_delay_word(text) else { fail agent_bad("direct_delays") }
+            range.delays.push(d)
+        }
+    }
     if !range.is_valid() { fail agent_error("invalid_argument", "Pass a session ID and two different timecodes, HH:MM:SS:FF.") }
     let inputs: Vec<freemix.protocol.WireInputId> = []
     if agent_has(args, "inputs") {

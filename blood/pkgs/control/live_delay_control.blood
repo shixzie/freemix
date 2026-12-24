@@ -65,7 +65,7 @@ priv fn live_delay_hold(core: ControlCore, caller: freemix.ingress.CallerContext
         permit: ReplayPermit {
             id: req.request_id.clone(),
             fingerprint: "peer-${freemix.persistence.sha256_text("live-delay:${std.json.encode(cmd)}")}",
-            digest: freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}"),
+            digest: caller.scoped_key(req.idempotency_key),
             operation: "live_delay_${cmd.order.token()}", server: core.server.clone(),
         },
         principal: caller.principal_id, run: cmd.run, input: cmd.input.value, generation: cmd.generation,

@@ -1,0 +1,269 @@
+namespace freemix.automation
+
+// From a press to an order for the show, without a window, a clock or a
+// socket. `KeymapHand.press` finds the binding; `keymap_order` looks up its
+// input and level in the show as it is at that moment.
+
+/// One key-down, click or notch of the wheel.
+@derive(Eq, Show)
+pub struct KeymapPress {
+    /// With the modifiers that are really held; never Primary.
+    pub stroke: KeyStroke
+    /// Sent by a held key.
+    pub repeated: bool = false
+    /// The input of the multiview tile under the pointer.
+    pub tile: Option<u64> = .None
+    /// Came from a system-wide key while another program is in front.
+    pub system: bool = false
+}
+
+/// `Control` is a button or list, which keeps the keys that operate it.
+@derive(Copy, Eq, Show)
+pub enum KeymapFocus { Free, Control, Typing }
+
+@derive(Eq, Show)
+pub enum KeymapAnswer {
+    /// Not ours: the window handles it as usual.
+    Pass
+    /// The beginning of a sequence, or a held key that fires only once.
+    Used
+    /// The index of the binding to run.
+    Run(u64)
+}
+
+/// A sequence that was begun, and until when the next stroke counts.
+@derive(Eq, Show)
+pub struct KeymapHand {
+    pub begun: Vec<KeyStroke> = []
+    pub until_ms: u64 = 0
+}
+
+priv fn keymap_operates(s: KeyStroke) -> bool {
+    keymap_plain(s) && (s.key is "Space" | "Enter" | "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "PageUp" | "PageDown")
+}
+
+priv fn keymap_here(b: KeymapBinding, press: KeymapPress, page: Option<str>) -> bool {
+    if !b.enabled || (b.spot == .Tile && press.tile.is_none()) { return false }
+    match b.scope {
+        .System => press.system
+        .Everywhere => !press.system
+        .Page(name) => !press.system && page == .Some(name.clone())
+    }
+}
+
+/// What a press does. Call `calm` when the window loses the keys.
+pub fn KeymapHand.press(mut h: KeymapHand, map: Keymap, press: KeymapPress, page: Option<str>, focus: KeymapFocus, on: KeymapPlatform, now_ms: u64) -> KeymapAnswer {
+    if now_ms > h.until_ms { h.begun.clear() }
+    let mouse = keymap_key_is_mouse(press.stroke.key)
+    let middle = !h.begun.is_empty()
+    // A sequence that was begun outside a text field ends when one takes over.
+    if !press.system && !mouse && ((focus == .Typing && keymap_plain(press.stroke)) || (focus == .Control && !middle && keymap_operates(press.stroke))) {
+        h.begun.clear()
+        return .Pass
+    }
+    // A held key is not the next stroke of its own sequence.
+    if press.repeated && middle { return .Used }
+    let strokes = h.begun.clone()
+    strokes.push(press.stroke.clone())
+    let best: Option<u64> = .None
+    let longer = false
+    for i in 0..map.bindings.len() {
+        let b = map.bindings[i]
+        if !keymap_here(b, press, page) || b.chord.strokes.len() < strokes.len() { continue }
+        let fits = true
+        for k in 0..strokes.len() { if keymap_on(b.chord.strokes[k], on) != strokes[k] { fits = false } }
+        if !fits { continue }
+        if b.chord.strokes.len() > strokes.len() { longer = true; continue }
+        if best is .Some(j) && keymap_rank(map.bindings[j]) >= keymap_rank(b) { continue }
+        best = .Some(i)
+    }
+    if best is .Some(i) {
+        h.begun.clear()
+        if press.repeated && !map.bindings[i].repeats { return .Used }
+        return .Run(i)
+    }
+    if longer {
+        if press.repeated { return .Used }
+        h.begun = move strokes
+        h.until_ms = now_ms.saturating_add(KEYMAP_SEQUENCE_MS)
+        return .Used
+    }
+    if !middle { return .Pass }
+    // A wrong stroke ends the sequence, and is then taken for itself.
+    h.begun.clear()
+    h.press(map, press, page, focus, on, now_ms)
+}
+
+pub fn KeymapHand.calm(mut h: KeymapHand) { h.begun.clear() }
+
+// ------------------------------------------------------------------ orders
+
+@derive(Copy, Eq, Show)
+pub struct KeymapDeskLevel { pub fader: SurfaceFader, pub millidb: i32, pub muted: bool }
+
+/// The show as the console knows it. `None` for levels: not known right now.
+@derive(Eq, Show)
+pub struct KeymapShow {
+    pub inputs: Vec<(u64, str)> = []
+    pub program: u64 = 0
+    pub preview: u64 = 0
+    pub selected: Option<u64> = .None
+    pub pointed: Option<u64> = .None
+    /// Channels that are on, with their input.
+    pub overlays: Vec<(u8, u64)> = []
+    pub black: bool = false
+    pub levels: Option<Vec<KeymapDeskLevel>> = .None
+}
+
+/// What to ask of the show. Every input is an id.
+@derive(Copy, Eq, Show)
+pub enum KeymapOrder {
+    Preview(u64)
+    Cut
+    Auto(u32)
+    /// Goes to Preview first, and to Program only if it is still there.
+    Take(u64)
+    Fade { frames: u32, input: u64 }
+    Black { on: bool, frames: u32 }
+    Overlay { channel: u8, input: u64 }
+    OverlayOff(u8)
+    Level { fader: SurfaceFader, millidb: i32 }
+    Mute { fader: SurfaceFader, on: bool }
+    Media { does: KeymapMedia, input: u64 }
+    Replay(SurfaceReplayAction)
+    Shortcut(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeymapRefusal { NoInput, Ambiguous, NothingSelected, NothingPointed, OnProgram, OnPreview, NoLevels, NoFader, AtEnd, OverlayIsOff }
+
+pub fn KeymapRefusal.message(r: KeymapRefusal) -> str {
+    match r {
+        .NoInput => "there is no such input in the show"
+        .Ambiguous => "several inputs have this name"
+        .NothingSelected => "no input is selected on the Inputs page"
+        .NothingPointed => "the pointer is not on an input of the multiview"
+        .OnProgram => "it is on Program already"
+        .OnPreview => "it is on Preview already"
+        .NoLevels => "the mixer has not been read yet"
+        .NoFader => "the mixer has no such fader"
+        .AtEnd => "the fader is at its end already"
+        .OverlayIsOff => "this overlay is off already"
+    }
+}
+
+priv fn keymap_find(show: KeymapShow, want: KeymapInput) -> Result<u64, KeymapRefusal> {
+    let count = show.inputs.len()
+    match want {
+        .Place(n) => if n >= 1 && n <= count { .Ok(show.inputs[n - 1].0) } else { .Err(.NoInput) }
+        .Named(name) => {
+            let found: Option<u64> = .None
+            for row in show.inputs {
+                if row.1 != name { continue }
+                if found.is_some() { return .Err(.Ambiguous) }
+                found = .Some(row.0)
+            }
+            match found { .Some(id) => .Ok(id), .None => .Err(.NoInput) }
+        }
+        .Next | .Previous => {
+            for i in 0..count {
+                if show.inputs[i].0 != show.preview { continue }
+                return .Ok(show.inputs[if want == .Next { (i + 1) % count } else { (i + count - 1) % count }].0)
+            }
+            .Err(.NoInput)
+        }
+        _ => {
+            let id = match want {
+                .Id(id) => id
+                .Preview => show.preview
+                .Program => show.program
+                .Selected => match show.selected { .Some(id) => id, .None => return .Err(.NothingSelected) }
+                _ => match show.pointed { .Some(id) => id, .None => return .Err(.NothingPointed) }
+            }
+            if show.inputs.any({ row => row.0 == id }) { .Ok(id) } else { .Err(.NoInput) }
+        }
+    }
+}
+
+priv fn keymap_find_fader(show: KeymapShow, fader: KeymapFader) -> Result<SurfaceFader, KeymapRefusal> {
+    match fader {
+        .Desk(row) => .Ok(row)
+        .Strip(input) => match keymap_find(show, input) { .Ok(value) => .Ok(.Strip(freemix.types.InputId { value })), .Err(why) => .Err(why) }
+    }
+}
+
+priv fn keymap_desk_level(show: KeymapShow, fader: SurfaceFader) -> Result<KeymapDeskLevel, KeymapRefusal> {
+    let .Some(levels) = show.levels else { return .Err(.NoLevels) }
+    for row in levels { if row.fader == fader { return .Ok(row) } }
+    .Err(.NoFader)
+}
+
+/// The order for this action now, or why there is none.
+pub fn keymap_order(action: KeymapAction, show: KeymapShow) -> Result<KeymapOrder, KeymapRefusal> {
+    let input: u64 = 0
+    if keymap_action_input(action) is .Some(want) {
+        match keymap_find(show, want) { .Ok(id) => { input = id }, .Err(why) => return .Err(why) }
+    }
+    match action {
+        .Preview(_) => if input == show.preview { .Err(.OnPreview) } else { .Ok(.Preview(input)) }
+        .Cut => .Ok(.Cut)
+        .Auto(frames) => .Ok(.Auto(frames))
+        .Take(_) => if input == show.program { .Err(.OnProgram) } else { .Ok(.Take(input)) }
+        .Fade { frames, .. } => if input == show.program { .Err(.OnProgram) } else { .Ok(.Fade { frames, input }) }
+        .Black(frames) => .Ok(.Black { on: !show.black, frames })
+        .Overlay { channel, .. } => {
+            let on = show.overlays.any({ row => row.0 == channel && row.1 == input })
+            .Ok(if on { .OverlayOff(channel) } else { .Overlay { channel, input } })
+        }
+        .OverlayOff(channel) => if show.overlays.any({ row => row.0 == channel }) { .Ok(.OverlayOff(channel)) } else { .Err(.OverlayIsOff) }
+        .Level { level, fader } => {
+            let row = match keymap_find_fader(show, fader) { .Ok(row) => row, .Err(why) => return .Err(why) }
+            match level {
+                .Set(millidb) => .Ok(.Level { fader: row, millidb })
+                .Step(step) => {
+                    let now = match keymap_desk_level(show, row) { .Ok(now) => now, .Err(why) => return .Err(why) }
+                    let next = std.num.max(SURFACE_OFF_MILLIDB, std.num.min(SURFACE_TOP_MILLIDB, now.millidb + step))
+                    if next == now.millidb { .Err(.AtEnd) } else { .Ok(.Level { fader: row, millidb: next }) }
+                }
+            }
+        }
+        .Mute(fader) => {
+            let row = match keymap_find_fader(show, fader) { .Ok(row) => row, .Err(why) => return .Err(why) }
+            match keymap_desk_level(show, row) { .Ok(now) => .Ok(.Mute { fader: row, on: !now.muted }), .Err(why) => .Err(why) }
+        }
+        .Media { does, .. } => .Ok(.Media { does, input })
+        .Replay(what) => .Ok(.Replay(what))
+        .Shortcut(id) => .Ok(.Shortcut(id))
+    }
+}
+
+priv fn keymap_input_name(show: KeymapShow, id: u64) -> str {
+    for i in 0..show.inputs.len() { if show.inputs[i].0 == id { return "input ${i + 1} (${show.inputs[i].1})" } }
+    "input ${id}"
+}
+
+priv fn keymap_fader_name(show: KeymapShow, f: SurfaceFader) -> str {
+    match f { .Strip(id) => keymap_input_name(show, id.value), .Bus(id) => "bus ${id.value}", .Master => "the master", .Aux(n) => "aux ${n}" }
+}
+
+/// What the order would do, in words, for a test that sends nothing.
+pub fn keymap_order_text(o: KeymapOrder, show: KeymapShow) -> str {
+    match o {
+        .Preview(id) => "Preview ${keymap_input_name(show, id)}"
+        .Cut => "Cut to ${keymap_input_name(show, show.preview)}"
+        .Auto(n) => "Fade to ${keymap_input_name(show, show.preview)} in ${n} frames"
+        .Take(id) => "Cut to ${keymap_input_name(show, id)}"
+        .Fade { frames, input } => "Fade to ${keymap_input_name(show, input)} in ${frames} frames"
+        .Black { on, frames } => "${if on { "Fade to black" } else { "Come back from black" }} in ${frames} frames"
+        .Overlay { channel, input } => "Overlay ${channel} shows ${keymap_input_name(show, input)}"
+        .OverlayOff(channel) => "Overlay ${channel} off"
+        .Level { fader, millidb } => "Set ${keymap_fader_name(show, fader)} to ${keymap_db_text(millidb)} dB"
+        .Mute { fader, on } => "${if on { "Mute" } else { "Unmute" }} ${keymap_fader_name(show, fader)}"
+        .Media { does, input } => "${match does { .Play => "Play", .Pause => "Pause", .Restart => "Restart" }} ${keymap_input_name(show, input)}"
+        .Replay(.MarkIn) => "Replay mark in"
+        .Replay(.MarkOut) => "Replay mark out"
+        .Replay(.Last(n)) => "Replay of the last ${n} seconds"
+        .Replay(_) => "Replay event from the marks"
+        .Shortcut(id) => "Run shortcut ${id} of the show"
+    }
+}

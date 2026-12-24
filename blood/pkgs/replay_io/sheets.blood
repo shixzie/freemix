@@ -179,7 +179,7 @@ pub struct ReplaySheet {
 }
 
 /// The last text written to a path, so that nothing is written twice.
-priv struct SheetNote { path: str, text: str }
+priv struct SheetNote { path: str, sum: u32, bytes: u64 }
 
 priv fn session_label(r: freemix.replay.RecordingRef, at_ns: i64) -> str {
     let day = freemix.record.timecode_day(r.fps_num, r.fps_den)
@@ -215,33 +215,28 @@ priv fn event_recording(s: ReplayStore, e: freemix.replay.ReplayEvent, session: 
     out
 }
 
-/// The events one after another, each from its main angle.
-priv fn event_rows(s: ReplayStore, events: Vec<freemix.replay.ReplayEvent>, session: str) -> Vec<freemix.record.CutRow> {
-    let rows: Vec<freemix.record.CutRow> = []
-    let at: u64 = 0
-    for e in events {
-        let .Some(shown) = event_recording(s, e, session) else { continue }
-        let first = true
-        for r in s.state.recordings {
-            if r.input != shown.input || r.session != session || !r.range().overlaps(e.timeline) { continue }
-            let from = std.num.max<u64>(r.offset_at(e.timeline.start_ns), r.start)
-            let to = std.num.min<u64>(r.offset_at(e.timeline.end_ns), r.end)
-            // Frames that the file lacks are left out here; the manifest names them.
-            while from < to && r.frame_of(from).is_none() { from += 1 }
-            while to > from && r.frame_of(to - 1).is_none() { to -= 1 }
-            if from >= to { continue }
-            let a = r.frame_of(from) ?? 0
-            let count = (r.frame_of(to - 1) ?? a) + 1 - a
-            rows.push(freemix.record.CutRow {
-                reel: r.reel.clone(), source_in: file_label(r, a), source_out: file_label(r, a + count), record_in: at, record_out: at + count
-                clip: e.name.clone(), file: std.path.file_name(r.path) ?? "", notes: loose_notes(r, event_notes(s, e))
-                marker: if first { .Some((colour_word(e.graded().colour), "EVENT ${e.id.value} ${e.name}")) } else { .None }
-            })
-            first = false
-            at += count
-        }
+/// Adds an event to the list, shown from its main angle, `at` frames in.
+priv fn event_rows(s: ReplayStore, e: freemix.replay.ReplayEvent, session: str, mut at: u64, mut rows: Vec<freemix.record.CutRow>) {
+    let .Some(shown) = event_recording(s, e, session) else { return }
+    let first = true
+    for r in s.state.recordings {
+        if r.input != shown.input || r.session != session || !r.range().overlaps(e.timeline) { continue }
+        let from = std.num.max<u64>(r.offset_at(e.timeline.start_ns), r.start)
+        let to = std.num.min<u64>(r.offset_at(e.timeline.end_ns), r.end)
+        // Frames that the file lacks are left out here; the manifest names them.
+        while from < to && r.frame_of(from).is_none() { from += 1 }
+        while to > from && r.frame_of(to - 1).is_none() { to -= 1 }
+        if from >= to { continue }
+        let a = r.frame_of(from) ?? 0
+        let count = (r.frame_of(to - 1) ?? a) + 1 - a
+        rows.push(freemix.record.CutRow {
+            reel: r.reel.clone(), source_in: file_label(r, a), source_out: file_label(r, a + count), record_in: at, record_out: at + count
+            clip: e.name.clone(), file: std.path.file_name(r.path) ?? "", notes: loose_notes(r, event_notes(s, e))
+            marker: if first { .Some((colour_word(e.graded().colour), "EVENT ${e.id.value} ${e.name}")) } else { .None }
+        })
+        first = false
+        at += count
     }
-    rows
 }
 
 priv fn sheet_reels(s: ReplayStore, session: str) -> Vec<SheetReel> {
@@ -268,16 +263,41 @@ priv fn sheet_reels(s: ReplayStore, session: str) -> Vec<SheetReel> {
 
 /// Writes a sidecar if its text changed. True if it is there as it should be.
 priv fn write_sheet(mut s: ReplayStore, path: str, text: str) -> bool needs { std.sys.Fs } {
-    for n in s.sheets { if n.path == path && n.text == text { return true } }
+    let sum = std.hash.crc32c(std.bytes.of_str(text))
+    if (s.sheets.any { n => n.path == path && n.sum == sum && n.bytes == text.len() }) { return true }
     if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_err() { return false }
     s.sheets.retain { n => n.path != path }
-    s.sheets.push(SheetNote { path: path.clone(), text: text.clone() })
+    s.sheets.push(SheetNote { path: path.clone(), sum, bytes: text.len() })
     true
 }
 
-/// Brings the sidecars of every session that events refer to up to date. False if a disk refused one;
-/// the next call tries again. The replay store itself never depends on them.
-pub fn ReplayStore.write_sheets(mut s: ReplayStore) -> bool needs { std.sys.Fs } {
+/// Sidecars that are being written. One call handles few events, so that decks play on meanwhile.
+priv struct SheetWork {
+    /// The session and its directory.
+    sessions: Vec<(str, str)>
+    /// The last event that the first session has looked at.
+    after: u64 = 0
+    events: str = ""
+    rows: Vec<freemix.record.CutRow> = []
+    frames: u64 = 0
+    /// Finished lists of the first session.
+    lists: u64 = 0
+}
+
+/// Rows that one CMX list holds.
+priv const SHEET_ROWS: u64 = 999
+
+priv fn sheet_list_path(dir: str, session: str, list: u64) -> str {
+    if list == 0 { "${dir}/freemix-replay-${session}.edl" } else { "${dir}/freemix-replay-${session}-${list + 1}.edl" }
+}
+
+priv fn session_recording(s: ReplayStore, session: str) -> Option<freemix.replay.RecordingRef> {
+    let found: Option<freemix.replay.RecordingRef> = .None
+    for x in s.state.recordings { if x.session == session { found = .Some(x.clone()) } }
+    found
+}
+
+priv fn sheet_sessions(s: ReplayStore) -> Vec<(str, str)> {
     let sessions: Vec<(str, str)> = []
     for r in s.state.recordings {
         let plain = !r.session.is_empty()
@@ -288,25 +308,73 @@ pub fn ReplayStore.write_sheets(mut s: ReplayStore) -> bool needs { std.sys.Fs }
         for (id, _) in sessions { if id == r.session { known = true } }
         if plain && !known { sessions.push((r.session.clone(), std.path.parent(r.path) ?? "")) }
     }
-    let good = true
-    for (session, dir) in sessions {
-        let found: Option<freemix.replay.RecordingRef> = .None
-        for x in s.state.recordings { if x.session == session { found = .Some(x.clone()) } }
-        let .Some(r) = found else { continue }
-        let events: Vec<freemix.replay.ReplayEvent> = []
-        for e in s.state.events.events { if event_recording(s, e, session) is .Some(_) { events.push(e.clone()) } }
-        let sheet = ReplaySheet {
-            version: 1, session: session.clone(), fps_num: r.fps_num, fps_den: r.fps_den, events: events.map { e => sheet_event(s, e, r) }, reels: sheet_reels(s, session)
-        }
-        if !write_sheet(mut s, "${dir}/freemix-replay-${session}.json", "${std.json.encode<ReplaySheet>(sheet)}\n") { good = false }
-        let rows = event_rows(s, events, session)
-        let list: Option<str> = try freemix.record.cut_list("Events of ${session}", rows, r.fps_num, r.fps_den)
-        let path = "${dir}/freemix-replay-${session}.edl"
-        if list is .Some(text) { if !write_sheet(mut s, path, text) { good = false } } else {
-            // No event is left, so a list of old ones would be wrong.
-            s.sheets.retain { n => n.path != path }
-            let _ = try std.sys.Fs.remove(path)
-        }
+    sessions
+}
+
+/// Says that events, bins or reels changed, so that the sidecars have to follow.
+pub fn ReplayStore.want_sheets(mut s: ReplayStore) { s.sheets_due = true }
+
+/// Brings the sidecars of every session that events refer to up to date, going through at most `most` events
+/// in this call. True while there is more to do. A disk that refuses one is asked again after the next
+/// change. The replay store itself never depends on them.
+pub fn ReplayStore.write_sheets(mut s: ReplayStore, most: u64) -> bool needs { std.sys.Fs } {
+    let work = SheetWork { sessions: [] }
+    if s.sheet_work.take() is .Some(left) { work = move left } else {
+        if !s.sheets_due { return false }
+        s.sheets_due = false
+        work.sessions = sheet_sessions(s)
     }
-    good
+    let room = most
+    while !work.sessions.is_empty() {
+        let (session, dir) = work.sessions[0].clone()
+        let .Some(r) = session_recording(s, session) else {
+            let _ = work.sessions.try_remove(0)
+            work = SheetWork { sessions: work.sessions.clone() }
+            continue
+        }
+        let part = freemix.replay.EventDatabase.events_after(s.state.events, work.after, room)
+        for e in part {
+            work.after = e.id.value
+            if event_recording(s, e, session) is .None { continue }
+            if !work.events.is_empty() { work.events.push(",") }
+            work.events.push(std.json.encode<SheetEvent>(sheet_event(s, e, r)))
+            let rows: Vec<freemix.record.CutRow> = []
+            let at = work.frames
+            event_rows(s, e, session, mut at, mut rows)
+            if work.rows.len() + rows.len() > SHEET_ROWS {
+                write_sheet_list(mut s, mut work, r, sheet_list_path(dir, session, work.lists))
+                at = 0
+                rows = []
+                event_rows(s, e, session, mut at, mut rows)
+            }
+            work.frames = at
+            for row in rows { work.rows.push(row.clone()) }
+        }
+        room -= part.len()
+        if room == 0 {
+            s.sheet_work = .Some(move work)
+            return true
+        }
+        let head = "{\"version\":1,\"session\":${std.json.encode<str>(session)},\"fps_num\":${r.fps_num},\"fps_den\":${r.fps_den}"
+        let _ = write_sheet(mut s, "${dir}/freemix-replay-${session}.json", "${head},\"events\":[${work.events}],\"reels\":${std.json.encode<Vec<SheetReel>>(sheet_reels(s, session))}}\n")
+        write_sheet_list(mut s, mut work, r, sheet_list_path(dir, session, work.lists))
+        // Lists that a longer library had.
+        let more = work.lists
+        while (try std.sys.Fs.remove(sheet_list_path(dir, session, more))).is_ok() { more += 1 }
+        let _ = work.sessions.try_remove(0)
+        work = SheetWork { sessions: work.sessions.clone() }
+    }
+    s.sheets_due
+}
+
+/// Writes the rows so far as one list and begins the next. Without rows there is no list, since one of old events would be wrong.
+priv fn write_sheet_list(mut s: ReplayStore, mut work: SheetWork, r: freemix.replay.RecordingRef, path: str) needs { std.sys.Fs } {
+    let title = if work.lists == 0 { "Events of ${r.session}" } else { "Events of ${r.session}, list ${work.lists + 1}" }
+    let list: Option<str> = try freemix.record.cut_list(title, work.rows, r.fps_num, r.fps_den)
+    if list is .Some(text) {
+        let _ = write_sheet(mut s, path, text)
+        work.lists += 1
+    } else { s.sheets.retain { n => n.path != path } }
+    work.rows = []
+    work.frames = 0
 }

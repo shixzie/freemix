@@ -113,3 +113,20 @@ test "title cache: equal pictures have one name in every cache, and different on
     }
     assert names[0] == names[1] && names[0] != names[2]
 }
+
+test "title cache: a design that changes under the same revision is drawn again" {
+    let cache = TitleRenderCache.new()
+    let scene = ts_scene("box")?
+    for _ in 0..3 { let _ = render_title_cached(mut cache, scene, 0, .Hold, 64, 32)? }
+    assert cache.renders == 1
+    let faint = scene.clone()
+    faint.elements[0].opacity = 90
+    let red = scene.clone()
+    red.background = freemix.titles.Color.rgb(200, 0, 0)
+    for other in [faint, red] {
+        let (picture, hit) = render_title_cached(mut cache, other, 40, .Hold, 64, 32)?
+        assert !hit && other.revision() == scene.revision() && picture == render_title_overlay_frame(other, 40, .Hold, 64, 32)?
+    }
+    // The first design again: its picture is still there.
+    assert render_title_cached(mut cache, scene, 80, .Hold, 64, 32)?.1
+}

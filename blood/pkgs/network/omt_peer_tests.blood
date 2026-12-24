@@ -2,7 +2,7 @@ namespace freemix.network
 
 // Every connection here is a pair of byte vectors. Nothing opens a socket.
 
-priv struct SimEnd { id: u64, other: u64, rx: Vec<u8> = [], open: bool = true, polls: u64 = 0 }
+priv struct SimEnd { id: u64, other: u64, rx: Vec<u8> = [], open: bool = true, reset: bool = false, polls: u64 = 0 }
 priv struct SimDoor { id: u64, port: u16, waiting: Vec<OmtArrival> = [] }
 
 priv struct SimNet {
@@ -43,6 +43,7 @@ priv shareable service SimWire {
     fn from(ip: Option<std.sys.IpAddr>)
     fn down(on: bool)
     fn cut()
+    fn reset(id: u64)
     fn dials() -> u64
     fn open_ends() -> u64
     fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError }
@@ -61,6 +62,7 @@ priv layer SimWire.Memory: SimWire {
     fn from(ip: Option<std.sys.IpAddr>) { net.with { mut s => s.from = ip } }
     fn down(on: bool) { net.with { mut s => s.down = on } }
     fn cut() { net.with { mut s => for e in mut s.ends { e.open = false } } }
+    fn reset(id: u64) { net.with { mut s => for e in mut s.ends { if e.other == id { e.reset = true } } } }
     fn dials() -> u64 { net.with { s => s.dials } }
     fn open_ends() -> u64 { net.with { s => s.ends.len() } }
 
@@ -122,6 +124,7 @@ priv layer SimWire.Memory: SimWire {
     fn recv(id: u64, max: u64) -> OmtLinkRead fails { OmtLinkError } {
         net.with_try { mut s =>
             let i = sim_end(s, id)?
+            if s.ends[i].reset { fail OmtLinkError.Failed }
             let n = std.num.min<u64>(std.num.min<u64>(max, s.chunk), s.ends[i].rx.len())
             if n == 0 { return if s.ends[i].open { .Idle } else { .Closed } }
             let bytes = s.ends[i].rx[0..n].to_vec()
@@ -368,6 +371,22 @@ test "omt peer: a slow receiver loses pictures while memory and others stay unha
         let _ = o.publish_video(sim_picture(32, 32, 100))?
         let _ = sim_run(mut o, mut fast, now, 510)
         assert o.status().peers == 1 && o.status().fault == .Some(.Stalled) && o.status().held_bytes == 0
+    } }
+}
+
+test "omt peer: a receiver that leaves with a reset is no fault of the output" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let o = OmtOutlet.new(sim_outlet(6_405))?
+        let _ = o.open()?
+        let id = sim_raw(6_405)?
+        sim_say(id, OMT_TALLY_PROGRAM)?
+        o.pump(0)
+        o.pump(1)
+        assert o.status().peers == 1
+        SimWire.reset(id)
+        o.pump(2)
+        assert o.status().peers == 0 && o.status().fault is .None
+        assert o.status().tally == OmtTally { preview: false, program: false }
     } }
 }
 

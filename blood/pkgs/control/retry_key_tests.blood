@@ -542,11 +542,12 @@ test "retry key: an uncertain journal write fences the authority and keeps its k
         assert rk_send(mut core, "one", bad)? is .Rejected { .. }
         assert core.journal_sequence == 0 && freemix.persistence.scan_journal(root)?.receipts.is_empty()
         // The record reaches the disk, but the answer does not come back.
-        provide { LoseAppendAnswer } { assert (try rk_send(mut core, "two", good)).is_err() }
+        provide { LoseAppendAnswer } { assert (try rk_send(mut core, "two", good)) is .Err(.OutcomeUnknown { .. }) }
         assert core.append_uncertain() && core.revision() == 0 && rk_kept(core, good).is_none()
         // Neither the same command nor another one may be written now.
-        for _ in 0..2 { assert (try rk_send(mut core, "three", good)).is_err() }
-        assert (try control_submit_at(mut core, pc_caller(.Admin), pc_cmd("cut", "cut", .Cut), 5)).is_err()
+        for _ in 0..2 { assert (try rk_send(mut core, "three", good)) is .Err(.OutcomeUnknown { .. }) }
+        // This one was never tried, so its refusal is definite.
+        assert (try control_submit_at(mut core, pc_caller(.Admin), pc_cmd("cut", "cut", .Cut), 5)) is .Err(.Unavailable { .. })
         assert rk_send(mut core, "four", bad)? is .Rejected { .. }
         assert core.append_uncertain() && core.revision() == 0 && freemix.persistence.scan_journal(root)?.receipts.len() == 1
         let back = recover_control_core(config, root)?

@@ -335,14 +335,14 @@ priv fn port_black(c: freemix.io.BridgeConfig, p: freemix.model.Project, tick: u
 }
 
 priv fn port_picture(source: DevicePortSource, mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
-    p: freemix.model.Project, frames: [freemix.render.SourceFrame], c: freemix.io.BridgeConfig)
+    p: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>, c: freemix.io.BridgeConfig)
     -> PortPicture needs { PictureRenderer, KeyFillPictures } fails { freemix.live_video.VideoError } {
     match source {
         .Program => PortPicture {
-            fill: PictureRenderer.draw(mut cache, show, p, frames, .Program, c.mode.width, c.mode.height)?,
+            fill: PictureRenderer.draw(mut cache, show, p, mut frames, .Program, c.mode.width, c.mode.height)?,
         },
         .Output(n) => PortPicture {
-            fill: PictureRenderer.output(mut cache, show, p, frames, freemix.types.OutputId { value: n }, c.mode.width, c.mode.height)?,
+            fill: PictureRenderer.output(mut cache, show, p, mut frames, freemix.types.OutputId { value: n }, c.mode.width, c.mode.height)?,
         },
         .Graphic(n) => {
             let look = freemix.live_video.KeyFillLook { color: if c.alpha == .Premultiplied { .Premultiplied } else { .Straight } }
@@ -354,7 +354,7 @@ priv fn port_picture(source: DevicePortSource, mut cache: freemix.live_video.Cac
 
 /// Always answers with a picture, so no device holds an old one.
 priv fn port_draw(mut port: DeviceOutputPort, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
-    p: freemix.model.Project, frames: [freemix.render.SourceFrame], c: freemix.io.BridgeConfig)
+    p: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>, c: freemix.io.BridgeConfig)
     -> PortPicture needs { PictureRenderer, KeyFillPictures } {
     if port.gone {
         port.fault = .Some("graphic_ended")
@@ -362,7 +362,7 @@ priv fn port_draw(mut port: DeviceOutputPort, mut video: freemix.live_video.Cach
     }
     let rasters = port.rasters.take() ?? freemix.live_video.Cache.new()
     video.swap_rasters(mut rasters)
-    let drawn = try port_picture(port.source, mut video, show, p, frames, c)
+    let drawn = try port_picture(port.source, mut video, show, p, mut frames, c)
     video.swap_rasters(mut rasters)
     port.rasters = .Some(move rasters)
     match drawn {
@@ -461,16 +461,16 @@ priv fn offer_shared_ports(mut desk: DevicePorts, route: PictureRoute,
 /// Outputs with the same source and form share one drawing. Call it after the
 /// mixer has rendered this tick; a repeated tick sends nothing.
 priv fn render_device_ports(mut desk: DevicePorts, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
-    p: freemix.model.Project, frames: [freemix.render.SourceFrame], mixer: Option<freemix.live_audio.LiveAudio>, now_ms: u64)
+    p: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>, mixer: Option<freemix.live_audio.LiveAudio>, now_ms: u64)
     needs { PictureRenderer, KeyFillPictures } {
     if !begin_port_tick(mut desk, show) { return }
     let sent: Vec<bool> = Vec.filled(desk.outputs.len(), false)
-    draw_device_ports(mut desk, mut video, show, p, frames, mixer, mut sent, now_ms)
+    draw_device_ports(mut desk, mut video, show, p, mut frames, mixer, mut sent, now_ms)
 }
 
 /// The drawings for outputs not yet marked in `sent`.
 priv fn draw_device_ports(mut desk: DevicePorts, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
-    p: freemix.model.Project, frames: [freemix.render.SourceFrame], mixer: Option<freemix.live_audio.LiveAudio>,
+    p: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>, mixer: Option<freemix.live_audio.LiveAudio>,
     mut sent: Vec<bool>, now_ms: u64) needs { PictureRenderer, KeyFillPictures } {
     let tick = show.current_frame
     let count = desk.outputs.len()
@@ -480,7 +480,7 @@ priv fn draw_device_ports(mut desk: DevicePorts, mut video: freemix.live_video.C
         if desk.bridge.lanes[k].stage != .Running { continue }
         let c = desk.bridge.lanes[k].config
         let source = desk.outputs[i].source
-        let picture = port_draw(mut desk.outputs[i], mut video, show, p, frames, c)
+        let picture = port_draw(mut desk.outputs[i], mut video, show, p, mut frames, c)
         let fault = desk.outputs[i].fault.clone()
         let master = port_sound(mixer, source)
         for j in i..count {

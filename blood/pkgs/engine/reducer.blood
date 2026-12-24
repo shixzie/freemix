@@ -117,7 +117,7 @@ pub fn reduce_command(
         } else if queue is .Some((channel, before)) {
             record_overlay_queue(mut show, channel, before.clone())
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
-            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .SetAudioPatch { .. } |
+            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } |
             .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
@@ -399,6 +399,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.mic_automix = source.mic_automix.clone()
     target.intercom = source.intercom.clone()
     target.intercom_keys = []
+    target.monitor.cues.clear()
     target.audio_patch = source.audio_patch.clone()
     target.scenes = source.scenes.clone()
     target.scene_flatten = source.scene_flatten.clone()
@@ -419,6 +420,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.replay = source.replay.clone()
     target.replay_settings = source.replay_settings.clone()
     target.clocks = source.clocks.clone()
+    target.house = source.house.clone()
     target.recording_desired = source.recording_desired.clone()
     target.deferred_streams = source.deferred_streams.clone()
     target.output_retries = source.output_retries.clone()
@@ -838,6 +840,9 @@ fn apply_command_body(
             }
             if production_clock_uses_input(show, input) {
                 return .Err(reject_conflict("input", "clock_reference", "input is used by a media remaining clock"))
+            }
+            if house_timecode_uses_input(show, input) {
+                return .Err(reject_conflict("input", "timecode_reference", "input is the show's timecode source"))
             }
             for entry in show.playlist.entries {
                 if entry.input == input {
@@ -1447,6 +1452,10 @@ fn apply_command_body(
         }
         .SetAudioPatch { patch } => {
             apply_audio_patch(mut show, patch, mut events)?
+            .Ok(.None)
+        }
+        .Monitor { edit } => {
+            apply_monitor(mut show, edit, mut events)?
             .Ok(.None)
         }
         .Intercom { edit } => {

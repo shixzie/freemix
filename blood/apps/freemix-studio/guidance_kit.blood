@@ -280,6 +280,7 @@ priv fn guide_native_reason(b: Board, p: NativePanes, n: NativeState, view: free
     if guide_author_reason(n.author, page, c) is .Some(why) { return why }
     if !view.online { return "Waiting for the daemon." }
     match page {
+        .ConsoleKeys => guide_keys_reason(n.console, keys_data(n.console, view, n.feed, b.roster.loaded), c.tag),
         .Shortcuts => guide_keymap_reason(native_keys(view, n.feed, b.roster.loaded), p.keymap.form, p.keymap.menus, c.tag),
         .Designer => guide_designer_field(n, view, c),
         .Titles => guide_title_reason(n.titles, native_title_data(view, n.feed), c.tag),

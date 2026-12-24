@@ -1,0 +1,123 @@
+namespace freemixd_main
+
+// Commands whose contents the foreground would read under the core's lock: title edits, playlists and
+// WebAssembly modules. The line that brought one waits here until a child has read the same contents.
+
+/// Lines that may wait, over all sessions. A further one is refused at once and may be sent again.
+priv const VET_HELD: u64 = 8
+
+pub struct VetJob {
+    session: u64
+    line: str
+    about: str
+    kind: VetKind
+    bytes: Vec<u8>
+}
+
+pub struct VetDone {
+    session: u64
+    line: str
+    about: str
+    fault: Option<VetFault>
+}
+
+/// One foreground producer, and workers that take a job at a time.
+pub shareable service VetDesk default VetDesk.Off {
+    /// False when it is full.
+    fn offer(move job: VetJob) -> bool
+    /// Blocks. None once closed.
+    fn next() -> Option<VetJob>
+    fn finish(move done: VetDone)
+    fn take() -> Option<VetDone>
+    fn close()
+}
+
+pub layer VetDesk.Off: VetDesk {
+    fn offer(move job: VetJob) -> bool { false }
+    fn next() -> Option<VetJob> { .None }
+    fn finish(move done: VetDone) {}
+    fn take() -> Option<VetDone> { .None }
+    fn close() {}
+}
+
+priv fn vet_held() -> std.sync.Mutex<u64> { std.sync.Mutex.new(0) }
+priv fn vet_jobs() -> std.sync.Channel<VetJob> { std.sync.Channel.new<VetJob>(VET_HELD) }
+priv fn vet_done() -> std.sync.Channel<VetDone> { std.sync.Channel.new<VetDone>(VET_HELD) }
+priv fn release_vet_jobs(move ch: std.sync.Channel<VetJob>) { std.sync.Channel.release(move ch) }
+priv fn release_vet_done(move ch: std.sync.Channel<VetDone>) { std.sync.Channel.release(move ch) }
+
+pub layer VetDesk.Live: VetDesk {
+    /// Lines between `offer` and `take`, so an answer always has room.
+    let held: std.sync.Mutex<u64> = vet_held()
+    let jobs: std.sync.Channel<VetJob> = vet_jobs()
+    let done: std.sync.Channel<VetDone> = vet_done()
+    defer release_vet_jobs(move jobs)
+    defer release_vet_done(move done)
+
+    fn offer(move job: VetJob) -> bool {
+        let free = held.with { mut n =>
+            if n >= VET_HELD { false } else {
+                n += 1
+                true
+            }
+        }
+        if !free { return false }
+        if jobs.try_send(move job).is_ok() { return true }
+        held.with { mut n => { n -= 1 } }
+        false
+    }
+    fn next() -> Option<VetJob> { (try jobs.recv()).ok() }
+    fn finish(move item: VetDone) { let _ = done.try_send(move item) }
+    fn take() -> Option<VetDone> {
+        let .Some(item) = done.try_recv().ok() else { return .None }
+        held.with { mut n => { n -= 1 } }
+        .Some(move item)
+    }
+    fn close() {
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(done)
+    }
+}
+
+/// Runs until `VetDesk.close`.
+priv fn vet_worker() needs { VetDesk, Vetting } {
+    while VetDesk.next() is .Some(job) {
+        let fault = Vetting.check(job.kind, job.bytes.view_of())
+        VetDesk.finish(VetDone { session: job.session, line: job.line.clone(), about: job.about.clone(), fault })
+    }
+}
+
+/// Whether the line could hold such a command, without decoding it.
+priv fn vet_worth_a_look(line: str) -> bool {
+    for name in ["\"TitleDesign\"", "\"ListEdit\"", "\"ScriptDeskRequest\""] { if std.text.contains(line, name) { return true } }
+    // A name can also be spelled with escapes.
+    std.text.contains(line, "\\u")
+}
+
+priv layer VetLines: freemix.server.LineGate needs { VetDesk, DaemonMaintenance } {
+    fn hold(session: freemix.server.SessionInfo, line: str, now_ms: u64) -> bool {
+        if !vet_worth_a_look(line) { return false }
+        let .Some(caller) = session.caller else { return false }
+        let message = freemix.protocol.decode_client_line(line) catch { _ => return false }
+        let .Some(trial) = DaemonMaintenance.input_trial(caller, message) else { return false }
+        let about = trial.about.clone()
+        let (kind, bytes): (VetKind, Vec<u8>) = match trial.input {
+            .TitleEdit { text } => (.Edit, std.bytes.of_str(text).view_of().to_vec()),
+            .Playlist { text } => (.Playlist, std.bytes.of_str(text).view_of().to_vec()),
+            .Module { bytes } => (.Module, bytes.clone()),
+        }
+        if VetDesk.offer(VetJob { session: session.id, line: line.clone(), about: about.clone(), kind, bytes }) { return true }
+        DaemonMaintenance.offer_input_fault(.Some(vet_input_fault(about, .Busy)))
+        false
+    }
+    fn released() -> Option<freemix.server.HeldLine> {
+        let .Some(done) = VetDesk.take() else { return .None }
+        if done.fault is .Some(fault) { DaemonMaintenance.offer_input_fault(.Some(vet_input_fault(done.about, fault))) }
+        .Some(freemix.server.HeldLine { session: done.session, line: done.line.clone() })
+    }
+    fn submitted() { DaemonMaintenance.offer_input_fault(.None) }
+}
+
+priv fn vet_input_fault(about: str, fault: VetFault) -> freemix.control.InputFault {
+    freemix.control.InputFault { about: about.clone(), code: fault.code(), message: fault.message(), retryable: fault.passes_later() }
+}

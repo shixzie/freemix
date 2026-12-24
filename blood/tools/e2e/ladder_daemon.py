@@ -68,8 +68,11 @@ for row in project["inputs"]:
         row["kind"]["Simulated"]["audio"] = {"Sine": {"frequency_hz": 997}}
 # Program shows a hard picture: every pixel moves and carries noise. It arrives over SRT.
 busy = "srt://127.0.0.1:%d" % free_port()
-subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=12,noise=alls=24:allf=t", "-f", "lavfi", "-i", "sine=997:r=48000:d=12",
-                "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "25M", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac", WORK + "/busy.ts"], check=True)
+subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=12,noise=alls=12:allf=t", "-f", "lavfi", "-i", "sine=997:r=48000:d=12",
+                "-c:v", "libx264", "-preset", "veryfast", "-b:v", "16M", "-maxrate", "16M", "-bufsize", "8M", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac", WORK + "/busy.ts"], check=True)
+heard = subprocess.run(["ffprobe", "-v", "error", "-probesize", "2000000", "-show_entries", "stream=channels", "-of", "csv=p=0", WORK + "/busy.ts"], capture_output=True, text=True)
+if "1" not in heard.stdout.split() and "2" not in heard.stdout.split():
+    sys.exit("FAILED: the test picture's file has no sound near its start: %s %s" % (heard.stdout, heard.stderr[:300]))
 first = project["inputs"][0]
 first["kind"] = {"NetworkStream": {"config": {"url": busy, "mode": "Listener", "reconnect_attempts": 200, "jitter_ms": 200}}}
 number = first["id"]["value"] if isinstance(first["id"], dict) else first["id"]
@@ -123,8 +126,15 @@ try:
         urllib.request.urlopen(q, timeout=5).read()
     except urllib.error.HTTPError as e:
         sys.exit("FAILED: start: %d %s" % (e.code, e.read()[:300]))
-    source = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-re", "-stream_loop", "-1", "-i", WORK + "/busy.ts", "-c", "copy", "-f", "mpegts", busy + "?mode=caller&transtype=live"])
-    wait("picture", 20, lambda: media(port)["srt"]["inputs"][0]["state"] == "connected")
+    # It calls again until it is let in, as an encoder in the field does.
+    source = subprocess.Popen(["sh", "-c", "trap 'kill $p; exit' TERM; while :; do ffmpeg -nostdin -v error -re -stream_loop -1 -i \"$1\" -c copy -f mpegts \"$2\" & p=$!; wait $p; sleep 0.3; done",
+                               "sender", WORK + "/busy.ts", busy + "?mode=caller&transtype=live"], stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        if media(port)["srt"]["inputs"][0]["state"] == "connected":
+            break
+        time.sleep(0.2)
+    else:
+        sys.exit("FAILED: no picture: %s" % media(port)["srt"]["inputs"][0])
     wait("ladder on air", 30, lambda: ladder()["state"] == "live")
 
     before, began = encoders(), time.time()
@@ -227,11 +237,15 @@ try:
     files = sum(len(f) for _, _, f in os.walk(WORK + "/out/web"))
     check(files <= 4 * 10 + 1, "%d files on disk" % files)
     rec = next(d for d in media(port)["destinations"] if d["kind"] == "recorder" and d["desired"])
+    feed = media(port)["srt"]["inputs"][0]
+    print("  the SRT source: %d pictures, %d connections, %d ticks dropped, %d late" % (feed["pictures"], feed["generation"], feed["dropped"], feed["underruns"]))
+    check(feed["generation"] == 1, "the SRT source had to connect %d times" % feed["generation"])
     print("  %d files on disk; recorder took %d frames, dropped %d, repeated %d" % (files, rec["accepted"], rec["dropped"], rec.get("repeated", 0)))
     check(rec["dropped"] == 0 and rec["state"] == "recording", "the recording: %s" % rec["state"])
 finally:
     if source:
-        source.kill()
+        source.terminate()
+        source.wait()
     daemon.send_signal(signal.SIGTERM)
     try:
         code = daemon.wait(60)

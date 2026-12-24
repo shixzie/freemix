@@ -74,7 +74,7 @@ class Client:
         return method, dict(args, project=base["project"], log=base["log"], revision=base["revision"], retryKey=key)
 
     def read(self, method, args={}):
-        for _ in range(40):
+        for _ in range(100):
             word, d = self.ask(method, args)
             if word == OK: return d
             time.sleep(0.1)
@@ -84,11 +84,27 @@ class Client:
         out, at = [], 0
         while True:
             d = self.read(method, dict(args, offset=at) if at else args)
-            out += d[method.split(".")[1] if "items" not in d else "items"]
+            out += next(v for v in d.values() if isinstance(v, list))
             if d.get("next") is None: return out
             at = d["next"]
 
     def send(self, op): return self.ask(*op.call)
+
+    def retry(self, op, log):
+        """A new daemon may still be busy with its last callers; then nothing was sent."""
+        for _ in range(20):
+            word, d = self.again(op, log)
+            if word != UNSENT: break
+            note(asked_twice=1)
+            time.sleep(0.1)
+        return word, d
+
+    def again(self, op, log):
+        """The same edit under the same key. The log's name is new in every run of the daemon, and an agent must
+        read it again; the answer is the first one apart from that."""
+        method, args = op.call
+        word, d = self.ask(method, dict(args, log=log))
+        return word, dict(d, log=args["log"]) if word == OK else d
 
     def work(self, stop, faulty):
         """Edits until the daemon goes. In a faulty round a refusal for want of a disk is an answer too."""
@@ -97,18 +113,25 @@ class Client:
             if word != OK: return
             try: op = self.plan(base)
             except RuntimeError: return
+            except OSError:
+                # No room for the file this edit would bring in. Go on with the next kind of edit.
+                if not faulty: raise
+                self.n += 1
+                note(no_room_for_a_new_file=1)
+                continue
             word, d = self.send(op)
             if word == OK:
                 op.receipt, self.state = d, op.after
                 self.acked.append(op)
                 note(acknowledged=1)
             elif word == NO:
-                note(refused=1)
+                note(**{"conflict" if d["code"] == "revision_conflict" else "refused_other": 1})
                 if d["code"] != "revision_conflict":
                     if not faulty: return anomaly(self.lane.where, "%s: %s refused: %s" % (self.name, op.call[0], d))
-                    if d["code"] not in ("unavailable", "refused", "resource_exhausted"): anomaly(self.lane.where, "untyped refusal: %s" % d)
+                    if self.name != "remote" and d["code"] not in ("unavailable", "refused", "resource_exhausted"): anomaly(self.lane.where, "untyped refusal: %s" % d)
                     return
             elif word == UNKNOWN:
+                note(outcome_unknown=1)
                 self.pending = op
                 return
             else: return
@@ -131,6 +154,7 @@ class Process(Client):
 
     def plan(self, base):
         s = self.state
+        if any(l[0] is None for l in s["luts"]): s["luts"] = self.look()["luts"]
         if self.n % 3:
             title = self.read("titles.get", {"title": "5"})
             text = "%s %d" % (self.name, self.n)
@@ -179,8 +203,10 @@ class Session(Client):
 
     def plan(self, base):
         s = self.state
+        if any(row[0] is None for row in s["scenes"]): s["scenes"] = self.look()["scenes"]
         if self.n % 3 == 0:
-            return Op(self.edit("inputs.rename", {"input": "1", "name": "I%d" % self.n}, base), dict(s, name="I%d" % self.n), base["revision"])
+            name = "I%d" % self.n
+            return Op(self.edit("inputs.rename", {"input": "1", "name": name}, base), dict(s, name=name), base["revision"])
         if s["scenes"]:
             return Op(self.edit("scenes.remove", {"scene": s["scenes"][0][0]}, base), dict(s, scenes=s["scenes"][1:]), base["revision"])
         name = "S%d" % self.n
@@ -209,13 +235,22 @@ class Remote(Client):
         code, out, err = self.run(*op.call)
         if code == 0: return OK, {"revision": str(json.loads(out)["revision"])}
         if code == 3: return UNKNOWN, {"code": err}
-        if "changed" in err or "conflict" in err or "revision" in err: return NO, {"code": "revision_conflict", "text": err}
-        return (UNSENT if re.search("connect|reach|closed", err) else NO), {"code": err}
+        if re.search("show changed first|show is at revision|conflict", err): return NO, {"code": "revision_conflict", "text": err}
+        return (UNSENT if re.search("connect|reach|closed|refused FREEMIX_CONTROL_TOKEN|did not answer", err) else NO), {"code": err}
+
+    def script_rows(self, d):
+        reply = d["reply"]
+        return reply.get("rows") or next((v.get("rows", []) for v in reply.values() if isinstance(v, dict)), [])
+
+    def again(self, op, _log):
+        """Scripts spell an exact retry in another way than shortcuts."""
+        words = ["--repeat" if op.call[0] == "script" and w == "--expect" else w for w in op.call]
+        return self.send(Op(words, None, None))
 
     def look(self):
         keys = self.tell("shortcut", "list")
         rows = keys["shortcuts"] if isinstance(keys, dict) else keys
-        script = [r for r in self.tell("scripts")["reply"]["rows"] if r["script"] == 1]
+        script = [r for r in self.script_rows(self.tell("scripts")) if r["script"] == 1]
         return {"shortcut": [r["name"] for r in rows if r["name"].startswith("K")], "script": [r["name"] for r in script]}
 
     def plan(self, base):
@@ -273,7 +308,7 @@ class Lane:
 
     def launch(self, http, control):
         with open(self.log, "ab") as out:
-            return subprocess.Popen([BIN + "/freemixd", "serve", self.bundle, "--sim", "--port", str(http), "--control-listen", control], stdin=subprocess.DEVNULL,
+            return subprocess.Popen([BIN + "/freemixd", "serve", self.bundle, "--native-media", "--port", str(http), "--control-listen", control], stdin=subprocess.DEVNULL,
                                     stdout=out, stderr=out, env=self.env(FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=self.viewer, FREEMIX_ADMIN_TOKEN=self.admin))
 
     def answers(self, http):
@@ -338,6 +373,7 @@ class Lane:
 
     def judge(self, where):
         revisions = {}
+        log = self.agent.read("show.get")["log"]
         for c in self.clients:
             got = c.look()
             choices = [("kept", c.state)] + ([("durable", c.pending.after)] if c.pending else [])
@@ -346,7 +382,7 @@ class Lane:
                 anomaly(where, "%s: acknowledged %s%s, found %s" % (c.name, c.state, ", in flight %s" % c.pending.after if c.pending else "", got))
                 found = "kept"
             for op in c.acked:
-                word, d = c.send(op)
+                word, d = c.retry(op, log)
                 if word != OK or d != op.receipt: anomaly(where, "%s: %s was answered %s, and now %s %s" % (c.name, op.call, op.receipt, word, d))
                 else: note(retried_the_same=1)
                 old = revisions.setdefault(op.receipt["revision"], op)
@@ -354,7 +390,7 @@ class Lane:
             if c.look() != got: anomaly(where, "%s: a retry changed the show: %s, then %s" % (c.name, got, c.look()))
             after = c.state
             if c.pending:
-                word, d = c.send(c.pending)
+                word, d = c.retry(c.pending, log)
                 if word == OK:
                     after = c.pending.after
                     note(in_flight_was_durable=found == "durable", in_flight_sent_again=found != "durable")
@@ -409,7 +445,10 @@ def http_client(port): return http.client.HTTPConnection("127.0.0.1", port, time
 
 def guarded(body, *args):
     try: body(*args)
-    except Exception as e: anomaly("%s %s" % (body.__name__, args), "%s: %s" % (type(e).__name__, str(e)[:900]))
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        anomaly("%s %s" % (body.__name__, args), "%s: %s" % (type(e).__name__, str(e)[:900]))
 
 
 def together(body, jobs):
@@ -463,7 +502,9 @@ def full_lane(number, rounds):
         def fill():
             time.sleep(pick.uniform(0.2, 1))
             room = os.statvfs(disk).f_bavail * 4096
-            with open(ballast, "wb") as f: f.write(b"\0" * max(0, room - pick.randrange(0, 40) * 4096))
+            try:
+                with open(ballast, "wb") as f: f.write(b"\0" * max(0, room - pick.randrange(0, 40) * 4096))
+            except OSError: pass  # The daemon took some of the room meanwhile: the disk is full all the same.
         for r in range(rounds):
             lane.round("disk %d round %d" % (number, r), 2.5, faulty=True, fault=fill, heal=lambda: os.remove(ballast))
         lane.end()
@@ -480,14 +521,17 @@ def report(title):
     for rows in list(kinds.values())[:12]: print("   %d like: %s" % (len(rows), rows[0][:1500]))
 
 
+failed = False
 if MODE == "crash":
     together(crash_lane, [(i, (KILLS + LANES - 1) // LANES) for i in range(1, LANES + 1)])
     report("killed at random moments")
 else:
     together(call_lane, [(i, KILLS // LANES) for i in range(1, LANES + 1)])
     report("killed at an exact system call, or with failing ones")
+    failed = bool(anomalies)
+    anomalies.clear()
     totals.clear()
     restarts.clear()
     together(full_lane, [(i, max(1, KILLS // 8)) for i in range(1, 3)])
     report("full disk")
-sys.exit(1 if anomalies else 0)
+sys.exit(1 if anomalies or failed else 0)

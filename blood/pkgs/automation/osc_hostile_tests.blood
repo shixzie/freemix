@@ -1,0 +1,161 @@
+namespace freemix.automation
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+test "hostile: 40000 damaged OSC packets are read or refused, and what is read can be matched and applied" {
+    let m = HzMeter { state: 0x5eed_0401 }
+    let args: Vec<OscArg> = [OscArg.Int(-2), OscArg.Float(0.5), OscArg.String("hi"), OscArg.Blob([1, 2, 3, 4, 5]), OscArg.True, OscArg.Nil]
+    let one = encode_osc_packet(OscPacket.Message(OscMessage.new("/fader/1", args)), osc_limits())?
+    let bundle: Vec<u8> = b"#bundle\0\0\0\0\0\0\0\0\x01"
+    bundle.push_bytes([0u8, 0, 0, one.len().to_u8()])
+    bundle.push_bytes(one.view_of())
+    let nested: Vec<u8> = b"#bundle\0\0\0\0\0\0\0\0\x01"
+    nested.push_bytes([0u8, 0, 0, bundle.len().to_u8()])
+    nested.push_bytes(bundle.view_of())
+    assert decode_osc_packet(nested, osc_limits())? is .Bundle { .. }
+    let samples: [Vec<u8>; 3] = [one, bundle, nested]
+    for round in 0..40_000u64 {
+        let bytes = hz_bend(mut m, samples[round % 3].view_of())
+        hz_begin(mut m)
+        let ok = false
+        if (try decode_osc_packet(bytes, osc_limits())) is .Ok(packet) {
+            ok = true
+            if packet is .Message(message) { let _ = try osc_address_matches(message.address, "/fader/1") }
+            let _ = try osc_control_events(packet)
+        }
+        hz_end(mut m, ok, 512 * 1024)
+    }
+    hz_done(m, 2_000, 40_000)
+}
+
+test "hostile: 20000 OSC patterns and packets of nothing but bundles stay cheap" {
+    let m = HzMeter { state: 0x5eed_0402 }
+    let words: [str] = ["", "*", "**********", "?", "[", "]", "{", "}", ",", "!", "-", "é", "/", "//", "[a-", "{a,b", "[!z-a]"]
+    for _ in 0..20_000 {
+        let pattern = hz_text(mut m, "/mix/{1,2}/fader*/[a-c0-9]?/le*v*l", words)
+        hz_begin(mut m)
+        let ok = (try osc_address_matches(pattern, "/mix/1/fader12/b7/level")).is_ok()
+        hz_end(mut m, ok, 256 * 1024)
+    }
+    let stars: str = "/"
+    let long: str = "/"
+    for _ in 0..200 { stars.push("*a"); long.push("aa") }
+    hz_begin(mut m)
+    let _ = try osc_address_matches(stars, "${long}b")
+    hz_end(mut m, false, 4 * 1024 * 1024)
+    hz_done(m, 1_000, 20_001)
+}
+
+test "hostile: 20000 damaged MIDI streams give messages or typed errors" {
+    let m = HzMeter { state: 0x5eed_0403 }
+    let whole: [u8] = [0x90, 60, 100, 61, 0, 0xf8, 0xb0, 7, 127, 0xf0, 0x7e, 1, 2, 3, 0xf7, 0xe0, 0, 64, 0xc1, 5, 0xf2, 1, 2]
+    for _ in 0..20_000 {
+        let bytes = hz_bend(mut m, whole)
+        let parser = MidiParser.new(.Capture { max_bytes: 64 })?
+        hz_begin(mut m)
+        let good = true
+        for r in parser.feed(bytes.view_of()) { if r.is_err() { good = false } }
+        hz_end(mut m, good, 256 * 1024)
+    }
+}

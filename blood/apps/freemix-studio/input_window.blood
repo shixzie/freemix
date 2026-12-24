@@ -110,7 +110,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
     heading(lower, mut faces, 420.0, "Add, duplicate or replace a source")
     let kind = picker<str>(lower, "Source type", "Type of the new source. / Tipo de fuente.", 16.0, 441.0, 176.0)
     fill_picker(mut kind, [("bars", "Color bars"), ("solid", "Solid color"), ("media", "Movie or audio"), ("image", "Still image"),
-        ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("replay", "Replay deck"),
+        ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("admission", "Admitted source"), ("replay", "Replay deck"),
         ("sequence", "Image sequence"), ("slideshow", "Slideshow: folder"), ("slides", "Slideshow: images"),
         ("program-feed", "Program feed"), ("preview-feed", "Preview feed"), ("scene", "Scene")].to_vec())
     let source = input_field(lower, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
@@ -277,6 +277,11 @@ priv fn finish_input(mut p: InputPage, view: freemix.studio_admin.OutputView, se
             tool_line(mut p.feedback, text)
             if files_text(p.files) == form.files { OutputKit.set_text(p.files, given(left)) }
             for item in items { if after == 0 && catalogue_row(view, item.input.value).is_some() { after = item.input.value } }
+        }
+        .Batch { items } => {
+            tool_line(mut p.feedback, "Added ${items.len()} inputs. Undo takes them all back. / Entradas añadidas: ${items.len()}. Deshacer las quita todas.")
+            if files_text(p.files) == form.files { OutputKit.set_text(p.files, words("")) }
+            if !items.is_empty() { after = items[0].input.value }
         }
         .Categories { categories } => if form.group == 0 && !categories.is_empty() { load_group(mut p, view, categories[categories.len() - 1].id) },
         _ => (),

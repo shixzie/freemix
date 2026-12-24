@@ -43,6 +43,8 @@ pub struct IsoReport {
 
 priv struct IsoDesk {
     plans: Vec<IsoPlan> = []
+    /// File numbers that earlier launches used up. All cameras of a take have the same one.
+    used: u64 = 0
     /// A take waits for the next tick, or for the previous one to finish.
     requested: bool = false
     group: Option<freemix.live_sink.IsoGroup> = .None
@@ -153,7 +155,7 @@ priv fn start_iso(mut desk: IsoDesk, show: freemix.engine.ShowState, p: freemix.
     desk.tick = 0
     desk.skipped = 0
     desk.skew = 0
-    desk.lanes = iso_lanes(desk.plans, show, p, desk.take)
+    desk.lanes = iso_lanes(desk.plans, show, p, desk.used + desk.take)
     for lane in mut desk.lanes { lane.spec.timecode = desk.timecode }
     if desk.lanes.is_empty() { return }
     // The plan has already passed every group rule this could refuse.

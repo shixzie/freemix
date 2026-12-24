@@ -3,6 +3,8 @@ namespace freemix.ingress
 @derive(Eq, Show)
 pub enum AuthorityError {
     Unavailable { detail: str }
+    /// A command's record may or may not be on the disk. Only the same key may be sent again.
+    OutcomeUnknown { detail: str }
     Internal { detail: str }
     SessionInvalid { reason: str }
 }
@@ -17,6 +19,20 @@ pub struct CallerContext {
     /// Set by the accepting transport. Command payloads cannot opt out of
     /// browser restrictions by presenting a desktop client type.
     pub web: bool = false,
+    /// Set by the entry point of vMix, OSC, a surface or a rule. None for a
+    /// session of a person or an agent.
+    @std.Json(omit_empty: true) pub via: Option<freemix.protocol.Adapter> = .None,
+}
+
+/// From the entry point, or else the principal that the session signed in as.
+pub fn CallerContext.actor(caller: CallerContext) -> freemix.protocol.Actor {
+    if caller.via is .Some(adapter) { .Automation(adapter) } else { freemix.protocol.principal_actor(caller.principal_id) }
+}
+
+/// The key under which the journal and the receipts keep a command of this
+/// caller. `key` is the client's own and only its digest is kept.
+pub fn CallerContext.scoped_key(caller: CallerContext, key: str) -> str {
+    "${freemix.protocol.principal_scope(caller.principal_id, caller.via)}-${std.enc.hex_32(std.crypto.sha256(key))}"
 }
 
 @derive(Eq, Show, std.Json)

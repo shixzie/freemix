@@ -1,0 +1,151 @@
+namespace freemix_studio_main
+
+// The operator's own microphone on the Intercom & Output Patch page (AU-008).
+// The device, the lease and the rules are those of the Voice section of the
+// Guests page: `ProducerPort` holds the wish and `producer_worker` the sound.
+//
+//   Talk myself   a latch: on until it is pressed again
+//   T held down   talks for as long as it is down
+//
+// Both end by themselves when the window loses the keyboard, another page is
+// opened, the microphone or the connection goes, or the channel is removed.
+
+priv const IR_MIC: i64 = 3815
+priv const IR_OWN: i64 = 3816
+/// The T key, by its place, so that it is the same in every layout.
+priv const IR_OWN_KEY: u16 = 17
+priv const EVENT_KEY_UP: u64 = 11
+priv const EVENT_KEY_FLAGS: u64 = 12
+/// Command, Control and Option.
+priv const IR_OWN_OTHERS: u64 = 0x1C_0000
+
+priv struct IrOwn {
+    /// What the two buttons said when they were painted.
+    mic: bool = false
+    talk: bool = false
+    /// The channel whose key is held down.
+    held: Option<u8> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum IrOwnKey { Down, Up, Other }
+
+priv fn ir_own_tag(tag: i64) -> bool { tag == IR_MIC || tag == IR_OWN }
+
+/// "English / Spanish" as the Voice section writes it.
+priv fn ir_own_words(text: str) -> freemix.ui.GuideText {
+    if text.is_empty() { return ir_none() }
+    let at = text.find(" / ") catch { _ => return ir_text(text, text) }
+    ir_text(text[0..at].clone(), text[at + 3..text.len()].clone())
+}
+
+priv fn ir_own_talks(v: ProducerDesk, channel: u8) -> bool {
+    v.port.wish.channels.contains(channel) || (v.port.frame.status is .Some(status) && status.lease.is_some() && status.channels.contains(channel))
+}
+
+/// Why a control is off, or empty text.
+priv fn ir_own_off(s: IrState, d: IrData, v: ProducerDesk, tag: i64) -> freemix.ui.GuideText {
+    // Switching off and letting go always work.
+    if tag == IR_MIC {
+        if v.port.wish.mic.is_some() { return ir_none() }
+        if v.port.frame.access == .NotAsked { return ir_none() }
+        return ir_own_words(producer_panel_off(v, PP_MIC, 0))
+    }
+    if ir_own_talks(v, s.channel) { return ir_none() }
+    if ir_channel(d, s.channel).is_none() { return ir_text("Save this channel first.", "Guarda antes este canal.") }
+    let f = v.port.frame
+    if !f.online { return ir_own_words(if f.problem.is_empty() { PP_WAITING.clone() } else { f.problem.clone() }) }
+    if producer_panel_busy(v) { return ir_own_words(producer_fault_text(.Busy)) }
+    if v.port.wish.mic.is_none() || f.mic != .On { return ir_text("Switch your microphone on first.", "Activa antes tu micrófono.") }
+    ir_none()
+}
+
+priv fn ir_own_press(mut o: IrOwn, s: IrState, d: IrData, mut v: ProducerDesk, tag: i64) {
+    if tag == IR_MIC && o.mic { return producer_arm(mut v.port, .None) }
+    if tag == IR_OWN && o.talk {
+        o.held = .None
+        return producer_talk_channel(mut v.port, s.channel, false)
+    }
+    if tag == IR_MIC && v.port.frame.access == .NotAsked { return producer_allow_mic(mut v.port) }
+    let why = ir_own_off(s, d, v, tag)
+    if !why.en.is_empty() { return producer_say(mut v.port, guide_joined(why)) }
+    if tag == IR_OWN { return producer_talk_channel(mut v.port, s.channel, true) }
+    let key = v.mic_key.clone()
+    producer_arm(mut v.port, .Some(key))
+}
+
+/// What an event of the window means for the talk key. `typing`: a text field
+/// has the keyboard. While Command is down macOS reports no release, so any
+/// such key counts as one.
+priv fn ir_own_reading(kind: u64, code: u16, flags: u64, repeated: bool, typing: bool) -> IrOwnKey {
+    let others = (flags & IR_OWN_OTHERS) != 0
+    if kind == EVENT_KEY_FLAGS { return if others { .Up } else { .Other } }
+    if code != IR_OWN_KEY || (kind != EVENT_KEY && kind != EVENT_KEY_UP) { return .Other }
+    if kind == EVENT_KEY_UP || others { return .Up }
+    if repeated || typing { .Other } else { .Down }
+}
+
+/// True: the event is used up.
+priv fn ir_own_key(mut o: IrOwn, s: IrState, d: IrData, mut v: ProducerDesk, key: IrOwnKey) -> bool {
+    match key {
+        .Other => false,
+        .Up => {
+            let .Some(channel) = o.held.take() else { return false }
+            producer_talk_channel(mut v.port, channel, false)
+            true
+        },
+        .Down => {
+            // A latched channel stays as it is when the key comes up again.
+            if o.held.is_some() || v.port.wish.channels.contains(s.channel) { return true }
+            let why = ir_own_off(s, d, v, IR_OWN)
+            if !why.en.is_empty() {
+                producer_say(mut v.port, guide_joined(why))
+                return true
+            }
+            producer_talk_channel(mut v.port, s.channel, true)
+            if v.port.wish.channels.contains(s.channel) { o.held = .Some(s.channel) }
+            true
+        },
+    }
+}
+
+/// Once per pass: a channel that the show no longer has is not talked on.
+priv fn ir_own_follow(mut o: IrOwn, d: IrData, mut v: ProducerDesk) {
+    if d.current && d.online { v.port.wish.channels.retain { n => d.channels.any { c => c.number == n } } }
+    if o.held is .Some(channel) && !v.port.wish.channels.contains(channel) { o.held = .None }
+}
+
+/// Call after painting. The next press is about this picture.
+priv fn ir_own_looked(mut o: IrOwn, s: IrState, v: ProducerDesk) {
+    o.mic = v.port.wish.mic.is_some()
+    o.talk = ir_own_talks(v, s.channel)
+}
+
+priv fn ir_own_title(s: IrState, v: ProducerDesk, tag: i64) -> freemix.ui.GuideText {
+    if tag == IR_MIC {
+        if v.port.wish.mic.is_some() { return ir_text("My mic off", "Apagar micro") }
+        return if v.port.frame.access == .NotAsked { ir_text("Allow my mic", "Permitir micro") } else { ir_text("My mic on", "Activar micro") }
+    }
+    if ir_own_talks(v, s.channel) { ir_text("Stop talking", "Dejar de hablar") } else { ir_text("Talk myself", "Hablar yo") }
+}
+
+/// The microphone and who hears it. What is live always comes first.
+priv fn ir_own_line(d: IrData, v: ProducerDesk) -> freemix.ui.GuideText {
+    let f = v.port.frame
+    let bar = ""
+    for i in 0..10u8 { bar.push(if i < f.level { "■" } else { "□" }) }
+    if !v.port.wish.channels.is_empty() {
+        let names: Vec<str> = []
+        for n in v.port.wish.channels { names.push(if ir_channel(d, n) is .Some(c) { scripts_page_plain(c.name) } else { "${n}" }) }
+        let who = std.text.join(names, ", ")
+        return if f.live { ir_text("● YOU ARE LIVE on ${who}   ${bar}", "● TE OYEN en ${who}   ${bar}") } else { ir_text("Opening ${who}", "Abriendo ${who}") }
+    }
+    let why = ir_own_words(if v.port.note.is_empty() { f.problem.clone() } else { v.port.note.clone() })
+    if f.live { return ir_text("● MIC LIVE   ${bar}", "● MICRÓFONO ABIERTO   ${bar}") }
+    if v.port.wish.mic.is_some() && f.mic == .On {
+        let more = if why.en.is_empty() { ir_text("nobody hears you: hold T to talk", "nadie te oye: mantén T para hablar") } else { why }
+        return ir_text("Mic on   ${bar}   ${more.en}", "Micro activo   ${bar}   ${more.es}")
+    }
+    if v.port.wish.mic.is_some() { return ir_text("Opening your microphone", "Abriendo tu micrófono") }
+    if why.en.is_empty() { ir_text("Your microphone is off", "Tu micrófono está apagado") } else { why }
+}

@@ -1,0 +1,269 @@
+/// The caller's sound from uneven packets to an even 48 kHz (receiving side of RFC 3550).
+///
+///   packets --> samples at their timestamps --> what is missing is made up --> 8 kHz, a little
+///   faster or slower --> 48 kHz
+///
+/// The wait is chosen by how late packets really come, and a caller's clock that runs differently
+/// from ours is followed by the same means: the earliness of the latest packets is held steady.
+namespace freemix.sip
+
+/// Between a packet's arrival and its turn, once things are steady: 20 ms.
+priv const PLAY_MARGIN: i64 = 160
+/// The first packet waits this long.
+priv const PLAY_START: i64 = 480
+/// Earlier than this and what lies between is skipped: 500 ms.
+priv const PLAY_MOST: i64 = 4_000
+/// No more than three in a thousand faster or slower, a twentieth of a semitone.
+priv const PLAY_BEND: f64 = 0.003
+priv const PLAY_HISTORY: u64 = 480
+/// Made-up sound fades out within this many samples: 60 ms.
+priv const PLAY_FADE: u64 = 480
+priv const PLAY_JOIN: u64 = 32
+/// Taps on each side, and steps between two samples of the slow rate.
+priv const RISE_HALF: u64 = 16
+priv const RISE_STEPS: u64 = 256
+/// Low at 0, so that arithmetic on timestamps cannot go below it.
+priv const PLAY_EPOCH: i64 = 1 << 40
+
+@derive(Copy, Eq, Show)
+pub struct SipPlayStats {
+    /// Samples at 8 kHz that were made up in place of missing ones.
+    pub concealed: u64 = 0
+    /// Samples for which nothing had come yet, so that the caller now plays later.
+    pub stalled: u64 = 0
+    /// Packets that came after their turn.
+    pub late: u64 = 0
+    /// Times the place in the stream was chosen anew.
+    pub jumps: u64 = 0
+    pub played: u64 = 0
+    /// Samples between arrival and turn of the latest packets.
+    pub early: i64 = 0
+}
+
+pub struct SipPlayout {
+    /// Samples from `at` on, and which of them came.
+    priv data: Vec<f32> = []
+    priv have: Vec<bool> = []
+    priv at: i64 = 0
+    priv started: bool = false
+    priv last_stamp: u32 = 0
+    priv last_at: i64 = PLAY_EPOCH
+    /// The least earliness in the present and the last four windows of a quarter second.
+    priv low: i64 = PLAY_MOST
+    priv lows: Vec<i64> = []
+    priv window: u64 = 0
+    priv speed: f64 = 1.0
+    priv history: Vec<f32>
+    priv cycle: Vec<f32> = []
+    priv missing: u64 = 0
+    /// 8 kHz on its way up, and the place in it.
+    priv line: Vec<f32>
+    priv place: f64
+    priv taps: Vec<f32>
+    priv stats: SipPlayStats = SipPlayStats {}
+}
+
+/// A low pass for each of `RISE_STEPS` places between two samples.
+priv fn rise_taps() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(RISE_STEPS * RISE_HALF * 2)
+    let edge: f32 = 0.92
+    for step in 0..RISE_STEPS {
+        let part = step.to_f32() / RISE_STEPS.to_f32()
+        let row: Vec<f32> = []
+        let sum: f32 = 0.0
+        for k in 0..RISE_HALF * 2 {
+            let x = k.to_f32() - (RISE_HALF - 1).to_f32() - part
+            let near = if x < 0.0 { -x } else { x }
+            let wave: f32 = if near < 0.0001 { edge } else { std.f32.sin(std.f32.PI * edge * x) / (std.f32.PI * x) }
+            let window: f32 = if near >= RISE_HALF.to_f32() { 0.0 } else { 0.5 + 0.5 * std.f32.cos(std.f32.PI * x / RISE_HALF.to_f32()) }
+            row.push(wave * window)
+            sum += wave * window
+        }
+        for v in row { out.push(v / sum) }
+    }
+    out
+}
+
+pub fn SipPlayout.new() -> SipPlayout {
+    SipPlayout { history: Vec.filled(PLAY_HISTORY, 0.0f32), line: Vec.filled(RISE_HALF * 2, 0.0f32), place: RISE_HALF.to_f64(), taps: rise_taps() }
+}
+
+pub fn SipPlayout.stats(p: SipPlayout) -> SipPlayStats { p.stats }
+
+/// Another stream begins, or one goes on after a break: nothing old is played.
+pub fn SipPlayout.reset(mut p: SipPlayout) {
+    p.data = []
+    p.have = []
+    p.started = false
+}
+
+priv fn play_anew(mut p: SipPlayout, at: i64) {
+    p.data = []
+    p.have = []
+    p.at = at - PLAY_START
+    p.low = PLAY_MOST
+    p.lows = []
+    p.window = 0
+    p.speed = 1.0
+}
+
+pub fn SipPlayout.push(mut p: SipPlayout, stamp: u32, samples: [f32]) {
+    if samples.is_empty() || samples.len > PLAY_MOST.to_u64() { return }
+    // The difference of two 32-bit clocks, folded into -2^31..2^31.
+    let step = (stamp.to_i64() - p.last_stamp.to_i64()) & 0xffff_ffff
+    if step >= 0x8000_0000 { step -= 0x1_0000_0000 }
+    let at = p.last_at + step
+    let n = samples.len.to_i64()
+    if p.started && (step > 80_000 || step < -80_000) {
+        // Not the stream it was, whatever its numbers say.
+        p.started = false
+    }
+    if !p.started {
+        at = PLAY_EPOCH
+        p.started = true
+        play_anew(mut p, at)
+    }
+    if at > p.last_at || p.at == at - PLAY_START {
+        p.last_stamp = stamp
+        p.last_at = at
+    }
+    let early = at - p.at
+    // After a silence that was not sent, or far ahead: wait as at the start, not for as long as the gap.
+    if early > PLAY_MOST || (p.data.is_empty() && early > PLAY_START) {
+        p.stats.jumps += 1
+        play_anew(mut p, at)
+        early = PLAY_START
+    }
+    if early < p.low { p.low = early }
+    p.stats.early = early
+    if early + n <= 0 {
+        p.stats.late += 1
+        if early < -PLAY_MOST {
+            p.stats.jumps += 1
+            play_anew(mut p, at)
+            early = PLAY_START
+        } else { return }
+    }
+    let skip = if early < 0 { (0 - early).to_u64() } else { 0 }
+    let from = if early < 0 { 0 } else { early.to_u64() }
+    let end = from + samples.len - skip
+    while p.data.len() < end {
+        p.data.push(0.0)
+        p.have.push(false)
+    }
+    for i in skip..samples.len {
+        p.data[from + i - skip] = samples[i]
+        p.have[from + i - skip] = true
+    }
+}
+
+/// The time after which the last sound repeats best, 2.5 to 20 ms.
+priv fn play_period(h: Vec<f32>) -> u64 {
+    let best: f32 = 0.0
+    let lag: u64 = 160
+    let end = h.len()
+    for k in 20..161u64 {
+        let cross: f32 = 0.0
+        let power: f32 = 0.000_001
+        for i in end - 160..end {
+            cross += h[i] * h[i - k]
+            power += h[i - k] * h[i - k]
+        }
+        let score = if cross > 0.0 { cross * cross / power } else { 0.0 }
+        // A longer period must be clearly better, or a multiple of the true one would do.
+        if score > best * 1.001 {
+            best = score
+            lag = k
+        }
+    }
+    lag
+}
+
+priv fn play_keep(mut p: SipPlayout, v: f32) {
+    p.history.push(v)
+    if p.history.len() >= PLAY_HISTORY * 4 { p.history.drop_front(p.history.len() - PLAY_HISTORY) }
+    p.line.push(v)
+}
+
+/// The next sample of the last period over and over, fading.
+priv fn play_guess(mut p: SipPlayout) -> f32 {
+    if p.missing == 0 {
+        let lag = play_period(p.history)
+        p.cycle = p.history[p.history.len() - lag..].to_vec()
+    }
+    let v = p.cycle[p.missing % p.cycle.len()]
+    // As it is for 10 ms, then down.
+    let gain: f32 = if p.missing < 80 { 1.0 } else if p.missing >= PLAY_FADE { 0.0 } else { (PLAY_FADE - p.missing).to_f32() / (PLAY_FADE - 80).to_f32() }
+    p.missing += 1
+    v * gain
+}
+
+/// Makes 5 ms at the slow rate.
+priv fn play_step(mut p: SipPlayout) {
+    let count: u64 = 40
+    p.window += count
+    if p.window >= 2_000 {
+        p.window = 0
+        p.lows.push(p.low)
+        if p.lows.len() > 4 { p.lows.drop_front(1) }
+        p.low = PLAY_MOST
+    }
+    let low = p.low
+    for v in p.lows { if v < low { low = v } }
+    if low < PLAY_MOST {
+        let wanted = 1.0 + std.num.clamp((low - PLAY_MARGIN).to_f64() / 80_000.0, -PLAY_BEND, PLAY_BEND)
+        p.speed += (wanted - p.speed) * 0.02
+    }
+    if p.data.is_empty() {
+        // Whether it is lost or only late nobody can know yet. The place in the stream stays.
+        for _ in 0..count { play_keep(mut p, if p.started { play_guess(mut p) } else { 0.0 }) }
+        if p.started { p.stats.stalled += count }
+        return
+    }
+    let n = std.num.min(count, p.data.len())
+    for i in 0..n {
+        if !p.have[i] {
+            play_keep(mut p, play_guess(mut p))
+            p.stats.concealed += 1
+            continue
+        }
+        let v = p.data[i]
+        if p.missing > 0 && p.missing <= PLAY_FADE {
+            // From the guess over to the truth, without a click.
+            let first = p.missing
+            let w = 1.0 / PLAY_JOIN.to_f32()
+            let k: u64 = 0
+            while k < PLAY_JOIN && i + k < n && p.have[i + k] {
+                let share = (k + 1).to_f32() * w
+                p.data[i + k] = p.data[i + k] * share + play_guess(mut p) * (1.0 - share)
+                k += 1
+            }
+            v = p.data[i]
+        }
+        p.missing = 0
+        play_keep(mut p, v)
+    }
+    p.stats.played += n
+    p.data.drop_front(n)
+    p.have.drop_front(n)
+    p.at += n.to_i64()
+}
+
+/// `frames` samples of mono at 48 kHz. Always as many as asked for.
+pub fn SipPlayout.pull(mut p: SipPlayout, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for _ in 0..frames {
+        let whole = p.place.to_u64()
+        while p.line.len() < whole + RISE_HALF + 1 { play_step(mut p) }
+        let row = ((p.place - whole.to_f64()) * RISE_STEPS.to_f64()).to_u64() * RISE_HALF * 2
+        let from = whole + 1 - RISE_HALF
+        let v: f32 = 0.0
+        for k in 0..RISE_HALF * 2 { v += p.taps[row + k] * p.line[from + k] }
+        out.push(v)
+        p.place += p.speed / 6.0
+    }
+    let used = p.place.to_u64() - RISE_HALF
+    p.line.drop_front(used)
+    p.place -= used.to_f64()
+    out
+}

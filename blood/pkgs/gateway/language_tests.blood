@@ -94,3 +94,59 @@ test "catalogs: names from the show keep their own direction" {
         } }
     }
 }
+
+priv fn arabic() -> Vec<freemix.catalog.Catalog> {
+    let text = "msgid \"\"\nmsgstr \"\"\n\"Language: ar\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n"
+    for row in [("On air", "على الهواء"), ("Live", "</script>مباشر"), ("Drawing…", "جارٍ الرسم…"), ("Connecting", "</script>جارٍ الاتصال")] {
+        text.push("\nmsgctxt \"${freemix.catalog.catalog_id("web", row.0)}\"\nmsgid \"${row.0}\"\nmsgstr \"${row.1}\"\n")
+    }
+    let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", text)
+    assert bad.is_empty()
+    let .Some(file) = loaded else { return [] }
+    [move file].to_vec()
+}
+
+test "catalogs: a browser without a chosen language is sent to its own, once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+        freemix.catalog.Catalogs.Loaded(arabic()) } {
+        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for row in [("ar-EG,ar;q=0.9", "/operator", "/operator?lang=ar"), ("es-MX,es", "/inputs?live=1", "/inputs?lang=es-MX&live=1"), ("ar", "/tally/1", "/tally/1?lang=ar")] {
+                let sent = server.call(http.TestReq.get(row.1).header("Accept-Language", row.0))
+                assert sent.status == 303 && sent.header("Vary") is .Some(_)
+                std.test.assert_eq("for ${row.1}", sent.header("Location") ?? "", row.2)
+            }
+            // The address decides, and what is no page for a person is left alone.
+            for path in ["/operator?lang=en", "/operator?lang=es", "/operator?lang=xx"] {
+                assert server.call(http.TestReq.get(path).header("Accept-Language", "ar")).status != 303
+            }
+            assert server.call(http.TestReq.get("/operator").header("Accept-Language", "en-US,en")).status != 303
+            assert server.call(http.TestReq.get("/operator").header("Accept-Language", "ar").header("Sec-Fetch-Dest", "image")).status != 303
+        } }
+    }
+}
+
+test "catalogs: the light gets its words beside a script that keeps its hash" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+        freemix.catalog.Catalogs.Loaded(arabic()) } {
+        provide { TallyDesk.Live, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            let scripts: Vec<str> = []
+            for tag in ["en", "es", "ar"] {
+                let page = server.call(get("/tally?lang=${tag}", jar))
+                let html = page.body_text()?
+                assert html.contains("id='page-words'") == (tag == "ar") && !html.contains("</script>جارٍ")
+                let script = html.split("<script>")[1].split("</script>")[0].clone()
+                let policy = page.header("Content-Security-Policy") ?? ""
+                assert policy.contains("'sha256-${std.enc.base64_str(std.crypto.sha256(script), .Standard)}'")
+                scripts.push(script)
+            }
+            assert scripts[0] == scripts[1] && scripts[1] == scripts[2]
+        } }
+    }
+}

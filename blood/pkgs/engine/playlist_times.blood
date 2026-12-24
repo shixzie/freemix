@@ -26,7 +26,7 @@ pub struct TimedWatch {
 
 priv fn TimedDue.late_frames(due: TimedDue, show: ShowState) -> u64 {
     if !due.join || show.frame_rate.den == 0 { return 0 }
-    let late = std.num.max<i64>((show.utc_ms ?? due.at_ms) - due.at_ms, 0).to_u64()
+    let late = std.num.max<i64>((house_starts_ms(show) ?? due.at_ms) - due.at_ms, 0).to_u64()
     late.saturating_mul(show.frame_rate.num) / (show.frame_rate.den * 1000)
 }
 
@@ -41,7 +41,7 @@ priv fn timed_open(row: freemix.model.TimedStart, at_ms: i64, utc_ms: i64) -> bo
 
 /// Once a frame. Decides which occurrence is due and whether it is on time.
 priv fn observe_timed_starts(mut show: ShowState) {
-    let (.Some(utc), .Some(times)) = (show.utc_ms, show.playlist.times.clone()) else {
+    let (.Some(utc), .Some(times)) = (house_starts_ms(show), show.playlist.times.clone()) else {
         show.timed_watch = TimedWatch {}
         return
     }
@@ -130,7 +130,7 @@ priv fn on_air(p: freemix.model.Playlist) -> bool { p.state is .Playing { .. } |
 
 priv fn timed_start_due(show: ShowState, frame: u64) -> Option<PlaylistOperation> {
     let .Some(times) = show.playlist.times.clone() else { return .None }
-    if show.timed_watch.due is .Some(due) && times.index_of(due.start) is .Some(i) && timed_open(times.starts[i], due.at_ms, show.utc_ms ?? due.at_ms) {
+    if show.timed_watch.due is .Some(due) && times.index_of(due.start) is .Some(i) && timed_open(times.starts[i], due.at_ms, house_starts_ms(show) ?? due.at_ms) {
         if times.starts[i].busy is .Wait && on_air(show.playlist) { return .Some(.TimedWait { start: due.start, at_ms: due.at_ms }) }
         return .Some(.TimedStart { start: due.start, at_ms: due.at_ms, late_frames: due.late_frames(show) })
     }
@@ -200,7 +200,7 @@ priv fn timed_entries_stay(show: ShowState, entries: [freemix.model.PlaylistEntr
 /// one that Undo brings back, can only start after now.
 priv fn set_playlist_times(mut show: ShowState, times: Option<freemix.model.PlaylistTimes>, given_ms: i64, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
-    let now = show.utc_ms ?? given_ms
+    let now = house_starts_ms(show) ?? given_ms
     let next: Option<freemix.model.PlaylistTimes> = .None
     if times is .Some(given) && !given.starts.is_empty() {
         let made = given.clone()
@@ -245,7 +245,7 @@ pub struct NextTimedStart { pub start: u64, pub at_ms: i64, pub frame: u64 }
 /// The next occurrence of all rows, and the frame it falls on if the clock
 /// keeps running as it does.
 pub fn next_timed_start(show: ShowState) -> Option<NextTimedStart> {
-    let utc = show.utc_ms?
+    let utc = house_starts_ms(show)?
     let times = show.playlist.times.clone()?
     let best: Option<NextTimedStart> = .None
     for row in times.starts {
@@ -265,7 +265,7 @@ pub fn next_timed_start(show: ShowState) -> Option<NextTimedStart> {
 /// Rows whose last occurrence came and went in the past day without a start.
 pub fn missed_timed_starts(show: ShowState) -> Vec<u64> {
     let out: Vec<u64> = []
-    let (.Some(utc), .Some(times)) = (show.utc_ms, show.playlist.times.clone()) else { return out }
+    let (.Some(utc), .Some(times)) = (house_starts_ms(show), show.playlist.times.clone()) else { return out }
     for row in times.starts {
         let .Some(rules) = times.rules(row.zone) else { continue }
         if !row.enabled || (show.timed_watch.due is .Some(due) && due.start == row.id) { continue }

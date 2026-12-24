@@ -762,7 +762,7 @@ pub fn parse_args(args: Vec<str>) -> DaemonCommand fails { ArgError } {
 }
 
 pub fn version_text() -> str {
-    "freemixd 0.0.19\n"
+    freemix.install.version_answer("freemixd", [])
 }
 
 pub fn help_text() -> str {

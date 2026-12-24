@@ -1,0 +1,166 @@
+namespace freemixd_main
+
+// Opening a project. It is tried in a child first, whole. A project that ends the child would end the
+// daemon as well, and again at every restart, so the daemon then starts with a stand-in beside it and
+// says so. The project itself stays as it was, not even locked, so it can be repaired meanwhile.
+
+/// Most files of a project that are packed. Its scripts and their journal need far fewer.
+priv const VET_PACK_FILES: u64 = 256
+priv const VET_STAND_INS: u64 = 3
+priv const VET_JOURNAL_BYTES: u64 = 160 * 1024 * 1024
+
+priv fn vet_put(mut out: std.bytes.Bytes, name: str, bytes: [u8]) {
+    out.push_u64_le(name.len())
+    out.push_bytes(std.bytes.of_str(name).view_of())
+    out.push_u64_le(bytes.len)
+    out.push_bytes(bytes)
+}
+
+/// The files that opening the project reads: the manifest, the journal folder, and script modules. None
+/// without a manifest: there is nothing to try. Nothing here looks into a file beyond its first bytes.
+priv fn vet_pack(root: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
+    let manifest = freemix.persistence.manifest_path(root)
+    if (try std.sys.Fs.exists(manifest)) is .Ok(false) { return .None }
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    vet_put(mut out, freemix.persistence.MANIFEST_FILE_NAME,
+        freemix.persistence.read_bytes_bounded(manifest, freemix.persistence.MAX_MANIFEST_BYTES, "project")?.view_of())
+    let files: u64 = 1
+    let folder = freemix.persistence.journal_directory(root)
+    if (try std.sys.Fs.list(folder)) is .Ok(entries) {
+        for entry in entries {
+            if entry.kind != .File || entry.name.starts_with(".") || files >= VET_PACK_FILES { continue }
+            let path = freemix.persistence.join_path(folder, entry.name)
+            vet_put(mut out, "${freemix.persistence.JOURNAL_DIRECTORY}/${entry.name}",
+                freemix.persistence.read_bytes_bounded(path, VET_JOURNAL_BYTES, "journal")?.view_of())
+            files += 1
+        }
+    }
+    // Which modules the scripts name is only known to who reads the project.
+    if (try freemix.persistence.list_assets(root)) is .Ok(assets) {
+        for asset in assets {
+            if asset.size > freemix.protocol.MAX_SCRIPT_MODULE_BYTES || files >= VET_PACK_FILES { continue }
+            let path = freemix.persistence.join_path(root, asset.key)
+            let .Ok(bytes) = (try freemix.persistence.read_bytes_bounded(path, freemix.protocol.MAX_SCRIPT_MODULE_BYTES, "module")) else { continue }
+            if bytes.len() < 4 || bytes[0] != 0 || bytes[1] != 'a' || bytes[2] != 's' || bytes[3] != 'm' { continue }
+            vet_put(mut out, asset.key, bytes.view_of())
+            files += 1
+        }
+    }
+    .Some(move out)
+}
+
+/// Why this project must not be opened. An unreadable one is left to the opening itself, whose message is better.
+priv fn vet_bundle(root: str) -> Option<VetFault> needs { Vetting, std.sys.Fs } {
+    let .Ok(.Some(pack)) = (try vet_pack(root)) else { return .None }
+    Vetting.check(.Project, pack.view_of())
+}
+
+/// `show.freemix` stands in as `show.standby.freemix`, then `show.standby-2.freemix`.
+priv fn stand_in_path(root: str, turn: u64) -> str {
+    let stem = root[0..root.len() - ".freemix".len()].clone()
+    if turn == 1 { "${stem}.standby.freemix" } else { "${stem}.standby-${turn}.freemix" }
+}
+
+/// A new project with the usual starting inputs. Its name is what every desk shows.
+priv fn stand_in_project(root: str) -> freemix.model.Project fails { BootError } {
+    let project = default_demo_project()?
+    let leaf = freemix.persistence.path_leaf(root)
+    project.name = if leaf.len() <= 80 { "NOT OPENED: ${leaf}" } else { "PROJECT NOT OPENED" }
+    // Clients that hold on to the real project must not take this one for it.
+    project.id = freemix.types.ProjectId { value: STAND_IN_PROJECT_ID }
+    project.add_starter_outputs()
+    if !freemix.model.validate_project(project.clone()).is_valid() { fail BootError.Model { detail: "no stand-in project can be made" } }
+    project
+}
+
+priv const STAND_IN_PROJECT_ID: u64 = 9_007_199_254_740_000
+
+/// What is left of the launch for a stand-in: who may connect and where. Every grant that names an input,
+/// output, file or device of the real project goes, and nothing records or streams.
+priv fn stand_in_options(options: DaemonRuntimeOptions, root: str) -> DaemonRuntimeOptions {
+    let out = options.clone()
+    out.bundle = root.clone()
+    if options.native is .Some(own) {
+        let c = own.clone()
+        c.project = root.clone()
+        c.capture_inputs = []
+        c.network_inputs = []
+        c.stream_targets = []
+        c.replay_inputs = []
+        c.replay_dir = .None
+        c.replay_export_dir = .None
+        c.replay_music_dir = .None
+        c.record_on_start = false
+        c.record_program = .None
+        c.record_output = .None
+        c.record_program_2 = .None
+        c.record_output_2 = .None
+        c.recover_to_checkpoint = false
+        out.native = .Some(c)
+    }
+    out.recover_to_checkpoint = false
+    out.surface_file = .None
+    out.admissions = AdmissionLaunch {}
+    out.import_files = []
+    out.data_feeds = .None
+    out.social_file = .None
+    out.telestrator = TelestratorLaunch {}
+    out.input_triggers = .None
+    out.iso = IsoLaunch {}
+    out.recorder_formats = RecorderFormats {}
+    out.record_tracks = RecordTrackRequests {}
+    out.renditions = RenditionLaunch {}
+    out.direct = DirectLaunch {}
+    out.delays = LiveDelayLaunch {}
+    out.decks = []
+    out.discs = DiscLaunch {}
+    out.guests = GuestLaunch {}
+    out.key_fill = KeyFillLaunch {}
+    out.replay_audio = .None
+    out.mic_automix = .None
+    out.plugins = PluginLaunch {}
+    out.virtual_cameras = VirtualLaunch {}
+    out.ptz = []
+    out.device_ports = freemix.devices.BridgeGrants {}
+    out.relay_file = .None
+    out.omt = OmtLaunch {}
+    out.srt = SrtLaunch {}
+    out.publishers = RtmpPublishWords {}
+    out.headphones = HeadphoneGrant {}
+    out.patch = PatchGrant {}
+    out
+}
+
+/// The options to serve with: as they are, or those of a stand-in. Fails when there is neither.
+priv fn choose_project(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions
+    needs { Vetting, std.sys.Fs, std.sys.Stdio } fails { BootError } {
+    let root = options.bundle.clone()
+    if !freemix.persistence.is_bundle_root(root) { return options.clone() }
+    // Held while it is read, or this could be a project in the middle of someone's save. A lock that is
+    // taken is reported where it is needed for good.
+    let .Ok(lock) = (try freemix.persistence.lock_project_writer(root)) else { return options.clone() }
+    let found = vet_bundle(root)
+    std.sys.Fs.close_quiet(move lock)
+    let .Some(fault) = found else { return options.clone() }
+    if fault.passes_later() { fail BootError.Persistence { detail: "the project was not opened: ${fault.message()}" } }
+    for turn in 1..VET_STAND_INS + 1 {
+        let path = stand_in_path(root, turn)
+        if (try std.sys.Fs.exists(freemix.persistence.manifest_path(path))) is .Ok(false) {
+            let project = stand_in_project(root)?
+            freemix.persistence.save_project_bundle(path, project) catch {
+                error => fail BootError.Persistence { detail: "no stand-in project can be saved: ${error.message()}" }
+            }
+        } else if vet_bundle(path).is_some() { continue }
+        std.sys.Stdio.eprintln("freemixd: the project was NOT OPENED: ${project_fault_words(fault)}. It is unchanged. An empty show runs instead, without recording, streaming or any grant that belongs to the project.")
+        std.sys.Stdio.eprintln("FREEMIXD_PROJECT\tv=1\topened=stand_in\treason=${fault.code()}\tproject=${root}\tstand_in=${path}")
+        return stand_in_options(options, path)
+    }
+    fail BootError.Persistence { detail: "the project was not opened, and neither were its stand-ins" }
+}
+
+priv fn project_fault_words(fault: VetFault) -> str {
+    match fault {
+        .TooSlow => "it took the checker too long",
+        _ => "it made the checker fail",
+    }
+}

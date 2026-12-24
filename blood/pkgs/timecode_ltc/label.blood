@@ -1,0 +1,97 @@
+namespace freemix.timecode_ltc
+
+// Labels and the 80 bits that carry one. A label's number counts the frames
+// since midnight; with drop-frame two numbers a minute are skipped, except in
+// every tenth minute. `count` is 24, 25 or 30, the frames that a second has on
+// the label. Whether it runs at 1000/1001 of that is no part of a label.
+
+pub const LTC_FRAME_BITS: u64 = 80
+/// The last sixteen bits, the first one sent lowest.
+priv const LTC_SYNC: u16 = 0xBFFC
+
+@derive(Copy, Eq, Show)
+pub struct LtcLabel {
+    pub timecode: freemix.types.Timecode
+    /// Eight groups of four bits, the first group lowest.
+    pub user_bits: u32 = 0
+    pub color_frame: bool = false
+}
+
+pub fn ltc_count_fits(count: u64) -> bool { count == 24 || count == 25 || count == 30 }
+
+/// Labels in a day.
+pub fn ltc_day(count: u64, drop: bool) -> u64 { count * 86_400 - (if drop { 2_592u64 } else { 0u64 }) }
+
+/// `None` for a label that this count never shows.
+pub fn ltc_number(t: freemix.types.Timecode, count: u64) -> Option<u64> {
+    let (h, m, s, f) = (t.hours.to_u64(), t.minutes.to_u64(), t.seconds.to_u64(), t.frames.to_u64())
+    if h > 23 || m > 59 || s > 59 || f >= count { return .None }
+    let number = ((h * 60 + m) * 60 + s) * count + f
+    if !t.drop_frame { return .Some(number) }
+    if count != 30 || (m % 10 != 0 && s == 0 && f < 2) { return .None }
+    let minutes = h * 60 + m
+    .Some(number - 2 * (minutes - minutes / 10))
+}
+
+/// The label of a number, which wraps at midnight.
+pub fn ltc_label(number: u64, count: u64, drop: bool) -> freemix.types.Timecode {
+    let per = std.num.max<u64>(count, 1)
+    let drops = drop && per == 30
+    let n = number % ltc_day(per, drops)
+    if drops {
+        let tens = n / 17_982
+        let rest = n % 17_982
+        n += 18 * tens + (if rest < 1_800 { 0u64 } else { 2 * (1 + (rest - 1_800) / 1_798) })
+    }
+    let s = n / per
+    freemix.types.Timecode {
+        hours: (s / 3600 % 24).to_u8(), minutes: (s / 60 % 60).to_u8(), seconds: (s % 60).to_u8(), frames: (n % per).to_u8(), drop_frame: drops,
+    }
+}
+
+/// The time of day that a label shows, in microseconds, `part` of a frame after it began.
+pub fn ltc_day_us(t: freemix.types.Timecode, count: u64, part: f64) -> i64 {
+    let s = (t.hours.to_u64() * 60 + t.minutes.to_u64()) * 60 + t.seconds.to_u64()
+    let into = (t.frames.to_f64() + part) * 1_000_000.0 / std.num.max<u64>(count, 1).to_f64()
+    (s * 1_000_000).to_i64() + std.f64.round(into).to_i64()
+}
+
+/// The first 64 bits of a frame, bit 0 first. The polarity bit makes the
+/// frame end on the level it began on.
+priv fn ltc_pack(label: LtcLabel, count: u64) -> u64 {
+    let t = label.timecode
+    let word: u64 = 0
+    let fields: [(u8, u32); 8] = [(t.frames % 10, 0), (t.frames / 10, 8), (t.seconds % 10, 16), (t.seconds / 10, 24),
+        (t.minutes % 10, 32), (t.minutes / 10, 40), (t.hours % 10, 48), (t.hours / 10, 56)]
+    for i in 0..8 {
+        let (value, at) = fields[i]
+        word |= value.to_u64() << at
+        word |= ((label.user_bits >> (4 * i.to_u32())) & 15).to_u64() << (4 + 8 * i.to_u32())
+    }
+    if t.drop_frame { word |= 1u64 << 10 }
+    if label.color_frame { word |= 1u64 << 11 }
+    // The sync word has thirteen ones.
+    if std.u64.popcount(word) % 2 == 0 { word |= 1u64 << (if count == 25 { 59u32 } else { 27u32 }) }
+    word
+}
+
+/// `None` when a digit is impossible: then a bit was read wrong.
+priv fn ltc_unpack(word: u64) -> Option<LtcLabel> {
+    let units: [u64; 4] = [word & 15, (word >> 16) & 15, (word >> 32) & 15, (word >> 48) & 15]
+    for u in units { if u > 9 { return .None } }
+    let frames = units[0] + 10 * ((word >> 8) & 3)
+    let seconds = units[1] + 10 * ((word >> 24) & 7)
+    let minutes = units[2] + 10 * ((word >> 40) & 7)
+    let hours = units[3] + 10 * ((word >> 56) & 3)
+    let drop = (word >> 10) & 1 == 1
+    if frames > 29 || seconds > 59 || minutes > 59 || hours > 23 { return .None }
+    if drop && minutes % 10 != 0 && seconds == 0 && frames < 2 { return .None }
+    let user: u32 = 0
+    for i in 0..8u32 { user |= ((word >> (4 + 8 * i)) & 15).to_u32() << (4 * i) }
+    .Some(LtcLabel {
+        timecode: freemix.types.Timecode {
+            hours: hours.to_u8(), minutes: minutes.to_u8(), seconds: seconds.to_u8(), frames: frames.to_u8(), drop_frame: drop,
+        }
+        user_bits: user, color_frame: (word >> 11) & 1 == 1,
+    })
+}

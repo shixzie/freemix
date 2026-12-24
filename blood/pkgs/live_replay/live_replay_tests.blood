@@ -188,6 +188,40 @@ test "paused ticks do not displace the final playback block or count as lost aud
     }
 }
 
+test "a deck shows every frame once at 30 fps, wherever the event starts and the deck's clock stands" {
+    // A thirtieth of a second is no whole number of nanoseconds, and both are rounded down.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/thirty")
+        c.fps_num = 30
+        let rate = TickRate { num: 30, den: 1 }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let next = 0u64
+            let tick = 0u64
+            for event in 1u64..5 {
+                // Each event starts on another third of a nanosecond.
+                for _ in 0u64..if event == 1 { 40u64 } else { 7u64 } {
+                    let one = picture(1, next, tick_ns(rate, next))
+                    one.duration_ns = tick_ns(rate, next + 1) - tick_ns(rate, next)
+                    one.audio.truncate(3200)
+                    ReplayFeed.captured(cam(1), record_frame(mut w, one))
+                    next += 1
+                }
+                assert did(mut w, .SaveLast { seconds: 1, name: "part", angles: [cam(1)] })
+                assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: event } })
+                assert did(mut w, .Play { deck: .A, permille: 1000 })
+                for k in 0u64..30 {
+                    tick += 1
+                    play_decks(mut w, tick_ns(rate, tick))
+                    let .Some(o) = ReplayDesk.take(.A) else { assert false; return }
+                    assert o.picture is .Some(p) && p.frame.observation.source_frame == next - 30 + k
+                }
+            }
+            stop_worker(mut w)?
+        }
+    }
+}
+
 test "marks, decks and protected reels" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")

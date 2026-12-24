@@ -16,6 +16,8 @@ pub struct BridgeSim {
     pub stuck: bool = false
     pub fault: Option<BridgeFault> = .None
     queue: Vec<BridgeMedia> = []
+    /// Frames of which only the sound came.
+    pub alone: Vec<u64> = []
 }
 
 /// A capable connector for simulation and tests.
@@ -41,7 +43,7 @@ priv fn BridgeSim.act(mut s: BridgeSim, move r: BridgeRecord) fails { BridgeFaul
             if config.reference == .External { s.status.lock = .Locked }
             s.peer.opened()?
         },
-        .Media(m) => s.queue.push(move m),
+        .Media(m) => if m.picture.is_empty() { s.alone.push(m.frame) } else { s.queue.push(move m) },
         .Stop => {
             s.queue.clear()
             s.peer.stopped()?

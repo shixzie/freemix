@@ -1,0 +1,34 @@
+namespace freemixd_main
+
+// What belongs to one installation: the helpers beside this executable, and
+// the wires this daemon speaks with them. `freemix-cli doctor` compares both.
+
+priv fn daemon_version_text() -> str {
+    freemix.install.version_answer("freemixd", [
+        ("protocol", "${freemix.protocol.PROTOCOL_MAJOR}.${freemix.protocol.PROTOCOL_MINOR}"),
+        ("schema", "${freemix.model.CURRENT_SCHEMA_VERSION}"),
+        ("desktop-bridge", "${freemix.io.BRIDGE_VERSION}"),
+        ("browser-wire", "${freemix.browser.BROWSER_WIRE_VERSION}"),
+        ("plugin-ipc", "${freemix.plugins.IPC_PROTOCOL_VERSION}"),
+        ("relay", "${freemix.capture_node.RELAY_PROTOCOL}"),
+    ])
+}
+
+/// Without `--browser-helper` the pages use the helper of this installation.
+/// It is checked like a named one. On macOS the capture node is the helper.
+priv fn own_browser(args: Vec<str>, own: Option<str>, mac: bool) -> Vec<str> {
+    let wanted = false
+    for arg in args {
+        if arg == "--browser-helper" || arg.starts_with("--browser-helper=") { return args.clone() }
+        if arg == "--allow-browser" || arg.starts_with("--allow-browser=") { wanted = true }
+    }
+    let .Some(dir) = own else { return args.clone() }
+    if !wanted { return args.clone() }
+    let out = args.clone()
+    out.push("--browser-helper=${freemix.install.beside(dir, if mac { "freemix-capture-node" } else { "freemix-browser" })}")
+    out
+}
+
+priv fn with_own_browser(args: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    own_browser(args, freemix.install.own_dir(), std.os.target() is .MacOs)
+}

@@ -1,0 +1,73 @@
+namespace freemix.routing
+
+// The timecode source as text, for the console and the CLI.
+
+pub const CLOCK_TIMECODE_USAGE: str = "clock timecode off | clock timecode [input=ID] [channel=N] [zone=Europe/Madrid] [rate=24|25|30] [hold=MS] [for=starts+clocks+recording] [out=a|b|c|d|e|f|g:left|right[:DB]] [midi=in|out|both]"
+
+priv fn clock_timecode(args: [str]) -> ClockDeskAction fails { Usage } {
+    if args.len() == 1 && args[0] == "off" { return .Timecode { source: .None } }
+    if args.is_empty() { fail problem(CLOCK_TIMECODE_USAGE) }
+    let t = freemix.protocol.ClockDeskTimecode { zone: "UTC" }
+    let seen: Vec<str> = []
+    for word in args {
+        let cut = word.split("=")
+        if cut.len() != 2 || (seen.any { s => s == cut[0] }) { fail problem(CLOCK_TIMECODE_USAGE) }
+        seen.push(cut[0].clone())
+        let value = cut[1].clone()
+        match cut[0] {
+            "input" => t.input = .Some(input_id(value)?),
+            "channel" => t.channel = bounded(value, "channel", 1, 16)?.to_u8(),
+            "zone" => {
+                if !freemix.protocol.clock_zone_fits(value) { fail problem("zone must be such as Europe/Madrid, UTC or UTC+05:30") }
+                t.zone = value
+            },
+            "rate" => t.rate = match value { "24" => .Some(24u8), "25" => .Some(25u8), "30" => .Some(30u8), _ => fail problem("rate must be 24, 25 or 30") },
+            "hold" => t.hold_ms = bounded(value, "hold in milliseconds", 0, freemix.protocol.MAX_CLOCK_TIMECODE_HOLD_MS.to_u64())?.to_u32(),
+            "for" => {
+                let words = value.split("+")
+                for w in words { if !(["starts", "clocks", "recording"].any { k => k == w }) { fail problem(CLOCK_TIMECODE_USAGE) } }
+                t.starts = words.any { w => w == "starts" }
+                t.clocks = words.any { w => w == "clocks" }
+                t.recording = words.any { w => w == "recording" }
+            },
+            "midi" => t.midi = match value { "in" => .Some(.In), "out" => .Some(.Out), "both" => .Some(.Both), _ => fail problem(CLOCK_TIMECODE_USAGE) },
+            "out" => {
+                let parts = value.split(":")
+                if parts.len() < 2 || parts.len() > 3 { fail problem(CLOCK_TIMECODE_USAGE) }
+                let bus = match parts[0] { "a" => 1u8, "b" => 2u8, "c" => 3u8, "d" => 4u8, "e" => 5u8, "f" => 6u8, "g" => 7u8, _ => fail problem(CLOCK_TIMECODE_USAGE) }
+                let side = match parts[1] {
+                    "left" => freemix.protocol.ClockDeskSide.Left, "right" => freemix.protocol.ClockDeskSide.Right, _ => fail problem(CLOCK_TIMECODE_USAGE),
+                }
+                let o = freemix.protocol.ClockDeskTimecodeOutput { bus, side }
+                if parts.len() == 3 {
+                    if !parts[2].starts_with("-") { fail problem("the level is from -60 to -0 dB") }
+                    o.level_millidb = -(bounded(parts[2][1..].clone(), "level in dB", 0, 60)? * 1000).to_i64()
+                }
+                t.output = .Some(o)
+            },
+            _ => fail problem(CLOCK_TIMECODE_USAGE),
+        }
+    }
+    if (try t.validate()).is_err() { fail problem("name an input to follow or an output to send to; ${CLOCK_TIMECODE_USAGE}") }
+    .Timecode { source: .Some(t) }
+}
+
+/// One line, or nothing without a timecode source.
+pub fn clock_timecode_text(status: Option<freemix.protocol.ClockDeskTimecodeStatus>) -> str {
+    let .Some(s) = status.clone() else { return "" }
+    let out = "timecode ${s.state.token()}"
+    if s.source.input is .Some(id) { out.push(" from input ${id.value} channel ${s.source.channel}") }
+    if s.source.midi is .Some(way) && way.reads() { out.push(" from MIDI") }
+    if s.text is .Some(label) { out.push(" ${label}") }
+    if s.rate is .Some(rate) && s.speed_permille is .Some(speed) {
+        out.push(" at ${rate}")
+        if speed < 995 || speed > 1005 { out.push(" (speed ${speed / 10}%)") }
+    }
+    out.push(" ${s.source.zone}")
+    if s.offset_ms is .Some(ms) { out.push(", ${ms} ms from the machine's clock") }
+    if s.sent is .Some(label) { out.push(", sends ${label}") }
+    if s.alarm { out.push(", ALARM: the show goes by the machine's clock") }
+    out.push("\n")
+    if s.state is .Holding { return out.replace("ALARM: the show goes by the machine's clock", "ALARM: the signal stopped") }
+    out
+}

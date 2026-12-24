@@ -1,0 +1,291 @@
+namespace freemix.timecode_ltc
+
+// Our writer against our reader: what the bits mean is checked against
+// published frames below and, with real files, against ltcgen and ltcdump in
+// tools/e2e/ltc_files.sh.
+
+priv fn tt(text: str) -> freemix.types.Timecode {
+    let b: [u8] = text
+    freemix.types.Timecode { hours: two(b, 0), minutes: two(b, 3), seconds: two(b, 6), frames: two(b, 9), drop_frame: b[8] == ';' }
+}
+
+priv fn two(b: [u8], at: u64) -> u8 { (b[at] - '0') * 10 + (b[at + 1] - '0') }
+
+priv fn read_at(text: str, start: f64) -> LtcRead { LtcRead { label: LtcLabel { timecode: tt(text) }, start, end: start + 1920.0 } }
+
+/// `frames` frames from a label on, each `num/den` a second at `rate`.
+priv fn sound(from: str, count: u64, num: u64, den: u64, rate: u64, frames: u64, level: f32) -> Vec<f32> {
+    let e = LtcEncoder.new(rate, level)
+    let out: Vec<f32> = []
+    let start = tt(from)
+    let first = ltc_number(start, count) ?? 0
+    for i in 0..frames {
+        let size = (i + 1) * rate * den / num - i * rate * den / num
+        e.render(LtcLabel { timecode: ltc_label(first + i, count, start.drop_frame), user_bits: 0x8765_4321 }, count, 0, 1, size, mut out)
+    }
+    out
+}
+
+priv fn reads(samples: [f32], rate: u64) -> Vec<LtcRead> {
+    let d = LtcDecoder.new(rate)
+    let out: Vec<LtcRead> = []
+    // In uneven pieces, as sound comes.
+    let at: u64 = 0
+    let size: u64 = 1
+    while at < samples.len {
+        let end = std.num.min(samples.len, at + size)
+        d.push(samples[at..end], 1, 0, mut out)
+        at = end
+        size = size * 7 % 1601 + 1
+    }
+    out
+}
+
+priv fn steady(rows: [LtcRead], count: u64, by: i64) -> bool {
+    for i in 1..rows.len() {
+        let a = (ltc_number(rows[i - 1].label.timecode, count) ?? return false).to_i64()
+        let b = (ltc_number(rows[i].label.timecode, count) ?? return false).to_i64()
+        if b - a != by { return false }
+    }
+    true
+}
+
+/// Another speed or sample rate, by straight lines.
+priv fn stretched(samples: [f32], speed: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: f64 = 0.0
+    while at + 1.0 < samples.len.to_f64() {
+        let i = at.to_u64()
+        let part = (at - i.to_f64()).to_f32()
+        out.push(samples[i] * (1.0 - part) + samples[i + 1] * part)
+        at += speed
+    }
+    out
+}
+
+test "ltc: labels and numbers agree over a whole day at every count, and drop-frame skips the right ones" {
+    for row in [(24u64, false), (25u64, false), (30u64, false), (30u64, true)] {
+        let (count, drop) = row
+        let day = ltc_day(count, drop)
+        let n: u64 = 0
+        while n < day {
+            assert ltc_number(ltc_label(n, count, drop), count) == .Some(n)
+            n += 997
+        }
+        assert ltc_label(day, count, drop) == ltc_label(0, count, drop)
+        assert ltc_label(day - 1, count, drop).hours == 23
+    }
+    assert ltc_label(1799, 30, true).format() == "00:00:59;29"
+    assert ltc_label(1800, 30, true).format() == "00:01:00;02"
+    assert ltc_label(17_982, 30, true).format() == "00:10:00;00"
+    assert ltc_number(tt("00:01:00;01"), 30) == .None
+    assert ltc_number(tt("00:00:00:24"), 24) == .None
+}
+
+test "ltc: a frame has the bits of the standard and ends on the level it began on" {
+    let word = ltc_pack(LtcLabel { timecode: tt("12:34:56:07"), user_bits: 0x8765_4321 }, 30)
+    assert word & 15 == 7 && (word >> 4) & 15 == 1 && (word >> 8) & 7 == 0
+    assert (word >> 16) & 15 == 6 && (word >> 20) & 15 == 3 && (word >> 24) & 7 == 5
+    assert (word >> 32) & 15 == 4 && (word >> 40) & 7 == 3
+    assert (word >> 48) & 15 == 2 && (word >> 56) & 3 == 1 && (word >> 60) & 15 == 8
+    for n in 0..5000u64 {
+        for count in [24u64, 25, 30] {
+            let packed = ltc_pack(LtcLabel { timecode: ltc_label(n * 37, count, count == 30), user_bits: (n * 7919).to_u32() }, count)
+            assert (std.u64.popcount(packed) + std.u64.popcount(LTC_SYNC.to_u64())) % 2 == 0
+            let back = ltc_unpack(packed) ?? continue
+            assert back.timecode == ltc_label(n * 37, count, count == 30) && back.user_bits == (n * 7919).to_u32()
+        }
+    }
+}
+
+test "ltc: every rate reads back frame for frame, forwards and backwards, at 48 and 44.1 kHz" {
+    for row in [("09:59:58:20", 24u64, 24u64, 1u64), ("09:59:58:20", 24, 24_000, 1001), ("23:59:58:20", 25, 25, 1),
+        ("09:59:58;20", 30, 30_000, 1001), ("09:59:58:20", 30, 30_000, 1001), ("09:58:58:20", 30, 30, 1)] {
+        let (from, count, num, den) = row
+        for rate in [48_000u64, 44_100, 96_000] {
+            let samples = sound(from, count, num, den, rate, 60, 0.25)
+            let rows = reads(samples, rate)
+            assert rows.len() >= 58
+            if from != "23:59:58:20" { assert steady(rows, count, 1) }
+            let first = ltc_number(tt(from), count) ?? 0
+            let length = rate.to_f64() * den.to_f64() / num.to_f64()
+            for r in rows {
+                let n = std.f64.round(r.start / length).to_u64()
+                assert r.label.timecode == ltc_label(first + n, count, tt(from).drop_frame)
+                assert std.f64.abs(r.start - n.to_f64() * length) < 3.0
+                assert r.label.user_bits == 0x8765_4321 && !r.reverse
+            }
+            let turned = samples.clone()
+            for i in 0..turned.len() { turned[i] = samples[samples.len() - 1 - i] }
+            let back = reads(turned, rate)
+            assert back.len() >= 57
+            for r in back { assert r.reverse }
+            if from != "23:59:58:20" { assert steady(back, count, -1) }
+        }
+    }
+}
+
+test "ltc: speed from a third to three times, a 12 dB step, an offset and noise lose no frame once it reads" {
+    let samples = sound("01:00:00:00", 25, 25, 1, 48_000, 100, 0.5)
+    for speed in [0.33f64, 0.9, 1.1, 2.0, 3.0] {
+        let rows = reads(stretched(samples, speed), 48_000)
+        assert rows.len() >= 95 && steady(rows, 25, 1)
+    }
+    // It slows down and speeds up by a tenth while it runs.
+    let wobble: Vec<f32> = []
+    let at: f64 = 0.0
+    while at + 2.0 < samples.len().to_f64() {
+        wobble.push(samples[at.to_u64()])
+        at += 1.0 + 0.1 * std.f64.sin(wobble.len().to_f64() / 20_000.0)
+    }
+    let moved = reads(wobble, 48_000)
+    assert moved.len() >= 95 && steady(moved, 25, 1)
+    let seed: u64 = 1
+    let dirty = samples.clone()
+    for i in 0..dirty.len() {
+        seed = (seed * 48_271) % 2_147_483_647
+        let noise = (seed.to_f64() / 2_147_483_647.0 - 0.5).to_f32() * 0.1
+        dirty[i] = samples[i] * (if i / 48_000 % 2 == 1 { 0.25 } else { 1.0 }) + noise + 0.1
+    }
+    let rows = reads(dirty, 48_000)
+    assert rows.len() >= 94
+    for r in rows { assert r.label.timecode == ltc_label(90_000 + std.f64.round(r.start / 1920.0).to_u64(), 25, false) }
+}
+
+test "ltc: silence, noise and music never read as time" {
+    let seed: u64 = 7
+    let noise: Vec<f32> = []
+    for i in 0..960_000u64 {
+        seed = (seed * 48_271) % 2_147_483_647
+        noise.push((seed.to_f64() / 2_147_483_647.0 - 0.5).to_f32())
+    }
+    assert reads(noise, 48_000).is_empty()
+    let tone: Vec<f32> = []
+    for i in 0..480_000u64 { tone.push((0.5 * std.f64.sin(i.to_f64() * 0.13) + 0.3 * std.f64.sin(i.to_f64() * 0.031)).to_f32()) }
+    assert reads(tone, 48_000).is_empty()
+    let broken = sound("01:00:00:00", 25, 25, 1, 48_000, 20, 0.5)
+    broken[9000] = std.f32.from_bits(0x7FC0_0000)
+    broken[9001] = std.f32.from_bits(0x7F80_0000)
+    assert reads(broken, 48_000).len() >= 16
+}
+
+priv fn follow(mut f: LtcFollower, mut d: LtcDecoder, samples: [f32]) {
+    let rows: Vec<LtcRead> = []
+    d.push(samples, 1, 0, mut rows)
+    for r in rows { f.take(r) }
+}
+
+test "ltc: it runs on through a dropout for its hold, then is lost, and jams to a new time in two frames" {
+    let d = LtcDecoder.new(48_000)
+    let f = LtcFollower.new(48_000, .None, 500)
+    assert f.state(0.0) == .Waiting && f.place(0.0).is_none()
+    follow(mut f, mut d, sound("10:00:00:00", 25, 25, 1, 48_000, 50, 0.5))
+    let now = d.position().to_f64()
+    assert f.state(now) == .Locked
+    let p = f.place(now) ?? return
+    // The step that ends the last frame is the next frame's: it is not here yet.
+    assert p.count == 25 && p.speed_permille == 1000 && p.number == 900_050 && p.timecode.format() == "10:00:02:00"
+    assert p.day_us() == 36_002_000_000
+    follow(mut f, mut d, zeros(19_200))
+    now = d.position().to_f64()
+    assert f.state(now) == .Holding
+    assert (f.place(now) ?? return).number == 900_060
+    follow(mut f, mut d, zeros(9_600))
+    now = d.position().to_f64()
+    assert f.state(now) == .Lost && f.place(now).is_none()
+    let jumps = f.jumps
+    follow(mut f, mut d, sound("20:00:00:00", 25, 25, 1, 48_000, 6, 0.5))
+    now = d.position().to_f64()
+    assert f.state(now) == .Locked && f.jumps == jumps + 1
+    assert (f.place(now) ?? return).timecode.format() == "20:00:00:06"
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push(0.0) }
+    out
+}
+
+test "ltc: one wrong label moves nothing, and the count comes from the labels at an odd speed" {
+    let f = LtcFollower.new(48_000, .None, 1_000)
+    let at: f64 = 0.0
+    for text in ["01:00:00:00", "01:00:00:01", "01:00:00:02", "17:00:00:03", "01:00:00:04", "01:00:00:05"] {
+        f.take(read_at(text, at))
+        at += 1920.0
+        if text == "17:00:00:03" { assert (f.place(at) ?? return).timecode.format() == "01:00:00:04" }
+    }
+    assert f.jumps == 0 && (f.place(at) ?? return).timecode.format() == "01:00:00:06"
+    // Twenty-four frames, four percent fast, looks like twenty-five.
+    let film = LtcFollower.new(48_000, .None, 1_000)
+    let decoder = LtcDecoder.new(48_000)
+    follow(mut film, mut decoder, stretched(sound("01:00:00:00", 24, 24, 1, 48_000, 60, 0.5), 25.0 / 24.0))
+    let p = film.place(decoder.position().to_f64()) ?? return
+    assert p.count == 24 && p.timecode.format() == "01:00:02:12" && film.jumps <= 1
+}
+
+test "ltc: at 29.97 the label itself is the time, and midnight comes round" {
+    let d = LtcDecoder.new(48_000)
+    let f = LtcFollower.new(48_000, .None, 1_000)
+    follow(mut f, mut d, sound("23:59:59;00", 30, 30_000, 1001, 48_000, 45, 0.5))
+    let p = f.place(d.position().to_f64()) ?? return
+    assert p.timecode.format() == "00:00:00;15" && p.speed_permille == 1000 && p.day_us() == 500_000
+}
+
+test "ltc: fifty pictures a second make whole frames of twenty-five" {
+    let e = LtcEncoder.new(48_000, 0.5)
+    let out: Vec<f32> = []
+    for picture in 0..100u64 {
+        e.render(LtcLabel { timecode: ltc_label(1000 + picture / 2, 25, false) }, 25, picture % 2, 2, 960, mut out)
+    }
+    let rows = reads(out, 48_000)
+    assert rows.len() >= 48 && steady(rows, 25, 1)
+    assert rows[0].label.timecode == ltc_label(1000 + std.f64.round(rows[0].start / 1920.0).to_u64(), 25, false)
+}
+
+// ---------------------------------------------------------------------- MTC
+
+test "mtc: eight quarter frames spell a label at every rate, forwards and backwards, with other messages between" {
+    for row in [("01:02:03:04", 24u64), ("21:42:53:24", 25), ("10:09:59;29", 30), ("23:59:59:29", 30)] {
+        let (text, count) = row
+        let d = MtcDecoder.new()
+        let out: Vec<MtcRead> = []
+        for piece in 0..8u64 {
+            let m = mtc_quarter(tt(text), count, piece)
+            d.push([m[0], 0xF8, m[1], 0x90, 60, 100, 0xFE], mut out)
+        }
+        assert out.len() == 1 && out[0] == MtcRead { timecode: tt(text), count, quarters: 7 }
+        out.clear()
+        let back = MtcDecoder.new()
+        for piece in 0..8u64 { back.push(mtc_quarter(tt(text), count, 7 - piece), mut out) }
+        assert out.len() == 1 && out[0] == MtcRead { timecode: tt(text), count, quarters: 0, reverse: true }
+    }
+}
+
+test "mtc: a full-frame message names a place, and a gap or an impossible label gives nothing" {
+    let d = MtcDecoder.new()
+    let out: Vec<MtcRead> = []
+    let full = mtc_full(tt("12:34:56;07"), 30)
+    d.push(full[0..4], mut out)
+    d.push(full[4..], mut out)
+    assert out.len() == 1 && out[0] == MtcRead { timecode: tt("12:34:56;07"), count: 30, quarters: 0, full: true }
+    out.clear()
+    for piece in [0u64, 1, 2, 4, 5, 6, 7] { d.push(mtc_quarter(tt("01:02:03:04"), 25, piece), mut out) }
+    d.push(mtc_full(tt("29:00:00:00"), 25), mut out)
+    d.push([0xF1u8, 0xF1, 0x90, 0xF0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0xF7], mut out)
+    assert out.is_empty()
+}
+
+test "ltc: a sudden drop of 12 dB costs no frame, wherever in a bit it falls" {
+    for at in 0..32u64 {
+        let encoder = LtcEncoder.new(48_000, 0.2)
+        let sound: Vec<f32> = []
+        for i in 0..12u64 { encoder.render(LtcLabel { timecode: ltc_label(1_000 + i, 25, false) }, 25, 0, 1, 1920, mut sound) }
+        // Around the start of the sixth frame, a bit is 24 samples.
+        for i in 5 * 1920 - 4 + at..sound.len() { sound[i] = sound[i] / 4.0 }
+        let decoder = LtcDecoder.new(48_000)
+        let rows: Vec<LtcRead> = []
+        decoder.push(sound, 1, 0, mut rows)
+        assert rows.len() >= 11
+        for i in 1..rows.len() { assert ltc_number(rows[i].label.timecode, 25) == .Some((ltc_number(rows[i - 1].label.timecode, 25) ?? 0) + 1) }
+    }
+}

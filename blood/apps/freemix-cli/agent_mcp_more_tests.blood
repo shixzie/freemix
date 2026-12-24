@@ -417,7 +417,7 @@ test "agent mcp: cancelling a real program leaves the accepted change and sends 
         provide { DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
             std.sys.Stdio.Capture.feed_text("${mw_execute("1", code)}\n")
             let line = "${mw_cancel("1")}\n${mw_read("2", "freemix://cancelled")}"
-            provide { NativeAgentMethods(access, specs) } {
+            provide { std.sys.MemFs, VsSteps(AGT_POLL_NS), HeldAgentLinks, NativeAgentMethods(access, specs) } {
                 provide { MwCancels(line) } { assert mw_serve(access, specs) == 0u8 }
             }
             let lines = mt_lines()

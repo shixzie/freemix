@@ -39,7 +39,7 @@ pub enum PipewireTrouble {
 }
 
 priv struct PwtMemory { id: u64, kind: u64, fd: i32 }
-priv struct PwtSlot { area: PipewireMap, data: PipewireMap, chunk: u64 }
+priv struct PwtSlot { area: PipewireMap, data: PipewireMap, chunk: u64, crop: Option<u64> }
 
 priv struct PwtMix {
     port: u64
@@ -53,7 +53,12 @@ priv struct PwtMix {
 priv struct PwtPeer { node: u64, signal: i32, activation: PipewireMap }
 
 /// What one link brought in one cycle.
-pub struct PipewireChunk { pub bytes: Vec<u8>, pub stride: u64 }
+pub struct PipewireChunk {
+    pub bytes: Vec<u8>
+    pub stride: u64
+    /// x, y, width and height of the part that counts, unchecked. None for all of it.
+    pub crop: Option<(u64, u64, u64, u64)> = .None
+}
 
 pub struct PipewireStream {
     pub client: freemix.io.PipewireClient
@@ -326,7 +331,7 @@ priv fn PipewireStream.use_buffers(mut s: PipewireStream, port: u64, mix: u64, r
     for r in rows {
         let area = s.map(r.area, true)?
         match (try s.map(r.data, output)) {
-            .Ok(data) => s.mixes[i].slots.push(PwtSlot { area, data, chunk: r.chunk }),
+            .Ok(data) => s.mixes[i].slots.push(PwtSlot { area, data, chunk: r.chunk, crop: r.crop }),
             .Err(trouble) => { area.close(); fail trouble },
         }
     }
@@ -384,6 +389,14 @@ priv fn PipewireStream.io_at(s: PipewireStream, i: u64) -> u64 needs { PipewireS
     ((s.clock.load(148).to_u64() + (if output { 1 } else { 0 })) & 1) * 8
 }
 
+priv fn pwt_crop(slot: PwtSlot) -> Option<(u64, u64, u64, u64)> needs { PipewireSys } {
+    let at = slot.crop?
+    let (width, height) = (slot.area.load(at + 8).to_u64(), slot.area.load(at + 12).to_u64())
+    // A producer that has nothing to say leaves the size at zero.
+    if width == 0 || height == 0 { return .None }
+    .Some((slot.area.load(at).to_u64(), slot.area.load(at + 4).to_u64(), width, height))
+}
+
 /// What `port` received in this cycle, one block for each link.
 pub fn PipewireStream.take(mut s: PipewireStream, port: u64) -> Vec<PipewireChunk> needs { PipewireSys } {
     let blocks: Vec<PipewireChunk> = []
@@ -404,7 +417,7 @@ pub fn PipewireStream.take(mut s: PipewireStream, port: u64) -> Vec<PipewireChun
                 offset = offset % whole
                 size = std.num.min<u64>(size, whole - offset)
                 let bytes: Vec<u8> = Vec.zeroed_u8(size)
-                if slot.data.read(offset, mut bytes) { blocks.push(PipewireChunk { bytes: move bytes, stride }) }
+                if slot.data.read(offset, mut bytes) { blocks.push(PipewireChunk { bytes: move bytes, stride, crop: pwt_crop(slot) }) }
             }
         }
         // The buffer number stays, so the producer can use that buffer again.

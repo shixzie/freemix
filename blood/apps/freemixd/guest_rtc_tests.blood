@@ -225,3 +225,31 @@ test "guest rtc: guests over WebRTC are in the links like others, and drop out w
         assert room.len() == 0
     } } } } } }
 }
+
+test "turn: the options name plain addresses, need the socket, and a server needs an account" {
+    let (_, launch) = take_guest_options(["--guest-voice", "2", "--guest-rtc", "10.0.0.5:5004", "--guest-rtc-public", "203.0.113.7", "--guest-rtc-public=203.0.113.8:6000",
+        "--guest-rtc-stun", "192.0.2.1:3478", "--guest-rtc-turn", "tcp:192.0.2.1:3478"])?
+    check_guest_launch(launch, true, true, true)?
+    assert launch.publics == ["203.0.113.7", "203.0.113.8:6000"] && launch.stun is .Some(_) && launch.turn is .Some(_)
+    for bad in ["studio.example", "0.0.0.0", ""] { assert (try take_guest_options(["--guest-rtc-public", bad.clone()])).is_err() }
+    for bad in ["stun.example:3478", "192.0.2.1"] { assert (try take_guest_options(["--guest-rtc-stun", bad.clone()])).is_err() && (try take_guest_options(["--guest-rtc-turn", bad.clone()])).is_err() }
+    assert (try check_guest_launch(GuestLaunch { inputs: [2], publics: ["203.0.113.7"] }, true, true, true)).is_err()
+    provide { std.sys.Env.Empty, std.sys.Net.Live } {
+        assert (try open_guest_rtc(launch)) is .Err(e) && e.message.contains("FREEMIX_GUEST_TURN_SECRET")
+        assert guest_rtc_reach(launch).turn is .None
+    }
+    let env = std.sys.EnvMap.from([("FREEMIX_GUEST_TURN_SECRET", "north")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let reach = guest_rtc_reach(launch)
+        assert reach.publics[0] == freemix.network.WebrtcHostAddress { address: "203.0.113.7", port: 5004 } && reach.publics[1].port == 6000
+        assert reach.turn is .Some(server) && server.tcp && reach.stun is .Some(_)
+    }
+}
+
+test "sip: calls need guests and one plain address with room for the ports of their sound" {
+    let (_, launch) = take_guest_options(["--guest-voice", "2", "--guest-sip", "10.0.0.5:5060"])?
+    assert launch.sip == .Some("10.0.0.5:5060")
+    for bad in ["studio:5060", "0.0.0.0:5060", "10.0.0.5:65001", "10.0.0.5"] { assert (try take_guest_options(["--guest-sip", bad.clone()])).is_err() }
+    assert (try take_guest_options(["--guest-sip", "10.0.0.5:1", "--guest-sip", "10.0.0.5:2"])).is_err()
+    assert (try check_guest_launch(GuestLaunch { sip: .Some("10.0.0.5:5060") }, true, true, true)).is_err()
+}

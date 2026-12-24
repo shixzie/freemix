@@ -34,6 +34,8 @@ pub struct MediaStatus {
     pub patch_output: Option<HeadphoneOutputStatus> = .None
     pub plugins: Option<PluginReport> = .None
     pub discs: Vec<DiscReport> = []
+    /// Input that a child process read first.
+    @std.Json(omit_empty: true) pub checked: Option<VetCounts> = .None
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -155,7 +157,7 @@ pub layer MediaDriver.Generated: MediaDriver {
     fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
     fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
-        .None
+        saved_title_activation(show)
     }
     fn display_change(mut live: MediaState, project: freemix.model.Project) {
         waiting_screens(mut live, project.display_outputs)
@@ -193,8 +195,8 @@ priv fn abandon_media(mut live: MediaState) needs { std.sys.Clock, freemix.captu
 
 priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRuntimeOptions, delivery: Delivery = Delivery {},
     relay: Option<RelayLaunch> = .None, delay_run: u64 = 0, guest_run: u64 = 0,
-    publishers: RtmpPublishLaunch = RtmpPublishLaunch {}) -> MediaState
-    needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays, freemix.capture_node.RelayLink,
+    publishers: RtmpPublishLaunch = RtmpPublishLaunch {}, admitted: AdmissionSet = AdmissionSet {}) -> MediaState
+    needs { Vetting, freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays, freemix.capture_node.RelayLink,
         OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, std.sys.Clock, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
         freemix.live_source.FileBirths, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
     let live = new_media()
@@ -213,13 +215,14 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     })
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
     live.roster.secrets = load_network_secrets(options.network_secrets, options.bundle)?
+    live.roster.admitted.set = admitted.clone()
     let omt_ids = omt_input_ids(options.omt)
     let srt_ids = srt_input_ids(options.srt)
     let publisher_ids = rtmp_publish_input_ids(publishers)
     grant_network(mut live.roster, mut config, prepared, omt_ids.view_of())?
     grant_network(mut live.roster, mut config, prepared, srt_ids.view_of())?
     grant_network(mut live.roster, mut config, prepared, publisher_ids.view_of())?
-    validate_grants(config, project)?
+    validate_grants(config, project, admitted.on)?
     live.guests = prepare_guests(options.guests, prepared, project, core.server.state_epoch, guest_run)?
     live.discs = prepare_discs(options.discs, prepared, project)?
     live.browser = prepare_browser(options.browser, prepared, project, options.native)?
@@ -229,15 +232,16 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.device_ports = prepare_device_ports(options.device_ports, prepared, project, config, mut live.frames)?
     prepare_headphones(mut live, project, options.headphones, prepared.frame_rate)?
     live.patch_output = prepare_patch(options.patch)?
-    prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt, options.recorder_formats, options.record_tracks)?
+    prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt, options.recorder_formats, options.record_tracks, options.strict_paths)?
     size_streams(mut live, options.renditions)?
     prepare_deep_outputs(mut live)
-    live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
-    live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd)?
+    live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd, options.strict_paths)?
+    live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd, options.strict_paths)?
     live.delays = prepare_live_delays(project, options.delays, delay_run)?
     bind_delay_sources(mut live.delays, prepared)?
     live.delay_movie = prepare_delay_movie(live, project, config, options.delays, cwd)?
-    live.renditions = prepare_renditions(live, mut prepared, project, config, options.renditions, cwd)?
+    live.renditions = prepare_renditions(live, mut prepared, project, config, options.renditions, cwd, options.strict_paths)?
+    live.session.before = session_before(continued_paths(live))
     // Dedicated providers see the original grants. The catalogue sees the
     // combined list and reserves each dedicated ticket even after revocation.
     let ready = try {
@@ -306,9 +310,7 @@ priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, input: freem
         let rewind = input.playback is .Some(settings) && settings.is_growing() && playback.loop_count() != feed.loops
         let stopped = playback.state == .Stopped && (feed.status.state == "playing" || feed.status.state == "ended")
         if feed.cue != slot.cue_generation || rewind || stopped {
-            let frame = playback.position().value.saturating_sub(playback.trim_in)
-            let at = source_ms(frame, playback.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
-            freemix.live_source.Sources.seek(feed.handle, 0, at)?
+            cue_movie(mut feed, show, playback, playback.position().value)?
             feed.cue = slot.cue_generation
             feed.loops = playback.loop_count()
             feed.queue.pending.clear()
@@ -349,6 +351,7 @@ priv fn source_state(mut status: FeedStatus, state: freemix.live_source.SourceSt
 priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
     if feed.closed { return }
     let _ = try freemix.live_source.Sources.close(feed.handle)
+    close_movie_ahead(mut feed)
     if feed.list.take() is .Some(reader) { close_spare(mut reader) }
     feed.closed = true
     feed.queue.pending.clear()
@@ -427,7 +430,7 @@ priv fn receive(
             },
         }
     } else {
-        let read = freemix.live_source.Sources.read(feed.handle, samples)?
+        let read = read_movie(mut feed, show, samples, mut delivered)?
         (move read, freemix.live_source.Sources.status(feed.handle)?)
     }
     source_state(mut feed.status, block.state)
@@ -472,7 +475,7 @@ priv fn receive(
 /// pre-fader blocks and the media feedback; pictures are in `live.frames`.
 priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
     -> (u64, Vec<freemix.live_audio.SourceBlock>, Vec<MediaStep>) needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
-        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
+        freemix.process.Processes, TimedImageQueue, StingerPasses, OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
     // Replay borrows pre-fader strips before render_audio. Give it the
     // current roster, including generation changes that preserve ID/order.
     if live.audio is .Some(previous) && (live.rebuild_audio || !previous.matches_inputs(show)) {
@@ -498,6 +501,7 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
     if live.native {
         tick_timed_images(mut live.images, show, mut live.frames)
         reconcile_stingers(mut live, show)
+        roll_stingers(mut live.stingers, mut live.video, show)
         reconcile_sting_images(mut live.sting_images, mut live.stingers, mut live.video, live.images, show)
     }
     stinger_changes(live, show, project, mut delivered)
@@ -525,6 +529,7 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
         live.replay = .Some(move session)
         drop_refused_sound(mut live, mut blocks)
     }
+    timecode_tick(mut live.timecode, show, blocks, samples, now_ms)
     (samples, move blocks, move delivered)
 }
 
@@ -550,6 +555,7 @@ priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, proje
     srt_receive_tick(mut live.srt, show, samples, now_ms, mut live.frames, mut blocks)
     if live.publishers_started { rtmp_publish_tick(mut live.publishers, show, samples, mut live.frames, mut blocks) }
     follow_list_edits(mut live, show)
+    let ahead = freemix.engine.movies_ahead(show)
     for feed in mut live.feeds {
         if hold_list_feed(mut feed, live.list_clips, show, mut delivered) { continue }
         if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
@@ -559,12 +565,14 @@ priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, proje
                 clear_picture(mut live.frames, feed.id.value)
             }
         }
+        // After the read: a take on this frame uses the reader that waits for it.
+        prepare_movie(mut feed, show, ahead)
     }
 }
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
     -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
-        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
+        freemix.process.Processes, TimedImageQueue, StingerPasses, OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
     let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
     capture_destination_tracks(mut live, show, project, blocks.view_of(), samples)
     plugin_tick(mut live.plugins, show, mut blocks, samples, now_ms)
@@ -574,7 +582,7 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 }
 
 pub layer MediaDriver.Connected: MediaDriver needs {
-    InputQueue, TimedImageQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
+    InputQueue, TimedImageQueue, StingerPasses, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
     freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures, freemix.playback.LiveClips,
     freemix.capture_node.RelayLink, freemix.capture_node.RelayGate,
     OmtPeers, SrtFeeds, RtmpInlets, RtmpTape, DiscFeeds, GuestStudio, TelestratorDesk, freemix.discovery.Responder, DirectControl, freemix.live_source.ScreenFeeds,
@@ -632,6 +640,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
         if live.relay.is_some() { relay_poll(mut live.relay, show.frame_rate, std.sys.Clock.now()) }
+        connect_admitted(mut live, show)
         poll_network(mut live, now_ms)
         follow_direct(live.direct, show, project)
         let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
@@ -644,9 +653,10 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         capture_destination_tracks(mut live, show, project, blocks.view_of(), samples)
         plugin_tick(mut live.plugins, show, mut blocks, samples, now_ms)
         sync_headphones(mut live, project, show.frame_rate)
+        follow_monitor(mut live, show)
         sync_patch(mut live.patch_output, show)
         advance_media(mut live, show, project, blocks.view_of())
-        PictureRenderer.advance_mixes(mut live.video, show, project, live.frames)
+        PictureRenderer.advance_mixes(mut live.video, show, project, mut live.frames)
         if live.guests.is_some() { GuestStudio.send(mut live, show, project, now_ms) }
         if !project.multiviews.is_empty() {
             let seconds = std.sys.Clock.wall().ns / 1_000_000_000

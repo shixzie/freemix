@@ -139,6 +139,8 @@ priv fn plan_iso(
         let spec = sink_spec(p, config, file_target(grant.path, launch.wav == .Some(true), 1)?,
             (launch.kbps ?? 6000).to_u32(), 160)
         spec.queue_frames = queue
+        // The file grows by one key frame's pictures at a time, and replay can only use what is in the file.
+        spec.keyframe_s = 1
         if launch.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, config.video_toolbox) }
         spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR })
         lanes.push(freemix.live_sink.IsoLane {
@@ -197,8 +199,8 @@ priv fn iso_resolved(launch: IsoLaunch, cwd: str) -> IsoLaunch needs { std.sys.F
 }
 
 /// Says which camera, not which file, and does not call it a destination.
-priv fn iso_new_path(path: str, mut seen: Vec<str>, id: freemix.types.InputId) needs { std.sys.Fs } fails { MediaError } {
-    check_new_path(path, mut seen, id.value) catch {
+priv fn iso_new_path(path: str, mut seen: Vec<str>, id: freemix.types.InputId, strict: bool = false) needs { std.sys.Fs } fails { MediaError } {
+    check_place(path, mut seen, id.value, strict) catch {
         _ => fail input_error(id, "an ISO file already exists or its directory cannot be used")
     }
 }
@@ -207,13 +209,14 @@ priv fn iso_new_path(path: str, mut seen: Vec<str>, id: freemix.types.InputId) n
 /// grants, paths and limits, and starts nothing.
 priv fn prepare_iso(
     others: [Destination], p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
-    launch: IsoLaunch, cwd: str,
+    launch: IsoLaunch, cwd: str, strict: bool = false,
 ) -> IsoDesk needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
     if launch.grants.is_empty() { return IsoDesk {} }
     let real = iso_resolved(launch, cwd)?
     let plans = plan_iso(p, config, real, others, iso_reserve(others, config, launch, cwd)?)?
     let caps = freemix.live_sink.Sinks.probe() catch { error => fail iso_error(iso_sink_token(error)) }
     let seen: Vec<str> = []
+    let used = 0u64
     for plan in plans {
         let id = plan.source.input
         caps.require_spec(plan.spec) catch { error => {
@@ -223,17 +226,18 @@ priv fn prepare_iso(
             fail input_error(id, iso_sink_token(error))
         } }
         let .File { path, wav, .. } = plan.spec.target else { continue }
-        iso_new_path(path, mut seen, id)?
-        if wav is .Some(sidecar) { iso_new_path(sidecar, mut seen, id)? }
+        iso_new_path(path, mut seen, id, strict)?
+        used = std.num.max<u64>(used, target_numbers_used(plan.spec, strict))
+        if wav is .Some(sidecar) { iso_new_path(sidecar, mut seen, id, strict)? }
         if real.fallback is .Some(dir) {
             check_roots(freemix.persistence.path_parent(path), dir, id.value) catch {
                 _ => fail input_error(id, "the ISO directories must be distinct real directories")
             }
-            iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(path)), mut seen, id)?
-            if wav is .Some(w) { iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(w)), mut seen, id)? }
+            iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(path)), mut seen, id, strict)?
+            if wav is .Some(w) { iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(w)), mut seen, id, strict)? }
         }
     }
-    IsoDesk { plans: move plans, requested: true }
+    IsoDesk { plans: move plans, used, requested: true }
 }
 
 /// Repairs interrupted takes. Run beside `recover_movies`, before

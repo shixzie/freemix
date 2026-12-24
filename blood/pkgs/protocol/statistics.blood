@@ -164,7 +164,16 @@ pub enum StatisticsAction {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct StatisticsRequest { pub request_id: str, pub action: StatisticsAction }
+pub struct StatisticsRequest {
+    pub request_id: str
+    pub action: StatisticsAction
+    /// Names this change, so that one sent twice is made once and gets the
+    /// first answer again. The daemon forgets it when it stops.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
+    /// The alert rules that a change of one is based on, as `alert_rules_version`
+    /// gives them. The daemon refuses the change if they are others by now.
+    @std.Json(omit_empty: true) pub rules_version: Option<str> = .None
+}
 
 @derive(Eq, Show, std.Json)
 pub enum SupportState {
@@ -201,10 +210,14 @@ pub struct StatisticsMessage {
 /// may see. The bundle describes the whole machine, so it is one of them.
 pub fn StatisticsAction.needs_operator(a: StatisticsAction) -> bool { !(a is .Read | .Alerts) }
 
+/// Whether it changes something, here or in the outside world.
+pub fn StatisticsAction.changes(a: StatisticsAction) -> bool { !(a is .Read | .Alerts | .SupportRead { .. }) }
+
 priv fn bad_statistics(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid statistics" } }
 
 pub fn StatisticsRequest.validate(req: StatisticsRequest) fails { WireError } {
     validate_request_id(req.request_id)?
+    validate_retry_key(req.retry_key)?
     match req.action {
         .SetRule { config } => if !config.is_valid() { fail bad_statistics("config") },
         .SupportRead { bundle, offset } => if bundle == 0 || offset > MAX_SUPPORT_TOTAL_BYTES { fail bad_statistics("offset") },

@@ -1,0 +1,160 @@
+namespace freemixd_main
+
+// Admissions at the one place where a source opens. The launch grants name an
+// input; an admission names the source, so any input with exactly this source
+// may open it. A change touches only the inputs that it concerns: each gets a
+// new reader or loses its own, and nothing else is opened again.
+
+/// An input that may not open its source now, and an OMT source to connect.
+priv struct AdmissionMount {
+    set: AdmissionSet = AdmissionSet {}
+    /// The set changed since the roster last looked.
+    due: bool = false
+    barred: Vec<InputTicket> = []
+    omt: Vec<(InputTicket, OmtInputGrant)> = []
+}
+
+priv fn runs_on_grant(kind: freemix.model.InputKind) -> bool {
+    kind is .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } | .NetworkStream { .. }
+}
+
+priv fn admitted_feed(roster: InputRoster, row: freemix.model.Input) -> Option<AdmittedFeed> {
+    for feed in roster.admitted.set.feeds { if feed.kind == row.kind { return .Some(feed.clone()) } }
+    .None
+}
+
+/// Launch grants and admissions pass here, and nothing else opens a source.
+priv fn source_granted(roster: InputRoster, row: freemix.model.Input) -> bool {
+    grant_index(roster, row).is_some() || admitted_feed(roster, row).is_some()
+}
+
+/// The logins of the launch come first, as their names were taken first.
+priv fn roster_secrets(roster: InputRoster) -> Vec<NetworkSecret> {
+    let out = roster.secrets.clone()
+    for s in roster.admitted.set.secrets { if !(out.any { known => known.name == s.name }) { out.push(s.clone()) } }
+    out
+}
+
+/// True when the admission itself provides the row, by OMT.
+priv fn mount_admitted(mut live: MediaState, row: freemix.model.Input, ticket: InputTicket) -> bool {
+    let .Some(feed) = admitted_feed(live.roster, row) else { return false }
+    if feed.omt is .Some(grant) && grant_index(live.roster, row).is_none() {
+        live.roster.admitted.omt.push((ticket, OmtInputGrant { input: row.id.value, ..grant.clone() }))
+        return true
+    }
+    if feed.screen is .Some(target) && !(live.screens.grants.any { g => g.ticket == ticket }) {
+        live.screens.grants.push(ScreenGrant { ticket, source: row.kind.clone(), target: target.clone() })
+    }
+    false
+}
+
+/// Every tick: ends OMT sources that lost their input or their admission, and
+/// connects what `mount_admitted` left. The hub knows an input by its number,
+/// so an earlier source of the same input goes first.
+priv fn connect_admitted(mut live: MediaState, show: freemix.engine.ShowState) needs { OmtPeers } {
+    // `retire_network` does this only for a launch with network grants.
+    let k = 0u64
+    let gone = false
+    while k < live.omt.feeds.len() {
+        if omt_still_ours(live.omt.feeds[k], show) { k += 1; continue }
+        let id = live.omt.feeds[k].id.value
+        OmtPeers.revoke(id)
+        clear_picture(mut live.frames, id)
+        let _ = live.omt.feeds.try_remove(k)
+        gone = true
+    }
+    if gone { live.omt_status = describe_omt(live.omt) }
+    if live.roster.admitted.omt.is_empty() { return }
+    let due = live.roster.admitted.omt.clone()
+    live.roster.admitted.omt = []
+    for (ticket, grant) in due {
+        if !owns_input(show, ticket) || !live.roster.owners.contains(ticket) { continue }
+        let i = 0u64
+        while i < live.omt.feeds.len() {
+            if live.omt.feeds[i].id != ticket.input { i += 1; continue }
+            OmtPeers.revoke(ticket.input.value)
+            let _ = live.omt.feeds.try_remove(i)
+        }
+        if OmtPeers.admit(grant) { live.omt.feeds.push(OmtFeed { id: ticket.input, owner: ticket.generation }) }
+        else { live.inactive_inputs.push(offline_status(ticket.input, "omt", .Unsupported)) }
+    }
+    live.omt_status = describe_omt(live.omt)
+}
+
+/// Ends whatever one input reads, and leaves the input on the show.
+priv fn bar_input(mut live: MediaState, ticket: InputTicket)
+    needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes, freemix.live_source.ScreenFeeds } {
+    retire_input(mut live, ticket)
+    let i = 0u64
+    while i < live.screens.tracks.len() {
+        if live.screens.tracks[i].ticket != ticket { i += 1; continue }
+        let _ = try freemix.live_source.ScreenFeeds.close(live.screens.tracks[i].handle)
+        let _ = live.screens.tracks.try_remove(i)
+    }
+    live.screens.grants.retain { g => g.ticket != ticket }
+    live.roster.admitted.omt.retain { row => row.0 != ticket }
+    // The next receive tick ends the connection of a feed that owns no row.
+    for feed in mut live.omt.feeds { if feed.id == ticket.input && feed.owner == ticket.generation { feed.owner = std.u64.MAX } }
+    live.inactive_inputs.push(offline_status(ticket.input, "source", .Unsupported))
+    live.roster.admitted.barred.push(ticket)
+}
+
+/// Before the roster looks for new inputs. An input whose source was admitted
+/// meanwhile is let go here, so that the roster registers it as a new one.
+priv fn settle_admissions(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes, freemix.live_source.ScreenFeeds } {
+    live.roster.admitted.due = false
+    live.roster.admitted.barred.retain { t => owns_input(show, t) }
+    let owners = live.roster.owners.clone()
+    for ticket in owners {
+        if !owns_input(show, ticket) { continue }
+        let .Some(row) = project.input(ticket.input) else { continue }
+        if !runs_on_grant(row.kind) { continue }
+        let barred = live.roster.admitted.barred.contains(ticket)
+        let granted = source_granted(live.roster, row)
+        if granted && barred {
+            live.roster.admitted.barred.retain { t => t != ticket }
+            live.roster.owners.retain { t => t != ticket }
+            live.inactive_inputs.retain { f => f.input != ticket.input.value }
+        } else if !granted && !barred { bar_input(mut live, ticket) }
+    }
+}
+
+/// Every tick, before the media side looks at the inputs.
+priv fn follow_admissions(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore) needs { Admissions } {
+    let seen = media.with { live => live.roster.admitted.set.generation }
+    let .Some(set) = Admissions.changed(seen) else { return }
+    core.admit_sources(set.sources())
+    media.with { mut live =>
+        live.roster.admitted.set = set.clone()
+        live.roster.admitted.due = true
+    }
+}
+
+priv fn admission_place(options: DaemonRuntimeOptions, mac: bool) -> AdmissionPlace {
+    AdmissionPlace { folders: options.admissions.folders.clone(), bundle: options.bundle.clone(), mac }
+}
+
+/// Runs the show with the station's admissions, if it has a file for them.
+priv fn serve_admissions(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { Vetting, SocialDesk,
+    freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
+    OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
+    std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
+    std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
+    StatisticsDesk,
+} {
+    let on = options.admissions.file.is_some()
+    let place = admission_place(options, freemix.live_source.KitFeeds.available())
+    provide { Admissions.Live(options.admissions, options.network_secrets, options.bundle) } {
+        scope {
+            let looking = fork { if on { provide { std.sys.Env.Snapshot } { admission_worker(place) } } }
+            let status = serve_surfaces(options, delivery)
+            Admissions.close()
+            if std.tasks.Task.join(move looking).is_err() { std.sys.Stdio.eprintln("freemixd: the admission worker failed") }
+            status
+        }
+    }
+}

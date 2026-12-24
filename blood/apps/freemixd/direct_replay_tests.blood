@@ -297,9 +297,9 @@ priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: s
         let end = scope {
             let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
             defer freemix.live_replay.ReplayDesk.shutdown()
-            assert replay_ready() && dr_ask(dr_capture(s, 30, 60, [])) == .Done(.Event(freemix.replay.EventId { value: 1 }))
+            assert replay_ready() && dr_ask(dr_capture(s, 32, 62, [])) == .Done(.Event(freemix.replay.EventId { value: 1 }))
             assert freemix.live_replay.ReplayDesk.library().recordings.all { r => r.codec == entry }
-            for frame in [30u64, 45, 59] { for input in [3u64, 4] { assert dr_is(dr_seen(1, input, 30, frame), input, frame) } }
+            for frame in [32u64, 45, 61] { for input in [3u64, 4] { assert dr_is(dr_seen(1, input, 32, frame), input, frame) } }
 
             let id = freemix.replay.ReelId { value: 1 }
             assert dr_ask(.SetReel { id, name: "best", timeline: reel }) == .Done(.Reel(id))
@@ -324,7 +324,21 @@ priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: s
     let raw = av_tool("ffmpeg", ["-v", "error", "-i", out.clone(), "-an", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"].to_vec(), 4096)?.stdout
     assert raw.len() == 180
     for frame in [0u64, 15, 29] {
-        assert dr_is(.Some(raw[frame * 3]), 3, 30 + frame) && dr_is(.Some(raw[(30 + frame) * 3]), 4, 30 + frame)
+        assert dr_is(.Some(raw[frame * 3]), 3, 32 + frame) && dr_is(.Some(raw[(30 + frame) * 3]), 4, 32 + frame)
+    }
+    // Both clips start inside a file, 0.7 ms after a whole millisecond. Their sound is whole and lies on its
+    // own samples: the camera's square wave turns every 50 samples from the start of each frame.
+    for (at, loud) in [(100u64, 0.5f64), (48_148u64, 0.1f64)] {
+        let cut = "pan=mono|c0=c0,atrim=start_sample=${at}:end_sample=${at + 480}"
+        let pcm = av_tool("ffmpeg", ["-v", "error", "-i", out.clone(), "-vn", "-af", cut, "-ar", "48000", "-f", "s16le", "-"].to_vec(), 4096)?.stdout
+        assert pcm.len() == 960
+        let sum = 0.0f64
+        for i in 0u64..480 {
+            let word = pcm[2 * i].to_i64() + pcm[2 * i + 1].to_i64() * 256
+            let x = (if word >= 32768 { word - 65536 } else { word }).to_f64() / 32768.0
+            sum += if i / 50 % 2 == 0 { x } else { -x }
+        }
+        assert sum / 480.0 > loud * 0.7 && sum / 480.0 < loud * 1.2
     }
     let record = std.json.decode<freemix.replay_io.ExportRecord>(std.sys.Fs.read_text("${out}.clips.json")?)?
     assert record.file == "best.mp4" && record.clips.len() == 2
@@ -334,8 +348,8 @@ priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: s
         assert clip.sources.len() == 1
         let source = clip.sources[0]
         let begins = if k == 0 { 0u64 } else { 11 }
-        assert source.file == "cam${3 + k}.mp4" && source.codec == entry && source.first_frame == 30 - begins && source.end_frame == 60 - begins
-        assert source.in_timecode == dr_label(s, 30) && source.out_timecode == dr_label(s, 60)
+        assert source.file == "cam${3 + k}.mp4" && source.codec == entry && source.first_frame == 32 - begins && source.end_frame == 62 - begins
+        assert source.in_timecode == dr_label(s, 32) && source.out_timecode == dr_label(s, 62)
     }
     true
 }
@@ -424,4 +438,113 @@ test "direct replay: a launch that asks for HEVC without an encoder is refused b
         } }
         assert std.sys.Fs.list("${dir}/iso")?.is_empty()
     }
+}
+
+test "direct replay: the four-angle monitor shows a recorded event from every camera's file at the deck's moment" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("freemix-direct-quad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
+        let c = dr_config(dir, "${dir}/iso")
+        let quad = freemix.live_replay.QuadConfig { cameras: [replay_camera(9)] }
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()),
+            freemix.live_replay.QuadDesk.Live(move quad) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let .Some(s) = dr_show("${dir}/iso", .X264, [0, 11]) else { assert false; return }
+            assert dr_record(mut s, 90) && dr_finish(mut s)
+            let end = scope {
+                let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker_quad()? } }
+                defer freemix.live_replay.ReplayDesk.shutdown()
+                defer freemix.live_replay.QuadDesk.close()
+                assert replay_ready() && dr_ask(dr_capture(s, 30, 60, [])) == .Done(.Event(freemix.replay.EventId { value: 1 }))
+                for frame in [30u64, 47] {
+                    // The deck itself shows camera 4.
+                    assert dr_is(dr_seen(1, 4, 30, frame), 4, frame)
+                    let seen = false
+                    for _ in 0..200 {
+                        assert freemix.live_replay.QuadDesk.watch(.A, 640, 360, std.sys.Clock.now()).is_none()
+                        let .Set(set) = freemix.live_replay.QuadDesk.next() else { continue }
+                        if set.live || set.angles.len() != 2 { continue }
+                        for a in set.angles { assert a.gap.is_none() }
+                        let good = true
+                        for a in set.angles {
+                            let .Some(p) = a.picture else { assert false; return }
+                            if !dr_is(.Some(p.rgba[(p.height / 2 * p.width + p.width / 2) * 4]), a.camera.input(), frame) { good = false }
+                        }
+                        if good && set.in_sync && set.angles[0].camera.input() == 3 && set.angles[1].camera.input() == 4 {
+                            // The labels name inputs, as the switcher does.
+                            let board = quad_board(move set)
+                            assert board.info.angles.map { a => a.camera } == [3u64, 4] && board.info.selected == 4
+                            assert board.tiles[0].label == "CAM 3 REPLAY" && board.tiles[1].selected
+                            seen = true
+                            break
+                        }
+                    }
+                    assert seen
+                }
+                freemix.live_replay.ReplayDesk.shutdown()
+                std.tasks.Task.join(move worker)
+            }
+            assert end.is_ok()
+        }
+    } }
+}
+
+test "direct replay: a stored network stream plays every picture once, however long its sound ran before the first" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("freemix-direct-lead")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
+        let c = dr_config(dir, "${dir}/iso")
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let .Some(s) = dr_show("${dir}/iso", .X264, [0]) else { assert false; return }
+            assert dr_record(mut s, 90) && dr_finish(mut s)
+            // Senders round their times to milliseconds. Half a frame of lead is where that shows most.
+            let leads = [0u64, 63, 316, 517, 1350]
+            for n in 0..leads.len() {
+                let path = "${dir}/iso/net${n}.mp4"
+                let made = av_tool("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=black:s=96x64:r=30000/1001:d=3", "-f", "lavfi", "-i", "sine=r=48000:d=5",
+                    "-vf", "format=rgb24,geq=r='230-7*mod(N,30)':g='230-7*mod(N,30)':b='230-7*mod(N,30)',settb=1/1000,setpts=PTS+${leads[n]},format=yuv420p",
+                    "-fps_mode", "passthrough", "-enc_time_base", "1/1000", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "8", "-g", "15",
+                    "-c:a", "aac", "-movflags", "+frag_keyframe+delay_moov+default_base_moof", path.clone()].to_vec(), 4096)?
+                assert made.stderr.is_empty() && std.sys.Fs.stat(path)?.len > 0
+                // Its first picture came at show frame 10.
+                let sheet = freemix.record.ArrivalSheet {
+                    version: 1, session: s.log.id.clone(), input: 5 + n, file: "net${n}.mp4", width: 96, height: 64, hevc: false
+                    arrival_us: 333_667, spread_us: 0, drift_us: 0, jumps: 0, length_us: 2_900_000, pictures: 80, finished: true
+                }
+                std.sys.Fs.write_atomic(freemix.record.arrival_sheet_path(path), std.bytes.of_str(std.json.encode(sheet)))?
+            }
+            let end = scope {
+                let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+                defer freemix.live_replay.ReplayDesk.shutdown()
+                assert replay_ready()
+                for n in 0..leads.len() {
+                    let input = 5 + n
+                    let range = freemix.protocol.RecordedRange {
+                        session: s.log.id.clone(), in_timecode: dr_label(s, 20), out_timecode: dr_label(s, 60)
+                        delays: [freemix.protocol.DirectDelay { input: freemix.protocol.WireInputId { value: input }, ms: 0 }]
+                    }
+                    let ask = freemix.live_replay.RecordedEvent { range, inputs: [input], name: .None }
+                    assert dr_ask(.CaptureRecorded { event: ask }) == .Done(.Event(freemix.replay.EventId { value: n + 1 }))
+                    for frame in [20u64, 21, 22, 23, 24, 25, 26, 40, 41, 42, 58, 59] {
+                        let seen = dr_seen(n + 1, input, 20, frame)
+                        assert dr_is(seen, 5, frame - 10)
+                    }
+                }
+                freemix.live_replay.ReplayDesk.shutdown()
+                std.tasks.Task.join(move worker)
+            }
+            assert end.is_ok()
+        }
+    } }
 }

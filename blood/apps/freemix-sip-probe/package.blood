@@ -1,0 +1,11 @@
+/// `freemix-sip-probe`: `freemix.sip` as a telephone, against other SIP software. For evidence only.
+Package {
+    name: "freemix-sip-probe"
+    src: "."
+    entry: "freemix_sip_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.sip" }
+        Dep { name: "freemix.network" }
+    ]
+}

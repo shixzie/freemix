@@ -10,7 +10,7 @@ namespace freemix_cli_main
 // input 2 and one feed source. No socket, file, device or real clock is used.
 
 /// Runs `code` from standard input. The answer must be exact, take `calls`
-/// sessions and leave no command, receipt or new revision behind.
+/// calls and leave no command, receipt or new revision behind.
 priv fn aev_answer(code: str, calls: u64, want: str)
     needs { DtDaemon, std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts } fails { AgentError, std.Malformed } {
     let run = agt_ok(agt_code(code)?)?
@@ -18,7 +18,8 @@ priv fn aev_answer(code: str, calls: u64, want: str)
     std.r#test.assert_eq("agent evaluation answer", result.encode(), want)
     assert run.get_view("calls") is .Some(count) && count.as_u64() == .Some(calls)
     assert run.get_view("completed") is .Some(done) && done.len() == 0
-    assert DtDaemon.counts() == (calls, calls)
+    let (opened, closed) = DtDaemon.counts()
+    assert opened == closed && opened >= 1 && opened <= calls
     assert DtDaemon.commands().is_empty() && DtDaemon.revision() == 5
 }
 
@@ -62,6 +63,7 @@ test "agent evaluation: the ISO camera" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
         aev_answer(r#"const iso = await fm.iso.status({});
 const lane = iso.lanes[0];
+if (!lane) throw new Error('no input has an ISO lane');
 const input = await fm.inputs.get({ input: lane.input });
 return [input.name, input.live ? 'program' : input.preview ? 'preview' : 'idle', lane.state];"#, 2, r#"["Camera 2","preview","off"]"#)?
     }

@@ -39,3 +39,19 @@ test "wasm scripts: the largest piece and the longest log fit one line, and bad 
     state.problem = .Some("both")
     assert (try sdp_message(.Module { module: state }).validate()).is_err()
 }
+
+test "wasm scripts: a row names the module's digest and size, and a row of text says nothing of modules" {
+    let plain = sdp_row(4)
+    assert !std.json.encode(plain).contains("module")
+    let row = ScriptDeskRow { module: .Some(ScriptDeskModule { sha256: std.text.repeat("0f", 32), bytes: MAX_SCRIPT_MODULE_BYTES }), ..plain.clone() }
+    let sent = sdp_message(.List { rows: [row.clone(), sdp_row(5)] })
+    sent.validate()?
+    assert decode_server_line(encode_server_line(.ScriptDesk(sent.clone()))?)? == .ScriptDesk(sent)
+    let bad = [
+        ScriptDeskRow { module: .Some(ScriptDeskModule { sha256: std.text.repeat("0F", 32), bytes: 9 }), ..plain.clone() },
+        ScriptDeskRow { module: .Some(ScriptDeskModule { sha256: "0f", bytes: 9 }), ..plain.clone() },
+        ScriptDeskRow { module: .Some(ScriptDeskModule { sha256: std.text.repeat("0f", 32), bytes: MAX_SCRIPT_MODULE_BYTES + 1 }), ..plain.clone() },
+        // A script that the project lost has no module either.
+        ScriptDeskRow { script: 4, name: "", missing: true, issue: .Some("script_missing"), run: .Idle, verbs: [], needs_edit: false, needs_audio: false, module: row.module.clone() }]
+    for r in bad { assert (try sdp_message(.List { rows: [r.clone()] }).validate()).is_err() }
+}

@@ -1,0 +1,94 @@
+namespace freemix_studio_main
+
+// Reads one event of a window for the keys of this console. Main thread only.
+
+// NSEvent types: buttons and wheel by what they press, and what the system
+// sends for a system-wide key.
+priv const EVENT_LEFT: u64 = 1
+priv const EVENT_RIGHT: u64 = 3
+priv const EVENT_KEY: u64 = 10
+priv const EVENT_SYSTEM: u64 = 14
+priv const EVENT_WHEEL: u64 = 22
+priv const EVENT_OTHER: u64 = 25
+
+/// The presses that an event holds, most often one or none. `tile` is the
+/// input under the pointer; a key has none.
+priv fn keys_presses(event: Ref, mut rest: WheelRest, tile: Option<u64>) -> Vec<freemix.automation.KeymapPress> needs { OutputKit, KeyKit } {
+    let out: Vec<freemix.automation.KeymapPress> = []
+    match OutputKit.kind(event) {
+        EVENT_KEY => if keys_from_key(KeyFacts { code: KeyKit.code(event), flags: KeyKit.flags(event), repeated: KeyKit.repeated(event),
+            typed: event_text(KeyKit.typed(event)), plain: event_text(KeyKit.plain(event)) }) is .Some(press) { return [press].to_vec() }
+        EVENT_LEFT => if keys_from_button(0, KeyKit.flags(event)) is .Some(press) { out.push(press) }
+        EVENT_RIGHT => if keys_from_button(1, KeyKit.flags(event)) is .Some(press) { out.push(press) }
+        EVENT_OTHER => if keys_from_button(KeyKit.button(event), KeyKit.flags(event)) is .Some(press) { out.push(press) }
+        EVENT_WHEEL => { out = keys_from_wheel(mut rest, KeyKit.turn_x(event), KeyKit.turn_y(event), KeyKit.fine(event), KeyKit.flags(event)) }
+        _ => {}
+    }
+    for i in 0..out.len() { out[i].tile = tile }
+    out
+}
+
+/// Offers an event to the keys of this console, before AppKit gets it. True:
+/// it was used. What it asks for is added to `asks`.
+priv fn keys_window_event(mut s: KeysPage, mut rest: WheelRest, win: Ref, event: Ref, page: Option<str>, tile: Option<u64>, selected: Option<u64>, now: u64,
+    mut asks: Vec<freemix.studio_admin.KeymapAsk>) -> bool needs { OutputKit, KeyKit } {
+    if win.raw == 0 || event.raw == 0 || OutputKit.main_thread() == 0 { return false }
+    // Another window, sheet or panel keeps its own.
+    let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
+    if !ours || !KeyKit.is_key(win) || (s.map.bindings.is_empty() && s.recording_until == 0) { return false }
+    let focus = keys_focus(focus_for(window_responder(win)))
+    let used = false
+    for press in keys_presses(event, mut rest, tile) {
+        match keys_event(mut s, press, page, focus, selected, now / 1_000_000) {
+            .Pass => {}
+            .Used => { used = true }
+            .Ask(ask) => {
+                used = true
+                asks.push(ask)
+            }
+        }
+    }
+    used
+}
+
+/// The system-wide keys that the system gave us, with its name for each.
+priv struct KeysSystem { held: Vec<(KeysSystemKey, u64)> = [], seen: freemix.automation.Keymap = freemix.automation.Keymap {} }
+
+/// Asks for the keys that are new and gives back the others. The page says
+/// which one the system refused, most often because another program has it.
+priv fn keys_system_follow(mut g: KeysSystem, mut s: KeysPage) needs { KeyKit } {
+    if g.seen == s.map { return }
+    g.seen = s.map.clone()
+    let want = keys_system_wanted(s.map, s.platform)
+    let kept: Vec<(KeysSystemKey, u64)> = []
+    for row in g.held { if want.any({ w => w == row.0 }) { kept.push(row.clone()) } else { let _ = KeyKit.hot_drop(row.1) } }
+    g.held = move kept
+    for w in want {
+        if g.held.any({ row => row.0 == w }) { continue }
+        let out: [u64; 1] = [0]
+        // "FMix", then a number of no meaning.
+        if KeyKit.hot_add(w.code, w.modifiers, 0x464D6978, KeyKit.hot_target(), 0, mut out) == 0 && out[0] != 0 { g.held.push((w.clone(), out[0])) }
+        else {
+            let keys = freemix.automation.keymap_stroke_text(w.stroke)
+            keys_say(mut s, "The system refused ${keys}. Another program may have it.", "El sistema no ha dado ${keys}. Puede tenerla otro programa.")
+        }
+    }
+}
+
+priv fn keys_system_end(mut g: KeysSystem) needs { KeyKit } {
+    for row in g.held { let _ = KeyKit.hot_drop(row.1) }
+    g.held.clear()
+}
+
+/// A press of a system-wide key, which comes as an event of the system: 6 is
+/// down, and its data is the system's name for the key.
+priv fn keys_system_event(g: KeysSystem, mut s: KeysPage, event: Ref, selected: Option<u64>, now: u64) -> Option<freemix.studio_admin.KeymapAsk> needs { OutputKit, KeyKit } {
+    if g.held.is_empty() || OutputKit.kind(event) != EVENT_SYSTEM || KeyKit.subtype(event) != 6 { return .None }
+    let name = KeyKit.data(event)
+    for row in g.held {
+        if row.1.to_i64() != name { continue }
+        let press = freemix.automation.KeymapPress { stroke: row.0.stroke.clone(), system: true }
+        if keys_event(mut s, press, .None, .Free, selected, now / 1_000_000) is .Ask(ask) { return .Some(ask) }
+    }
+    .None
+}

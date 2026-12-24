@@ -1,0 +1,145 @@
+namespace freemixd_main
+
+priv fn room_show(linear: bool) -> (freemix.live_video.Cache, freemix.engine.ShowState, freemix.model.Project, Vec<freemix.render.SourceFrame>)
+    fails { BootError } {
+    let project = default_demo_project()?
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 192, height: 108 }
+    let cache = freemix.live_video.Cache.new()
+    cache.linear.enabled = linear
+    (move cache, freemix.engine.ShowState.demo(), move project, [])
+}
+
+test "picture room: a linear show gets the same pictures from the room as without it, and its cache and frames back" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable, PictureRoom.Live, PictureSpare.Off, PictureRenderer.Room } {
+        let (alone, show, project, none) = room_show(true)?
+        // Nobody is in the room yet.
+        assert !PictureRoom.open()
+        let want = PictureRenderer.draw(mut alone, show, project, mut none, .Program, 192, 108)?
+        let deep = freemix.live_video.deep_options(freemix.types.BT709_LIMITED)
+        let want_deep = PictureRenderer.light(mut alone, show, project, mut none, .Bus(.Program), deep, false)?
+        scope {
+            let room = fork { picture_room() }
+            let seen: Option<()> = try room_rounds(show, project, want, want_deep, deep)
+            PictureRoom.close()
+            std.tasks.Task.join_ok(move room)
+            assert seen.is_some()
+        }
+        assert !PictureRoom.open()
+        assert PictureRenderer.draw(mut alone, show, project, mut none, .Program, 192, 108)? == want
+    }
+}
+
+priv fn room_rounds(show: freemix.engine.ShowState, project: freemix.model.Project, want: freemix.types.RawVideo, want_deep: freemix.types.RawVideo,
+    deep: freemix.live_video.FloatOptions) needs { PictureRenderer, PictureRoom, std.tasks.Tasks }
+    fails { BootError, freemix.live_video.VideoError } {
+    while !PictureRoom.open() { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    let (cache, _, _, frames) = room_show(true)?
+    frames.push(freemix.render.SourceFrame.new(77, want))
+    for _ in 0..3 {
+        PictureRenderer.advance_mixes(mut cache, show, project, mut frames)
+        assert PictureRenderer.draw(mut cache, show, project, mut frames, .Program, 192, 108)? == want
+        assert PictureRenderer.light(mut cache, show, project, mut frames, .Bus(.Program), deep, false)? == want_deep
+        assert cache.linear.enabled && frames.len() == 1 && frames[0].frame == want
+    }
+    // A refusal is a refusal, and the frames are still here.
+    assert (try PictureRenderer.output(mut cache, show, project, mut frames, freemix.types.OutputId { value: 999 }, 192, 108)).is_err()
+    assert frames.len() == 1 && cache.linear.enabled
+}
+
+test "picture room: an 8-bit show without a grade never enters it" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable, PictureRoom.Live, PictureSpare.Off, PictureRenderer.Room } {
+        let (cache, show, project, frames) = room_show(false)?
+        // With nobody to answer, a question would never return.
+        let _ = PictureRoom.open()
+        assert ask_room(mut cache, show, project, mut frames, .Mixes).is_none()
+        assert PictureRenderer.draw(mut cache, show, project, mut frames, .Program, 192, 108)?.data.len() == 192 * 108 * 4
+    }
+}
+
+/// Counts what the room was asked, and has it drawn there.
+priv fn graded_rounds(show: freemix.engine.ShowState, project: freemix.model.Project, want: freemix.types.RawVideo)
+    needs { PictureRoom, PictureSpare, std.tasks.Tasks } fails { BootError } {
+    while !PictureRoom.open() { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    let (cache, _, _, frames) = room_show(false)?
+    for _ in 0..3 {
+        assert ask_room(mut cache, show, project, mut frames, .Mixes) is .Some(.Mixes)
+        let answer = ask_room(mut cache, show, project, mut frames, .Bus { bus: .Program, width: 192, height: 108 })
+        assert answer is .Some(.Picture(picture)) && picture == want
+        assert !cache.linear.enabled
+    }
+}
+
+test "picture room: a graded 8-bit show is drawn in the room, with the bytes of one thread" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable, PictureRoom.Live, PictureSpare.Off, PictureRenderer.Room } {
+        let (alone, show, project, none) = room_show(false)?
+        let plain = PictureRenderer.draw(mut alone, show, project, mut none, .Program, 192, 108)?
+        show.grading.program = .Some(.Inline { values: freemix.model.GradeValues { exposure_millistops: -700, contrast_milli: 1_100 } })
+        assert !PictureRoom.open()
+        let want = PictureRenderer.draw(mut alone, show, project, mut none, .Program, 192, 108)?
+        assert want.data != plain.data
+        scope {
+            let room = fork { picture_room() }
+            let seen: Option<()> = try graded_rounds(show, project, want)
+            PictureRoom.close()
+            std.tasks.Task.join_ok(move room)
+            assert seen.is_some()
+        }
+    }
+}
+
+/// Counts its turns.
+priv service SpareTurns { fn count() -> u64 }
+
+priv layer CountedSpare: PictureSpare, SpareTurns {
+    let turns: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn turn() { let _ = turns.fetch_add(1, std.sync.Ordering.Relaxed) }
+    fn count() -> u64 { turns.load(std.sync.Ordering.Relaxed) }
+}
+
+test "picture room: with turns for the show's thread the pictures are the same" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable, PictureRoom.Live, CountedSpare, PictureRenderer.Room } {
+        let (alone, show, project, none) = room_show(true)?
+        let want = PictureRenderer.draw(mut alone, show, project, mut none, .Program, 192, 108)?
+        let deep = freemix.live_video.deep_options(freemix.types.BT709_LIMITED)
+        let want_deep = PictureRenderer.light(mut alone, show, project, mut none, .Bus(.Program), deep, false)?
+        assert SpareTurns.count() == 0
+        scope {
+            let room = fork { picture_room() }
+            let seen: Option<()> = try room_rounds(show, project, want, want_deep, deep)
+            PictureRoom.close()
+            std.tasks.Task.join_ok(move room)
+            assert seen.is_some()
+        }
+        // Closed while nobody draws: the question comes back at once.
+        assert PictureRoom.answer(0) is .Gone
+    }
+}
+
+/// Answers late, without drawing.
+priv fn slow_room() needs { PictureRoom, std.tasks.Tasks } {
+    while PictureRoom.next() is .Some(job) {
+        let _ = try std.tasks.sleep(std.time.millis(20))
+        PictureRoom.finish(move job)
+    }
+}
+
+priv fn slow_question(show: freemix.engine.ShowState, project: freemix.model.Project) needs { PictureRoom, PictureSpare, SpareTurns, std.tasks.Tasks }
+    fails { BootError } {
+    while !PictureRoom.open() { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    let (cache, _, _, frames) = room_show(true)?
+    assert ask_room(mut cache, show, project, mut frames, .Mixes).is_none()
+    assert SpareTurns.count() > 0 && cache.linear.enabled
+}
+
+test "picture room: a slow picture leaves the show's thread its turns" {
+    provide { std.tasks.PoolTasks, PictureRoom.Live, CountedSpare } {
+        let (_, show, project, _) = room_show(true)?
+        scope {
+            let room = fork { slow_room() }
+            let seen: Option<()> = try slow_question(show, project)
+            PictureRoom.close()
+            std.tasks.Task.join_ok(move room)
+            assert seen.is_some()
+        }
+    }
+}

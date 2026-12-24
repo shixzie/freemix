@@ -91,3 +91,61 @@ test "journal progress: interrupted replacement keeps one checked position witho
     }
     assert old > 0 && new > 0
 }
+
+priv fn pg_timer_project() -> freemix.model.Project {
+    let p = t_project(3, "Timers")
+    p.production_clocks = [freemix.model.ProductionClock { id: 8, name: "T", kind: .ShowElapsed }]
+    p.production_clock_runs = [freemix.model.ProductionClockRun { clock: 8, value_ms: 7, running: true, utc_ms: .Some(1_000) }]
+    p
+}
+
+test "journal progress: timer anchors leave the mark as an older daemon reads it, and one follows the other" {
+    provide { std.sys.MemFs } {
+        let root = "/anchors.freemix"
+        let p = pg_timer_project()
+        save_project_bundle(root, p)?
+        let mark = JournalProgress { sequence: 0, revision: 0, frame: 30, project_sha256: project_digest(p)? }
+        write_journal_progress(root, mark)?
+        let old_bytes = std.sys.Fs.read_text(journal_progress_path(root))?
+        assert !std.sys.Fs.exists(journal_timers_path(root))?
+        mark.timers = [ProgressTimer { clock: 8, value_ms: 90, utc_ms: 5_000 }]
+        write_journal_progress(root, mark)?
+        // The mark has not changed by a byte, and its strict form reads it.
+        assert std.sys.Fs.read_text(journal_progress_path(root))? == old_bytes
+        let strict = std.json.decode<ProgressDocument>(old_bytes)?
+        assert strict.progress.frame == 30 && strict.checksum == sha256_text(std.json.encode(strict.progress))
+        assert recover_bundle(root)?.progress == .Some(mark.clone())
+        assert recover_bundle(root)?.realized_project().production_clock_runs[0].utc_ms == .Some(5_000)
+        // An older daemon goes on and leaves the anchors behind: they belong to another project.
+        let anchors = std.sys.Fs.read_text(journal_timers_path(root))?
+        p.production_clock_runs[0].value_ms = 8
+        save_project_bundle(root, p)?
+        let next = JournalProgress { sequence: 0, revision: 0, frame: 40, project_sha256: project_digest(p)? }
+        write_journal_progress(root, next)?
+        assert !std.sys.Fs.exists(journal_timers_path(root))?
+        std.sys.Fs.write_atomic(journal_timers_path(root), std.bytes.of_str(anchors))?
+        assert recover_bundle(root)?.progress == .Some(next)
+        let _ = abandon_to_checkpoint(root)?
+        assert !std.sys.Fs.exists(journal_timers_path(root))? && !std.sys.Fs.exists(journal_progress_path(root))?
+    }
+}
+
+test "journal progress: a mark with fields of another version is read, and a changed one still refused" {
+    provide { std.sys.MemFs } {
+        let root = "/newer.freemix"
+        let p = pg_timer_project()
+        save_project_bundle(root, p)?
+        let digest = project_digest(p)?
+        // As written before there were anchors at all, then with anchors inside, then by some later version.
+        for (more, timers) in [("", 0u64), (",\"timers\":[{\"clock\":8,\"value_ms\":1,\"utc_ms\":2}]", 1u64), (",\"later\":{\"a\":[1,2]}", 0u64)] {
+            let body = "{\"sequence\":0,\"revision\":0,\"project_sha256\":\"${digest}\",\"frame\":21,\"movie\":null${more}}"
+            let text = "{\"progress\":${body},\"checksum\":\"${sha256_text(body)}\"}"
+            std.sys.Fs.make_dir_all(journal_directory(root))?
+            std.sys.Fs.write_atomic(journal_progress_path(root), std.bytes.of_str(text))?
+            let .Some(mark) = recover_bundle(root)?.progress else { assert false; return }
+            assert mark.frame == 21 && mark.timers.len() == timers
+            std.sys.Fs.write_atomic(journal_progress_path(root), std.bytes.of_str(text.replace("\"frame\":21", "\"frame\":22")))?
+            assert (try recover_bundle(root)).is_err()
+        }
+    }
+}

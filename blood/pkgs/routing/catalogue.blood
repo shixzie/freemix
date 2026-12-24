@@ -2,7 +2,7 @@ namespace freemix.routing
 
 pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID | freeze ID | unfreeze ID"
 pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - | category ID CATEGORY_ID|- | color ID red|orange|yellow|green|teal|blue|purple|pink|- | import ID~NAME_OR_DASH~URI..."
-pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | scene:SCENE_ID (add only) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
+pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | scene:SCENE_ID (add only) | admission:ID (from remote sources) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
 
 priv fn nibble(byte: u8) -> u8 fails { Usage } {
     if byte >= '0' && byte <= '9' { return byte - '0' }
@@ -39,6 +39,7 @@ pub fn input_source(text: str) -> freemix.protocol.WireInputSource fails { Usage
     let value = pair.after.clone()
     // Before the shared check below, which asks whether it can replace.
     if pair.before == "scene" { return .Scene { scene: freemix.protocol.WireSceneId { value: positive(value, "scene ID")? } } }
+    if pair.before == "admission" { return .Admitted { admission: positive(value, "admission ID")? } }
     let src: freemix.protocol.WireInputSource = match pair.before {
         "media" => .Media { uri: value },
         "image" => .Image { uri: value },

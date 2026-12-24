@@ -1,0 +1,38 @@
+namespace freemix.control
+
+test "timecode authority: an edit with undo that survives a restart, protects its input and reports what it hears" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "timecode.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pc_new_project()?
+        project.settings.frame_rate = freemix.types.FPS_25
+        project.settings.video.rate = project.settings.frame_rate
+        let input = project.inputs[1].id.value
+        let core = ControlCore.from_project(config, project)?
+        let _ = save_control_project(mut core)?
+        assert !std.json.encode(core.project_template).contains("house_timecode") && clock_page(core)?.timecode.is_none()
+        let editor = pc_caller(.Graphics)
+        let source = freemix.protocol.ClockDeskTimecode {
+            input: .Some(freemix.protocol.WireInputId { value: input }), channel: 2, zone: "UTC+01:00",
+            output: .Some(freemix.protocol.ClockDeskTimecodeOutput { bus: 7, side: .Right }),
+        }
+        let set = clock_order("set", .Timecode { source: .Some(source.clone()) })?
+        assert recovery_submit(mut core, pc_caller(.Operator), set)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        assert pc_accepted_revision(recovery_submit(mut core, editor, set)?) == 1
+        let page = clock_page(core)?
+        assert page.timecode is .Some(t) && t.source == source && t.state == .Waiting && t.alarm
+        let bad = clock_order("bad", .Timecode { source: .Some(freemix.protocol.ClockDeskTimecode { input: .Some(freemix.protocol.WireInputId { value: 999 }), zone: "UTC" }) })?
+        assert recovery_submit(mut core, editor, bad)? is .Rejected { .. }
+        core.engine.runtime_update { mut show => freemix.engine.observe_house_timecode(mut show, .Some(freemix.engine.HouseSample {
+            phase: .Locked, frame: 1, rate: 25, speed_permille: 1000,
+            timecode: .Some(freemix.types.Timecode { hours: 10, minutes: 0, seconds: 0, frames: 12, drop_frame: false }) })) }
+        assert clock_page(core)?.timecode is .Some(now) && now.state == .Locked && !now.alarm && now.text == .Some("10:00:00:12")
+        let back = recover_control_core(config, root)?
+        assert clock_page(back)?.timecode is .Some(kept) && kept.source == source && kept.state == .Waiting
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        assert recovery_submit(mut core, editor, pc_cmd("u", "u", .Undo { expected_edit: edit }))? is .Accepted { .. }
+        assert clock_page(core)?.timecode.is_none() && core.project_template.house_timecode.is_none()
+        assert recovery_submit(mut core, editor, pc_cmd("r", "r", .Redo { expected_edit: edit }))? is .Accepted { .. }
+        assert clock_page(core)?.timecode is .Some(again) && again.source == source
+    }
+}

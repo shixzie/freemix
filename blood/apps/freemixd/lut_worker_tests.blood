@@ -21,7 +21,7 @@ priv fn lut_import_command(id: str, revision: u64, file: str = "film") -> freemi
 }
 
 test "grade depth: an imported LUT is copied, recorded, saved and there again after a restart" {
-    provide { LutRig } {
+    provide { Vetting.Off, LutRig } {
         std.sys.Fs.make_dir_all("${LUT_SHOW}/assets/looks")?
         std.sys.Fs.write_atomic("${LUT_SHOW}/assets/looks/film.cube", std.bytes.of_str(LUT_TEXT))?
         std.sys.Fs.write_atomic("${LUT_SHOW}/assets/looks/bad.cube", std.bytes.of_str("LUT_3D_SIZE 2\n0 0\n"))?
@@ -64,7 +64,7 @@ test "grade depth: an imported LUT is copied, recorded, saved and there again af
 }
 
 test "grade depth: the show asks for each table once and hears of a damaged file" {
-    provide { std.sys.MemFs, LutQueue.Live, std.sys.Stdio.Capture } {
+    provide { Vetting.Off, std.sys.MemFs, LutQueue.Live, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all(LUT_SHOW)?
         let live = new_media()
         let show = freemix.engine.ShowState.demo()

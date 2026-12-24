@@ -1,0 +1,5 @@
+# Options of the FreeMix system service. After a change: systemctl restart freemix
+# `freemixd help` and `man freemixd` list all of them.
+FREEMIX_OPTIONS="--native-media --listen 127.0.0.1:8870 --control-listen 127.0.0.1:8871"
+# Another show than /var/lib/freemix/show.freemix:
+#FREEMIX_SHOW=/srv/shows/evening.freemix

@@ -1,0 +1,56 @@
+namespace freemix_cli_main
+
+priv fn adm_words(line: str) -> SourceCall fails { CliUsageError } { parse_source_words(line.split(" ").view_of())? }
+
+test "admission: every kind has its words, and an address with a login in it is refused" {
+    assert adm_words("list")? == .List && adm_words("files 3")? == .Files { admission: 3 }
+    assert adm_words("admit Van network srt://10.0.0.2:9000 login=van listen retries=5")? == .Change(.Admit { version: "check", name: "Van",
+        source: .Network { endpoint: "srt://10.0.0.2:9000", login: "van", listener: true, retries: 5 } })
+    assert adm_words("admit Cam camera v4l2:/dev/video0 1280x720@30000/1001 mic=pulse:mic")? == .Change(.Admit { version: "check", name: "Cam",
+        source: .Camera { key: "v4l2:/dev/video0", width: 1280, height: 720, rate_num: 30_000, rate_den: 1_001, microphone: "pulse:mic" } })
+    assert adm_words("admit Desk screen 1 30 cursor")? is .Change(.Admit { source: .Screen { screen: 1, cursor: true, audio: false, .. }, .. })
+    assert adm_words("admit Guest omt 10.0.0.2:6400")? is .Change(.Admit { source: .Omt { .. }, .. })
+    assert adm_words("admit Clips files /media/today")? is .Change(.Admit { source: .Files { .. }, .. })
+    for bad in ["admit Van network srt://u:secret@10.0.0.2:9000", "admit Van network srt://10.0.0.2:9000?passphrase=secret", "admit Clips files today",
+        "admit Clips files /media/../etc", "admit Cam camera key 1280", "admit Van", "revoke 0", "revoke", "admit Van browser http://x"] {
+        assert (try adm_words(bad)) is .Err(e) && !e.message.contains("secret")
+    }
+}
+
+test "admission: listing needs the desk, a change the Admin, and a list with files of this computer too" {
+    let call = parse_remote(["127.0.0.1:9000", "source", "revoke", "4"].to_vec())?
+    assert remote_role(call.action) == .Admin && remote_role(parse_remote(["127.0.0.1:9000", "source"].to_vec())?.action) == .Operator
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_durable("list.csv", "name,source\nTruck,admission:3\n", .Stable)?
+        std.sys.Fs.write_durable("files.json", r#"[{"name":"Clip","source":"/media/a.mov"}]"#, .Stable)?
+        std.sys.Fs.write_durable("bad.csv", "name,source\nTruck,nothing\n", .Stable)?
+        let batch = load_input_list(parse_remote(["127.0.0.1:9000", "input", "batch", "list.csv"].to_vec())?)?
+        assert batch.action is .Source { call: .Batch { rows, .. } } && rows.len() == 1 && remote_role(batch.action) == .Graphics
+        assert remote_role(load_input_list(parse_remote(["127.0.0.1:9000", "input", "batch", "files.json"].to_vec())?)?.action) == .Admin
+        assert (try load_input_list(parse_remote(["127.0.0.1:9000", "input", "batch", "bad.csv"].to_vec())?)) is .Err(e) && e.message.starts_with("row 1:")
+        assert (try load_input_list(parse_remote(["127.0.0.1:9000", "input", "batch", "none.csv"].to_vec())?)).is_err()
+        assert (try load_input_list(parse_remote(["127.0.0.1:9000", "input", "batch", "list.csv", "--key", "k"].to_vec())?)).is_err()
+    }
+}
+
+test "admission: an agent reads sources without addresses, uses them, and has no way to admit one" {
+    for spec in agent_catalogue() {
+        if !(spec.path.starts_with("sources.") || agent_sources_owns(spec.path)) { continue }
+        assert agent_sources_owns(spec.path) && !(spec.path.contains("admit") || spec.path.contains("revoke"))
+    }
+    assert agent_sources_plan("sources.list", asw_json("{}")?, "x")? is .Ask(.AdmissionRequest(ask)) && ask.action == .List { from: 0 }
+    for path in ["sources.admit", "sources.revoke", "sources.files"] { assert (try agent_sources_plan(path, asw_json("{}")?, "x")).is_err() }
+    let args = asw_json(r#"{"rows":[{"input":"9","name":"Truck","source":"admission:3","color":"teal"},{"input":"10","name":"Clip","source":"media:asset://a.mov","category":"2"}]}"#)?
+    let .Change(.Inputs { operation: .Batch { items } }) = agent_sources_plan("inputs.batch", args, "x")? else { assert false; return }
+    assert items.len() == 2 && items[0].source == .Admitted { admission: 3 } && items[1].category == .Some(2)
+    for bad in ["device:cam", "network:srt://h:1", "media:/etc/passwd", "system-audio:x"] {
+        let row = asw_json("{\"rows\":[{\"input\":\"9\",\"name\":\"T\",\"source\":\"${bad}\"}]}")?
+        assert (try agent_sources_plan("inputs.batch", row, "x")).is_err()
+    }
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let page = freemix.protocol.AdmissionMessage { server: server.clone(), request_id: "x", version: "v", file: "saved", total: 1, rows: [
+        freemix.protocol.AdmissionRow { id: 3, name: "Truck", kind: "network", state: "ready", inputs: [9], source: .Some(.Omt { address: "10.9.8.7:6400" }) }] }
+    let .Some(reply) = agent_sources_reply("x", server, .Admission(page))? else { assert false; return }
+    let text = reply.data.encode()
+    assert text.contains("Truck") && text.contains("\"9\"") && !text.contains("10.9.8.7")
+}

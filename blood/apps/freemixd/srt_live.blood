@@ -4,8 +4,13 @@ namespace freemixd_main
 // `SrtFeeds.pump_once`; the frame tick only takes from bounded queues.
 // Outputs run in the existing encoder supervisor: see `srt_output_spec`.
 
+/// Pictures one input may always hold, and the most it may hold while they fit in `SRT_ROOM_BYTES`.
+/// Encoders pack sound a third of a second at a time, and FFmpeg hands on pictures in the same bursts.
 priv const SRT_BUFFER_FRAMES: u64 = 8
-/// Whole pictures held before a new connection starts to play.
+priv const SRT_BURST_FRAMES: u64 = 16
+priv const SRT_ROOM_BYTES: u64 = 268_435_456
+/// Whole pictures held before a connection starts to play. Each time an input runs dry it holds
+/// this many more before it plays on, up to five eighths of its room, if it has room for bursts.
 priv const SRT_PRIME_FRAMES: u64 = 2
 priv const SRT_RATE: u64 = 48_000
 /// All queued pictures of all SRT inputs together.
@@ -84,6 +89,9 @@ priv struct SrtReader {
     /// Sound still to arrive that belongs to ticks already played or dropped.
     debt: u64 = 0
     primed: bool = false
+    /// Most pictures held, and how many a start waits for. What was learned outlives a connection.
+    room: u64 = SRT_BUFFER_FRAMES
+    reserve: u64 = SRT_PRIME_FRAMES
     /// This connection's clock, counting what has left the queues.
     frames_out: u64 = 0
     samples_out: u64 = 0
@@ -101,6 +109,9 @@ priv struct SrtTable {
 }
 
 priv fn srt_frame_bytes(p: SrtInputPlan) -> u64 { p.canvas.width * p.canvas.height * 4 }
+priv fn srt_room(p: SrtInputPlan) -> u64 {
+    std.num.clamp<u64>(SRT_ROOM_BYTES / std.num.max<u64>(srt_frame_bytes(p), 1), SRT_BUFFER_FRAMES, SRT_BURST_FRAMES)
+}
 priv fn srt_stride(p: SrtInputPlan) -> u64 { p.grant.channels * 4 }
 
 /// FFmpeg's complete arguments. The address, passphrase and stream ID are not among them.
@@ -240,7 +251,7 @@ priv fn srt_alive(mut r: SrtReader, now_ms: u64) {
 priv fn srt_read_video(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
     fails { freemix.process.ProcError } {
     let size = srt_frame_bytes(r.plan)
-    for _ in 0..SRT_BUFFER_FRAMES * 4 {
+    for _ in 0..r.room * 4 {
         if r.partial.is_empty() { r.partial = Vec.zeroed_u8(size) }
         let .Moved { bytes } = freemix.process.Processes.read(id, .Stdout, mut r.partial[r.filled..])? else { return }
         srt_alive(mut r, now_ms)
@@ -251,7 +262,7 @@ priv fn srt_read_video(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.p
         let done: Vec<u8> = []
         std.mem.swap(mut done, mut r.partial)
         r.frames.push(move done)
-        if r.frames.len() > SRT_BUFFER_FRAMES { srt_drop_tick(mut r) }
+        if r.frames.len() > r.room { srt_drop_tick(mut r) }
     }
 }
 
@@ -267,7 +278,7 @@ priv fn srt_read_audio(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.p
         r.sound.push_bytes(buf[owed..bytes])
         r.sound_bytes = r.sound_bytes.saturating_add(bytes)
         // With pictures their queue sets the pace; half a second more covers uneven muxing.
-        let cap = (srt_tick_at(r.plan, SRT_BUFFER_FRAMES) + SRT_RATE / 2) * stride
+        let cap = (srt_tick_at(r.plan, r.room) + SRT_RATE / 2) * stride
         while r.sound.len() > cap {
             if r.plan.grant.video { srt_drop_tick(mut r) } else {
                 r.dropped += 1
@@ -355,12 +366,18 @@ priv fn srt_take_sound(mut r: SrtReader, n: u64) -> Vec<f32> {
 priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
     if !r.life.is_connected() || samples > SRT_RATE / 2 { return .None }
     let video = r.plan.grant.video
-    let need = if video && !r.primed { SRT_PRIME_FRAMES } else { 1u64 }
+    let need = if video && !r.primed { r.reserve } else { 1u64 }
     // Sound that stopped while pictures pile up must not hold them back.
     let heard = !r.plan.grant.audio || r.sound.len() >= samples * srt_stride(r.plan) ||
-        (video && r.frames.len() >= SRT_BUFFER_FRAMES)
+        (video && r.frames.len() >= r.room)
     if (video && r.frames.len() < need) || !heard {
-        if r.primed { r.underruns += 1 }
+        // Also while the reserve fills up again: the show did want these ticks.
+        if r.frames_out > 0 || r.primed { r.underruns += 1 }
+        // Without room for more than the least, a larger reserve would only overflow sooner.
+        if video && r.primed && r.room > SRT_BUFFER_FRAMES {
+            r.primed = false
+            r.reserve = std.num.min<u64>(r.reserve + SRT_PRIME_FRAMES, r.room * 5 / 8)
+        }
         return .None
     }
     r.primed = true
@@ -417,13 +434,15 @@ pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env
     fn start(plans: Vec<SrtInputPlan>, now_ms: u64) fails { MediaError } {
         let readers: Vec<SrtReader> = []
         let bytes: u64 = 0
+        let wide: u64 = 0
+        for p in plans { if p.grant.video { wide += srt_frame_bytes(p) * (srt_room(p) + 1) } }
         for p in plans {
             if p.grant.video { bytes += srt_frame_bytes(p) * (SRT_BUFFER_FRAMES + 1) }
             if bytes > SRT_MAX_BYTES { fail MediaError { message: "SRT inputs need too much memory" } }
             let life = freemix.network.SrtLiveLife.new(p.link, now_ms) catch {
                 _ => fail MediaError { message: "SRT settings were refused" }
             }
-            readers.push(SrtReader { plan: p.clone(), life: move life })
+            readers.push(SrtReader { plan: p.clone(), life: move life, room: if wide > SRT_MAX_BYTES { SRT_BUFFER_FRAMES } else { srt_room(p) } })
         }
         state.with { mut t =>
             srt_end_all(mut t)

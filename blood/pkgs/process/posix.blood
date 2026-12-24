@@ -153,6 +153,9 @@ priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.Proc
         let _ = try std.os.Libc.fcntl(e.in_parent, F_SETPIPE_SZ, std.num.min<u64>(spec.stdin_bytes, 1_048_576).to_i32())
     }
     if spec.stdout { open_pipe(mut e.out_parent, mut e.out_child, true)? }
+    if spec.stdout && spec.stdout_bytes > 0 && std.os.linux() {
+        let _ = try std.os.Libc.fcntl(e.out_parent, F_SETPIPE_SZ, std.num.min<u64>(spec.stdout_bytes, 1_048_576).to_i32())
+    }
     open_pipe(mut e.err_parent, mut e.err_child, true)?
     match spec.extra {
         .Off => (),
@@ -351,8 +354,17 @@ priv fn forget(mut t: Table, i: u64) needs { std.os.Libc, std.sys.ProcSys } {
     sweep(mut t)
 }
 
-priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
+/// FreeMix's own programs lie beside this one: see `freemix.install`. Finding this
+/// one reads a link, so whoever provides `Processes.Posix` has `std.sys.Fs`.
+priv fn own_spec(spec: ProcSpec) -> ProcSpec needs { std.os.Libc } {
+    if !freemix.install.is_own(spec.program) { return spec.clone() }
+    let path = std.os.self_path() catch { _ => return spec.clone() }
+    ProcSpec { program: freemix.install.program_path(freemix.install.dir_of(path), spec.program), ..spec.clone() }
+}
+
+priv fn start_child(mut t: Table, asked: ProcSpec) -> u64
     needs { std.os.Libc, std.sys.ProcSys } fails { ProcError } {
+    let spec = own_spec(asked)
     if !posix() { fail ProcError.Unsupported }
     check_spec(spec)?
     if t.ending.sealed { fail ProcError.ShuttingDown }

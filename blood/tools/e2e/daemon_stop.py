@@ -1,5 +1,5 @@
 """The runs behind daemon_stop.sh. Linux only: it reads /proc."""
-import collections, concurrent.futures as pool, glob, itertools, os, random, secrets, shutil
+import threading, collections, concurrent.futures as pool, glob, itertools, os, random, secrets, shutil
 import signal, socket, statistics, subprocess, sys, time, urllib.request
 
 BIN, WORK, DAEMON, RUNS, JOBS = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
@@ -11,10 +11,22 @@ number = itertools.count(1)
 random.seed(7)
 
 
+# Below the kernel's own range (from 32768), so no outgoing connection takes one between
+# this look and the daemon's bind, and never the same one twice.
+PORTS_LOCK = threading.Lock()
+PORTS = iter(range(20000 + os.getpid() % 6000, 32000))
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    with PORTS_LOCK:
+        for port in PORTS:
+            with socket.socket() as s:
+                try:
+                    s.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    continue
+    raise RuntimeError("no free port")
 
 
 def table():

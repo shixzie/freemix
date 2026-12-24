@@ -22,14 +22,14 @@ priv fn sst_files() -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn sst_read_all(launch: SocialLaunch) needs { SocialDesk, http.Client, std.sys.Clock } {
+priv fn sst_read_all(launch: SocialLaunch) needs { Vetting, SocialDesk, http.Client, std.sys.Clock } {
     let clients: Map<str, str> = Map.new()
     while social_picture_once(launch, mut clients) {}
 }
 
 test "social pictures: the queue, the message on air and its picture survive a restart without asking for it again" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
         for (name, red) in [("one", 203u8), ("photo", 90), ("two", 37)] { sst_serve(name, red) }
         let core = fd_core(pic_show())
         let stored: Vec<str> = []
@@ -83,7 +83,7 @@ test "social pictures: the queue, the message on air and its picture survive a r
 
 test "social pictures: a crash before the title was written finishes that write, and a held title stays held" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
         sst_serve("one", 203)
         let core = fd_core(pic_show())
         let stored: Vec<str> = []
@@ -119,7 +119,7 @@ test "social pictures: a crash before the title was written finishes that write,
 
 test "social pictures: a picture's file goes when no message needs it, and other files stay" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, http.Client.Stub(http.ClientStubConfig.empty()), SocialDesk.Live(launch) } {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, http.Client.Stub(http.ClientStubConfig.empty()), SocialDesk.Live(launch) } {
         sst_serve("one", 203)
         sst_serve("two", 37)
         let stored: Vec<str> = []
@@ -152,7 +152,7 @@ test "social pictures: a picture's file goes when no message needs it, and other
 
 test "social pictures: damaged files are refused, and a desk that cannot be read is set aside" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.bsky.app/one" }, 200, sst_file(9, 203, 100))
         sst_serve("two", 37)
         let folder = social_store_folder(SST_ROOT)

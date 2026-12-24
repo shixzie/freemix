@@ -1,0 +1,11 @@
+# The executables of a release. Cells are separated by one tab. macos: which of them the app holds.
+# name	entry symbol	linux	macos
+freemixd	freemixd_main.main	yes	yes
+freemix-cli	freemix_cli_main.main	yes	yes
+freemix-capture-node	freemix_capture_node.main	yes	yes
+freemix-desktop	freemix_desktop.main	yes	-
+freemix-browser	freemix_browser.main	yes	-
+freemix-dsp-host	freemix_dsp_host_main.main	yes	yes
+freemix-plugin-host	freemix_plugin_host_main.main	yes	yes
+freemix-verify	freemix_verify.main	yes	yes
+freemix-studio	freemix_studio_main.main	-	yes

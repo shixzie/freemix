@@ -1,0 +1,28 @@
+namespace freemix.live_audio
+
+test "timecode lane: one side of the aux bus is replaced whole, the other side and the other buses stay" {
+    let show = left_show()
+    for bus in 1..3 { show.inputs[1].strip.aux_sends[bus] = freemix.engine.EngineStripSend { enabled: true } }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let o = OutputPatch.new(8)?
+    let patch: Option<freemix.model.AudioPatch> = .Some(freemix.model.AudioPatch.new(8,
+        [opt_route(2, false, 0), opt_route(2, true, 1), opt_route(3, false, 2), opt_route(3, true, 3)])?)
+    for i in 0..8 {
+        let _ = a.render(show, [constant(1, 0.5), constant(2, 0.125), constant(3, 0.0)])?
+        let frames = a.master().len() / 2
+        o.render(a, patch)
+        let plain = o.block().to_vec()
+        let _ = a.render(show, [constant(1, 0.5), constant(2, 0.125), constant(3, 0.0)])?
+        let sound: Vec<f32> = Vec.filled(frames, 0.25f32)
+        a.put_aux(2, 1, sound)
+        a.put_aux(0, 0, sound)
+        a.put_aux(8, 0, sound)
+        o.render(a, patch)
+        if i < 4 { continue }
+        for f in 0..frames {
+            assert o.block()[f * 8 + 1] == 0.25
+            for c in [0u64, 2, 3] { assert std.f32.abs(o.block()[f * 8 + c] - plain[f * 8 + c]) < 0.0001 }
+        }
+        assert !(a.master().any { x => x == 0.25 })
+    }
+}

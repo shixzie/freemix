@@ -23,6 +23,8 @@ pub enum InputCommand {
     Freeze { input: WireInputId, frozen: bool }
     Categories { categories: Vec<InputCategoryStatus> }
     Import { items: Vec<WireImportItem> }
+    /// Every row becomes an input, in one edit, or none does.
+    Batch { items: Vec<WireBatchInput> }
     Remove { inputs: Vec<WireInputId> }
 }
 
@@ -40,6 +42,7 @@ pub fn InputCommand.token(cmd: InputCommand) -> str {
         .Freeze { .. } => "input_freeze_set",
         .Categories { .. } => "input_categories_set",
         .Import { .. } => "input_import_batch",
+        .Batch { .. } => "input_batch_add",
         .Remove { .. } => "inputs_remove",
     }
 }
@@ -90,6 +93,7 @@ priv fn source_valid(source: WireInputSource) -> bool {
         .Generator { tone_hz: .Some(hz), .. } => hz >= 1 && hz <= 20_000,
         .Generator { .. } | .Replay | .ProgramFeed | .PreviewFeed => true,
         .Scene { scene } => scene.value != 0,
+        .Admitted { admission } => admission != 0,
         .Image { uri } | .Media { uri } => uri.starts_with("asset://") && valid_label(uri, MAX_INPUT_SOURCE_BYTES),
         .Sequence { config } => config.is_valid(),
         .Slideshow { config } => config.is_valid(),
@@ -106,6 +110,7 @@ pub fn InputCommand.requests_import(cmd: InputCommand) -> bool {
     match cmd {
         .Replace { source: .Media { uri }, .. } => uri.starts_with("/"),
         .Import { items } => items.any { item => item.uri.starts_with("/") },
+        .Batch { items } => items.any { item => item.source is .Media { uri } && uri.starts_with("/") },
         _ => false,
     }
 }
@@ -135,6 +140,7 @@ pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
         // Item validation belongs to the ordered planner. Rejecting one
         // malformed row here would discard the rest of the batch.
         .Import { items } => !items.is_empty() && items.len() <= MAX_BATCH_IMPORT_ITEMS,
+        .Batch { items } => batch_valid(items.view_of()),
         .Remove { inputs } | .Reorder { inputs } => {
             let limit = if cmd is .Remove { .. } { MAX_BATCH_IMPORT_ITEMS } else { MAX_LIST_ITEMS }
             if inputs.is_empty() || inputs.len() > limit { fail catalogue_error("inputs") }

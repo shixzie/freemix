@@ -1,0 +1,23 @@
+namespace freemix.engine
+
+priv fn sa_pages(name: str) -> freemix.model.InputSourceSpec {
+    .Slideshow { config: freemix.model.SlideshowConfig { source: .List { items: [
+        freemix.model.SlideshowItem { asset_uri: "asset://decks/${name}-1.png" }, freemix.model.SlideshowItem { asset_uri: "asset://decks/${name}-2.png" },
+    ] } } }
+}
+
+test "presentation input: a slideshow takes new pages on air, and no other source does" {
+    let made = ok(ShowState.demo(), .Catalogue { edit: .Create { input: input5(), name: "Deck", source: sa_pages("a") } }).show
+    let air = ok(ok(made, .SelectPreview { input: input5() }).show, .Cut).show
+    assert input_on_air(air, input5())
+    let i = air.input_index(input5()) ?? 0
+    air.inputs[i].frozen = true
+    let next = ok(air, .Catalogue { edit: .Replace { input: input5(), source: sa_pages("b") } }).show
+    assert input_on_air(next, input5()) && next.inputs[i].frozen && next.inputs[i].generation != air.inputs[i].generation
+    assert next.inputs[i].saved_kind is .Some(.Slideshow { config }) && std.json.encode(config).contains("b-2.png")
+    let _ = ok(next, .Undo { expected_edit: .None })
+    // Leaving the slideshow, or coming to one, is another source: off air only.
+    let _ = refused(air, .Catalogue { edit: .Replace { input: input5(), source: .Generator {} } })
+    let other = ok(ok(ShowState.demo(), .Catalogue { edit: .Create { input: input5(), name: "Bars", source: .Generator {} } }).show, .SelectPreview { input: input5() }).show
+    let _ = refused(ok(other, .Cut).show, .Catalogue { edit: .Replace { input: input5(), source: sa_pages("a") } })
+}

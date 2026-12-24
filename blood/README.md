@@ -199,8 +199,12 @@ MCP client entry (the token comes from the client's environment, never from a to
 
 - **Read-only by default.** Writes need `--project ID` (the ID from `show.get`) and one `--grant` per
   area: `switch`, `edit`, `media`, `audio`, `plugins`, `clocks`, `automation`, `record`, `stream`,
-  `replay`, `history`; `graphics-read` adds private graphics reads. There are no wildcards and no role
-  overrides, and nothing an agent sends can change the endpoint, project, token or grants.
+  `replay`, `history`, `station`, `pairing`; `graphics-read` adds private graphics reads, and `script:ID`
+  runs and stops that one script. `--keymap /FILE` names the console key file it may read. There are no wildcards and no role
+  overrides, and nothing an agent sends can change the endpoint, project, token or grants. A grant does not
+  widen the token: project edits also need a token with the `graphics` role, and a refusal names the role.
+- **Give an agent its own key.** `freemix-cli agent key` prints the agent key of an access token. It has the
+  same rights, but the show records what it does as done by an agent.
 - **Writes are guarded and repeatable.** A mutation names the revision it was planned against and a
   `retryKey`. The same key with the same arguments returns the first receipt; with other arguments it
   is a `conflict`. An error says whether it is `retryable` and whether the outcome is `unknown`.
@@ -228,10 +232,15 @@ MCP client entry (the token comes from the client's environment, never from a to
   - *Errors*: a failed tool sets `isError` and gives the error object as text and as structured content.
     A request that breaks the protocol gets a JSON-RPC error. Lines and results are limited to 1 MiB,
     nesting to 64 levels and ids to 256 bytes.
+- **Search** takes a method path or an operator's words (`go live`, `lower third`, `undo`). Each result has an
+  example that its own schema accepts, and most reads list the fields of their answer in `returns`.
 - `agent-evaluation.md` has ten read-only questions with exact answers for checking an agent.
 
-Evidence so far is in-memory: the catalogue, dispatch, Code Mode and MCP framing are tested against a
-simulated daemon. They have not yet been run as a real process under an MCP client.
+Besides the in-memory tests, four scripts run the real `freemix-cli` against a real `freemixd --sim` over TCP:
+`tools/e2e/agent_smoke.sh` (search, calls, a guarded write and its retry), `mcp_smoke.sh`, `mcp_conformance.sh`
+(an independent Python client for the protocol, every method's schema and example, programs that must not run,
+cancellation and secrets) and `agent_evaluation.sh` (the ten questions). No third-party MCP client has been
+tried, and replay, ISO lanes and data feeds are not covered, because `--sim` does not have them.
 
 ## Build the Wasm web UI
 

@@ -1,0 +1,187 @@
+namespace freemix.network
+
+// What anybody on the network can send to the UDP port of a guest, before and
+// after the keys exist. The meter and the damage are network_hostile_tests.blood's.
+
+test "hostile: 1500 damaged DTLS handshakes never connect and never trap, at any step" {
+    let m = HzMeter { state: 0x5eed_0101 }
+    let connected: u64 = 0
+    for round in 0..1_500u64 {
+        let s = dtls_t_server()?
+        let g = dtls_t_guest(DtlsAsk { padding: if round % 7 == 0 { 300 } else { 0 } })
+        let flight = dtls_t_open(mut s, mut g)
+        dtls_t_hear(mut g, flight.datagrams)
+        let steps = dtls_t_reply(mut g)?
+        let target = round % (steps.len() + 1)
+        let intact = false
+        for i in 0..steps.len() {
+            let d = steps[i].clone()
+            let bytes = d.clone()
+            if i == target {
+                // Behind the record header, with a right record length, so that the message itself is what breaks.
+                let body = hz_bend(mut m, d[13..d.len()])
+                bytes = d[0..11].to_vec()
+                bytes.push_bytes([(body.len() >> 8 & 0xff).to_u8(), (body.len() & 0xff).to_u8()])
+                bytes.push_bytes(body.view_of())
+                intact = bytes == d
+            }
+            hz_begin(mut m)
+            let _ = s.receive(10, dtls_t_peer(), bytes.view_of())
+            hz_end(mut m, s.state() == .Connected, 1024 * 1024)
+        }
+        if s.state() == .Connected {
+            connected += 1
+            // Only an untouched flight, or damage to bytes that carry no message, may connect.
+            assert intact || target == steps.len() || dtls_t_harmless(steps[target].view_of())
+        }
+    }
+    assert connected >= 150 && connected < 900
+}
+
+/// A change of cipher is one byte without meaning here; nothing depends on it.
+priv fn dtls_t_harmless(d: [u8]) -> bool { d[0] == DTLS_CHANGE_CIPHER_SPEC }
+
+test "hostile: 20000 damaged first DTLS messages keep no state and are answered with less than they sent" {
+    let m = HzMeter { state: 0x5eed_0102 }
+    let s = dtls_t_server()?
+    for round in 0..20_000u64 {
+        let g = dtls_t_guest(DtlsAsk { padding: round % 5 * 40 })
+        let hello = dtls_t_hello(g, "")
+        let first = dtls_message(DTLS_CLIENT_HELLO, 0, hz_bend(mut m, hello.view_of()).view_of())
+        let d = dtls_t_clear(mut g, DTLS_HANDSHAKE, if round % 3 == 0 { hz_bend(mut m, first.view_of()).view_of() } else { first.view_of() })
+        hz_begin(mut m)
+        let out = s.receive(0, dtls_t_peer(), d.view_of())
+        hz_end(mut m, !out.datagrams.is_empty(), 256 * 1024)
+        let answered: u64 = 0
+        for a in out.datagrams { answered += a.len() }
+        if answered > d.len() + 64 { std.test.fail_msg("case ${round}: ${d.len()} bytes got ${answered}") }
+        assert s.state() == .AwaitHello
+    }
+    hz_done(m, 200, 20_000)
+}
+
+test "hostile: 20000 signed STUN requests with any attributes keep the pairs of a guest bounded" {
+    // The guest knows the password: the integrity is right and the contents are not.
+    let m = HzMeter { state: 0x5eed_0103 }
+    let a = ice_t_agent()
+    let kinds: [u16; 12] = [STUN_ATTR_USERNAME, STUN_ATTR_PRIORITY, STUN_ATTR_ICE_CONTROLLING, STUN_ATTR_ICE_CONTROLLED, STUN_ATTR_USE_CANDIDATE, 0x0001, 0x0020, 0x0009, 0x7001, 0x8028, 0x0008, 0xffff]
+    for round in 0..20_000u64 {
+        let id: [u8; 12] = [0; 12]
+        for i in 0..12 { id[i] = hz_next(mut m, 256).to_u8() }
+        let b = StunBuilder.new(.Request, STUN_METHOD_BINDING, id)
+        let fits = true
+        if hz_next(mut m, 4) != 0 { b.attribute(STUN_ATTR_USERNAME, std.bytes.of_str("FMix:peer"))? }
+        if hz_next(mut m, 3) != 0 { b.attribute(STUN_ATTR_PRIORITY, [0, 0, 1, hz_next(mut m, 256).to_u8()])? }
+        if hz_next(mut m, 3) != 0 { b.attribute(STUN_ATTR_ICE_CONTROLLING, [9u8, 9, 9, 9, 9, 9, 9, 9])? }
+        for _ in 0..hz_next(mut m, 4) {
+            let body: Vec<u8> = []
+            for _ in 0..[0u64, 1, 3, 4, 8, 20, 129, 700][hz_next(mut m, 8)] { body.push(hz_next(mut m, 256).to_u8()) }
+            if (try b.attribute(kinds[hz_next(mut m, kinds.len)], body.view_of())).is_err() { fits = false }
+        }
+        if (try b.integrity(std.bytes.of_str(ICE_T_LOCAL_PWD))).is_err() { fits = false }
+        if hz_next(mut m, 2) == 0 && (try b.fingerprint()).is_err() { fits = false }
+        if !fits { continue }
+        let wire = b.finish()
+        hz_begin(mut m)
+        let out = a.receive(round * 5, RtcAddress.v4(203, 0, 113, hz_next(mut m, 250).to_u8(), 1 + hz_next(mut m, 60_000).to_u16()), wire.view_of())
+        hz_end(mut m, !(out.event is .Dropped { .. }), 256 * 1024)
+        assert a.pairs().len() <= 64
+    }
+    hz_done(m, 1_000, 20_000)
+}
+
+test "hostile: 12000 damaged answers of a relay server neither trap the client nor grow it" {
+    let m = HzMeter { state: 0x5eed_0104 }
+    for round in 0..1_200u64 {
+        let c = tt_client(false)
+        tt_ready(mut c)?
+        let _ = c.send(20, tt_peer(), [1])
+        let asks = c.tick(20)
+        for step in 0..10u64 {
+            let bytes = if asks.is_empty() || step % 3 == 0 { hz_bend(mut m, stun_rfc5769_request().view_of(), 0) }
+                else if step % 3 == 1 { hz_bend(mut m, tt_grant(asks[step % asks.len()].view_of(), .Some(tt_peer()))?.view_of(), 4) }
+                else { hz_bend(mut m, tt_refuse(asks[step % asks.len()].view_of(), 438, "nonce-2")?.view_of(), 4) }
+            hz_begin(mut m)
+            let _ = c.receive(21 + step, bytes.view_of())
+            let again = c.tick(22 + step)
+            hz_end(mut m, !again.is_empty(), 1024 * 1024)
+        }
+        if round % 4 == 0 {
+            let s = TurnStream.new()
+            let wire = hz_bend(mut m, stun_rfc5769_request().view_of())
+            hz_begin(mut m)
+            let taken = s.push(wire.view_of())
+            if taken { while s.next() is .Some(_) {} }
+            hz_end(mut m, taken, 1024 * 1024)
+        }
+    }
+    hz_done(m, 50, 12_300)
+}
+
+test "hostile: 20000 packets under no or a foreign key never pass the SRTP seal" {
+    let m = HzMeter { state: 0x5eed_0105 }
+    let sender = srtp_t_gcm()?
+    let sealed = sender.protect(srtp_t_packet(9, 77)?.view_of())?
+    let reports = sender.protect_rtcp(rtcp_build(rtcp_t_all())?.view_of())?
+    let c = srtp_t_gcm()?
+    for round in 0..20_000u64 {
+        let whole = if round % 2 == 0 { sealed } else { reports }
+        let bytes = hz_bend(mut m, whole.view_of())
+        hz_begin(mut m)
+        let open = if round % 2 == 0 { (try c.unprotect(bytes.view_of())).is_ok() } else { (try c.unprotect_rtcp(bytes.view_of())).is_ok() }
+        hz_end(mut m, open, 64 * 1024)
+        assert !open || std.bytes.eq(bytes.view_of(), whole.view_of())
+    }
+    assert c.sources.len() <= 2
+}
+
+test "hostile: 20000 datagrams from strangers cost a session no state" {
+    let m = HzMeter { state: 0x5eed_0106 }
+    let s = ws_good()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let hello = dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of()).view_of())
+    let samples: [Vec<u8>; 4] = [stun_rfc5769_request(), srtp_t_packet(9, 77)?, rtcp_build(rtcp_t_all())?, hello]
+    for round in 0..20_000u64 {
+        let bytes = hz_bend(mut m, samples[round % 4].view_of())
+        let from = RtcAddress.v4(203, 0, 113, (round % 250).to_u8(), 1 + (round % 60_000).to_u16())
+        hz_begin(mut m)
+        let out = s.receive(5, from, bytes.view_of())
+        hz_end(mut m, false, 256 * 1024)
+        let sent: u64 = 0
+        for d in ws_datagrams(out) { sent += d.len() }
+        // An answer to a stranger is a STUN refusal at most.
+        if sent > bytes.len() + 128 { std.test.fail_msg("${bytes.len()} bytes got ${sent}") }
+    }
+    assert s.ended() is .None
+}
+
+test "hostile: 20000 names, texts and camera commands from the local network are read or refused" {
+    let m = HzMeter { state: 0x5eed_0107 }
+    let name = OmtDnsName.encode("Studio Camera._omt._tcp.local")?
+    name.push_bytes([3u8, 'a', 'b', 'c', 0xc0, 0])
+    let words: [str] = ["", "<", ">", "\"", "&#0;", "&#x110000;", "é", "-1", "99999999999999999999", "/>", "<OMTAddress>", "\u{0}"]
+    let xml = "<OMTInfo ProductName=\"vMix\" Manufacturer=\"StudioCoast\" Version=\"29.0\" />"
+    for round in 0..20_000u64 {
+        let ok = false
+        match round % 4 {
+            0 => { let b = hz_bend(mut m, name.view_of()); let at = hz_next(mut m, b.len() + 2); hz_begin(mut m); ok = (try OmtDnsName.decode(b.view_of(), at)).is_ok() },
+            1 => { let b = hz_bend(mut m, [4u8, 'a', '=', 'b', 'c', 1, 'x', 0, 3, 'a', '=', 'q']); hz_begin(mut m); ok = (try OmtDnsTxt.decode(b.view_of())).is_ok() },
+            2 => { let t = hz_text(mut m, xml, words); hz_begin(mut m); ok = OmtSenderInfo.parse(t) is .Some(_); let _ = OmtTally.parse(t) },
+            _ => { let b = hz_bend(mut m, [1u8, 0, 0, 6, 0, 0, 0, 1, 0x81, 1, 4, 7, 2, 0xff]); hz_begin(mut m); ok = omt_ptz_text(b.view_of()) is .Some(_); let _ = omt_ptz_reset(b.view_of()) },
+        }
+        hz_end(mut m, ok, 256 * 1024)
+    }
+    hz_done(m, 1_000, 20_000)
+}
+
+test "hostile: 8000 damaged HLS playlists are read or refused" {
+    let m = HzMeter { state: 0x5eed_0108 }
+    let words: [str] = ["", "0", "-1", "1e308", "NaN", "99999999999999999999", "\n", "#EXT-X-ENDLIST\n", "#EXTINF:", ",", "é", "\\", "\"", "../../a.ts"]
+    let master = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,AVERAGE-BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\nmid/index.m3u8\n"
+    for _ in 0..8_000 {
+        let text = hz_text(mut m, master, words)
+        hz_begin(mut m)
+        let ok = (try HlsMasterPlaylist.parse_m3u8(text)).is_ok()
+        hz_end(mut m, ok, 256 * 1024)
+    }
+}

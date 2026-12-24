@@ -294,6 +294,12 @@ priv fn tick_timed_images(mut timed: TimedImages, show: freemix.engine.ShowState
             release_timed_image(mut timed, ticket)
             continue
         }
+        // An edited show keeps its picture and its page until `refresh_roster` hands it over.
+        if !show.inputs[i].lifecycle.closed && show.inputs[i].generation != ticket.generation &&
+            show.inputs[i].saved_kind is .Some(.Slideshow { .. }) && timed.inputs[k].status.kind == "slideshow" {
+            k += 1
+            continue
+        }
         if !owns_input(show, ticket) {
             clear_picture(mut frames, ticket.input.value)
             release_timed_image(mut timed, ticket)

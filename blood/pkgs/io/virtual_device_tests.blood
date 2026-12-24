@@ -4,9 +4,9 @@ priv fn virtual_test_config(rate: freemix.types.FrameRate, sound: bool) -> Bridg
     virtual_config(freemix.types.VideoDimensions { width: 16, height: 8 }, rate, sound)?
 }
 
-priv fn virtual_component(slot: u64, c: BridgeConfig, sound: bool) -> BridgeSim {
+priv fn virtual_component(slot: u64, c: BridgeConfig, sound: bool, alone: bool = true) -> BridgeSim {
     let ports: Vec<BridgeCaps> = []
-    if virtual_caps(slot, "simulated component", [c.mode], sound) is .Some(caps) { ports.push(caps) }
+    if virtual_caps(slot, "simulated component", [c.mode], sound, alone) is .Some(caps) { ports.push(caps) }
     BridgeSim { ports: move ports }
 }
 
@@ -98,6 +98,8 @@ test "virtual device: a slow component costs whole frames and holds a fixed numb
         virtual_settle(mut f, mut s, 0)?
     }
     for n in 5..50 { assert f.offer(n, picture, virtual_level(1600, 0.5), 0)? == .Dropped }
+    // Only their sound is on its way; no picture more than the agreed three.
+    virtual_settle(mut f, mut s, 0)?
     assert f.status().in_flight == 3 && f.host.outbox.is_empty() && f.status().dropped == 46
     s.tick()?
     virtual_settle(mut f, mut s, 10)?

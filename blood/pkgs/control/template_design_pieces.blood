@@ -60,12 +60,17 @@ priv fn design_piece_kept(mut files: DesignFiles, piece: freemix.protocol.Design
 priv fn sent_design(files: DesignFiles, command: freemix.protocol.TitleDesignCommand)
     -> Result<freemix.protocol.TitleDesignCommand, ControlRefusal> {
     let .EditSent { input, sha256, bytes } = command else { return .Ok(command.clone()) }
+    let .Some(text) = sent_design_text(files, sha256, bytes) else { return .Err(design_not_sent()) }
+    let edits = std.json.decode<Vec<freemix.protocol.WireDesignEdit>>(text) catch { _ =>
+        return .Err(ControlRefusal.invalid("edits", "invalid_design_command", "the edits cannot be read")) }
+    .Ok(.Edit { input, edits })
+}
+
+/// A list that is here whole.
+priv fn sent_design_text(files: DesignFiles, sha256: str, bytes: u64) -> Option<str> {
     for list in files.lists {
         if list.sha256 != sha256 || list.bytes != bytes || list.data.len() != bytes { continue }
-        let text = std.text.from_utf8_slice(list.data) catch { _ => return .Err(design_not_sent()) }
-        let edits = std.json.decode<Vec<freemix.protocol.WireDesignEdit>>(text) catch { _ =>
-            return .Err(ControlRefusal.invalid("edits", "invalid_design_command", "the edits cannot be read")) }
-        return .Ok(.Edit { input, edits })
+        return (try std.text.from_utf8_slice(list.data)).ok()
     }
-    .Err(design_not_sent())
+    .None
 }

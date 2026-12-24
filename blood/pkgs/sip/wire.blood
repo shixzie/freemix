@@ -1,0 +1,278 @@
+/// The sockets: one UDP and one TCP port for signalling, and two UDP ports a call for its sound.
+/// All of them are opened before the gateway starts, so nothing about them can go wrong in a call.
+namespace freemix.sip
+
+priv const MAX_CONNECTIONS: u64 = 32
+priv const MAX_QUEUED: u64 = 65_536
+/// Datagrams taken from one socket in one round.
+priv const MAX_ROUND: u64 = 64
+/// A connection on which nothing whole arrives is closed after this; one of ours or a used one lasts longer.
+priv const NEW_IDLE_MS: u64 = 10_000
+priv const USED_IDLE_MS: u64 = 900_000
+
+pub shareable service SipWire default SipWire.Off {
+    fn poll() -> Vec<SipArrival>
+    fn send(out: SipOut)
+    fn close()
+}
+
+pub layer SipWire.Off: SipWire {
+    fn poll() -> Vec<SipArrival> { [] }
+    fn send(_out: SipOut) {}
+    fn close() {}
+}
+
+/// Raw descriptors, for a linear `Fd` cannot sit in a mutex. The wire owns them.
+pub struct SipSockets {
+    priv udp: i32
+    priv tcp: i32
+    /// Sound and RTCP of place 0, then of place 1, and so on.
+    priv sound: Vec<i32>
+}
+
+priv fn bind_raw(at: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(at)?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(error) {
+        std.sys.Net.close_quiet(move fd)
+        fail error.clone()
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } { if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+
+/// Every socket the gateway needs, or none.
+pub fn SipSockets.open(at: std.sys.SocketAddr, tcp: bool, media_port: u16, calls: u64) -> SipSockets needs { std.sys.Net } fails { std.sys.IoError } {
+    let s = SipSockets { udp: bind_raw(at)?, tcp: -1, sound: [] }
+    let result = try {
+        if tcp {
+            let fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+            s.tcp = std.os.into_raw(move fd)
+            let again = std.os.from_raw(s.tcp)
+            let quick = try std.sys.Net.set_nonblocking(again, true)
+            let _ = std.os.into_raw(move again)
+            quick?
+        }
+        for i in 0..calls * 2 { s.sound.push(bind_raw(at.with_port(media_port + i.to_u16()))?) }
+    }
+    if result is .Err(error) {
+        s.close()
+        fail error.clone()
+    }
+    s
+}
+
+pub fn SipSockets.close(s: SipSockets) needs { std.sys.Net } {
+    close_raw(s.udp)
+    close_raw(s.tcp)
+    for raw in s.sound { close_raw(raw) }
+}
+
+/// Who is at the other end of an accepted connection.
+pub shareable service SipPeer default SipPeer.Unknown { fn of(raw: i32) -> Option<std.sys.SocketAddr> }
+/// Knows nobody, so no connection is accepted.
+pub layer SipPeer.Unknown: SipPeer { fn of(_raw: i32) -> Option<std.sys.SocketAddr> { .None } }
+pub layer SipPeer.System: SipPeer needs { std.os.Libc } {
+    fn of(raw: i32) -> Option<std.sys.SocketAddr> {
+        let addr = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+        let len = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getpeername(raw, mut addr, mut len) catch { _ => return .None }
+        (try std.os.sockaddr_decode(addr, len.len)).ok()
+    }
+}
+
+priv struct SipConnection {
+    raw: i32
+    at: std.sys.SocketAddr
+    stream: SipStream
+    waiting: Vec<u8> = []
+    dialling: bool = false
+    /// A whole message came or went.
+    used: bool = false
+    seen_ms: u64
+    broken: bool = false
+}
+
+priv struct SipWireState {
+    sockets: SipSockets
+    open: bool = true
+    connections: Vec<SipConnection> = []
+}
+
+priv fn drain(raw: i32, mut into: std.bytes.Bytes, most: u64) -> Option<std.sys.DatagramInfo> needs { std.sys.Net } {
+    into.clear()
+    let fd = std.os.from_raw(raw)
+    let got: Option<std.sys.DatagramInfo> = try { Option.Some(std.sys.Net.recv_from(fd, mut into, most)?) } catch { _ => Option.None }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn accept_some(mut w: SipWireState, now_ms: u64) needs { std.sys.Net, SipPeer } {
+    if w.sockets.tcp < 0 { return }
+    for _ in 0..8 {
+        let listener = std.os.from_raw(w.sockets.tcp)
+        let got: i32 = try { std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?) } catch { _ => -1 }
+        let _ = std.os.into_raw(move listener)
+        if got < 0 { return }
+        let at = SipPeer.of(got)
+        let fd = std.os.from_raw(got)
+        let good = w.connections.len() < MAX_CONNECTIONS && at is .Some(_) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+        if !good {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let _ = std.os.into_raw(move fd)
+        if at is .Some(at) { w.connections.push(SipConnection { raw: got, at, stream: SipStream.new(), seen_ms: now_ms }) }
+    }
+}
+
+priv fn connection_write(mut c: SipConnection) needs { std.sys.Net } {
+    if c.waiting.is_empty() || c.broken { return }
+    let fd = std.os.from_raw(c.raw)
+    let tx = std.bytes.Bytes.with_capacity(c.waiting.len())
+    tx.push_bytes(c.waiting.view_of())
+    match (try std.sys.Net.send_from(fd, tx, 0)) {
+        .Ok(n) => {
+            // What the kernel took was carried by a finished connection.
+            c.dialling = false
+            c.waiting.drop_front(n)
+        }
+        .Err(error) => if !(error.kind is .WouldBlock) && !c.dialling { c.broken = true },
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn connection_read(mut c: SipConnection, now_ms: u64, mut into: std.bytes.Bytes, mut out: Vec<SipArrival>) needs { std.sys.Net } {
+    if c.dialling || c.broken { return }
+    into.clear()
+    let fd = std.os.from_raw(c.raw)
+    let got = try std.sys.Net.recv_upto(fd, mut into, 8_192)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => if n == 0 { c.broken = true } else {
+            c.stream.push(into.view_of())
+            for _ in 0..MAX_ROUND {
+                match c.stream.next() {
+                    .Message { bytes } => {
+                        c.used = true
+                        c.seen_ms = now_ms
+                        out.push(.Signal { flow: SipFlow { tcp: true, at: c.at }, bytes })
+                    }
+                    .Ping => {
+                        c.seen_ms = now_ms
+                        if c.waiting.is_empty() { c.waiting = [13, 10] }
+                    }
+                    .Wait => break,
+                    .Broken => {
+                        c.broken = true
+                        break
+                    }
+                }
+            }
+        },
+        .Err(error) => if !(error.kind is .WouldBlock) { c.broken = true },
+    }
+}
+
+priv fn connections_step(mut w: SipWireState, now_ms: u64, mut into: std.bytes.Bytes, mut out: Vec<SipArrival>) needs { std.sys.Net, SipPeer } {
+    accept_some(mut w, now_ms)
+    let i: u64 = 0
+    while i < w.connections.len() {
+        connection_write(mut w.connections[i])
+        connection_read(mut w.connections[i], now_ms, mut into, mut out)
+        let limit = if w.connections[i].used { USED_IDLE_MS } else { NEW_IDLE_MS }
+        if w.connections[i].broken || now_ms > w.connections[i].seen_ms + limit {
+            close_raw(w.connections[i].raw)
+            let _ = w.connections.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn send_stream(mut w: SipWireState, now_ms: u64, at: std.sys.SocketAddr, bytes: Vec<u8>) needs { std.sys.Net } {
+    let found: Option<u64> = .None
+    for i in 0..w.connections.len() { if w.connections[i].at == at && !w.connections[i].broken { found = .Some(i) } }
+    if found is .None {
+        if w.connections.len() >= MAX_CONNECTIONS { return }
+        let started = std.sys.Net.connect_start(at) catch { _ => return }
+        let (raw, dialling) = match move started {
+            .Connected { fd } => (std.os.into_raw(move fd), false),
+            .InProgress { fd } => (std.os.into_raw(move fd), true),
+        }
+        w.connections.push(SipConnection { raw, at, stream: SipStream.new(), dialling, seen_ms: now_ms })
+        found = .Some(w.connections.len() - 1)
+    }
+    let .Some(i) = found else { return }
+    // Whoever does not read gets no more.
+    if w.connections[i].waiting.len() + bytes.len() > MAX_QUEUED {
+        w.connections[i].broken = true
+        return
+    }
+    for b in bytes { w.connections[i].waiting.push(b) }
+    w.connections[i].seen_ms = now_ms
+    connection_write(mut w.connections[i])
+}
+
+priv fn send_datagram(raw: i32, to: std.sys.SocketAddr, bytes: Vec<u8>) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.send_to(fd, to, bytes.view_of())
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn wire_close(state: std.sync.Mutex<SipWireState>) needs { std.sys.Net } {
+    state.with { mut w =>
+        if w.open {
+            w.open = false
+            for c in w.connections { close_raw(c.raw) }
+            w.connections = []
+            w.sockets.close()
+        }
+    }
+}
+
+priv fn wire_state(s: SipSockets) -> std.sync.Mutex<SipWireState> {
+    std.sync.Mutex.new(SipWireState { sockets: SipSockets { udp: s.udp, tcp: s.tcp, sound: s.sound.clone() } })
+}
+
+pub layer SipWire.Live(sockets: SipSockets): SipWire needs { std.sys.Net, std.sys.Clock, SipPeer } {
+    let state: std.sync.Mutex<SipWireState> = wire_state(sockets)
+    defer wire_close(state)
+
+    fn poll() -> Vec<SipArrival> {
+        let now = sip_now()
+        state.with { mut w =>
+            let out: Vec<SipArrival> = []
+            if !w.open { return out }
+            let into = std.bytes.Bytes.with_capacity(9_000)
+            for _ in 0..MAX_ROUND {
+                let .Some(info) = drain(w.sockets.udp, mut into, freemix.network.SIP_MAX_BYTES + 1) else { break }
+                // Four bytes of nothing keep a router's way open.
+                if into.len() > 4 { out.push(.Signal { flow: SipFlow { tcp: false, at: info.addr }, bytes: into.view_of().to_vec() }) }
+            }
+            for i in 0..w.sockets.sound.len() {
+                for _ in 0..MAX_ROUND {
+                    let .Some(info) = drain(w.sockets.sound[i], mut into, 2_048) else { break }
+                    out.push(.Sound { place: i / 2, rtcp: i % 2 == 1, from: info.addr, bytes: into.view_of().to_vec() })
+                }
+            }
+            connections_step(mut w, now, mut into, mut out)
+            out
+        }
+    }
+
+    fn send(out: SipOut) {
+        let now = sip_now()
+        state.with { mut w =>
+            if w.open {
+                match out {
+                    .Signal { flow, bytes } => if flow.tcp { send_stream(mut w, now, flow.at, bytes) } else { send_datagram(w.sockets.udp, flow.at, bytes) },
+                    .Sound { place, rtcp, to, bytes } => {
+                        let i = place * 2 + if rtcp { 1u64 } else { 0u64 }
+                        if i < w.sockets.sound.len() { send_datagram(w.sockets.sound[i], to, bytes) }
+                    }
+                }
+            }
+        }
+    }
+
+    fn close() { wire_close(state) }
+}

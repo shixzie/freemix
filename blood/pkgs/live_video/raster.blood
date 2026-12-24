@@ -20,7 +20,7 @@ pub layer Raster.Cpu: Raster {
     }
     fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
         fails { freemix.compositor.TransitionError } {
-        freemix.compositor.execute_transition(plan, from, to)?
+        freemix.compositor.execute_transition_fast(plan, from, to)?
     }
 }
 
@@ -32,7 +32,7 @@ pub layer Raster.Parallel: Raster needs { std.tasks.Tasks } {
     }
     fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
         fails { freemix.compositor.TransitionError } {
-        freemix.compositor.execute_transition(plan, from, to)?
+        freemix.compositor.execute_transition_fast(plan, from, to)?
     }
 }
 

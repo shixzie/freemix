@@ -80,6 +80,9 @@ priv fn authority_error_result(
             true,
             Option.Some(freemix.protocol.RefusalCode.Unavailable),
         ),
+        // Desks recognise these two words, whatever the code.
+        .OutcomeUnknown { detail } => rejected_command_result(
+            command_id, "outcome_unknown", "outcome unknown: ${detail}", current_revision, true, Option.None),
         .Internal { detail } => rejected_command_result(
             command_id,
             "internal",
@@ -354,10 +357,12 @@ pub fn dispatch_managed_line(
             )
         }
         .ReplayStatusRequest(request) => {
-            dispatch_replay_status(mut core, index, session_id, request.request_id, false, now_ms)
+            let page: Option<ReplayAsk> = if request.page is .Some(p) { .Some(.Events(p.clone())) } else { .None }
+            dispatch_replay_status(mut core, index, session_id, request.request_id, false, now_ms, page)
         }
         .ReelStatusRequest(request) => {
-            dispatch_replay_status(mut core, index, session_id, request.request_id, true, now_ms)
+            let page: Option<ReplayAsk> = if request.page is .Some(p) { .Some(.Reels(p)) } else { .None }
+            dispatch_replay_status(mut core, index, session_id, request.request_id, true, now_ms, page)
         }
         .DiagnosticsRequest(request) => {
             dispatch_diagnostics(mut core, index, session_id, request, now_ms)
@@ -413,6 +418,7 @@ pub fn dispatch_managed_line(
         .DrawOrderRequest(request) => dispatch_draw_order(mut core, index, session_id, request, now_ms),
         .StatisticsRequest(request) => dispatch_statistics(mut core, index, session_id, request, now_ms),
         .SurfaceDeskRequest(request) => dispatch_surface_desk(mut core, index, session_id, request, now_ms),
+        .AdmissionRequest(request) => dispatch_admission(mut core, index, session_id, request, now_ms),
         .RelayDeskRequest(request) => dispatch_relay_desk(mut core, index, session_id, request, now_ms),
         .GuestLobby(request) => dispatch_guest_lobby(mut core, index, session_id, request, now_ms),
         .Talkback(request) => dispatch_talkback(mut core, index, session_id, request, now_ms),
@@ -430,6 +436,7 @@ pub fn dispatch_managed_line(
         .OverlayDeskRequest(request) => dispatch_authoring(mut core, index, session_id, .Overlay(request), now_ms),
         .PtzDeskRequest(request) => dispatch_ptz_read(mut core, index, session_id, request, now_ms),
         .PtzControlRequest(request) => dispatch_ptz_control(mut core, index, session_id, request, now_ms),
+        .SnapshotRequest(request) => dispatch_snapshot(mut core, index, session_id, request, now_ms),
         .TitlePreviewRequest(request) => dispatch_title_preview(mut core, index, session_id, request, now_ms),
         .GradePreviewRequest(request) => dispatch_grade_preview(mut core, index, session_id, request, now_ms),
         .ScreenCaptureTargetsRequest(request) => {

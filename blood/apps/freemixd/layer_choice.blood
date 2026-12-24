@@ -149,6 +149,7 @@ priv layer OmtPeersWhen(on: bool): OmtPeers needs { OmtPeers } {
     fn picture(input: u64) -> Option<freemix.types.RawVideo> { if on { OmtPeers.picture(input) } else { .None } }
     fn sound(input: u64) -> Option<freemix.types.RawAudio> { if on { OmtPeers.sound(input) } else { .None } }
     fn tally(input: u64, preview: bool, program: bool) { if on { OmtPeers.tally(input, preview, program) } }
+    fn admit(grant: OmtInputGrant) -> bool { on && OmtPeers.admit(grant) }
     fn revoke(input: u64) { if on { OmtPeers.revoke(input) } }
     fn wanted(output: u64) -> (bool, bool) { if on { OmtPeers.wanted(output) } else { (false, false) } }
     fn retire(output: u64) { if on { OmtPeers.retire(output) } }
@@ -294,6 +295,9 @@ priv layer ReplayDeskWhen(on: bool): freemix.live_replay.ReplayDesk needs { free
     }
     fn library() -> freemix.live_replay.ReplayLibrary {
         if on { freemix.live_replay.ReplayDesk.library() } else { freemix.live_replay.ReplayLibrary {} }
+    }
+    fn page(ask: freemix.live_replay.LibraryAsk) -> freemix.live_replay.ReplayLibrary {
+        if on { freemix.live_replay.ReplayDesk.page(ask) } else { freemix.live_replay.ReplayLibrary {} }
     }
     fn shutdown() { if on { freemix.live_replay.ReplayDesk.shutdown() } }
 }

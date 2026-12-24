@@ -208,9 +208,9 @@ test "device ports: four outputs show their own sources with sound, key and an e
                 if n == 2 { show.inputs[0].generation += 100 }
                 reconcile_device_ports(mut desk, show, p, mut frames.clone(), n * 33)
                 pump_device_ports(mut desk, n * 33)
-                render_device_ports(mut desk, mut video, show, p, frames, mixer, n * 33)
+                render_device_ports(mut desk, mut video, show, p, mut frames, mixer, n * 33)
                 // The same tick again adds nothing.
-                render_device_ports(mut desk, mut video, show, p, frames, mixer, n * 33)
+                render_device_ports(mut desk, mut video, show, p, mut frames, mixer, n * 33)
                 pump_device_ports(mut desk, n * 33)
                 for id in 1..5 { BridgeRig.tick(id) }
                 pump_device_ports(mut desk, n * 33)
@@ -231,7 +231,7 @@ test "device ports: four outputs show their own sources with sound, key and an e
             // A missing source is black on that output, never an old picture.
             show.current_frame += 1
             show.switcher.mixes[0].program = .Input(freemix.types.InputId { value: 9999 })
-            render_device_ports(mut desk, mut video, show, p, frames, .None, 200)
+            render_device_ports(mut desk, mut video, show, p, mut frames, .None, 200)
             pump_device_ports(mut desk, 200)
             for id in 1..5 { BridgeRig.tick(id) }
             assert BridgeRig.shown(1)[5].picture[0..4].to_vec() == [0u8, 0, 0, 255].to_vec()

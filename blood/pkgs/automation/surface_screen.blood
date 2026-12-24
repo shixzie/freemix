@@ -209,6 +209,9 @@ pub struct SurfaceScreens {
     priv screens: Vec<SurfaceScreenRow>
     priv pads: Vec<SurfacePadRow>
     priv generations: Vec<Option<u64>>
+    /// Launchpads that still have to be put into programmer mode.
+    priv launchpads: Vec<bool>
+    priv unready: Vec<bool>
     priv cells: Vec<SurfaceCellState>
     priv rings: Vec<SurfaceRingState>
     priv shown: Vec<Option<u8>>
@@ -217,7 +220,17 @@ pub struct SurfaceScreens {
     priv levels_ms: Option<u64> = .None
 }
 
+/// Programmer mode, or back to Live mode, for the Launchpad X and the Mini
+/// MK3 (Programmer's reference manuals, "Programmer / Live mode switch"). Each
+/// has its own number in the header, so a unit hears only its own message.
+priv fn launchpad_mode(programmer: bool) -> [Vec<u8>; 2] {
+    let mode: u8 = if programmer { 1 } else { 0 }
+    [[0xF0u8, 0x00, 0x20, 0x29, 0x02, 0x0C, 0x0E, mode, 0xF7].to_vec(), [0xF0u8, 0x00, 0x20, 0x29, 0x02, 0x0D, 0x0E, mode, 0xF7].to_vec()]
+}
+
 pub fn SurfaceScreens.new(plan: SurfacePlan) -> SurfaceScreens {
+    let launchpads: Vec<bool> = []
+    for device in plan.layout.devices { launchpads.push(device.launchpad) }
     let cells: Vec<SurfaceCellState> = []
     let names: Vec<SurfaceNamed> = []
     let rings: Vec<SurfaceRingState> = []
@@ -230,6 +243,7 @@ pub fn SurfaceScreens.new(plan: SurfacePlan) -> SurfaceScreens {
     }
     SurfaceScreens {
         screens: plan.screens.clone(), pads: plan.pads.clone(), generations: Vec.filled(plan.layout.devices.len(), .None),
+        unready: launchpads.clone(), launchpads,
         cells, rings, shown: Vec.filled(plan.pads.len(), .None), names,
     }
 }
@@ -261,6 +275,7 @@ pub fn SurfaceScreens.name(mut s: SurfaceScreens, names: [Option<str>], now_ms: 
 }
 
 priv fn SurfaceScreens.forget(mut s: SurfaceScreens, device: u64) {
+    if device < s.launchpads.len() { s.unready[device] = s.launchpads[device] }
     for i in 0..s.cells.len() { if s.screens[s.cells[i].row].device == device { s.cells[i].sent = [.None, .None] } }
     for i in 0..s.rings.len() { if s.screens[s.rings[i].row].device == device { s.rings[i].sent = .None } }
     for i in 0..s.pads.len() { if s.pads[i].device == device { s.shown[i] = .None } }
@@ -295,6 +310,13 @@ priv fn SurfaceScreens.cell_text(s: SurfaceScreens, target: Option<SurfaceFader>
 /// Only what changed, and names before levels.
 pub fn SurfaceScreens.feedback(mut s: SurfaceScreens, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
     let out: Vec<SurfaceMessage> = []
+    // First of all, since the change of mode puts every pad out.
+    for device in 0..s.unready.len() {
+        let .Some(generation) = s.generations[device] else { continue }
+        if !s.unready[device] { continue }
+        for bytes in launchpad_mode(true) { out.push(SurfaceMessage { device, generation, bytes: bytes.clone() }) }
+        s.unready[device] = false
+    }
     for i in 0..s.pads.len() {
         let pad = s.pads[i]
         let .Some(generation) = s.generations[pad.device] else { continue }
@@ -351,6 +373,10 @@ pub fn SurfaceScreens.dark(s: SurfaceScreens) -> Vec<SurfaceMessage> {
         let device = s.screens[state.row].device
         let .Some(generation) = s.generations[device] else { continue }
         for line in 0..2 { out.push(SurfaceMessage { device, generation, bytes: surface_cell_message(s.screens[state.row].kind, line, state.cell, surface_padded("")) }) }
+    }
+    for device in 0..s.launchpads.len() {
+        let .Some(generation) = s.generations[device] else { continue }
+        if s.launchpads[device] { for bytes in launchpad_mode(false) { out.push(SurfaceMessage { device, generation, bytes: bytes.clone() }) } }
     }
     out
 }

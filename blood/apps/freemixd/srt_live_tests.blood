@@ -207,17 +207,17 @@ test "srt live: a slow show drops the oldest ticks and keeps sound in step" {
         // Waiting for a caller is no stall.
         SrtFeeds.pump_once(3_600_000)
         assert SrtStage.count() == 1 && SrtFeeds.health(id, 0).state == "listening"
-        for n in 0..12 {
-            SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 16.0))
+        for n in 0..20 {
+            SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 32.0))
             SrtFeeds.pump_once(3_600_001 + n)
         }
         let h = SrtFeeds.health(id, 3_600_100)
-        assert h.state == "connected" && h.buffered == 8 && h.dropped == 4 && h.pictures == 12 && h.samples == 19_200
-        for n in 4..12 {
+        assert h.state == "connected" && h.buffered == 16 && h.dropped == 4 && h.pictures == 20 && h.samples == 32_000
+        for n in 4..20 {
             let .Some(tick) = SrtFeeds.take(id, 1_600) else { assert false; return }
             let .Some(picture) = tick.picture else { assert false; return }
             let sound = tick.sound ?? []
-            assert picture.data[0] == n.to_u8() && sound[0] == n.to_f32() / 16.0 && sound[3_199] == sound[0]
+            assert picture.data[0] == n.to_u8() && sound[0] == n.to_f32() / 32.0 && sound[3_199] == sound[0]
         }
         assert SrtFeeds.take(id, 1_600) is .None && SrtFeeds.health(id, 0).underruns == 1
         assert SrtFeeds.close()
@@ -226,6 +226,28 @@ test "srt live: a slow show drops the oldest ticks and keeps sound in step" {
         SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
         SrtFeeds.pump_once(0)
         assert SrtFeeds.health(id, 0).fault == .Some("missing_tool") && SrtFeeds.health(id, 0).state == "failed"
+    } }
+}
+
+test "srt live: an input that comes in bursts soon plays without gaps or losses" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Listener)?
+        let id = p.inputs[2].id.value
+        let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000"])?
+        SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+        SrtFeeds.pump_once(0)
+        let learned = SrtInputHealth {}
+        // Nine ticks arrive together, every nine ticks.
+        for t in 0..360 {
+            if t % 9 == 0 { for _ in 0..9 { SrtStage.give(1, srt_pixels(1), srt_tone(1_600, 0.5)) } }
+            SrtFeeds.pump_once(1 + t * 33)
+            let got = SrtFeeds.take(id, 1_600)
+            if t == 180 { learned = SrtFeeds.health(id, t * 33) }
+            if t > 180 { assert got is .Some(_) }
+        }
+        let h = SrtFeeds.health(id, 12_000)
+        assert h.pictures == 360 && h.dropped == learned.dropped && h.underruns == learned.underruns
+        assert h.underruns < 40 && h.dropped < 20
     } }
 }
 

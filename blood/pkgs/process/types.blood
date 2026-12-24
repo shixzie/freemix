@@ -67,6 +67,8 @@ pub struct ProcSpec {
     /// refusal and any system but Linux leave the usual size (64 KiB).
     pub stdin_bytes: u64 = 0
     pub stdout: bool = false
+    /// The same for stdout, for a child that sends whole pictures.
+    pub stdout_bytes: u64 = 0
     pub extra: ExtraPipe = .Off
     /// How much of the end of stderr is kept, 1..=PROC_MAX_STDERR.
     pub stderr_limit: u64 = 65_536

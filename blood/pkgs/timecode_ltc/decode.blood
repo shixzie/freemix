@@ -1,0 +1,195 @@
+namespace freemix.timecode_ltc
+
+// Sound to labels. A bit is one step of level at its start; a one has another
+// step in its middle. So only the time between steps matters, not which way
+// they go, how loud they are, or whether the tape runs backwards.
+
+/// Steps kept to find the length of a bit before anything is known.
+priv const LTC_STEPS: u64 = 64
+/// Below this swing (about -60 dBFS) there is no timecode.
+priv const LTC_LEAST_SWING: f64 = 0.002
+/// Bits without a whole frame after which the length of a bit is searched again.
+priv const LTC_LOST_BITS: u64 = 240
+
+/// One whole frame. `start` and `end` are where it lies in the sound, in
+/// samples since the decoder began; `start` is always the earlier one.
+@derive(Copy, Eq, Show)
+pub struct LtcRead {
+    pub label: LtcLabel
+    pub start: f64
+    pub end: f64
+    pub reverse: bool = false
+}
+
+pub struct LtcDecoder {
+    priv rate: f64
+    priv at: u64 = 0
+    priv last: f64 = 0.0
+    priv high: f64 = 0.0
+    priv low: f64 = 0.0
+    priv up: bool = false
+    /// The sound since the last step.
+    priv wait: Vec<f64> = []
+    priv step: Option<f64> = .None
+    /// The step that began a one, while its second half is still to come.
+    priv half: Option<f64> = .None
+    /// Samples in a bit.
+    priv bit: f64 = 0.0
+    priv steps: Vec<f64> = []
+    priv locked: bool = false
+    /// Good bits in a row, and bits since the last whole frame.
+    priv good: u64 = 0
+    priv since: u64 = 0
+    /// The last 80 bits, the oldest lowest, and where each began.
+    priv data: u64 = 0
+    priv tail: u16 = 0
+    priv starts: Vec<f64> = []
+}
+
+/// `rate` is in samples a second.
+pub fn LtcDecoder.new(rate: u64) -> LtcDecoder {
+    // Until it is measured, a bit of 25 frames a second.
+    LtcDecoder { rate: rate.to_f64(), bit: rate.to_f64() / 2000.0 }
+}
+
+/// Samples taken so far.
+pub fn LtcDecoder.position(d: LtcDecoder) -> u64 { d.at }
+
+/// How far the signal swings now, from bottom to top. Full scale is 2.
+pub fn LtcDecoder.swing(d: LtcDecoder) -> f64 { d.high - d.low }
+
+/// Takes one channel of interleaved sound and adds each frame that it completes.
+pub fn LtcDecoder.push(mut d: LtcDecoder, samples: [f32], channels: u64, channel: u64, mut out: Vec<LtcRead>) {
+    if channels == 0 || channel >= channels { return }
+    let fade = 1.0 / (4.0 * std.f64.max(d.bit, 4.0))
+    for i in 0..samples.len / channels {
+        let x = samples[i * channels + channel].to_f64()
+        // Not a number: treat it as silence, so that it cannot stay in the levels.
+        if !(x > -100.0 && x < 100.0) { x = 0.0 }
+        let swing = d.high - d.low
+        d.high = std.f64.max(x, d.high - swing * fade)
+        d.low = std.f64.min(x, d.low + swing * fade)
+        let sure = d.look(x, d.at, false, mut out)
+        d.at += 1
+        // Every bit begins with a step. Without one the sound became quieter at once.
+        if !sure || d.wait.len() == (d.bit * 1.4).to_u64() { d.look_again(mut out) }
+    }
+}
+
+/// False if the level fell to where the sound already was: no step, but a
+/// sign that the last ones were missed.
+priv fn LtcDecoder.look(mut d: LtcDecoder, x: f64, at: u64, again: bool, mut out: Vec<LtcRead>) -> bool {
+    let sure = true
+    let swing = d.high - d.low
+    if swing > LTC_LEAST_SWING {
+        let middle = (d.high + d.low) / 2.0
+        let gate = if d.up { middle - swing * 0.15 } else { middle + swing * 0.15 }
+        let crossed = (d.up && x < gate) || (!d.up && x > gate)
+        let back = std.num.max((d.bit * 0.2).to_u64(), 2)
+        if crossed && !again && d.wait.len() > back && d.wait.len() < (d.bit * 1.4).to_u64() &&
+            std.f64.abs(x - d.wait[d.wait.len() - back]) < swing * 0.15 { sure = false }
+        if crossed && sure {
+            d.up = !d.up
+            let rise = x - d.last
+            let part = if rise == 0.0 { 1.0 } else { std.f64.max(0.0, std.f64.min(1.0, (gate - d.last) / rise)) }
+            d.wait.clear()
+            d.take_step(at.to_f64() - 1.0 + part, mut out)
+        }
+    }
+    d.last = x
+    if d.wait.len() < 65_536 { d.wait.push(x) }
+    sure
+}
+
+/// Takes the levels from the last bit alone and looks at the sound since the
+/// last step once more. So a sudden drop of the level costs no frame.
+priv fn LtcDecoder.look_again(mut d: LtcDecoder, mut out: Vec<LtcRead>) {
+    let old = d.wait.clone()
+    let high = -100.0
+    let low = 100.0
+    for i in old.len() - std.num.min(old.len(), (d.bit * 1.1).to_u64())..old.len() {
+        high = std.f64.max(high, old[i])
+        low = std.f64.min(low, old[i])
+    }
+    if high - low <= LTC_LEAST_SWING { return }
+    d.high = high
+    d.low = low
+    let first = d.at - old.len()
+    d.wait.clear()
+    // The first samples may still be on their way from the last step.
+    let from: u64 = 0
+    let gate = (high + low) / 2.0 + (if d.up { -0.15 } else { 0.15 }) * (high - low)
+    while from < old.len() && (if d.up { old[from] < gate } else { old[from] > gate }) {
+        d.wait.push(old[from])
+        from += 1
+    }
+    if from > 0 { d.last = old[from - 1] }
+    for i in from..old.len() { let _ = d.look(old[i], first + i, true, mut out) }
+}
+
+priv fn LtcDecoder.slip(mut d: LtcDecoder) {
+    d.half = .None
+    d.good = 0
+}
+
+priv fn LtcDecoder.take_step(mut d: LtcDecoder, now: f64, mut out: Vec<LtcRead>) {
+    let .Some(before) = d.step else {
+        d.step = .Some(now)
+        return
+    }
+    d.step = .Some(now)
+    let gap = now - before
+    if !d.locked { d.measure(gap) }
+    if gap > d.bit * 1.6 || gap < d.bit * 0.28 {
+        d.slip()
+        d.since += 1
+        if d.since > LTC_LOST_BITS { d.locked = false }
+        return
+    }
+    if gap > d.bit * 0.75 {
+        // A whole bit after half of a one: the half was not one.
+        if d.half.is_some() { d.slip() }
+        d.take_bit(false, before, gap, mut out)
+    } else if d.half.take() is .Some(began) {
+        d.take_bit(true, began, now - began, mut out)
+    } else {
+        d.half = .Some(before)
+    }
+}
+
+/// Until a frame was read a bit is the third longest of the last steps: every
+/// frame has zeros, and noise mostly makes steps shorter.
+priv fn LtcDecoder.measure(mut d: LtcDecoder, gap: f64) {
+    if d.steps.len() == LTC_STEPS { let _ = try d.steps.remove(0) }
+    d.steps.push(gap)
+    if d.steps.len() < LTC_STEPS / 2 { return }
+    let most: [f64; 3] = [0.0, 0.0, 0.0]
+    for g in d.steps {
+        if g > most[0] { most[2] = most[1]; most[1] = most[0]; most[0] = g }
+        else if g > most[1] { most[2] = most[1]; most[1] = g }
+        else if g > most[2] { most[2] = g }
+    }
+    if most[2] >= 2.0 { d.bit = most[2] }
+}
+
+priv fn LtcDecoder.take_bit(mut d: LtcDecoder, one: bool, began: f64, length: f64, mut out: Vec<LtcRead>) {
+    d.bit += (length - d.bit) * 0.1
+    d.data = (d.data >> 1) | ((d.tail & 1).to_u64() << 63)
+    d.tail = (d.tail >> 1) | (if one { 0x8000u16 } else { 0u16 })
+    if d.starts.len() == LTC_FRAME_BITS { let _ = try d.starts.remove(0) }
+    d.starts.push(began)
+    d.good += 1
+    d.since += 1
+    if d.since > LTC_LOST_BITS { d.locked = false }
+    if d.good < LTC_FRAME_BITS { return }
+    let forward = d.tail == LTC_SYNC
+    // Backwards the sync word comes first, its last bit before all others.
+    let backward = d.data & 0xFFFF == 0x3FFD
+    if !forward && !backward { return }
+    let word = if forward { d.data } else { std.u64.reverse_bits((d.data >> 16) | (d.tail.to_u64() << 48)) }
+    let .Some(label) = ltc_unpack(word) else { return }
+    d.locked = true
+    d.since = 0
+    d.steps.clear()
+    out.push(LtcRead { label, start: d.starts[0], end: began + length, reverse: backward })
+}

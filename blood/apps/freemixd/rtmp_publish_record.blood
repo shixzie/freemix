@@ -227,6 +227,8 @@ priv struct RtmpRecordPlan {
     input: u64
     path: str
     recording: freemix.live_sink.RecordPlan
+    /// File numbers that earlier launches used up.
+    used: u64 = 0
 }
 
 /// Plain data for the worker. Handles only ever exist there.
@@ -296,7 +298,8 @@ priv fn rtmp_record_item(mut row: RtmpRecordRow, item: RtmpTapeItem) needs { std
         match (try DirectPush.new(ticket, row.plan.path, row.plan.recording)) {
             .Ok(fresh) => {
                 let d = move fresh
-                d.take = row.take
+                d.take = std.num.max<u64>(row.take, row.plan.used)
+                d.used = row.plan.used
                 row.push = .Some(move d)
                 row.report.state = "recording"
             }

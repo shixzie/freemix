@@ -14,15 +14,18 @@ priv fn dispatch_surface_desk(mut core: ServerCore, index: u64, session: u64,
     if caller.web || !(caller.role is .Admin | .Operator) {
         return media_refusal(mut core, index, session, id, "permission_denied", "control surfaces need an operator", now_ms)
     }
+    let change: Option<DeskChange> = if request.action is .List { .. } | .Learn { .. } | .LearnEnd { .None } else { desk_change(caller, request.retry_key, "surface:${std.json.encode(request.action)}") }
+    if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(answer) = ProductionHost.surface_desk(caller, request, now_ms) else {
         return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
     }
     match answer {
         .Ok(message) => {
             if message.request_id != id || core.sessions[index].server != .Some(message.server.clone()) ||
-                enqueue_server_message_at(mut core, index, .SurfaceDesk(message), now_ms) is .InvalidMessage {
+                enqueue_server_message_at(mut core, index, .SurfaceDesk(message.clone()), now_ms) is .InvalidMessage {
                 return media_refusal(mut core, index, session, id, "internal", "invalid control surface answer", now_ms)
             }
+            desk_made(mut core, index, change, .Page(.SurfaceDesk(message.clone())))
         },
         .Err(result) => {
             if !result_answers(result, id) {

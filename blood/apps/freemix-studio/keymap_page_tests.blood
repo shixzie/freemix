@@ -1,0 +1,187 @@
+namespace freemix_studio_main
+
+// The Console Keys page, its events and its file, without AppKit.
+
+priv fn kp_view() -> freemix.studio_admin.OutputView {
+    freemix.studio_admin.OutputView { online: true, program: 1, preview: 2,
+        inputs: [1u64, 2, 3].to_vec().map { id => freemix.studio_admin.OutputChoice { id, name: "Cam ${id}" } } }
+}
+
+priv fn kp_data() -> KeysData { KeysData { view: kp_view() } }
+
+priv fn kp_bind(keys: str, does: str, page: str = "", tile: str = "") -> freemix.automation.KeymapBinding fails { freemix.studio_admin.AdminError } {
+    match freemix.automation.keymap_binding(keys, does, page, tile, "") { .Ok(b) => b, .Err(_) => fail freemix.studio_admin.AdminError { message: "bad binding ${keys} ${does}" } }
+}
+
+priv fn kp_page(rows: Vec<freemix.automation.KeymapBinding>) -> KeysPage {
+    let s = KeysPage {}
+    keys_loaded(mut s, .Ok(freemix.automation.Keymap { bindings: rows.clone() }))
+    s
+}
+
+priv fn kp_type(mut s: KeysPage, code: u16, plain: str, flags: u64, now: u64, page: str = "", focus: freemix.automation.KeymapFocus = .Free, repeated: bool = false) -> KeysAnswer {
+    let .Some(press) = keys_from_key(KeyFacts { code, flags, repeated, typed: plain.clone(), plain: plain.clone() }) else { return .Pass }
+    keys_event(mut s, press, if page.is_empty() { .None } else { .Some(page.clone()) }, focus, .None, now)
+}
+
+priv fn kp_does(a: KeysAnswer) -> str { match a { .Ask(ask) => freemix.automation.keymap_action_text(ask.action), .Used => "used", .Pass => "pass" } }
+
+test "keymap: Mac events name the same keys that the file does" {
+    let cases = [(49u16, " ", 0u64, "Space"), (101, "", 0, "F9"), (40, "k", 0x100000, "Meta+K"), (40, "K", 0x120000, "Shift+Meta+K"), (27, "-", 0, "Minus"),
+        (18, "1", 0x40000, "Control+1"), (83, "1", 0x200000, "1"), (15, "к", 0, "R")]
+    for c in cases {
+        let .Some(press) = keys_from_key(KeyFacts { code: c.0, plain: c.1.clone(), flags: c.2 }) else { assert false; return }
+        assert freemix.automation.keymap_stroke(c.3) == .Some(press.stroke)
+    }
+    assert keys_from_key(KeyFacts { code: 200 }).is_none() && keys_from_button(5, 0).is_none()
+    assert keys_code("F9") == .Some(101) && keys_code("K") == .Some(40) && keys_code("Minus") == .Some(27) && keys_code("WheelUp").is_none()
+}
+
+test "keymap: scripted key events reach the action, and never while typing or held" {
+    let s = kp_page([kp_bind("Space", "cut")?, kp_bind("Primary+K", "take 3")?, kp_bind("G 2", "preview 2")?, kp_bind("Space", "auto 25", "mixer")?])
+    assert kp_does(kp_type(mut s, 49, " ", 0, 10)) == "cut" && kp_does(kp_type(mut s, 49, " ", 0, 20, "", .Free, true)) == "used"
+    // The key of the page goes first there.
+    assert kp_does(kp_type(mut s, 49, " ", 0, 30, "mixer")).starts_with("auto")
+    // Text keeps its own letters, but not a command.
+    assert kp_does(kp_type(mut s, 49, " ", 0, 40, "", .Typing)) == "pass" && kp_does(kp_type(mut s, 40, "k", 0x100000, 50, "", .Typing)) == "take 3"
+    // Caps Lock, Fn and the number pad change nothing. A PC's Control is not a Mac's Command.
+    assert kp_does(kp_type(mut s, 40, "k", 0xB10000, 60)) == "take 3" && kp_does(kp_type(mut s, 40, "k", 0x40000, 70)) == "pass"
+    s.platform = .Linux
+    assert kp_does(kp_type(mut s, 40, "k", 0x40000, 80)) == "take 3"
+    s.platform = .Mac
+    // A sequence, one that came too late, and one that went wrong.
+    assert kp_does(kp_type(mut s, 5, "g", 0, 100)) == "used" && kp_does(kp_type(mut s, 19, "2", 0, 900)) == "preview 2"
+    assert kp_does(kp_type(mut s, 5, "g", 0, 1_000)) == "used" && kp_does(kp_type(mut s, 19, "2", 0, 9_000)) == "pass"
+    assert kp_does(kp_type(mut s, 5, "g", 0, 10_000)) == "used" && kp_does(kp_type(mut s, 49, " ", 0, 10_100)) == "cut"
+}
+
+test "mouse bindings: a click or notch on a tile acts on the input under the pointer" {
+    let s = kp_page([kp_bind("MouseLeft", "take pointed", "", "tile")?, kp_bind("WheelUp", "level +1 input pointed", "", "tile")?, kp_bind("MouseMiddle", "cut")?])
+    let .Some(click) = keys_from_button(0, 0) else { assert false; return }
+    assert keys_event(mut s, click, .Some("multiview"), .Free, .None, 10) == .Pass
+    click.tile = .Some(3)
+    let .Ask(ask) = keys_event(mut s, click, .Some("multiview"), .Free, .None, 20) else { assert false; return }
+    assert ask.pointed == .Some(3) && freemix.automation.keymap_action_text(ask.action) == "take pointed"
+    let .Some(middle) = keys_from_button(2, 0) else { assert false; return }
+    assert kp_does(keys_event(mut s, middle, .None, .Typing, .None, 30)) == "cut"
+    // A wheel counts lines, a trackpad points. The rest waits for the next event.
+    let rest = WheelRest {}
+    assert keys_from_wheel(mut rest, 0.0, 2.0, false, 0).len() == 2 && rest == (WheelRest {})
+    assert keys_from_wheel(mut rest, 0.0, 20.0, true, 0).is_empty() && keys_from_wheel(mut rest, 0.0, 20.0, true, 0).len() == 1 && rest.y == 10.0
+    assert keys_from_wheel(mut rest, 0.0, -20.0, true, 0).is_empty() && rest.y == -20.0
+    rest = WheelRest {}
+    let side = keys_from_wheel(mut rest, -1.0, 0.0, false, 0x20000)
+    assert side.len() == 1 && side[0].stroke.key == "WheelDown" && side[0].stroke.modifiers.has(freemix.automation.MOD_SHIFT)
+    assert keys_from_wheel(mut rest, 0.0, 400.0, false, 0).len() == 4 && rest == (WheelRest {})
+        let grid = freemix.protocol.WireMultiviewDefinition { columns: 2, rows: 2, sources: [.Program, .Input(freemix.protocol.WireInputId { value: 7 }), .Preview, .Input(freemix.protocol.WireInputId { value: 9 })], ..new_grid(1) }
+    let w = freemix.studio_admin.PICTURE_W.to_u64()
+    let h = freemix.studio_admin.PICTURE_H.to_u64()
+    assert tile_input(grid, 0, 0).is_none() && tile_input(grid, (w - 1).to_u16(), 0) == .Some(7) && tile_input(grid, (w - 1).to_u16(), (h - 1).to_u16()) == .Some(9)
+    assert tile_input(grid, w.to_u16(), 0).is_none()
+}
+
+test "keymap: the page records, checks, saves and tries a key without sending" {
+    let s = kp_page([kp_bind("F9", "cut")?])
+    let d = kp_data()
+    keys_press(mut s, d, KY_NEW, 1)
+    keys_press(mut s, d, KY_RECORD, 1_000)
+    assert kp_type(mut s, 5, "g", 0x100000, 1_100) == .Used && kp_type(mut s, 5, "g", 0x100000, 1_150, "", .Free, true) == .Used && kp_type(mut s, 19, "2", 0, 1_200, "", .Typing) == .Used
+    assert s.draft.keys == "Primary+G 2" && s.recording_until > 0
+    keys_sync(mut s, 9_000)
+    assert s.recording_until == 0
+    // Without an action it cannot be saved or tried, and the reason is in both languages.
+    let why = keys_off(s, d, KY_SAVE)
+    assert why.en.contains("what it does") && !why.es.is_empty() && why.en != why.es
+    s.draft.does = "take cam 3"
+    assert keys_off(s, d, KY_SAVE).en.contains("what it does")
+    s.draft.does = "take 3"
+    keys_press(mut s, d, KY_TEST, 9_100)
+    assert s.note.en.contains("nothing was sent") && s.note.en.contains("Cam 3") && s.out.is_empty() && s.map.bindings.len() == 1
+    keys_press(mut s, d, KY_SAVE, 9_200)
+    assert s.map.bindings.len() == 2 && s.chosen == .Some(1) && s.out.len() == 1 && s.out[0] is .Save { .. }
+    // While it is being written no other edit starts.
+    assert keys_off(s, d, KY_REMOVE).en == "Saving."
+    s.out.clear()
+    // The same key, the start of a longer one, a menu's and the system's are refused by name.
+    for c in [("F9", "The same keys already do something here: F9 (cut)."), ("Primary+G", "beginning of the other"), ("Primary+Q", "takes these keys first"), ("MouseLeft", "needs a multiview tile"), ("WheelUp G", "")] {
+        s.chosen = .None
+        s.draft = KeysDraft { keys: c.0.clone(), does: "cut" }
+        assert !keys_off(s, d, KY_SAVE).en.is_empty() && keys_hint(s, d).en.contains(c.1)
+    }
+    // Removing asks twice.
+    keys_choose(mut s, 0)
+    keys_press(mut s, d, KY_REMOVE, 10_000)
+    assert s.map.bindings.len() == 2
+    keys_press(mut s, d, KY_REMOVE, 10_100)
+    assert s.map.bindings.len() == 1 && freemix.automation.keymap_chord_text(s.map.bindings[0].chord) == "Primary+G 2"
+}
+
+test "keymap: search, pages of the list and a set merged over one's own keys" {
+    let d = kp_data()
+    let s = kp_page([kp_bind("Space", "preview 1")?, kp_bind("Alt+J", "level -1 master", "mixer")?])
+    keys_press(mut s, d, KY_TEMPLATE, 100)
+    assert s.map.bindings.len() == 2 && s.note.en.contains("Press again")
+    keys_press(mut s, d, KY_TEMPLATE, 200)
+    assert s.map.bindings.len() > 10 && s.note.en.contains("in place of yours")
+    assert !s.map.bindings.any({ b => freemix.automation.keymap_action_text(b.action) == "preview 1" && freemix.automation.keymap_chord_text(b.chord) == "Space" })
+    assert keys_row(s, 0) == .Some(0) && keys_off(s, d, KY_BACK).en == "These are the first ones."
+    s.out.clear()
+    keys_press(mut s, d, KY_MORE, 300)
+    assert keys_row(s, 0) == .Some(KY_ROWS)
+    s.find = "MASTER"
+    keys_sync(mut s, 400)
+    assert s.page == 0 && keys_found(s).len() >= 1 && keys_found(s).len() < s.map.bindings.len()
+    for i in keys_found(s) { assert freemix.automation.keymap_action_text(s.map.bindings[i].action).contains("master") }
+    // Every set is free of conflicts with Studio's own menus.
+    for name in freemix.automation.KEYMAP_TEMPLATES {
+        let other = KeysPage { file: .Ready, menus: keys_menus(keys_studio_menus()), template: name.clone() }
+        keys_press(mut other, d, KY_TEMPLATE, 500)
+        assert !other.map.bindings.is_empty()
+    }
+}
+
+test "keymap: a system-wide key is asked for once, and only then" {
+    let s = kp_page([kp_bind("Control+Alt+F5", "cut", "system")?, kp_bind("F6", "cut")?])
+    assert keys_system_wanted(s.map, .Mac) == [KeysSystemKey { code: 96, modifiers: 0x1800, stroke: freemix.automation.KeyStroke { key: "F5", modifiers: freemix.automation.Modifiers { bits: freemix.automation.MOD_CONTROL | freemix.automation.MOD_ALT } } }].to_vec()
+    s.map.bindings[0].enabled = false
+    assert keys_system_wanted(s.map, .Mac).is_empty()
+}
+
+test "keymap: the file is this console's own, and nobody's change is lost" {
+    provide { std.sys.MemFs } {
+        let vars = [("HOME", "/home/ana")].to_vec()
+        let .Some(path) = studio_keys_file(.None, vars, true) else { assert false; return }
+        assert path.starts_with("/home/ana/") && path.ends_with("/keymap.json") && studio_keys_file(.Some("/console/prefs.json"), [], true) == .Some("/console/keymap.json")
+        assert studio_keys_file(.None, [], true).is_none() && studio_keys_file(.Some("prefs.json"), [], true).is_none()
+        let one = freemix.automation.Keymap { bindings: [kp_bind("F9", "cut")?] }
+        let two = freemix.automation.Keymap { bindings: [kp_bind("F9", "cut")?, kp_bind("F8", "auto 25")?] }
+        let seen = ""
+        let empty = freemix.automation.Keymap {}
+        assert keys_work(path, mut seen, .Save { text: one.text(), base: empty.text() }) == .Saved && seen == one.text()
+        assert keys_read_text(path) == .Ok(one.text()) && keys_read(one.text()) == .Ok(one.clone())
+        // Another window still had the empty file.
+        assert keys_work(path, mut seen, .Save { text: two.text(), base: empty.text() }) == .Overtaken && keys_read_text(path) == .Ok(one.text())
+        assert keys_work(path, mut seen, .Save { text: two.text(), base: one.text() }) == .Saved
+        // An export never replaces a file, and comes back the same.
+        assert keys_work(path, mut seen, .Export { path: "/home/ana/out.json", text: two.text() }) == .Exported
+        assert keys_work(path, mut seen, .Export { path: "/home/ana/out.json", text: one.text() }) is .Failed(_)
+        assert keys_work(path, mut seen, .Import("/home/ana/out.json")) == .Imported(.Ok(two.clone())) && keys_work(path, mut seen, .Import("/no")) is .Imported(.Err(_))
+        // A broken file is told, and is not written over.
+        std.sys.Fs.write_atomic(path, "{\"kind\":\"freemix-keymap\",")?
+        assert keys_work(path, mut seen, .Save { text: one.text(), base: two.text() }) == .Overtaken
+        let s = kp_page([kp_bind("F9", "cut")?])
+        keys_answer(mut s, .Loaded(keys_read("{")))
+        assert s.file == .Broken && s.map.bindings.len() == 1 && keys_off(s, kp_data(), KY_SAVE).en.contains("Repair") && kp_does(kp_type(mut s, 101, "", 0, 5)) == "cut"
+    }
+}
+
+test "keymap: every control has its words in both languages" {
+    for row in KEYS_PAGE_IDS { let (t, h) = keys_words(row.1); assert !t.en.is_empty() && !h.en.is_empty() && !t.es.is_empty() && h.en != h.es && row.1 >= KY_FIRST && row.1 <= KY_LAST }
+    for problem in [freemix.automation.KeymapProblem.Same, .Prefix, .Reserved, .Typing, .Region, .System, .Click, .Wheel] {
+        let t = keys_problem(freemix.automation.Keymap {}, freemix.automation.KeymapIssue { binding: 0, problem })
+        assert !t.en.is_empty() && t.en != t.es
+    }
+    for why in [freemix.automation.KeymapRefusal.NoInput, .Ambiguous, .NothingSelected, .NothingPointed, .OnProgram, .OnPreview, .NoLevels, .NoFader, .AtEnd, .OverlayIsOff] { let t = keys_refusal(why); assert t.en != t.es }
+    let s = kp_page([kp_bind("F9", "cut")?])
+    assert keys_line(s, 0, .Es) == ("F9", "cut", "En todo Studio")
+}

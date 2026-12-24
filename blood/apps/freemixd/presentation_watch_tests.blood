@@ -28,8 +28,14 @@ priv fn dw_stage(name: str) -> freemix.presentations.StagedPresentation
 }
 
 /// Follows the edit into the reel, as `refresh_roster` does.
-priv fn dw_follow(mut live: MediaState, core: freemix.control.ControlCore, old: InputTicket) -> InputTicket {
+priv fn dw_follow(mut live: MediaState, core: freemix.control.ControlCore, old: InputTicket) -> InputTicket needs { TimedImageQueue } {
     let show = core.show()
+    // Between the edit and this step the daemon draws once.
+    let frames: Vec<freemix.render.SourceFrame> = []
+    std.mem.swap(mut frames, mut live.frames)
+    show.current_frame = (live.images.last_frame ?? 0) + 1
+    tick_timed_images(mut live.images, show, mut frames)
+    std.mem.swap(mut frames, mut live.frames)
     let .Some(ticket) = keep_edited_reel(mut live.images, show, core.project_template, old) else { return old }
     ticket
 }
@@ -52,7 +58,7 @@ test "presentation input: a changed file is drawn once it rests, and a missing o
 }
 
 test "presentation input: a new version keeps the page and the operator's times, and never overrides an operator's pages" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk,
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk,
         freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
         let core = launch_core()?
         put_launch_deck("a.pptx", [10, 20, 30])?

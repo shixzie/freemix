@@ -161,6 +161,7 @@ priv layer QuadHealthDesk: freemix.live_replay.ReplayDesk {
             },
         }
     }
+    fn page(_ask: freemix.live_replay.LibraryAsk) -> freemix.live_replay.ReplayLibrary { freemix.live_replay.ReplayLibrary {} }
     fn library() -> freemix.live_replay.ReplayLibrary { freemix.live_replay.ReplayLibrary {} }
     fn shutdown() {}
 }

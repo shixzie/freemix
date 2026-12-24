@@ -1,0 +1,39 @@
+namespace freemix.live_video
+
+// A lower third that stands still, on an overlay and as a layer of a scene.
+
+priv fn tl_show(width: u32, height: u32) -> freemix.engine.ShowState fails { freemix.titles.InstantiateError } {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(7), "Third", width, height, freemix.titles.COLOR_TRANSPARENT)
+    let area = freemix.titles.Bounds.new((width / 10).to_i32(), (height * 3 / 4).to_i32(), width / 2, height / 6)
+    template.elements = [freemix.titles.Element.new_drawing(freemix.titles.ElementId.new(1), "Panel", area,
+        "<svg viewBox='0 0 60 10'><defs><linearGradient id='g'><stop offset='0' stop-color='#d02020'/><stop offset='1' stop-color='#2020d0'/></linearGradient></defs><rect width='60' height='10' rx='2' fill='url(#g)'/></svg>")]
+    tp_show(template)?
+}
+
+test "title cache: a still lower third is drawn once on an overlay and in a scene, and every frame is right" {
+    let project = freemix.model.Project {}
+    for scene in [false, true] {
+        let show = tl_show(320, 180)?
+        let bus: Bus = .Program
+        if scene {
+            show.switcher.overlays[0] = freemix.engine.ShowState.demo().switcher.overlays[0].clone()
+            show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 9 }, layers: [
+                freemix.model.Layer { source: .Input { id: freemix.switcher.input(3) }, ..box(0, 0, 1_920, 1_080) }].to_vec() })
+            show.inputs[0].source = .Scene { scene: freemix.types.SceneId { value: 9 } }
+            bus = .Input(freemix.switcher.input(1))
+        }
+        let cache = Cache.new()
+        let first = render(mut cache, show, project, [], bus, 320, 180)?
+        assert first.data[(140 * 320 + 100) * 4 + 3] == 255 && first.data[(140 * 320 + 100) * 4] > 60
+        for _ in 0..50 {
+            show.current_frame += 1
+            let _ = show.titles[0].runtime.advance(40)
+            assert render(mut cache, show, project, [], bus, 320, 180)?.data == first.data
+        }
+        assert cache.titles.renders == 1 && cache.title_hits() == 50
+        // A change to the title shows on the next frame.
+        show.titles[0].runtime.scene.elements[0].opacity = 100
+        let faint = render(mut cache, show, project, [], bus, 320, 180)?
+        assert faint.data != first.data && faint.data == render(mut Cache.new(), show, project, [], bus, 320, 180)?.data
+    }
+}

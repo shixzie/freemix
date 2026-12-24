@@ -1,5 +1,5 @@
 """WebAssembly scripts on the real freemixd, driven only through freemix-cli and HTTP. Run by wasm_daemon.sh."""
-import base64, glob, hashlib, json, os, re, signal, subprocess, sys, threading, time
+import base64, glob, hashlib, json, os, re, signal, socket, subprocess, sys, threading, time
 from web_daemon import Daemon
 from web_cdp import BIN, WORK, Failed
 
@@ -23,25 +23,37 @@ def digest(name): return hashlib.sha256(open(module(name), "rb").read()).hexdige
 class Show(Daemon):
     def make_title(self): pass
 
-    def script(self, *words, key="admin", fails=False):
+    def script_once(self, *words, key="admin", fails=False):
         """One freemix-cli process. A failure gives its exit code and message."""
         done = subprocess.run([os.path.join(BIN, "freemix-cli"), "remote", "127.0.0.1:%d" % self.control, *words], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=30, env=self.env(FREEMIX_CONTROL_TOKEN=self.keys[key]))
         expect((done.returncode != 0) == fails, "%s: exit %d: %s %s" % (" ".join(words), done.returncode, done.stdout[-500:], done.stderr[-500:]))
         return done.stderr if fails else done.stdout
 
-    def asked(self, *words, **more): return json.loads(self.script(*words, "--json", **more))
+    def script(self, *words, **more):
+        """Repeats a command that was not applied because another client or run changed the show first."""
+        for _ in range(20):
+            try: return self.script_once(*words, **more)
+            except Failed as why:
+                if "the show changed first" not in str(why): raise
+                self.raced = getattr(self, "raced", 0) + 1
+        raise Failed("the show changed first, 20 times: %s" % " ".join(words))
+
+    def asked(self, *words, **more):
+        """The answer of a desk, without the name of its kind."""
+        page = json.loads(self.script(*words, "--json", **more))
+        return next(iter(page["reply"].values())) if isinstance(page.get("reply"), dict) else page
 
     def log_of(self, script):
         rows, after = [], 0
         while True:
-            page = self.asked("script", "log", str(script), "after:%d" % after)["reply"]["log"]
+            page = self.asked("script", "log", str(script), "after:%d" % after)["log"]
             rows += page["lines"]
             if not page["more"]: return [(r["kind"], r["text"]) for r in rows]
             after = page["lines"][-1]["line"]
 
     def row(self, script):
-        for row in self.asked("scripts")["reply"]["rows"]:
+        for row in self.asked("scripts")["rows"]:
             if row["script"] == script: return row
         raise Failed("no script %d" % script)
 
@@ -54,7 +66,13 @@ class Show(Daemon):
             time.sleep(0.05)
 
     def stats(self):
-        page = self.asked("stats")
+        end = time.monotonic() + 15
+        while True:
+            try: page = self.asked("stats"); break
+            except Failed as why:
+                # The first figures take a moment after the start.
+                if "not measured yet" not in str(why) or time.monotonic() > end: raise
+                time.sleep(0.2)
         return {row["metric"]: row.get("value") for row in page["rows"] if row["metric"].startswith("show.")}
 
     def stop(self, how=signal.SIGTERM):
@@ -67,6 +85,93 @@ class Show(Daemon):
             raise Failed("the daemon did not stop within 30 s of signal %d" % how)
         expect(code == 0, "the daemon exits 0 after signal %d (got %d)" % (how, code))
         return time.monotonic() - began
+
+
+class Session:
+    """A control session by hand, which can write what no client of ours would."""
+    def __init__(self, show, token):
+        self.link = socket.create_connection(("127.0.0.1", show.control), 10)
+        self.link.settimeout(10)
+        self.text = self.link.makefile("rw", encoding="utf-8", newline="\n")
+        self.batches, self.results = [], []
+        self.text.write("Bearer " + token + "\n")
+        self.say("Handshake", {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": "Operator", "resume_cursor": None})
+        self.read(lambda: self.snapshot)
+
+    snapshot = False
+
+    def say(self, kind, body):
+        self.text.write(json.dumps({"Client": {"0": {kind: {"0": body}}}}, separators=(",", ":")) + "\n")
+        self.text.flush()
+
+    def read(self, done):
+        end = time.monotonic() + 10
+        while not done():
+            line = self.text.readline()
+            expect(line and time.monotonic() < end, "a session ended: %s" % line[:300])
+            if line.startswith('{"kind":"command_result"'): self.results.append(json.loads(line)["result"])
+            if "DurableEventBatch" in line[:60]: self.batches.append(json.loads(line))
+            if "Snapshot" in line[:60]: self.snapshot = True
+
+    def cut(self, name, **claims):
+        """The result, and who the event of this cut names, if there was an event."""
+        self.batches, count = [], len(self.results)
+        self.say("Command", dict({"protocol": VERSION, "id": name, "idempotency_key": name, "expected_revision": None, "deadline_ms": None, "payload": "Cut"}, **claims))
+        self.read(lambda: len(self.results) > count)
+        expect("Accepted" in self.results[-1], "a cut: %s" % self.results[-1])
+        return self.results[-1]["Accepted"]["revision"]
+
+    def named(self, revision):
+        """Who the event of that revision names."""
+        found = []
+        def look():
+            for row in self.batches:
+                text = json.dumps(row)
+                if '"revision": %d' % revision in text: found.append(re.findall(r'"actor": "(\w+)"', text))
+            return found
+        self.read(look)
+        return found[0]
+
+    def close(self): self.link.close()
+
+
+VERSION = {k: int(re.search("PROTOCOL_%s: u16 = (\\d+)" % k.upper(), open("pkgs/protocol/version.blood").read()).group(1)) for k in ("major", "minor")}
+
+
+def journal_names(show, name):
+    """Under whom the journal keeps the command with this key of a client."""
+    text = open(show.bundle + "/journal/journal.log", errors="replace").read()
+    return sorted(set(re.findall(r"\b(peer|agent)-1-%s" % hashlib.sha256(name.encode()).hexdigest(), text)))
+
+
+def actors(show):
+    """Who acted follows from the key alone, whatever a client writes."""
+    key = show.cli("agent", "key", key="operator").strip()
+    expect(key.startswith("fmagent1_") and show.keys["operator"] not in key, "the agent key: %s" % key[:12])
+    show.keys["agent"] = key
+    watch, person, agent = (Session(show, k) for k in (show.keys["viewer"], show.keys["operator"], key))
+    claim = "0a" * 32
+    for session, name, claims, truth in ((person, "agent-1-" + claim, {"actor": "agent", "principal_id": (1 << 51) | 1}, "person"), (agent, "peer-1-" + claim, {"actor": "person", "principal_id": 1}, "agent")):
+        at = session.cut(name, **claims)
+        for client in (session, watch): expect(client.named(at) == [truth], "the event of %s names %s" % (truth, client.batches[-1:]))
+        expect(session.cut(name) == at, "a retry was applied again")
+        expect(journal_names(show, name) == [{"person": "peer", "agent": "agent"}[truth]], "the journal of %s: %s" % (truth, journal_names(show, name)))
+    # The same key of a client is another command for another principal.
+    first = agent.cut("shared")
+    second = person.cut("shared")
+    expect(second == first + 1 and journal_names(show, "shared") == ["agent", "peer"], "a person got the receipt of an agent")
+    for session in (watch, person, agent): session.close()
+    show.stop()
+    show.start()
+    agent = Session(show, key)
+    expect(agent.cut("peer-1-" + claim) < second + 1 and journal_names(show, "peer-1-" + claim) == ["agent"], "after the restart the agent's command has another actor")
+    expect(show.status()["revision"] >= second, "a revision was lost")
+    agent.close()
+    # The agent's own client gets the same key from it, and Admin stays with its token.
+    show.agent("show.get", {}, key="agent")
+    try: show.script_once("script", "run", str(TITLE), "--as-admin", key="agent"); raise AssertionError
+    except Failed: pass
+    passed("events, receipts and journal name the holder of the token a person and the holder of its agent key an agent, whatever they claim, over retries and a restart")
 
 
 def tag(value): return (value if isinstance(value, str) else next(iter(value))).lower()
@@ -116,7 +221,7 @@ def main():
     said = show.script("script", "create", "--wasm", module("cutter"), str(CUTTER), "Cutter", key="operator", fails=True)
     said += show.script("script", "create", "--wasm", module("cutter"), str(CUTTER), "Cutter", fails=True)
     expect("switch" in said, "the refusal names the right that is missing: " + said)
-    expect(show.status()["revision"] == before and show.asked("scripts")["reply"]["rows"] == [], "a refused module changes the show")
+    expect(show.status()["revision"] == before and show.asked("scripts")["rows"] == [], "a refused module changes the show")
     passed("an Operator cannot upload a module, and a Graphics session cannot save one that switches")
 
     # A title from text that the module computed, seen by another client.
@@ -124,7 +229,7 @@ def main():
     expect(os.path.exists(module("title")) and any(digest("title") in p for p in glob.glob(show.bundle + "/**", recursive=True)), "the bundle has no file named by the module's digest")
     manifest = open(show.bundle + "/project.json").read()
     show.script("script", "run", str(TITLE), "--as-admin")
-    show.until("the title shows the computed text", lambda: "Lap 1:23.4" in json.dumps(show.agent("titles.get", {"title": "5"})))
+    show.until("the title shows the computed text", lambda: "Lap 1:23.4" in show.cli("agent", "call", "titles.get", '{"title":"5"}', "--control", "127.0.0.1:%d" % show.control, "--grant", "graphics-read"))
     passed("a module writes the text it computed into a title: Lap 1:23.4")
 
     # A cutter, while the second client watches the program.
@@ -162,7 +267,7 @@ def main():
     while time.monotonic() < end:
         for name, value in pace(show, 0.2).items(): busy[name] = max(busy.get(name, 0), value)
         # A loop that ended by its budget starts again, so that eight always run.
-        for row in show.asked("scripts")["reply"]["rows"]:
+        for row in show.asked("scripts")["rows"]:
             if row["script"] >= SPIN and tag(row["run"]) != "waiting" and tag(row["run"]) != "running": show.script("script", "run", str(row["script"]))
     watcher.end()
     print("tick idle: " + figures(idle), flush=True)
@@ -181,11 +286,11 @@ def main():
     try: show.agent("scripts.send", piece); raise AssertionError
     except Failed as why: expect("grant_required" in str(why), "a module without a grant: %s" % why)
     link = ["--control", "127.0.0.1:%d" % show.control, "--project", now["project"], "--grant", "edit"]
-    sent = json.loads(show.cli("agent", "call", "scripts.send", json.dumps(piece), *link))
+    sent = json.loads(show.cli("agent", "call", "scripts.send", json.dumps(dict(piece, project=now["project"], log=now["log"], retryKey="send-bomb")), *link))
     show.agent("scripts.module", {"script": "14", "name": "From an agent", "manifest": sent["manifest"]}, "edit")
     told = show.agent("scripts.log", {"script": str(BOMB)})
     expect([(r["kind"], r["text"]) for r in told["lines"]] == show.log_of(BOMB), "an agent reads another log: %s" % told)
-    expect(digest("bomb") in show.asked("script", "show", "14")["reply"]["detail"]["text"]["source"], "the agent's script runs another module")
+    expect((show.row(14).get("module") or {}).get("sha256") == digest("bomb"), "the agent's script runs another module")
     passed("an agent session sends a module, saves its script and reads the same log")
 
     # An agent runs and stops the one script that the operator named.
@@ -212,6 +317,8 @@ def main():
     expect(journal.count('agent-') >= 2, "the journal has no record of the agent's commands")
     show.script("script", "stop", "all")
     passed("an agent runs and stops only the script it was granted, by its run; log and journal say it was an agent")
+
+    actors(show)
 
     # A restart in the middle of a run.
     show.script("script", "run", str(CUTTER))
@@ -243,7 +350,7 @@ def main():
     program = show.status()["realized_program"]
     time.sleep(2.5)
     expect(show.status()["realized_program"] == program and len(said()) == 2, "a held run went on by itself")
-    ticket = show.asked("script", "show", str(LAPS))["reply"]["detail"]["ticket"]
+    ticket = show.asked("script", "show", str(LAPS))["detail"]["ticket"]
     show.script("script", "resume", str(LAPS), "ticket:" + ticket)
     show.until("the third lap", lambda: "lap 3" in said())
     kinds = [kind for kind, _ in show.log_of(LAPS)]
@@ -254,7 +361,7 @@ def main():
 
     # A project with scripts in text only.
     plain = Show("text")
-    plain.script("script", "create", "3", "Plain", "text:cut 2")
+    plain.script("script", "create", "3", "Plain", "text:cut 2", "--as-admin")
     plain.stop()
     first = open(plain.bundle + "/project.json", "rb").read()
     plain.start(); plain.stop()

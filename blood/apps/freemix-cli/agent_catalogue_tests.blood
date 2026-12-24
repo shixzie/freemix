@@ -2,12 +2,9 @@ namespace freemix_cli_main
 
 // Rules that every method follows, whoever adds it.
 
-/// Requests that act, or that need a grant to change, without a show revision:
-/// what they do is not in the project, or they carry guards of their own.
-priv const ACT_UNGUARDED: [str; 10] = [
-    "alerts.ack", "alerts.rule_reset", "alerts.rule_set", "data.refresh", "data.select",
-    "relay.approve", "relay.nodes", "relay.revoke", "scripts.send", "support.bundle",
-]
+/// Reads of what not everyone may see. They have the grant of the changes
+/// beside them, and still change nothing.
+priv const GUARDED_READS: [str; 2] = ["relay.nodes", "support.read"]
 
 priv fn agent_problem(mut out: Vec<str>, path: str, what: str) { out.push("${path}: ${what}") }
 
@@ -42,12 +39,17 @@ test "agent catalogue: grants, roles and guards agree" {
         let reads = spec.grant is "inspect" | "graphics-read"
         if !reads && !AGENT_GRANTS.to_vec().contains(spec.grant) { agent_problem(mut bad, spec.path, "unknown grant") }
         if spec.write && reads { agent_problem(mut bad, spec.path, "a write with a grant to read") }
-        if !spec.write && !reads && !ACT_UNGUARDED.to_vec().contains(spec.path) { agent_problem(mut bad, spec.path, "acts without guards") }
-        if spec.write && spec.role == .Viewer { agent_problem(mut bad, spec.path, "a viewer cannot write") }
+        if !spec.write && !reads && !GUARDED_READS.to_vec().contains(spec.path) { agent_problem(mut bad, spec.path, "acts without guards") }
+        if spec.write && spec.role == .Viewer && spec.bind != .Console { agent_problem(mut bad, spec.path, "a viewer cannot write") }
         if spec.write {
-            // The dispatcher refuses the call unless it names all four.
+            // The dispatcher refuses the call unless it names all of them.
             let names = agent_parameters(spec).map { p => p.name.clone() }
-            for guard in ["project", "log", "revision", "retryKey"] {
+            let guards = match spec.bind {
+                .Show => ["project", "log", "revision", "retryKey"].to_vec(),
+                .Run => ["project", "log", "retryKey"].to_vec(),
+                .Console => ["project", "version", "retryKey"].to_vec(),
+            }
+            for guard in guards {
                 if !names.contains(guard) { agent_problem(mut bad, spec.path, "does not name ${guard}") }
             }
         }
@@ -61,11 +63,11 @@ test "agent catalogue: every example passes its own schema and planner" {
         let example = agent_example(spec)
         let checked = try {
             agent_validate(agent_parameters(spec), example)?
-            agent_plan(spec.path, example, "request-1")?
+            agent_planned(spec, example, "request-1")?
         }
         match checked {
             .Err(e) => agent_problem(mut bad, spec.path, "${e.code} ${e.message}"),
-            .Ok(plan) => if spec.write != (plan is .Change(_) | .Page(_)) { agent_problem(mut bad, spec.path, "plan and write flag differ") },
+            .Ok(plan) => if spec.write != (plan is .Change(_) | .Page(_)) && !(plan is .Console && spec.path.starts_with("keys.")) { agent_problem(mut bad, spec.path, "plan and write flag differ") },
         }
     }
     agent_none("examples", bad)
@@ -84,7 +86,7 @@ test "agent catalogue: the example table names only methods and fields that exis
 }
 
 test "agent catalogue: words an operator uses find the method" {
-    let rows: [(str, str); 48] = [
+    let rows: [(str, str); 50] = [
         ("who is on air", "show.get"), ("start recording", "recorders.set"), ("stop the stream", "streams.set"),
         ("go live on youtube", "streams.set"), ("fade to black", "switcher.black"), ("dissolve", "switcher.transition"),
         ("cut", "switcher.cut"), ("list cameras", "inputs.list"), ("mute microphone", "mixer.mute"),
@@ -101,7 +103,7 @@ test "agent catalogue: words an operator uses find the method" {
         ("noise gate", "dsp.setGate"), ("equalizer", "dsp.setEq"), ("schedule playlist", "playlist.setTimes"),
         ("learn midi", "surfaces.learn"), ("spreadsheet rows", "data.preview"),
         ("start iso recording", "iso.start"), ("change multiviewer layout", "multiview.set"), ("freeze delay", "delays.order"),
-        ("set up stinger", "stingers.set"),
+        ("set up stinger", "stingers.set"), ("bind keyboard key", "keys.set"), ("mouse wheel", "keys.list"),
     ]
     let catalogue = agent_catalogue()
     let all = AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() }
@@ -117,4 +119,56 @@ test "agent catalogue: words an operator uses find the method" {
     agent_none("queries", bad)
     let nothing = agent_search(catalogue, all, asw_json(r#"{"query":"zzz qqq"}"#)?)?
     assert nothing.get("total")?.as_u64() == .Some(0)
+}
+
+/// The daemon carries these out without changing, publishing or recording
+/// anything. A request that is not here cannot be the plan of a read.
+priv fn act_only_reads(ask: freemix.protocol.ClientMessage) -> bool {
+    match ask {
+        .RelayDeskRequest(r) => r.action == .List,
+        .StatisticsRequest(r) => !r.action.changes(),
+        .FeedDeskRequest(r) => !(r.ask is .Change { .. }),
+        .ScriptDeskRequest(r) => r.module.is_none(),
+        .SurfaceDeskRequest(r) => r.action is .List { .. },
+        .AdmissionRequest(r) => r.action is .List { .. },
+        .Command(_) | .HealthAlertRequest(_) | .IsoControlRequest(_) | .LiveDelayRequest(_) | .BrowserControlRequest(_) | .DrawOrderRequest(_)
+            | .PtzControlRequest(_) | .PluginRestartRequest(_) | .GuestLobby(_) | .Talkback(_) | .WebAccessRequest(_)
+            | .Handshake(_) | .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => false,
+        _ => true,
+    }
+}
+
+test "agent catalogue: no read plans a request that changes anything" {
+    let bad: Vec<str> = []
+    for spec in agent_catalogue() {
+        if spec.write { continue }
+        match (try agent_planned(spec, agent_example(spec), "request-1")) {
+            .Ok(.Snapshot) | .Ok(.Outputs) | .Ok(.Console) => (),
+            .Ok(.Ask(ask)) => if !act_only_reads(ask) { agent_problem(mut bad, spec.path, "asks for a change") },
+            _ => agent_problem(mut bad, spec.path, "is planned as a change"),
+        }
+    }
+    agent_none("reads", bad)
+}
+
+test "agent catalogue: every read runs against a show and leaves it as it was" {
+    let bad: Vec<str> = []
+    let ran: u64 = 0
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let before = agt_ok(agt_call("show.get")?)?.encode()
+        let moves = DtDaemon.ptz().requests.len()
+        for spec in agent_catalogue() {
+            if spec.write { continue }
+            // Refusals count too: an argument of the example may name nothing here.
+            let args: Vec<str> = ["agent", "call", spec.path.clone(), "-", "--control", AGT_LOCAL, "--timeout-ms", "250"]
+            if spec.grant != "inspect" { args.append_cloned(["--project", "1", "--grant", spec.grant.clone()]) }
+            let _ = agt_run(args, agent_example(spec).encode())?
+            ran += 1
+            if !DtDaemon.commands().is_empty() || DtDaemon.revision() != 5 || !DtDaemon.feed_orders().is_empty() || !DtDaemon.iso_requests().is_empty()
+                || !DtDaemon.restarts().is_empty() || DtDaemon.ptz().requests.len() != moves { agent_problem(mut bad, spec.path, "changed something") }
+        }
+        std.r#test.assert_eq("the show after every read", agt_ok(agt_call("show.get")?)?.encode(), before)
+    }
+    assert ran >= 80
+    agent_none("reads that ran", bad)
 }

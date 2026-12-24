@@ -1,0 +1,501 @@
+namespace freemix.automation
+
+// The keys and mouse buttons of one console (RC-004). Shortcuts that belong to
+// the show are in the project; these belong to the person at the desk, and can
+// say what a project cannot: sequences, the wheel, a click on a multiview tile,
+// a level step, and keys that work while another program is in front.
+
+pub const KEYMAP_MAX_BINDINGS: u64 = 256
+pub const KEYMAP_MAX_NAME_BYTES: u64 = 64
+pub const KEYMAP_MAX_ACTION_BYTES: u64 = 256
+/// How long the next stroke of a sequence may take.
+pub const KEYMAP_SEQUENCE_MS: u64 = 1_500
+/// The command key of the platform: Command on a Mac, Control elsewhere.
+pub const MOD_PRIMARY: u8 = 16
+/// Longest fade, as in the show.
+pub const KEYMAP_MAX_FRAMES: u64 = 3_600
+/// The largest step of one press: 24 dB.
+pub const KEYMAP_MAX_STEP_MILLIDB: i64 = 24_000
+
+@derive(Copy, Eq, Show)
+pub enum KeymapPlatform { Mac, Linux, Windows }
+
+/// Where a binding works. `System` also works while another program is in
+/// front, if the platform allows it.
+@derive(Eq, Show)
+pub enum KeymapScope { Everywhere, Page(str), System }
+
+/// `Tile`: only with the pointer on an input of a multiview picture.
+@derive(Copy, Eq, Show)
+pub enum KeymapRegion { Anywhere, Tile }
+
+/// An input that is looked up at the moment of the press.
+@derive(Eq, Show)
+pub enum KeymapInput {
+    /// Its place in the show, from 1.
+    Place(u64)
+    Id(u64)
+    /// The whole name; two inputs of that name answer to neither.
+    Named(str)
+    Preview
+    Program
+    /// Chosen on the Inputs page.
+    Selected
+    /// After or before the one on Preview, around the end.
+    Next
+    Previous
+    /// Under the pointer.
+    Pointed
+}
+
+@derive(Eq, Show)
+pub enum KeymapFader { Strip(KeymapInput), Desk(SurfaceFader) }
+
+/// Thousandths of a dB.
+@derive(Copy, Eq, Show)
+pub enum KeymapLevel { Set(i32), Step(i32) }
+
+@derive(Copy, Eq, Show)
+pub enum KeymapMedia { Play, Pause, Restart }
+
+@derive(Eq, Show)
+pub enum KeymapAction {
+    Preview(KeymapInput)
+    /// Preview to Program.
+    Cut
+    Auto(u32)
+    /// This input to Program, whatever is on Preview.
+    Take(KeymapInput)
+    Fade { frames: u32, input: KeymapInput }
+    /// To black, or back.
+    Black(u32)
+    /// On, or off if this input is on the channel already.
+    Overlay { channel: u8, input: KeymapInput }
+    OverlayOff(u8)
+    Level { level: KeymapLevel, fader: KeymapFader }
+    /// Switches to the other state.
+    Mute(KeymapFader)
+    Media { does: KeymapMedia, input: KeymapInput }
+    /// Marks and captures only: the rest needs a deck, which a controller has.
+    Replay(SurfaceReplayAction)
+    /// A shortcut of the show.
+    Shortcut(u64)
+}
+
+@derive(Eq, Show)
+pub struct KeymapBinding {
+    pub chord: Chord
+    pub scope: KeymapScope = .Everywhere
+    pub spot: KeymapRegion = .Anywhere
+    pub action: KeymapAction
+    pub name: str = ""
+    /// Fires again while the key is held.
+    pub repeats: bool = false
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show)
+pub struct Keymap { pub bindings: Vec<KeymapBinding> = [] }
+
+// ------------------------------------------------------------------- keys
+
+priv const KEYMAP_KEYS: [str; 29] = ["Enter", "Tab", "Space", "Backspace", "Escape", "Insert", "Delete", "Home", "End", "PageUp", "PageDown",
+    "Left", "Right", "Up", "Down", "Minus", "Equals", "Comma", "Period", "Slash", "Semicolon", "Quote", "BracketLeft", "BracketRight",
+    "Backslash", "Backquote", "MouseLeft", "MouseRight", "MouseMiddle"]
+priv const KEYMAP_WHEELS: [str; 6] = ["MouseBack", "MouseForward", "WheelUp", "WheelDown", "WheelLeft", "WheelRight"]
+// The scopes that Studio's pages stand for.
+pub const KEYMAP_PAGES: [str; 13] = ["transitions", "outputs", "inputs", "stingers", "playlist", "titles", "mixer", "cues", "replay", "animation",
+    "designer", "multiview", "keymap"]
+
+pub fn keymap_key_is_mouse(key: str) -> bool { key.starts_with("Mouse") || key.starts_with("Wheel") }
+
+pub fn keymap_key_is_wheel(key: str) -> bool { key.starts_with("Wheel") }
+
+/// The one spelling of a key, or none.
+pub fn keymap_key(name: str) -> Option<str> {
+    if name.len() == 1 {
+        let b = name.byte(0)
+        if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { return .Some(name.clone()) }
+        if b >= 'a' && b <= 'z' { return keymap_upper(b) }
+        return .None
+    }
+    for key in KEYMAP_KEYS { if key == name { return .Some(name.clone()) } }
+    for key in KEYMAP_WHEELS { if key == name { return .Some(name.clone()) } }
+    for i in 1..=24u64 { if name == "F${i}" { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn keymap_upper(b: u8) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(b - 32)
+    match (try out.to_str()) { .Ok(text) => .Some(text.clone()), .Err(_) => .None }
+}
+
+/// `Primary+Shift+K`. The words come in this order when written: Primary,
+/// Ctrl, Meta, Alt, Shift.
+pub fn keymap_stroke_text(s: KeyStroke) -> str {
+    let out = ""
+    if s.modifiers.has(MOD_PRIMARY) { out.push("Primary+") }
+    if s.modifiers.has(MOD_CONTROL) { out.push("Ctrl+") }
+    if s.modifiers.has(MOD_META) { out.push("Meta+") }
+    if s.modifiers.has(MOD_ALT) { out.push("Alt+") }
+    if s.modifiers.has(MOD_SHIFT) { out.push("Shift+") }
+    out.push(s.key)
+    out
+}
+
+/// Strokes in order, with a space between them.
+pub fn keymap_chord_text(c: Chord) -> str { std.text.join(c.strokes.map { s => keymap_stroke_text(s) }, " ") }
+
+pub fn keymap_stroke(text: str) -> Option<KeyStroke> {
+    if text.is_empty() || text.len() > 64 { return .None }
+    let parts = std.text.split(text, "+")
+    let bits: u8 = 0
+    for i in 0..parts.len() - 1 {
+        let bit: u8 = match parts[i] {
+            "Primary" => MOD_PRIMARY, "Ctrl" | "Control" => MOD_CONTROL, "Meta" | "Cmd" | "Super" => MOD_META, "Alt" | "Option" => MOD_ALT,
+            "Shift" => MOD_SHIFT, _ => return .None,
+        }
+        if (bits & bit) != 0 { return .None }
+        bits = bits | bit
+    }
+    let .Some(key) = keymap_key(parts[parts.len() - 1]) else { return .None }
+    .Some(KeyStroke { key, modifiers: Modifiers { bits } })
+}
+
+pub fn keymap_chord(text: str) -> Option<Chord> {
+    let strokes: Vec<KeyStroke> = []
+    for word in std.text.split(text, " ") {
+        let .Some(stroke) = keymap_stroke(word) else { return .None }
+        strokes.push(stroke)
+    }
+    match (try Chord.new(strokes)) { .Ok(chord) => .Some(chord), .Err(_) => .None }
+}
+
+/// With Primary as the key it is on this platform.
+pub fn keymap_on(s: KeyStroke, on: KeymapPlatform) -> KeyStroke {
+    if !s.modifiers.has(MOD_PRIMARY) { return s.clone() }
+    let real = if on == .Mac { MOD_META } else { MOD_CONTROL }
+    KeyStroke { key: s.key.clone(), modifiers: Modifiers { bits: (s.modifiers.bits & 15) | real } }
+}
+
+priv fn keymap_chord_on(c: Chord, on: KeymapPlatform) -> Chord { Chord { strokes: c.strokes.map { s => keymap_on(s, on) } } }
+
+// ---------------------------------------------------------------- actions
+
+/// `3` is the third input, `id:7` the one with that id, `name:Cam 1` the one
+/// of that name.
+pub fn keymap_input(text: str) -> Option<KeymapInput> {
+    match text {
+        "preview" => return .Some(.Preview)
+        "program" => return .Some(.Program)
+        "selected" => return .Some(.Selected)
+        "next" => return .Some(.Next)
+        "previous" => return .Some(.Previous)
+        "pointed" => return .Some(.Pointed)
+        _ => ()
+    }
+    if text.starts_with("id:") {
+        return match surface_number(text[3..text.len()].clone(), 1, std.u64.MAX) { .Some(id) => .Some(.Id(id)), .None => .None }
+    }
+    if text.starts_with("name:") {
+        let name = text[5..text.len()].clone()
+        return if surface_name(name, SURFACE_MAX_NAME_BYTES) { .Some(.Named(name)) } else { .None }
+    }
+    match surface_number(text, 1, 10_000) { .Some(place) => .Some(.Place(place)), .None => .None }
+}
+
+pub fn keymap_input_text(i: KeymapInput) -> str {
+    match i {
+        .Place(n) => "${n}", .Id(id) => "id:${id}", .Named(name) => "name:${name}", .Preview => "preview", .Program => "program",
+        .Selected => "selected", .Next => "next", .Previous => "previous", .Pointed => "pointed",
+    }
+}
+
+/// `master`, `bus.2`, `aux.1`, or `input` and an input.
+priv fn keymap_fader(text: str) -> Option<KeymapFader> {
+    if text.starts_with("input ") {
+        return match keymap_input(text[6..text.len()].clone()) { .Some(input) => .Some(.Strip(input)), .None => .None }
+    }
+    match surface_fader(std.text.split(text, ".")) {
+        .Some(.Strip(_)) | .None => .None
+        .Some(fader) => .Some(.Desk(fader))
+    }
+}
+
+priv fn keymap_fader_text(f: KeymapFader) -> str {
+    match f {
+        .Strip(input) => "input ${keymap_input_text(input)}"
+        .Desk(.Master) => "master"
+        .Desk(.Bus(id)) => "bus.${id.value}"
+        .Desk(.Aux(n)) => "aux.${n}"
+        .Desk(.Strip(id)) => "input id:${id.value}"
+    }
+}
+
+/// `=-6` sets, `+1.5` and `-1.5` step. In dB, to a thousandth.
+priv fn keymap_level(text: str) -> Option<KeymapLevel> {
+    if text.len() < 2 { return .None }
+    let first = text.byte(0)
+    let sets = first == '='
+    if !sets && first != '+' && first != '-' { return .None }
+    let rest = text[1..text.len()].clone()
+    let minus = first == '-'
+    if sets && rest.starts_with("-") {
+        minus = true
+        rest = rest[1..rest.len()].clone()
+    }
+    let parts = std.text.split(rest, ".")
+    if parts.len() > 2 { return .None }
+    let .Some(whole) = surface_number(parts[0], 0, 96) else { return .None }
+    let value = whole.to_i64() * 1_000
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 3 { return .None }
+        let scale: i64 = 100
+        for i in 0..parts[1].len() {
+            let b = parts[1].byte(i)
+            if b < '0' || b > '9' { return .None }
+            value += (b - '0').to_i64() * scale
+            scale = scale / 10
+        }
+    }
+    if minus { value = -value }
+    if sets {
+        if value < SURFACE_OFF_MILLIDB.to_i64() || value > SURFACE_TOP_MILLIDB.to_i64() { return .None }
+        return .Some(.Set(value.to_i32()))
+    }
+    if value == 0 || value > KEYMAP_MAX_STEP_MILLIDB || value < -KEYMAP_MAX_STEP_MILLIDB { return .None }
+    .Some(.Step(value.to_i32()))
+}
+
+pub fn keymap_db_text(millidb: i32) -> str {
+    let value = millidb.to_i64()
+    let size = if value < 0 { -value } else { value }
+    let out = "${if value < 0 { "-" } else { "" }}${size / 1_000}"
+    let part = size % 1_000
+    if part == 0 { return out }
+    out.push(".${part / 100}")
+    if part % 100 != 0 { out.push("${part / 10 % 10}") }
+    if part % 10 != 0 { out.push("${part % 10}") }
+    out
+}
+
+priv fn keymap_level_text(l: KeymapLevel) -> str {
+    match l { .Set(v) => "=${keymap_db_text(v)}", .Step(v) => if v > 0 { "+${keymap_db_text(v)}" } else { keymap_db_text(v) } }
+}
+
+priv fn keymap_replay(text: str) -> Option<SurfaceReplayAction> {
+    match surface_replay_action(std.text.split(text, ".")) {
+        .Some(action) => if action is .MarkIn | .MarkOut | .Create | .Last(_) { .Some(action) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn keymap_replay_text(a: SurfaceReplayAction) -> str {
+    match a { .MarkIn => "mark-in", .MarkOut => "mark-out", .Last(n) => "last.${n}", _ => "create" }
+}
+
+// The first word, and what follows its space.
+priv fn keymap_split(text: str) -> (str, str) {
+    let at = std.text.find(text, " ") catch { _ => return (text.clone(), "") }
+    (text[0..at].clone(), text[at + 1..text.len()].clone())
+}
+
+/// One action in words, such as `fade 30 name:Cam 1`. The input comes last, so
+/// that its name may have spaces.
+pub fn keymap_action(text: str) -> Option<KeymapAction> {
+    if text.is_empty() || text.len() > KEYMAP_MAX_ACTION_BYTES { return .None }
+    let (verb, rest) = keymap_split(text)
+    let (arg, tail) = keymap_split(rest)
+    match verb {
+        "cut" => if rest.is_empty() && text == "cut" { .Some(.Cut) } else { .None }
+        "preview" => match keymap_input(rest) { .Some(input) => .Some(.Preview(input)), .None => .None }
+        "take" => match keymap_input(rest) { .Some(input) => .Some(.Take(input)), .None => .None }
+        "auto" => match surface_number(rest, 1, KEYMAP_MAX_FRAMES) { .Some(n) => .Some(.Auto(n.to_u32())), .None => .None }
+        "black" => match surface_number(rest, 0, KEYMAP_MAX_FRAMES) { .Some(n) => .Some(.Black(n.to_u32())), .None => .None }
+        "fade" => {
+            let .Some(frames) = surface_number(arg, 1, KEYMAP_MAX_FRAMES) else { return .None }
+            match keymap_input(tail) { .Some(input) => .Some(.Fade { frames: frames.to_u32(), input }), .None => .None }
+        }
+        "overlay" => {
+            let .Some(channel) = surface_number(arg, 1, 8) else { return .None }
+            match keymap_input(tail) { .Some(input) => .Some(.Overlay { channel: channel.to_u8(), input }), .None => .None }
+        }
+        "overlay-off" => match surface_number(rest, 1, 8) { .Some(n) => .Some(.OverlayOff(n.to_u8())), .None => .None }
+        "level" => {
+            let .Some(level) = keymap_level(arg) else { return .None }
+            match keymap_fader(tail) { .Some(fader) => .Some(.Level { level, fader }), .None => .None }
+        }
+        "mute" => match keymap_fader(rest) { .Some(fader) => .Some(.Mute(fader)), .None => .None }
+        "play" | "pause" | "restart" => {
+            let does: KeymapMedia = match verb { "play" => .Play, "pause" => .Pause, _ => .Restart }
+            match keymap_input(rest) { .Some(input) => .Some(.Media { does, input }), .None => .None }
+        }
+        "replay" => match keymap_replay(rest) { .Some(action) => .Some(.Replay(action)), .None => .None }
+        "shortcut" => match surface_number(rest, 1, std.u64.MAX) { .Some(id) => .Some(.Shortcut(id)), .None => .None }
+        _ => .None
+    }
+}
+
+pub fn keymap_action_text(a: KeymapAction) -> str {
+    match a {
+        .Preview(i) => "preview ${keymap_input_text(i)}"
+        .Cut => "cut"
+        .Auto(n) => "auto ${n}"
+        .Take(i) => "take ${keymap_input_text(i)}"
+        .Fade { frames, input } => "fade ${frames} ${keymap_input_text(input)}"
+        .Black(n) => "black ${n}"
+        .Overlay { channel, input } => "overlay ${channel} ${keymap_input_text(input)}"
+        .OverlayOff(n) => "overlay-off ${n}"
+        .Level { level, fader } => "level ${keymap_level_text(level)} ${keymap_fader_text(fader)}"
+        .Mute(fader) => "mute ${keymap_fader_text(fader)}"
+        .Media { does, input } => "${match does { .Play => "play", .Pause => "pause", .Restart => "restart" }} ${keymap_input_text(input)}"
+        .Replay(action) => "replay ${keymap_replay_text(action)}"
+        .Shortcut(id) => "shortcut ${id}"
+    }
+}
+
+/// The input an action looks up, if any.
+priv fn keymap_action_input(a: KeymapAction) -> Option<KeymapInput> {
+    match a {
+        .Preview(i) | .Take(i) => .Some(i.clone())
+        .Fade { input, .. } | .Overlay { input, .. } | .Media { input, .. } => .Some(input.clone())
+        .Level { fader: .Strip(i), .. } | .Mute(.Strip(i)) => .Some(i.clone())
+        _ => .None
+    }
+}
+
+/// Whether the action needs to know levels and mutes.
+pub fn keymap_needs_levels(a: KeymapAction) -> bool { a is .Mute(_) || a is .Level { level: .Step(_), .. } }
+
+// -------------------------------------------------------------- conflicts
+
+@derive(Copy, Eq, Show)
+pub enum KeymapProblem {
+    /// Another binding has the same keys in the same place.
+    Same
+    /// One is the beginning of the other, so the longer one never fires.
+    Prefix
+    /// The system or Studio's menus take it first.
+    Reserved
+    /// Types a character: it is silent while a text field has the keys.
+    Typing
+    /// Only a click or wheel can be on a tile, and `pointed` needs one.
+    Region
+    /// A system-wide binding is one stroke of a key with a modifier, or F1 to F24.
+    System
+    /// The main button alone would take every click.
+    Click
+    /// The wheel and the keyboard differ: only one stroke can be a wheel.
+    Wheel
+}
+
+/// `other` is the binding it clashes with. Only `Typing` still works.
+@derive(Copy, Eq, Show)
+pub struct KeymapIssue { pub binding: u64, pub problem: KeymapProblem, pub other: Option<u64> = .None }
+
+pub fn KeymapProblem.warns_only(p: KeymapProblem) -> bool { p == .Typing }
+
+pub fn KeymapProblem.message(p: KeymapProblem) -> str {
+    match p {
+        .Same => "another binding has the same keys here"
+        .Prefix => "one is the beginning of the other, so the longer one would never fire"
+        .Reserved => "the system or a menu of Studio takes these keys first"
+        .Typing => "it does nothing while you type in a text field"
+        .Region => "a click or turn of the wheel on a tile is needed for this"
+        .System => "a system-wide key is one press of an F key, or of a key with Primary, Ctrl, Alt or Meta"
+        .Click => "the main or secondary button needs a modifier or a multiview tile"
+        .Wheel => "the wheel cannot be part of a sequence"
+    }
+}
+
+pub fn KeymapScope.overlaps(a: KeymapScope, b: KeymapScope) -> bool {
+    match (a, b) { (.Page(x), .Page(y)) => x == y, _ => true }
+}
+
+// Two pages differ, and a tile is more precise than anywhere: that is no clash.
+priv fn keymap_rank(b: KeymapBinding) -> u64 {
+    let place: u64 = match b.scope { .Page(_) => 1, _ => 0 }
+    place + if b.spot == .Tile { 2 } else { 0 }
+}
+
+priv fn keymap_plain(s: KeyStroke) -> bool {
+    (s.modifiers.bits & (MOD_PRIMARY | MOD_CONTROL | MOD_META)) == 0
+}
+
+/// Keys the system keeps, in its default setup. `menus` are Studio's own.
+pub fn keymap_reserved(stroke: KeyStroke, on: KeymapPlatform, menus: [KeyStroke]) -> bool {
+    let s = keymap_on(stroke, on)
+    for m in menus { if keymap_on(m, on) == s { return true } }
+    let ctrl = s.modifiers.has(MOD_CONTROL)
+    let alt = s.modifiers.has(MOD_ALT)
+    let shift = s.modifiers.has(MOD_SHIFT)
+    let meta = s.modifiers.has(MOD_META)
+    if s.key == "Escape" || (s.key == "Tab" && !ctrl && !alt && !meta) { return true }
+    match on {
+        .Mac => {
+            if ctrl && !meta && (s.key is "Up" | "Down" | "Left" | "Right" | "Space") { return true }
+            if !meta { return false }
+            match s.key {
+                "Q" | "Tab" | "Space" | "Backquote" => true
+                "W" | "H" | "M" => !shift
+                "C" | "V" | "X" | "A" => !shift && !alt
+                "Z" => !alt
+                "3" | "4" | "5" | "6" => shift
+                "D" => alt && !shift
+                "F5" => true
+                _ => false
+            }
+        }
+        .Linux => meta || (alt && (s.key is "F4" | "F2" | "Tab" | "Space")) || (ctrl && alt && (s.key is "Delete" | "T" | "Left" | "Right" | "Up" | "Down" || s.key.starts_with("F")))
+        .Windows => meta || (alt && (s.key is "F4" | "Tab" | "Space")) || (ctrl && alt && s.key == "Delete")
+    }
+}
+
+/// Everything wrong with the enabled bindings, in order. The first of two that
+/// clash is named by the second.
+pub fn keymap_issues(map: Keymap, on: KeymapPlatform, menus: [KeyStroke]) -> Vec<KeymapIssue> {
+    let out: Vec<KeymapIssue> = []
+    for i in 0..map.bindings.len() {
+        let b = map.bindings[i]
+        if !b.enabled { continue }
+        let first = b.chord.strokes[0]
+        let mouse = keymap_key_is_mouse(first.key)
+        let binding = i
+        if b.chord.strokes.any({ s => keymap_reserved(s, on, menus) }) { out.push(KeymapIssue { binding, problem: .Reserved }) }
+        if b.chord.strokes.len() > 1 && b.chord.strokes.any({ s => keymap_key_is_wheel(s.key) }) { out.push(KeymapIssue { binding, problem: .Wheel }) }
+        let pointed = keymap_action_input(b.action) == .Some(.Pointed)
+        if (pointed && b.spot != .Tile) || (b.spot == .Tile && (!mouse || b.chord.strokes.len() != 1)) {
+            out.push(KeymapIssue { binding, problem: .Region })
+        }
+        if b.spot == .Anywhere && b.chord.strokes.any({ s => (s.key == "MouseLeft" || s.key == "MouseRight") && s.modifiers.bits == 0 }) {
+            out.push(KeymapIssue { binding, problem: .Click })
+        }
+        if b.scope == .System {
+            let bare = (first.modifiers.bits & 0x1B) == 0 && !(first.key.starts_with("F") && first.key.len() > 1)
+            if mouse || bare || b.chord.strokes.len() != 1 || b.spot != .Anywhere { out.push(KeymapIssue { binding, problem: .System }) }
+        } else if !mouse && keymap_plain(first) && !(first.key.starts_with("F") && first.key.len() > 1) {
+            out.push(KeymapIssue { binding, problem: .Typing })
+        }
+        for j in 0..i {
+            let a = map.bindings[j]
+            if !a.enabled || !a.scope.overlaps(b.scope) { continue }
+            let clash = keymap_chord_on(a.chord, on).conflict(keymap_chord_on(b.chord, on))
+            // A page's key goes before the same key for everywhere, by design.
+            // A system-wide key is taken before any page sees it.
+            let system = a.scope == .System || b.scope == .System
+            match clash {
+                .Some(.Exact) => if system || keymap_rank(a) == keymap_rank(b) { out.push(KeymapIssue { binding, problem: .Same, other: .Some(j) }) }
+                .Some(.Prefix) => out.push(KeymapIssue { binding, problem: .Prefix, other: .Some(j) })
+                .None => ()
+            }
+        }
+    }
+    out
+}
+
+/// The first issue that keeps the keymap from being used, if any.
+pub fn keymap_blocker(issues: Vec<KeymapIssue>) -> Option<KeymapIssue> {
+    for i in issues { if !i.problem.warns_only() { return .Some(i) } }
+    .None
+}

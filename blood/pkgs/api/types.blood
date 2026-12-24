@@ -41,7 +41,7 @@ pub fn refusal_status(code: str) -> u16 {
         "invalid_command" => 422u16,
         "not_found" => 404u16,
         "conflict" => 409u16,
-        "unavailable" => 503u16,
+        "unavailable" | "outcome_unknown" => 503u16,
         "resource_exhausted" => 429u16,
         "internal" => 500u16,
         "unsupported_protocol_version" => 400u16,
@@ -70,6 +70,7 @@ impl http.Status for ApiError {
 pub fn api_error_from_authority(error: freemix.ingress.AuthorityError) -> ApiError {
     match error {
         .Unavailable { detail } => ApiError.Unavailable { detail: detail.clone() }
+        .OutcomeUnknown { detail } => ApiError.Unavailable { detail: "outcome unknown: ${detail}" }
         .Internal { detail } => ApiError.Internal { detail: detail.clone() }
         .SessionInvalid { reason } => ApiError.Unauthorized { detail: reason.clone() }
     }

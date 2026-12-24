@@ -1,0 +1,85 @@
+namespace freemix.server
+
+// Desks whose changes are not in the project's journal (capture nodes, alert
+// rules, data feeds, script modules, cameras) keep their receipts here. A
+// change that names a `retry_key` and arrives again is answered with the first
+// answer and is not made again. The same key with another change is refused.
+// Only changes that were made leave a receipt: a refused one may be sent again.
+// Receipts end with the daemon, and so does the log ID that every client checks.
+
+pub const MAX_DESK_RECEIPTS: u64 = 128
+priv const MAX_DESK_RECEIPTS_EACH: u64 = 32
+
+@derive(Eq, Show)
+priv enum DeskAnswer {
+    Page(freemix.protocol.ServerMessage)
+    Done(freemix.protocol.CommandResult)
+}
+
+@derive(Eq, Show)
+pub struct DeskReceipt {
+    priv principal: u64
+    priv key: str
+    /// The change itself, to tell a retry from another change.
+    priv change: str
+    priv server: Option<freemix.protocol.ServerIdentity>
+    priv answer: DeskAnswer
+}
+
+/// A change that carries a key.
+priv struct DeskChange { principal: u64, key: str, change: str }
+
+priv fn desk_change(caller: freemix.ingress.CallerContext, key: Option<str>, change: str) -> Option<DeskChange> {
+    let .Some(name) = key else { return .None }
+    .Some(DeskChange { principal: caller.principal_id, key: name.clone(), change: change.clone() })
+}
+
+/// The kept answer under the ID of the request that asks again.
+priv fn desk_answer_for(answer: DeskAnswer, id: str) -> Option<DeskAnswer> {
+    match answer {
+        .Page(.RelayDesk(m)) => .Some(.Page(.RelayDesk(freemix.protocol.RelayDeskMessage { request_id: id.clone(), ..m.clone() }))),
+        .Page(.Statistics(m)) => .Some(.Page(.Statistics(freemix.protocol.StatisticsMessage { request_id: id.clone(), ..m.clone() }))),
+        .Page(.HealthStatus(m)) => .Some(.Page(.HealthStatus(freemix.protocol.HealthStatusMessage { request_id: .Some(id.clone()), ..m.clone() }))),
+        .Page(.FeedDesk(m)) => .Some(.Page(.FeedDesk(freemix.protocol.FeedDeskMessage { request_id: id.clone(), ..m.clone() }))),
+        .Page(.ScriptDesk(m)) => .Some(.Page(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: id.clone(), ..m.clone() }))),
+        .Page(.SurfaceDesk(m)) => .Some(.Page(.SurfaceDesk(freemix.protocol.SurfaceDeskMessage { request_id: id.clone(), ..m.clone() }))),
+        .Done(.Accepted { revision, scheduled_frame, outputs, .. }) => .Some(.Done(.Accepted { id: id.clone(), revision, scheduled_frame, outputs: outputs.clone() })),
+        _ => .None,
+    }
+}
+
+/// Answers a change that was made before. Call it after the caller was
+/// authorized, so that a session never gets an answer it may not see.
+priv fn desk_repeated(mut core: ServerCore, index: u64, session: u64, id: str, change: Option<DeskChange>, now_ms: u64) -> Option<SubmitReport> {
+    let .Some(ask) = change else { return .None }
+    let server = core.sessions[index].server.clone()
+    let found: Option<DeskReceipt> = .None
+    for row in core.desk_receipts {
+        if row.principal == ask.principal && row.key == ask.key && row.server == server { found = .Some(row.clone()) }
+    }
+    let .Some(row) = found else { return .None }
+    let answer: Option<DeskAnswer> = if row.change == ask.change { desk_answer_for(row.answer, id) } else { .None }
+    let _ = match answer {
+        .Some(.Page(page)) => enqueue_server_message_at(mut core, index, page, now_ms),
+        .Some(.Done(result)) => enqueue_command_result_at(mut core, index, result, now_ms),
+        .None => {
+            let revision = core.sessions[index].current_revision
+            enqueue_command_result_at(mut core, index, rejected_command_result(id, "conflict", "this retry key belongs to another change", revision, false, .Some(.Conflict)), now_ms)
+        }
+    }
+    .Some(dispatch_report(core, session, .Handled, true))
+}
+
+/// Keeps the answer to a change that was made. The oldest of the same caller go first.
+priv fn desk_made(mut core: ServerCore, index: u64, change: Option<DeskChange>, answer: DeskAnswer) {
+    let .Some(ask) = change else { return }
+    let own: u64 = 0
+    for row in core.desk_receipts { if row.principal == ask.principal { own += 1 } }
+    if own >= MAX_DESK_RECEIPTS_EACH || core.desk_receipts.len() >= MAX_DESK_RECEIPTS {
+        let oldest: u64 = 0
+        if own >= MAX_DESK_RECEIPTS_EACH { while core.desk_receipts[oldest].principal != ask.principal { oldest += 1 } }
+        let _ = core.desk_receipts.try_remove(oldest)
+    }
+    core.desk_receipts.push(DeskReceipt { principal: ask.principal, key: ask.key.clone(), change: ask.change.clone(),
+        server: core.sessions[index].server.clone(), answer: answer.clone() })
+}

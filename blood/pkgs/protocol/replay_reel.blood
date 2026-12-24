@@ -12,7 +12,7 @@ pub const DEFAULT_REPLAY_RETENTION_SECONDS: u32 = 600
 pub const MAX_REPLAY_STORAGE_ROOT_BYTES: u64 = 1_024
 /// Most Replay inputs one project holds.
 pub const MAX_REPLAY_INPUTS: u64 = 2
-/// Most replay events kept at once.
+/// Most replay events that one status or page lists.
 pub const MAX_REPLAY_EVENTS: u64 = 64
 /// Most named replay event lists kept at once.
 pub const MAX_REPLAY_LISTS: u64 = 64
@@ -500,6 +500,8 @@ pub struct ReplayStatusMessage {
     pub players: Vec<ReplayPlayerStatus>,
     pub storage: Option<ReplayStorageStatus>,
     @std.Json(omit_empty: true) pub bins: Vec<ReplayBin> = [],
+    /// In a page, and where the library has more than this status lists.
+    @std.Json(omit_empty: true) pub library: Option<ReplayLibraryPart> = .None,
 }
 
 pub fn ReplayStatusMessage.validate(msg: ReplayStatusMessage) -> () fails { WireError } {
@@ -563,16 +565,18 @@ pub fn ReplayStatusMessage.validate(msg: ReplayStatusMessage) -> () fails { Wire
 }
 
 /// Asks for a [`ReplayStatusMessage`].
-@derive(Eq, Hash, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct ReplayStatusRequest {
     pub request_id: str,
+    @std.Json(omit_empty: true) pub page: Option<ReplayPage> = .None,
 }
 
 pub fn ReplayStatusRequest.validate(req: ReplayStatusRequest) -> () fails { WireError } {
     validate_request_id(req.request_id)?
+    if req.page is .Some(p) { if !p.is_valid() { fail WireError.InvalidField { field: "page", value: "invalid" } } }
 }
 
-/// Most reels one project holds.
+/// Most reels that one status or page lists.
 pub const MAX_REELS: u64 = 8
 /// Most clips one reel holds.
 pub const MAX_REEL_CLIPS: u64 = 64
@@ -764,7 +768,7 @@ pub enum ReelOperation {
     Build { build: ReelBuild }
     /// Takes back the last change of the replay library, or makes it again: a
     /// reel, a tag, mark or bin, or a renamed or deleted event. All IDs come
-    /// back. The last 32 changes are kept, also across a restart.
+    /// back. The last 100 changes are kept, or about 8 MiB of them, also across a restart.
     Undo
     Redo
     Delete { reel: u64 }
@@ -877,6 +881,7 @@ pub struct ReelStatusMessage {
     pub request_id: Option<str>,
     pub reels: Vec<ReelStatus>,
     pub exports: Vec<ReelExportStatus>,
+    @std.Json(omit_empty: true) pub library: Option<ReelLibraryPart> = .None,
 }
 
 pub fn ReelStatusMessage.validate(msg: ReelStatusMessage) -> () fails { WireError } {
@@ -921,9 +926,10 @@ pub fn ReelStatusMessage.validate(msg: ReelStatusMessage) -> () fails { WireErro
 }
 
 /// Asks for a [`ReelStatusMessage`].
-@derive(Eq, Hash, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct ReelStatusRequest {
     pub request_id: str,
+    @std.Json(omit_empty: true) pub page: Option<ReelPage> = .None,
 }
 
 pub fn ReelStatusRequest.validate(req: ReelStatusRequest) -> () fails { WireError } {

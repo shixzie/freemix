@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+# Shows, recordings and tokens stay until the package is purged.
+if [ "$1" = purge ]; then
+    rm -rf /var/lib/freemix
+    if getent passwd freemix >/dev/null; then userdel freemix || true; fi
+fi

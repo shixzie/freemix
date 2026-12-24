@@ -54,7 +54,7 @@ priv fn shuttle_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId, permil
         return .Done
     }
     let rate = try { freemix.replay.PlaybackRate.from_milli(permille)? } catch {
-        e => fail LiveReplayError.Refused { detail: "${e}" }
+        e => fail replay_refusal(e)
     }
     leave_live(mut w, deck)
     need_cue(w, deck)?

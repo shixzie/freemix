@@ -31,7 +31,8 @@ pub service ChromiumLink {
     fn end_engine()
 }
 
-/// Turns a PNG into straight RGBA8.
+/// Reads a PNG's RGBA8 values as they are. In Chromium's pictures the colours
+/// are already multiplied by alpha, which a PNG's should not be.
 pub service ChromiumPixels {
     fn decode(png: [u8], width: u64, height: u64) -> Option<Vec<u8>>
 }
@@ -53,6 +54,9 @@ priv const CHROMIUM_PROBE_MS: u64 = 1_000
 priv const CHROMIUM_HEALTH_MS: u64 = 2_000
 /// How long one request for a picture may find nothing new.
 priv const CHROMIUM_STILL_MS: u64 = 400
+/// How long pictures may take to begin, and the pause after a refusal.
+priv const CHROMIUM_RECAST_MS: u64 = 500
+priv const CHROMIUM_REFUSED_MS: u64 = 10
 priv const CHROMIUM_EVENTS: u64 = 4_096
 priv const CHROMIUM_OUTBOX: u64 = 8_388_608
 
@@ -71,6 +75,7 @@ priv enum CdpWant {
     Ready
     Style
     Probe
+    Cast
 }
 
 priv struct CdpWait { id: u64, want: CdpWant }
@@ -112,6 +117,8 @@ priv struct ChromiumEngine {
     kept: Vec<u8> = []
     unacked: Option<u64> = .None
     asked_ms: Option<u64> = .None
+    /// The pictures began again and no whole one has come: when to begin once more.
+    recast_ms: Option<u64> = .None
     // Watches.
     probe: Option<u64> = .None
     probe_ms: u64 = 0
@@ -182,7 +189,9 @@ priv fn engine_recast(mut e: ChromiumEngine) {
     e.casting = true
     e.kept.clear()
     e.unacked = .None
-    engine_tell(mut e, "Page.startScreencast", "{\"format\":\"png\",\"maxWidth\":${e.width},\"maxHeight\":${e.height}}")
+    e.recast_ms = .Some(u64.MAX)
+    let session = e.session.clone()
+    engine_say(mut e, "Page.startScreencast", "{\"format\":\"png\",\"maxWidth\":${e.width},\"maxHeight\":${e.height}}", session, .Cast)
 }
 
 priv fn engine_ack(mut e: ChromiumEngine) {
@@ -199,6 +208,9 @@ priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumPixels } {
     // One of another size was taken before the size changed.
     let .Some(pixels) = ChromiumPixels.decode(png[0..n], e.width, e.height) else { return }
     e.asked_ms = .None
+    e.recast_ms = .None
+    // Done here and not by the host, whose loop also makes the show.
+    straight_rgba(mut pixels[0..], false, true, false)
     engine_event(mut e, .Straight { pixels: move pixels })
 }
 
@@ -240,6 +252,8 @@ priv fn engine_answer(mut e: ChromiumEngine, want: CdpWant, note: CdpNote) {
         }
         .Style => e.styled = script.clone(),
         .Probe => e.probe = .None,
+        // While a page is being replaced there is none to take pictures of.
+        .Cast => if failed { e.recast_ms = .Some(0) },
         .Navigate { page } => {
             let early = e.early.take()
             if failed || !error.is_empty() {
@@ -448,6 +462,15 @@ priv fn engine_watch(mut e: ChromiumEngine, now_ms: u64) needs { ChromiumLink } 
     }
 }
 
+/// Chromium sends a picture of a page at rest only when pictures begin. That one
+/// can be refused, or be of the page before, so they begin again until one is good.
+priv fn engine_again(mut e: ChromiumEngine, now_ms: u64) {
+    let .Some(due) = e.recast_ms else { return }
+    if due == u64.MAX { e.recast_ms = .Some(now_ms + CHROMIUM_RECAST_MS) }
+    else if due == 0 { e.recast_ms = .Some(now_ms + CHROMIUM_REFUSED_MS) }
+    else if now_ms >= due && e.casting && e.kept.is_empty() { engine_recast(mut e) }
+}
+
 priv fn engine_turn(mut e: ChromiumEngine, wait_ms: u64) needs { ChromiumLink, ChromiumPixels } {
     if !e.started || e.end.is_some() { return }
     engine_write(mut e)
@@ -455,6 +478,7 @@ priv fn engine_turn(mut e: ChromiumEngine, wait_ms: u64) needs { ChromiumLink, C
     if e.end.is_none() { engine_read(mut e) }
     let now_ms = ChromiumLink.now_ms()
     if e.end.is_none() { engine_watch(mut e, now_ms) }
+    engine_again(mut e, now_ms)
     if e.asked_ms is .Some(since) && now_ms.saturating_sub(since) >= CHROMIUM_STILL_MS {
         // A page at rest sends no pictures.
         e.asked_ms = .None

@@ -1,0 +1,113 @@
+namespace freemix.engine
+
+// The show's time of day by timecode. The host reads the sound and says which
+// label the next frame has; nothing here hears anything.
+//
+//   locked, holding   the label itself is the time
+//   lost              the machine's clock, as far ahead of or behind itself
+//                     as it was when the timecode stopped: nothing jumps
+//   never read        the machine's clock
+//
+// Timers do not go by it. They measure how long, not when.
+
+@derive(Copy, Eq, Show)
+pub enum HousePhase {
+    Waiting
+    Locked
+    Holding
+    Lost
+    /// The input has no such channel.
+    NoChannel
+}
+
+@derive(Copy, Eq, Show)
+pub struct HouseSample {
+    pub phase: HousePhase
+    /// The show frame that this is about.
+    pub frame: u64
+    /// The time of day of the label there, in microseconds. Only while it is
+    /// locked or holding.
+    pub label_us: Option<i64> = .None
+    pub timecode: Option<freemix.types.Timecode> = .None
+    /// Frames a second on the label.
+    pub rate: u8 = 0
+    pub speed_permille: i64 = 0
+    pub jumps: u64 = 0
+    /// What the output says at that frame.
+    pub sent: Option<freemix.types.Timecode> = .None
+}
+
+@derive(Eq, Show)
+pub struct HouseClock {
+    pub setup: Option<freemix.model.HouseTimecode> = .None
+    pub sample: Option<HouseSample> = .None
+    /// How far the day by timecode is ahead of the machine's clock.
+    pub offset_ms: Option<i64> = .None
+    /// The time of this frame by its own label, as Unix time.
+    pub now_ms: Option<i64> = .None
+}
+
+pub fn observe_house_timecode(mut show: ShowState, sample: Option<HouseSample>) { show.house.sample = sample }
+
+/// The Unix time nearest to `utc_ms` at which clocks in the zone show this time of day.
+pub fn house_utc(rules: freemix.clock.ZoneRules, utc_ms: i64, label_us: i64) -> i64 {
+    let ahead = rules.at(std.i64.div_floor(utc_ms, 1000)).utc_offset_seconds.to_i64() * 1000
+    let apart = std.i64.div_floor(label_us, 1000) - std.i64.rem_floor(utc_ms + ahead, DAY_MS)
+    if apart > DAY_MS / 2 { apart -= DAY_MS } else if apart < -DAY_MS / 2 { apart += DAY_MS }
+    let out = utc_ms + apart
+    // The zone's clocks may change between the two.
+    let there = rules.at(std.i64.div_floor(out, 1000)).utc_offset_seconds.to_i64() * 1000
+    out + ahead - there
+}
+
+/// Once a frame, before anything asks for the time of day.
+priv fn settle_house(mut show: ShowState, frame: u64) {
+    show.house.now_ms = .None
+    let (.Some(setup), .Some(utc)) = (show.house.setup.clone(), show.utc_ms) else {
+        show.house.offset_ms = .None
+        return
+    }
+    if show.house.sample is .Some(s) && s.frame == frame && s.label_us is .Some(label) {
+        let now = house_utc(setup.zone, utc, label)
+        show.house.now_ms = .Some(now)
+        show.house.offset_ms = .Some(now - utc)
+    }
+}
+
+/// The time that timed starts go by on this frame.
+priv fn house_starts_ms(show: ShowState) -> Option<i64> {
+    let utc = show.utc_ms?
+    if !(show.house.setup is .Some(setup) && setup.starts) { return .Some(utc) }
+    .Some(show.house.now_ms ?? utc + (show.house.offset_ms ?? 0))
+}
+
+/// The time that clocks show when the machine says `utc_ms`.
+priv fn house_clocks_ms(show: ShowState, utc_ms: Option<i64>) -> Option<i64> {
+    let utc = utc_ms?
+    if !(show.house.setup is .Some(setup) && setup.clocks) { return .Some(utc) }
+    .Some(utc + (show.house.offset_ms ?? 0))
+}
+
+pub fn house_timecode_uses_input(show: ShowState, input: freemix.types.InputId) -> bool {
+    show.house.setup is .Some(setup) && setup.input == .Some(input)
+}
+
+priv fn edit_house_timecode(mut show: ShowState, setup: Option<freemix.model.HouseTimecode>, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    if setup is .Some(row) {
+        let inputs = show.inputs.map { i => i.id }
+        if (try freemix.model.validate_house_timecode(row, inputs)) is .Err(why) {
+            return .Err(match why {
+                .UnknownInput { id } => reject_unknown_input(freemix.types.InputId { value: id }),
+                .OutOfRange { field } => reject_invalid(field, "out_of_range", "the timecode source's settings do not fit"),
+                _ => reject_invalid("timecode", "invalid_timecode", "the timecode source is invalid"),
+            })
+        }
+    }
+    // Another source or zone says nothing about the time the old one had.
+    let same = show.house.setup is .Some(old) && setup is .Some(new) && old.input == new.input && old.midi == new.midi && old.channel == new.channel && old.zone == new.zone
+    if !same { show.house = HouseClock {} }
+    show.house.setup = setup.clone()
+    events.push(.ClockChanged { name: "timecode" })
+    .Ok(())
+}

@@ -290,6 +290,7 @@ pub fn project_from_show(
     project.production_clock_setups = freemix.engine.saved_production_clock_setups(show)
     project.production_clock_zones = freemix.engine.saved_production_clock_zones(show)
     project.production_clock_runs = freemix.engine.saved_production_clock_runs(show)
+    project.house_timecode = show.house.setup.clone()
     // An in-memory rehearsal may contain actions with no saved representation.
     // The authority checks those before appending or checkpointing.
     let _ = save_cue_sheets(mut project, show)

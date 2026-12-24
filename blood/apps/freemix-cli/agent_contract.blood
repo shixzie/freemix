@@ -14,6 +14,8 @@ priv struct AgentError {
     retryable: bool = false
     path: str = ""
     currentRevision: Option<str> = .None
+    /// The daemon's own stable word for why it refused.
+    @std.Json(omit_empty: true) reason: Option<str> = .None
     completed: Vec<std.json.Value> = []
 }
 

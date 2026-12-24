@@ -3,6 +3,7 @@ Package {
     src: "."
     entry: "freemix_cli_main.main"
     deps: [
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.catalog" }
         Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
@@ -11,6 +12,7 @@ Package {
         Dep { name: "freemix.command" }
         Dep { name: "freemix.engine" }
         Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.playback" }
         Dep { name: "freemix.render" }
         Dep { name: "freemix.sim" }
         Dep { name: "freemix.video" }
@@ -19,6 +21,8 @@ Package {
         Dep { name: "freemix.routing" }
         Dep { name: "freemix.control" }
         Dep { name: "freemix.studio" }
+        Dep { name: "freemix.automation" }
+        Dep { name: "freemix.studio_admin", caps: [.Clock, .Net, .Scheduler] }
         Dep { name: "freemix.transport" }
         Dep { name: "freemix.titles" }
         Dep { name: "freemix.observability" }

@@ -1,0 +1,507 @@
+namespace freemix.gateway
+
+// The page of the control room (RC-007). The server writes every control, with
+// its explanation, for the inputs, overlays and outputs of the show. The
+// script only changes their states, and asks for the page again when the show
+// has other controls. Single keys come from the access keys, as on every page.
+
+priv fn room_button(op: str, label: str, more: str = "", key: str = "") -> str {
+    let access = if key.is_empty() { "" } else { " accesskey='${key}'" }
+    "<button type='button' data-op='${op}' data-guide='room.${op}'${access}${if more.is_empty() { "" } else { " ${more}" }}>${label}</button>"
+}
+
+/// A press that has to be repeated within three seconds.
+priv const ROOM_TWICE: str = "data-twice='1'"
+
+priv fn room_input_name(view: freemix.webui.RoomView, id: u64) -> str {
+    for row in view.inputs { if row.id == id { return "#${id} · ${named(row.name)}" } }
+    "#${id}"
+}
+
+priv fn room_choice(view: freemix.webui.RoomView, id: str, label: str, chosen: u64) -> str {
+    let out = "<label>${label} <select id='${id}' data-guide='room.source'>"
+    for row in view.inputs {
+        out.push("<option dir='auto' value='${row.id}'${if row.id == chosen { " selected" } else { "" }}>#${row.id} · ${esc(row.name)}</option>")
+    }
+    out.push("</select></label>")
+    out
+}
+
+priv fn room_kinds(id: str, es: bool) -> str {
+    let out = "<label>${tr(es, "Transition", "Transición")} <select id='${id}' data-guide='room.kind'>"
+    for token in ROOM_KINDS { out.push("<option value='${token}'>${room_kind(es, token)}</option>") }
+    out.push("</select></label>")
+    out
+}
+
+priv const ROOM_KINDS: [str; 13] = ["fade", "alpha_fade", "wipe", "vertical_wipe", "slide", "vertical_slide", "zoom", "fly", "fly_rotate", "cube", "cube_zoom", "cross_zoom", "merge"]
+
+priv fn room_kind(es: bool, token: str) -> str {
+    match token {
+        "fade" => tr(es, "Fade", "Fundido"),
+        "alpha_fade" => tr(es, "Alpha fade", "Fundido alfa"),
+        "wipe" => tr(es, "Wipe", "Cortinilla"),
+        "vertical_wipe" => tr(es, "Vertical wipe", "Cortinilla vertical"),
+        "slide" => tr(es, "Slide", "Deslizar"),
+        "vertical_slide" => tr(es, "Vertical slide", "Deslizar en vertical"),
+        "zoom" => tr(es, "Zoom", "Zoom"),
+        "fly" => tr(es, "Fly", "Volar"),
+        "fly_rotate" => tr(es, "Fly and rotate", "Volar y girar"),
+        "cube" => tr(es, "Cube", "Cubo"),
+        "cube_zoom" => tr(es, "Cube zoom", "Cubo con zoom"),
+        "cross_zoom" => tr(es, "Cross zoom", "Zoom cruzado"),
+        _ => tr(es, "Merge", "Fusionar"),
+    }
+}
+
+priv fn room_wall(es: bool, view: freemix.webui.RoomView) -> str {
+    let tiles: u64 = 0
+    for row in view.inputs { if row.tile != 0 { tiles += 1 } }
+    let height = ROOM_BIG_HEIGHT + (tiles + 3) / 4 * ROOM_TILE_HEIGHT
+    let out = "<section id='wall' aria-label='${tr(es, "Multiview", "Multivista")}'><div id='sheet'><canvas id='picture' width='${ROOM_SHEET_WIDTH}' height='${height}' aria-hidden='true'></canvas><div id='tiles'>"
+    out.push("<p class='big preview'><span>${tr(es, "Preview", "Vista previa")} <b id='on-preview'></b></span></p><p class='big program'><span>${tr(es, "Program", "Programa")} <b id='on-program'></b></span></p>")
+    for row in view.inputs { if row.tile != 0 { out.push(room_tile(es, row)) } }
+    out.push("</div></div>")
+    if view.inputs.len() > tiles {
+        out.push("<div class='row' role='group' aria-label='${tr(es, "Inputs without a picture", "Entradas sin imagen")}'>")
+        for row in view.inputs { if row.tile == 0 { out.push(room_tile(es, row)) } }
+        out.push("</div>")
+    }
+    out.push("<p id='picture-note' role='status'></p></section>")
+    out
+}
+
+priv fn room_tile(es: bool, row: freemix.webui.RoomInput) -> str {
+    let key = if row.tile >= 1 && row.tile <= 9 { "${row.tile}" } else { "" }
+    let label = "<span>#${row.id} ${named(row.name)}</span><i class='state'></i>"
+    room_button("preview", label, "data-input='${row.id}' class='tile'", key)
+}
+
+priv fn room_switcher(es: bool) -> str {
+    let out = "<section id='switcher'><h2>${tr(es, "Switcher", "Mezclador")}</h2><div class='row'>"
+    out.push(room_button("cut", tr(es, "Cut", "Corte"), "class='main'", "c"))
+    out.push(room_button("auto", tr(es, "Auto", "Automática"), "data-kind='kind' data-ms='ms' class='main'", "a"))
+    out.push(room_kinds("kind", es))
+    out.push("<label>${tr(es, "Duration", "Duración")} (ms) <input id='ms' data-guide='room.ms' type='number' inputmode='numeric' min='40' max='10000' step='10' value='500'></label>")
+    out.push(room_button("black", tr(es, "Fade to black", "Fundir a negro"), "data-ms='ms' ${ROOM_TWICE}", "b"))
+    out.push(room_button("restore", tr(es, "Return from black", "Volver de negro"), "data-ms='ms' hidden"))
+    out.push("</div><progress id='running' max='1' value='0' aria-label='${tr(es, "Transition", "Transición")}'></progress><p id='why' class='reason'></p></section>")
+    out
+}
+
+priv fn room_layers(es: bool, view: freemix.webui.RoomView) -> str {
+    let out = "<section id='layers'><h2>${tr(es, "Overlays", "Superposiciones")}</h2>"
+    for row in view.overlays {
+        let name = "${tr(es, "Overlay", "Superposición")} ${row.slot}"
+        out.push("<div class='line' role='group' data-layer='${row.slot}' aria-label='${name}'><b>${row.slot} <i class='state'></i></b>${room_choice(view, "layer-${row.slot}", tr(es, "Source", "Fuente"), row.source)}")
+        out.push(room_button("overlay-on", tr(es, "Show", "Mostrar"), "data-slot='${row.slot}' data-from='layer-${row.slot}'"))
+        out.push("${room_button("overlay-off", tr(es, "Hide", "Ocultar"), "data-slot='${row.slot}'")}</div>")
+    }
+    if !view.stingers.is_empty() {
+        out.push("<h3>${tr(es, "Stingers", "Stingers")}</h3><div class='row'>")
+        for row in view.stingers {
+            out.push(room_button("stinger", "${tr(es, "Stinger", "Stinger")} ${row.slot} <span>${room_input_name(view, row.input)}</span><i class='state'></i>", "data-slot='${row.slot}' data-ms='ms'"))
+        }
+        out.push("</div>")
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn room_mixes(es: bool, view: freemix.webui.RoomView) -> str {
+    if view.mixes.is_empty() { return "" }
+    let out = "<section id='mixes'><h2>${tr(es, "Mixes", "Mezclas")}</h2>"
+    for row in view.mixes {
+        let slot = "data-slot='${row.slot}'"
+        out.push("<div class='line' role='group' data-mix='${row.slot}' aria-label='${tr(es, "Mix", "Mezcla")} ${row.slot}'><b>${row.slot} · ${named(row.name)}</b><span class='now'></span>${room_choice(view, "mix-${row.slot}", tr(es, "Source", "Fuente"), if row.direct { row.program } else { row.preview })}")
+        if row.direct {
+            out.push(room_button("mix-take", tr(es, "Take", "Sacar"), "${slot} data-from='mix-${row.slot}'"))
+        } else {
+            out.push(room_button("mix-preview", tr(es, "Preview", "Vista previa"), "${slot} data-from='mix-${row.slot}'"))
+            out.push(room_button("mix-cut", tr(es, "Cut", "Corte"), slot))
+            out.push(room_button("mix-auto", tr(es, "Auto", "Automática"), "${slot} data-kind='kind' data-ms='ms'"))
+        }
+        out.push("</div>")
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn room_sound_section(es: bool, sound: RoomSound) -> str {
+    let out = "<section id='sound'><h2>${tr(es, "Sound", "Sonido")}</h2>"
+    if sound.strips.is_empty() { return "${out}<p>${tr(es, "Your role does not see the mixer.", "Tu rol no ve el mezclador.")}</p></section>" }
+    out.push("<p><label>${tr(es, "Faders show", "Los faders muestran")} <select id='aux' data-guide='room.aux'><option value='0'>${tr(es, "Mix", "Mezcla")}</option>")
+    for aux in 1..freemix.protocol.MIXER_AUX_SENDS.to_u64() + 1 { out.push("<option value='${aux}'>Aux ${mixer_aux_letter(aux.to_u8())}</option>") }
+    out.push("</select></label></p><div id='strips'>")
+    for strip in sound.strips {
+        let name = named(strip.name)
+        out.push("<div class='strip' role='group' data-strip='${strip.key}' aria-label='${esc(strip.name)}'><b>${name}</b><meter min='-60' max='0' low='-18' high='-6' optimum='-30' value='-60' aria-label='${tr(es, "Level", "Nivel")}'></meter>")
+        out.push("<input type='range' data-fader='${strip.key}' data-guide='room.fader' min='0' max='1000' step='5' value='${strip.at}' aria-label='${tr(es, "Fader", "Fader")}' aria-valuetext='${strip.db}'><output>${strip.db}</output><div class='row'>")
+        out.push(room_button("mute", tr(es, "Mute", "Silenciar"), "data-target='${strip.key}'"))
+        if strip.key.starts_with("strip-") { out.push(room_button("solo", tr(es, "Solo", "Solo"), "data-target='${strip.key}' ${ROOM_TWICE}")) }
+        out.push("</div></div>")
+    }
+    out.push("</div><p id='loudness'></p><p><a href='${esc(url("/mixer", es, false))}'>${title("/mixer", es)}</a></p></section>")
+    out
+}
+
+priv fn room_outputs(es: bool, view: freemix.webui.RoomView) -> str {
+    let out = "<section id='outputs'><h2>${tr(es, "Outputs", "Salidas")}</h2><p id='why-output' class='reason'></p>"
+    for row in view.outputs {
+        let slot = "data-slot='${row.slot}'"
+        let record = row.kind == "record"
+        let name = if record { "${tr(es, "Recorder", "Grabador")} ${row.slot}" } else { "${tr(es, "Stream", "Transmisión")} ${row.slot}" }
+        out.push("<div class='line' role='group' data-out='${row.kind}-${row.slot}' aria-label='${name}'><b>${name}${if row.name.is_empty() { "" } else { " · ${named(row.name)}" }}</b><span class='now'></span>")
+        out.push(room_button(row.kind, if record { tr(es, "Record", "Grabar") } else { tr(es, "Go live", "Transmitir") }, slot))
+        out.push(room_button("${row.kind}-stop", tr(es, "Stop", "Detener"), "${slot} ${ROOM_TWICE}"))
+        out.push("${room_button("${row.kind}-retry", tr(es, "Retry", "Reintentar"), "${slot} hidden")}</div>")
+    }
+    out.push("<p id='disk'></p></section>")
+    out
+}
+
+priv fn room_cue_lists(es: bool, state: RoomState) -> str {
+    if state.cues.is_empty() { return "" }
+    let out = "<section id='cues'><h2>${tr(es, "Cues", "Cues")}</h2>"
+    for row in state.cues {
+        let slot = "data-slot='${row.list}'"
+        out.push("<div role='group' data-cues='${row.list}' aria-label='${esc(row.name)}'><h3>${named(row.name)}</h3><p class='now'></p><div class='row'>")
+        out.push(room_button("cue-go", tr(es, "GO", "GO"), "${slot} class='main'"))
+        out.push(room_button("cue-back", tr(es, "Previous", "Anterior"), slot))
+        out.push(room_button("cue-skip", tr(es, "Next", "Siguiente"), slot))
+        out.push("${room_button("cue-stop", tr(es, "Stop", "Detener"), "${slot} ${ROOM_TWICE}")}</div><ol>")
+        for cue in row.cues { out.push("<li data-cue='${cue.id}'>${named(cue.name)}</li>") }
+        out.push("</ol></div>")
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn room_cameras(es: bool, state: RoomState) -> str {
+    if state.cameras.is_empty() { return "" }
+    let out = "<section id='cameras'><h2>${tr(es, "Cameras", "Cámaras")}</h2>"
+    for row in state.cameras {
+        out.push("<div class='line' role='group' data-camera='${row.input}' aria-label='${tr(es, "Camera", "Cámara")} #${row.input}'><b>${room_input_name(state.view, row.input)}</b><span class='now'></span>")
+        for n in 0..std.num.min(row.presets, ROOM_PRESETS) {
+            out.push(room_button("recall", "${tr(es, "Preset", "Posición")} ${n}", "data-slot='${n}' data-input='${row.input}'"))
+        }
+        out.push("</div>")
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn room_statistics_part(es: bool) -> str {
+    "<section><details id='stats'><summary data-guide='room.stats'>${tr(es, "Statistics", "Estadísticas")}</summary><ul></ul></details></section>"
+}
+
+priv fn room_playlist(es: bool, view: freemix.webui.RoomView) -> str {
+    if view.playlist.entries.is_empty() { return "" }
+    let out = "<section id='list'><h2>${tr(es, "Playlist", "Lista")}</h2><p id='list-state'></p><div class='row'>"
+    out.push(room_button("list-go", tr(es, "Start", "Iniciar")))
+    out.push(room_button("list-pause", tr(es, "Pause", "Pausar")))
+    out.push(room_button("list-resume", tr(es, "Resume", "Reanudar")))
+    out.push(room_button("list-back", tr(es, "Previous", "Anterior")))
+    out.push(room_button("list-next", tr(es, "Next", "Siguiente")))
+    out.push("${room_button("list-stop", tr(es, "Stop", "Detener"), ROOM_TWICE)}</div><ol>")
+    for row in view.playlist.entries { out.push("<li data-entry='${row.id}'>${room_input_name(view, row.input)}</li>") }
+    out.push("</ol></section>")
+    out
+}
+
+/// The controls of the show as it is, and nothing about their states.
+priv fn room_shape(state: RoomState, role: str) -> str {
+    let v = state.view
+    let text = "${role}\n${v.show}"
+    for row in v.inputs { text.push("\ni${row.id} ${row.tile} ${std.json.encode(row.name)}") }
+    for row in v.overlays { text.push("\no${row.slot}") }
+    for row in v.stingers { text.push("\ns${row.slot} ${row.input}") }
+    for row in v.mixes { text.push("\nm${row.slot} ${row.direct} ${std.json.encode(row.name)}") }
+    for row in v.outputs { text.push("\nx${row.kind}${row.slot} ${std.json.encode(row.name)}") }
+    for row in v.playlist.entries { text.push("\np${row.id} ${row.input}") }
+    for row in state.cues {
+        text.push("\nc${row.list} ${std.json.encode(row.name)}")
+        for cue in row.cues { text.push(" ${cue.id} ${std.json.encode(cue.name)}") }
+    }
+    for row in state.cameras { text.push("\nk${row.input} ${row.presets}") }
+    for row in state.sound.strips { text.push("\na${row.key} ${std.json.encode(row.name)}") }
+    std.enc.hex_32(std.crypto.sha256(text))[0..16].clone()
+}
+
+/// `ticket` names this page among those of the same sign-in.
+priv fn room_page(ctx: Context, state: RoomState, ticket: str) -> http.Response {
+    let es = ctx.es
+    let out = "<style>${ROOM_STYLE}</style><div id='room' data-key='${ctx.csrf}' data-ticket='${ticket}' data-shape='${state.shape}' data-link='wait'>"
+    out.push("<p class='row'><strong>${named(state.view.show)}</strong> <span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p><p id='say' role='status'></p>")
+    out.push("<noscript><p class='note'><a href='${esc(url("/operator", es, false))}'>${title("/operator", es)}</a> ${tr(es, "This page needs scripts. The operator page works without them.", "Esta página necesita scripts. La página del operador funciona sin ellos.")}</p></noscript>")
+    out.push("${room_wall(es, state.view)}${room_switcher(es)}${room_layers(es, state.view)}${room_mixes(es, state.view)}${room_sound_section(es, state.sound)}${room_cue_lists(es, state)}${room_playlist(es, state.view)}${room_cameras(es, state)}${room_outputs(es, state.view)}${room_statistics_part(es)}")
+    out.push("</div><script>${ROOM_SCRIPT}</script>")
+    shell(ctx, out)
+}
+
+priv const ROOM_STYLE: str = "#room section{margin:.85rem 0}#room h2,#room h3{margin-top:0}#sheet{position:relative;max-width:64rem;margin:auto;background:#05070b}#picture{display:block;width:100%;height:auto}#tiles{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr}#tiles .big{grid-column:span 2;grid-row:span 2;margin:0;display:flex;align-items:flex-end;border:.2rem solid #6cffc6}#tiles .big.program{border-color:#ff5c6c;background:none}#tiles .big.preview{background:none}#tiles .big span,.tile span{background:#05070be0;color:#f2f6ff;padding:.1rem .4rem;font-size:.85rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#tiles .tile{position:relative;min-height:0;min-width:0;padding:0;border-radius:0;border:.2rem solid #51617a;background:none;display:flex;align-items:flex-end;justify-content:space-between}#room .tile.program{border-color:#ff5c6c}#room .tile.preview{border-color:#6cffc6}#tiles .tile:hover{background:#85dfff30}#tiles .tile:focus-visible,#room .tile:focus-visible{outline:.25rem solid #ffdf7e;outline-offset:-.25rem}.state{font-style:normal;font-size:.75rem;font-weight:700;background:#05070be0;color:#fff;padding:0 .3rem}.state:empty{display:none}#room[data-link=lost] #picture,#room[data-picture=old] #picture{visibility:hidden}#room[data-link=lost] #tiles{background:repeating-linear-gradient(45deg,#2a2a2a 0 1.2rem,#454545 1.2rem 2.4rem)}#room .main{min-width:7rem;min-height:3.6rem;font-size:1.2rem}#room .armed{background:#ffdf7e;color:#111}#running{width:100%;height:.6rem}.reason:empty,#say:empty,#picture-note:empty{display:none}.reason{color:#ffdf7e}#say{border-inline-start:.35rem solid #ffdf7e;padding:.4rem .8rem}.line{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;padding:.4rem 0;border-top:1px solid #354760}.line b{min-width:7rem}.line select{max-width:14rem}#strips{display:grid;gap:.6rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr))}.strip{border:1px solid #354760;border-radius:.6rem;padding:.6rem;min-width:0}.strip meter,.strip input{width:100%}.strip input{min-height:2.8rem;padding:0}.on{outline:.2rem solid #ffdf7e}#list li.live,#cues li.live{font-weight:700;color:#ffabb5}#cues li.next{font-weight:700;color:#6cffc6}#stats ul{columns:18rem;font-variant-numeric:tabular-nums}#room .hot{color:#ffabb5}@media(max-width:30rem){#tiles .big span,.tile span{font-size:.65rem}.state{display:none}}@media(forced-colors:active){#tiles .tile,#tiles .big{forced-color-adjust:none}}"
+
+/// Fixed text: the policy names it by its hash.
+priv const ROOM_SCRIPT: str = r##"(()=>{'use strict';
+const code=document.currentScript.text,es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
+const EVERY=200,SILENCE=2500,OLD=1500,ASK=3000,words=s=>{const w=(s||'').split('|');return w[0]?t(w[0],w[1]):'';};
+// What the server answers with, here only for the table of the page's language.
+const SAID=()=>[
+t('Your role may not choose Preview.','Tu rol no puede elegir la vista previa.'),
+t('Your role may not switch the show or run outputs.','Tu rol no puede conmutar la producci\u00f3n ni manejar las salidas.'),
+t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'),
+t('Your role may not edit the project.','Tu rol no puede editar el proyecto.'),
+t('Someone is moving the T-bar.','Alguien est\u00e1 moviendo la palanca de transici\u00f3n.'),
+t('A transition is running. Wait for it to end.','Hay una transici\u00f3n en curso. Espera a que termine.'),
+t('This input is already on Program.','Esta entrada ya est\u00e1 en Programa.'),
+t('This input is no longer in the show.','Esta entrada ya no est\u00e1 en la producci\u00f3n.'),
+t('The show does not allow this right now.','La producci\u00f3n no permite esto ahora mismo.'),
+t('This input is closed. Open it first.','Esta entrada est\u00e1 cerrada. \u00c1brela primero.'),
+t('The input on Preview is closed.','La entrada en vista previa est\u00e1 cerrada.'),
+t('This Stinger slot is empty.','Este espacio de stinger est\u00e1 vac\u00edo.'),
+t('This Stinger is not set to load ahead.','Este stinger no est\u00e1 configurado para precargarse.'),
+t('This Stinger is still loading, or its file is missing.','Este stinger a\u00fan se est\u00e1 cargando o falta su archivo.'),
+t('The duration is shorter than this Stinger\u2019s cut point.','La duraci\u00f3n es menor que el punto de corte de este stinger.'),
+t('Put another input on Preview first, and let transitions end.','Pon antes otra entrada en vista previa y deja que terminen las transiciones.'),
+t('Choose a duration up to 10 seconds.','Elige una duraci\u00f3n de hasta 10 segundos.'),
+t('A transition is running on this mix.','Hay una transici\u00f3n en curso en esta mezcla.'),
+t('This mix has no Preview. Take an input directly.','Esta mezcla no tiene vista previa. Saca una entrada directamente.'),
+t('This mix is switched through its Preview.','Esta mezcla se conmuta desde su vista previa.'),
+t('That input is already on Program.','Esa entrada ya est\u00e1 en Programa.'),
+t('This mix is no longer in the show.','Esta mezcla ya no est\u00e1 en la producci\u00f3n.'),
+t('The playlist is already running.','La lista ya est\u00e1 en marcha.'),
+t('The playlist has nothing to play.','La lista no tiene nada que reproducir.'),
+t('Start the playlist first.','Inicia antes la lista.'),
+t('There is no such recorder.','Ese grabador no existe.'),
+t('There is no such output.','Esa salida no existe.'),
+t('The playlist is still loading.','La lista a\u00fan se est\u00e1 cargando.'),
+t('That mix needs a free Preview for this Stinger.','Esa mezcla necesita una vista previa libre para este stinger.'),
+t('Your role may not do this.','Tu rol no puede hacer esto.'),
+t('The show changed or does not allow this now. Look and try again.','La producci\u00f3n ha cambiado o no permite esto ahora. Mira e int\u00e9ntalo de nuevo.'),
+t('The show did not confirm this. Look before you repeat it.','La producci\u00f3n no lo confirm\u00f3. Mira antes de repetirlo.'),
+t('The show refused this. Check its settings.','La producci\u00f3n lo rechaz\u00f3. Comprueba su configuraci\u00f3n.'),
+t('Reload this page.','Vuelve a cargar esta p\u00e1gina.'),
+t('The camera desk did not answer.','El control de c\u00e1maras no respondi\u00f3.'),
+t('The camera has moved, or someone else is moving it. Look and try again.','La c\u00e1mara se ha movido u otra persona la est\u00e1 moviendo. Mira e int\u00e9ntalo de nuevo.'),
+t('The camera does not answer.','La c\u00e1mara no responde.'),
+t('Your role may not move cameras.','Tu rol no puede mover las c\u00e1maras.'),
+t('The camera desk refused this.','El control de c\u00e1maras lo rechaz\u00f3.'),
+t('Too many presses at once. Wait a second.','Demasiadas pulsaciones a la vez. Espera un segundo.'),
+t('Check the duration and the choices of this control.','Comprueba la duraci\u00f3n y las opciones de este control.')];
+let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0;
+const rides=new Map(),aux=()=>$('aux')?$('aux').value:'0';
+const all=q=>root.querySelectorAll(q),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n&&n.textContent!==s)n.textContent=s;};
+const say=s=>text($('say'),s);
+const get=(url,init)=>fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE),...init});
+const off=(b,i)=>{b.dataset.off=i||'';if(i)b.setAttribute('aria-disabled','true');else b.removeAttribute('aria-disabled');};
+const name=id=>{const r=state.view.inputs.find(x=>x.id===id);return r?'#'+id+' '+r.name:'';};
+const clock=ms=>{const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+
+// The only way to a state on this page: what the show says.
+function draw(s,again){
+  if(String(s.sound.aux)!==aux())return;
+  if(s.at<at&&at-s.at<5000)return;
+  if(again){if(root.dataset.link!=='live')return;}else heard=Date.now();
+  at=s.at;
+  if(s.shape!==root.dataset.shape){state=s;rebuild();return;}
+  state=s;
+  const v=s.view;
+  root.dataset.link='live';text($('link'),t('Live','En directo'));
+  text($('on-program'),name(v.program));text($('on-preview'),name(v.preview));
+  for(const b of all('.tile')){
+    const r=v.inputs.find(x=>x.id===Number(b.dataset.input));
+    if(!r)continue;
+    b.classList.toggle('program',r.light==='program');b.classList.toggle('preview',r.light==='preview');
+    text(b.querySelector('.state'),r.light==='program'?t('On air','Al aire'):r.light==='preview'?t('Next','Siguiente'):'');
+    off(b,r.off);
+  }
+  for(const [op,i] of [['cut',v.cut],['auto',v.auto],['black',v.ftb],['restore',v.ftb],['overlay-on',v.layer],['overlay-off',v.layer],['record',v.output],['record-stop',v.output],['record-retry',v.output],['stream',v.output],['stream-stop',v.output],['stream-retry',v.output],['stinger',v.layer],['mix-preview',v.layer],['mix-cut',v.layer],['mix-auto',v.layer],['mix-take',v.layer]])for(const b of all('[data-op='+op+']'))off(b,i);
+  text($('why'),words(v.why[v.cut]||v.why[v.auto]));text($('why-output'),words(v.why[v.output]));
+  root.querySelector('[data-op=black]').hidden=v.black;root.querySelector('[data-op=restore]').hidden=!v.black;
+  $('running').value=v.dark&&v.dark<1000?v.dark/1000:v.total?v.done/v.total:0;
+  for(const o of v.overlays){
+    const n=root.querySelector('[data-layer="'+o.slot+'"]');
+    text(n.querySelector('.state'),o.on?t('On air','Al aire')+' '+name(o.source):'');n.classList.toggle('hot',o.on);
+  }
+  for(const g of v.stingers){const b=root.querySelector('[data-op=stinger][data-slot="'+g.slot+'"]');text(b.querySelector('.state'),g.ready?'':t('Loading','Cargando'));}
+  for(const m of v.mixes)text(root.querySelector('[data-mix="'+m.slot+'"] .now'),t('Program','Programa')+': '+(name(m.program)||'\u2014')+(m.direct?'':' \u00b7 '+t('Preview','Vista previa')+': '+(name(m.preview)||'\u2014')));
+  for(const x of s.sound.strips){
+    const n=root.querySelector('[data-strip="'+x.key+'"]'),f=n.querySelector('input');
+    n.querySelector('meter').value=x.peak;
+    if(!rides.has(x.key)&&Number(f.value)!==x.at)f.value=x.at;
+    if(!rides.has(x.key)){text(n.querySelector('output'),x.db);f.setAttribute('aria-valuetext',x.db);}
+    off(f,s.sound.off);
+    for(const b of n.querySelectorAll('button')){const on=b.dataset.op==='mute'?x.muted:x.soloed;b.classList.toggle('on',on);b.setAttribute('aria-pressed',on);b.style.textDecoration='none';off(b,s.sound.off);if(b.dataset.op==='solo')b.hidden=s.sound.aux!==0;}
+  }
+  if(s.sound.lufs!==null)text($('loudness'),t('Loudness','Sonoridad')+': '+s.sound.lufs+' LUFS');
+  for(const o of v.outputs){
+    const n=root.querySelector('[data-out="'+o.kind+'-'+o.slot+'"]'),r=s.outs.find(x=>x.kind===o.kind&&x.slot===o.slot)||{};
+    const bad=r.fault||o.state==='failed',live=o.wanted;
+    let line=live?(o.kind==='record'?t('Recording','Grabando'):r.state||o.state):t('Stopped','Detenida');
+    if(live&&r.elapsed_ms)line+=' '+clock(r.elapsed_ms);
+    if(live&&r.bitrate_kbps)line+=' \u00b7 '+r.bitrate_kbps+' kbit/s';
+    if(r.dropped||r.repeated)line+=' \u00b7 '+t('Lost or repeated pictures','Im\u00e1genes perdidas o repetidas')+': '+((r.dropped||0)+(r.repeated||0));
+    if(bad)line+=' \u00b7 '+t('Error','Error')+(r.fault?': '+r.fault:'');
+    text(n.querySelector('.now'),line);n.classList.toggle('hot',live);
+    n.querySelector('[data-op='+o.kind+']').hidden=live;n.querySelector('[data-op='+o.kind+'-stop]').hidden=!live;n.querySelector('[data-op='+o.kind+'-retry]').hidden=!bad;
+  }
+  for(const c of s.cues){
+    const n=root.querySelector('[data-cues="'+c.list+'"]'),of=id=>{const q=c.cues.find(x=>x.id===id);return q?q.name:'\u2014';};
+    text(n.querySelector('.now'),t('On air','Al aire')+': '+of(c.live)+' \u00b7 '+t('Next','Siguiente')+': '+of(c.standby)+(c.waiting?' \u00b7 '+t('Waiting','En espera'):'')+(c.fault?' \u00b7 '+t('Error','Error'):''));
+    for(const l of n.querySelectorAll('li')){l.classList.toggle('live',Number(l.dataset.cue)===c.live);l.classList.toggle('next',Number(l.dataset.cue)===c.standby);}
+    for(const b of n.querySelectorAll('button'))off(b,v.output);
+  }
+  for(const c of s.cameras){
+    const n=root.querySelector('[data-camera="'+c.input+'"]');
+    text(n.querySelector('.now'),c.recalling!==null?t('Moving to preset','Yendo a la posici\u00f3n')+' '+c.recalling:c.state==='ready'?t('Ready','Lista'):t('Not connected','Sin conexi\u00f3n'));
+  }
+  if($('stats').open){
+    const u=$('stats').querySelector('ul');
+    while(u.children.length>s.stats.length)u.lastChild.remove();
+    while(u.children.length<s.stats.length)u.append(document.createElement('li'));
+    s.stats.forEach((q,i)=>text(u.children[i],words(q)));
+    if(!s.stats.length){u.append(document.createElement('li'));text(u.firstChild,t('No statistics yet.','A\u00fan no hay estad\u00edsticas.'));}
+  }
+  text($('disk'),s.free===null?'':t('Free on disk','Libre en el disco')+': '+(s.free/1e9).toFixed(1)+' GB');
+  if($('list')){
+    const p=v.playlist,now={stopped:t('Stopped','Detenida'),armed:t('Armed','Preparada'),playing:t('Playing','Reproduciendo'),paused:t('Paused','En pausa'),finished:t('Finished','Terminada')};
+    text($('list-state'),now[p.state]);
+    for(const e of p.entries)root.querySelector('[data-entry="'+e.id+'"]').classList.toggle('live',e.live);
+    const on={'list-go':!['playing','paused','armed'].includes(p.state),'list-pause':p.state==='playing','list-resume':p.state==='paused','list-back':p.state==='playing','list-next':p.state==='playing','list-stop':['playing','paused','armed'].includes(p.state)};
+    for(const op in on){const b=root.querySelector('[data-op='+op+']');b.hidden=!on[op];off(b,v.output);}
+  }
+}
+function lost(why){
+  if(gone)return;
+  disarm();root.dataset.link='lost';
+  text($('link'),why||t('No connection. The show may have changed.','Sin conexi\u00f3n. La producci\u00f3n puede haber cambiado.'));
+  for(const b of all('.tile')){b.classList.remove('program','preview');text(b.querySelector('.state'),'');}
+  text($('on-program'),'');text($('on-preview'),'');
+}
+
+// The page again, for other controls or another sign-in. A reload could end on
+// the browser's own error page.
+async function rebuild(){
+  if(building||gone)return;
+  building=true;
+  try{
+    const r=await get(location.pathname+location.search),doc=new DOMParser().parseFromString(await r.text(),'text/html'),next=doc.getElementById('room');
+    if(next){
+      if(![...doc.scripts].some(s=>s.text===code))return location.reload();
+      // What the operator chose, and the place of the keyboard.
+      const kept=[...all('select,input[type=number]')].map(n=>[n.id,n.value]),spot=document.activeElement,mark=spot&&root.contains(spot)?[spot.dataset.op,spot.dataset.input,spot.dataset.slot,spot.id]:null;
+      root.replaceWith(next);root=next;seen=0;disarm();rides.clear();
+      for(const f of document.querySelectorAll('input[name=csrf]'))f.value=root.dataset.key;
+      for(const [id,value] of kept){const n=$(id);if(n&&(n.type==='number'||[...n.options].some(o=>o.value===value)))n.value=value;}
+      if(mark)for(const n of all('button,select,input'))if(n.dataset.op===mark[0]&&n.dataset.input===mark[1]&&n.dataset.slot===mark[2]&&n.id===mark[3]){n.focus({preventScroll:true});break;}
+      at=0;
+    }else if(doc.querySelector("form[action^='/login']")){gone=true;document.title=doc.title;document.body.replaceWith(doc.body);}
+    else await wait(1000);
+  }catch(e){await wait(1000);}
+  building=false;
+}
+
+// A picture that stopped is not shown beside lights that go on.
+const age=()=>{root.dataset.picture=Date.now()-shown>OLD?'old':'new';};
+async function follow(){
+  for(;;){
+    if(gone)return;
+    age();
+    const from=Date.now();
+    if(document.visibilityState==='visible'&&!building){
+      try{
+        const r=await get('/room/state?aux='+aux());
+        if(r.status===401||r.status===403)await rebuild();
+        else if(r.ok)draw(await r.json());
+      }catch(e){}
+      if(Date.now()-heard>SILENCE)lost();
+    }
+    await wait(Math.max(20,EVERY-(Date.now()-from)));
+  }
+}
+
+// One picture at a time. A slow line gets fewer of them, never a queue.
+async function watch(){
+  for(;;){
+    if(gone)return;
+    const from=Date.now(),mine=root;
+    let pause=EVERY;
+    if(document.visibilityState==='visible'&&!building){
+      try{
+        const r=await get('/room/picture?ticket='+mine.dataset.ticket+'&after='+seen);
+        if(r.status===200){
+          const ids=r.headers.get('X-FreeMix-Room')||'',bits=await createImageBitmap(await r.blob()),c=$('picture');
+          if(mine===root&&ids===[...all('#tiles .tile')].map(b=>b.dataset.input).join(',')){
+            c.getContext('2d').drawImage(bits,0,0,c.width,c.height);
+            c.dataset.frame=r.headers.get('X-FreeMix-Frame');c.dataset.count=Number(c.dataset.count||0)+1;shown=Date.now();age();
+          }
+          bits.close();seen=Number(r.headers.get('X-FreeMix-Sequence'))||0;
+          text($('picture-note'),'');
+          const took=Date.now()-from;pause=took>EVERY?took:EVERY-took;
+        }else if(r.status===503){text($('picture-note'),t('Too many people are watching. The controls still work.','Hay demasiadas personas mirando. Los controles siguen funcionando.'));pause=3000;}
+        else pause=50;
+      }catch(e){pause=1000;}
+    }
+    await wait(pause);
+  }
+}
+
+function disarm(){clearTimeout(arming);if(armed)armed.classList.remove('armed');armed=null;}
+// The same id again acts once, so a press without an answer is sent twice.
+async function send(form){
+  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('');
+  for(let i=0;i<2;i++){
+    try{
+      const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,csrf:root.dataset.key})});
+      if(r.status===401||r.status===403){await rebuild();return null;}
+      const a=await r.json();
+      if(a.state)draw(a.state);
+      return a;
+    }catch(e){}
+  }
+  return null;
+}
+async function press(b){
+  if(root.dataset.link!=='live'){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
+  const d=b.dataset;
+  if(d.off){disarm();say(state.view.why[d.off]?words(state.view.why[d.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'));return;}
+  if(d.twice&&armed!==b&&!(d.op==='solo'&&b.classList.contains('on'))){disarm();armed=b;b.classList.add('armed');arming=setTimeout(()=>{disarm();say('');},ASK);say(t('Press again to confirm:','Pulsa otra vez para confirmar:')+' '+b.textContent);return;}
+  disarm();say('');
+  const form={op:d.op};
+  if(d.slot)form.slot=d.slot;
+  if(d.input)form.input=d.input;
+  if(d.from)form.input=$(d.from).value;
+  if(d.ms)form.ms=$(d.ms).value;
+  if(d.kind)form.kind=$(d.kind).value;
+  if(d.op==='recall'){const c=state.cameras.find(x=>x.input===Number(d.input));for(const k of ['run','generation','epoch'])form[k]=c[k];}
+  if(d.target){form.target=d.target;form.on=b.classList.contains('on')?'0':'1';}
+  const a=await send(form);
+  if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
+  else if(!a.ok)say(words(a.why));
+  else{root.dataset.receipt=JSON.stringify({op:d.op,frame:a.frame,revision:a.revision});if(armed===null&&$('say').textContent)say('');}
+}
+// Moves of one fader never queue: while one is on its way, only the newest waits.
+async function ride(f){
+  const key=f.dataset.fader,busy=rides.has(key);
+  rides.set(key,f.value);
+  if(busy)return;
+  let sent=null,a=null;
+  while(rides.get(key)!==sent){
+    sent=rides.get(key);
+    const from=Date.now();
+    a=await send({op:'gain',target:key,at:sent});
+    if(!a||!a.ok)break;
+    text(f.parentNode.querySelector('output'),a.db);f.setAttribute('aria-valuetext',a.db);
+    await wait(Math.max(0,60-(Date.now()-from)));
+  }
+  rides.delete(key);
+  if(!a)say(t('No answer. Check the level.','Sin respuesta. Comprueba el nivel.'));else if(!a.ok)say(words(a.why));
+  if(state)draw(state,true);
+}
+document.addEventListener('click',e=>{const b=e.target instanceof Element&&e.target.closest('#room [data-op]');if(b)press(b);});
+document.addEventListener('input',e=>{const f=e.target;if(!(f instanceof Element)||!f.matches('#room [data-fader]'))return;if(f.dataset.off||root.dataset.link!=='live'){if(state)draw(state,true);say(f.dataset.off?t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'):t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));}else ride(f);});
+document.addEventListener('change',e=>{if(e.target.id==='aux'){rides.clear();disarm();}});
+document.addEventListener('visibilitychange',()=>{age();if(document.visibilityState==='visible'&&Date.now()-heard>SILENCE)lost();});
+window.addEventListener('offline',()=>lost());
+follow();watch();
+})()"##

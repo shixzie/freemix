@@ -7,12 +7,16 @@
 need_binary freemixd
 need_binary freemix-cli
 need ffmpeg ffprobe
-have() { command -v soffice pdftoppm mutool unshare && dpkg -s libreoffice-impress python3-uno fonts-dejavu-core && /usr/bin/python3 -c 'import pptx, uno, numpy, PIL'; }
+have() { command -v soffice pdftoppm mutool unshare && dpkg -s libreoffice-impress python3-uno fonts-dejavu-core && /usr/bin/python3 -c 'import uno, numpy, PIL, lxml, pip'; }
 have >/dev/null 2>&1 || {
     { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libreoffice-impress python3-uno python3-pptx python3-numpy python3-pil poppler-utils mupdf-tools \
+        libreoffice-impress python3-uno python3-pip python3-lxml python3-numpy python3-pil poppler-utils mupdf-tools \
         fonts-dejavu-core util-linux procps; } >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; fail "the packages could not be installed"; }
 }
+# Debian has no package of python-pptx.
+/usr/bin/python3 -m pip install --quiet --target "$FM_WORK/py" python-pptx >"$FM_WORK/pip.log" 2>&1 || { tail -5 "$FM_WORK/pip.log"; fail "python-pptx could not be installed"; }
+PYTHONPATH="$FM_WORK/py"
+export PYTHONPATH
 soffice --version | head -1
 pdftoppm -v 2>&1 | head -1
 mutool -v 2>&1 | head -1

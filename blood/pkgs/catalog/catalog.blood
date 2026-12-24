@@ -93,7 +93,7 @@ priv struct CatalogRule {
 priv fn catalog_form(tag: str, text: Vec<CatalogPart>, forms: Vec<Vec<CatalogPart>>, values: [(str, str)]) -> Vec<CatalogPart> {
     if forms.is_empty() || values.len == 0 { return text.clone() }
     // A broken number such as 1.5 takes the form of the largest numbers.
-    let at = if catalog_count_of(values[0].1) is .Some(n) { catalog_plural(tag, n) } else { forms.len() - 1 }
+    let at = if catalog_count_of(values[catalog_count_at(values)].1) is .Some(n) { catalog_plural(tag, n) } else { forms.len() - 1 }
     forms[if at < forms.len() { at } else { forms.len() - 1 }].clone()
 }
 

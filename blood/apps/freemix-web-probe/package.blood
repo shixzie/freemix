@@ -12,6 +12,8 @@ Package {
         Dep { name: "freemix.model" }
         Dep { name: "freemix.titles" }
         Dep { name: "freemix.control" }
+        Dep { name: "freemix.catalog" }
+        Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
         Dep { name: "freemix.persistence" }
         Dep { name: "freemix.auth" }
         Dep { name: "freemix.server" }

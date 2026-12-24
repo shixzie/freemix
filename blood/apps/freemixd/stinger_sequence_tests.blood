@@ -50,7 +50,7 @@ priv fn seq_arm(mut show: freemix.engine.ShowState, steps: [MediaStep]) {
 }
 
 /// The driver's image turn, then the worker's. The answer is the number of jobs and slices run.
-priv fn seq_io(mut live: MediaState) -> u64 needs { TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
+priv fn seq_io(mut live: MediaState) -> u64 needs { Vetting, TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
     service_timed_images(mut live.images)
     service_sting_images(mut live.sting_images, mut live.stingers, mut live.images, mut live.video)
     let out = live.sting_images.leaving.len()

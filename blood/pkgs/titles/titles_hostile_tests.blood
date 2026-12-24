@@ -1,0 +1,169 @@
+namespace freemix.titles
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+priv const HZ_XML: [str; 26] = ["", "0", "-1", "1e308", "1e-308", "1e999", "NaN", "99999999999999999999", "<g>", "</g>", "<use href='#a'/>", "url(#a)", "url(#c)", "&#x0;", "&#1114112;", "&lt;", "<!DOCTYPE a [<!ENTITY b 'c'>]>", "%", "'", "\"",
+    "matrix(0 0 0 0 0 0)", "rotate(1e30)", "M0 0", "A1 1 0 0 0 1e30 1", "é", "<style>*{fill:url(#a)}</style>"]
+
+test "hostile: 4000 damaged drawings are imported and drawn, or refused" {
+    let m = HzMeter { state: 0x5eed_0041 }
+    let samples: [str] = [SE_CLIPS, SE_MASKS, SE_SHEET, SE_TEXT, SE_TILES, SE_STROKES, SE_FILTERS, SE_INKSCAPE, SE_ILLUSTRATOR]
+    for round in 0..4_000u64 {
+        let text = hz_text(mut m, samples[round % samples.len], HZ_XML)
+        hz_begin(mut m)
+        let ok = false
+        if (try import_svg(std.bytes.of_str(text), SvgOptions { id: TemplateId.new(1), name: "Hostile", canvas: .Some((64, 64)) })) is .Ok(title) {
+            ok = true
+            if (try title.design.template.instantiate(TitleId.new(1))) is .Ok(scene) { let _ = try render_scene_hold(scene) }
+        }
+        hz_end(mut m, ok, 512 * 1024 * 1024)
+    }
+    hz_done(m, 400, 4_000)
+}
+
+test "hostile: drawings that name themselves, nest without end or multiply by reuse stop early" {
+    let m = HzMeter { state: 1 }
+    let deep: str = "<svg viewBox='0 0 9 9'>"
+    for _ in 0..100_000 { deep.push("<g>") }
+    // Ten uses of ten uses, twelve times over: a thousand billion shapes.
+    let many: str = "<svg viewBox='0 0 9 9'><g id='a0'><rect width='1' height='1'/></g>"
+    for i in 1..=12u64 {
+        many.push("<g id='a${i}'>")
+        for _ in 0..10 { many.push("<use href='#a${i - 1}'/>") }
+        many.push("</g>")
+    }
+    many.push("<use href='#a12'/></svg>")
+    let entity = "<!DOCTYPE svg [<!ENTITY a 'aaaaaaaaaa'><!ENTITY b '&a;&a;&a;&a;&a;&a;&a;&a;'>]><svg viewBox='0 0 9 9'><text>&b;</text></svg>"
+    let outside = "<!DOCTYPE svg [<!ENTITY a SYSTEM 'file:///etc/passwd'>]><svg viewBox='0 0 9 9'><text>&a;</text></svg>"
+    for text in [deep, many, "<svg viewBox='0 0 9 9'><g id='a'><use href='#a'/></g></svg>", "<svg viewBox='0 0 9 9'><clipPath id='c' clip-path='url(#c)'><rect width='9' height='9'/></clipPath><rect width='9' height='9' clip-path='url(#c)'/></svg>",
+        "<svg viewBox='0 0 9 9'><mask id='m' mask='url(#m)'><rect width='9' height='9' mask='url(#m)'/></mask><rect width='9' height='9' mask='url(#m)'/></svg>",
+        "<svg viewBox='0 0 9 9'><pattern id='p' width='1' height='1'><rect width='1' height='1' fill='url(#p)'/></pattern><rect width='9' height='9' fill='url(#p)'/></svg>", entity, outside,
+        "<svg viewBox='0 0 1e-300 1e-300'><rect width='1' height='1'/></svg>", "<svg viewBox='0 0 9 9'><path d='M0 0L1e308 1e308L-1e308 0Z' stroke='red' stroke-width='1e308' stroke-dasharray='1e-300'/></svg>"] {
+        hz_begin(mut m)
+        if (try import_svg(std.bytes.of_str(text), SvgOptions { id: TemplateId.new(1), name: "Hostile", canvas: .Some((64, 64)) })) is .Ok(title) {
+            assert !std.json.encode(title.design).contains("root:")
+            if (try title.design.template.instantiate(TitleId.new(1))) is .Ok(scene) { let _ = try render_scene_hold(scene) }
+        }
+        hz_end(mut m, true, 1024 * 1024 * 1024)
+    }
+}
+
+test "hostile: 6000 damaged fonts are read and set, or refused" {
+    let m = HzMeter { state: 0x5eed_0042 }
+    let face = sf_face()
+    for _ in 0..6_000 {
+        let bytes = hz_bend(mut m, face.view_of())
+        hz_begin(mut m)
+        let ok = false
+        let fonts = TitleAssets.empty()
+        if (try fonts.add_font("Box Sans", .Regular, bytes)).is_ok() {
+            ok = true
+            if (try import_svg_with(std.bytes.of_str("<svg viewBox='0 0 20 20'><text font-family='Box Sans' y='9'>AB a</text></svg>"), SvgOptions { id: TemplateId.new(1), name: "H", canvas: .Some((20, 20)), editable_text: false }, fonts)) is .Ok(title) {
+                if (try title.design.template.instantiate(TitleId.new(1))) is .Ok(scene) { let _ = try render_scene_with(scene, fonts, RenderOptions.hold(0)) }
+            }
+        }
+        hz_end(mut m, ok, 128 * 1024 * 1024)
+    }
+    hz_done(m, 300, 6_000)
+}

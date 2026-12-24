@@ -1,0 +1,333 @@
+namespace freemix.wasm
+
+// A binary module as text that `wat_load` turns into the same module again.
+// Instructions are flat, one to a line; numbers stand for names, with the
+// names of imports and exports beside them in comments. Custom sections,
+// which mean nothing to a run, are left out.
+
+priv struct WatPrinter {
+    out: str
+    types: Vec<WasmFuncType>
+    /// Type of each function, imports first.
+    funcs: Vec<u64>
+    /// What to say beside a function's number, or "".
+    notes: Vec<str>
+    globals: u64 = 0
+    tables: u64 = 0
+    memories: u64 = 0
+    elements: u64 = 0
+    data: u64 = 0
+}
+
+priv const WAT_HEX: str = "0123456789abcdef"
+
+priv fn wat_quoted(bytes: [u8]) -> str {
+    let hex: [u8] = WAT_HEX
+    let out: Vec<u8> = ['"']
+    for b in bytes {
+        if b >= 0x20 && b < 0x7f && b != '"' && b != '\\' { out.push(b) } else {
+            out.push('\\')
+            out.push(hex[(b >> 4).to_u64()])
+            out.push(hex[(b & 15).to_u64()])
+        }
+    }
+    out.push('"')
+    std.bytes.to_str(out) ?? ""
+}
+
+priv fn wat_type_name(ty: u8) -> str { match ty { 0x7f => "i32", 0x7e => "i64", 0x7d => "f32", _ => "f64" } }
+
+priv fn wat_signature_text(ty: WasmFuncType) -> str {
+    let out = ""
+    for (word, list) in [("param", ty.params.clone()), ("result", ty.results.clone())] {
+        if list.is_empty() { continue }
+        std.text.push(mut out, " (${word}")
+        for t in list { std.text.push(mut out, " ${wat_type_name(t)}") }
+        std.text.push(mut out, ")")
+    }
+    out
+}
+
+priv fn wat_hex(value: u64) -> str {
+    let digits: [u8] = WAT_HEX
+    let out: Vec<u8> = []
+    let shift: u64 = 64 - std.num.min(std.u64.leading_zeros(value) & 0xfffc, 60)
+    while shift > 0 {
+        shift -= 4
+        out.push(digits[(value >> shift) & 15])
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// A number that reads back as the same bits: decimal if that does it, or
+/// hexadecimal, which always does.
+priv fn wat_float_text(bits: u64, wide: bool) -> str {
+    let fraction: u64 = if wide { 52 } else { 23 }
+    let mask = (1u64 << fraction) - 1
+    let infinite: u64 = if wide { 0x7ff } else { 0xff }
+    let power = (bits >> fraction) & infinite
+    let sign = if bits >> (if wide { 63 } else { 31 }) != 0 { "-" } else { "" }
+    let rest = bits & mask
+    if power == infinite {
+        if rest == 0 { return "${sign}inf" }
+        return if rest == 1u64 << (fraction - 1) { "${sign}nan" } else { "${sign}nan:0x${wat_hex(rest)}" }
+    }
+    let plain = if wide { "${std.f64.from_bits(bits)}" } else { "${std.f32.from_bits(bits.to_u32())}" }
+    if plain.len() <= 24 && wat_float(plain, wide) == .Good(bits) { return plain }
+    let lowest: i64 = if wide { -1074 } else { -149 }
+    let whole = if power == 0 { rest } else { rest | (1u64 << fraction) }
+    "${sign}0x${wat_hex(whole)}p${lowest + (if power == 0 { 0i64 } else { power.to_i64() - 1 })}"
+}
+
+/// A name for a comment, unless it could end the comment.
+priv fn wat_note(name: str) -> str {
+    let bytes: [u8] = name
+    for b in bytes { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-') { return "" } }
+    if name.len() > 60 { "" } else { name.clone() }
+}
+
+priv fn wat_limit_text(r: WasmLimit) -> str { if r.max is .Some(top) { "${r.min} ${top}" } else { "${r.min}" } }
+
+priv fn wat_global_text(g: WasmGlobalType) -> str { if g.mutable { "(mut ${wat_type_name(g.ty)})" } else { wat_type_name(g.ty) } }
+
+/// A constant expression, without its parentheses.
+priv fn wat_constant_text(mut r: WasmReader) -> str fails { WasmError } {
+    let out = ""
+    while true {
+        let op = read_byte(mut r)?
+        let one = match op {
+            0x41 => "i32.const ${read_signed(mut r, 32)?}",
+            0x42 => "i64.const ${read_signed(mut r, 64)?}",
+            0x43 => "f32.const ${wat_float_text(read_fixed(mut r, 4)?, false)}",
+            0x44 => "f64.const ${wat_float_text(read_fixed(mut r, 8)?, true)}",
+            0x23 => "global.get ${read_u32(mut r)?}",
+            _ => return out,
+        }
+        out = if out.is_empty() { one } else { "${out} ${one}" }
+    }
+    out
+}
+
+priv fn wat_block_type_text(p: WatPrinter, mut r: WasmReader) -> str fails { WasmError } {
+    let first = r.src[r.at]
+    if first == 0x40 || first >= 0x7c && first <= 0x7f {
+        r.at += 1
+        return if first == 0x40 { "" } else { " (result ${wat_type_name(first)})" }
+    }
+    let n = read_signed(mut r, 33)?.to_u64()
+    " (type ${n})${wat_signature_text(p.types[n])}"
+}
+
+priv fn wat_call_text(p: WatPrinter, f: u64) -> str { if p.notes[f].is_empty() { "${f}" } else { "${f} (;${p.notes[f]};)" } }
+
+priv fn wat_print_code(mut p: WatPrinter, mut r: WasmReader) fails { WasmError } {
+    let depth: u64 = 1
+    while depth > 0 {
+        let op = read_byte(mut r)?
+        if op == 0x0b {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        let inset = if op == 0x05 { depth - 1 } else { depth }
+        let line = "\n    "
+        for _ in 1..std.num.min(inset, 40) { std.text.push(mut line, "  ") }
+        let text = match op {
+            0x02 | 0x03 | 0x04 => {
+                depth += 1
+                "${match op { 0x02 => "block", 0x03 => "loop", _ => "if" }}${wat_block_type_text(p, mut r)?}"
+            },
+            0x05 => "else",
+            0x0b => "end",
+            0x0e => {
+                let list = "br_table"
+                let n = read_u32(mut r)?.to_u64()
+                for _ in 0..n + 1 { std.text.push(mut list, " ${read_u32(mut r)?}") }
+                list
+            },
+            0x10 => "call ${wat_call_text(p, read_u32(mut r)?.to_u64())}",
+            0x11 => {
+                let ty = read_u32(mut r)?.to_u64()
+                let _ = read_u32(mut r)?
+                "call_indirect (type ${ty})"
+            },
+            0x3f | 0x40 => {
+                r.at += 1
+                if op == 0x3f { "memory.size" } else { "memory.grow" }
+            },
+            0x41 => "i32.const ${read_signed(mut r, 32)?}",
+            0x42 => "i64.const ${read_signed(mut r, 64)?}",
+            0x43 => "f32.const ${wat_float_text(read_fixed(mut r, 4)?, false)}",
+            0x44 => "f64.const ${wat_float_text(read_fixed(mut r, 8)?, true)}",
+            0xfc => wat_prefixed_text(mut r)?,
+            _ => {
+                if wasm_access(op) is .Some(m) {
+                    let align = read_u32(mut r)?.to_u64()
+                    let offset = read_u32(mut r)?
+                    let word = WAT_ACCESS[op.to_u64() - 0x28].clone()
+                    if offset != 0 { std.text.push(mut word, " offset=${offset}") }
+                    if align != m.natural.to_u64() { std.text.push(mut word, " align=${1u64 << align}") }
+                    word
+                } else if op >= 0x45 { WAT_NUMERIC[op.to_u64() - 0x45].clone() } else {
+                    let word = ""
+                    for row in WAT_PLAIN { if row.1 == op { word = row.0.clone() } }
+                    if op is 0x0c | 0x0d | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 { std.text.push(mut word, " ${read_u32(mut r)?}") }
+                    word
+                }
+            },
+        }
+        std.text.push(mut p.out, line)
+        std.text.push(mut p.out, text)
+    }
+}
+
+priv fn wat_prefixed_text(mut r: WasmReader) -> str fails { WasmError } {
+    let sub = read_u32(mut r)?.to_u64()
+    let word = WAT_PREFIXED[sub].clone()
+    match sub {
+        8 => {
+            std.text.push(mut word, " ${read_u32(mut r)?}")
+            r.at += 1
+        },
+        9 | 13 => std.text.push(mut word, " ${read_u32(mut r)?}"),
+        10 => r.at += 2,
+        11 => r.at += 1,
+        12 => {
+            std.text.push(mut word, " ${read_u32(mut r)?}")
+            let _ = read_u32(mut r)?
+        },
+        14 => {
+            let _ = read_u32(mut r)?
+            let _ = read_u32(mut r)?
+        },
+        _ => {},
+    }
+    word
+}
+
+priv fn wat_print_import(mut p: WatPrinter, mut r: WasmReader) fails { WasmError } {
+    let module = read_name(mut r)?
+    let name = read_name(mut r)?
+    let what = match read_byte(mut r)? {
+        0 => {
+            let ty = read_u32(mut r)?.to_u64()
+            p.funcs.push(ty)
+            p.notes.push(wat_note("${module}.${name}"))
+            "(func (;${p.funcs.len() - 1};) (type ${ty})${wat_signature_text(p.types[ty])})"
+        },
+        1 => {
+            p.tables += 1
+            "(table ${wat_limit_text(read_table_type(mut r)?)} funcref)"
+        },
+        2 => {
+            p.memories += 1
+            "(memory ${wat_limit_text(read_limit(mut r, true)?)})"
+        },
+        _ => {
+            p.globals += 1
+            "(global (;${p.globals - 1};) ${wat_global_text(read_global_type(mut r)?)})"
+        },
+    }
+    std.text.push(mut p.out, "\n  (import ${wat_quoted(module)} ${wat_quoted(name)} ${what})")
+}
+
+priv fn wat_print_elements(mut p: WatPrinter, mut r: WasmReader) fails { WasmError } {
+    let flags = read_u32(mut r)?
+    let line = "\n  (elem (;${p.elements};)"
+    p.elements += 1
+    let expressions = (flags & 4) != 0
+    if (flags & 1) == 0 {
+        // Table 0 written out keeps the longer form of the segment.
+        if (flags & 2) != 0 { let _ = read_u32(mut r)? }
+        std.text.push(mut line, " (${wat_constant_text(mut r)?})")
+    } else if flags & 3 == 3 { std.text.push(mut line, " declare") }
+    if (flags & 3) != 0 { r.at += 1 }
+    std.text.push(mut line, if expressions { " funcref" } else { " func" })
+    let n = read_u32(mut r)?
+    for _ in 0..n {
+        if !expressions {
+            std.text.push(mut line, " ${read_u32(mut r)?}")
+            continue
+        }
+        if read_byte(mut r)? == 0xd2 { std.text.push(mut line, " (ref.func ${read_u32(mut r)?})") } else {
+            r.at += 1
+            std.text.push(mut line, " (ref.null func)")
+        }
+        r.at += 1
+    }
+    std.text.push(mut p.out, "${line})")
+}
+
+/// The module as text. `bytes` must load within `limits`.
+pub fn wasm_to_wat(bytes: [u8], limits: WasmLimits) -> str fails { WasmError } {
+    let program = wasm_load(bytes, limits)?
+    let p = WatPrinter { out: "(module", types: program.types, funcs: [], notes: [] }
+    for i in 0..p.types.len() { std.text.push(mut p.out, "\n  (type (;${i};) (func${wat_signature_text(p.types[i])}))") }
+    let at: u64 = 8
+    while at < bytes.len() {
+        let r = WasmReader { src: bytes, at, end: bytes.len() }
+        let id = read_byte(mut r)?
+        let size = read_u32(mut r)?.to_u64()
+        r.end = r.at + size
+        at = r.end
+        if id == 0 || id == 1 || id == 12 { continue }
+        if id == 8 {
+            std.text.push(mut p.out, "\n  (start ${read_u32(mut r)?})")
+            continue
+        }
+        let n = read_u32(mut r)?.to_u64()
+        for i in 0..n {
+            match id {
+                2 => wat_print_import(mut p, mut r)?,
+                3 => {
+                    p.funcs.push(read_u32(mut r)?.to_u64())
+                    p.notes.push("")
+                },
+                4 => std.text.push(mut p.out, "\n  (table (;${p.tables};) ${wat_limit_text(read_table_type(mut r)?)} funcref)"),
+                5 => std.text.push(mut p.out, "\n  (memory (;${p.memories};) ${wat_limit_text(read_limit(mut r, true)?)})"),
+                6 => {
+                    let ty = read_global_type(mut r)?
+                    std.text.push(mut p.out, "\n  (global (;${p.globals};) ${wat_global_text(ty)} (${wat_constant_text(mut r)?}))")
+                    p.globals += 1
+                },
+                7 => {
+                    let name = read_name(mut r)?
+                    let tag = read_byte(mut r)?
+                    let index = read_u32(mut r)?.to_u64()
+                    if tag == 0 && p.notes[index].is_empty() { p.notes[index] = wat_note(name) }
+                    let kind = match tag { 0 => "func", 1 => "table", 2 => "memory", _ => "global" }
+                    std.text.push(mut p.out, "\n  (export ${wat_quoted(name)} (${kind} ${index}))")
+                },
+                9 => wat_print_elements(mut p, mut r)?,
+                10 => {
+                    let body = read_u32(mut r)?.to_u64()
+                    let inner = WasmReader { src: bytes, at: r.at, end: r.at + body }
+                    r.at = inner.end
+                    let f = program.imported_funcs + i
+                    let note = if p.notes[f].is_empty() { "${f}" } else { "${f} ${p.notes[f]}" }
+                    std.text.push(mut p.out, "\n  (func (;${note};) (type ${p.funcs[f]})${wat_signature_text(p.types[p.funcs[f]])}")
+                    let groups = read_u32(mut inner)?
+                    for _ in 0..groups {
+                        let count = read_u32(mut inner)?
+                        let ty = read_value_type(mut inner)?
+                        if count == 0 { continue }
+                        std.text.push(mut p.out, "\n    (local")
+                        for _ in 0..count { std.text.push(mut p.out, " ${wat_type_name(ty)}") }
+                        std.text.push(mut p.out, ")")
+                    }
+                    wat_print_code(mut p, mut inner)?
+                    std.text.push(mut p.out, ")")
+                },
+                _ => {
+                    let flags = read_u32(mut r)?
+                    if flags == 2 { let _ = read_u32(mut r)? }
+                    let place = if flags == 1 { "" } else { " (${wat_constant_text(mut r)?})" }
+                    let size = read_u32(mut r)?.to_u64()
+                    std.text.push(mut p.out, "\n  (data (;${i};)${place} ${wat_quoted(bytes[r.at..r.at + size])})")
+                    r.at += size
+                },
+            }
+        }
+    }
+    std.text.push(mut p.out, ")\n")
+    p.out
+}

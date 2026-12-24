@@ -223,7 +223,9 @@ pub fn run_remote_files(args: Vec<str>) -> CliOutcome needs {
         error => return CliOutcome.failure(2, "error: ${error.message}\nrun `freemix-cli help` for usage")
     }
     let call = production_load(parsed) catch { error => return CliOutcome.failure(error.code, "error: ${error.message}") }
-    run_remote_call(call)
+    let listed = load_input_list(call) catch { error => return CliOutcome.failure(error.code, "error: ${error.message}") }
+    let ready = load_playlist_file(listed) catch { error => return CliOutcome.failure(error.code, "error: ${error.message}") }
+    run_remote_call(ready)
 }
 
 // ---- What to send --------------------------------------------------------
@@ -235,7 +237,7 @@ priv fn production_bind(payload: freemix.protocol.CommandPayload) -> Option<u64>
         .ProductionClock { operation } => match operation {
             .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint.to_u64()),
             .Create { definition } => .Some(definition.clock),
-            .RefreshZones { .. } => .None,
+            .RefreshZones { .. } | .Timecode { .. } => .None,
         },
         .MicAutomix { operation } => .Some(operation.fingerprint.to_u64()),
         _ => .None,
@@ -258,6 +260,7 @@ priv fn production_repeat_clock(action: freemix.routing.ClockDeskAction, bind: u
             definition: freemix.protocol.ClockDeskDefinition { clock: bind, name: name.clone(), kind: kind.clone(), format },
         },
         .RefreshZones { zones } => .RefreshZones { zones: zones.clone() },
+        .Timecode { source } => .Timecode { source: source.clone() },
         .List | .Zones => fail CliFailure.domain("not a change"),
     }
 }
@@ -316,6 +319,7 @@ pub struct ProductionClocks {
     pub clocks: Vec<freemix.protocol.ClockDeskRow>
     /// Zones whose rules changed since the show saved them.
     @std.Json(omit_empty: true) pub zone_changes: Vec<freemix.protocol.ClockZoneChange> = []
+    @std.Json(omit_empty: true) pub timecode: Option<freemix.protocol.ClockDeskTimecodeStatus> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -367,7 +371,10 @@ priv fn production_remote_help() -> str {
     let out: str = "\nScripts, title data feeds and production clocks of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
     out.push("  R ${freemix.routing.SCRIPT_BOARD_USAGE}\n")
     out.push("  R ${freemix.routing.FEED_BOARD_USAGE}\n")
-    out.push("  R ${freemix.routing.PRODUCTION_CLOCK_USAGE}\n  ${freemix.routing.PRODUCTION_CLOCK_OPTION_USAGE}\n")
+    out.push("  R ${freemix.routing.PRODUCTION_CLOCK_USAGE}\n  ${freemix.routing.PRODUCTION_CLOCK_OPTION_USAGE}\n  R ${freemix.routing.CLOCK_TIMECODE_USAGE}\n")
+    out.push("  clock timecode: input=ID follows the LTC in that input's sound; out= sends the show's timecode as sound on one side of an aux bus.\n")
+    out.push("  midi=in follows MIDI timecode from the device of the daemon's --timecode-midi, midi=out sends the show's there, midi=both does both.\n")
+    out.push("  zone= is whose time the labels show (else UTC). rate= is found out without it. hold= bridges a dropout (else 2000 ms). for= says what follows (else all).\n")
     out.push("  Reading clocks needs viewer access; scripts, feeds, runs and clock transport need operator. Edits and\n")
     out.push("  feed changes need graphics or admin. --details shows script text and feed rows, and needs that too.\n")
     out.push("  A script marked needs=edit runs or resumes only with an admin token and --as-admin.\n")

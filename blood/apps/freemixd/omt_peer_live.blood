@@ -138,6 +138,15 @@ pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.networ
     }
     fn sound(input: u64) -> Option<freemix.types.RawAudio> { state.with { mut hub => hub.sound(input) } }
     fn tally(input: u64, preview: bool, program: bool) { state.with { mut hub => hub.tally(input, preview, program) } }
+    fn admit(grant: OmtInputGrant) -> bool {
+        state.with { mut hub =>
+            // What `start` sets, for a launch that had no OMT.
+            if OmtWork.on() { hub.set_aside() }
+            if whole { hub.keep_bits() }
+            let approval = freemix.network.OmtApproval { ip: grant.ip, port: grant.port, name: grant.name.clone() }
+            (try hub.receive(grant.input, approval, omt_intake_config(grant))).is_ok()
+        }
+    }
     fn revoke(input: u64) { state.with { mut hub => hub.revoke(input) } }
     fn wanted(output: u64) -> (bool, bool) { state.with { mut hub => hub.wanted(output) } }
     fn retire(output: u64) { state.with { mut hub => hub.retire(output) } }

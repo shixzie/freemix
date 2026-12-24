@@ -66,6 +66,9 @@ pub enum FeedDeskAsk {
 pub struct FeedDeskRequest {
     pub request_id: str
     pub ask: FeedDeskAsk
+    /// Names this change, so that one sent twice is made once and gets the
+    /// first answer again. The daemon forgets it when it stops.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
 }
 
 /// Why an order was not taken. Each has one fixed text.
@@ -373,6 +376,7 @@ pub fn FeedDeskOrder.validate(order: FeedDeskOrder) fails { WireError } {
 
 pub fn FeedDeskRequest.validate(req: FeedDeskRequest) fails { WireError } {
     validate_request_id(req.request_id)?
+    validate_retry_key(req.retry_key)?
     match req.ask {
         .Mappings { start } => if start.to_u64() >= MAX_FEED_MAPPINGS { fail bad_feed("start") },
         .Sources { start } => if start.to_u64() >= MAX_FEED_SOURCES { fail bad_feed("start") },

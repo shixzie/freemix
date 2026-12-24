@@ -12,6 +12,8 @@ pub struct DirectPush {
     muxer: Option<freemix.record.DirectMuxer> = .None
     file: Option<freemix.live_sink.DirectFile> = .None
     take: u64 = 0
+    /// Of `take`, those of earlier launches.
+    used: u64 = 0
     ended: bool = false
     pub last: Option<freemix.live_sink.DirectStatus> = .None
 }
@@ -37,7 +39,7 @@ priv fn push_close(mut d: DirectPush, end: freemix.live_sink.DirectEnd) needs { 
 priv fn push_open(mut d: DirectPush, format: freemix.network.RtmpDirectFormat)
     needs { std.sys.Fs, freemix.live_sink.Volume } fails { freemix.live_sink.DirectEnd } {
     push_close(mut d, .SourceEnded)
-    if d.take >= DIRECT_MAX_TAKES { fail freemix.live_sink.DirectEnd.Storage }
+    if d.take >= d.used + DIRECT_MAX_TAKES { fail freemix.live_sink.DirectEnd.Storage }
     let layout = freemix.record.DirectFormat { width: format.width, height: format.height, avcc: format.avcc.clone() }
     if format.sound is .Some(s) {
         layout.sound = .Some(freemix.record.DirectSound { rate: s.rate, channels: s.channels, config: s.config.clone() })

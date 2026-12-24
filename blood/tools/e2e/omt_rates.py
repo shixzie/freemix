@@ -113,10 +113,11 @@ def case_storm():
 
 
 def case_soak():
-    """1080p60 VMX in and out at once."""
+    """1080p60 VMX in and out at once; OMT_SOAK_RATE for another rate."""
+    rate = int(os.environ.get("OMT_SOAK_RATE", "60"))
     seconds = int(os.environ.get("OMT_SOAK", "600"))
-    path = bundle("soak", 1920, 1080, 60, 1, {3: network()}, program=3, preview=2)
-    source = Peer("play", "Soak", "seconds=%d" % (seconds + 30), "w=1920", "h=1080", "rate=60/1", "flash=5", "detail=1")
+    path = bundle("soak", 1920, 1080, rate, 1, {3: network()}, program=3, preview=2)
+    source = Peer("play", "Soak", "seconds=%d" % (seconds + 30), "w=1920", "h=1080", "rate=%d/1" % rate, "flash=5", "detail=1")
     d = Daemon(path, "--omt-input", "3=127.0.0.1:%d" % source.port(), "--omt-output", "program=127.0.0.1:6500")
     until(lambda: d.input(3).get("pictures", 0) > 120)
     watcher = Peer("watch", "omt://127.0.0.1:6500", "seconds=%d" % seconds)
@@ -137,7 +138,7 @@ def case_soak():
     r = watcher.report()
     d.end("soak")
     source.p.terminate()
-    due = seconds * 60
+    due = seconds * rate
     print("  seconds with each number of pictures waiting:", dict(sorted(busy.items(), key=str)))
     print("  daemon input", row, "| output", out)
     lost = number(r, "missed") + number(r, "repeats")

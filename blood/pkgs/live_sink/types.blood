@@ -103,6 +103,8 @@ pub struct SinkSpec {
     pub timecode: Option<u64> = .None
     /// One HLS encoder of an adaptive ladder.
     pub rung: Option<SinkRung> = .None
+    /// The directory of an `Hls` target is there already and was made ready by `resume_hls`.
+    pub resume: Option<HlsResume> = .None
 }
 
 @derive(Copy, Eq)
@@ -385,6 +387,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
             check_period(seconds, spec)?
         }
         .Hls { dir, seconds, window } => {
+            if spec.resume is .Some(r) && r.next > 1_000_000_000 { bad("the HLS segment number is too high")? }
             check_path(dir)?
             check_period(seconds, spec)?
             between(window, 0, 10_000, "window")?

@@ -1,0 +1,47 @@
+namespace freemix.titles
+
+// Movies, layered pictures and old templates, damaged. The meter and the damage are titles_hostile_tests.blood's.
+
+test "hostile: 3000 damaged Flash movies are imported and drawn, or refused" {
+    let m = HzMeter { state: 0x5eed_0601 }
+    let words = "<p align='left'><font face='Box'>a&#97;</font></p>"
+    let whole = sw_movie([sw_shape(1, 2, [sw_solid(255, 0, 0), sw_solid(0, 0, 255)], [], sw_box(0, 0, 200, 200, 1)), sw_font(3, 1), sw_field(6, 3, 0, words),
+        sw_sprite(9, [sw_put(1, 1, 0, 0), (1, [])]), sw_put(1, 1, 0, 0), sw_put(2, 6, 10, 10), sw_put(3, 9, 40, 0, 4, sw_tint([128, 256, 256], [10, 0, 0]), "logo"), sw_white(4, 5, 5, 90, 90), sw_put(4, 4, 0, 0)])
+    assert (try sw_read(whole)).is_ok()
+    for _ in 0..3_000 {
+        let bytes = hz_bend(mut m, whole.view_of())
+        hz_begin(mut m)
+        let ok = false
+        if (try sw_read(bytes)) is .Ok(title) {
+            ok = true
+            if (try title.template.instantiate(TitleId.new(1))) is .Ok(scene) { let _ = try render_scene_hold(scene) }
+        }
+        hz_end(mut m, ok, 512 * 1024 * 1024)
+    }
+    hz_done(m, 100, 3_000)
+}
+
+test "hostile: 3000 damaged Photoshop documents become titles or are refused" {
+    let m = HzMeter { state: 0x5eed_0602 }
+    let samples: [Vec<u8>; 2] = [text_document(1.0, 0.0), fake_psd(8, 4, small_layers(), [9u8, 9, 9, 255], true)]
+    for round in 0..3_000u64 {
+        let bytes = hz_bend(mut m, samples[round % 2].view_of())
+        hz_begin(mut m)
+        let ok = (try import_psd(bytes, psd_plain())).is_ok()
+        hz_end(mut m, ok, 512 * 1024 * 1024)
+    }
+    hz_done(m, 100, 3_000)
+}
+
+test "hostile: 6000 damaged XAML titles are imported or refused" {
+    let m = HzMeter { state: 0x5eed_0603 }
+    let whole = "<Canvas ${XAML_HEAD} Width=\"400\" Height=\"200\"><Rectangle x:Name=\"Bar\" Canvas.Left=\"10\" Width=\"100\" Height=\"40\" Fill=\"#FF112233\" RadiusX=\"4\"/><TextBlock x:Name=\"Name\" Text=\"Ana\" FontFamily=\"Arial\" FontSize=\"24\" Foreground=\"White\"/><Path Data=\"M 0,0 L 10,0 10,10 Z\" Fill=\"Red\"/></Canvas>"
+    let words: [str] = ["", "0", "-1", "1e308", "NaN", "é", "#", "#é", "#FFé", "{Binding}", "<Canvas>", "</Canvas>", "\"", "&#0;", "M", "A 1,1", "Transparent", "99999999999999999999", "sc#1,é"]
+    for _ in 0..6_000 {
+        let text = hz_text(mut m, whole, words)
+        hz_begin(mut m)
+        let ok = (try xaml_import(text)).is_ok()
+        hz_end(mut m, ok, 256 * 1024 * 1024)
+    }
+    hz_done(m, 300, 6_000)
+}

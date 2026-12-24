@@ -67,7 +67,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .SetStripPan { .. } | .SetStripMute { .. } | .SetStripSolo { .. }
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
         | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .StripDsp { .. } | .BusDsp { .. } | .SetBusGain { .. }
-        | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .Intercom { .. } | .SetAudioPatch { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
+        | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
         .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .SetTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
         | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
         | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
@@ -455,6 +455,7 @@ pub fn tick_show(
     // 4. Rehearsal ticks apply the same operation locally. A persistent host
     // submits it through prepare / append / commit before acquiring pictures.
     observe_playlist_position(mut draft.playlist, frame)
+    settle_house(mut draft, frame)
     observe_timed_starts(mut draft)
     if local_playlist && draft.main_settled() && playlist_due(draft, frame) is .Some(operation) {
         if apply_playlist_control(mut draft, operation, frame, mut events) is .Err(rejection) {

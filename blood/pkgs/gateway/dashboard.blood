@@ -183,7 +183,7 @@ priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.a
     let can_mix = who.role == "operator" || who.role == "admin"
     let can_edit = who.role == "admin" || who.role == "graphics"
     let start = form_start(ctx, state.revision)
-    let out = "<div class='row'><strong>${named(state.show_name)}</strong><span>Rev. ${state.revision}</span>"
+    let out = "<div class='row'><strong>${named(state.show_name)}</strong><span>${tr(es, "Rev. ${state.revision}", "Rev. ${state.revision}")}</span>"
     out.push(flag(es, tr(es, "Recording", "Grabación"), state.recording_active))
     out.push(flag(es, tr(es, "Stream", "Transmisión"), state.streaming_active))
     out.push(flag(es, tr(es, "Black", "Negro"), state.fade_to_black_active))

@@ -60,6 +60,23 @@ pub fn catalog_counted(n: u64, one: str, many: str) -> str {
     catalog_fill(parts.view_of(), [(name, "${n}")], false)
 }
 
+/// The value that is counted: `n`, or else the first one.
+priv fn catalog_count_slot(parts: [CatalogPart]) -> str {
+    let first = ""
+    for part in parts {
+        if !part.slot { continue }
+        if part.text == "n" { return "n" }
+        if first.is_empty() { first = part.text.clone() }
+    }
+    first
+}
+
+/// Where the counted value stands among those that a pattern found.
+priv fn catalog_count_at(values: [(str, str)]) -> u64 {
+    for i in 0..values.len { if values[i].0 == "n" { return i } }
+    0
+}
+
 /// The number at the start of a value, or None. `12.5` and `-3` count as many
 /// things, never as one.
 priv fn catalog_count_of(value: str) -> Option<u64> {
@@ -78,8 +95,7 @@ priv fn catalog_forms_refusal(tag: str, one: str, many: str, texts: [str]) -> Op
     let forms = catalog_plural_forms(tag)
     if texts.len != forms { return .Some("the language has ${forms} plural forms, the file ${texts.len}") }
     let source = catalog_parts(many) ?? []
-    let count = ""
-    for part in source { if part.slot && count.is_empty() { count = part.text.clone() } }
+    let count = catalog_count_slot(source.view_of())
     if count.is_empty() || !catalog_same_slots(one, many) { return .Some("the source has no count") }
     for text in texts {
         let whole = if text.contains("{${count}}") { text.clone() } else { "${text}{${count}}" }

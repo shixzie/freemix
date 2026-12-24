@@ -113,9 +113,12 @@ priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<free
         let room = w.rx.remaining_room()
         let limit = if room > 4096 { 4096u64 } else { room }
         match (try std.sys.Net.recv_upto(fd, mut w.rx.buffer, limit)) {
-            .Ok(0) => fail remote_fault(w, if w.server is .None {
-                "the daemon refused ${REMOTE_TOKEN_ENV}"
-            } else { "the daemon closed the control session" }),
+            .Ok(0) => {
+                if w.server is .None && !w.sent {
+                    fail CliFailure { code: 1, token_refused: true, message: "the daemon refused ${REMOTE_TOKEN_ENV}" }
+                }
+                fail remote_fault(w, "the daemon closed the control session")
+            }
             .Ok(_) => {
                 w.lines = w.rx.extract_lines() catch {
                     _ => fail remote_fault(w, "the daemon sent an invalid control record")
@@ -166,20 +169,32 @@ priv fn remote_hello(
                     fail CliFailure.domain("the snapshot does not match the handshake")
                 }
                 if snapshot.playlist_follows {
-                    let .Some(.Server(.PlaylistState(message))) = remote_next(fd, mut w, until)? else {
-                        fail CliFailure.domain("the daemon did not send the announced playlist")
-                    }
-                    if !message.matches(snapshot) { fail CliFailure.domain("the playlist does not match the snapshot") }
-                    w.playlist = move message.playlist
+                    w.playlist = remote_playlist(fd, mut w, snapshot, until)?
                 }
                 return snapshot.clone()
             }
             .Server(.PlaylistState(_)) => fail CliFailure.domain("the daemon sent an unexpected playlist"),
-            .Server(.Error(_)) => fail CliFailure.domain("the daemon refused the control session"),
+            .Server(.Error(refused)) => {
+                if refused.error.session_wait_ms() is .Some(wait) {
+                    fail CliFailure { code: 1, retry_after_ms: .Some(wait),
+                        message: "the daemon has too many control sessions now; nothing was changed, try again in a moment" }
+                }
+                fail CliFailure.domain("the daemon refused the control session")
+            }
             _ => (),
         }
     }
     fail CliFailure.domain("the daemon did not answer in time; nothing was changed")
+}
+
+/// The record that follows a snapshot which announces a playlist.
+priv fn remote_playlist(fd: std.os.Fd, mut w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, until: u64)
+    -> freemix.protocol.PlaylistStatus needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    let .Some(.Server(.PlaylistState(message))) = remote_next(fd, mut w, until)? else {
+        fail CliFailure.domain("the daemon did not send the announced playlist")
+    }
+    if !message.matches(snapshot) { fail CliFailure.domain("the playlist does not match the snapshot") }
+    message.playlist.clone()
 }
 
 priv fn remote_id() -> str needs { std.sys.Random } fails { CliFailure } {
@@ -197,7 +212,9 @@ priv fn remote_id() -> str needs { std.sys.Random } fails { CliFailure } {
 /// Whether a refusal leaves open that the command took effect. The replay worker
 /// owns its own store, and the daemon answers this way when it lost the worker's
 /// result. The daemon also refuses finally when replay is off, which changed nothing.
+/// It says so itself when the disk failed in the middle of the command's record.
 priv fn remote_outcome_unknown(payload: freemix.protocol.CommandPayload, code: str, retryable: bool, message: str) -> bool {
+    if code == "outcome_unknown" { return true }
     if retryable || code != "unavailable" { return false }
     let worker = match payload {
         // These two are project changes and never reach the worker.

@@ -47,6 +47,8 @@ pub struct RenditionLadder {
     /// Segments that stay listed.
     pub window: u64 = 6
     pub queue_frames: u64 = 8
+    /// The renditions' directories were made ready by `resume_ladder`.
+    pub resume: Option<HlsResume> = .None
 }
 
 @derive(Eq, Show)
@@ -171,7 +173,8 @@ pub fn RenditionLadder.spec(l: RenditionLadder, i: u64) -> SinkSpec {
         video_kbps: if parts == .Sound { 64 } else { r.video_kbps }, audio_kbps: if parts == .Picture { 64 } else { r.audio_kbps }
         keyframe_s: l.seconds
         queue_frames: l.queue_frames
-        rung: .Some(SinkRung { parts })
+        rung: .Some(SinkRung { parts, base: if l.resume is .Some(r) { r.next } else { 0 } })
+        resume: l.resume
     }
 }
 
@@ -421,7 +424,9 @@ priv fn rendition_return(mut g: RenditionGroup) needs { Sinks } {
     for i in 0..g.rows.len() {
         if !g.rows[i].returning { continue }
         let spec = l.spec(i)
-        spec.rung = .Some(SinkRung { parts: l.rungs[i].parts(), first_frame: g.counts.ticks, first_segment: segment })
+        spec.rung = .Some(SinkRung { parts: l.rungs[i].parts(), first_frame: g.counts.ticks, first_segment: segment, base: if l.resume is .Some(r) { r.next } else { 0 } })
+        // Its directory is new.
+        spec.resume = .None
         let row = RenditionRow { restarts: g.rows[i].restarts + 1, alone: g.rows[i].alone }
         match (try Sinks.open(spec)) {
             .Ok(handle) => {

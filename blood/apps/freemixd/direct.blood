@@ -3,7 +3,7 @@ namespace freemixd_main
 // Direct recording of network inputs: the source's own compressed packets go
 // to a managed MP4 without decoding. Only launch options grant it.
 
-pub const DIRECT_HELP: str = "  --record-direct ID=FILE.mp4    store this network input's own H.264/H.265 and AAC packets\n                                without encoding (repeat up to 8; needs --native-media and\n                                --allow-network-input ID; opens its own connection to the source)\n  --record-direct-fallback-dir DIR\n                                existing directory on another volume\n  --record-direct-delay ID=MS    this source's pictures come MS later than those of recorded cameras\n                                (-10000 to 10000; replay then uses its files, marked approximate)\n"
+pub const DIRECT_HELP: str = "  --record-direct ID=FILE.mp4    store this network input's own H.264/H.265 and AAC packets\n                                without encoding (repeat up to 8; needs --native-media and\n                                --allow-network-input ID; opens its own connection to the source)\n  --record-direct-fallback-dir DIR\n                                existing directory on another volume\n"
 
 priv const DIRECT_MAX: u64 = 8
 /// Files one input may leave behind after interruptions.
@@ -29,14 +29,13 @@ priv struct DirectGrant {
 priv struct DirectLaunch {
     grants: Vec<DirectGrant> = []
     fallback: Option<str> = .None
-    delays: Vec<(u64, i64)> = []
 }
 
 priv fn direct_refuse(message: str) fails { freemix.daemon_arguments.ArgError } {
     fail freemix.daemon_arguments.ArgError { message: message.clone() }
 }
 
-priv fn is_direct_option(name: str) -> bool { name == "--record-direct" || name == "--record-direct-fallback-dir" || name == "--record-direct-delay" }
+priv fn is_direct_option(name: str) -> bool { name == "--record-direct" || name == "--record-direct-fallback-dir" }
 
 /// One `is_direct_option` with its value. The value is never repeated in an error.
 priv fn direct_option(mut launch: DirectLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
@@ -49,13 +48,6 @@ priv fn direct_option(mut launch: DirectLaunch, name: str, value: str) fails { f
     if at == 0 || at + 1 == value.len() { direct_refuse("${name} needs INPUT=FILE.mp4")? }
     let id = std.num.parse_u64(value[0..at]) ?? 0
     if id == 0 || id > std.u32.MAX.to_u64() { direct_refuse("${name} needs a valid input number")? }
-    if name == "--record-direct-delay" {
-        let ms = std.num.parse_i64(value[at + 1..]) catch { _ => freemix.record.MAX_DIRECT_DELAY_MS + 1 }
-        if ms < -freemix.record.MAX_DIRECT_DELAY_MS || ms > freemix.record.MAX_DIRECT_DELAY_MS { direct_refuse("${name} needs INPUT=MS, -10000 to 10000")? }
-        if (launch.delays.any { d => d.0 == id }) { direct_refuse("${name} names input ${id} twice")? }
-        launch.delays.push((id, ms))
-        return
-    }
     let path = value[at + 1..].clone()
     if !path.ends_with(".mp4") { direct_refuse("${name} files must end in .mp4")? }
     if (launch.grants.any { g => g.input == id }) { direct_refuse("input ${id} is already recorded directly")? }
@@ -66,9 +58,6 @@ priv fn direct_option(mut launch: DirectLaunch, name: str, value: str) fails { f
 /// The recording grant never implies the permission to open the source.
 priv fn check_direct_launch(launch: DirectLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>)
     fails { freemix.daemon_arguments.ArgError } {
-    for (id, _) in launch.delays {
-        if !(launch.grants.any { g => g.input == id }) { direct_refuse("--record-direct-delay ${id} needs --record-direct ${id}")? }
-    }
     if launch.grants.is_empty() {
         if launch.fallback is .Some(_) { direct_refuse("--record-direct-fallback-dir needs --record-direct")? }
         return
@@ -84,11 +73,12 @@ priv fn check_direct_launch(launch: DirectLaunch, native: Option<freemix.daemon_
 }
 
 priv struct DirectPlan {
+    /// File numbers that earlier launches used up.
+    used: u64 = 0
     source: IsoSource
     from: freemix.live_sink.DirectSource
     path: str
     recording: freemix.live_sink.RecordPlan
-    delay_ms: Option<i64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -212,7 +202,7 @@ priv fn plan_direct(
         let .NetworkStream { config: net } = source.kind else { fail input_error(id, "direct recording needs a network input") }
         let from = direct_source(id, net)?
         let recording = check_copy_place(grant, reserved, mut used)?
-        desk.rows.push(DirectRow { plan: DirectPlan { source: move source, from: move from, path: grant.path.clone(), recording: move recording, delay_ms: launch_delay(launch, grant.input) } })
+        desk.rows.push(DirectRow { plan: DirectPlan { source: move source, from: move from, path: grant.path.clone(), recording: move recording } })
     }
     move desk
 }
@@ -288,11 +278,19 @@ priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: Daem
     for l in launches {
         for g in l.grants {
             let id = freemix.types.InputId { value: g.input }
-            iso_new_path(g.path, mut seen, id)?
+            iso_new_path(g.path, mut seen, id, options.strict_paths)?
             if l.fallback is .Some(dir) {
-                iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(g.path)), mut seen, id)?
+                iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(g.path)), mut seen, id, options.strict_paths)?
             }
         }
+    }
+    for row in mut plans.0.rows {
+        row.plan.used = numbers_used(row.plan.path, row.plan.recording.fallback, options.strict_paths)
+        if row.plan.used > 0 { std.sys.Stdio.eprintln("FREEMIXD_OUTPUT_CONTINUES\tv=1\tkind=direct\tid=${row.plan.source.input.value}\tfirst=${row.plan.used + 1}") }
+    }
+    for plan in mut plans.1.plans {
+        plan.used = numbers_used(plan.path, plan.recording.fallback, options.strict_paths)
+        if plan.used > 0 { std.sys.Stdio.eprintln("FREEMIXD_OUTPUT_CONTINUES\tv=1\tkind=publisher\tid=${plan.input}\tfirst=${plan.used + 1}") }
     }
     move plans
 }
@@ -378,7 +376,7 @@ priv fn direct_settle(mut row: DirectRow, status: freemix.live_sink.DirectStatus
     let end = status.end.clone() ?? .Exited
     row.fault = .Some(direct_reason(end))
     row.last = .Some(status.clone())
-    if direct_again(end) && row.take < DIRECT_MAX_TAKES {
+    if direct_again(end) && row.take < row.plan.used + DIRECT_MAX_TAKES {
         let wait = DIRECT_RETRY_MS
         for _ in 1..std.num.min<u64>(row.failures, 6) { wait = std.num.min<u64>(wait * 2, DIRECT_RETRY_MOST_MS) }
         row.retry_at = now_ms.saturating_add(wait)
@@ -421,7 +419,7 @@ priv fn pump_direct_row(mut row: DirectRow, ffmpeg: str, closed: bool, rounds: u
         return false
     }
     // A new acquisition of the granted source may try again.
-    if row.phase == .Ended && row.generation != row.refused && row.take < DIRECT_MAX_TAKES { row.phase = .Waiting }
+    if row.phase == .Ended && row.generation != row.refused && row.take < row.plan.used + DIRECT_MAX_TAKES { row.phase = .Waiting }
     if row.phase != .Waiting || row.generation is .None || now_ms < row.retry_at { return false }
     if (try direct_start(mut row, ffmpeg)).is_err() {
         row.fault = .Some("copier_start")

@@ -5,7 +5,12 @@ namespace freemix_plugin_host_main
 // in, framed reply bytes come out, and the binary main is a thin stdin/stdout
 // adapter around `SessionProcessor`.
 
-pub const PLUGIN_HOST_VERSION: str = "0.1.0"
+pub const PLUGIN_HOST_VERSION: str = freemix.install.RELEASE
+
+/// The answer to `--version`.
+pub fn plugin_host_version() -> str {
+    freemix.install.version_answer("freemix-plugin-host", [("plugin-ipc", "${freemix.plugins.IPC_PROTOCOL_VERSION}")])
+}
 pub const HOST_API_MAJOR: u16 = 1
 pub const HOST_API_MINOR: u16 = 2
 
@@ -524,7 +529,7 @@ pub fn run_session_bytes(args: [str], input_bytes: [u8]) -> SessionRunResult {
         }
         .Version => {
             let out = std.bytes.Bytes.new()
-            out.push_str("freemix-plugin-host ${PLUGIN_HOST_VERSION}\n")
+            out.push_str(plugin_host_version())
             SessionRunResult {
                 output: out,
                 metrics: SessionMetrics.empty(),

@@ -1,13 +1,16 @@
 #!/bin/sh
-# What real compilers put into a module when nobody asks for anything special:
-# clang for C and C++ at -O2, every clang that Debian packages, and
-# AssemblyScript. Prints the features each module declares and uses, and the
-# modules in base64 for pkgs/wasm. Needs network for packages.
+# What real compilers put into a module when nobody asks for anything special: clang 19 and 22 for C and C++ at
+# -O2, and AssemblyScript, each in the version named in wasm_tools.sh, which this installs. Prints the features each
+# module declares and uses, and fails unless board.cpp and counter.ts give the modules that
+# pkgs/script/wasm_compiled_tests.blood runs. Needs network for packages.
 set -eu
 : "${FM_WORK:?}"
-here="$(cd "$(dirname "$0")" && pwd)/wasm"
-export DEBIAN_FRONTEND=noninteractive
-{ apt-get update -qq; apt-get install -y -qq clang lld wabt nodejs npm; for v in 20 21 22; do apt-get install -y -qq "clang-$v" "lld-$v" || true; done; } >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; exit 1; }
+. tools/e2e/wasm_tools.sh
+here="$PWD/tools/e2e/wasm"
+tests="$PWD/pkgs/script/wasm_compiled_tests.blood"
+wasm_packages ca-certificates python3 wabt nodejs npm
+wasm_clang 19 "$CLANG_19"
+wasm_clang 22 "$CLANG_22"
 emit() { # NAME MODULE
     echo "== $1: $(wc -c <"$2" | tr -d ' ') bytes"
     python3 - "$2" <<'PY'
@@ -34,19 +37,23 @@ PY
     wasm-objdump -d "$2" | grep -oE '(memory|table|data|elem)\.[a-z]+|i(32|64)\.extend(8|16|32)_s|trunc_sat[a-z_0-9]*|call_indirect.*|ref\.[a-z]+' | sort | uniq -c | sed 's/^/  /' || true
     wasm-objdump -x "$2" 2>/dev/null | grep -E '^ - segment\[[0-9]+\]|^ - (memory|table)\[|<- ' | head -12 || true
 }
-for cc in clang clang-20 clang-21 clang-22; do
-    command -v "$cc" >/dev/null || { echo "no $cc here"; continue; }
-    "$cc" --version | head -1
+for major in 19 22; do
     for name in title.c board.cpp; do
-        out="$FM_WORK/$cc-$name.wasm"
+        # The module holds the name of its file.
+        case "$major" in 19) out="$FM_WORK/clang-$name.wasm" ;; *) out="$FM_WORK/clang-$major-$name.wasm" ;; esac
         std="-std=c11"; case "$name" in *.cpp) std="-std=c++17 -fno-exceptions -fno-rtti" ;; esac
         # shellcheck disable=SC2086
-        "$cc" --target=wasm32 -O2 $std -nostdlib -ffreestanding -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
-            -Wl,--no-entry -Wl,-z,stack-size=8192 -Wl,--strip-debug -o "$out" "$here/$name" && emit "$cc $name" "$out"
+        "clang-$major" --target=wasm32 -O2 $std -nostdlib -ffreestanding -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
+            -Wl,--no-entry -Wl,-z,stack-size=8192 -Wl,--strip-debug -o "$out" "$here/$name" || wasm_fail "clang $major compiles $name"
+        emit "clang $major $name" "$out"
     done
+    wasm_constant "$tests" "WM_BOARD_$major" "$FM_WORK/board-$major.test" || wasm_fail "no WM_BOARD_$major"
+    wasm_same "board.cpp by clang $major" "$out" "$FM_WORK/board-$major.test" "WM_BOARD_$major"
 done
 mkdir -p "$FM_WORK/as" && cd "$FM_WORK/as"
-npm install --silent --no-audit --no-fund assemblyscript >npm.log 2>&1 || { tail -5 npm.log; exit 1; }
+npm install --silent --no-audit --no-fund "assemblyscript@$ASSEMBLYSCRIPT" >npm.log 2>&1 || { tail -n 5 npm.log >&2; wasm_fail "could not install AssemblyScript $ASSEMBLYSCRIPT"; }
 npx asc --version
-npx asc "$here/counter.ts" -O2 --runtime stub --use abort= --outFile counter.wasm && emit "AssemblyScript counter.ts" counter.wasm
-for m in "$FM_WORK"/clang*board.cpp.wasm counter.wasm; do echo "module $(basename "$m")"; base64 -w 500 "$m"; echo end; done
+npx asc "$here/counter.ts" -O2 --runtime stub --use abort= --outFile counter.wasm || wasm_fail "AssemblyScript compiles counter.ts"
+emit "AssemblyScript counter.ts" counter.wasm
+wasm_constant "$tests" WM_COUNTER counter.test || wasm_fail "no WM_COUNTER"
+wasm_same counter.ts counter.wasm counter.test WM_COUNTER

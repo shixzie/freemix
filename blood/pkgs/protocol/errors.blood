@@ -1,5 +1,18 @@
 namespace freemix.protocol
 
+/// The issue of a refused control session that may be tried again: too many are
+/// open, or they were opened too fast. Its message is the time to wait in ms.
+pub const SESSION_LIMIT_FIELD: str = "session"
+pub const SESSION_LIMIT_WORD: str = "session_limit"
+
+/// The wait that a refusal names, if it is about the number of sessions.
+pub fn StructuredError.session_wait_ms(e: StructuredError) -> Option<u64> {
+    for issue in e.fields {
+        if issue.field == SESSION_LIMIT_FIELD && issue.code == SESSION_LIMIT_WORD { return .Some(std.num.clamp<u64>(std.num.parse_u64(issue.message) ?? 100, 1, 10_000)) }
+    }
+    .None
+}
+
 /// One field-level issue in a structured refusal.
 @derive(Eq, Show, std.Json)
 pub struct FieldIssue {

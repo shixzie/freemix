@@ -55,6 +55,8 @@ pub struct PipewireBuffer {
     pub chunk: u64
     pub data: PipewireArea
     pub maximum: u64
+    /// Where in `area` the producer says which part of the picture counts: x, y, width and height.
+    pub crop: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -234,7 +236,7 @@ pub fn PipewireClient.create_node(mut c: PipewireClient, spec: PipewireNodeSpec)
 }
 
 /// Tells the server what port `port` offers and, with a format, what it uses now.
-pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Option<Vec<u8>>, buffers: [u8]) {
+pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Option<Vec<u8>>, buffers: [u8], extra: Vec<u8> = []) {
     let .Some(node) = c.node.clone() else { return }
     if port >= node.ports.len() { return }
     let p = node.ports[port]
@@ -246,11 +248,13 @@ pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Op
     w.int(if node.output { 1 } else { 0 })
     w.int(port)
     w.int(3)
-    w.int(p.offers.len() + (if format.is_some() { 2 } else { 0 }))
+    let more = format.is_some() && !extra.is_empty()
+    w.int(p.offers.len() + (if format.is_some() { 2 } else { 0 }) + (if more { 1 } else { 0 }))
     for o in p.offers { w.pod(o) }
     if format is .Some(f) {
         w.pod(f)
         w.pod(buffers)
+        if more { w.pod(extra) }
     }
     w.begin()
     w.long(15)
@@ -261,13 +265,17 @@ pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Op
     for i in 0..p.props.len() { props.push((p.props[i].0.clone(), p.props[i].1.clone())) }
     w.pairs_flat(props)
     // EnumFormat can be read; Format can be read and written; Buffers can be read once there is a format.
-    w.int(3)
+    w.int(if more { 4 } else { 3 })
     w.id(PW_PARAM_ENUM_FORMAT)
     w.int(2)
     w.id(PW_PARAM_FORMAT)
     w.int((if format.is_some() { 6 } else { 4 }) | turn)
     w.id(PW_PARAM_BUFFERS)
     w.int((if format.is_some() { 2 } else { 0 }) | turn)
+    if more {
+        w.id(PW_PARAM_META)
+        w.int(2 | turn)
+    }
     w.end()
     w.end()
     c.call(c.node_proxy, 3, w.bytes)
@@ -485,9 +493,12 @@ priv fn pwc_buffers(mut r: PipewireReader) -> Vec<PipewireBuffer> fails { Pipewi
         let metas = r.int()?
         if metas > PIPEWIRE_MAX_PARTS { fail PipewireFault.TooMany { count: metas } }
         let chunk = 0u64
+        let crop: Option<u64> = .None
         for _ in 0..metas {
-            let _ = r.id()?
-            chunk += (r.int()? + 7) / 8 * 8
+            let kind = r.id()?
+            let size = r.int()?
+            if kind == PW_META_VIDEO_CROP && size >= 16 { crop = .Some(chunk) }
+            chunk += (size + 7) / 8 * 8
         }
         let planes = r.int()?
         if planes == 0 || planes > PIPEWIRE_MAX_PARTS { fail PipewireFault.TooMany { count: planes } }
@@ -507,7 +518,7 @@ priv fn pwc_buffers(mut r: PipewireReader) -> Vec<PipewireBuffer> fails { Pipewi
             else { fail PipewireFault.Unexpected { kind } }
         }
         if chunk + planes * 16 > area.size { fail PipewireFault.Truncated }
-        rows.push(PipewireBuffer { area, chunk, data, maximum })
+        rows.push(PipewireBuffer { area, chunk, data, maximum, crop })
     }
     rows
 }

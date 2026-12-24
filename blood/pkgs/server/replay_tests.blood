@@ -4,6 +4,7 @@ priv layer PendingReplay: ReplayHost {
     fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
         -> ReplaySubmission { .Pending }
     fn completed(now_ms: u64) -> Vec<ReplayReply> { [] }
+    fn page(_request_id: str, _ask: ReplayAsk) -> Option<freemix.protocol.ServerMessage> { .None }
     fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
         let server = test_server_identity()
         let id = Option.Some(request_id.clone())

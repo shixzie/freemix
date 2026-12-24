@@ -1,0 +1,212 @@
+namespace freemix_studio_main
+
+// Every sentence of the Intercom & Output Patch page, in English and Spanish.
+
+priv const IR_ROUTE_LINES: u64 = 4
+
+/// Why the server refused, from the code that it names.
+priv fn ir_issue(token: str) -> freemix.ui.GuideText {
+    match token {
+        "permission_denied" | "forbidden" | "role_denied" | "audio_routes_forbidden" => ir_text("This key may not do that.", "Esta clave no puede hacer eso."),
+        "project_locked" => ir_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "unknown_channel" => ir_text("The project no longer has this channel.", "El proyecto ya no tiene este canal."),
+        "unknown_input" => ir_text("The project no longer has this input.", "El proyecto ya no tiene esta entrada."),
+        "unknown_output" => ir_text("The project no longer has this output.", "El proyecto ya no tiene esta salida."),
+        "output_in_use" => ir_text("Another channel is on this output already.", "Otro canal ya usa esta salida."),
+        "input_changed" => ir_text("The input was closed or replaced. Press again.", "La entrada se cerró o se cambió. Pulsa otra vez."),
+        "not_a_microphone" => ir_text("A Program or Preview feed cannot talk.", "Una señal de Programa o Previo no puede hablar."),
+        "invalid_intercom" | "invalid_audio_route" | "invalid_patch" => ir_text("The server does not accept these values.", "El servidor no acepta estos valores."),
+        _ => ir_text("The server refused it (${token}).", "El servidor lo rechazó (${token})."),
+    }
+}
+
+priv fn ir_name(rows: Vec<(u64, str)>, id: u64) -> str {
+    for row in rows { if row.0 == id { return "${id} ${scripts_page_plain(row.1)}" } }
+    "${id}"
+}
+
+priv fn ir_feed_words(row: u8) -> freemix.ui.GuideText {
+    if row == 0 { ir_text("Talk only", "Solo voz") } else if row == 1 { ir_text("Program sound", "Sonido de Programa") } else { ir_text("Aux ${row - 1} mix", "Mezcla aux ${row - 1}") }
+}
+
+priv fn ir_bus_words(bus: u8) -> freemix.ui.GuideText { if bus == 0 { ir_text("Program", "Programa") } else { ir_text("Aux ${bus}", "Auxiliar ${bus}") } }
+
+priv fn ir_side_words(side: freemix.protocol.AudioRouteSide) -> freemix.ui.GuideText { if side == .Left { ir_text("Left", "Izquierda") } else { ir_text("Right", "Derecha") } }
+
+// ---- Pickers: every row has another title --------------------------------
+
+priv fn ir_channel_rows(d: IrData, lang: freemix.ui.GuideLanguage) -> Vec<(u8, str)> {
+    let rows: Vec<(u8, str)> = []
+    for i in 1..=freemix.protocol.MAX_AUDIO_ROUTE_CHANNELS {
+        let n = i.to_u8()
+        rows.push((n, if ir_channel(d, n) is .Some(c) { "${n}   ${scripts_page_plain(c.name)}" } else { "${n}   ${ir_text("(new)", "(nuevo)").pick(lang)}" }))
+    }
+    rows
+}
+
+/// `none`: the row for 0. The chosen one is always in the list, so that a
+/// thing that went is not replaced by the first row.
+priv fn ir_id_rows(all: Vec<(u64, str)>, chosen: u64, none: str) -> Vec<(u64, str)> {
+    let rows: Vec<(u64, str)> = [(0u64, none.clone())]
+    for row in all { rows.push((row.0, "${row.0}   ${scripts_page_plain(row.1)}")) }
+    if chosen != 0 && !(all.any({ row => row.0 == chosen })) { rows.push((chosen, "${chosen}   ?")) }
+    rows
+}
+
+priv fn ir_microphone_rows(s: IrState, d: IrData, lang: freemix.ui.GuideLanguage) -> Vec<(u64, str)> {
+    let some = s.inputs.filter({ row => ir_microphone(d, row.0).is_some() })
+    ir_id_rows(some, s.talker, ir_text("Who talks", "Quién habla").pick(lang))
+}
+
+priv fn ir_switch_rows(on: freemix.ui.GuideText, off: freemix.ui.GuideText, lang: freemix.ui.GuideLanguage) -> Vec<(bool, str)> {
+    [(true, on.pick(lang).clone()), (false, off.pick(lang).clone())].to_vec()
+}
+
+// ---- Lines ---------------------------------------------------------------
+
+priv fn ir_line(s: IrState, d: IrData) -> freemix.ui.GuideText {
+    let why = ir_blocked(d)
+    if !why.en.is_empty() { return why }
+    let lock = if d.locked { ir_text("   ·   padlock closed: only the keys work", "   ·   candado cerrado: solo funcionan las teclas") } else { ir_none() }
+    let .Some(c) = ir_channel(d, s.channel) else {
+        return if d.current { ir_text("Channel ${s.channel} is not in use.${lock.en}", "El canal ${s.channel} no se usa.${lock.es}") } else { ir_text("Reading the channels.", "Leyendo los canales.") }
+    }
+    let feed = ir_feed_words(ir_feed_row(c.feed))
+    ir_text("Channel ${c.number}: ${feed.en}${lock.en}", "Canal ${c.number}: ${feed.es}${lock.es}")
+}
+
+priv fn ir_talk_line(s: IrState, d: IrData) -> freemix.ui.GuideText {
+    if ir_channel(d, s.channel).is_none() { return ir_none() }
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    for t in d.talkers {
+        if t.channel != s.channel { continue }
+        let name = ir_name(s.inputs, t.input.value)
+        en.push(if t.held { "${name} (for a moment)" } else { name.clone() })
+        es.push(if t.held { "${name} (un momento)" } else { name })
+    }
+    if en.is_empty() { return ir_text("Nobody talks", "Nadie habla") }
+    ir_text("TALKING: ${std.text.join(en, ", ")}", "HABLA: ${std.text.join(es, ", ")}")
+}
+
+priv fn ir_hear_line(s: IrState, d: IrData) -> freemix.ui.GuideText {
+    let .Some(c) = ir_channel(d, s.channel) else { return ir_none() }
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    for m in c.members {
+        let name = ir_name(s.inputs, m.input.value)
+        en.push(if m.muted { "${name} (muted)" } else { name.clone() })
+        es.push(if m.muted { "${name} (silenciado)" } else { name })
+    }
+    if en.is_empty() { return ir_text("Heard by no guest", "No lo oye ningún invitado") }
+    ir_text("Heard by: ${std.text.join(en, ", ")}", "Lo oyen: ${std.text.join(es, ", ")}")
+}
+
+priv fn ir_patch_line(d: IrData) -> freemix.ui.GuideText {
+    if !ir_blocked(d).en.is_empty() { return ir_none() }
+    let .Some(p) = d.patch else { return ir_text("Output patch: none, so the device is silent", "Conexionado de salida: ninguno, así que el dispositivo calla") }
+    let count = freemix.ui.guide_count(p.routes.len(), "{n} route", "{n} routes", "{n} ruta", "{n} rutas")
+    ir_text("Output patch: ${p.channels} device channels, ${count.en}", "Conexionado de salida: ${p.channels} canales, ${count.es}")
+}
+
+/// Three routes to a line. The last line says how many are not shown.
+priv fn ir_route_lines(d: IrData) -> Vec<freemix.ui.GuideText> {
+    let out: Vec<freemix.ui.GuideText> = []
+    let .Some(p) = d.patch else { return out }
+    let room = IR_ROUTE_LINES * 3
+    let shown = if p.routes.len() > room { room - 3 } else { p.routes.len() }
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    for i in 0..shown {
+        let r = p.routes[i]
+        let bus = ir_bus_words(r.bus)
+        let side = ir_side_words(r.side)
+        en.push("${bus.en} ${side.en} to ${r.channel + 1} (${ir_gain_text(r.gain_millidb)} dB)")
+        es.push("${bus.es} ${side.es} a ${r.channel + 1} (${ir_gain_text(r.gain_millidb)} dB)")
+        if en.len() == 3 || i + 1 == shown {
+            out.push(ir_text(std.text.join(en, "   ·   "), std.text.join(es, "   ·   ")))
+            en = []
+            es = []
+        }
+    }
+    if shown < p.routes.len() { out.push(ir_text("and ${p.routes.len() - shown} more", "y ${p.routes.len() - shown} más")) }
+    out
+}
+
+/// What is above a field, in the order of the pane.
+priv fn ir_captions() -> [freemix.ui.GuideText; 9] {
+    [ir_text("Name", "Nombre"), ir_text("Heard besides the talk", "Se oye además de la voz"), ir_text("Its dB", "Sus dB"), ir_text("Talk dB", "dB de voz"),
+        ir_text("Goes to output", "Va a la salida"), ir_text("Leave out the voice of", "Sin la voz de"), ir_text("Bus and side", "Bus y lado"), ir_text("Device channel", "Canal del dispositivo"), ir_text("Gain dB", "dB")]
+}
+
+/// Title and explanation of a button.
+priv fn ir_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        IR_TALK => (ir_text("Talk for 4 s", "Hablar 4 s"), ir_text("Opens this voice on the channel for 4 seconds. Press again to go on.", "Abre esta voz en el canal durante 4 segundos. Pulsa otra vez para seguir.")),
+        IR_LATCH => (ir_text("Keep talking", "Hablar fijo"), ir_text("Opens this voice on the channel until End is pressed.", "Abre esta voz en el canal hasta que se pulse Terminar.")),
+        IR_END => (ir_text("End talk", "Terminar voz"), ir_text("Closes this voice on the channel.", "Cierra esta voz en el canal.")),
+        IR_MIC => (ir_text("My microphone", "Mi micrófono"), ir_text("Switches your own microphone on or off. Nobody hears it until you talk.", "Enciende o apaga tu propio micrófono. Nadie lo oye hasta que hables.")),
+        IR_OWN => (ir_text("Talk myself", "Hablar yo"), ir_text("Your voice goes to this channel until you press again. Or hold T for as long as you talk. Never on air.", "Tu voz va a este canal hasta que pulses otra vez. O mantén T mientras hablas. Nunca sale al aire.")),
+        IR_SAVE => (ir_text("Save channel", "Guardar canal"), ir_text("Saves the name, sound and output of the channel. Undo brings the old ones back.", "Guarda nombre, sonido y salida del canal. Deshacer recupera los anteriores.")),
+        IR_REVERT => (ir_text("Revert channel", "Revertir canal"), ir_text("Drops what is typed and shows the saved channel.", "Descarta lo escrito y muestra el canal guardado.")),
+        IR_REMOVE => (ir_text("Remove channel", "Quitar canal"), ir_text("Removes the channel and ends its talk. Undo brings it back.", "Quita el canal y termina su voz. Deshacer lo recupera.")),
+        IR_HEAR => (ir_text("Let guest hear", "Que lo oiga"), ir_text("The guest hears whoever talks on this channel.", "El invitado oye a quien hable en este canal.")),
+        IR_MUTE => (ir_text("Mute or unmute", "Silenciar o no"), ir_text("A muted guest stays in the channel but hears nothing of it.", "Un invitado silenciado sigue en el canal pero no oye nada.")),
+        IR_UNHEAR => (ir_text("Take guest out", "Sacar invitado"), ir_text("The guest no longer hears this channel.", "El invitado deja de oír este canal.")),
+        IR_WIDTH => (ir_text("Set device channels", "Fijar canales"), ir_text("The patch needs the exact number of channels that the device has.", "El conexionado necesita el número exacto de canales del dispositivo.")),
+        IR_CLEAR => (ir_text("Remove patch", "Quitar conexionado"), ir_text("The device plays nothing. Undo brings the patch back.", "El dispositivo no suena. Deshacer recupera el conexionado.")),
+        IR_ROUTE => (ir_text("Set route", "Poner ruta"), ir_text("Sends this side of the bus to the device channel with this gain.", "Envía este lado del bus al canal del dispositivo con esta ganancia.")),
+        IR_UNROUTE => (ir_text("Remove route", "Quitar ruta"), ir_text("This side of the bus no longer goes to the device channel.", "Este lado del bus deja de ir al canal del dispositivo.")),
+        _ => (ir_text("Refresh intercom", "Leer intercomunicador"), ir_text("Asks the server for the channels and the patch again.", "Vuelve a pedir los canales y el conexionado al servidor.")),
+    }
+}
+
+// ---- Help and menus ------------------------------------------------------
+
+priv const INTERCOM_PAGE_IDS: [(str, i64); 16] = [("intercom.refresh", IR_REFRESH), ("intercom.talk", IR_TALK), ("intercom.latch", IR_LATCH), ("intercom.end", IR_END),
+    ("intercom.save", IR_SAVE), ("intercom.revert", IR_REVERT), ("intercom.remove", IR_REMOVE), ("intercom.hear", IR_HEAR), ("intercom.mute", IR_MUTE), ("intercom.unhear", IR_UNHEAR),
+    ("intercom.width", IR_WIDTH), ("intercom.clear", IR_CLEAR), ("intercom.route", IR_ROUTE), ("intercom.unroute", IR_UNROUTE), ("intercom.mic", IR_MIC), ("intercom.own", IR_OWN)]
+priv const GUIDE_INTERCOM_FIELDS: [str; 17] = ["intercom.channel", "intercom.talker", "intercom.name", "intercom.feed", "intercom.feed.gain", "intercom.talk.gain", "intercom.output",
+    "intercom.listener", "intercom.dim", "intercom.page", "intercom.hearer", "intercom.device", "intercom.bus", "intercom.side", "intercom.to", "intercom.gain", "intercom.own.device"]
+
+priv fn intercom_page_guides(mut o: Vec<GuideEntry>) {
+    for row in INTERCOM_PAGE_IDS {
+        let (title, help) = ir_button(row.1)
+        let need: GuideNeed = if row.1 == IR_REFRESH || row.1 == IR_REVERT { .Open } else { .Audio }
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn intercom_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "intercom.channel", .Open, "Intercom channel", "Canal de intercomunicación", "Eight named channels. Its talkers and hearers are below.", "Ocho canales con nombre. Abajo está quién habla y quién oye.")
+    guide_field(mut o, "intercom.talker", .Audio, "Who talks", "Quién habla", "Its sound is taken before fader and mute, and never goes to Program by this.", "Su sonido se toma antes del fader y del silencio, y así nunca va a Programa.")
+    guide_field(mut o, "intercom.name", .Audio, "Name of the channel", "Nombre del canal", "Save keeps it.", "Guardar lo conserva.")
+    guide_field(mut o, "intercom.feed", .Audio, "Heard besides the talk", "Se oye además de la voz", "What the output carries while nobody talks.", "Lo que lleva la salida mientras nadie habla.")
+    guide_field(mut o, "intercom.feed.gain", .Audio, "Gain of that sound", "Ganancia de ese sonido", "In dB, -96 to 12.", "En dB, de -96 a 12.")
+    guide_field(mut o, "intercom.talk.gain", .Audio, "Gain of the talk", "Ganancia de la voz", "In dB, -96 to 12.", "En dB, de -96 a 12.")
+    guide_field(mut o, "intercom.output", .Audio, "Output of the channel", "Salida del canal", "This output carries the channel instead of its own sound.", "Esta salida lleva el canal en lugar de su propio sonido.")
+    guide_field(mut o, "intercom.listener", .Audio, "Voice to leave out", "Voz que se omite", "The input of whoever hears the output, so nobody hears themselves.", "La entrada de quien oye la salida, para que nadie se oiga a sí mismo.")
+    guide_field(mut o, "intercom.dim", .Audio, "Dim while somebody talks", "Atenuar mientras alguien habla", "Lowers the other sound by 20 dB.", "Baja el otro sonido 20 dB.")
+    guide_field(mut o, "intercom.page", .Audio, "Listening page", "Página de escucha", "Whether a listen-only page may carry the channel.", "Si una página de solo escucha puede llevar el canal.")
+    guide_field(mut o, "intercom.hearer", .Audio, "Guest who hears", "Invitado que oye", "The three buttons beside it change this guest at once.", "Los tres botones de al lado cambian a este invitado al instante.")
+    guide_field(mut o, "intercom.device", .Audio, "Channels of the device", "Canales del dispositivo", "The server was started with the device itself.", "El dispositivo se indicó al iniciar el servidor.")
+    guide_field(mut o, "intercom.bus", .Audio, "Bus of the route", "Bus de la ruta", "Program or an aux mix.", "Programa o una mezcla auxiliar.")
+    guide_field(mut o, "intercom.side", .Audio, "Side of the bus", "Lado del bus", "Left or right.", "Izquierda o derecha.")
+    guide_field(mut o, "intercom.to", .Audio, "Device channel of the route", "Canal de la ruta", "Counts from 1.", "Cuenta desde 1.")
+    guide_field(mut o, "intercom.gain", .Audio, "Gain of the route", "Ganancia de la ruta", "In dB, -96 to 12.", "En dB, de -96 a 12.")
+    guide_field(mut o, "intercom.own.device", .Take, "Your microphone", "Tu micrófono", "Choosing one does not switch it on.", "Elegirlo no lo enciende.")
+}
+
+priv fn intercom_page_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Intercom", IR_REFRESH), menu_row("Talk for 4 Seconds", IR_TALK), menu_row("Keep Talking", IR_LATCH), menu_row("End Talk", IR_END),
+        menu_row("My Microphone On or Off", IR_MIC), menu_row("Talk Myself", IR_OWN),
+        menu_row("Save Intercom Channel", IR_SAVE), menu_row("Revert Intercom Channel", IR_REVERT), menu_row("Remove Intercom Channel", IR_REMOVE),
+        menu_row("Let Guest Hear Channel", IR_HEAR), menu_row("Mute or Unmute Guest", IR_MUTE), menu_row("Take Guest Out of Channel", IR_UNHEAR),
+        menu_row("Set Device Channels", IR_WIDTH), menu_row("Remove Output Patch", IR_CLEAR), menu_row("Set Route", IR_ROUTE), menu_row("Remove Route", IR_UNROUTE)].to_vec()
+}
+
+/// Why a control of the page is off, for the window's Help.
+priv fn guide_intercom_reason(m: IrMount, v: ProducerDesk, tag: i64) -> str {
+    if ir_own_tag(tag) { return guide_joined(ir_own_off(m.state, m.data, v, tag)) }
+    guide_joined(if tag == 0 { ir_blocked(m.data) } else { ir_off(m.state, m.data, tag) })
+}

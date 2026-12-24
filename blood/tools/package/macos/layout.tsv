@@ -1,0 +1,17 @@
+# FreeMix Studio.app: where each file goes, and from what. One tab between cells.
+# `freemix-verify studio-bundle` writes the first three; the rest is not yet built by anything.
+Contents/Info.plist	studio-bundle
+Contents/MacOS/freemix-studio	program
+Contents/MacOS/freemixd	program
+Contents/MacOS/freemix-cli	program
+Contents/MacOS/freemix-capture-node	program
+Contents/MacOS/freemix-dsp-host	program
+Contents/MacOS/freemix-plugin-host	program
+Contents/MacOS/freemix-verify	program
+Contents/Resources/start	tools/package/start
+Contents/Resources/locale/ar.po	locale/ar.po
+Contents/Resources/licenses/copyright	tools/package/copyright
+Contents/Resources/licenses/blood-MIT.txt	tools/package/licenses/blood-MIT.txt
+Contents/Resources/licenses/blood-third-party.md	tools/package/licenses/blood-third-party.md
+Contents/Resources/licenses/unicode.txt	tools/package/licenses/unicode.txt
+Contents/Library/LaunchAgents/com.freemix.daemon.plist	tools/package/macos/com.freemix.daemon.plist

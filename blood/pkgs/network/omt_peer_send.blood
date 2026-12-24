@@ -332,7 +332,8 @@ pub fn OmtOutlet.pump(mut o: OmtOutlet, now_ms: u64) needs { OmtLink } {
     let i: u64 = 0
     while i < o.lanes.len() {
         if (try omt_lane_step(mut o, i, now_ms)) is .Err(fault) {
-            if fault != .Closed { o.counts.fault = .Some(fault) }
+            // Many receivers leave with a reset: that is their end, no fault of the output.
+            if fault != .Closed && fault != .Link { o.counts.fault = .Some(fault) }
             omt_lane_drop(mut o, i)
         } else { i += 1 }
     }

@@ -1,6 +1,6 @@
 namespace freemix.wasm
 
-test "wasm: spec call_indirect" { assert spec_file(SPEC_CALL_INDIRECT) == "passed 141; 11 text format" }
+test "wasm: spec call_indirect" { assert spec_file(SPEC_CALL_INDIRECT) == "passed 152" }
 
 test "wasm: spec select" { assert spec_file(SPEC_SELECT) == "passed 111" }
 
@@ -8,15 +8,15 @@ test "wasm: spec br_table" { assert spec_file(SPEC_BR_TABLE) == "passed 168" }
 
 test "wasm: spec func_ptrs" { assert spec_file(SPEC_FUNC_PTRS) == "passed 36" }
 
-test "wasm: spec imports" { assert spec_file(SPEC_IMPORTS) == "passed 110; 2 register; 16 module with imports from another module; 2 check on a module with imports from another module; 3 refusal of a module with more than one table; 16 text format" }
+test "wasm: spec imports" { assert spec_file(SPEC_IMPORTS) == "passed 126; 2 register; 16 module with imports from another module; 2 check on a module with imports from another module; 3 refusal of a module with more than one table" }
 
-test "wasm: spec i32" { assert spec_file(SPEC_I32) == "passed 458; 2 text format" }
+test "wasm: spec i32" { assert spec_file(SPEC_I32) == "passed 460" }
 
-test "wasm: spec i64" { assert spec_file(SPEC_I64) == "passed 414; 2 text format" }
+test "wasm: spec i64" { assert spec_file(SPEC_I64) == "passed 416" }
 
-test "wasm: spec f32" { assert spec_file(SPEC_F32) == "passed 2512; 2 text format" }
+test "wasm: spec f32" { assert spec_file(SPEC_F32) == "passed 2514" }
 
-test "wasm: spec f64" { assert spec_file(SPEC_F64) == "passed 2512; 2 text format" }
+test "wasm: spec f64" { assert spec_file(SPEC_F64) == "passed 2514" }
 
 test "wasm: spec f32_cmp" { assert spec_file(SPEC_F32_CMP) == "passed 2407" }
 
@@ -32,23 +32,23 @@ test "wasm: spec float_exprs" { assert spec_file(SPEC_FLOAT_EXPRS) == "passed 92
 
 test "wasm: spec float_misc" { assert spec_file(SPEC_FLOAT_MISC) == "passed 471" }
 
-test "wasm: spec float_literals" { assert spec_file(SPEC_FLOAT_LITERALS) == "passed 101; 78 text format" }
+test "wasm: spec float_literals" { assert spec_file(SPEC_FLOAT_LITERALS) == "passed 179" }
 
 test "wasm: spec float_memory" { assert spec_file(SPEC_FLOAT_MEMORY) == "passed 90" }
 
 test "wasm: spec int_exprs" { assert spec_file(SPEC_INT_EXPRS) == "passed 108" }
 
-test "wasm: spec int_literals" { assert spec_file(SPEC_INT_LITERALS) == "passed 31; 20 text format" }
+test "wasm: spec int_literals" { assert spec_file(SPEC_INT_LITERALS) == "passed 51" }
 
 test "wasm: spec br" { assert spec_file(SPEC_BR) == "passed 97" }
 
 test "wasm: spec br_if" { assert spec_file(SPEC_BR_IF) == "passed 118" }
 
-test "wasm: spec block" { assert spec_file(SPEC_BLOCK) == "passed 208; 15 text format" }
+test "wasm: spec block" { assert spec_file(SPEC_BLOCK) == "passed 223" }
 
-test "wasm: spec loop" { assert spec_file(SPEC_LOOP) == "passed 105; 15 text format" }
+test "wasm: spec loop" { assert spec_file(SPEC_LOOP) == "passed 120" }
 
-test "wasm: spec if" { assert spec_file(SPEC_IF) == "passed 217; 24 text format" }
+test "wasm: spec if" { assert spec_file(SPEC_IF) == "passed 241" }
 
 test "wasm: spec call" { assert spec_file(SPEC_CALL) == "passed 91" }
 
@@ -60,9 +60,9 @@ test "wasm: spec local_set" { assert spec_file(SPEC_LOCAL_SET) == "passed 53" }
 
 test "wasm: spec local_tee" { assert spec_file(SPEC_LOCAL_TEE) == "passed 97" }
 
-test "wasm: spec global" { assert spec_file(SPEC_GLOBAL) == "passed 47; 1 module with reference types; 54 check on a module with reference types; 1 refusal of a module with reference types; 4 reference values; 3 text format" }
+test "wasm: spec global" { assert spec_file(SPEC_GLOBAL) == "passed 50; 1 module with reference types; 54 check on a module with reference types; 1 refusal of a module with reference types; 4 reference values" }
 
-test "wasm: spec memory" { assert spec_file(SPEC_MEMORY) == "passed 82; 6 text format" }
+test "wasm: spec memory" { assert spec_file(SPEC_MEMORY) == "passed 88" }
 
 test "wasm: spec memory_grow" { assert spec_file(SPEC_MEMORY_GROW) == "passed 98; 2 register; 2 module with imports from another module; 2 check on a module with imports from another module" }
 
@@ -76,13 +76,13 @@ test "wasm: spec memory_copy" { assert spec_file(SPEC_MEMORY_COPY) == "passed 44
 
 test "wasm: spec memory_fill" { assert spec_file(SPEC_MEMORY_FILL) == "passed 100" }
 
-test "wasm: spec address" { assert spec_file(SPEC_ADDRESS) == "passed 259; 1 text format" }
+test "wasm: spec address" { assert spec_file(SPEC_ADDRESS) == "passed 260" }
 
-test "wasm: spec align" { assert spec_file(SPEC_ALIGN) == "passed 114; 2 refusal of a module with more than one memory; 46 text format" }
+test "wasm: spec align" { assert spec_file(SPEC_ALIGN) == "passed 160; 2 refusal of a module with more than one memory" }
 
-test "wasm: spec load" { assert spec_file(SPEC_LOAD) == "passed 84; 13 text format" }
+test "wasm: spec load" { assert spec_file(SPEC_LOAD) == "passed 97" }
 
-test "wasm: spec store" { assert spec_file(SPEC_STORE) == "passed 61; 7 text format" }
+test "wasm: spec store" { assert spec_file(SPEC_STORE) == "passed 68" }
 
 test "wasm: spec endianness" { assert spec_file(SPEC_ENDIANNESS) == "passed 69" }
 
@@ -102,11 +102,11 @@ test "wasm: spec binary_leb128" { assert spec_file(SPEC_BINARY_LEB128) == "passe
 
 test "wasm: spec custom" { assert spec_file(SPEC_CUSTOM) == "passed 11" }
 
-test "wasm: spec start" { assert spec_file(SPEC_START) == "passed 19; 1 text format" }
+test "wasm: spec start" { assert spec_file(SPEC_START) == "passed 20" }
 
-test "wasm: spec func" { assert spec_file(SPEC_FUNC) == "passed 149; 23 text format" }
+test "wasm: spec func" { assert spec_file(SPEC_FUNC) == "passed 172" }
 
-test "wasm: spec type" { assert spec_file(SPEC_TYPE) == "passed 1; 2 text format" }
+test "wasm: spec type" { assert spec_file(SPEC_TYPE) == "passed 3" }
 
 test "wasm: spec unwind" { assert spec_file(SPEC_UNWIND) == "passed 50" }
 
@@ -122,7 +122,7 @@ test "wasm: spec left_to_right" { assert spec_file(SPEC_LEFT_TO_RIGHT) == "passe
 
 test "wasm: spec nop" { assert spec_file(SPEC_NOP) == "passed 88" }
 
-test "wasm: spec const" { assert spec_file(SPEC_CONST) == "passed 702; 76 text format" }
+test "wasm: spec const" { assert spec_file(SPEC_CONST) == "passed 778" }
 
 test "wasm: spec data" { assert spec_file(SPEC_DATA) == "passed 60; 1 refusal of a module with reference types" }
 
@@ -132,7 +132,7 @@ test "wasm: spec exports" { assert spec_file(SPEC_EXPORTS) == "passed 94; 1 modu
 
 test "wasm: spec names" { assert spec_file(SPEC_NAMES) == "passed 486" }
 
-test "wasm: spec token" { assert spec_file(SPEC_TOKEN) == "passed 35; 23 text format" }
+test "wasm: spec token" { assert spec_file(SPEC_TOKEN) == "passed 58" }
 
 test "wasm: spec skip_stack_guard_page" { assert spec_file(SPEC_SKIP_STACK_GUARD_PAGE) == "passed 11" }
 

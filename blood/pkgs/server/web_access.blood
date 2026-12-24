@@ -178,7 +178,7 @@ priv fn confirm_token(
 /// Mount as `SessionServer.Managed(ServerCore.default())`.
 pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
     freemix.ingress.Authority, RolePolicy, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost,
+    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, LineGate,
 } {
     let state: std.sync.Mutex<ServerCore> = core_mutex_from(core)
 
@@ -191,7 +191,10 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
     }
 
     fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {
+        let info = session_info_of(state, session_id)
+        if info is .Some(session) && LineGate.hold(session, line, now_ms) { return held_report(session) }
         let report = session_submit_managed(state, session_id, line, now_ms)
+        LineGate.submitted()
         settle_talkback(state)
         report
     }
@@ -208,6 +211,10 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
         let grades = GradePreviewHost.finished_grade_previews()
         if !grades.is_empty() {
             state.with { mut current => deliver_grade_previews(mut current, grades, now_ms) }
+        }
+        while LineGate.released() is .Some(held) {
+            let _ = session_submit_managed(state, held.session, held.line, now_ms)
+            LineGate.submitted()
         }
         let report = session_tick(state, now_ms)
         state.with { mut current => complete_import(mut current, now_ms) }

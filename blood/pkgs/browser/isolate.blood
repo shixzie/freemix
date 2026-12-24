@@ -220,9 +220,12 @@ priv fn isolate_index(b: BrowserIsolates, input: u64) -> u64 fails { BrowserIsol
 }
 
 /// Closes the pipes now; later polls enforce the deadlines and reap the child.
+/// The helper lets its engine write a kept profile, for up to 800 ms, and clears another.
+priv const BROWSER_DRAIN_MS: u64 = 1_500
+
 priv fn retire_child(mut retiring: Vec<u64>, child: u64) needs { freemix.process.Processes } {
     let _ = try freemix.process.Processes.close(child, .Stdout)
-    let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 500, terminate_ms: 500 })
+    let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: BROWSER_DRAIN_MS, terminate_ms: 500 })
     retiring.push(child)
 }
 
@@ -699,8 +702,12 @@ priv fn leave_session(mut s: Isolate, mut retiring: Vec<u64>) needs { freemix.pr
 pub fn BrowserIsolates.poll(mut b: BrowserIsolates, now_ms: u64)
     needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
     reap_children(mut b.retiring)
-    let until = std.sys.Clock.now().saturating_add(2_000_000)
     let count = b.rows.len()
+    // A show that also records turns only a few times a frame. A picture that
+    // is partly here gets longer, or a page would reach the show too seldom.
+    let behind: u64 = 0
+    for s in b.rows { if s.head is .Some(head) && head.length >= 65_536 { behind += 1 } }
+    let until = std.sys.Clock.now().saturating_add(2_000_000 + std.num.min<u64>(behind * 3_000_000, 6_000_000))
     for j in 0..count {
         let i = (b.turn + j) % count
         if b.rows[i].leaving { leave_session(mut b.rows[i], mut b.retiring) }
@@ -817,6 +824,12 @@ pub fn BrowserIsolates.shutdown(mut b: BrowserIsolates) -> bool needs { freemix.
         b.rows[i].wanted = false
         b.rows[i].active = false
         b.rows[i].clear = true
+    }
+    // Each helper is given its time to tidy up. They end side by side.
+    for _ in 0..40 {
+        reap_children(mut b.retiring)
+        if b.retiring.is_empty() { return true }
+        let _ = try freemix.process.Processes.wait(b.retiring[0], false, 50)
     }
     let left: Vec<u64> = []
     for child in b.retiring { if (try freemix.process.Processes.abort(child)).is_err() { left.push(child) } }

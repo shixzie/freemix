@@ -1,0 +1,70 @@
+/// Digest authentication (RFC 7616 and the RFC 2617 it replaces) as a client: MD5 and SHA-256.
+namespace freemix.sip
+
+/// A password. It has no `Show`, so it cannot get into a message or a log.
+pub struct SipSecret { priv text: str }
+
+pub fn SipSecret.new(text: str) -> SipSecret { SipSecret { text: text.clone() } }
+pub fn SipSecret.again(s: SipSecret) -> SipSecret { SipSecret { text: s.text.clone() } }
+
+@derive(Eq, Show)
+pub struct SipChallenge {
+    pub realm: str
+    pub nonce: str
+    pub opaque: Option<str>
+    /// The server takes `qop=auth`. Without it the old short form is used.
+    pub auth: bool
+    pub sha256: bool
+    /// The algorithm was named, so it is named back.
+    pub named: bool
+}
+
+/// One header's value. `.None` when it is not Digest, incomplete, or wants something unknown.
+pub fn SipChallenge.parse(text: str) -> Option<SipChallenge> {
+    let value = std.text.trim(text)
+    if value.len() < 7 || std.text.ascii_lower_str(value[..7].clone()) != "digest " { return .None }
+    let out = SipChallenge { realm: "", nonce: "", opaque: .None, auth: false, sha256: false, named: false }
+    for part in sip_list(value[7..].clone()) {
+        let eq = std.text.find(part, "=") catch { _ => continue }
+        let name = std.text.ascii_lower_str(std.text.trim(part[..eq].clone()))
+        let raw = std.text.trim(part[eq + 1..].clone())
+        if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") { raw = raw[1..raw.len() - 1].clone() }
+        match name {
+            "realm" => { out.realm = raw.clone() }
+            "nonce" => { out.nonce = raw.clone() }
+            "opaque" => { out.opaque = .Some(raw.clone()) }
+            "algorithm" => {
+                out.named = true
+                match std.text.ascii_lower_str(raw) {
+                    "md5" => {}
+                    "sha-256" => { out.sha256 = true }
+                    _ => return .None,
+                }
+            }
+            "qop" => {
+                for q in raw.split(",") { if std.text.ascii_lower_str(std.text.trim(q)) == "auth" { out.auth = true } }
+                if !out.auth { return .None }
+            }
+            _ => {}
+        }
+    }
+    if out.nonce.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn digest_hash(c: SipChallenge, text: str) -> str {
+    let raw: [u8] = text
+    if c.sha256 { std.enc.hex_str(std.crypto.sha256(raw)[..]) } else { std.enc.hex_str(std.crypto.md5(raw)[..]) }
+}
+
+/// The value of `Authorization` or `Proxy-Authorization`.
+pub fn SipChallenge.answer(c: SipChallenge, user: str, secret: SipSecret, method: str, uri: str, cnonce: str, count: u64) -> str {
+    let one = digest_hash(c, "${user}:${c.realm}:${secret.text}")
+    let two = digest_hash(c, "${method}:${uri}")
+    let nc = std.enc.hex_str([(count >> 24 & 255).to_u8(), (count >> 16 & 255).to_u8(), (count >> 8 & 255).to_u8(), (count & 255).to_u8()][..])
+    let response = if c.auth { digest_hash(c, "${one}:${c.nonce}:${nc}:${cnonce}:auth:${two}") } else { digest_hash(c, "${one}:${c.nonce}:${two}") }
+    let out = "Digest username=\"${user}\", realm=\"${c.realm}\", nonce=\"${c.nonce}\", uri=\"${uri}\", response=\"${response}\""
+    if c.named { out = "${out}, algorithm=${if c.sha256 { "SHA-256" } else { "MD5" }}" }
+    if c.opaque is .Some(opaque) { out = "${out}, opaque=\"${opaque}\"" }
+    if c.auth { out = "${out}, qop=auth, nc=${nc}, cnonce=\"${cnonce}\"" }
+    out
+}

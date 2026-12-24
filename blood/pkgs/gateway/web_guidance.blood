@@ -71,7 +71,8 @@ priv fn guide_words(g: GuideWork, key: str) -> str {
         if row.key != key { continue }
         let text = freemix.catalog.catalog_mark(freemix.catalog.catalog_html_escape(row.en), freemix.catalog.catalog_html_escape(row.es))
         if !key.starts_with("why.") { return text }
-        return "${freemix.catalog.catalog_mark("Not available:", "No disponible:")} ${text}${if row.en.ends_with(".") { "" } else { "." }}"
+        let off = tr(false, "Not available:", "No disponible:")
+        return "${off} ${text}${if row.en.ends_with(".") { "" } else { "." }}"
     }
     ""
 }

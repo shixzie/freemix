@@ -450,7 +450,7 @@ priv fn clock_link_basis(s: ClockLink, command: freemix.protocol.ClockDeskComman
     let .Some(picture) = s.picture else { return .None }
     let clock = clock_page_named(command)
     let seen: Option<u32> = match command {
-        .Create { .. } | .RefreshZones { .. } => .None,
+        .Create { .. } | .RefreshZones { .. } | .Timecode { .. } => .None,
         .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint),
     }
     let now: Option<u32> = .None

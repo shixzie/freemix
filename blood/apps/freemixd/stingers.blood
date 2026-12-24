@@ -11,6 +11,10 @@ pub struct StingerBuffer {
     pub samples: u64 = 0
     pub padded: u64 = 0
     pub bytes: u64 = 0
+    /// Bytes set aside for decoder passes of a clip that is not kept whole.
+    pub rolling: u64 = 0
+    /// Frames on which a take had to hold an earlier picture because the decoder was behind.
+    pub late: u64 = 0
     pub fault: Option<str> = .None
 }
 
@@ -24,6 +28,15 @@ priv struct StingerLoad {
     rate: freemix.types.FrameRate
     frames: Vec<freemix.types.RawVideo> = []
     samples: Vec<f32> = []
+    frame_bytes: u64 = 0
+    /// How the clip was opened, for its later passes.
+    spec: Option<freemix.live_source.SourceSpec> = .None
+    /// Pictures in memory of a clip that is not kept whole, else 0. See stinger_roll.blood.
+    head: u64 = 0
+    passes: Vec<StingerPass> = []
+    runs: Vec<StingerRun> = []
+    retry_frame: u64 = 0
+    lost: Option<freemix.live_source.SourceError> = .None
 }
 
 priv struct StingerPool {
@@ -33,6 +46,7 @@ priv struct StingerPool {
     aliases: Vec<AliasBinding> = []
     bytes: u64 = 0
     generation: u64 = 0
+    roll: StingerRoll = StingerRoll {}
 }
 
 priv fn frame_authority(core: freemix.control.ControlCore, live: MediaState) -> std.sync.Mutex<freemix.control.ControlCore> {
@@ -122,14 +136,10 @@ priv fn close_clip_reader(mut clip: StingerLoad) needs { freemix.live_source.Sou
 
 priv fn retire_clip(mut pool: StingerPool, mut cache: freemix.live_video.Cache, index: u64)
     needs { freemix.live_source.Sources } {
-    let .Some(clip) = pool.loads.try_remove(index) else { return }
-    close_clip_reader(mut clip)
-    cache.drop_stinger(clip.input)
-    for i in 0..pool.tracks.len() {
-        if pool.tracks[i].input == clip.input { let _ = pool.tracks.try_remove(i); break }
-    }
-    pool.bytes -= clip.report.bytes
-    let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
+    if index >= pool.loads.len() { return }
+    close_clip_reader(mut pool.loads[index])
+    empty_clip(mut pool, mut cache, index)
+    let _ = pool.loads.try_remove(index)
 }
 
 priv fn close_stingers(mut pool: StingerPool, mut cache: freemix.live_video.Cache) needs { freemix.live_source.Sources } {
@@ -150,7 +160,7 @@ priv fn retry_stinger(mut pool: StingerPool, named: u64) {
     }
 }
 
-priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], clip: StingerLoad)
+priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], mut clip: StingerLoad)
     -> u64 needs { freemix.live_source.Sources, std.sys.Fs } fails { freemix.live_source.SourceError } {
     let input = clip.input
     let .Some(i) = show.input_index(input) else { fail freemix.live_source.SourceError.NotFound }
@@ -170,7 +180,9 @@ priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], clip: Stinge
         }
         spec.require_video = true
         spec.buffer_frames = 4
-        return freemix.live_source.Sources.open(spec)?
+        let handle = freemix.live_source.Sources.open(spec)?
+        clip.spec = .Some(move spec)
+        return handle
     }
     fail freemix.live_source.SourceError.NotFound
 }
@@ -207,7 +219,7 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
     for clip in mut live.stingers.loads {
         if clip.report.state != "queued" { continue }
         if (live.inactive_inputs.any { item => item.input == clip.input.value && item.state == "preparing" }) { continue }
-        match (try open_stinger(show, live.feeds, clip)) {
+        match (try open_stinger(show, live.feeds, mut clip)) {
             .Ok(id) => {
                 clip.reader = .Some(id)
                 clip.report.state = "loading"
@@ -224,8 +236,8 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
 /// Read at most four ready blocks per turn. A complete immutable clip lets
 /// simultaneous takes re-cue to any ordinal without a seek on the deadline.
 /// Reserve the retained RGBA and PCM together with the live decoder queues.
-priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, id: u64) -> bool
-    needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, rolling: u64, id: u64) -> bool
+    needs { freemix.live_source.Sources, StingerPasses } fails { freemix.live_source.SourceError } {
     for _ in 0..4 {
         let next = (clip.report.frames + 1) * 48_000 * clip.rate.den / clip.rate.num
         let samples = next - clip.report.samples
@@ -245,17 +257,20 @@ priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, id: u64) -> bool
         if sound.len() != samples * 2 || !freemix.live_audio.valid_stinger_samples(sound) {
             fail freemix.live_source.SourceError.UnsupportedMedia
         }
-        let charge = frame.data.len() + sound.len() * 4
+        clip.frame_bytes = frame.data.len()
+        // With a worker to bring them again, later pictures of a long clip are only counted.
+        let kept = clip.frames.len() < stinger_head_places(clip.frame_bytes, clip.rate) || !StingerPasses.working()
+        let charge = sound.len() * 4 + if kept { frame.data.len() } else { 0 }
         if clip.report.frames >= 3600 || bytes + charge > freemix.live_video.STINGER_PICTURE_LIMIT {
             fail freemix.live_source.SourceError.Capacity
         }
-        freemix.live_source.Sources.reserve_stinger_bytes(bytes + charge)?
+        freemix.live_source.Sources.reserve_stinger_bytes(bytes + rolling + charge)?
         bytes += charge
         clip.report.bytes += charge
         clip.report.frames += 1
         clip.report.samples = next
         clip.report.padded += block.padded
-        clip.frames.push(move frame)
+        if kept { clip.frames.push(move frame) }
         for v in sound { clip.samples.push(v) }
     }
     false
@@ -271,10 +286,10 @@ priv fn current_movie(feeds: [Feed], clip: StingerLoad) -> bool needs { std.sys.
 }
 
 priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache, feeds: [Feed])
-    needs { freemix.live_source.Sources, std.sys.Fs } {
+    needs { freemix.live_source.Sources, StingerPasses, std.sys.Fs } {
     for clip in mut pool.loads {
         let .Some(id) = clip.reader else { continue }
-        let result = try load_blocks(mut clip, mut pool.bytes, id)
+        let result = try load_blocks(mut clip, mut pool.bytes, pool.roll.bytes, id)
         if result is .Ok(false) { return }
         close_clip_reader(mut clip)
         if result is .Ok(true) && !current_movie(feeds, clip) { result = .Err(.NotFound) }
@@ -282,16 +297,21 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
         if result is .Ok(true) {
             let frames: Vec<freemix.types.RawVideo> = []
             std.mem.swap(mut frames, mut clip.frames)
-            if video.install_stinger(clip.input, move frames) {
+            let head = frames.len()
+            let paged = clip.report.frames > head
+            let installed = if paged { video.install_stinger_paged(clip.input, move frames, clip.report.frames) }
+                else { video.install_stinger(clip.input, move frames) }
+            if installed {
                 let samples: Vec<f32> = []
                 std.mem.swap(mut samples, mut clip.samples)
                 pool.tracks.push(freemix.live_audio.StingerSound { input: clip.input, samples: move samples })
-                clip.report.state = "ready"
+                // A long clip is ready once its first pass is parked behind the pictures in memory.
+                if paged { clip.head = head } else { clip.report.state = "ready" }
                 return
             }
         }
         pool.bytes -= clip.report.bytes
-        let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
+        let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes + pool.roll.bytes)
         clip.frames = []
         clip.samples = []
         clip.report = StingerBuffer { input: clip.input.value, generation: clip.report.generation,

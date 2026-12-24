@@ -3,6 +3,7 @@ Package {
     src: "."
     entry: "freemix_dsp_host_main.main"
     deps: [
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.audio", caps: [.Fs] }
         Dep { name: "freemix.plugins" }
         Dep { name: "freemix.plugin_api" }

@@ -40,10 +40,16 @@ pub struct AudioStatus {
 
 pub struct MediaState {
     video: freemix.live_video.Cache
+    /// When the first outputs were served.
+    hls_since: Option<u64> = .None
     output_caches: Vec<OutputCache> = []
     walls: Vec<WallCache> = []
     clock: Option<str> = .None
     levels: freemix.live_video.MultiviewAudio = freemix.live_video.MultiviewAudio {}
+    /// The web control room's picture. Titles are kept in one size per cache.
+    room: RoomCells = RoomCells {}
+    room_big: freemix.live_video.Cache = freemix.live_video.Cache.new()
+    room_small: freemix.live_video.Cache = freemix.live_video.Cache.new()
     program: Option<MonitorFrame>
     preview: Option<MonitorFrame>
     audio: Option<freemix.live_audio.LiveAudio>
@@ -82,6 +88,7 @@ pub struct MediaState {
     publishers_started: bool = false
     browser: BrowserDesk = BrowserDesk {}
     delays: LiveDelayDesk = LiveDelayDesk {}
+    timecode: TimecodeDesk = TimecodeDesk {}
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None
     ptz_granted: bool = false
     destinations: Vec<Destination> = []
@@ -196,6 +203,7 @@ priv fn render_audio(
         },
         error => fail error,
     }
+    timecode_stamp(live.timecode, mut mixer)
     let status = live.meters
     status.frames = report.frames
     status.samples_processed = status.samples_processed.saturating_add(report.frames)
@@ -263,18 +271,21 @@ priv fn monitor_image(bus: freemix.live_video.Bus) -> http.Response needs { Daem
 
 /// Browser sessions redispatch only the two monitor images through this
 /// bearer boundary. Studio accesses them and the meters directly.
-priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.api.TokenAuthenticator } {
+priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.api.TokenAuthenticator, RoomPictures, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        for path in ["/api/monitor/program", "/api/monitor/preview", "/api/audio/meters", "/api/media/status"] {
+        for path in ["/api/monitor/program", "/api/monitor/preview", "/api/audio/meters", "/api/media/status", ROOM_PATH, INTERCOM_PATH] {
             b.add(.Get, path, b.len().to_u32())?
         }
+        b.add(.Get, ROOM_DESK_PATH, b.len().to_u32())?
+        b.add(.Post, ROOM_DESK_PATH, b.len().to_u32())?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
+        if path == ROOM_DESK_PATH { return room_desk_answer(mut req) }
         if path != "/api/monitor/program" && path != "/api/monitor/preview" && path != "/api/audio/meters" &&
-            path != "/api/media/status" {
+            path != "/api/media/status" && path != ROOM_PATH && path != INTERCOM_PATH {
             return http.App.handle(mut req)
         }
         if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
@@ -283,6 +294,8 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
         let response = match path {
             "/api/monitor/program" => monitor_image(.Program),
             "/api/monitor/preview" => monitor_image(.Preview),
+            _ if path == INTERCOM_PATH => intercom_page(std.bytes.to_str(req.query()) ?? ""),
+            _ if path == ROOM_PATH => room_image(std.bytes.to_str(req.query()) ?? ""),
             "/api/media/status" => {
                 let status = DaemonMaintenance.media_status()
                 // Headphones are a private listener even for a web mixer.

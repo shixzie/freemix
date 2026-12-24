@@ -42,7 +42,7 @@ test "session args map to help version and usage errors" {
     let version_args: Vec<str> = ["-V".clone()]
     let version = run_session_bytes(version_args.view_of(), empty)
     assert version.stop is .Version && version.exit_code == EXIT_OK && version.clean_shutdown
-    assert std.bytes.to_str(version.output.view_of())? == "freemix-plugin-host ${PLUGIN_HOST_VERSION}\n"
+    assert std.bytes.to_str(version.output.view_of())? == plugin_host_version()
 
     let missing: Vec<str> = Vec.new()
     let refused = run_session_bytes(missing.view_of(), empty)

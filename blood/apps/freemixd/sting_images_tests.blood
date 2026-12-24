@@ -14,7 +14,7 @@ priv fn install_clip(mut video: freemix.live_video.Cache, d: StingDelivery) -> b
 /// Everything the daemon does for clips between ticks. The answer is the number of slices.
 priv fn settle_sting(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache, timed: TimedImages,
     show: freemix.engine.ShowState, mut reds: Vec<u8>) -> u64
-    needs { TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
+    needs { Vetting, TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
     for n in 0..200u64 {
         reconcile_sting_images(mut images, mut pool, mut video, timed, show)
         let .Some(clip) = next_sting_slice(mut images) else { return n }
@@ -29,7 +29,7 @@ priv fn settle_sting(mut images: StingImages, mut pool: StingerPool, mut video: 
 }
 
 test "image stinger: clips start at frame zero and leave the input on air where it is" {
-    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+    provide { Vetting.Off, std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
         put_timed("f_1.png", 10, 0)?
         put_timed("f_2.png", 20, 0)?
         put_timed("f_4.png", 40, 0)?
@@ -69,7 +69,7 @@ test "image stinger: clips start at frame zero and leave the input on air where 
 }
 
 test "image stinger: new settings, a reopened row and an emptied slot each withdraw the clip at once" {
-    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+    provide { Vetting.Off, std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
         put_timed("f_1.png", 10, 0)?
         put_timed("f_2.png", 20, 0)?
         let p = timed_project([timed_sequence(.Loop)])?
@@ -104,7 +104,7 @@ test "image stinger: new settings, a reopened row and an emptied slot each withd
 }
 
 test "image stinger: a withdrawn slice keeps its bytes until it returns and reaches no newer clip" {
-    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+    provide { Vetting.Off, std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
         put_timed("f_1.png", 10, 0)?
         put_timed("f_2.png", 20, 0)?
         let p = timed_project([timed_sequence(.Loop)])?
@@ -138,7 +138,7 @@ test "image stinger: a withdrawn slice keeps its bytes until it returns and reac
 }
 
 test "image stinger: a clip beyond the shared pool or with a lost file fails until asked for again" {
-    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+    provide { Vetting.Off, std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
         put_timed("f_1.png", 10, 0)?
         put_timed("f_2.png", 20, 0)?
         let p = timed_project([timed_sequence(.Loop)])?
@@ -178,7 +178,7 @@ test "image stinger: a clip beyond the shared pool or with a lost file fails unt
 /// One daemon turn at a time through the shared queue, with the worker in line. The answer is
 /// whether everything settled.
 priv fn turn_sting(mut clips: StingImages, mut stingers: StingerPool, mut images: TimedImages, mut video: freemix.live_video.Cache,
-    show: freemix.engine.ShowState) -> bool needs { TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
+    show: freemix.engine.ShowState) -> bool needs { Vetting, TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
     for _ in 0..300 {
         reconcile_sting_images(mut clips, mut stingers, mut video, images, show)
         // A successor waits for the withdrawn clip, so it starts one turn later.
@@ -198,7 +198,7 @@ priv fn turn_sting(mut clips: StingImages, mut stingers: StingerPool, mut images
 }
 
 test "image stinger: clips and inputs on air share the queue, and a take draws the clip from its start" {
-    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+    provide { Vetting.Off, std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
         put_timed("f_1.png", 10, 0)?
         put_timed("f_2.png", 20, 0)?
         put_timed("f_4.png", 40, 0)?

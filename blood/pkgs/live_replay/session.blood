@@ -111,7 +111,7 @@ pub fn ReplaySession.recording_pending(s: ReplaySession) -> bool { s.failed || s
 
 priv fn busy(core: freemix.control.ControlCore, id: str, reason: str) -> freemix.server.ReplaySubmission {
     .Answer(.Rejected {
-        id: id.clone(), code: "unavailable", message: reason.clone(), fields: [],
+        id: id.clone(), code: "unavailable", message: reason.clone(), fields: [freemix.protocol.FieldIssue.new("replay", "replay_busy", reason)],
         current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable),
     })
 }
@@ -121,7 +121,7 @@ priv fn enqueue_action(w: ReplayWiring, cmd: freemix.protocol.CommandMessage) ->
     match cmd.payload {
         .Replay { operation } => submit_replay(w, operation)?,
         .Reel { operation } => submit_reel(w, operation)?,
-        _ => fail LiveReplayError.Refused { detail: "not a replay command" },
+        _ => fail LiveReplayError.Refused { code: "invalid_value", detail: "not a replay command" },
     }
 }
 
@@ -156,7 +156,7 @@ pub fn ReplaySession.execute(mut s: ReplaySession, mut core: freemix.control.Con
             s.pending.push(PendingAction { ticket, caller, permit })
             .Pending
         },
-        .Err(e) => .Answer(freemix.control.finish_replay_action(mut core, permit, .Some(replay_error_text(e)), now_ms)),
+        .Err(e) => .Answer(freemix.control.finish_replay_action(mut core, permit, .Some(replay_error_text(e)), now_ms, replay_error_code(e))),
     }
 }
 
@@ -175,7 +175,7 @@ pub fn ReplaySession.completed(mut s: ReplaySession, mut core: freemix.control.C
             },
             .Done(_) => freemix.control.finish_replay_action(mut core, p.permit, .None, now_ms),
             .Unknown | .Failed(.Unsaved { .. }) => freemix.control.uncertain_replay_action(core, p.permit),
-            .Failed(e) => freemix.control.finish_replay_action(mut core, p.permit, .Some(replay_error_text(e)), now_ms),
+            .Failed(e) => freemix.control.finish_replay_action(mut core, p.permit, .Some(replay_error_text(e)), now_ms, replay_error_code(e)),
         }
         replies.push(freemix.server.ReplayReply { caller: p.caller, result })
     }
@@ -184,14 +184,16 @@ pub fn ReplaySession.completed(mut s: ReplaySession, mut core: freemix.control.C
 
 /// Correlated responses and unsolicited reports share one sequence across
 /// the lifetime of the server. All paths are redacted by the wire adapter.
-pub fn ReplaySession.message(mut s: ReplaySession, show: freemix.engine.ShowState, request: Option<str>, reels: bool)
+pub fn ReplaySession.message(mut s: ReplaySession, show: freemix.engine.ShowState, request: Option<str>, reels: bool,
+    page: Option<freemix.server.ReplayAsk> = .None)
     -> freemix.protocol.ServerMessage needs { ReplayDesk } {
     s.wiring.settings = freemix.control.public_replay_settings(show.replay_settings)
     s.wiring.decks = deck_ids(show)
     s.sequence = s.sequence.saturating_add(1)
-    if reels {
-        return .ReelStatus(reel_status(s.wiring, s.server, s.sequence, request))
-    }
+    if page is .Some(.Reels(p)) { return .ReelStatus(reel_status(s.wiring, s.server, s.sequence, request, .Some(p))) }
+    if reels { return .ReelStatus(reel_status(s.wiring, s.server, s.sequence, request)) }
     let storage = storage_status(ReplayDesk.health(), s.minimum)
-    .ReplayStatus(replay_status(s.wiring, s.server, s.sequence, request, storage))
+    let events: Option<freemix.protocol.ReplayPage> = .None
+    if page is .Some(.Events(p)) { events = .Some(p.clone()) }
+    .ReplayStatus(replay_status(s.wiring, s.server, s.sequence, request, storage, events))
 }

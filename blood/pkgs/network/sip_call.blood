@@ -1,0 +1,193 @@
+/// One call that somebody else makes to us: the answering side of SIP over UDP (RFC 3261 §13, §15,
+/// §17.2), without registration, proxies of our own, TLS or SRTP. Whoever is on the path can listen.
+///
+///   Ringing --accept--> Answered --ACK--> Talking --BYE from either side--> Over
+///      `--refuse, CANCEL------------------------------------------------------^
+///
+/// Pure: every function returns the datagrams to send to where the caller's came from.
+namespace freemix.network
+
+priv const SIP_T1_MS: u64 = 500
+priv const SIP_T2_MS: u64 = 4_000
+priv const SIP_GIVE_UP_MS: u64 = 32_000
+/// A caller's equipment gives up on a call that only rings, unless reminded.
+priv const SIP_RING_EVERY_MS: u64 = 20_000
+
+@derive(Copy, Eq, Show)
+pub enum SipState { Ringing, Answered, Talking, Leaving, Over }
+
+pub struct SipCall {
+    priv invite: SipMessage
+    priv host: str
+    priv tag: str
+    priv offer: PhoneOffer
+    priv sdp: str
+    priv media_host: str
+    priv media_port: u16
+    priv state: SipState
+    /// The last answer to the INVITE, for its repetitions.
+    priv last: Vec<u8>
+    priv bye: Vec<u8> = []
+    priv again_ms: u64
+    priv wait_ms: u64 = SIP_T1_MS
+    priv until_ms: u64 = 0
+}
+
+priv fn sip_bytes(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    raw.to_vec()
+}
+
+/// An answer to `m`. `source` is where it came from (RFC 3581), `tag` marks our side of the call.
+pub fn sip_answer(m: SipMessage, status: u64, reason: str, source: str, tag: str, more: Vec<(str, str)>, body: str) -> Vec<u8> {
+    let out = "SIP/2.0 ${status} ${reason}\r\n"
+    let first = true
+    for (name, value) in m.headers {
+        if name == "via" {
+            let via = value.clone()
+            if first && (try std.text.rfind(source, ":")) is .Ok(cut) {
+                let host = source[..cut].clone()
+                if host.starts_with("[") { host = host[1..host.len() - 1].clone() }
+                let kept = ""
+                let asked = false
+                for p in via.split(";") {
+                    if std.text.trim(p) == "rport" { asked = true } else { kept = if kept.is_empty() { p.clone() } else { "${kept};${p}" } }
+                }
+                via = if asked { "${kept};rport=${source[cut + 1..]};received=${host}" } else { "${kept};received=${host}" }
+            }
+            first = false
+            out = "${out}Via: ${via}\r\n"
+        }
+        // A list in one line is passed back as it came; only its first entry is marked above.
+        if name == "record-route" { out = "${out}Record-Route: ${value}\r\n" }
+    }
+    let to = m.header("to") ?? ""
+    if !tag.is_empty() && sip_param(to, "tag") is .None { to = "${to};tag=${tag}" }
+    out = "${out}From: ${m.header("from") ?? ""}\r\nTo: ${to}\r\nCall-ID: ${m.header("call-id") ?? ""}\r\nCSeq: ${m.header("cseq") ?? ""}\r\n"
+    for (name, value) in more { out = "${out}${name}: ${value}\r\n" }
+    if !body.is_empty() { out = "${out}Content-Type: application/sdp\r\n" }
+    sip_bytes("${out}Content-Length: ${body.len()}\r\n\r\n${body}")
+}
+
+/// Takes an INVITE. `host` is our `IP:PORT` for SIP, `media_host` and `media_port` where sound goes.
+pub fn SipCall.new(invite: SipMessage, host: str, media_host: str, media_port: u16, tag: str, session: u64, now_ms: u64) -> SipCall fails { SipError } {
+    if invite.method != "INVITE" || invite.header("contact") is .None { fail SipError.Malformed }
+    // An INVITE without an offer asks for ours, which old exchanges do.
+    if invite.body.is_empty() { fail SipError.Unsupported }
+    let offer = PhoneOffer.parse(invite.body)?
+    let sdp = offer.answer(media_host, media_port, session)
+    SipCall { invite: invite.clone(), host: host.clone(), tag: tag.clone(), offer, sdp, media_host: media_host.clone(), media_port, state: .Ringing, last: [], again_ms: now_ms }
+}
+
+pub fn SipCall.state(c: SipCall) -> SipState { c.state }
+pub fn SipCall.offer(c: SipCall) -> PhoneOffer { c.offer.clone() }
+
+/// Whether a message belongs to this call.
+pub fn SipCall.owns(c: SipCall, m: SipMessage) -> bool {
+    m.header("call-id") == c.invite.header("call-id")
+        && sip_param(m.header(if m.status > 0 { "to" } else { "from" }) ?? "", "tag") == sip_param(c.invite.header("from") ?? "", "tag")
+}
+
+priv fn sip_contact(c: SipCall) -> Vec<(str, str)> { [("Contact", "<sip:studio@${c.host}>"), ("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS")] }
+
+pub fn SipCall.accept(mut c: SipCall, now_ms: u64, source: str) -> Vec<Vec<u8>> {
+    if c.state != .Ringing { return [] }
+    c.state = .Answered
+    c.last = sip_answer(c.invite, 200, "OK", source, c.tag, sip_contact(c), c.sdp)
+    c.wait_ms = SIP_T1_MS
+    c.again_ms = now_ms + SIP_T1_MS
+    c.until_ms = now_ms + SIP_GIVE_UP_MS
+    [c.last.clone()]
+}
+
+priv fn sip_bye(mut c: SipCall, now_ms: u64) -> Vec<Vec<u8>> {
+    // The roles turn round: what was `To` is now `From`.
+    let routes = ""
+    for r in c.invite.every("record-route") { routes = "${routes}Route: ${r}\r\n" }
+    let target = sip_address(c.invite.header("contact") ?? "")
+    c.bye = sip_bytes("BYE ${target} SIP/2.0\r\nVia: SIP/2.0/UDP ${c.host};branch=z9hG4bK${c.tag}bye;rport\r\nMax-Forwards: 70\r\n${routes}From: ${c.invite.header("to") ?? ""};tag=${c.tag}\r\nTo: ${c.invite.header("from") ?? ""}\r\nCall-ID: ${c.invite.header("call-id") ?? ""}\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n")
+    c.state = .Leaving
+    c.wait_ms = SIP_T1_MS
+    c.again_ms = now_ms + SIP_T1_MS
+    c.until_ms = now_ms + SIP_GIVE_UP_MS
+    [c.bye.clone()]
+}
+
+/// Ends the call from our side: refused while it rings, BYE afterwards.
+pub fn SipCall.hang_up(mut c: SipCall, now_ms: u64, source: str) -> Vec<Vec<u8>> {
+    match c.state {
+        .Ringing => {
+            c.last = sip_answer(c.invite, 480, "Temporarily Unavailable", source, c.tag, [], "")
+            c.state = .Leaving
+            // Kept for repetitions of the INVITE until the ACK.
+            c.again_ms = now_ms + SIP_T1_MS
+            c.until_ms = now_ms + 5_000
+            [c.last.clone()]
+        }
+        .Answered | .Talking => sip_bye(mut c, now_ms),
+        .Leaving | .Over => [],
+    }
+}
+
+pub fn SipCall.receive(mut c: SipCall, now_ms: u64, source: str, m: SipMessage) -> Vec<Vec<u8>> {
+    if m.status > 0 {
+        if c.state == .Leaving && m.status >= 200 && (m.header("cseq") ?? "").ends_with(" BYE") { c.state = .Over }
+        return []
+    }
+    match m.method {
+        "INVITE" => {
+            if m.header("cseq") == c.invite.header("cseq") { return if c.last.is_empty() { [] } else { [c.last.clone()] } }
+            if c.state != .Talking { return [sip_answer(m, 491, "Request Pending", source, c.tag, [], "")] }
+            // The caller changes something: another address, or on hold and back.
+            if !m.body.is_empty() {
+                let next = PhoneOffer.parse(m.body) catch { _ => return [sip_answer(m, 488, "Not Acceptable Here", source, c.tag, [], "")] }
+                if next.codec != c.offer.codec { return [sip_answer(m, 488, "Not Acceptable Here", source, c.tag, [], "")] }
+                c.sdp = next.answer(c.media_host, c.media_port, now_ms)
+                c.offer = next
+            }
+            // Its ACK changes nothing, so it is not waited for.
+            [sip_answer(m, 200, "OK", source, c.tag, sip_contact(c), c.sdp)]
+        }
+        "ACK" => {
+            if c.state == .Answered { c.state = .Talking }
+            else if c.state == .Leaving && c.bye.is_empty() { c.state = .Over }
+            []
+        }
+        "CANCEL" => {
+            let out: Vec<Vec<u8>> = [sip_answer(m, 200, "OK", source, c.tag, [], "")]
+            if c.state == .Ringing {
+                c.last = sip_answer(c.invite, 487, "Request Terminated", source, c.tag, [], "")
+                c.state = .Leaving
+                c.again_ms = now_ms + SIP_T1_MS
+                c.until_ms = now_ms + 5_000
+                out.push(c.last.clone())
+            }
+            out
+        }
+        "BYE" => {
+            c.state = .Over
+            [sip_answer(m, 200, "OK", source, c.tag, [], "")]
+        }
+        "OPTIONS" => [sip_answer(m, 200, "OK", source, c.tag, sip_contact(c), "")],
+        _ => [sip_answer(m, 501, "Not Implemented", source, c.tag, [], "")],
+    }
+}
+
+/// What has to be sent again, and the first ringing.
+pub fn SipCall.tick(mut c: SipCall, now_ms: u64, source: str) -> Vec<Vec<u8>> {
+    if now_ms < c.again_ms || c.state == .Talking || c.state == .Over { return [] }
+    if c.state == .Ringing {
+        c.again_ms = now_ms + SIP_RING_EVERY_MS
+        c.last = sip_answer(c.invite, 180, "Ringing", source, c.tag, sip_contact(c), "")
+        return [c.last.clone()]
+    }
+    if now_ms >= c.until_ms {
+        // An answered call that nobody confirms is ended properly.
+        if c.state == .Answered { return sip_bye(mut c, now_ms) }
+        c.state = .Over
+        return []
+    }
+    c.wait_ms = std.num.min(c.wait_ms * 2, SIP_T2_MS)
+    c.again_ms = now_ms + c.wait_ms
+    if c.state == .Leaving && !c.bye.is_empty() { [c.bye.clone()] } else { [c.last.clone()] }
+}

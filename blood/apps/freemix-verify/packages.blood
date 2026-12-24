@@ -7,10 +7,10 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
     if name.starts_with("freemix-") || name == "freemixd" { return .App }
     if !name.starts_with("freemix.") { fail Invalid { detail: "invalid package ${name}" } }
     match name[8..name.len()] {
-        "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" | "catalog" | "wasm" | "clock" | "color" => .Foundation
-        "audio" | "video" | "scheduler" | "frame" | "playback" | "compositor" => .Media
+        "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" | "catalog" | "install" | "wasm" | "clock" | "color" => .Foundation
+        "audio" | "video" | "scheduler" | "frame" | "playback" | "compositor" | "timecode_ltc" => .Media
         "gpu" | "metal" => .Gpu
-        "io" | "network" | "codec" | "devices" | "process" | "discovery" | "routing" | "live_source" => .Io
+        "io" | "network" | "sip" | "codec" | "devices" | "process" | "discovery" | "routing" | "live_source" => .Io
         "animation" | "automation" | "data" | "guest" | "plugins" | "preset" | "ptz" | "record" | "replay" | "script" | "social" | "switcher" | "telestrator" | "titles" | "virtualset" => .Feature
         "sim" => .Sim
         "client" => .Client
@@ -26,7 +26,7 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
 priv fn allowed(from: Tier, to: Tier, target: str) -> bool {
     if to is .App || to is .Tool { return false }
     match from {
-        .Tool => target == "freemix.catalog" || target == "freemix.catalog_files"
+        .Tool => target == "freemix.install" || target == "freemix.catalog" || target == "freemix.catalog_files"
         .App => true
         .Foundation => to is .Foundation
         .Media => to is .Foundation || to is .Media
@@ -157,7 +157,7 @@ priv fn dependencies(packages: Map<str, Vec<Edge>>) fails { Invalid } {
             let surface = (name == "freemix.studio_admin" && target == "freemix.transport") ||
                 (name == "freemix.desktop" && target == "freemix.api") ||
                 // The gateway is the HTTP face that serves the web pages; a probe drives an app's own code.
-                (name == "freemix.gateway" && target == "freemix.webui") ||
+                (name == "freemix.gateway" && (target == "freemix.webui" || target == "freemix.ui")) ||
                 (name == "freemix-rejoin-probe" && target == "freemix-studio")
             if !edge.testing && (name == "freemix.types" || (name == "freemix.caps" && target != "freemix.types") ||
                 (!surface && !allowed(from, to, target))) {

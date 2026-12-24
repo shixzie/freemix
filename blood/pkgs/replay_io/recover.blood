@@ -105,20 +105,37 @@ priv fn scan_file(path: str, camera: u64, segment: u64) -> Scan needs { std.sys.
     }
 }
 
-priv fn load_state(c: ReplayStoreConfig) -> freemix.replay.ReplayState needs { std.sys.Fs } fails { ReplayIoError } {
+/// The state, and the library's file that goes with it, which is a new one for a document from before
+/// there was one. Until the next save that document stays as it is and still counts.
+priv fn load_state(c: ReplayStoreConfig) -> (freemix.replay.ReplayState, freemix.replay.LibraryLog) needs { std.sys.Fs } fails { ReplayIoError } {
     let path = state_path(c)
     let exists = match (try std.sys.Fs.exists(path)) {
         .Ok(x) => x,
         .Err(e) => fail io_error("find state", e),
     }
-    let state = if exists {
-        try { freemix.replay.load_replay_state(path)? } catch {
+    let (state, mark) = if exists {
+        try { freemix.replay.load_replay_document(path)? } catch {
             std.sys.IoError { kind, .. } => fail ReplayIoError.Io { operation: "load state", path, kind }
             std.json.Bad { at, expected, .. } => fail ReplayIoError.State { detail: "${path}: byte ${at}: expected ${expected}" }
             _ => fail ReplayIoError.State { detail: "${path}: not a valid replay state" }
         }
     } else {
-        freemix.replay.ReplayState.new(freemix.replay.RollingSegmentCatalog.new(0, 0))
+        (freemix.replay.ReplayState.new(freemix.replay.RollingSegmentCatalog.new(0, 0)), Option<freemix.replay.LibraryMark>.None)
+    }
+    let log = if mark is .Some(m) {
+        let file = freemix.replay.library_path(c.dir, m.generation)
+        let read = try {
+            let l = freemix.replay.LibraryLog.open(c.dir, m, mut state)?
+            freemix.replay.ReplayState.validate(state)?
+            l
+        } catch {
+            std.sys.IoError { kind, .. } => fail ReplayIoError.Io { operation: "load library", path: file, kind }
+            freemix.replay.ReplayError.LibraryDamaged { at } => fail ReplayIoError.State { detail: "${file}: damaged at byte ${at}" }
+            _ => fail ReplayIoError.State { detail: "${file}: not a valid replay library" }
+        }
+        move read
+    } else {
+        match (try freemix.replay.LibraryLog.create(c.dir, 1, state)) { .Ok(l) => l, .Err(e) => fail io_error("create library", e) }
     }
     state.catalog.cache_duration_ns = c.max_age_ns.to_i64()
     state.catalog.max_cache_bytes = c.max_bytes
@@ -130,7 +147,7 @@ priv fn load_state(c: ReplayStoreConfig) -> freemix.replay.ReplayState needs { s
         }
         for camera in c.cameras { freemix.replay.RollingSegmentCatalog.assign_camera(mut state.catalog, camera, ROOT_ID)? }
     } catch { error => fail ReplayIoError.Replay { error } }
-    state
+    (move state, move log)
 }
 
 /// The timeline tracks every camera with media, also ones that are no longer configured, so their
@@ -201,6 +218,14 @@ pub fn lock_replay_dir(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Repla
     fd
 }
 
+/// Removes library files that the document does not name, which a process left that died between two saves.
+priv fn drop_old_libraries(dir: str, generation: u64) needs { std.sys.Fs } {
+    let .Ok(files) = (try std.sys.Fs.list(dir)) else { return }
+    for f in files {
+        if freemix.replay.library_generation(f.name) is .Some(g) && g != generation { let _ = try std.sys.Fs.remove("${dir}/${f.name}") }
+    }
+}
+
 /// Opens or creates a store and brings it back to what is really on disk: files cut short by a
 /// crash are repaired, media finished after the last save is taken back, events and highlights
 /// protect their media again, and unfinished exports are queued from their first frame.
@@ -211,13 +236,14 @@ pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.
     check_replay_config(config)?
     let dir = media_dir(config)
     if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { fail io_error("create directory", e) }
-    let state = load_state(config)?
+    let (state, library) = load_state(config)?
     let listed = match (try std.sys.Fs.list(dir)) {
         .Ok(l) => l,
         .Err(e) => fail io_error("list media", e),
     }
     let next: u64 = 1
     for segment in state.catalog.segments { next = std.num.max<u64>(next, segment.id.value + 1) }
+    for r in state.recordings { next = std.num.max<u64>(next, r.segment.value + 1) }
     let found: Vec<Media> = []
     let repaired: Vec<str> = []
     let unreadable: Vec<str> = []
@@ -258,7 +284,7 @@ pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.
     let timeline = timeline_for(config, found)
     let store = ReplayStore {
         config: config.clone(), state: move state, timeline: move timeline, media: [], next_segment: next, undeleted: [],
-        stored: 0, lost: 0, evicted: 0, unsynced: 0
+        stored: 0, lost: 0, evicted: 0, unsynced: 0, library: move library
     }
     let observed: Vec<freemix.replay.ObservedFile> = []
     let frames: u64 = 0
@@ -274,15 +300,15 @@ pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.
     }
     let missing = find_recordings(mut store, mut observed)
     let recovery = freemix.replay.ReplayState.recover(mut store.state, observed)
-    if (try freemix.replay.ReplayState.observe_recordings(store.state, mut store.timeline)) is .Err(error) {
-        fail ReplayIoError.Replay { error }
-    }
+    store.describe_recordings()
     for m in store.media {
         // Sources number their frames from the start again.
         let _ = try store.interrupt(freemix.replay.CameraId { value: m.head.camera }, "restart")
     }
     let _ = make_room(mut store, 0)?
     store.save()?
+    store.tidy_library(1000)?
+    drop_old_libraries(config.dir, store.library.generation)
     MountedReplay {
         store: move store
         report: ReplayMountReport {

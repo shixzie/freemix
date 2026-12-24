@@ -44,7 +44,9 @@ pub service OmtPeers {
     fn picture(input: u64) -> Option<freemix.types.RawVideo>
     fn sound(input: u64) -> Option<freemix.types.RawAudio>
     fn tally(input: u64, preview: bool, program: bool)
-    /// Closes one input's connection for the rest of the launch.
+    /// Connects one more input while the show runs. False when it cannot.
+    fn admit(_grant: OmtInputGrant) -> bool { false }
+    /// Closes one input's connection until it is admitted again.
     fn revoke(input: u64)
     /// Whether any receiver wants pictures, then sound.
     fn wanted(output: u64) -> (bool, bool)

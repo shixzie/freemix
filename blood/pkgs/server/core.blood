@@ -38,6 +38,8 @@ pub struct ServerCore {
     pub last_current_revision: u64,
     /// Sessions that reached the talkback host and were not yet taken off it.
     pub talk_sessions: Vec<u64> = [],
+    /// Answers to desk changes that carried a retry key.
+    pub desk_receipts: Vec<DeskReceipt> = [],
 }
 
 pub fn ServerCore.new(config: ServerConfig) -> ServerCore fails { ConfigError } {
@@ -778,7 +780,7 @@ pub fn fail_handshake(
     }
     let desired = clamp_role(request.desired_role, core.sessions[index].max_role)
     let structured = match error {
-        .Unavailable { detail } => freemix.protocol.StructuredError.new("unavailable", detail, true),
+        .Unavailable { detail } | .OutcomeUnknown { detail } => freemix.protocol.StructuredError.new("unavailable", detail, true),
         .Internal { detail } => freemix.protocol.StructuredError.new("internal", detail, false),
         .SessionInvalid { reason } => freemix.protocol.StructuredError.new("session_invalid", reason, false),
     }

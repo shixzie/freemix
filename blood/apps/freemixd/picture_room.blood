@@ -1,0 +1,255 @@
+namespace freemixd_main
+
+// The linear renderer spreads its rows over the task pool, and its workers may
+// touch pixels only. The show's own services cannot promise that: behind
+// `MediaDriver` stand the display list and the windows, whose foreign calls
+// belong to one thread, and Blood judges a worker by everything the layer that
+// forks it can reach. A fork from inside the driver is refused, whatever it does.
+//
+// So those pictures are drawn in a room of their own, by a worker that `main`
+// forks where only the compositor, the pool and this desk are at hand. The show
+// hands over its raster cache and its frames, waits, and has them back with the
+// picture. Nothing large is copied; both sides never hold them at once.
+
+/// What to draw.
+pub enum PictureAsk {
+    Mixes
+    Output { id: freemix.types.OutputId, width: u64, height: u64 }
+    Bus { bus: freemix.live_video.Bus, width: u64, height: u64 }
+    Wall { wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio }
+    Light { route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool }
+}
+
+pub enum PictureAnswer {
+    Mixes
+    Picture(freemix.types.RawVideo)
+    Refused(freemix.live_video.VideoError)
+    Wall(freemix.live_video.MultiviewPicture)
+    WallRefused(freemix.live_video.MultiviewRenderError)
+}
+
+pub struct PictureJob {
+    cache: freemix.live_video.Cache
+    frames: Vec<freemix.render.SourceFrame>
+    show: freemix.engine.ShowState
+    project: freemix.model.Project
+    ask: PictureAsk
+    /// None until drawn, or when nobody was there to draw it.
+    answer: Option<PictureAnswer> = .None
+}
+
+pub enum PictureReturn {
+    Drawn(PictureJob)
+    Drawing
+    /// The room closed while it drew, which `main` never does.
+    Gone
+}
+
+pub shareable service PictureRoom default PictureRoom.Off {
+    /// Somebody is in the room and it is not closed.
+    fn open() -> bool
+    /// None once somebody draws it; the job itself if nobody will.
+    fn ask(move job: PictureJob) -> Option<PictureJob>
+    /// The job that was asked for, waiting this long at most.
+    fn answer(wait_ns: u64) -> PictureReturn
+    /// Blocks. None once closed.
+    fn next() -> Option<PictureJob>
+    fn finish(move job: PictureJob)
+    fn close()
+}
+
+pub layer PictureRoom.Off: PictureRoom {
+    fn open() -> bool { false }
+    fn ask(move job: PictureJob) -> Option<PictureJob> { .Some(move job) }
+    fn answer(_wait_ns: u64) -> PictureReturn { .Gone }
+    fn next() -> Option<PictureJob> { .None }
+    fn finish(move _job: PictureJob) {}
+    fn close() {}
+}
+
+priv fn picture_channel() -> std.sync.Channel<PictureJob> { std.sync.Channel.new<PictureJob>(1) }
+priv fn release_pictures(move ch: std.sync.Channel<PictureJob>) { std.sync.Channel.release(move ch) }
+
+pub layer PictureRoom.Live: PictureRoom {
+    let staffed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let busy: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let jobs: std.sync.Channel<PictureJob> = picture_channel()
+    let answers: std.sync.Channel<PictureJob> = picture_channel()
+    defer release_pictures(move jobs)
+    defer release_pictures(move answers)
+
+    fn open() -> bool { staffed.load(std.sync.Ordering.Acquire) }
+    fn ask(move job: PictureJob) -> Option<PictureJob> {
+        // One picture at a time. A second caller draws its own.
+        let (_, mine) = busy.compare_exchange(false, true, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if !mine { return .Some(move job) }
+        match jobs.try_send(move job) {
+            .Ok(_) => return .None
+            .Err(.Full { item } | .Closed { item }) => {
+                busy.store(false, std.sync.Ordering.Release)
+                .Some(move item)
+            }
+        }
+    }
+    fn answer(wait_ns: u64) -> PictureReturn {
+        let closed = std.sync.Channel.is_closed(answers)
+        let got = answers.recv_timeout(wait_ns).ok()
+        if got.is_none() && !closed { return .Drawing }
+        busy.store(false, std.sync.Ordering.Release)
+        if got.take() is .Some(job) { .Drawn(move job) } else { .Gone }
+    }
+    fn next() -> Option<PictureJob> {
+        staffed.store(true, std.sync.Ordering.Release)
+        (try jobs.recv()).ok()
+    }
+    fn finish(move job: PictureJob) { let _ = answers.try_send(move job) }
+    fn close() {
+        staffed.store(false, std.sync.Ordering.Release)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(answers)
+    }
+}
+
+/// What the show's thread does while it waits for a picture.
+pub service PictureSpare default PictureSpare.Off {
+    /// A short turn that never blocks.
+    fn turn()
+}
+
+pub layer PictureSpare.Off: PictureSpare { fn turn() {} }
+
+/// Moves clips in and pictures out. A 10-bit show passes hundreds of
+/// megabytes a second through pipes; done after the drawing, that alone can
+/// take a third of a tick.
+pub layer PictureSpare.Pipes: PictureSpare needs { freemix.live_source.Sources, freemix.live_sink.Sinks } {
+    fn turn() {
+        freemix.live_source.Sources.poll(0)
+        let _ = try freemix.live_sink.Sinks.pump(0)
+    }
+}
+
+/// Between two turns, so that a finished picture is seen at once.
+priv const SPARE_WAIT_NS: u64 = 100_000
+
+/// Draws until the room is closed. This is all it and its workers can reach.
+priv fn picture_room() needs { PictureRoom, freemix.metal.MetalCompositor, std.tasks.Tasks } {
+    provide { freemix.live_video.Bands.Pooled } {
+        while PictureRoom.next() is .Some(job) { PictureRoom.finish(draw_in_room(move job)) }
+    }
+}
+
+priv fn draw_in_room(move job: PictureJob) -> PictureJob needs { freemix.metal.MetalCompositor, freemix.live_video.Bands } {
+    let dims = job.project.settings.video.dims
+    let ask = std.mem.replace(mut job.ask, .Mixes)
+    let answer: PictureAnswer = match ask {
+        .Mixes => {
+            freemix.live_video.advance_mixes_banded(mut job.cache, job.show, job.project, job.frames)
+            .Mixes
+        }
+        .Wall { wall, clock, audio } => match (try freemix.live_video.render_multiview_banded(mut job.cache, job.show, job.project, job.frames,
+            wall.slot, wall.view, dims.width, dims.height, clock, .Some(audio))) {
+            .Ok(picture) => .Wall(move picture)
+            .Err(error) => .WallRefused(move error)
+        }
+        .Output { id, width, height } => drawn(try freemix.live_video.render_output_banded(mut job.cache, job.show, job.project, job.frames, id, width, height))
+        .Bus { bus, width, height } => drawn(try freemix.live_video.render_banded(mut job.cache, job.show, job.project, job.frames, bus, width, height))
+        .Light { route, options, only } => drawn(try draw_light(mut job.cache, job.show, job.project, job.frames, route, options, only))
+    }
+    job.answer = .Some(move answer)
+    move job
+}
+
+priv fn drawn(move result: Result<freemix.types.RawVideo, freemix.live_video.VideoError>) -> PictureAnswer {
+    match result { .Ok(picture) => .Picture(move picture), .Err(error) => .Refused(move error) }
+}
+
+priv fn draw_light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+    -> freemix.types.RawVideo needs { freemix.live_video.Bands } fails { freemix.live_video.VideoError } {
+    let dims = project.settings.video.dims
+    if !only { return freemix.live_video.render_deep_on(mut cache, show, project, frames, route, dims.width, dims.height, options)? }
+    match route {
+        .Bus(bus) => freemix.live_video.render_float_on(mut cache, show, project, frames, bus, dims.width, dims.height, options)?
+        .Output(id) => freemix.live_video.render_output_float_on(mut cache, show, project, frames, id, dims.width, dims.height, options)?
+    }
+}
+
+/// Something in this show is spread over the pool: the linear renderer's rows,
+/// or in an 8-bit show the pixels of a grade.
+priv fn worth_the_room(cache: freemix.live_video.Cache, show: freemix.engine.ShowState) -> bool {
+    let g = show.grading
+    cache.linear.enabled || g.program.is_some() || !g.inputs.is_empty() || !g.layers.is_empty()
+}
+
+/// The answer from the room. None in an 8-bit show without a grade, which has
+/// nothing to spread, and before the room opens: the caller then draws by itself.
+priv fn ask_room(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    mut frames: Vec<freemix.render.SourceFrame>, move ask: PictureAsk) -> Option<PictureAnswer> needs { PictureRoom, PictureSpare } {
+    if !worth_the_room(cache, show) || !PictureRoom.open() { return .None }
+    let job = PictureJob { cache: std.mem.replace(mut cache, freemix.live_video.Cache.new()), frames: std.mem.replace(mut frames, []),
+        show: show.clone(), project: project.clone(), ask: move ask }
+    let refused = PictureRoom.ask(move job)
+    let back = if refused.take() is .Some(same) { move same } else {
+        loop {
+            match PictureRoom.answer(SPARE_WAIT_NS) {
+                .Drawn(done) => break move done
+                .Drawing => PictureSpare.turn()
+                .Gone => return .None
+            }
+        }
+    }
+    std.mem.swap(mut cache, mut back.cache)
+    std.mem.swap(mut frames, mut back.frames)
+    back.answer.take()
+}
+
+/// Pictures of a linear or graded show come from the room, all others from `Local`.
+pub layer PictureRenderer.Room: PictureRenderer needs { freemix.metal.MetalCompositor, PictureRoom, PictureSpare } {
+    fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
+        project: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>) {
+        if ask_room(mut cache, show, project, mut frames, .Mixes).is_none() {
+            freemix.live_video.advance_mixes_local(mut cache, show, project, frames)
+        }
+    }
+    fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, id: freemix.types.OutputId, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        match ask_room(mut cache, show, project, mut frames, .Output { id, width, height }) {
+            .Some(.Picture(picture)) => move picture
+            .Some(.Refused(error)) => fail error
+            _ => freemix.live_video.render_output_local(mut cache, show, project, frames, id, width, height)?
+        }
+    }
+    fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, bus: freemix.live_video.Bus, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        match ask_room(mut cache, show, project, mut frames, .Bus { bus, width, height }) {
+            .Some(.Picture(picture)) => move picture
+            .Some(.Refused(error)) => fail error
+            _ => freemix.live_video.render_local(mut cache, show, project, frames, bus, width, height)?
+        }
+    }
+    fn gpu_composites() -> u64 { freemix.metal.MetalCompositor.stats().composites }
+    fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
+        match ask_room(mut cache, show, project, mut frames, .Wall { wall, clock: clock.clone(), audio: audio.clone() }) {
+            .Some(.Wall(picture)) => move picture
+            .Some(.WallRefused(error)) => fail error
+            _ => {
+                let dims = project.settings.video.dims
+                freemix.live_video.render_multiview_local(mut cache, show, project, frames, wall.slot, wall.view,
+                    dims.width, dims.height, clock, .Some(audio.clone()))?
+            }
+        }
+    }
+    fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        match ask_room(mut cache, show, project, mut frames, .Light { route, options, only }) {
+            .Some(.Picture(picture)) => move picture
+            .Some(.Refused(error)) => fail error
+            _ => provide { freemix.live_video.Bands.Inline } { draw_light(mut cache, show, project, frames, route, options, only)? }
+        }
+    }
+}

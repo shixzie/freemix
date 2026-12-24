@@ -125,6 +125,7 @@ priv fn clock_page_command_text(command: freemix.protocol.ClockDeskCommand) -> f
         .Create { definition } => freemix.ui.guide_text("Add ${definition.name}", "Añadir ${definition.name}"),
         .Replace { definition, .. } => freemix.ui.guide_text("Save ${definition.name}", "Guardar ${definition.name}"),
         .RefreshZones { zones } => freemix.ui.guide_text("Update ${zones.len()} time zones", "Actualizar ${zones.len()} zonas horarias"),
+        .Timecode { .. } => freemix.ui.guide_text("Change the timecode source", "Cambiar la fuente de código de tiempo"),
         .Remove { clock, .. } => freemix.ui.guide_text("Remove clock ${clock}", "Quitar el reloj ${clock}"),
         .Operate { clock, operation, .. } => {
             let what = match operation {

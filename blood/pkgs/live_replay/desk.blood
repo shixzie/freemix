@@ -1,7 +1,7 @@
 namespace freemix.live_replay
 
 /// The reactor's side. No operation touches the disk or waits for the worker; each holds a lock
-/// only to move a buffer or copy a small report. `library` copies up to every event.
+/// only to move a buffer or copy a small report, also of a large library.
 pub shareable service ReplayDesk default ReplayDesk.Off {
     fn offer(move frame: ReplayInput) -> ReplayOffer
     /// Queues an action and returns a ticket for `answer`.
@@ -14,7 +14,10 @@ pub shareable service ReplayDesk default ReplayDesk.Off {
     /// this does not copy the recovery report or any catalog entries.
     fn playout() -> ReplayPlayout
     fn health() -> ReplayHealth
+    /// The newest part of the library, as much as one status lists, with how much there is.
     fn library() -> ReplayLibrary
+    /// Any other part of it.
+    fn page(ask: LibraryAsk) -> ReplayLibrary
     /// Refuses new work and lets the worker drain, save and return. Safe to call twice.
     fn shutdown()
 }
@@ -32,6 +35,7 @@ pub layer ReplayDesk.Off: ReplayDesk {
         }
     }
     fn library() -> ReplayLibrary { ReplayLibrary {} }
+    fn page(ask: LibraryAsk) -> ReplayLibrary { ReplayLibrary {} }
     fn shutdown() {}
 }
 
@@ -58,7 +62,7 @@ pub shareable service ReplayFeed {
     fn restarted(camera: freemix.replay.CameraId)
     fn fault(detail: str)
     fn publish(move view: ReplayView)
-    fn publish_library(move library: ReplayLibrary)
+    fn publish_library(move news: LibraryNews)
     fn present(state: DeckState, move a: Option<ReplayOutput>, move b: Option<ReplayOutput>)
     fn clear(deck: freemix.replay.ReplayChannelId)
     /// Drops queued frames, answers queued actions `NotRunning` and accepts nothing more.
@@ -117,7 +121,7 @@ priv struct Outputs {
 
 priv struct Reports {
     view: ReplayView
-    library: ReplayLibrary
+    library: LibraryIndex
 }
 
 /// Half a second of interleaved stereo.
@@ -260,7 +264,9 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
         }
     }
 
-    fn library() -> ReplayLibrary { reports.with { r => r.library.clone() } }
+    fn library() -> ReplayLibrary { reports.with { r => newest_part(r.library, r.view) } }
+
+    fn page(ask: LibraryAsk) -> ReplayLibrary { reports.with { r => library_part(r.library, ask) } }
 
     fn shutdown() {
         inbox.with { mut b => { b.open = false } }
@@ -331,7 +337,7 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
 
     fn publish(move view: ReplayView) { reports.with { mut r => { r.view = move view } } }
 
-    fn publish_library(move library: ReplayLibrary) { reports.with { mut r => { r.library = move library } } }
+    fn publish_library(move news: LibraryNews) { reports.with { mut r => follow(mut r.library, move news) } }
 
     fn present(state: DeckState, move a: Option<ReplayOutput>, move b: Option<ReplayOutput>) {
         outputs.with { mut o =>
@@ -385,7 +391,7 @@ priv fn empty_inbox(c: LiveReplayConfig) -> std.sync.Mutex<Inbox> {
 }
 
 priv fn empty_reports() -> std.sync.Mutex<Reports> {
-    std.sync.Mutex.new(Reports { view: ReplayView {}, library: ReplayLibrary {} })
+    std.sync.Mutex.new(Reports { view: ReplayView {}, library: new_index() })
 }
 
 priv fn new_wake() -> std.sync.Channel<u64> { std.sync.Channel.new<u64>(1) }

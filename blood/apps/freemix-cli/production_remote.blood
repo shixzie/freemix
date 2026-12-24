@@ -206,7 +206,7 @@ priv fn clock_read(fd: std.os.Fd, mut w: RemoteWire, until: u64, check: bool = f
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     while remote_now() < until {
         let first = clock_ask(fd, mut w, 0, until, check)?
-        let out = ProductionClocks { revision: first.current_revision, frame: first.frame, clocks: first.clocks.clone(), zone_changes: first.zone_changes.clone() }
+        let out = ProductionClocks { revision: first.current_revision, frame: first.frame, clocks: first.clocks.clone(), zone_changes: first.zone_changes.clone(), timecode: first.timecode.clone() }
         let next = first.next_offset()
         let whole = true
         while whole && next is .Some(offset) {
@@ -226,7 +226,7 @@ priv fn clock_session(
     if action is .List | .Zones {
         let clocks = clock_read(fd, mut w, until, action is .Zones)?
         if call.json { return "${std.json.encode(clocks)}\n" }
-        return "revision=${clocks.revision}\n${desk_lines(freemix.routing.production_clocks_text(clocks.clocks))}${freemix.routing.clock_zone_changes_text(clocks.zone_changes)}"
+        return "revision=${clocks.revision}\n${desk_lines(freemix.routing.production_clocks_text(clocks.clocks))}${freemix.routing.clock_timecode_text(clocks.timecode)}${freemix.routing.clock_zone_changes_text(clocks.zone_changes)}"
     }
     let (command, expected): (freemix.protocol.ClockDeskCommand, u64) = if production.repeat is .Some(earlier) {
         (production_repeat_clock(action, earlier.bind ?? 0)?, earlier.revision)
@@ -240,14 +240,14 @@ priv fn clock_session(
     let clock = match command {
         .Operate { clock, .. } | .Remove { clock, .. } => clock,
         .Create { definition } | .Replace { definition, .. } => definition.clock,
-        .RefreshZones { .. } => 0,
+        .RefreshZones { .. } | .Timecode { .. } => 0,
     }
     let receipt = ProductionReceipt { command: command.token(), revision: accepted }
     let state = ""
     if (try clock_read(fd, mut w, remote_now() + DESK_READBACK_MS)) is .Ok(now) {
         receipt.read_revision = .Some(now.revision)
         for row in now.clocks { if row.definition.clock == clock { receipt.clock = .Some(row.clone()) } }
-        state = if clock == 0 { "${desk_lines(freemix.routing.production_clocks_text(now.clocks))}${freemix.routing.clock_zone_changes_text(now.zone_changes)}" }
+        state = if clock == 0 { "${desk_lines(freemix.routing.production_clocks_text(now.clocks))}${freemix.routing.clock_timecode_text(now.timecode)}${freemix.routing.clock_zone_changes_text(now.zone_changes)}" }
             else if receipt.clock is .Some(row) { desk_lines(freemix.routing.production_clocks_text([row.clone()])) } else { "There is no clock ${clock}\n" }
     }
     production_receipt_out(receipt, state, call.json)

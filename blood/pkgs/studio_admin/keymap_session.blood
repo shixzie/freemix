@@ -1,0 +1,248 @@
+namespace freemix.studio_admin
+
+// Keys of this console (RC-004) on the way to the show. Each is looked up when
+// its turn comes, so `3` and then Space cuts to the third input even if both
+// were pressed before the first answer. The daemon checks every command as it
+// does any other.
+
+/// More would only be a cat on the keyboard.
+priv const KEYMAP_WAITING: u64 = 16
+/// A key that had to wait longer does nothing: the show has moved on.
+priv const KEYMAP_PATIENCE_MS: u64 = 1_500
+/// How long a level that was sent counts before the mixer confirms it.
+priv const KEYMAP_LEVEL_MS: u64 = 700
+
+/// What a key asks for, with what the window knows and the session does not.
+@derive(Eq, Show)
+pub struct KeymapAsk {
+    pub action: freemix.automation.KeymapAction
+    pub selected: Option<u64> = .None
+    pub pointed: Option<u64> = .None
+}
+
+priv struct KeymapSent { level: freemix.automation.KeymapDeskLevel, until: u64 }
+
+priv struct KeymapDesk {
+    waiting: Vec<(KeymapAsk, u64)> = []
+    /// The cut or fade that follows once this input is on Preview.
+    follow: Option<(freemix.automation.KeymapOrder, u64, u64)> = .None
+    levels: Vec<KeymapSent> = []
+}
+
+priv fn keymap_busy(k: KeymapDesk) -> bool { !k.waiting.is_empty() || k.follow.is_some() }
+
+priv fn keymap_reset(mut s: OutputSession) { s.keys = KeymapDesk {} }
+
+priv fn keymap_levels(s: OutputSession, now_ms: u64) -> Option<Vec<freemix.automation.KeymapDeskLevel>> {
+    if !s.editors.mixer.ready() { return .None }
+    let .Some(desk) = s.editors.mixer.desk() else { return .None }
+    let out = keymap_desk_levels(desk)
+    // What was just sent goes before what the mixer said before it.
+    for sent in s.keys.levels {
+        if now_ms >= sent.until { continue }
+        for i in 0..out.len() { if out[i].fader == sent.level.fader { out[i] = sent.level } }
+    }
+    .Some(out)
+}
+
+/// Every fader of the mixer, as a key sees it.
+pub fn keymap_desk_levels(desk: freemix.protocol.MixerDeskView) -> Vec<freemix.automation.KeymapDeskLevel> {
+    let out: Vec<freemix.automation.KeymapDeskLevel> = []
+    if desk.master is .Some(m) { out.push(freemix.automation.KeymapDeskLevel { fader: .Master, millidb: m.gain_millidb, muted: m.muted }) }
+    for row in desk.strips {
+        out.push(freemix.automation.KeymapDeskLevel { fader: .Strip(freemix.ui.input_from_wire(row.input)), millidb: row.gain_millidb, muted: row.muted })
+    }
+    for row in desk.buses { out.push(freemix.automation.KeymapDeskLevel { fader: .Bus(freemix.types.BusId { value: row.bus.value }), millidb: row.gain_millidb, muted: row.muted }) }
+    for row in desk.auxiliary { out.push(freemix.automation.KeymapDeskLevel { fader: .Aux(row.aux), millidb: row.gain_millidb, muted: row.muted }) }
+    out
+}
+
+/// The show as a key sees it.
+pub fn OutputSession.keymap_show(s: OutputSession, selected: Option<u64>, pointed: Option<u64>, now_ms: u64) -> freemix.automation.KeymapShow {
+    let m = s.model
+    let overlays: Vec<(u8, u64)> = []
+    for row in m.overlay_panel.channels {
+        if row.desired.active && row.desired.source is .Some(id) { overlays.push((row.desired.channel.number, id.value)) }
+    }
+    freemix.automation.KeymapShow {
+        inputs: m.inputs.map { row => (row.input.value, row.name.clone()) }, program: m.program.value, preview: m.preview.value, selected, pointed,
+        overlays, black: m.desired_fade_to_black.target_active, levels: keymap_levels(s, now_ms),
+    }
+}
+
+priv fn keymap_warn(mut s: OutputSession, action: freemix.automation.KeymapAction, why: str) {
+    s.refused_changes = s.refused_changes.saturating_add(1)
+    let text = "${freemix.automation.keymap_action_text(action)}: not sent, ${why}"
+    say(mut s, .Warn, text)
+}
+
+/// Takes a key. False: it cannot even wait, and the note says why.
+priv fn ask_keymap(mut s: OutputSession, ask: KeymapAsk, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    if s.phase != .Live {
+        keymap_warn(mut s, ask.action, "the show is refreshing; try again")
+        return false
+    }
+    // Notches of a wheel add up while an answer is out.
+    if ask.action is .Level { level: .Step(more), fader } && !s.keys.waiting.is_empty() {
+        let last = s.keys.waiting.len() - 1
+        let (old, at) = s.keys.waiting[last].clone()
+        if old.action is .Level { level: .Step(step), fader: same } && same == fader && old.selected == ask.selected && old.pointed == ask.pointed {
+            let most = freemix.automation.KEYMAP_MAX_STEP_MILLIDB.to_i32()
+            let sum = std.num.max(-most, std.num.min(most, step + more))
+            if sum == 0 { let _ = s.keys.waiting.try_remove(last) }
+            else { s.keys.waiting[last] = (KeymapAsk { action: .Level { level: .Step(sum), fader: fader.clone() }, selected: ask.selected, pointed: ask.pointed }, at) }
+            return true
+        }
+    }
+    if s.keys.waiting.len() >= KEYMAP_WAITING {
+        keymap_warn(mut s, ask.action, "too many keys wait already")
+        return false
+    }
+    s.keys.waiting.push((ask.clone(), now_ms))
+    drive_keymap(mut s, now_ms)
+    true
+}
+
+/// Sends what is due. At most one command is out at a time.
+priv fn drive_keymap(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live { return keymap_reset(mut s) }
+    s.keys.levels.retain { row => now_ms < row.until }
+    if s.keys.follow.clone() is .Some((order, input, until)) {
+        // A refused Preview has said why. Nothing may follow it.
+        if s.resync || now_ms >= until {
+            if !s.resync { say(mut s, .Warn, "Take: not sent, Preview did not change in time") }
+            s.keys.follow = .None
+            return
+        }
+        if !s.settled() || s.queued.is_some() { return }
+        s.keys.follow = .None
+        if s.model.preview.value != input {
+            s.refused_changes = s.refused_changes.saturating_add(1)
+            return say(mut s, .Warn, "Take: not sent, somebody else changed Preview")
+        }
+        let _ = s.act(.Live { order, guarded: true }, now_ms)
+        return
+    }
+    while !s.keys.waiting.is_empty() {
+        let (ask, at) = s.keys.waiting[0].clone()
+        if now_ms >= at.saturating_add(KEYMAP_PATIENCE_MS) {
+            let _ = s.keys.waiting.try_remove(0)
+            keymap_warn(mut s, ask.action, "it had to wait too long")
+            continue
+        }
+        // A level does not depend on the revision, only on the line being free.
+        let level = ask.action is .Level { .. } | .Mute(_)
+        if s.queued.is_some() || (if level { s.sent.is_some() } else { !s.settled() }) { return }
+        let _ = s.keys.waiting.try_remove(0)
+        let show = s.keymap_show(ask.selected, ask.pointed, now_ms)
+        match freemix.automation.keymap_order(ask.action, show) {
+            .Err(why) => keymap_warn(mut s, ask.action, why.message())
+            .Ok(order) => if send_order(mut s, order, ask, show, now_ms) { return }
+        }
+    }
+}
+
+// Whether a command went out.
+priv fn send_order(mut s: OutputSession, order: freemix.automation.KeymapOrder, ask: KeymapAsk, show: freemix.automation.KeymapShow, now_ms: u64) -> bool
+    needs { freemix.client.ClientTransport } {
+    match order {
+        .Take(input) | .Fade { input, .. } => {
+            let then: freemix.automation.KeymapOrder = if order is .Fade { frames, .. } { .Auto(frames) } else { .Cut }
+            if s.model.preview.value == input { return s.act(.Live { order: then, guarded: true }, now_ms) }
+            // Both rights are needed, or the first half would be left standing.
+            if editor_gate(s, .Transition) is .Some(why) {
+                keymap_warn(mut s, ask.action, why)
+                return false
+            }
+            if !s.act(.Live { order: .Preview(input), guarded: false }, now_ms) { return false }
+            s.keys.follow = .Some((then, input, now_ms.saturating_add(KEYMAP_PATIENCE_MS)))
+            true
+        }
+        .Shortcut(shortcut) => {
+            let selected: Option<freemix.protocol.WireInputId> = if ask.selected is .Some(value) { .Some(freemix.protocol.WireInputId { value }) } else { .None }
+            s.act(.Shortcut { operation: .Invoke { shortcut, selected }, revision: s.model.revision }, now_ms)
+        }
+        .Level { fader, millidb } => {
+            let sent = s.act(.Mixer { operation: keymap_mixer_gain(fader, millidb), revision: 0, token: 0 }, now_ms)
+            if sent { keymap_remember(mut s, show, fader, .Some(millidb), .None, now_ms) }
+            sent
+        }
+        .Mute { fader, on } => {
+            let sent = s.act(.Mixer { operation: keymap_mixer_mute(fader, on), revision: 0, token: 0 }, now_ms)
+            if sent { keymap_remember(mut s, show, fader, .None, .Some(on), now_ms) }
+            sent
+        }
+        _ => s.act(.Live { order, guarded: false }, now_ms)
+    }
+}
+
+priv fn keymap_remember(mut s: OutputSession, show: freemix.automation.KeymapShow, fader: freemix.automation.SurfaceFader, millidb: Option<i32>, muted: Option<bool>, now_ms: u64) {
+    let .Some(levels) = show.levels else { return }
+    for row in levels {
+        if row.fader != fader { continue }
+        s.keys.levels.retain { old => old.level.fader != fader }
+        s.keys.levels.push(KeymapSent { until: now_ms.saturating_add(KEYMAP_LEVEL_MS),
+            level: freemix.automation.KeymapDeskLevel { fader, millidb: millidb ?? row.millidb, muted: muted ?? row.muted } })
+        return
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+priv fn live_label(order: freemix.automation.KeymapOrder) -> str {
+    match order {
+        .Preview(id) => "Preview input ${id}"
+        .Cut => "Cut"
+        .Auto(_) => "Fade"
+        .Black { on, .. } => if on { "Fade to black" } else { "Back from black" }
+        .Overlay { channel, .. } => "Overlay ${channel}"
+        .OverlayOff(channel) => "Overlay ${channel} off"
+        .Media { does, input } => "${match does { .Play => "Play", .Pause => "Pause", .Restart => "Restart" }} input ${input}"
+        .Replay(_) => "Replay"
+        _ => "Key"
+    }
+}
+
+/// What Studio's own reducer sends for an order.
+priv fn live_message(order: freemix.automation.KeymapOrder) -> Option<freemix.ui.StudioMsg> {
+    match order {
+        .Preview(value) => .Some(.SelectPreview(freemix.ui.input_from_wire(freemix.protocol.WireInputId { value })))
+        .Cut => .Some(.Cut)
+        .Auto(frames) => .Some(.Fade(frames))
+        .Black { on, frames } => .Some(.SetFadeToBlack { active: on, duration_frames: frames })
+        .Overlay { channel, input } => .Some(.OverlayTake { channel, source: freemix.ui.input_from_wire(freemix.protocol.WireInputId { value: input }) })
+        .OverlayOff(channel) => .Some(.OverlayOff { channel })
+        _ => .None
+    }
+}
+
+/// The reducer has no message for these.
+priv fn live_command(s: OutputSession, order: freemix.automation.KeymapOrder) -> Result<freemix.protocol.CommandPayload, str> {
+    if editor_gate(s, .Transition) is .Some(why) { return .Err(why) }
+    match order {
+        .Media { does, input } => .Ok(.Media { input: freemix.protocol.WireInputId { value: input }, operation: match does { .Play => .Play, .Pause => .Pause, .Restart => .Restart } })
+        .Replay(.MarkIn) => .Ok(.Replay { operation: .MarkIn })
+        .Replay(.MarkOut) => .Ok(.Replay { operation: .MarkOut })
+        .Replay(.Create) => .Ok(.Replay { operation: .CaptureMarks { name: .None } })
+        .Replay(.Last(seconds)) => .Ok(.Replay { operation: .CaptureLast { seconds } })
+        _ => .Err("it is unavailable")
+    }
+}
+
+priv fn keymap_mixer_gain(fader: freemix.automation.SurfaceFader, gain_millidb: i32) -> freemix.protocol.MixerCommand {
+    match fader {
+        .Strip(id) => .Strip { input: freemix.ui.wire_input(id), change: .Gain { gain_millidb } }
+        .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id.value }, change: .Gain { gain_millidb } }
+        .Master => .Master { change: .Gain { gain_millidb } }
+        .Aux(aux) => .Aux { aux, change: .Gain { gain_millidb } }
+    }
+}
+
+priv fn keymap_mixer_mute(fader: freemix.automation.SurfaceFader, muted: bool) -> freemix.protocol.MixerCommand {
+    match fader {
+        .Strip(id) => .Strip { input: freemix.ui.wire_input(id), change: .Mute { muted } }
+        .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id.value }, change: .Mute { muted } }
+        .Master => .Master { change: .Mute { muted } }
+        .Aux(aux) => .Aux { aux, change: .Mute { muted } }
+    }
+}

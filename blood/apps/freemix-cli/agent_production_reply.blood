@@ -215,7 +215,8 @@ priv struct AgentClock {
 
 @derive(std.Json)
 priv struct AgentClockPage { frame: str, offset: u64, total: u64, next_offset: Option<u64>, clocks: Vec<AgentClock>
-    @std.Json(omit_empty: true) zone_changes: Vec<freemix.protocol.ClockZoneChange> = [] }
+    @std.Json(omit_empty: true) zone_changes: Vec<freemix.protocol.ClockZoneChange> = []
+    @std.Json(omit_empty: true) timecode: Option<freemix.protocol.ClockDeskTimecodeStatus> = .None }
 
 priv fn agent_clock_row(row: freemix.protocol.ClockDeskRow) -> AgentClock {
     let d = row.definition
@@ -269,7 +270,7 @@ priv fn agent_clock_row(row: freemix.protocol.ClockDeskRow) -> AgentClock {
 
 priv fn agent_clock_reply(args: std.json.Value, msg: freemix.protocol.ClockDeskResponse) -> AgentReply fails { AgentError } {
     if msg.offset != agent_page_start(args, "offset", freemix.protocol.MAX_CLOCK_DESK_CLOCKS)? { fail agent_wrong_reply() }
-    let out = AgentClockPage { frame: "${msg.frame}", offset: msg.offset, total: msg.total, next_offset: msg.next_offset(), clocks: [], zone_changes: msg.zone_changes.clone() }
+    let out = AgentClockPage { frame: "${msg.frame}", offset: msg.offset, total: msg.total, next_offset: msg.next_offset(), clocks: [], zone_changes: msg.zone_changes.clone(), timecode: msg.timecode.clone() }
     for row in msg.clocks { out.clocks.push(agent_clock_row(row)) }
     AgentReply { revision: msg.current_revision, data: agent_value(out)? }
 }

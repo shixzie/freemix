@@ -37,14 +37,15 @@ priv struct CueClockStep {
     now_ms: u64
 }
 
-priv fn cue_step_key(step: CueClockStep) -> str { "cue-clock-${step.revision}-${step.frame}-${step.list}" }
+priv fn cue_step_key(step: CueClockStep) -> str { automation_key(.Cue(step.list), "${step.revision}-${step.frame}") }
 
 priv fn cue_step_plan(step: CueClockStep) -> ControlCommandPlan {
     ControlCommandPlan { commands: [.CueControl { list: step.list, operation: .Advance, frame: step.frame }] }
 }
 
 priv fn cue_step_submission(step: CueClockStep, origin: Origin) -> Submission {
-    Submission { id: cue_step_key(step), idempotency_key: cue_step_key(step), expected_revision: .Some(step.revision), origin: origin.clone() }
+    Submission { id: cue_step_key(step), idempotency_key: cue_step_key(step), expected_revision: .Some(step.revision), origin: origin.clone(),
+        actor: .Some(.Automation(.Cue(step.list))) }
 }
 
 /// A wait further off than the longest delay is from another show clock.

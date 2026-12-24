@@ -32,8 +32,9 @@ pub struct DirectGate {
     /// Holes no longer than DIRECT_MAX_GAP_MS that the file keeps as they were.
     pub gaps: u64 = 0
     pub broken: Option<DirectBreak> = .None
-    /// Picture time from the first fragment's begin to the last one's end.
-    first_tick: Option<u64> = .None
+    /// Decode time of the first picture.
+    zero_ns: Option<u64> = .None
+    /// From the first picture to the end of the last fragment's.
     pub length_ns: u64 = 0
 }
 
@@ -79,9 +80,20 @@ priv fn direct_step(mut g: DirectGate) -> Option<Vec<u8>> fails { DirectBreak } 
     .Some(unit.bytes.clone())
 }
 
+priv fn lane_ns(ticks: u64, scale: u64) -> u64 { (ticks / scale).saturating_mul(1_000_000_000).saturating_add(ticks % scale * 1_000_000_000 / scale) }
+
 priv fn direct_times(mut g: DirectGate, part: Fmp4ParsedFragment) fails { DirectBreak } {
     let pictured = false
     let gaps = 0u64
+    if g.zero_ns is .None {
+        for run in part.tracks {
+            for lane in g.lanes {
+                if !lane.picture || lane.track != run.track_id || run.sample_count == 0 { continue }
+                let at = lane_ns(run.base_decode_time, lane.scale)
+                g.zero_ns = .Some(std.num.min<u64>(g.zero_ns ?? at, at))
+            }
+        }
+    }
     for run in part.tracks {
         for lane in mut g.lanes {
             if lane.track != run.track_id { continue }
@@ -103,10 +115,7 @@ priv fn direct_times(mut g: DirectGate, part: Fmp4ParsedFragment) fails { Direct
             }
             lane.due = .Some(run.base_decode_time + length)
             if lane.picture {
-                let first = g.first_tick ?? run.base_decode_time
-                g.first_tick = .Some(first)
-                let ticks = (run.base_decode_time + length).saturating_sub(first)
-                g.length_ns = ticks / lane.scale * 1_000_000_000 + ticks % lane.scale * 1_000_000_000 / lane.scale
+                g.length_ns = lane_ns(run.base_decode_time + length, lane.scale).saturating_sub(g.zero_ns ?? 0)
             }
         }
     }

@@ -57,7 +57,8 @@ priv fn rt_status(id: Option<str>) -> freemix.protocol.ReplayStatusMessage {
         server: rt_server(), sequence: 88, request_id: id.clone(), feed: .Recorded, settings, root: "/private/clips"
         live_frame: .Some(18_446_744_073_709_551_615), mark_in: .Some(0), mark_out: .None, recorded: []
         // Out of order, as after an import.
-        events: [rt_event(9), rt_event(4), rt_event(6)]
+        events: [rt_event(4), rt_event(6), rt_event(9)]
+        library: .Some(freemix.protocol.ReplayLibraryPart { events: 5_000, bins: 40, reels: 1 })
         lists: [freemix.protocol.ReplayListStatus { id: 5, name: "Half time", entries }]
         players: [a, rt_player(8)], storage: .None
     }
@@ -78,6 +79,7 @@ priv fn rt_reels(id: Option<str>, error: Option<str> = .None) -> freemix.protoco
         exports: [freemix.protocol.ReelExportStatus {
             job: 1, reel: 1, destination: "/exports/secret.mp4", state: .Running, completed_frames: 1, total_frames: .None, bytes: .None, failure: .None
         }]
+        library: .Some(freemix.protocol.ReelLibraryPart { reels: 1, newest: 9_007_199_254_740_993 })
     }
 }
 
@@ -230,11 +232,22 @@ test "agent replay: status keeps wide numbers and drops paths" {
 
 test "agent replay: events and lists are paged in order" {
     let msg: freemix.protocol.ServerMessage = .ReplayStatus(rt_status(.Some("q1")))
-    let first = rt_args(rt_reply("replay.events", "{\"limit\":2}", msg))
+    // The daemon makes the page.
+    let page = rt_status(.Some("q1"))
+    page.events = [rt_event(4), rt_event(6)]
+    page.library = .Some(freemix.protocol.ReplayLibraryPart { events: 5_000, bins: 0, reels: 0, next_event: .Some(6) })
+    let first = rt_args(rt_reply("replay.events", "{\"limit\":2}", .ReplayStatus(page.clone())))
     let rows = first.get("events")?
+    assert agent_int(first, "total")? == 5_000
     assert rows.len() == 2 && agent_text(rows.at(0)?, "event")? == "4" && agent_text(rows.at(1)?, "event")? == "6"
     assert agent_text(rows.at(0)?, "in_frame")? == "9007199254740993" && agent_text(first, "next")? == "6"
-    let rest = rt_args(rt_reply("replay.events", "{\"limit\":2,\"after\":\"6\"}", msg))
+    assert agent_replay_plan("replay.events", rt_args("{\"limit\":2,\"after\":\"6\",\"rating\":3}"), "q1")? is .Ask(.ReplayStatusRequest(r)) && r.page is .Some(p) &&
+        p.after == 6 && p.limit == 2 && p.filter is .Some(f) && f.rating == .Some(3)
+    // One that was not asked for is no answer.
+    assert rt_reply("replay.events", "{\"after\":\"6\"}", .ReplayStatus(page.clone())) == "invalid_response"
+    page.events = [rt_event(9)]
+    page.library = .Some(freemix.protocol.ReplayLibraryPart { events: 5_000, bins: 0, reels: 0 })
+    let rest = rt_args(rt_reply("replay.events", "{\"limit\":2,\"after\":\"6\"}", .ReplayStatus(page)))
     assert rest.get("events")?.len() == 1 && agent_text(rest.get("events")?.at(0)?, "event")? == "9"
     assert (try agent_text(rest, "next")).is_err()
 
@@ -302,12 +315,47 @@ test "replay bins: agent methods name events, bins and reels by ID and refuse ch
 
 test "replay bins: agents read marks and bins and get only the events that match" {
     let s = rt_status(.Some("q1"))
-    s.bins = [freemix.protocol.ReplayBin { id: 2, name: "Goals" }]
+    s.bins = [freemix.protocol.ReplayBin { id: 2, name: "Goals", events: .Some(1) }]
+    s.events = [rt_event(9)]
     s.events[0].tags = ["goal"]
     s.events[0].bins = [2]
     s.events[0].rating = .Some(4)
     let found = rt_reply("replay.events", "{\"tags\":[\"goal\"]}", .ReplayStatus(s.clone()))
-    assert found.contains("\"event\":\"9\"") && !found.contains("\"event\":\"4\"") && found.contains("\"total\":1") && found.contains("\"rating\":4") && found.contains("\"bins\":[\"2\"]")
-    assert rt_reply("replay.events", "{\"rating\":5}", .ReplayStatus(s.clone())).contains("\"total\":0")
-    std.test.assert_eq("bins", rt_reply("replay.bins", "{}", .ReplayStatus(s)), "{\"bins\":[{\"bin\":\"2\",\"name\":\"Goals\",\"events\":[\"9\"]}]}")
+    assert found.contains("\"event\":\"9\"") && !found.contains("\"event\":\"4\"") && found.contains("\"total\":5000") && found.contains("\"rating\":4") && found.contains("\"bins\":[\"2\"]")
+    std.test.assert_eq("bins", rt_reply("replay.bins", "{}", .ReplayStatus(s)), "{\"bins\":[{\"bin\":\"2\",\"name\":\"Goals\",\"events\":1}],\"total\":40,\"next\":null}")
+}
+
+test "agent replay: a refused capture says why" {
+    // The daemon is in memory; the refusal crosses the real codec both ways.
+    let calls = [
+        ("replay.captureMarks", "", "marks_missing", "mark in and out first"),
+        ("replay.captureLast", r#","seconds":5"#, "media_missing", "no camera recorded all of that time: input 1 lacks 40 ms"),
+        ("reels.undo", "", "nothing_to_undo", "there is no change to undo"),
+    ]
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        for (method, more, word, text) in calls {
+            DtDaemon.set(.ReplayNo(word.clone(), text.clone()))
+            let args = r#"{"project":"1","log":"log-1","revision":"5","retryKey":"take.3""#
+            let out = agt_err(agt_call(method, "${args}${more}}", "replay")?, "conflict")?
+            assert agent_text(out, "reason")? == word
+            assert agent_text(out, "message")? == "The daemon refused: ${text}."
+            assert !agent_bool(out, "unknown")? && !agent_bool(out, "retryable")?
+        }
+        // A sentence with the token or a path is not passed on; the word still says why.
+        DtDaemon.set(.ReplayNo("export_path", "no such file /private/${OPERATOR}/x"))
+        let args = r#"{"project":"1","log":"log-1","revision":"5","retryKey":"take.4"}"#
+        let out = agt_err(agt_call("replay.captureMarks", args, "replay")?, "conflict")?
+        assert agent_text(out, "reason")? == "export_path"
+        assert agent_text(out, "message")? == "The daemon refused: details withheld."
+        // The same through MCP.
+        DtDaemon.set(.ReplayNo("marks_missing", "mark in and out first"))
+        let input = """
+{"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"client","version":"1"},"capabilities":{}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"freemix_call","arguments":{"method":"replay.captureMarks","args":{"project":"1","log":"log-1","revision":"5","retryKey":"take.5"}}}}
+
+"""
+        let mcp = agt_run(["mcp", "--control", AGT_LOCAL, "--project", "1", "--grant", "replay"], input)?
+        assert mcp.stdout.contains(r#""reason":"marks_missing""#) && mcp.stdout.contains("mark in and out first")
+    }
 }

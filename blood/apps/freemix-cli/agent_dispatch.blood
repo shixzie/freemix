@@ -14,22 +14,25 @@ priv fn agent_catalogue() -> Vec<AgentSpec> {
     agent_definition_specs(mut specs)
     agent_browser_specs(mut specs)
     agent_surface_specs(mut specs)
+    agent_sources_specs(mut specs)
     agent_station_specs(mut specs)
     agent_relay_specs(mut specs)
     agent_draw_specs(mut specs)
     agent_control_specs(mut specs)
     agent_operate_specs(mut specs)
+    agent_keys_specs(mut specs)
     agent_live_specs(mut specs)
     move specs
 }
 
 @derive(Copy, Eq, Show)
-priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition, Browser, Draw, Control, Station, Surface, Relay, Operate, Live }
+priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition, Browser, Draw, Control, Station, Surface, Relay, Operate, Live, Sources }
 
 priv fn agent_family(path: str) -> AgentFamily {
     // Asked first: four `scenes.` methods are the author's, not the layers'.
     if agent_author_owns(path) { return .Author }
     if agent_definition_owns(path) { return .Definition }
+    if agent_sources_owns(path) { return .Sources }
     if agent_operate_owns(path) { return .Operate }
     if agent_live_owns(path) { return .Live }
     if path.starts_with("browser.") { return .Browser }
@@ -49,6 +52,9 @@ priv fn agent_family(path: str) -> AgentFamily {
 }
 
 priv fn agent_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    // `keys.test` reads the show. The others end at the file, before a session.
+    if path == "keys.test" { return .Snapshot }
+    if agent_keys_local(path) { return .Console }
     match agent_family(path) {
         .Switch => agent_switch_plan(path, args)?,
         .Production => agent_production_plan(path, args, id)?,
@@ -65,6 +71,7 @@ priv fn agent_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails 
         .Control => agent_control_plan(path, id)?,
         .Operate => agent_operate_plan(path, args, id)?,
         .Live => agent_live_plan(path, args, id)?,
+        .Sources => agent_sources_plan(path, args, id)?,
     }
 }
 
@@ -86,6 +93,7 @@ priv fn agent_reply(path: str, args: std.json.Value, id: str, server: freemix.pr
         .Control => agent_control_reply(id, server, msg)?,
         .Operate => agent_operate_reply(id, server, msg)?,
         .Live => agent_live_reply(id, server, msg)?,
+        .Sources => agent_sources_reply(id, server, msg)?,
     }
 }
 
@@ -110,14 +118,14 @@ priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value)
     if agent_text(args, "project")? != access.project {
         fail agent_error("project_mismatch", "This change is for another project. Read show.get before proceeding.")
     }
-    if !agent_identifier(agent_text(args, "log")?) { fail agent_bad("log") }
+    if spec.bind != .Console && !agent_identifier(agent_text(args, "log")?) { fail agent_bad("log") }
     if !agent_identifier(agent_text(args, "retryKey")?) { fail agent_bad("retryKey") }
 }
 
 /// The only layer with access to credentials and the control connection.
-/// Each invocation opens and closes one session at the least role it needs.
+/// Each invocation uses a session at the least role it needs; `agent_links.blood`.
 priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): AgentMethods
-    needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    needs { AgentLinks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } {
         let at = agent_resolve(catalogue, access, path, fields)?
         catalogue[at].write
@@ -126,8 +134,9 @@ priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): A
         let at = agent_resolve(catalogue, access, path, agent_argument_names(args)?)?
         let spec = catalogue[at]
         agent_guards(access, spec, args)?
+        if agent_keys_local(path) { return agent_keys_file(access.keymap, path, args)? }
         let id = remote_id() catch { _ => fail agent_error("unavailable", "No request ID available.") }
-        let plan = agent_plan(path, args, id)?
+        let plan = agent_planned(spec, args, id)?
         if spec.write != (plan is .Change(_) | .Page(_)) {
             fail agent_error("internal", "The method does not match its declared permissions.")
         }

@@ -174,20 +174,41 @@ priv fn kf_real_place(place: Option<KeyFillPlace>, cwd: str) -> Option<KeyFillPl
     place.clone()
 }
 
-priv fn kf_new_place(spec: freemix.live_sink.SinkSpec, mut seen: Vec<str>) needs { std.sys.Fs } fails { MediaError } {
+priv fn kf_new_place(spec: freemix.live_sink.SinkSpec, mut seen: Vec<str>, strict: bool = false) needs { std.sys.Fs } fails { MediaError } {
     let path = match spec.target {
         .File { path, .. } => path.clone(),
         .Hls { dir, .. } => dir.clone(),
         _ => return,
     }
-    check_new_path(path, mut seen, 0) catch { _ => fail kf_error("a file already exists or its directory cannot be used") }
+    check_place(path, mut seen, 0, strict) catch { _ => fail kf_error("a file already exists or its directory cannot be used") }
+}
+
+/// Both go on together, so that they stay a pair.
+priv fn continue_key_fill(mut desk: KeyFillDesk, strict: bool) needs { std.sys.Fs } fails { MediaError } {
+    let .Some(plan) = desk.plan.clone() else { return }
+    desk.used = std.num.max<u64>(target_numbers_used(plan.fill, strict), target_numbers_used(plan.key, strict))
+    let dirs: Vec<str> = []
+    let again = false
+    let specs = [plan.fill.clone(), plan.key.clone()].to_vec()
+    for spec in mut specs {
+        let .Hls { dir, seconds, window } = spec.target.clone() else { continue }
+        let place = hls_place(dir, strict)
+        if !place.first { spec.target = .Hls { dir: rendition_dir(dir, hls_number(place, 1)), seconds, window } } else {
+            if place.again { again = true }
+            dirs.push(dir)
+        }
+    }
+    plan.fill = specs[0].clone()
+    plan.key = specs[1].clone()
+    if again { desk.again = move dirs }
+    desk.plan = .Some(move plan)
 }
 
 /// Call after `prepare_destinations` and `prepare_iso`, whose lists are final
 /// by then. Checks the grant, places and limits, and starts nothing.
 priv fn prepare_key_fill(
     others: [Destination], isos: [IsoPlan], p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
-    launch: KeyFillLaunch, cwd: str,
+    launch: KeyFillLaunch, cwd: str, strict: bool = false,
 ) -> KeyFillDesk needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
     if launch.input.is_none() { return KeyFillDesk {} }
     let real = launch.clone()
@@ -207,8 +228,11 @@ priv fn prepare_key_fill(
         let seen: Vec<str> = []
         for spec in [ready.fill.clone(), ready.key.clone()] {
             caps.require_spec(spec) catch { error => fail kf_error(iso_sink_token(error)) }
-            kf_new_place(spec, mut seen)?
+            kf_new_place(spec, mut seen, strict)?
         }
+        let desk = KeyFillDesk { plan: .Some(ready.clone()), requested: true }
+        continue_key_fill(mut desk, strict)?
+        return move desk
     }
-    KeyFillDesk { plan: move plan, requested: true }
+    KeyFillDesk { requested: true }
 }

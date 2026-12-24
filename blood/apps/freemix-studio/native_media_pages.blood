@@ -39,6 +39,10 @@ priv struct MediaWires {
     surface_frames: std.sync.Channel<SurfaceLinkFrame>
     script_jobs: std.sync.Channel<ScriptsLinkJob>
     script_frames: std.sync.Channel<ScriptsLinkFrame>
+    intercom_jobs: std.sync.Channel<IrJob>
+    intercom_frames: std.sync.Channel<IrFrame>
+    console_jobs: std.sync.Channel<KeysJob>
+    console_replies: std.sync.Channel<KeysReply>
     settings: SettingsWires
     author: AuthorChannels
 }
@@ -62,6 +66,8 @@ priv fn new_media_wires() -> MediaWires {
         node_jobs: std.sync.Channel.new<RelayLinkJob>(RELAY_PAGE_JOB_ROOM), node_frames: std.sync.Channel.new<RelayLinkFrame>(RELAY_PAGE_FRAME_ROOM),
         surface_jobs: std.sync.Channel.new<SurfaceLinkJob>(SURFACE_JOB_ROOM), surface_frames: std.sync.Channel.new<SurfaceLinkFrame>(SURFACE_FRAME_ROOM),
         script_jobs: std.sync.Channel.new<ScriptsLinkJob>(SCRIPTS_JOB_ROOM), script_frames: std.sync.Channel.new<ScriptsLinkFrame>(SCRIPTS_FRAME_ROOM),
+        intercom_jobs: std.sync.Channel.new<IrJob>(IR_JOB_ROOM), intercom_frames: std.sync.Channel.new<IrFrame>(IR_FRAME_ROOM),
+        console_jobs: std.sync.Channel.new<KeysJob>(1), console_replies: std.sync.Channel.new<KeysReply>(4),
         settings: new_settings_wires(), author: new_author_channels(),
     }
 }
@@ -91,6 +97,8 @@ priv fn media_hang_up(w: MediaWires) {
     w.node_jobs.close()
     w.surface_jobs.close()
     w.script_jobs.close()
+    w.intercom_jobs.close()
+    w.console_jobs.close()
     settings_hang_up(w.settings)
     author_hang_up(w.author)
 }
@@ -112,8 +120,9 @@ priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
     relay_mount_end(mut n.nodes, w.node_frames)
     surface_mount_end(mut n.surfaces, w.surface_frames)
     let script = scripts_mount_end(mut n.scripts, w.script_frames)
+    let talk = ir_mount_end(mut n.intercom, w.intercom_frames)
     let settings = settings_mount_end(mut n.settings, w.settings)
-    n.unconfirmed = n.unconfirmed || media_changes_uncertain(n) || clock.is_some() || mic || score || page || script || settings
+    n.unconfirmed = n.unconfirmed || media_changes_uncertain(n) || clock.is_some() || mic || score || page || script || talk || settings
 }
 
 /// Call after the workers have ended, and `guest_mount_end` and
@@ -121,8 +130,10 @@ priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
 priv fn media_release(move w: MediaWires) {
     let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames,
         virtual_jobs, virtual_frames, plugin_jobs, plugin_frames, device_jobs, device_replies,
-        clock_jobs, clock_frames, mic_jobs, mic_frames, score_jobs, score_frames, browser_jobs, browser_frames, browser_asks, browser_shots, feed_jobs, feed_frames, surface_jobs, surface_frames, script_jobs, script_frames, node_jobs, node_frames,
+        clock_jobs, clock_frames, mic_jobs, mic_frames, score_jobs, score_frames, browser_jobs, browser_frames, browser_asks, browser_shots, feed_jobs, feed_frames, surface_jobs, surface_frames, script_jobs, script_frames, intercom_jobs, intercom_frames, console_jobs, console_replies, node_jobs, node_frames,
         station_jobs, station_frames, settings, author } = move w
+    std.sync.Channel.release(move console_jobs)
+    std.sync.Channel.release(move console_replies)
     std.sync.Channel.release(move key_jobs)
     std.sync.Channel.release(move key_frames)
     std.sync.Channel.release(move guest_jobs)
@@ -157,6 +168,8 @@ priv fn media_release(move w: MediaWires) {
     std.sync.Channel.release(move surface_frames)
     std.sync.Channel.release(move script_jobs)
     std.sync.Channel.release(move script_frames)
+    std.sync.Channel.release(move intercom_jobs)
+    std.sync.Channel.release(move intercom_frames)
     settings_wires_release(move settings)
     author_release(move author)
 }
@@ -208,7 +221,11 @@ priv struct MediaSight { seen: bool, focused: bool, offscreen: bool }
 /// nothing: there is no worker, and the section stays empty.
 priv fn media_voice_turn(mut n: NativeState, page: WindowPage, sight: MediaSight, now_ms: u64, w: MediaWires) {
     if sight.offscreen { return }
-    producer_turn(mut n.voice.port, sight.seen && page == .Guests, sight.focused, now_ms, w.voice_jobs, w.voice_frames)
+    // Both pages have the microphone. Going from one to the other closes it,
+    // so nobody talks from a page that does not show it.
+    let here = (page == .Guests || page == .Intercom) && (n.voice_page.is_none() || n.voice_page == .Some(page))
+    n.voice_page = .Some(page)
+    producer_turn(mut n.voice.port, sight.seen && here, sight.focused, now_ms, w.voice_jobs, w.voice_frames)
     producer_panel_follow(mut n.voice, now_ms)
 }
 
@@ -216,8 +233,10 @@ priv fn media_voice_turn(mut n: NativeState, page: WindowPage, sight: MediaSight
 /// letting go takes effect at once.
 priv fn media_voice_press(mut n: NativeState, tag: i64, person: u64, gain: str, now_ms: u64, w: MediaWires) {
     producer_panel_press(mut n.voice, tag, person, gain, now_ms)
-    let _ = w.voice_jobs.try_send(.Wish(n.voice.port.wish.clone()))
+    media_voice_say(n, w)
 }
+
+priv fn media_voice_say(n: NativeState, w: MediaWires) { let _ = w.voice_jobs.try_send(.Wish(n.voice.port.wish.clone())) }
 
 // ---- The window ----------------------------------------------------------
 
@@ -299,6 +318,9 @@ priv fn media_reported(n: NativeState, page: WindowPage) -> bool {
         .Nodes => relay_mount_reported(n.nodes),
         .Surfaces => surface_mount_reported(n.surfaces),
         .Scripts => scripts_mount_reported(n.scripts),
+        .Intercom => ir_mount_reported(n.intercom),
+        // It needs no session.
+        .ConsoleKeys => true,
         _ => author_reported(n.author, page),
     }
 }

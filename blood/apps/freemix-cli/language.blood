@@ -42,7 +42,7 @@ priv struct CliPhrase { en: Vec<freemix.catalog.CatalogPart>, es: Vec<freemix.ca
 
 priv fn cli_phrases() -> Vec<CliPhrase> {
     let out: Vec<CliPhrase> = []
-    for list in [cli_error_phrases(), cli_help_phrases()] {
+    for list in [cli_error_phrases(), cli_help_phrases(), cli_install_phrases()] {
         for row in list {
             let en = freemix.catalog.catalog_parts(row.0) ?? []
             out.push(CliPhrase { weight: freemix.catalog.catalog_weight(en.view_of()), en, es: freemix.catalog.catalog_parts(row.1) ?? [] })

@@ -1,0 +1,289 @@
+namespace freemix.network
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+/// What a publisher sends for a whole short stream, from its hello to its end.
+priv fn hz_rtmp_uplink() -> Vec<u8> needs { std.test.Asserts } fails { RtmpSessionError, RtmpDestinationError, RtmpConfigError, RtmpChunkError, RtmpAmfError, RtmpControlError, RtmpMediaError, RtmpInletFault } {
+    let p = rtmp_door_client("live", RTMP_DOOR_KEY)?
+    let s = RtmpInlet.new()
+    let events: Vec<RtmpInletEvent> = []
+    let all: Vec<u8> = []
+    let grants = rtmp_door_grants()
+    let step: u64 = 0
+    while step < 3 || p.queued_bytes() > 0 || s.pending().len() > 0 {
+        if p.state() == .Live && step < 100 {
+            step = 100
+            p.send_metadata(RtmpStreamMetadata { width: 640, height: 360, frame_rate: 25.0, video_kbps: 800, audio_kbps: 128, sample_rate: 48_000, channels: 2 })?
+            p.send_video(0, rtmp_door_picture()?)?
+            p.send_video(40, rtmp_door_video(true))?
+            p.send_audio(40, .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? })?
+            p.send_audio(61, .Raw { data: Vec.filled(300, 3) })?
+            p.finish()?
+        }
+        let up = p.pending().to_vec()
+        p.sent(up.len())
+        all.push_bytes(up.view_of())
+        if !s.closed() { s.feed(up, grants, [], mut events)? }
+        let down = s.pending().to_vec()
+        s.sent(down.len())
+        if p.state() != .Closed && down.len() > 0 { let _ = p.feed(down)? }
+        step += 1
+        if step > 300 { std.test.fail_msg("stuck: ${p.queued_bytes()} ${s.pending().len()} ${events.len()}") }
+    }
+    assert events.len() >= 1
+    all
+}
+
+test "hostile: 6000 damaged RTMP publishers end by themselves or with a fault, in bounded memory" {
+    let m = HzMeter { state: 0x5eed_0001 }
+    let whole = hz_rtmp_uplink()?
+    let grants = rtmp_door_grants()
+    for _ in 0..6_000 {
+        // The hello is arbitrary bytes by design; the rest is what is parsed.
+        let bytes = hz_bend(mut m, whole.view_of(), if hz_next(mut m, 16) == 0 { 0 } else { 3_073 })
+        let piece = 1 + hz_next(mut m, 4_096)
+        let s = RtmpInlet.new()
+        let events: Vec<RtmpInletEvent> = []
+        let at: u64 = 0
+        hz_begin(mut m)
+        while at < bytes.len() && !s.closed() {
+            let end = std.num.min<u64>(at + piece, bytes.len())
+            if (try s.feed(bytes[at..end], grants, [], mut events)) is .Err(_) { break }
+            s.sent(s.pending().len())
+            at = end
+        }
+        hz_end(mut m, !events.is_empty(), 8 * 1024 * 1024)
+    }
+    hz_done(m, 300, 6_000)
+}
+
+test "hostile: 20000 damaged AMF commands and RTMP packets are read or refused" {
+    let m = HzMeter { state: 0x5eed_0002 }
+    let command: Vec<u8> = [2, 0, 7]
+    command.push_bytes(std.bytes.of_str("connect"))
+    command.push_bytes([0u8, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 3, 0, 3])
+    command.push_bytes(std.bytes.of_str("app"))
+    command.push_bytes([2u8, 0, 4])
+    command.push_bytes(std.bytes.of_str("live"))
+    command.push_bytes([0u8, 1, 'a', 8, 0, 0, 0, 1, 0, 1, 'b', 10, 0, 0, 0, 2, 5, 1, 1, 0, 0, 9, 0, 1, 'c', 12, 0, 0, 0, 2, 'h', 'i', 0, 0, 9])
+    assert RtmpAmf.decode_all(command, RtmpAmfLimits.default_limits())?.len() == 3
+    let picture = RtmpVideoPacket.encode(rtmp_door_picture()?)?
+    let nal = RtmpVideoPacket.encode(rtmp_door_video(true))?
+    let sound = RtmpAudioPacket.encode(.SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? })?
+    for round in 0..20_000u64 {
+        let ok = false
+        match round % 4 {
+            0 => { let b = hz_bend(mut m, command.view_of()); hz_begin(mut m); ok = (try RtmpAmf.decode_all(b, RtmpAmfLimits.default_limits())).is_ok() },
+            1 => { let b = hz_bend(mut m, picture.view_of()); hz_begin(mut m); ok = (try RtmpVideoPacket.decode(b)).is_ok() },
+            2 => { let b = hz_bend(mut m, nal.view_of()); hz_begin(mut m); ok = (try RtmpVideoPacket.decode(b)).is_ok(); let _ = try rtmp_annexb_nals(b) },
+            _ => { let b = hz_bend(mut m, sound.view_of()); hz_begin(mut m); ok = (try RtmpAudioPacket.decode(b)).is_ok(); let _ = try rtmp_adts_frames(b) },
+        }
+        hz_end(mut m, ok, 4 * 1024 * 1024)
+    }
+    hz_done(m, 1_000, 20_000)
+}
+
+test "hostile: AMF nested deeper than its limit is refused before the stack is" {
+    for kind in [3u8, 8, 10] {
+        let deep: Vec<u8> = []
+        for _ in 0..100_000 {
+            deep.push(kind)
+            if kind != 3 { deep.push_bytes([0u8, 0, 0, 1]) }
+            if kind != 10 { deep.push_bytes([0u8, 1, 'a']) }
+        }
+        assert (try RtmpAmf.decode_all(deep, RtmpAmfLimits.default_limits())).is_err()
+    }
+}
+
+test "hostile: 30000 damaged STUN, RTP and RTCP packets are read or refused" {
+    let m = HzMeter { state: 0x5eed_0003 }
+    let samples: [Vec<u8>; 3] = [stun_rfc5769_request(), srtp_t_packet(9, 77)?, rtcp_build(rtcp_t_all())?]
+    for round in 0..30_000u64 {
+        let bytes = hz_bend(mut m, samples[round % 3].view_of())
+        hz_begin(mut m)
+        let ok = false
+        let _ = rtc_classify(bytes.view_of())
+        if (try StunMessage.decode(bytes.view_of())) is .Ok(message) {
+            ok = true
+            let _ = message.mapped_address()
+            let _ = message.error_code()
+            assert (try message.verify(bytes.view_of(), std.bytes.of_str("wrong key"))).is_err()
+        }
+        if (try RtpPacket.parse(bytes.view_of())) is .Ok(packet) {
+            ok = true
+            if packet.extension is .Some(x) { let _ = try x.elements() }
+            for codec in [WebrtcCodecName.Vp8, .H264] {
+                let assembler = RtpFrameAssembler.new(codec)
+                let _ = assembler.push(packet)
+            }
+        }
+        if (try rtcp_parse(bytes.view_of(), true)).is_ok() { ok = true }
+        hz_end(mut m, ok, 1024 * 1024)
+    }
+    hz_done(m, 5_000, 30_000)
+}
+
+test "hostile: a guest with real keys cannot trap a session with sealed nonsense" {
+    // Everything up to here is authentic; only what is inside the seal is damaged.
+    let m = HzMeter { state: 0x5eed_0004 }
+    let s = ws_good()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let keys = ws_connect(mut s, mut g)?
+    let report = rtcp_build(rtcp_t_all())?
+    let sent: u64 = 0
+    for round in 0..12_000u64 {
+        let sequence = (round & 0xffff).to_u16()
+        let plain = if round % 3 == 0 { report.clone() } else { ws_packet(if round % 3 == 1 { 111 } else { 96 }, 500 + (round % 3).to_u32(), sequence).build()? }
+        // The first four bytes keep the packet's kind and number, or the seal would refuse it for those.
+        let bent = hz_bend(mut m, plain.view_of(), 4)
+        let sealed = if round % 3 == 0 { try keys[0].protect_rtcp(bent.view_of()) } else { try keys[0].protect(bent.view_of()) }
+        if sealed is .Ok(packet) {
+            sent += 1
+            hz_begin(mut m)
+            let _ = s.receive(5 + round / 100, dtls_t_peer(), packet.view_of())
+            hz_end(mut m, true, 4 * 1024 * 1024)
+        }
+    }
+    assert sent > 6_000 && s.ended() is .None
+}
+
+test "hostile: 4000 damaged guest offers are answered or refused" {
+    let m = HzMeter { state: 0x5eed_0005 }
+    let offer = ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "a=candidate:1 1 udp 2130706431 192.0.2.9 5000 typ host\r\n")
+    assert (try ws_session(offer)).is_ok()
+    let words: [str] = ["", "0", "4294967296", "18446744073709551616", "-1", "\r\n", "\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", "a=mid:0\r\n", "a=ice-ufrag:x\r\n", "é", "\u{0}", " ", "255", "65536"]
+    for _ in 0..4_000 {
+        let text = hz_text(mut m, offer, words)
+        hz_begin(mut m)
+        let ok = (try ws_session(text)).is_ok()
+        hz_end(mut m, ok, 8 * 1024 * 1024)
+    }
+    hz_done(m, 200, 4_000)
+}
+
+test "hostile: 8000 damaged OMT streams and VMX pictures stay inside their frame limit" {
+    let m = HzMeter { state: 0x5eed_0006 }
+    let sound = OmtAudioFrame.new(48_000, [[0.5, -0.5], [0.25, 0.0]])?
+    let stream: Vec<u8> = []
+    for f in [OmtFrame.Metadata(OmtMetadataFrame.new(OMT_TALLY_BOTH)?), .Video(sim_picture(16, 8, 9)), .Audio(sound)] { stream.push_bytes(OmtFrame.encode(f)?.view_of()) }
+    let samples = vmx_samples()
+    for round in 0..8_000u64 {
+        let ok = false
+        if round % 2 == 0 {
+            let bytes = hz_bend(mut m, stream.view_of())
+            hz_begin(mut m)
+            if (try sim_feed(bytes.view_of(), [hz_next(mut m, bytes.len() + 1)], 65_536)) is .Ok(frames) {
+                let state = OmtReceiverState.new()
+                for f in frames { if (try state.accept_encoded(f.view_of())).is_ok() { ok = true } }
+            }
+        } else {
+            let s = samples[round / 2 % samples.len()]
+            let picture = vmx_frame(s.width, s.height, hz_bend(mut m, vmx_bytes(s.hex).view_of()), (round / 2 % 32).to_u32() & 27)
+            hz_begin(mut m)
+            ok = omt_decode_vmx(picture).is_some()
+        }
+        hz_end(mut m, ok, 16 * 1024 * 1024)
+    }
+    hz_done(m, 500, 8_000)
+}

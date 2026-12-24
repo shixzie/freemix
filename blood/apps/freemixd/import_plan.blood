@@ -74,6 +74,24 @@ priv fn normalize_items(core: freemix.control.ControlCore, files: [ImportFile],
     } } }
 }
 
+/// Whole or not at all: None when one row names a file that is not granted.
+priv fn normalize_batch(files: [ImportFile], rows: [freemix.protocol.WireBatchInput], mut indices: Vec<Option<u64>>)
+    -> Option<Vec<freemix.protocol.WireBatchInput>> {
+    let out: Vec<freemix.protocol.WireBatchInput> = []
+    for row in rows {
+        let next = row.clone()
+        let index: Option<u64> = .None
+        if row.source is .Media { uri } && uri.starts_with("/") {
+            index = import_grant_index(files, uri)
+            let .Some(i) = index else { return .None }
+            next.source = .Media { uri: files[i].grant.uri() }
+        }
+        indices.push(index)
+        out.push(next)
+    }
+    .Some(move out)
+}
+
 /// Evaluate every guard and the complete resulting public projection before
 /// letting the worker create a directory or read even one byte of media.
 priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], caller: freemix.ingress.CallerContext,
@@ -81,7 +99,7 @@ priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], call
     -> Result<ImportRequest, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     let revision = core.revision()
     let denied = import_refusal(request.id, revision, .PermissionDenied, "this file is not granted to local Admin")
-    if caller.web || caller.role != .Admin || caller.principal_id != ADMIN_PRINCIPAL_ID || caller.session_id == 0 {
+    if caller.web || caller.role != .Admin || freemix.protocol.principal_owner(caller.principal_id) != ADMIN_PRINCIPAL_ID || caller.session_id == 0 {
         return .Err(denied)
     }
     let invalid = import_refusal(request.id, revision, .InvalidCommand, "invalid host file import")
@@ -95,6 +113,10 @@ priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], call
             .Replace { input, source: .Media { uri: files[i].grant.uri() } }
         },
         .Import { items } => normalize_items(core, files, items, mut indices),
+        .Batch { items } => {
+            let .Some(rows) = normalize_batch(files, items.view_of(), mut indices) else { return .Err(denied) }
+            .Batch { items: rows }
+        },
         _ => return .Err(invalid),
     }
     let command = request.clone()
@@ -108,6 +130,7 @@ priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], call
         .Ok(rows) => rows,
         .Err(reply) => return .Err(freemix.control.peer_reply(request.id, fingerprint, reply, revision)),
     }
+    if freemix.control.import_in_doubt(core, caller, request) is .Some(open) { return .Err(open) }
     if core.append_uncertain() {
         return .Err(import_refusal(request.id, revision, .Unavailable, "reconcile the project journal before importing", true))
     }

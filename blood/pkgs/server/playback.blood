@@ -18,3 +18,15 @@ pub struct InputPlayback {
     /// Item on show, from 1.
     pub item: Option<u64> = .None
 }
+
+/// See `ProductionHost.show_facts`.
+@derive(Eq, Show)
+pub struct ShowFacts {
+    pub displays: Vec<freemix.protocol.DisplayBinding> = []
+    /// The stream destinations that use SRT, in the order of the project.
+    pub srt: Vec<freemix.protocol.WireStreamTargetId> = []
+    /// The level that headphones start with. A muted one is silent.
+    pub headphones: Option<i32> = .None
+    /// The name of the project's folder, without where it is.
+    pub project: Option<str> = .None
+}

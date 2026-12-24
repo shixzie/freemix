@@ -1,0 +1,185 @@
+namespace freemix.timecode_ltc
+
+// What time MIDI timecode says now, and MIDI timecode of our own. Messages are
+// four to a frame and arrive late by differing amounts, never early, so the
+// earliest ones of the last second say where the time is. A missing or a wrong
+// message moves nothing. Times are in milliseconds of any one clock.
+
+/// So long do messages count for where the time is.
+priv const MTC_WINDOW_MS: f64 = 1_000.0
+priv const MTC_POINTS: u64 = 256
+/// A message this many quarters of a frame from where it should be is not of this run.
+priv const MTC_SLACK: f64 = 2.5
+
+priv struct MtcPoint { at: f64, quarter: f64 }
+
+pub struct MtcFollower {
+    priv decoder: MtcDecoder
+    priv hold: f64
+    priv count: u64 = 25
+    priv drop: bool = false
+    /// 1 forwards, -1 backwards.
+    priv way: f64 = 1.0
+    /// Where recent messages were, in quarters of a frame since midnight, not wrapped.
+    priv points: Vec<MtcPoint> = []
+    priv trusted: bool = false
+    /// A whole label that did not fit: believed when the next one follows it.
+    priv next: Option<MtcPoint> = .None
+    priv last_ms: f64 = 0.0
+    /// Whole labels read, and jumps of the time that were followed.
+    pub frames: u64 = 0
+    pub jumps: u64 = 0
+}
+
+pub fn MtcFollower.new(hold_ms: u64) -> MtcFollower {
+    MtcFollower { decoder: MtcDecoder.new(), hold: std.num.min(hold_ms, LTC_MAX_HOLD_MS).to_f64() }
+}
+
+/// Quarters of a frame in a millisecond, at the speed that the label has.
+priv fn MtcFollower.own_speed(f: MtcFollower) -> f64 {
+    let fps = if f.drop { 30.0 / 1.001 } else { f.count.to_f64() }
+    fps * 4.0 / 1000.0
+}
+
+/// The label's own speed, unless the messages say that it is another by more
+/// than their uneven delays can explain.
+priv fn MtcFollower.speed(f: MtcFollower) -> f64 {
+    let own = f.own_speed()
+    let n = f.points.len()
+    if n >= 16 {
+        let span = f.points[n - 1].at - f.points[0].at
+        let seen = std.f64.abs(f.points[n - 1].quarter - f.points[0].quarter) / std.f64.max(span, 1.0)
+        if std.f64.abs(seen / own - 1.0) > std.f64.max(0.01, 10.0 / std.f64.max(span, 1.0)) { return seen * f.way }
+    }
+    own * f.way
+}
+
+priv fn MtcFollower.quarter_at(f: MtcFollower, at: f64) -> f64 {
+    let speed = f.speed()
+    let best: Option<f64> = .None
+    for p in f.points {
+        let here = p.quarter - speed * p.at
+        if best is .Some(b) { if (here - b) * f.way > 0.0 { best = .Some(here) } } else { best = .Some(here) }
+    }
+    (best ?? 0.0) + speed * at
+}
+
+/// Where a message at `at` should be, counted from the one before it: over so
+/// short a time another speed makes no difference.
+priv fn MtcFollower.expected(f: MtcFollower, at: f64) -> f64 {
+    let n = f.points.len()
+    if n == 0 { return 0.0 }
+    f.points[n - 1].quarter + f.speed() * (at - f.points[n - 1].at)
+}
+
+priv fn MtcFollower.add(mut f: MtcFollower, at: f64, quarter: f64) {
+    f.points.push(MtcPoint { at, quarter })
+    let old: u64 = 0
+    while old + 1 < f.points.len() && (f.points[old].at < at - MTC_WINDOW_MS || f.points.len() - old > MTC_POINTS) { old += 1 }
+    f.points.drop_front(old)
+    f.last_ms = at
+}
+
+/// The byte after `F1`, and when it came.
+pub fn MtcFollower.quarter(mut f: MtcFollower, value: u8, at: f64) {
+    if value > 127 { return }
+    if f.trusted && at - f.last_ms > f.hold { f.trusted = false }
+    let whole = f.decoder.quarter(value)
+    let near = f.expected(at)
+    if f.trusted {
+        // Which of the eight it is says its place, also when some before it are missing.
+        let base = std.f64.round((near - (value >> 4).to_f64()) / 8.0) * 8.0 + (value >> 4).to_f64()
+        if std.f64.abs(base - near) <= MTC_SLACK { f.add(at, base) }
+    }
+    let .Some(read) = whole else { return }
+    let .Some(number) = ltc_number(read.timecode, read.count) else { return }
+    f.frames += 1
+    let day = 4.0 * ltc_day(read.count, read.timecode.drop_frame).to_f64()
+    let quarter = (4 * number + read.quarters).to_f64()
+    let way = if read.reverse { -1.0 } else { 1.0 }
+    let same = read.count == f.count && read.timecode.drop_frame == f.drop && way == f.way
+    if f.trusted && same && std.f64.abs(ltc_apart(quarter, mtc_wrap(near, day), day)) <= MTC_SLACK {
+        f.next = .None
+        return
+    }
+    let follows = false
+    if f.next is .Some(before) {
+        let moved = ltc_apart(quarter, before.quarter, day)
+        // A full-frame message says where it will start, so there it may still stand.
+        let run = (at - before.at) * read.count.to_f64() * 4.0 / 1000.0
+        follows = moved * way >= -MTC_SLACK && moved * way <= run * 1.5 + 8.0
+    }
+    f.next = .Some(MtcPoint { at, quarter })
+    if !follows { return }
+    if f.trusted { f.jumps += 1 }
+    f.count = read.count
+    f.drop = read.timecode.drop_frame
+    f.way = way
+    f.trusted = true
+    f.next = .None
+    f.points.clear()
+    f.add(at, quarter)
+}
+
+/// A full-frame message names a place, such as where a recorder was wound to.
+/// No time runs from it: the next whole label near it is believed at once.
+pub fn MtcFollower.full(mut f: MtcFollower, bytes: [u8; 4], at: f64) {
+    let .Some((t, count)) = mtc_timecode(bytes[0], bytes[1], bytes[2], bytes[3]) else { return }
+    if ltc_number(t, count) is .Some(number) { f.next = .Some(MtcPoint { at, quarter: (4 * number).to_f64() }) }
+}
+
+priv fn mtc_wrap(value: f64, day: f64) -> f64 { value - day * std.f64.floor(value / day) }
+
+pub fn MtcFollower.state(f: MtcFollower, at: f64) -> LtcState {
+    if f.points.is_empty() { return .Waiting }
+    let gone = at - f.last_ms
+    if f.trusted && gone * f.own_speed() <= 12.0 { .Locked } else if gone <= f.hold { .Holding } else { .Lost }
+}
+
+pub fn MtcFollower.place(f: MtcFollower, at: f64) -> Option<LtcPlace> {
+    if f.state(at) is .Waiting | .Lost { return .None }
+    let day = ltc_day(f.count, f.drop).to_f64()
+    let value = mtc_wrap(f.quarter_at(at) / 4.0, day)
+    let whole = std.f64.floor(value)
+    if whole >= day { whole = 0.0 }
+    .Some(LtcPlace {
+        timecode: ltc_label(whole.to_u64(), f.count, f.drop), number: whole.to_u64(), part: std.f64.max(0.0, value - whole), count: f.count,
+        speed_permille: std.f64.round(f.speed() / f.own_speed() * 1000.0).to_i64(),
+    })
+}
+
+/// Sends the show's timecode as MIDI messages, when it is asked often enough.
+pub struct MtcSender {
+    /// The quarter of a frame that is due next.
+    priv next: Option<u64> = .None
+    priv full_ms: Option<u64> = .None
+}
+
+pub fn MtcSender.new() -> MtcSender { MtcSender {} }
+
+/// What is due when the time is `value` frames since midnight. A jump is
+/// announced by a full-frame message, and whole labels begin after it.
+pub fn MtcSender.due(mut s: MtcSender, value: f64, count: u64, drop: bool, now_ms: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !ltc_count_fits(count) || value < 0.0 { return out }
+    let day = 4 * ltc_day(count, drop)
+    let quarter = std.f64.floor(value * 4.0).to_u64() % day
+    if s.next is .Some(next) {
+        let ahead = (quarter + 1 + day - next) % day
+        // Up to two seconds early after a jump or an uneven tick: it waits.
+        if ahead == 0 || ahead > day - 8 * count { return out }
+        if ahead <= 8 {
+            for i in 0..ahead {
+                let q = (next + i) % day
+                out.push(mtc_quarter(ltc_label(q / 8 * 2, count, drop), count, q % 8).to_vec())
+            }
+            s.next = .Some((quarter + 1) % day)
+            return out
+        }
+        if s.full_ms is .Some(last) && now_ms < last + 100 { return out }
+    }
+    out.push(mtc_full(ltc_label(quarter / 4, count, drop), count).to_vec())
+    s.full_ms = .Some(now_ms)
+    s.next = .Some((quarter / 8 + 1) * 8 % day)
+    out
+}

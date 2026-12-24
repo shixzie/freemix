@@ -192,9 +192,23 @@ test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes
         }
         assert SessionIo.poll_once(2) == 1
         let excess = std.sys.Net.connect(addr, .None)?
-        defer std.sys.Net.close_quiet(move excess)
-        assert closed_without_reply(excess, 3)?
-        assert SessionIo.poll_once(3) == 1
+        // One too many is not served and not hung up on. It has its turn when
+        // the idle one has run out of time.
+        for _ in 0..20 {
+            assert SessionIo.poll_once(3) == 1
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert SessionIo.poll_once(5_002) == 0
+        for _ in 0..250 {
+            if SessionIo.poll_once(5_002) == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert SessionIo.poll_once(5_002) == 1
+        std.sys.Net.close_quiet(move excess)
+        for _ in 0..250 {
+            if SessionIo.poll_once(5_002) == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
         assert SessionIo.poll_once(5_002) == 0
         let eof = std.sys.Net.connect(addr, .None)?
         let sent = try send_text(eof, "Bearer operator\n")
@@ -368,5 +382,39 @@ test "a more permissive session policy cannot elevate the authenticated caller" 
         assert freemix.server.SessionServer.metrics().handshakes_total == 0
         assert freemix.server.SessionServer.session_count() == 0
         assert SessionIo.poll_once(2) == 0
+    }
+}
+
+test "a session over the limit is told when to come again, and an open one may ask for the show" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        let first = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move first)
+        let look = freemix.protocol.encode_client_line(.SnapshotRequest(freemix.protocol.SnapshotRequest { request_id: "look-1" }))?
+        send_text(first, "Bearer viewer\n${hello(.None)?}${look}")?
+        let seen = collect(first, 0, 3)?
+        assert seen[1].contains("\"Snapshot\"") && seen[2] == seen[1]
+        // Tokens of the limiter are spent as fast as sessions are opened.
+        while (try freemix.server.SessionServer.connect("viewer", 0)) is .Ok(grant) {
+            let _ = freemix.server.SessionServer.disconnect(grant.session_id, .ClientDisconnect)
+        }
+        let late = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move late)
+        send_text(late, "Bearer viewer\n${hello(.None)?}")?
+        let said = collect(late, 0, 1)?
+        assert freemix.protocol.decode_server_line(said[0])? is .Error(e) && e.error.session_wait_ms() is .Some(ms) && ms >= 1 && ms <= 1_000
+        // Not for a client that nobody knows.
+        let stranger = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move stranger)
+        send_text(stranger, "Bearer wrong\n")?
+        assert closed_without_reply(stranger, 0)?
     }
 }

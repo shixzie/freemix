@@ -1,0 +1,116 @@
+namespace freemix.control
+
+// Commands whose contents are read while the core is locked: edits of a title design, playlists and
+// WebAssembly modules. A host may have a child process read them first, since a parser that traps ends the
+// whole daemon. This names what there is to read, and refuses the command if that reading went wrong.
+
+@derive(Eq)
+pub enum TrialInput {
+    /// JSON for [[try_title_edit]].
+    TitleEdit { text: str }
+    Playlist { text: str }
+    Module { bytes: Vec<u8> }
+}
+
+@derive(Eq)
+pub struct InputTrial {
+    /// The one command or request the answer is for.
+    pub about: str
+    pub input: TrialInput
+}
+
+/// How the trial ended, unless it ended well.
+@derive(Eq, Show)
+pub struct InputFault {
+    pub about: str
+    pub code: str
+    pub message: str
+    pub retryable: bool = false
+}
+
+@derive(std.Json)
+priv struct TitleEditTrial {
+    design: Option<freemix.model.SavedTitleDesign> = .None
+    command: freemix.protocol.TitleDesignCommand
+    /// The edits of an `EditSent`, as they came.
+    sent: Option<str> = .None
+}
+
+/// The next command is refused if it is the one the fault is about. None withdraws it.
+pub fn ControlCore.offer_input_fault(mut core: ControlCore, fault: Option<InputFault>) { core.input_fault = fault.clone() }
+
+/// None for a command that reads nothing of the sort, or that is answered before anything is read: it
+/// lacks the right or the revision, or has its answer already.
+pub fn ControlCore.input_trial(core: ControlCore, caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage)
+    -> Option<InputTrial> {
+    match message {
+        .Command(cmd) => {
+            if cmd.expected_revision != .Some(core.revision()) { return .None }
+            let input = match cmd.payload {
+                .TitleDesign { operation } if design_access(caller).is_ok() => title_edit_trial(core, operation)?,
+                .ListEdit { operation } if operation.allowed(caller.role, caller.web) => {
+                    let .ImportM3u { text, .. } = operation.operation else { return .None }
+                    if text.len() > freemix.engine.MAX_LIST_M3U_BYTES { return .None }
+                    TrialInput.Playlist { text: text.clone() }
+                },
+                _ => return .None,
+            }
+            let about = peer_command(caller, cmd).idempotency_key.clone()
+            if freemix.engine.authority_receipt(core.engine, freemix.command.IdempotencyKey.new(about.clone())).is_some() { return .None }
+            .Some(InputTrial { about, input: move input })
+        },
+        .ScriptDeskRequest(request) => {
+            let .Some(piece) = request.module else { return .None }
+            if !freemix.protocol.script_desk_allows(caller.role, caller.web) ||
+                !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
+            .Some(InputTrial { about: request.request_id.clone(), input: .Module { bytes: whole_module(core.script_files, piece)? } })
+        },
+        _ => .None,
+    }
+}
+
+priv fn title_edit_trial(core: ControlCore, command: freemix.protocol.TitleDesignCommand) -> Option<TrialInput> {
+    let trial = TitleEditTrial { command: command.clone() }
+    if !(command is .Create { .. }) {
+        let .Ok(input) = wire_input(command.input()) else { return .None }
+        trial.design = .Some(freemix.engine.saved_title_design(freemix.engine.authority_show_view(core.engine), input)?)
+    }
+    if command is .EditSent { sha256, bytes, .. } { trial.sent = .Some(sent_design_text(core.design_files, sha256, bytes)?) }
+    .Some(.TitleEdit { text: std.json.encode(trial) })
+}
+
+/// What the daemon does with a title edit, up to the record it would save. For the child process.
+pub fn try_title_edit(text: str) -> Option<freemix.model.SavedTitleDesign> {
+    let trial: TitleEditTrial = std.json.decode<TitleEditTrial>(text) catch { _ => return .None }
+    if (try trial.command.check()).is_err() { return .None }
+    let made: freemix.titles.TitleDesign = match trial.command {
+        .Create { input, name, preset, width, height, logo } => {
+            let .Ok(design) = (try preset_of(preset).design(freemix.titles.TemplateId.new(input.value), name, width, height, logo))
+                else { return .None }
+            move design
+        },
+        .Edit { edits, .. } => edited_design(trial.design?, edits)?,
+        .EditSent { .. } => {
+            let sent = trial.sent?
+            let edits = std.json.decode<Vec<freemix.protocol.WireDesignEdit>>(sent) catch { _ => return .None }
+            edited_design(trial.design?, edits)?
+        },
+    }
+    (try freemix.engine.save_title_design(made)).ok()
+}
+
+priv fn edited_design(record: freemix.model.SavedTitleDesign, edits: Vec<freemix.protocol.WireDesignEdit>)
+    -> Option<freemix.titles.TitleDesign> {
+    let design = freemix.engine.live_title_design(record)?
+    let steps: Vec<freemix.titles.DesignEdit> = []
+    for edit in edits { for step in title_edits(edit) { steps.push(step.clone()) } }
+    (try design.edited(steps)).ok()
+}
+
+/// The refusal of `key`, if its trial went wrong.
+priv fn input_refusal(core: ControlCore, key: str) -> Option<ControlRefusal> {
+    let .Some(fault) = core.input_fault else { return .None }
+    if fault.about != key { return .None }
+    .Some(ControlRefusal { code: fault.code.clone(), field: "payload", issue: fault.code.clone(), message: fault.message.clone(),
+        retryable: fault.retryable, reason: .Some(if fault.retryable { .Unavailable } else { .InvalidCommand }) })
+}

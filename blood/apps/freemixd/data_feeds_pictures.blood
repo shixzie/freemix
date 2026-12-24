@@ -138,7 +138,7 @@ priv fn feed_picture_pins(p: FeedPictures, have: [str]) -> Option<FeedPins> {
 // ---------------------------------------------------------------- reading
 
 priv fn feed_read_picture(launch: FeedLaunch, job: FeedPictureJob) -> freemix.social.Picture
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { freemix.social.PictureFault } {
+    needs { http.Client, std.sys.Clock, std.sys.Fs, Vetting } fails { freemix.social.PictureFault } {
     for grant in launch.pictures {
         if grant.source != job.source { continue }
         if job.reference.contains("://") {
@@ -162,14 +162,14 @@ priv fn feed_read_picture(launch: FeedLaunch, job: FeedPictureJob) -> freemix.so
     fail freemix.social.PictureFault.NotAllowed
 }
 
-priv fn feed_picture_once(launch: FeedLaunch) -> bool needs { DataFeeds, http.Client, std.sys.Clock, std.sys.Fs } {
+priv fn feed_picture_once(launch: FeedLaunch) -> bool needs { DataFeeds, http.Client, std.sys.Clock, std.sys.Fs, Vetting } {
     let .Some(job) = DataFeeds.claim_picture() else { return false }
     let result: Result<freemix.social.Picture, freemix.social.PictureFault> = try feed_read_picture(launch, job)
     DataFeeds.finish_picture(job, result)
     true
 }
 
-priv fn feed_picture_lane(launch: FeedLaunch) needs { DataFeeds, http.Client, std.sys.Clock, std.sys.Fs } {
+priv fn feed_picture_lane(launch: FeedLaunch) needs { Vetting, DataFeeds, http.Client, std.sys.Clock, std.sys.Fs } {
     if launch.pictures.is_empty() { return }
     while !DataFeeds.closed() {
         if !feed_picture_once(launch) { std.sys.Clock.sleep(std.time.millis(FEED_PICTURE_IDLE_MS)) }

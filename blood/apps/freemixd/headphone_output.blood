@@ -1,8 +1,10 @@
 namespace freemixd_main
 
-// Plays the headphone bus on one granted macOS device. CoreAudio calls can
-// block for seconds, so they stay in a supervised FFmpeg child: this process
-// only moves bytes through nonblocking pipes.
+// Plays the headphone bus on one granted device. CoreAudio calls can block for
+// seconds, so they stay in a supervised FFmpeg child: this process only moves
+// bytes through nonblocking pipes. On Linux the child is pacat, as for the
+// output patch; what follows about the opening is macOS only, since pacat takes
+// a sink by name and refuses a missing one.
 //
 //   mixer tick -> push -> drift-corrected queue -> pump -> pipe -> device
 //
@@ -34,18 +36,19 @@ priv struct HeadphoneGrant {
     dim: Option<bool> = .None
 }
 
-priv const HEADPHONE_OUTPUT_HELP: str = "  --headphone-output DEVICE      play the headphone bus on this macOS device, named as\n                                coreaudio:UID (repeat a space or % as %20 or %25). No other device\n                                is ever used. Needs --native-media and --headphone-ffmpeg.\n  --headphone-ffmpeg FILE        the absolute path of the FFmpeg that plays it, not a link\n"
+priv const HEADPHONE_OUTPUT_HELP: str = "  --headphone-output DEVICE      play the headphone bus on this device: pulse:SINK on Linux\n                                (`pactl list short sinks`) or coreaudio:UID on macOS (repeat a space or\n                                % as %20 or %25). No other device is ever used. Needs --native-media\n                                and --headphone-player.\n  --headphone-player FILE        the absolute path of the program that plays it, not a link: pacat on\n                                Linux, FFmpeg on macOS (also --headphone-ffmpeg)\n"
 
 priv fn is_headphone_option(name: str) -> bool {
-    name == "--headphone-output" || name == "--headphone-ffmpeg" || name == "--headphone-source" || name == "--headphone-dim"
+    name == "--headphone-output" || name == "--headphone-player" || name == "--headphone-ffmpeg" || name == "--headphone-source" || name == "--headphone-dim"
 }
 
 /// One `is_headphone_option` with its value, which no error repeats.
 priv fn headphone_option(mut grant: HeadphoneGrant, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
     if name == "--headphone-output" {
         if grant.device.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--headphone-output`" } }
-        if !value.starts_with("coreaudio:") || value.len() <= 10 || !freemix.model.validate_audio_monitor_device(value) {
-            fail freemix.daemon_arguments.ArgError { message: "--headphone-output needs coreaudio:UID" }
+        let mac = value.starts_with("coreaudio:") && value.len() > 10 && freemix.model.validate_audio_monitor_device(value)
+        if !mac && sink_name(value).is_none() {
+            fail freemix.daemon_arguments.ArgError { message: "--headphone-output needs pulse:SINK or coreaudio:UID" }
         }
         grant.device = .Some(value.clone())
     } else if name == "--headphone-source" {
@@ -56,9 +59,9 @@ priv fn headphone_option(mut grant: HeadphoneGrant, name: str, value: str) fails
         if value != "on" && value != "off" { fail freemix.daemon_arguments.ArgError { message: "--headphone-dim needs on or off" } }
         grant.dim = .Some(value == "on")
     } else {
-        if grant.program.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--headphone-ffmpeg`" } }
+        if grant.program.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--headphone-player`" } }
         if !value.starts_with("/") || value.len() > 1024 {
-            fail freemix.daemon_arguments.ArgError { message: "--headphone-ffmpeg needs an absolute file path" }
+            fail freemix.daemon_arguments.ArgError { message: "--headphone-player needs an absolute file path" }
         }
         grant.program = .Some(value.clone())
     }
@@ -67,7 +70,7 @@ priv fn headphone_option(mut grant: HeadphoneGrant, name: str, value: str) fails
 /// After the last option: both or neither.
 priv fn check_headphone_grant(grant: HeadphoneGrant) fails { freemix.daemon_arguments.ArgError } {
     if grant.device.is_some() != grant.program.is_some() {
-        fail freemix.daemon_arguments.ArgError { message: "--headphone-output and --headphone-ffmpeg belong together" }
+        fail freemix.daemon_arguments.ArgError { message: "--headphone-output and --headphone-player belong together" }
     }
     if grant.device.is_none() && (grant.source.is_some() || grant.dim.is_some()) {
         fail freemix.daemon_arguments.ArgError { message: "headphone controls require --headphone-output" }
@@ -90,6 +93,8 @@ priv struct HeadphoneOutput {
     blocks: Vec<Vec<f32>>
     /// The PulseAudio sink. None is CoreAudio.
     sink: Option<str> = .None
+    /// To the left and right of the sink, not to numbered channels.
+    stereo: bool = false
     stage: OutputStage = .Off
     child: Option<u64> = .None
     retiring: Vec<u64> = []
@@ -163,7 +168,9 @@ priv fn make_output(device: str, program: HelperProgram, rate: freemix.types.Fra
 }
 
 priv fn make_headphones(device: str, program: HelperProgram, rate: freemix.types.FrameRate) -> HeadphoneOutput fails { MediaError } {
-    make_output(device, program, rate, 2)?
+    let out = make_output(device, program, rate, 2)?
+    out.stereo = true
+    move out
 }
 
 /// None without a grant. Nothing is started before the first `pump`.
@@ -171,11 +178,14 @@ priv fn open_headphones(grant: HeadphoneGrant, rate: freemix.types.FrameRate) ->
     needs { std.sys.Fs } fails { MediaError } {
     let .Some(device) = grant.device else { return .None }
     let .Some(path) = grant.program else { return .None }
-    if !std.os.macos() { fail MediaError { message: "headphone output needs macOS" } }
+    let sink = sink_name(device)
+    if sink.is_some() != std.os.linux() { fail MediaError { message: "--headphone-output needs pulse:SINK on Linux and coreaudio:UID on macOS" } }
     let .Ok(program) = (try camera_program(path)) else {
-        fail MediaError { message: "expected a trusted, executable, non-symlink FFmpeg for the headphones" }
+        fail MediaError { message: "expected a trusted, executable, non-symlink player for the headphones" }
     }
-    .Some(make_headphones(device, program, rate)?)
+    let out = make_headphones(device, program, rate)?
+    out.sink = sink
+    .Some(move out)
 }
 
 /// A project may name no monitor device, or the granted one.
@@ -215,7 +225,7 @@ priv fn start_output(mut o: HeadphoneOutput, index: u64, now: u64)
     needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } fails { OutputFault } {
     if (try std.sys.Fs.lstat(o.program.path)) != .Ok(o.program.stamp) { fail OutputFault.Changed }
     let child = freemix.process.Processes.start(freemix.process.ProcSpec {
-        program: o.program.path.clone(), args: if o.sink is .Some(sink) { sink_args(sink, o.channels) } else { headphone_args(index, o.channels) },
+        program: o.program.path.clone(), args: if o.sink is .Some(sink) { sink_args(sink, o.channels, o.stereo) } else { headphone_args(index, o.channels) },
         stdin: true, stdin_bytes: if o.sink.is_some() { SINK_PIPE * o.channels * 4 } else { 0 }, stderr_limit: OUTPUT_LOG_BYTES,
         env: .Some(if o.sink.is_some() { sink_env() } else { ["PATH=/usr/bin:/bin", "LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"] }),
     }) catch { _ => fail OutputFault.Launch }

@@ -1,0 +1,25 @@
+namespace freemix.server
+
+/// The state of the show for a session that is open already, with the same
+/// caller and role as at its handshake. It has the price of a command.
+priv fn dispatch_snapshot(mut core: ServerCore, index: u64, session: u64, request: freemix.protocol.SnapshotRequest, now_ms: u64)
+    -> SubmitReport needs { freemix.ingress.Authority } {
+    if charge_request(mut core, index, request.request_id, now_ms) is .Some(outcome) { return dispatch_report(core, session, outcome, false) }
+    let fresh: Option<freemix.ingress.HandshakeReply> = if core.sessions[index].caller is .Some(caller) {
+        // The authority reads both records at one revision.
+        let ask = freemix.protocol.HandshakeRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "snapshot",
+            client_type: .Cli, desired_role: caller.role, resume_cursor: .None }
+        match (try freemix.ingress.Authority.handshake(caller, ask)) { .Ok(reply) => .Some(reply), .Err(_) => .None }
+    } else { .None }
+    if fresh is .Some(reply) && reply.initial is .Some(.SnapshotData(snapshot))
+        && core.sessions[index].server == .Some(reply.response.server.clone())
+        && initial_sync_is_valid(.SnapshotData(snapshot.clone()), reply.response, reply.playlist) {
+        let _ = enqueue_server_message_at(mut core, index, .Snapshot(snapshot.clone()), now_ms)
+        if reply.playlist is .Some(message) && core.sessions[index].state == .Active {
+            let _ = enqueue_server_message_at(mut core, index, .PlaylistState(message.clone()), now_ms)
+        }
+        return dispatch_report(core, session, .Handled, true)
+    }
+    enqueue_error_message(mut core, index, .Some(request.request_id.clone()), "unavailable", "the show cannot be read now", true, now_ms)
+    dispatch_report(core, session, .Refused { code: "unavailable" }, true)
+}

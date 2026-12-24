@@ -46,7 +46,7 @@ pub enum VirtualFault {
 @derive(Copy, Eq, Show)
 pub enum VirtualOffer {
     Queued
-    /// The component is behind. Picture and sound of this frame are both lost.
+    /// The component is behind. The picture of this frame is lost; its sound went alone if the component takes that and had room.
     Dropped
     /// Not running, so nothing was taken.
     Closed
@@ -72,13 +72,14 @@ pub fn virtual_config(dims: freemix.types.VideoDimensions, rate: freemix.types.F
 }
 
 /// Capabilities for a component written in Blood, to give to
-/// `BridgePeer.describe`. `sound` only if an audio device is really published.
-pub fn virtual_caps(slot: u64, adapter: str, modes: Vec<BridgeMode>, sound: bool) -> Option<BridgeCaps> {
+/// `BridgePeer.describe`. `sound` only if an audio device is really published, and `alone` only if the
+/// component handles media without a picture: then a camera that falls behind has no holes in its sound.
+pub fn virtual_caps(slot: u64, adapter: str, modes: Vec<BridgeMode>, sound: bool, alone: bool = false) -> Option<BridgeCaps> {
     let .Some(key) = virtual_key(slot) else { return .None }
     .Some(BridgeCaps {
         direction: .Output, key, adapter: adapter.clone(), model: "Virtual camera ${slot}", modes: modes.clone(),
         pixels: [.Rgba8], channels: if sound { [VIRTUAL_CHANNELS] } else { [] }, references: [.Internal],
-        alphas: [.Opaque], queue: VIRTUAL_QUEUE,
+        alphas: [.Opaque], queue: VIRTUAL_QUEUE, sound_alone: sound && alone,
     })
 }
 
@@ -205,6 +206,7 @@ pub fn VirtualFeed.offer(mut f: VirtualFeed, frame: u64, rgba: [u8], block: [f32
     }
     if !f.host.outbox.is_empty() || f.host.in_flight() >= config.queue {
         f.dropped += 1
+        if config.channels > 0 { let _ = f.host.offer_sound(frame, move sound)? }
         return .Dropped
     }
     // An idle device is not a stuck one.

@@ -68,9 +68,11 @@ priv fn social_scale(move picture: freemix.social.Picture, side: u32) -> Option<
 /// Turns untrusted bytes into pixels, through the decoder that opens stills.
 /// The size in the header is checked before anything is unpacked, and only
 /// the first frame of an animation is used.
-priv fn social_decode(bytes: [u8]) -> freemix.social.Picture fails { freemix.social.PictureFault } {
+priv fn social_decode(bytes: [u8]) -> freemix.social.Picture needs { Vetting } fails { freemix.social.PictureFault } {
     if freemix.social.picture_kind(bytes) is .None { fail freemix.social.PictureFault.NotAPicture }
     if bytes.len() > freemix.social.PICTURE_MAX_BYTES { fail freemix.social.PictureFault.TooLarge }
+    // Strangers choose these, so nothing here reads them before a child has.
+    if Vetting.check(.Picture, bytes).is_some() { fail freemix.social.PictureFault.Damaged }
     let limits = freemix.video.StillDecodeLimits.default()
     limits.max_encoded_bytes = freemix.social.PICTURE_MAX_BYTES
     limits.max_width = SOCIAL_PICTURE_MAX_SIDE
@@ -91,7 +93,7 @@ priv fn social_source_at(launch: SocialLaunch, id: str) -> Option<u64> {
 }
 
 priv fn social_read_picture(launch: SocialLaunch, job: freemix.social.PictureJob, mut clients: Map<str, str>) -> freemix.social.Picture
-    needs { http.Client, std.sys.Clock } fails { freemix.social.PictureFault } {
+    needs { http.Client, std.sys.Clock, Vetting } fails { freemix.social.PictureFault } {
     let deadline = freemix.social.picture_deadline()
     let url: str = match job.source {
         .Url(given) => given.clone()
@@ -110,7 +112,7 @@ priv fn social_read_picture(launch: SocialLaunch, job: freemix.social.PictureJob
 }
 
 /// Reads one picture if one is wanted.
-priv fn social_picture_once(launch: SocialLaunch, mut clients: Map<str, str>) -> bool needs { SocialDesk, http.Client, std.sys.Clock } {
+priv fn social_picture_once(launch: SocialLaunch, mut clients: Map<str, str>) -> bool needs { Vetting, SocialDesk, http.Client, std.sys.Clock } {
     let .Some(job) = SocialDesk.claim_picture() else { return false }
     let result: Result<freemix.social.Picture, freemix.social.PictureFault> = try social_read_picture(launch, job, mut clients)
     SocialDesk.finish_picture(job.id, result, social_ms())
@@ -119,7 +121,7 @@ priv fn social_picture_once(launch: SocialLaunch, mut clients: Map<str, str>) ->
 
 priv fn social_has_pictures(launch: SocialLaunch) -> bool { launch.sources.any { s => !s.picture_hosts.is_empty() } }
 
-priv fn social_picture_lane(launch: SocialLaunch) needs { SocialDesk, http.Client, std.sys.Clock } {
+priv fn social_picture_lane(launch: SocialLaunch) needs { Vetting, SocialDesk, http.Client, std.sys.Clock } {
     let clients: Map<str, str> = Map.new()
     while !SocialDesk.closed() {
         if !social_picture_once(launch, mut clients) { std.sys.Clock.sleep(std.time.millis(SOCIAL_IDLE_MS)) }

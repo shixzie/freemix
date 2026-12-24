@@ -174,6 +174,7 @@ priv fn source_help(kind: str) -> str {
         "media" | "image" => "Enter the name of a file in the show, such as clip.mov.",
         "device" | "system-audio" => "Enter the device key reported by this computer.",
         "network" => "Enter a stream address without a user name, password, ? or #.",
+        "admission" => "Enter the number of a source that the Admin admitted. / Escribe el número de una fuente que admitió el Admin.",
         "program-feed" | "preview-feed" => "Previous frame of the selected bus. No value needed. / Fotograma anterior del bus. Sin valor.",
         "scene" => "Enter the number of a scene of this show, and add it as a new input. / Escribe el número de una escena y añádela como entrada nueva.",
         "sequence" | "slideshow" | "slides" => image_help(kind),
@@ -223,6 +224,12 @@ priv fn import_plan(view: freemix.studio_admin.OutputView, files: str) -> Result
         items.push(freemix.protocol.WireImportItem { input: input_wire(ids[i]), name: move name, uri: asset_text(std.text.join(parts, " | ").trim()) })
     }
     .Ok(items)
+}
+
+/// Only the row and the rule are shown, never what the row says.
+priv fn input_list_edit(view: freemix.studio_admin.OutputView, text: str) -> Result<freemix.protocol.InputCommand, str> {
+    let rows = freemix.routing.parse_input_list(text) catch { e => return .Err(e.message.clone()) }
+    match (try freemix.routing.place_input_list(rows, view.catalogue.view_of(), view.input_categories.view_of())) { .Ok(edit) => .Ok(edit), .Err(e) => .Err(e.message.clone()) }
 }
 
 priv fn import_issue_text(issue: str) -> str {
@@ -319,6 +326,8 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
         }
         IN_IMPORT if is_image_kind(form.kind) =>
             return .Err("Image options cover the import list. Choose another source type to import. / Elija otro tipo de fuente para importar."),
+        // A pasted CSV or JSON list: every row in one edit, or none.
+        IN_IMPORT if freemix.routing.is_input_list(form.files) => return input_list_edit(view, form.files),
         IN_IMPORT => return .Ok(.Import { items: import_plan(view, form.files)? }),
         IN_GROUP_SAVE | IN_GROUP_REMOVE => return .Ok(.Categories { categories: planned_groups(view, form, tag == IN_GROUP_REMOVE)? }),
         _ => (),

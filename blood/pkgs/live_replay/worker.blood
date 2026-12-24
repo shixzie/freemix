@@ -40,6 +40,12 @@ priv struct Worker {
     closing: Vec<freemix.replay.EventId> = []
     jobs: Vec<JobNote>
     stale: bool = true
+    /// The desk has the library, so that it only needs to hear what changes.
+    library_told: bool = false
+    /// The library is not written anew before this time.
+    tidy_ns: u64 = 0
+    /// A large library's sidecars rest until then.
+    sheets_ns: u64 = 0
     floor: Floor
     /// The decks as the disk has them.
     decks_saved: SavedDecks
@@ -98,7 +104,7 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
         let at_ns = w.start_ns + (f.at_ns.to_i64() - w.host_ns.to_i64())
         // An old time is refused before it can count as a restart.
         if freemix.replay.SourceTimeline.latest(w.store.timeline, f.camera) is .Some(last) {
-            if at_ns <= last.synchronized_at_ns { refuse("camera ${f.camera.value}: time did not advance")? }
+            if at_ns <= last.synchronized_at_ns { refuse("invalid_value", "camera ${f.camera.value}: time did not advance")? }
         }
         // Heads and marks of a new segment included.
         if !frame_fits(mut w, frame_bytes(f) + 256) { return .Full }
@@ -191,6 +197,17 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
     .Some(move out)
 }
 
+/// Ticks and frame times are rounded down to nanoseconds, so a cursor may stop just before the frame that
+/// is due, and the one before would be shown twice. Moves it onto the frame.
+priv fn reach_frame(timeline: freemix.replay.SourceTimeline, mut c: freemix.replay.ReplayChannel) {
+    let soon = c.cursor_ns + freemix.replay.FRAME_ROUNDING_NS.to_i64()
+    if c.mode is .Recorded { timeline: range, .. } && soon >= range.end_ns { return }
+    if c.loop_range is .Some(range) && soon >= range.end_ns { return }
+    if (try freemix.replay.SourceTimeline.resolve(timeline, c.angle, soon)) is .Ok(o) {
+        c.cursor_ns = std.num.max<i64>(c.cursor_ns, o.synchronized_at_ns)
+    }
+}
+
 /// Runs the deck ticks that are due. Each presents the cursor and then moves it.
 priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
     let due = due_tick(w.rate, now_ns.saturating_sub(w.host_ns))
@@ -219,6 +236,8 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
         // Linked decks move together.
         if !hold_a { freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live) }
         if !w.decks.linked && !hold_b { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
+        if a_plays && !hold_a { reach_frame(w.store.timeline, mut w.decks.a) }
+        if b_plays && !hold_b { reach_frame(w.store.timeline, mut w.decks.b) }
         w.a.expect_ns = w.decks.a.cursor_ns
         w.b.expect_ns = w.decks.b.cursor_ns
         settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)
@@ -264,7 +283,7 @@ priv fn source_infos(w: Worker) -> Vec<ReplaySourceInfo> {
     out
 }
 
-priv fn note_library(w: Worker) needs { ReplayFeed, std.sys.Fs } {
+priv fn note_library(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
     let exports: Vec<ReplayExportInfo> = []
     for j in w.store.state.exports.jobs {
         let info = ReplayExportInfo { job: j.id, path: j.output_path.clone(), state: j.state.clone(), progress: j.progress() }
@@ -276,11 +295,22 @@ priv fn note_library(w: Worker) needs { ReplayFeed, std.sys.Fs } {
     }
     let incomplete = w.mount.state.events_missing_media.clone()
     for id in w.closing { incomplete.push(id) }
-    ReplayFeed.publish_library(ReplayLibrary {
-        events: w.store.state.events.events.clone(), reels: w.store.state.reels.clone(), exports
-        bins: w.store.state.events.folders.clone(), lists: w.store.state.events.lists.clone(), list_overrides: w.store.state.events.overrides.clone(), incomplete
+    let news = LibraryNews {
+        whole: !w.library_told, exports, lists: w.store.state.events.lists.clone(), list_overrides: w.store.state.events.overrides.clone(), incomplete
         recordings: w.store.state.recordings.clone()
-    })
+    }
+    let touched = freemix.replay.ReplayState.take_touched(mut w.store.state)
+    if w.library_told {
+        for id in touched.events { news.events.push((id, freemix.replay.EventDatabase.event(w.store.state.events, id))) }
+        for id in touched.bins { news.bins.push((id, freemix.replay.EventDatabase.folder(w.store.state.events, id))) }
+        for id in touched.reels { news.reels.push((id, freemix.replay.ReplayState.reel(w.store.state, id))) }
+    } else {
+        for e in w.store.state.events.events { news.events.push((e.id, .Some(e.clone()))) }
+        for b in w.store.state.events.folders { news.bins.push((b.id, .Some(b.clone()))) }
+        for r in w.store.state.reels { news.reels.push((r.id, .Some(r.clone()))) }
+    }
+    w.library_told = true
+    ReplayFeed.publish_library(move news)
 }
 
 priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
@@ -289,9 +319,10 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
     measure_again(mut w, now_ns)
     if w.closing.len() > 0 { check_closing(mut w) }
     if w.stale {
-        note_library(w)
-        // A session disk that refuses its sidecar must not hold up replay; the next change writes it again.
-        let _ = w.store.write_sheets()
+        note_library(mut w)
+        w.store.want_sheets()
+        // The rest of a large library follows a little at a time.
+        if now_ns >= w.sheets_ns { let _ = w.store.write_sheets(SHEET_EVENTS) }
         w.stale = false
     }
     ReplayFeed.publish(ReplayView {
@@ -376,6 +407,12 @@ priv fn take_turn(mut w: Worker) -> u64
     save_again(mut w, now)
     keep_decks_later(mut w, now)
     // Recording comes first: an export waits while the queue is filling.
+    if now >= w.sheets_ns && taken == 0 {
+        let more = w.store.write_sheets(SHEET_EVENTS)
+        // One that takes many rounds must not begin again at once while events keep coming.
+        if !more && w.store.state.events.events.len() > 1000 { w.sheets_ns = now + 10_000_000_000 }
+    }
+    tidy_when_idle(mut w, now)
     let busy = w.export is .Rendering { .. } || w.export is .Finishing { .. }
     let moved = false
     if ReplayFeed.relaxed() && has_export(w) { moved = export_some(mut w) }
@@ -387,6 +424,19 @@ priv fn take_turn(mut w: Worker) -> u64
         return next.saturating_sub(std.sys.Clock.now())
     }
     50_000_000
+}
+
+/// Events whose sidecar rows one round makes.
+priv const SHEET_EVENTS: u64 = 64
+
+/// A library file that is mostly about what is gone is written anew, which nobody should have to wait for.
+priv fn tidy_when_idle(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
+    if now_ns < w.tidy_ns || has_export(w) || w.unsaved || !w.captures.is_empty() { return }
+    if cued(w.decks.a) is .Some(_) || cued(w.decks.b) is .Some(_) { return }
+    if (try w.store.tidy_library(20_000)) is .Err(e) {
+        ReplayFeed.fault("library: ${e}")
+        w.tidy_ns = now_ns + 60_000_000_000
+    }
 }
 
 priv fn has_export(w: Worker) -> bool {
@@ -408,6 +458,8 @@ priv fn stop_worker(mut w: Worker)
     w.exporter.close()
     ReplayFeed.clear(.A)
     ReplayFeed.clear(.B)
+    w.store.want_sheets()
+    while w.store.write_sheets(1024) {}
     let closed = try w.store.close()
     w.unsaved = closed.is_err()
     let kept = try keep_decks(mut w, .Stable)
@@ -443,7 +495,7 @@ priv fn serve_quad(c: LiveReplayConfig)
     let quad = new_quad_work()
     while !ReplayFeed.stopping() && !std.tasks.scope_cancelled() {
         let spare = take_turn(mut w)
-        let rest = quad_turn(mut quad, w, spare)
+        let rest = quad_turn(mut quad, mut w, spare)
         if music_turn(mut w) { rest = std.num.min<u64>(rest, 5_000_000) }
         if decode_turn(mut w, std.sys.Clock.now()) { rest = std.num.min<u64>(rest, 1_000_000) }
         if rest > 0 { ReplayFeed.rest(std.num.min<u64>(rest, 50_000_000)) }

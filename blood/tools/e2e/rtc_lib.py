@@ -42,8 +42,8 @@ def voice(path, tone):
 
 
 class Studio:
-    def __init__(self, name, inputs, rules=(), extra=(), rtc="127.0.0.1"):
-        """`inputs` carry guests: silent colour inputs, made here."""
+    def __init__(self, name, inputs, rules=(), extra=(), rtc="127.0.0.1", web="127.0.0.1", env={}):
+        """`inputs` carry guests: silent colour inputs, made here. `web` is where the page is served."""
         self.name, self.inputs = name, inputs
         self.web, self.control = free_port(), free_port()
         self.rtc = free_port(socket.SOCK_DGRAM)
@@ -53,7 +53,7 @@ class Studio:
         self.keys = {role: secrets.token_hex(32) for role in ("OPERATOR", "VIEWER", "ADMIN")}
         subprocess.run([BIN + "/freemix-cli", "new", self.bundle], check=True, stdout=subprocess.DEVNULL)
         self.prepare(rules)
-        words = [BIN + "/freemixd", "serve", self.bundle, "--native-media", "--web-listen", "127.0.0.1:%d" % self.web, "--control-listen", "127.0.0.1:%d" % self.control,
+        words = [BIN + "/freemixd", "serve", self.bundle, "--native-media", "--web-listen", "%s:%d" % (web, self.web), "--control-listen", "127.0.0.1:%d" % self.control,
                  "--web-state-dir", self.state, "--web-tls", "--web-host", HOST, "--web-host", "127.0.0.1",
                  "--guest-voice", ",".join(map(str, inputs)), "--record-program", self.record]
         if rtc:
@@ -61,10 +61,9 @@ class Studio:
         if rules:
             words += ["--input-triggers", self.rules]
         self.log = open("%s/%s.log" % (WORK, name), "w")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}
-        self.env = dict(env, HOME=WORK)
+        self.env = dict({k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}, HOME=WORK)
         self.child = subprocess.Popen(words + list(extra), stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
-                                      env=dict(self.env, **{"FREEMIX_%s_TOKEN" % k: v for k, v in self.keys.items()}))
+                                      env=dict(self.env, **{"FREEMIX_%s_TOKEN" % k: v for k, v in self.keys.items()}, **env))
         self.began = time.monotonic()
 
         def up():
@@ -128,6 +127,28 @@ class Studio:
         self.seen = json.loads(done.stdout)
         return int(deep(self.seen, "desiredProgram"))
 
+    def take(self, number):
+        """Puts an input on Program, as an agent with permission to switch would."""
+        if self.program() == number:
+            return
+        for left in (4, 3, 2, 1, 0):  # the show may move on in between
+            # Choosing what is chosen already is refused.
+            self.program()
+            ready = "const p = s;" if deep(self.seen, "preview") == str(number) else \
+                "const p = await fm.switcher.preview({project: s.project, log: s.log, revision: s.revision, input: '%d', retryKey: 'p%d'});" % (number, time.monotonic_ns())
+            code = """const s = await fm.show.get({});
+%s
+await fm.switcher.cut({project: s.project, log: s.log, revision: p.revision, retryKey: 'c%d'});
+return 'taken';
+""" % (ready, time.monotonic_ns())
+            done = subprocess.run([BIN + "/freemix-cli", "code", "--control", "127.0.0.1:%d" % self.control, "--project", str(deep(self.seen, "project")), "--grant", "switch"],
+                                  input=code, capture_output=True, text=True, timeout=40, env=dict(self.env, FREEMIX_CONTROL_TOKEN=self.keys["OPERATOR"]))
+            if done.returncode == 0:
+                break
+            if not left:
+                raise Failed("freemix-cli code: %s\n%s" % ((done.stderr or done.stdout)[-600:], json.dumps(self.seen)[:400]))
+        wait("input %d is on Program" % number, 5, lambda: self.program() == number, 0.1)
+
     def people(self):
         return json.loads(self.cli("guests", "--json"))["people"]
 
@@ -184,8 +205,8 @@ class Studio:
 
 class Chromium(web_cdp.Browser):
     """With a camera and microphone of its own."""
-    def __init__(self, name, trust, video=None, audio=None, more=(), shows=None):
-        """`shows` is the title of the tab that is picked when a page asks for a screen."""
+    def __init__(self, name, trust, video=None, audio=None, more=(), shows=None, studio="127.0.0.1"):
+        """`studio` is the address behind HOST. `shows` is the title of the tab that is picked when a page asks for a screen."""
         self.profile, home = "%s/%s.profile" % (WORK, name), "%s/%s.home" % (WORK, name)
         for one in (self.profile, home):
             shutil.rmtree(one, ignore_errors=True)
@@ -197,7 +218,7 @@ class Chromium(web_cdp.Browser):
                  "--disable-component-update", "--disable-sync", "--disable-dev-shm-usage", "--autoplay-policy=no-user-gesture-required",
                  "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
                  "--use-fake-device-for-media-stream",
-                 "--host-resolver-rules=MAP %s 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" % HOST]
+                 "--host-resolver-rules=MAP %s %s, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE 198.51.100.10" % (HOST, studio)]
         # The fake permission window would also answer for the screen, with a test pattern.
         words.append("--auto-select-tab-capture-source-by-title=" + shows if shows else "--use-fake-ui-for-media-stream")
         self.asks = bool(shows)
@@ -216,17 +237,40 @@ class Chromium(web_cdp.Browser):
         threading.Thread(target=self.listen, daemon=True).start()
 
 
+FOX_TONE = 700
+
+
+def FirefoxGuests(trust, more={}):
+    """Firefox with its own test camera (a pattern that changes colour) and test tone."""
+    import web_bidi
+    # Without any sound device its audio clock stands still.
+    if "PULSE_SERVER" not in os.environ:
+        place = WORK + "/sound.sock"
+        subprocess.run(["pulseaudio", "-n", "--daemonize=yes", "--exit-idle-time=-1", "--log-target=file:%s/pulse.log" % WORK, "--load=module-null-sink",
+                        "--load=module-native-protocol-unix auth-anonymous=1 socket=" + place], env=dict(os.environ, HOME=WORK, XDG_RUNTIME_DIR=WORK), capture_output=True)
+        wait("a sound server starts", 10, lambda: os.path.exists(place), 0.1)
+        os.environ["PULSE_SERVER"] = "unix:" + place
+    fox = web_bidi.Firefox("fox", trust, dict({
+        "media.navigator.streams.fake": True, "media.navigator.permission.disabled": True, "media.navigator.audio.fake_frequency": FOX_TONE,
+        "media.autoplay.default": 0, "media.autoplay.blocking_policy": 0, "media.peerconnection.ice.loopback": True,
+    }, **more))
+    fox.asks = False
+    return fox
+
+
 # Only watches: the page's own script makes and drives the connection.
 SPY = """
-globalThis.__peers=[];
+globalThis.__peers=[];globalThis.__path=[];globalThis.__asked=[];
+{const plain=fetch;globalThis.fetch=async(u,o)=>{const r=await plain(u,o);if(/media.rtc($|.)/.test(String(u))){__asked.push([r.status,(o.body||'')+'',await r.clone().text()]);}return r;};}
 if(globalThis.RTCPeerConnection){const Real=RTCPeerConnection;
-globalThis.RTCPeerConnection=class extends Real{constructor(...a){super(...a);__peers.push(this);}};}
+globalThis.RTCPeerConnection=class extends Real{constructor(...a){super(...a);__peers.push(this);this.addEventListener('iceconnectionstatechange',()=>__path.push(Math.round(performance.now())+' '+this.iceConnectionState));this.addEventListener('connectionstatechange',()=>__path.push(Math.round(performance.now())+' ='+this.connectionState));}
+  async setRemoteDescription(d){globalThis.__answer=d.sdp;try{return await super.setRemoteDescription(d);}catch(e){globalThis.__why=String(e);throw e;}}};}
 globalThis.__look=async()=>{
-  const pc=__peers.at(-1),out={state:pc?pc.connectionState:'none',note:document.getElementById('media').textContent,status:document.getElementById('status').textContent};
+  const pc=__peers.at(-1),out={why:globalThis.__why,path:__path.join(' '),tries:__peers.length,state:pc?pc.connectionState:'none',note:document.getElementById('media').textContent,status:document.getElementById('status').textContent};
   if(pc&&pc.connectionState==='connected')for(const s of (await pc.getStats()).values()){
     if(s.type==='inbound-rtp')out['in_'+s.kind]={packets:s.packetsReceived,lost:s.packetsLost,frames:s.framesDecoded||0,dropped:s.framesDropped||0,energy:s.totalAudioEnergy||0,freezes:s.freezeCount||0};
     if(s.type==='outbound-rtp')out['out_'+s.kind+(s.mid>1?s.mid:'')]={packets:s.packetsSent,frames:s.framesSent||0,width:s.frameWidth||0,again:s.retransmittedPacketsSent||0};
-    if(s.type==='candidate-pair'&&s.nominated)out.pair=[s.localCandidateId,s.remoteCandidateId].map(id=>id);
+    if(s.type==='candidate-pair'&&s.nominated&&s.state==='succeeded'){const all=await pc.getStats();out.pair=[s.localCandidateId,s.remoteCandidateId].map(id=>{const c=all.get(id);return c.candidateType+' '+(c.relayProtocol||c.protocol)+' '+c.address+':'+c.port;});}
   }
   const b=document.getElementById('screenshare');out.offer=!!b&&!b.hidden&&b.textContent;
   const v=document.getElementById('return');
@@ -243,10 +287,13 @@ class Guest:
     def __init__(self, studio, browser, name, camera=True):
         self.studio, self.name = studio, name
         self.context = browser.context()
-        self.page = Page(browser, self.context, 900, 900, False)
+        self.page = browser.page(self.context, 900, 900, False)
         if browser.asks:
             browser.call("Browser.grantPermissions", {"permissions": ["audioCapture", "videoCapture"], "origin": studio.url("").rstrip("/"), "browserContextId": self.context})
-        self.page.call("Page.addScriptToEvaluateOnNewDocument", {"source": SPY})
+        if isinstance(browser, web_cdp.Browser):
+            self.page.call("Page.addScriptToEvaluateOnNewDocument", {"source": SPY})
+        else:
+            browser.call("script.addPreloadScript", {"functionDeclaration": "()=>{%s}" % SPY, "contexts": [self.page.id]})
         self.page.open(studio.url("/guest#invite=" + studio.invite(name)))
         self.page.run("document.getElementById('name').value=%s" % json.dumps(name))
         self.page.press("#join")
@@ -254,19 +301,37 @@ class Guest:
         self.page.press("#micon")
         if camera:
             self.page.press("#camon")
-        self.page.press("#tone")
-        self.shown("#heard")
+        for turn in range(3):
+            self.page.press("#tone")
+            try:
+                self.shown("#heard", 6)
+                break
+            except Failed:
+                if turn == 2:
+                    raise
+                print("  info %s: the test tone needed another press" % self.name, flush=True)
         self.page.press("#heard")
         self.id = wait(name + " waits in the lobby", 15, lambda: next((p["guest"] for p in studio.people() if p["name"] == name and p["report"]
                        and p["report"]["microphone"] == "Ready"), None), 0.2)[0]
 
-    def shown(self, css):
-        wait("%s sees %s" % (self.name, css), 15, lambda: self.page.safe("!document.querySelector('%s').hidden" % css))
+    def shown(self, css, seconds=15):
+        wait("%s sees %s" % (self.name, css), seconds, lambda: self.page.safe("!document.querySelector('%s').hidden" % css))
 
     def share(self, what, on=True):
-        if self.page.run("document.getElementById('%sshare').getAttribute('aria-pressed')" % what) != ("true" if on else "false"):
-            wait(what + " can be shared", 10, lambda: not self.page.run("document.getElementById('%sshare').disabled" % what))
+        """Presses until the page shows it: a page that is drawn anew just then moves the button away from under the pointer."""
+        want = "true" if on else "false"
+        pressed = lambda: self.page.run("document.getElementById('%sshare').getAttribute('aria-pressed')" % what) == want
+        if pressed():
+            return
+        wait(what + " can be shared", 10, lambda: not self.page.run("document.getElementById('%sshare').disabled" % what))
+        for turn in range(3):
             self.page.press("#%sshare" % what)
+            for _ in range(20):
+                if pressed():
+                    return
+                time.sleep(0.05)
+            print("  NOTE %s: the press on %sshare went beside it" % (self.name, what), flush=True)
+        raise Failed("%s cannot press %sshare" % (self.name, what))
 
     def enter(self, input_id, share=("mic", "cam")):
         """Admitted, put on an input, and connected."""
@@ -290,6 +355,15 @@ class Guest:
 
     def look(self):
         return self.page.run("__look()")
+
+    def told(self):
+        """For a failure: how the page tried, and what the studio answered."""
+        lines = [self.page.run("__path.join(' ')+' '+(globalThis.__why||'')")]
+        for status, asked, got in self.page.run("__asked"):
+            if "cut_sound" in asked:
+                continue
+            lines += [str(status), asked[:6000].replace("\\r\\n", "\n"), got[:3000].replace("\\r\\n", "\n")]
+        return "\n".join(lines)
 
 
 def reds(rgb):

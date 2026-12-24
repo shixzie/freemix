@@ -114,7 +114,8 @@ test "relay desk: agents pair nodes only with the pairing grant and an administr
         let _ = agt_err(agt_call("relay.nodes", "{}", "station")?, "grant_required")?
         let page = agt_ok(agt_call("relay.nodes", "{}", "pairing")?)?
         assert agent_text(page, "studio_code")? == RNT_OTHER && agent_text(page.get("waiting")?.at(0)?, "code")? == RNT_FIRST && agent_text(page, "revision")? == "5"
-        let order = "{\"node\":\"edit\",\"code\":\"${RNT_FIRST}\",\"camera\":true,\"screen\":false}"
+        let run = "{\"project\":\"1\",\"log\":\"log-1\",\"retryKey\":\"n.1\","
+        let order = "${run}\"node\":\"edit\",\"code\":\"${RNT_FIRST}\",\"camera\":true,\"screen\":false}"
         for bad in [order.replace("true", "false"), order.replace("00000008", "0000000"), order.replace("edit", "a b")] {
             let _ = agt_err(agt_call("relay.approve", bad, "pairing")?, "invalid_argument")?
         }
@@ -122,6 +123,6 @@ test "relay desk: agents pair nodes only with the pairing grant and an administr
         let done = agt_ok(agt_call("relay.approve", order, "pairing")?)?
         assert agent_text(done.get("nodes")?.at(0)?, "node")? == "edit"
         assert RntDesk.asked()[2] == .Approve { node: "edit", code: RNT_FIRST, sources: [.Camera], replace: false }
-        let _ = agt_ok(agt_call("relay.revoke", "{\"node\":\"edit\",\"code\":\"${RNT_FIRST}\"}", "pairing")?)?
+        let _ = agt_ok(agt_call("relay.revoke", "${run}\"node\":\"edit\",\"code\":\"${RNT_FIRST}\"}", "pairing")?)?
     } } } }
 }

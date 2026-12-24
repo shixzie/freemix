@@ -1,0 +1,126 @@
+namespace freemixd_main
+
+// MIDI timecode in and out of one granted device (--timecode-midi NAME).
+//
+//   the surface's MIDI connection --> TimecodeMidi --> the timecode desk
+//   the timecode desk's own count --> quarter-frame messages --> the device
+//
+// The device may also be a control surface: its connection is shared, because
+// Linux gives a device to one program once. Everything runs on the reactor.
+
+pub const TIMECODE_MIDI_HELP: str = "  --timecode-midi NAME           let the show follow MIDI timecode from this MIDI device, and send\n                                its own there; 'clock timecode midi=in|out|both' selects it\n"
+priv const TIMECODE_MIDI_OPTION: str = "--timecode-midi"
+priv const TIMECODE_MIDI_WAITING: u64 = 256
+
+pub service TimecodeMidi default TimecodeMidi.Off {
+    /// Before the first call of `timecode_take`.
+    fn timecode_grant(name: str)
+    /// Nothing without a grant. Else whether the device is plugged in, and what it sent.
+    fn timecode_take() -> Option<(bool, Vec<MidiEvent>)>
+    fn timecode_send(bytes: [u8]) -> bool
+    fn timecode_end()
+}
+
+pub layer TimecodeMidi.Off: TimecodeMidi {
+    fn timecode_grant(name: str) { () }
+    fn timecode_take() -> Option<(bool, Vec<MidiEvent>)> { .None }
+    fn timecode_send(bytes: [u8]) -> bool { false }
+    fn timecode_end() { () }
+}
+
+/// The media side of it. The answer is what to send.
+pub service TimecodeLine {
+    fn timecode_line(here: bool, events: [MidiEvent], now_ms: u64) -> Vec<Vec<u8>>
+}
+
+priv layer TimecodeTicker: http.Ticker needs { http.Ticker, TimecodeMidi, TimecodeLine } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Continue {
+            if TimecodeMidi.timecode_take() is .Some((here, events)) {
+                for message in TimecodeLine.timecode_line(here, events.view_of(), now_ms) { let _ = TimecodeMidi.timecode_send(message.view_of()) }
+            }
+        } else { TimecodeMidi.timecode_end() }
+        action
+    }
+}
+
+/// Takes `--timecode-midi` out of `args`.
+pub fn take_timecode_midi_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let name: Option<str> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${TIMECODE_MIDI_OPTION}=")
+        if raw != TIMECODE_MIDI_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        if name.is_some() { fail osc_arg_error("duplicate option `--timecode-midi`") }
+        let value: str = ""
+        if joined { value = raw[TIMECODE_MIDI_OPTION.len() + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() || value.len() > 128 { fail osc_arg_error("--timecode-midi needs the name of a MIDI device") }
+        name = .Some(value)
+    }
+    (rest, name)
+}
+
+// ------------------------------------------------------------- in the driver
+
+/// The slot of the timecode device, unless a surface has it already. Surfaces
+/// have far fewer.
+priv const MIDI_TIMECODE_SLOT: u64 = 255
+
+/// The timecode device's own slot, if no surface slot has its name.
+priv fn midi_timecode_slots(d: MidiDriver, move ports: Vec<MidiSlot>) -> Vec<MidiSlot> {
+    let out = ports
+    if d.timecode is .Some(name) && !(out.any { s => s.name == name }) { out.push(MidiSlot { slot: MIDI_TIMECODE_SLOT, name: name.clone() }) }
+    move out
+}
+
+priv fn midi_timecode_heard(mut d: MidiDriver, slot: u64, event: MidiEvent) {
+    if d.timecode != Option.Some(d.slots[slot].name.clone()) { return }
+    // Nobody took them for seconds: the oldest say least.
+    if d.heard.len() >= TIMECODE_MIDI_WAITING { d.heard.drop_front(1) }
+    d.heard.push(event)
+}
+
+/// The system is opened once, for surfaces or for timecode.
+priv fn midi_system_on(mut d: MidiDriver) -> bool needs { MidiSystem } {
+    if !d.system { d.system = MidiSystem.open() }
+    d.system
+}
+
+/// The desk's side: messages in, and what is due out.
+priv fn timecode_midi_turn(mut desk: TimecodeDesk, here: bool, events: [MidiEvent], now_ms: u64) -> Vec<Vec<u8>> {
+    desk.midi_here = here
+    if desk.mtc.take() is .Some(f) {
+        for event in events {
+            match event {
+                .Short { first, second, .. } => if first == 0xF1 { f.quarter(second, now_ms.to_f64()) }
+                .Place { hours, minutes, seconds, frames, .. } => f.full([hours, minutes, seconds, frames], now_ms.to_f64())
+                .Changed { .. } => ()
+            }
+        }
+        desk.mtc = .Some(move f)
+    }
+    let .Some(grid) = desk.grid else { return [] }
+    let sends = desk.setup is .Some(setup) && setup.midi is .Some(way) && way.sends()
+    if !sends || !here {
+        desk.sender = freemix.timecode_ltc.MtcSender.new()
+        return []
+    }
+    let nominal = grid.rate.fps_nominal()
+    let parts: u64 = if nominal <= 30 { 1 } else if nominal <= 60 { 2 } else { 4 }
+    let .Some(number) = timecode_at(desk, grid.frame, grid.rate) else { return [] }
+    if nominal % parts != 0 { return [] }
+    // Between two frames of the show it runs on, but never past the next one.
+    let gone = std.f64.max(0.0, std.f64.min(1.0, (now_ms.to_f64() - grid.due) / timecode_frame_ms(grid.rate)))
+    desk.sender.due((number.to_f64() + gone) / parts.to_f64(), nominal / parts, grid.rate.is_drop_frame(), now_ms)
+}

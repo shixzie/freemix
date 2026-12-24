@@ -34,6 +34,8 @@ priv struct DtState {
     delay: LtState = LtState {}
     plugins: PnState = PnState {}
     guests: GtState = GtState {}
+    /// Replay commands are refused with this word and sentence.
+    replay_no: Option<(str, str)> = .None
 }
 
 priv struct DtIso {
@@ -70,7 +72,7 @@ priv shareable service DtDaemon {
     fn guests() -> GtState
 }
 
-priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet) }
+priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet), ReplayNo(str, str) }
 
 priv fn dt_line(message: freemix.protocol.ServerMessage) -> str {
     match (try freemix.protocol.encode_server_line(message)) { .Ok(line) => line, .Err(_) => "" }
@@ -109,13 +111,19 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
         s.race = false
         s.revision += 1
     }
-    let result: freemix.protocol.CommandResult = if c.expected_revision != .Some(s.revision) {
+    let result: freemix.protocol.CommandResult = if c.payload is .Replay { .. } | .Reel { .. } && s.replay_no is .Some((word, text)) {
+        .Rejected {
+            id: c.id.clone(), code: "conflict", message: text.clone(), fields: [freemix.protocol.FieldIssue.new("replay", word, text)]
+            current_revision: s.revision, retryable: false, reason: .Some(.Conflict)
+        }
+    } else if c.expected_revision != .Some(s.revision) && !(c.payload is .AudioRoute { operation } && operation.is_live()) {
         dt_refused(c.id, s.revision, "revision_conflict", "stale")
     } else {
         let plan: Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> = match c.payload {
             .Cue { operation } => freemix.control.cue_desk_plan(s.show, operation, s.show.current_frame),
             .Mixer { operation } => freemix.control.mixer_plan(operation, s.show),
             .MicAutomix { operation } => mt_plan(s.show, operation),
+            .AudioRoute { operation } => rt_plan(s, operation, c.expected_revision),
             .Plugins { operation } => pn_plan(s.show, s.role, operation),
             _ => freemix.control.command_payload_to_engine_plan(c.payload, s.show, s.show.current_frame),
         }
@@ -221,11 +229,13 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
                 .Ok(msg) => dt_line(.MixerDesk(msg)), .Err(_) => dt_error(req.request_id, "unavailable"),
             }
         }
+        .SnapshotRequest(_) => dt_line(.Snapshot(freemix.control.snapshot_from_show(s.show, s.revision, freemix.control.ControlConfig.default_server().engine_identity()))),
         .IsoDeskRequest(req) => dt_line(.IsoDesk(s.iso_status(req.request_id))),
         .IsoControlRequest(req) => s.iso_control(req),
         .ScriptDeskRequest(req) => if muted { "" } else { { let server = s.server(); pt_scripts(mut s, server, req) } },
         .ClockDeskRequest(req) => if muted { "" } else { pt_clocks(s, req) },
         .FeedDeskRequest(req) => pt_feeds(mut s, s.server(), req),
+        .AudioRoutesRequest(req) => if muted { "" } else { rt_read(s, s.server(), req) },
         .MicDeskRequest(req) => if muted { "" } else { mt_read(s, s.server(), req) },
         .PtzDeskRequest(req) => zt_read(mut s, s.server(), req.request_id),
         .PtzControlRequest(req) => zt_order(mut s, req),
@@ -295,6 +305,7 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
                 .Ptz(edit) => zt_set(mut s.ptz, edit),
                 .Delay(edit) => lt_set(mut s.delay, edit),
                 .RestartLose => s.plugins.lose = true,
+                .ReplayNo(word, text) => s.replay_no = .Some((word.clone(), text.clone())),
                 .Guests(edit) => gt_set(mut s.guests, edit),
             }
         }
@@ -317,10 +328,12 @@ priv fn dt_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind,
 priv layer DtNet: std.sys.Net needs { DtDaemon } {
     fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
         DtDaemon.dial()
-        std.os.from_raw(DT_FD)
+        std.os.from_raw(DT_FD + DtDaemon.counts().0.to_i32())
     }
     fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { DtDaemon.hear(bytes) }
-    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+    // This daemon has one session: the one before ends with the next.
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() != DT_FD + DtDaemon.counts().0.to_i32() { return 0 }
         let .Some(got) = DtDaemon.take(max) else { fail dt_io(.WouldBlock) }
         into.push_bytes(got)
         got.len()
@@ -337,7 +350,8 @@ priv layer DtNet: std.sys.Net needs { DtDaemon } {
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail dt_io(.Invalid) }
     fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail dt_io(.Invalid) }
     fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail dt_io(.Invalid) }
-    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() != DT_FD + DtDaemon.counts().0.to_i32() { fail dt_io(.Invalid) }
         if offset >= tx.len() { fail dt_io(.Invalid) }
         let n = std.num.min<u64>(tx.len() - offset, 47)
         DtDaemon.hear(tx.view_range(offset, offset + n))

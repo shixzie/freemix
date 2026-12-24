@@ -10,6 +10,9 @@ pub struct VmixCall {
     pub function: str
     pub op: VmixOp
     pub parameters: Vec<VmixParameter>
+    /// The other role of the same connection, for the few functions with one
+    /// part that editors do and another that operators do.
+    pub also: Option<freemix.ingress.CallerContext> = .None
 }
 
 /// One call being carried out.
@@ -205,10 +208,12 @@ priv fn vmix_bus_of(name: str) -> u8 fails { ApiError } {
 /// or that the show was already as the call wants it.
 pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState,
     call: VmixCall, id: str, now_ms: u64, mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
-    let job = VmixJob { caller, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
+    // Whoever's token it is, what comes in here is a vMix panel or program.
+    let job = VmixJob { caller: freemix.ingress.CallerContext { via: .Some(.Vmix), ..caller }, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
+    if call.also is .Some(other) { job.call.also = .Some(freemix.ingress.CallerContext { via: .Some(.Vmix), ..other }) }
     // Those desks time their work with the clock of the vMix listeners.
     if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .Replay(_)
-        | .SlowMotion | .SaveDelay {
+        | .SlowMotion | .SaveDelay | .VolumeFade(_) | .LayerSwap(_) | .DelayRecord(_) | .Fullscreen(_) {
         fail vmix_unavailable("this function needs the vMix listener")
     }
     // Also where nothing would have to change, as with an overlay that is off.
@@ -340,6 +345,18 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         .SlowMotion => vmix_slow_motion(mut job)?,
         .SaveDelay => vmix_save_delay(mut job)?,
         .KeyPress => vmix_key(mut job)?,
+        .VolumeFade(bus) => vmix_fade(mut job, mut presets, bus)?,
+        .Fullscreen(want) => vmix_fullscreen(mut job, mut presets, want)?,
+        .FullscreenSource(slot) => vmix_fullscreen_source(mut job, slot)?,
+        .Srt(want) => vmix_srt(mut job, want)?,
+        .Auto(what, on) => vmix_auto(mut job, what, on)?,
+        .VirtualInput => {
+            let source = job.input()?
+            let input = vmix_free_input(job)?
+            job.send(.Inputs { operation: .Duplicate { source, input, name: .None } })?
+        }
+        .LayerSwap(both) => vmix_swap_layers(mut job, mut presets, both)?,
+        .DelayRecord(want) => vmix_record_delay(mut job, mut presets, want)?,
         .Undo => match snapshot.edit_history.next_undo {
             .Some(expected_edit) => job.send(.Undo { expected_edit })?,
             .None => fail vmix_unavailable("there is nothing to undo"),

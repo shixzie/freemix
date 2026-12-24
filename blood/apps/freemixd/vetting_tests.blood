@@ -1,0 +1,267 @@
+namespace freemixd_main
+
+// ---- With real processes -----------------------------------------------------
+
+/// Stands for the daemon's executable: leaves a line for each start, waits a little, and does what its input says.
+priv const VT_CHECKER: str = "#!/bin/sh
+echo \"$$1 $$2\" >> \"$${0%/*}/starts\"
+sleep 0.05
+case \"$$(cat)\" in *trap*) exit 101 ;; *killed*) kill -9 $$$$ ;; *slow*) exec sleep 30 ;; esac
+exit 0
+"
+
+priv bundle VtRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.tasks.PoolTasks }
+
+priv fn vt_checker(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/checker"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(VT_CHECKER).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    let _ = wrote?
+    path
+}
+
+priv fn vt_check(text: str) -> Option<VetFault> needs { Vetting } { Vetting.check(.Playlist, std.bytes.of_str(text).view_of()) }
+
+test "vetting: a child that ends badly refuses its input, and the same input needs no second child" {
+    provide { VtRig } {
+        let dir = std.test.TempDir.with_prefix("fmvet")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let place = std.test.TempDir.path(dir).clone()
+        let program = vt_checker(place)?
+        provide { Vetting.Live(VetLaunch { program }) } {
+        assert vt_check("fine") == .None && vt_check("fine") == .None
+        assert vt_check("a trap") == .Some(.Crashed) && vt_check("a trap") == .Some(.Crashed)
+        assert vt_check("killed") == .Some(.Crashed)
+        // The kind belongs to the question.
+        assert Vetting.check(.Lut, std.bytes.of_str("fine").view_of()) == .None
+        assert Vetting.counts() == VetCounts { tried: 4, known: 2, refused: 2, most_at_once: 1 }
+        let starts = std.sys.Fs.read_text("${place}/starts")?
+        assert starts == "try-input playlist\ntry-input playlist\ntry-input playlist\ntry-input lut\n"
+    }
+    }
+}
+
+test "vetting: a child past its deadline is ended, and is tried again the next time" {
+    provide { VtRig } {
+        let dir = std.test.TempDir.with_prefix("fmvet")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let place = std.test.TempDir.path(dir).clone()
+        let program = vt_checker(place)?
+        provide { Vetting.Live(VetLaunch { program, deadline_ms: .Some(300) }) } {
+        let before = std.sys.Clock.now()
+        assert vt_check("slow") == .Some(.TooSlow) && vt_check("slow") == .Some(.TooSlow)
+        assert std.sys.Clock.now() - before < 5_000_000_000 && Vetting.counts().tried == 2
+    }
+    }
+}
+
+test "vetting: without a checker nothing is trusted, and nothing is remembered" {
+    provide { VtRig } { provide { Vetting.Live(VetLaunch { program: "/nowhere/freemixd" }) } {
+        assert vt_check("fine") == .Some(.NoChecker) && vt_check("fine") == .Some(.NoChecker)
+    } }
+    assert VetFault.NoChecker.passes_later() && VetFault.Busy.passes_later() && !VetFault.Crashed.passes_later()
+}
+
+test "vetting: of twenty callers two are served at a time, eight wait and the others are told so" {
+    provide { VtRig } {
+        let dir = std.test.TempDir.with_prefix("fmvet")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let place = std.test.TempDir.path(dir).clone()
+        let program = vt_checker(place)?
+        provide { Vetting.Live(VetLaunch { program }) } {
+        let answers: Vec<Option<VetFault>> = []
+        scope {
+            let tasks: Vec<std.tasks.Task<Option<VetFault>, std.tasks.NoError>> = []
+            for i in 0..20u64 { tasks.push(fork { vt_check("caller ${i}") }) }
+            for task in move tasks {
+                answers.push(match std.tasks.Task.join(move task) { .Ok(answer) => answer, .Err(_) => .Some(.Crashed) })
+            }
+        }
+        let busy: u64 = 0
+        for answer in answers {
+            assert answer is .None | .Some(.Busy)
+            if answer is .Some(_) { busy += 1 }
+        }
+        let counts = Vetting.counts()
+        assert counts.most_at_once <= 2 && counts.tried + busy == 20 && counts.tried >= 10 && counts.refused == busy
+    }
+    }
+}
+
+// ---- The child ---------------------------------------------------------------
+
+test "vetting: every kind has a word of its own, and only this command is taken" {
+    let seen: Vec<str> = []
+    for kind in VET_KINDS {
+        assert vet_kind(vet_word(kind)) == .Some(kind) && !seen.contains(vet_word(kind))
+        seen.push(vet_word(kind))
+    }
+    assert vet_kind("Project") == .None && vet_kind("") == .None
+    assert vet_contains(b"xxword-trapyy", "word-trap") && !vet_contains(b"word-tra", "word-trap") && !vet_contains(b"", "a")
+}
+
+test "vetting: the child reads each kind to its end, whatever is in it" {
+    provide { std.sys.MemFs } {
+        for kind in VET_KINDS {
+            if kind == .SelftestTrap { continue }
+            for text in ["", "{}", "#EXTM3U\nC:\\États.mp4\n", "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", "<svg fill='#abé'/>", "\u{0}asm"] {
+                try_input(kind, std.bytes.of_str(text).view_of())
+            }
+        }
+    }
+}
+
+priv fn vt_project(root: str) needs { std.sys.Fs, freemix.persistence.ProjectPersistence }
+    fails { BootError, freemix.ingress.AuthorityError } {
+    let ready = ensure_daemon_bundle(root)?
+    let core = freemix.control.recover_control_core(freemix.control.ControlConfig.demo().with_bundle(root).with_project(ready.project), root)?
+    let _ = freemix.control.save_control_project(mut core)?
+}
+
+test "vetting: a packed project opens in the child as it does here" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        assert vet_pack("none.freemix")? is .None
+        vt_project("show.freemix")?
+        freemix.persistence.ensure_dir("show.freemix/journal")?
+        std.sys.Fs.write_atomic("show.freemix/journal/.stage", b"left over")?
+        let module = std.bytes.of_str("\u{0}asm not much of a module")
+        let kept = freemix.persistence.store_asset("show.freemix", module.view_of())?
+        let _ = freemix.persistence.store_asset("show.freemix", b"a picture")?
+        let .Some(pack) = vet_pack("show.freemix")? else { assert false; return }
+        vet_unpack(pack.view_of())?
+        for name in ["project.json", kept.key.clone()] {
+            assert std.sys.Fs.read("${VET_ROOT}/${name}")?.view_of() == std.sys.Fs.read("show.freemix/${name}")?.view_of()
+        }
+        assert freemix.persistence.list_assets(VET_ROOT)?.len() == 1 && !std.sys.Fs.exists("${VET_ROOT}/journal/.stage")?
+        assert ensure_daemon_bundle(VET_ROOT)?.project == ensure_daemon_bundle("show.freemix")?.project
+        // Cut anywhere, it is only shorter.
+        for len in [0u64, 7, 8, 20, pack.len() - 1] { vet_unpack(pack.view_of()[0..len])? }
+    }
+}
+
+// ---- The start ---------------------------------------------------------------
+
+/// Fails the project files with one of these words in them.
+priv layer VtJudge(bad: Vec<str>, fault: VetFault): Vetting {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<VetFault> {
+        for word in bad { if kind == .Project && vet_contains(bytes, word) { return .Some(fault) } }
+        .None
+    }
+    fn counts() -> VetCounts { VetCounts {} }
+}
+
+test "vetting: a project that fails the checker is left alone, and a stand-in runs without its grants" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let own = ensure_daemon_bundle("show.freemix")?
+        own.project.name = "Trapping Show"
+        freemix.persistence.save_project_bundle("show.freemix", own.project)?
+        let before = std.sys.Fs.read("show.freemix/project.json")?
+        let options = daemon_options("show.freemix")?
+        options.import_files = ["/a.mov"]
+        options.data_feeds = .Some("/feeds.json")
+        let native = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+        native.capture_inputs = [2]
+        native.record_program = .Some("/tapes/show.mov")
+        options.native = .Some(native)
+        provide { VtJudge(["Trapping Show"], .Crashed) } {
+            for _ in 0..2 {
+                let chosen = choose_project(options)?
+                assert chosen.bundle == "show.standby.freemix"
+                assert chosen.import_files.is_empty()
+                assert chosen.data_feeds == .None
+                assert chosen.keys == options.keys
+                assert chosen.port == options.port
+                assert chosen.native is .Some(c) && c.project == chosen.bundle && c.capture_inputs.is_empty() && c.record_program == .None
+                let ready = ensure_daemon_bundle(chosen.bundle)?
+                assert ready.status == .LoadedExisting && ready.project.name == "NOT OPENED: show.freemix" && ready.project.id != own.project.id
+            }
+            assert std.sys.Fs.read("show.freemix/project.json")?.view_of() == before.view_of()
+            let said = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert said.contains("NOT OPENED: it made the checker fail") && said.contains("reason=checker_failed\tproject=show.freemix\tstand_in=show.standby.freemix")
+        }
+        // A stand-in that went bad has the next one behind it, and there is an end to them.
+        provide { VtJudge(["Trapping Show", "NOT OPENED"], .TooSlow) } {
+            assert choose_project(options)?.bundle == "show.standby-2.freemix"
+            assert choose_project(options)?.bundle == "show.standby-3.freemix"
+            assert (try choose_project(options)).is_err()
+        }
+        // Trouble of the checker's own is no verdict on the project.
+        provide { VtJudge(["Trapping Show"], .NoChecker) } { assert (try choose_project(options)).is_err() }
+        provide { VtJudge([], .Crashed) } { assert choose_project(options)?.bundle == "show.freemix" }
+    }
+}
+
+// ---- Where the daemon reads ---------------------------------------------------
+
+/// Fails everything of one kind.
+priv layer VtBad(bad: VetKind, fault: VetFault): Vetting {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<VetFault> { if kind == bad { .Some(fault) } else { .None } }
+    fn counts() -> VetCounts { VetCounts {} }
+}
+
+test "vetting: the daemon reads no LUT, language file or picture that its checker failed on" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk } {
+        std.sys.Fs.make_dir_all("${LUT_SHOW}/assets/looks")?
+        std.sys.Fs.write_atomic("${LUT_SHOW}/assets/looks/film.cube", std.bytes.of_str(LUT_TEXT))?
+        std.sys.Fs.make_dir_all("/words")?
+        std.sys.Fs.write_atomic("/words/de.po", std.bytes.of_str("msgid \"\"\nmsgstr \"Language: de\\nContent-Type: text/plain; charset=UTF-8\\n\"\n"))?
+        let kept = provide { Vetting.Off } {
+            assert page_catalogs(.Some("/words")).len() == 1
+            import_lut(LUT_SHOW, "asset://looks/film.cube")?.0.clone()
+        }
+        provide { VtBad(.Lut, .Crashed) } {
+            assert (try import_lut(LUT_SHOW, "asset://looks/film.cube")) is .Err(.Malformed { detail }) && detail == VetFault.Crashed.message()
+            assert load_lut_table(LUT_SHOW, "${kept}.cube") is .Err(why) && why == VetFault.Crashed.message()
+        }
+        provide { VtBad(.Catalogue, .Crashed) } { assert page_catalogs(.Some("/words")).is_empty() }
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("de.po")
+        dtl_store("logo.png", 9)?
+        for (kind, fault, reason) in [(VetKind.Picture, VetFault.Crashed, freemix.protocol.InputOfflineReason.DecodeFailed),
+            (VetKind.Picture, VetFault.Busy, freemix.protocol.InputOfflineReason.ToolUnavailable)] {
+            provide { VtBad(kind, fault) } {
+                let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+                match (try load_title(mut set, "show", dtl_input(), dtl_spec(dtl_design(5, "asset://logo.png"))?, 9)) {
+                    .Ok(_) => { assert false },
+                    .Err(error) => { assert preparation_reason(error) == reason && error.message.contains(fault.message()) },
+                }
+                assert set.pictures.is_empty()
+            }
+        }
+    }
+}
+
+priv fn vt_job(n: u64) -> VetJob {
+    VetJob { session: n, line: "line ${n}", about: "a${n}", kind: if n == 1 { .Playlist } else { .Module }, bytes: [] }
+}
+
+test "vetting: eight lines wait, the ninth is told to come again, and an answer makes room" {
+    provide { VetDesk.Live, VtBad(.Playlist, .Crashed) } {
+        for n in 0..8u64 { assert VetDesk.offer(vt_job(n)) }
+        assert !VetDesk.offer(vt_job(8)) && VetDesk.take().is_none()
+        for n in 0..3u64 {
+            let .Some(next) = VetDesk.next() else { assert false; return }
+            VetDesk.finish(VetDone { session: next.session, line: next.line.clone(), about: next.about.clone(), fault: Vetting.check(next.kind, []) })
+            // Room is made only when the foreground has taken the answer.
+            assert !VetDesk.offer(vt_job(9))
+            assert VetDesk.take() is .Some(done) && done.session == n && done.line == "line ${n}" && done.fault.is_some() == (n == 1)
+            assert VetDesk.offer(vt_job(10 + n))
+        }
+        VetDesk.close()
+        while VetDesk.next() is .Some(_) {}
+        assert !VetDesk.offer(vt_job(20))
+    }
+}
+
+test "vetting: a line is looked at if it could hold something to read, however it is spelled" {
+    let cmd = bun_command("x", "x", .TitleDesign { operation: .Create { input: freemix.protocol.WireInputId { value: 9 }, name: "n", preset: .Blank,
+        width: 64, height: 64, logo: .None } })
+    cmd.expected_revision = .Some(1)
+    let line = freemix.protocol.encode_client_line(.Command(cmd))?
+    assert vet_worth_a_look(line) && vet_worth_a_look(std.text.replace(line, "TitleDesign", "Title\\u0044esign"))
+    let list = bun_command("y", "y", .ListEdit { operation: freemix.protocol.ListEditCommand { input: 1, operation: .ImportM3u { text: "a", folder: "", index: .None } } })
+    list.expected_revision = .Some(1)
+    assert vet_worth_a_look(freemix.protocol.encode_client_line(.Command(list))?)
+    assert vet_worth_a_look(freemix.protocol.encode_client_line(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: "r" }))?)
+    assert !vet_worth_a_look(freemix.protocol.encode_client_line(.Command(bun_command("z", "z", .Undo { expected_edit: 1 })))?)
+}

@@ -1,0 +1,157 @@
+namespace freemix.timecode_ltc
+
+// What time the timecode says now. Between frames, and for a stated time
+// after the signal stops, it runs on at its last speed. A frame that does not
+// follow the one before is believed only when the next one follows it, so one
+// wrong bit never moves the time, and a real jump takes one more frame.
+
+pub const LTC_DEFAULT_HOLD_MS: u64 = 2_000
+pub const LTC_MAX_HOLD_MS: u64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub enum LtcState {
+    /// Nothing was read since the start.
+    Waiting
+    Locked
+    /// The signal stopped: it runs on at its last speed.
+    Holding
+    /// It stopped for longer than the hold.
+    Lost
+}
+
+@derive(Copy, Eq, Show)
+pub struct LtcPlace {
+    pub timecode: freemix.types.Timecode
+    /// Frames since midnight, and how much of that frame has passed.
+    pub number: u64
+    pub part: f64
+    /// 24, 25 or 30.
+    pub count: u64
+    /// Of the speed the label has; negative is backwards.
+    pub speed_permille: i64
+}
+
+pub fn LtcPlace.day_us(p: LtcPlace) -> i64 { ltc_day_us(p.timecode, p.count, p.part) }
+
+pub struct LtcFollower {
+    priv rate: f64
+    priv hold: f64
+    /// Set when the count was given and is not to be found out.
+    priv given: Option<u64>
+    priv count: Option<u64> = .None
+    priv drop: bool = false
+    /// The time was `value` at sample `at` and moves by `speed` each sample.
+    priv at: f64 = 0.0
+    priv value: f64 = 0.0
+    priv speed: f64 = 0.0
+    priv trusted: bool = false
+    priv last: Option<LtcRead> = .None
+    pub user_bits: u32 = 0
+    /// Frames read, and jumps of the time that were followed.
+    pub frames: u64 = 0
+    pub jumps: u64 = 0
+}
+
+pub fn LtcFollower.new(rate: u64, count: Option<u64>, hold_ms: u64) -> LtcFollower {
+    let given: Option<u64> = if count is .Some(c) && ltc_count_fits(c) { count } else { .None }
+    LtcFollower { rate: rate.to_f64(), hold: rate.to_f64() * std.num.min(hold_ms, LTC_MAX_HOLD_MS).to_f64() / 1000.0, given, count: given }
+}
+
+/// The count nearest to a measured speed, until a label shows it.
+priv fn ltc_guess(fps: f64) -> u64 { if fps < 24.5 { 24 } else if fps < 27.5 { 25 } else { 30 } }
+
+/// The last frame number before a new second is the count less one.
+priv fn ltc_turn(a: freemix.types.Timecode, b: freemix.types.Timecode) -> Option<u64> {
+    let count = a.frames.to_u64() + 1
+    let seconds = (a.seconds.to_u64() + 1) % 60 == b.seconds.to_u64()
+    if ltc_count_fits(count) && seconds && (b.frames == 0 || (b.drop_frame && b.frames == 2)) { .Some(count) } else { .None }
+}
+
+priv fn LtcFollower.learn(mut f: LtcFollower, read: LtcRead) {
+    if f.given.is_some() { return }
+    let t = read.label.timecode
+    let count = f.count ?? ltc_guess(f.rate / std.f64.max(read.end - read.start, 1.0))
+    if f.last is .Some(old) && read.start - old.end < (read.end - read.start) / 2.0 {
+        let (a, b) = if read.reverse { (t, old.label.timecode) } else { (old.label.timecode, t) }
+        if ltc_turn(a, b) is .Some(seen) { count = seen }
+    }
+    if t.drop_frame { count = 30 }
+    while t.frames.to_u64() >= count { count = if count == 24 { 25 } else { 30 } }
+    if f.count != Option.Some(count) && f.count is .Some(old) {
+        // The same label has another number now. Forwards the time stands at the
+        // label's end, which is not the beginning of the same next label.
+        let past = if f.speed < 0.0 { 0.0 } else { 1.0 }
+        let place = ltc_label(std.f64.max(f.value - past, 0.0).to_u64(), old, f.drop)
+        if ltc_number(place, count) is .Some(n) { f.value = n.to_f64() + past } else { f.trusted = false }
+    }
+    f.count = .Some(count)
+}
+
+/// The shorter way from one number to another around midnight.
+priv fn ltc_apart(a: f64, b: f64, day: f64) -> f64 {
+    let d = a - b
+    if d > day / 2.0 { d - day } else if d < -day / 2.0 { d + day } else { d }
+}
+
+pub fn LtcFollower.take(mut f: LtcFollower, read: LtcRead) {
+    f.learn(read)
+    let count = f.count ?? 25
+    let drop = read.label.timecode.drop_frame
+    let .Some(number) = ltc_number(read.label.timecode, count) else { return }
+    if drop != f.drop {
+        f.drop = drop
+        f.trusted = false
+    }
+    let day = ltc_day(count, drop).to_f64()
+    let length = std.f64.max(read.end - read.start, 1.0)
+    // Forwards its frame is over now; backwards it is at the frame's beginning.
+    let value = if read.reverse { number.to_f64() } else { number.to_f64() + 1.0 }
+    if value >= day { value -= day }
+    let speed = if read.reverse { -1.0 / length } else { 1.0 / length }
+    let fits = f.trusted && std.f64.abs(ltc_apart(value, f.value + (read.end - f.at) * f.speed, day)) < 0.5
+    let follows = false
+    if !fits && f.last is .Some(old) && old.reverse == read.reverse && std.f64.abs(read.start - old.end) < length / 2.0 &&
+        ltc_number(old.label.timecode, count) is .Some(before) {
+        let step = ltc_apart(number.to_f64(), before.to_f64(), day)
+        follows = step == (if read.reverse { -1.0 } else { 1.0 })
+    }
+    f.last = .Some(read)
+    if !fits && !follows { return }
+    if !fits {
+        if f.trusted { f.jumps += 1 }
+        f.speed = speed
+        f.trusted = true
+    } else { f.speed += (speed - f.speed) * 0.2 }
+    f.at = read.end
+    f.value = value
+    f.frames += 1
+    f.user_bits = read.label.user_bits
+}
+
+/// Two frames may be missing before it counts as a dropout: the newest one is
+/// only read at its end, and a sound block may hold more than one.
+pub fn LtcFollower.state(f: LtcFollower, at: f64) -> LtcState {
+    if f.frames == 0 { return .Waiting }
+    let gone = at - f.at
+    if f.trusted && gone * std.f64.abs(f.speed) <= 2.5 { .Locked } else if gone <= f.hold { .Holding } else { .Lost }
+}
+
+/// The time at a sample. `None` before the first two frames, and once lost.
+pub fn LtcFollower.place(f: LtcFollower, at: f64) -> Option<LtcPlace> {
+    if f.state(at) is .Waiting | .Lost { return .None }
+    let count = f.count?
+    let day = ltc_day(count, f.drop).to_f64()
+    let value = f.value + (at - f.at) * f.speed
+    // A thousandth of a frame early is the measurement, not the time.
+    let near = std.f64.round(value)
+    if std.f64.abs(value - near) < 0.02 { value = near }
+    value = value - day * std.f64.floor(value / day)
+    let whole = std.f64.floor(value)
+    let fps = f.speed * f.rate
+    // At 1000/1001 of the count the label also has its own speed.
+    let own = if std.f64.abs(std.f64.abs(fps) * 1.001 / count.to_f64() - 1.0) < 0.0005 { count.to_f64() / 1.001 } else { count.to_f64() }
+    .Some(LtcPlace {
+        timecode: ltc_label(whole.to_u64(), count, f.drop), number: whole.to_u64(), part: value - whole, count,
+        speed_permille: std.f64.round(fps / own * 1000.0).to_i64(),
+    })
+}

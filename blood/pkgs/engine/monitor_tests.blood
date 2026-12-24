@@ -1,0 +1,24 @@
+namespace freemix.engine
+
+test "monitor: listening is no undo step, is not locked and ends with its source" {
+    let show = ShowState.demo()
+    show.project_locked = true
+    let input = show.inputs[0].id
+    let steps = show.history.undo.len()
+    let made = ok(show, .Monitor { edit: .Cue { input, on: true } })
+    assert made.events == [EngineEvent.MonitorChanged] && made.show.history.undo.len() == steps
+    // Pressing it again is no news.
+    assert ok(made.show, .Monitor { edit: .Cue { input, on: true } }).events.is_empty()
+    show = ok(made.show, .Monitor { edit: .Dim { on: true } }).show
+    show = ok(show, .Monitor { edit: .Source { source: .Aux { bus: 3 } } }).show
+    assert monitor_cues(show).len() == 1 && show.monitor.dimmed == .Some(true) && show.monitor.source == .Some(.Aux { bus: 3 }) && show.monitor.muted.is_none()
+    let other = show.clone()
+    other.inputs[0].generation += 1
+    assert monitor_cues(other).is_empty()
+    let bare = ShowState.demo()
+    for edit in [MonitorEdit.Source { source: .Aux { bus: 8 } }, .Source { source: .Mix { number: 0 } }, .Level { gain_millidb: 12_001 },
+        .Source { source: .Output { output: freemix.types.OutputId { value: 999 } } }, .Cue { input: freemix.types.InputId { value: 999 }, on: true }] {
+        assert refused(bare, .Monitor { edit }).show == bare
+    }
+    assert ok(show, .Monitor { edit: .ClearCues }).show.monitor.cues.is_empty()
+}

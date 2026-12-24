@@ -1,0 +1,115 @@
+namespace freemix.live_sink
+
+priv fn put(path: str, text: str = "x") needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
+
+test "restart outputs: a recording's next number counts every file its writers can leave" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rec")?
+        std.sys.Fs.make_dir_all("/spare")?
+        assert recorded_number("/rec/show.mp4", ["/spare"])? == 0
+        // Not files of this recording.
+        for name in ["show.txt", "shows-009.mp4", "show-live.mp4", "show-12.mp4", "show-20261224.mp4", "other-004.mp4"] { put("/rec/${name}")? }
+        assert recorded_number("/rec/show.mp4", ["/spare"])? == 0
+        put("/rec/Show.WAV")?
+        assert recorded_number("/rec/show.mp4", ["/spare"])? == 1
+        for (name, number) in [("/rec/show-002.mp4", 2u64), ("/spare/show-003-part002.mp4", 3), ("/rec/show-004.wav", 4), ("/rec/show-1000.mkv", 1000)] {
+            put(name)?
+            assert recorded_number("/rec/show.mp4", ["/spare"])? == number
+        }
+        // Only the book was left when the power went.
+        put("/spare/${manifest_name("show-1001.mp4")}")?
+        assert recorded_number("/rec/show.mp4", ["/spare"])? == 1001
+        assert recording_has("/rec/show.mp4", "show-007.mp4") && !recording_has("/rec/show.mp4", "showreel.mp4")
+    }
+}
+
+priv fn media_text(first: u64, count: u64, end: str = "") -> str {
+    let out = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${first}\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+    for n in first..first + count { out.push("#EXTINF:2.000000,\n${segment_leaf(n)}\n") }
+    "${out}${end}"
+}
+
+priv fn stream_of(dir: str, first: u64, count: u64, end: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for n in first..first + count { put("${dir}/${segment_leaf(n)}")? }
+    put("${dir}/index.m3u8", media_text(first, count, end))?
+}
+
+priv fn names_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = std.sys.Fs.list(dir)?.map { e => e.name.clone() }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "restart outputs: a killed or finished HLS stream goes on after its last segment and keeps nothing unlisted" {
+    provide { std.sys.MemFs } {
+        for end in ["", "#EXT-X-ENDLIST\n"] {
+            let dir = if end.is_empty() { "/a" } else { "/b" }
+            stream_of(dir, 4, 3, end)?
+            put("${dir}/seg-000003.ts")?
+            put("${dir}/seg-000007.ts.tmp")?
+            put("${dir}/index.m3u8.tmp")?
+            assert hls_directory_ours(dir)
+            assert resume_hls([dir.clone()])? == HlsResume { next: 7, joined: true }
+            let text = std.sys.Fs.read_text("${dir}/index.m3u8")?
+            assert text.contains("#EXT-X-MEDIA-SEQUENCE:4\n") && text.ends_with("seg-000006.ts\n") && text.contains("INDEPENDENT")
+            assert names_in(dir)? == "index.m3u8 index.m3u8.tmp seg-000004.ts seg-000005.ts seg-000006.ts"
+            // Launched again before anything was written.
+            assert resume_hls([dir.clone()])? == HlsResume { next: 7, joined: true } && std.sys.Fs.read_text("${dir}/index.m3u8")? == text
+        }
+        assert !hls_ended("/a")
+        end_playlist("/a/index.m3u8")
+        end_playlist("/a/index.m3u8")
+        assert hls_ended("/a") && std.text.split(std.sys.Fs.read_text("/a/index.m3u8")?, "ENDLIST").len() == 2
+        put("/a/notes.txt")?
+        assert !hls_directory_ours("/a") && !hls_directory_ours("/missing")
+    }
+}
+
+test "restart outputs: a damaged HLS playlist begins above every number it may have used" {
+    provide { std.sys.MemFs } {
+        for text in ["", "#EXTM3U\n", "garbage", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n0/index.m3u8\n", media_text(4, 2).replace("seg-000005", "seg-000009")] {
+            std.sys.Fs.make_dir_all("/s")?
+            for n in 4..7 { put("/s/${segment_leaf(n)}")? }
+            put("/s/index.m3u8", text)?
+            assert resume_hls(["/s"])? == HlsResume { next: 7, joined: false } && names_in("/s")? == ""
+        }
+        // The last segment never reached the disk, but viewers were told of it.
+        stream_of("/t", 0, 4)?
+        std.sys.Fs.remove("/t/${segment_leaf(3)}")?
+        assert resume_hls(["/t"])? == HlsResume { next: 3, joined: true }
+        std.sys.Fs.make_dir_all("/empty")?
+        assert resume_hls(["/empty"])? == HlsResume { next: 0, joined: false }
+    }
+}
+
+test "restart outputs: every rendition is cut back to the last segment all of them have" {
+    provide { std.sys.MemFs } {
+        for (i, count) in [(0u64, 5u64), (1, 4), (2, 5), (3, 2)] { stream_of("/web/${i}", 10, count)? }
+        std.sys.Fs.make_dir_all("/web/old-1")?
+        put("/web/old-1/${segment_leaf(2)}")?
+        put("/web/index.m3u8", "master")?
+        assert hls_directory_ours("/web")
+        // The fourth is not in this launch's ladder.
+        assert resume_ladder("/web", 3)? == HlsResume { next: 14, joined: true }
+        assert names_in("/web")? == "0 1 2 index.m3u8"
+        for i in 0..3 { assert std.sys.Fs.read_text("/web/${i}/index.m3u8")?.ends_with("seg-000013.ts\n") && !std.sys.Fs.exists("/web/${i}/seg-000014.ts")? }
+        // One was lost when the show died: all begin anew, above what anyone saw.
+        std.sys.Fs.remove("/web/1/index.m3u8")?
+        assert resume_ladder("/web", 3)? == HlsResume { next: 14, joined: false }
+    }
+}
+
+test "restart outputs: the encoder is told to go on, and a rendition that returns later is not" {
+    let spec = SinkSpec { target: .Hls { dir: "/web", seconds: 2, window: 6 }, width: 128, height: 128, fps_num: 30, fps_den: 1 }
+    let plain = std.text.join(sink_args(spec, .None)?, " ")
+    assert !plain.contains("append_list") && !plain.contains("-start_number")
+    spec.resume = .Some(HlsResume { next: 7, joined: true })
+    assert std.text.join(sink_args(spec, .None)?, " ").contains("+append_list -start_number 0 ")
+    spec.resume = .Some(HlsResume { next: 7, joined: false })
+    assert std.text.join(sink_args(spec, .None)?, " ").contains("+append_list -start_number 7 ")
+    spec.resume = .None
+    spec.rung = .Some(SinkRung { first_frame: 60, first_segment: 1, base: 7 })
+    let late = std.text.join(sink_args(spec, .None)?, " ")
+    assert late.contains("-start_number 8 ") && !late.contains("append_list")
+}

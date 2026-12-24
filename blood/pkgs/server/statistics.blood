@@ -14,15 +14,18 @@ priv fn dispatch_statistics(mut core: ServerCore, index: u64, session: u64,
     if caller.web || (request.action.needs_operator() && !(caller.role is .Admin | .Operator)) {
         return media_refusal(mut core, index, session, id, "permission_denied", "statistics control denied", now_ms)
     }
+    let change: Option<DeskChange> = if request.action.changes() { desk_change(caller, request.retry_key, "statistics:${request.rules_version ?? ""}:${std.json.encode(request.action)}") } else { .None }
+    if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(answer) = ProductionHost.statistics(caller, request, now_ms) else {
         return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
     }
     match answer {
         .Ok(message) => {
             if message.request_id != id || core.sessions[index].server != .Some(message.server.clone()) ||
-                enqueue_server_message_at(mut core, index, .Statistics(message), now_ms) is .InvalidMessage {
+                enqueue_server_message_at(mut core, index, .Statistics(message.clone()), now_ms) is .InvalidMessage {
                 return media_refusal(mut core, index, session, id, "internal", "invalid statistics answer", now_ms)
             }
+            desk_made(mut core, index, change, .Page(.Statistics(message.clone())))
         },
         .Err(result) => {
             if !result_answers(result, id) {

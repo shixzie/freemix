@@ -188,20 +188,20 @@ priv struct ListMember { list: u64, event: u64 }
 
 /// Full integrity check of a database that did not come from the mutators.
 pub fn EventDatabase.validate(db: EventDatabase) -> () fails { ReplayError } {
-    if db.folders.len() > MAX_FOLDERS { fail ReplayError.TooManyFolders }
     let folders = Set.new<u64>()
     for folder in db.folders {
         let _id = FolderId.from_u64(folder.id.value)?
         validate_name_bytes(folder.name)?
         if !folders.insert(folder.id.value) { fail ReplayError.DuplicateFolder(folder.id) }
     }
-    if db.events.len() > MAX_EVENTS { fail ReplayError.TooManyEvents }
     let positions: Map<u64, u64> = Map.new()
     let i: u64 = 0
     while i < db.events.len() {
         check_event(db, db.events[i])?
         let id = db.events[i].id
         if positions.contains(id.value) { fail ReplayError.DuplicateEvent(id) }
+        // Every search by ID relies on the order.
+        if i > 0 && db.events[i - 1].id.value > id.value { fail ReplayError.InvalidId { kind: 0, value: id.value } }
         positions.insert(id.value, i)
         i += 1
     }

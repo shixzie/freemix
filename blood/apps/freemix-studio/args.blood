@@ -20,14 +20,14 @@ pub enum StudioCliCommand {
 
 @derive(Copy, Eq, Show)
 pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom }
 
 // Each also has a `-snapshot` form with a PNG path. The Devices page is
 // `--pairing`, because `--devices` opens the panel of the switcher window.
-priv const OUTPUT_PAGE_FLAGS: [str; 35] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+priv const OUTPUT_PAGE_FLAGS: [str; 37] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
     "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad",
     "--virtual-set", "--plugins", "--pairing", "--clocks", "--mics", "--scoreboard",
-    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser", "--feeds", "--surfaces", "--capture-nodes", "--statistics", "--scripts"]
+    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser", "--feeds", "--surfaces", "--capture-nodes", "--statistics", "--scripts", "--console-keys", "--intercom"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -69,6 +69,8 @@ priv fn output_page(arg: str) -> OutputPage {
         "--capture-nodes" | "--capture-nodes-snapshot" => .Nodes,
         "--surfaces" | "--surfaces-snapshot" => .Surfaces,
         "--scripts" | "--scripts-snapshot" => .Scripts,
+        "--console-keys" | "--console-keys-snapshot" => .ConsoleKeys,
+        "--intercom" | "--intercom-snapshot" => .Intercom,
         _ => .Controls,
     }
 }
@@ -640,6 +642,8 @@ pub fn help_text() -> str {
     out.push("  --browser          Control the browser pages approved at launch\n")
     out.push("  --statistics       Counters, alerts and the support bundle of this station\n")
     out.push("  --scripts          Run, stop, save and watch the project's scripts\n")
+    out.push("  --intercom         Talk channels, and which bus plays on which device channel\n")
+    out.push("  --console-keys     Set, test and share the keys and mouse buttons of this console\n")
     out.push("  --feeds            Preview, step and check the data feeds granted at launch\n")
     out.push("  --capture-nodes    Pair other machines that send cameras or screens, and end it\n")
     out.push("  --surfaces         Set up MIDI controllers and what their controls do\n")
@@ -652,7 +656,8 @@ pub fn help_text() -> str {
     out.push("  --triggers-snapshot <png> | --overlays-snapshot <png> | --highlights-snapshot <png>\n")
     out.push("  --cue-author-snapshot <png> | --media-lists-snapshot <png> | --templates-snapshot <png>\n")
     out.push("  --browser-snapshot <png> | --feeds-snapshot <png> | --surfaces-snapshot <png> | --scripts-snapshot <png>\n")
-    out.push("  --capture-nodes-snapshot <png> | --statistics-snapshot <png>\n")
+    out.push("  --capture-nodes-snapshot <png> | --statistics-snapshot <png> | --console-keys-snapshot <png>\n")
+    out.push("  --intercom-snapshot <png>\n")
     out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
     out.push("                     stays offline and shows no guest. A Devices screenshot asks for\n")
     out.push("                     nothing and shows no code, address or device. A Settings\n")

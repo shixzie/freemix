@@ -1,0 +1,99 @@
+namespace freemix.protocol
+
+// Which timecode the show's time of day goes by, on the clock desk.
+
+pub const MAX_CLOCK_TIMECODE_HOLD_MS: u32 = 10_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockDeskSide { Left, Right }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClockDeskTimecodeOutput {
+    /// 1 to 7 are aux A to G.
+    pub bus: u8
+    pub side: ClockDeskSide
+    pub level_millidb: i64 = -18_000
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockDeskTimecodeMidi { In, Out, Both }
+
+pub fn ClockDeskTimecodeMidi.reads(m: ClockDeskTimecodeMidi) -> bool { m is .In | .Both }
+
+@derive(Eq, Show, std.Json)
+pub struct ClockDeskTimecode {
+    /// Its sound carries SMPTE linear timecode. Without one only `output` is used.
+    @std.Json(omit_empty: true) pub input: Option<WireInputId> = .None
+    /// 1 is the first channel.
+    pub channel: u8 = 1
+    /// 24, 25 or 30. Found out when left open.
+    @std.Json(omit_empty: true) pub rate: Option<u8> = .None
+    /// The zone whose time of day the labels show.
+    pub zone: str
+    pub hold_ms: u32 = 2_000
+    pub starts: bool = true
+    pub clocks: bool = true
+    pub recording: bool = true
+    @std.Json(omit_empty: true) pub output: Option<ClockDeskTimecodeOutput> = .None
+    /// MIDI timecode of the device the daemon was started with: `In` is the
+    /// source instead of `input`, `Out` sends, `Both` does both.
+    @std.Json(omit_empty: true) pub midi: Option<ClockDeskTimecodeMidi> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockDeskTimecodeState {
+    /// No input is selected: the machine's clock is the time.
+    Internal
+    /// Nothing was read yet: the machine's clock is the time.
+    Waiting
+    Locked
+    /// It stopped a moment ago and runs on.
+    Holding
+    /// It stopped. The time goes on by the machine's clock from where it was.
+    Lost
+    /// The input's sound has no such channel, or the MIDI device is not there.
+    NoChannel
+}
+
+pub fn ClockDeskTimecodeState.token(state: ClockDeskTimecodeState) -> str {
+    match state {
+        .Internal => "internal", .Waiting => "waiting", .Locked => "locked", .Holding => "holding", .Lost => "lost", .NoChannel => "no_channel",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClockDeskTimecodeStatus {
+    pub source: ClockDeskTimecode
+    pub state: ClockDeskTimecodeState
+    /// A source is selected and the show does not have its time now.
+    pub alarm: bool = false
+    /// The label now, such as `10:00:00:12`.
+    @std.Json(omit_empty: true) pub text: Option<str> = .None
+    /// Frames a second on the label, and thousandths of its own speed.
+    @std.Json(omit_empty: true) pub rate: Option<u8> = .None
+    @std.Json(omit_empty: true) pub speed_permille: Option<i64> = .None
+    /// How far the show's time of day is ahead of the machine's clock.
+    @std.Json(omit_empty: true) pub offset_ms: Option<i64> = .None
+    /// Times that the label jumped and was followed.
+    pub jumps: u64 = 0
+    /// The label on the output now.
+    @std.Json(omit_empty: true) pub sent: Option<str> = .None
+}
+
+pub fn ClockDeskTimecode.validate(t: ClockDeskTimecode) fails { WireError } {
+    if t.input is .Some(id) && id.value == 0 { fail bad_clock_desk("input") }
+    if t.input.is_none() && t.output.is_none() && t.midi.is_none() { fail bad_clock_desk("input") }
+    if t.input.is_some() && t.midi is .Some(way) && way.reads() { fail bad_clock_desk("midi") }
+    if t.channel < 1 || t.channel > 16 { fail bad_clock_desk("channel") }
+    if t.rate is .Some(n) && n != 24 && n != 25 && n != 30 { fail bad_clock_desk("rate") }
+    if !clock_zone_fits(t.zone) { fail bad_clock_desk("zone") }
+    if t.hold_ms > MAX_CLOCK_TIMECODE_HOLD_MS { fail bad_clock_desk("hold_ms") }
+    if t.output is .Some(o) && (o.bus < 1 || o.bus > 7 || o.level_millidb < -60_000 || o.level_millidb > 0) { fail bad_clock_desk("output") }
+}
+
+pub fn ClockDeskTimecodeStatus.validate(s: ClockDeskTimecodeStatus) fails { WireError } {
+    s.source.validate()?
+    for text in [s.text.clone(), s.sent.clone()] {
+        if text is .Some(label) && (label.is_empty() || label.len() > 16 || !no_control_bytes(label)) { fail bad_clock_desk("text") }
+    }
+}

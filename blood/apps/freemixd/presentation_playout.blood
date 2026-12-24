@@ -119,14 +119,14 @@ priv fn mount_presentation(mut core: freemix.control.ControlCore, id: u64, name:
     let wire = freemix.protocol.WireInputId { value: id }
     let source: freemix.protocol.WireInputSource = .Slideshow { config: deck_wire(config) }
     let revision = core.revision()
-    let tag = "deck-${core.server.log_id}-${id}-${revision}"
+    let caller = freemix.ingress.CallerContext { principal_id: ADMIN_PRINCIPAL_ID, session_id: ADMIN_PRINCIPAL_ID, role: .Admin, via: .Some(.Launch) }
+    let tag = caller.scoped_key("deck-${core.server.log_id}-${id}-${revision}")
     let cmd = freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: tag.clone(), idempotency_key: tag,
         expected_revision: .Some(revision), deadline_ms: .None
         payload: .Inputs { operation: if exists { .Replace { input: wire, source } }
             else { .Create { input: wire, name: name.clone(), source } } }
     }
-    let caller = freemix.ingress.CallerContext { principal_id: ADMIN_PRINCIPAL_ID, session_id: ADMIN_PRINCIPAL_ID, role: .Admin }
     match (try freemix.control.control_submit_at(mut core, caller, cmd, now_ms)) {
         .Ok(.Accepted { .. }) => if exists { .Replaced } else { .Created },
         .Ok(.Rejected { code, .. }) => fail PresentationFault {
@@ -192,8 +192,16 @@ priv fn deck_scratch() -> str needs { std.sys.Fs, std.sys.Env } {
 /// call it once, after journal recovery and before `prepare_media`. All files are granted before
 /// anything is written, and all decks are staged and checked before the project changes. A later
 /// deck the project itself refuses leaves the earlier ones saved; the next launch finds them.
+/// None: a child has read the deck, or it cannot be read at all, which staging then tells.
+priv fn vet_grant(grant: freemix.presentations.DeckGrant) -> Option<str> needs { std.sys.Fs, Vetting } {
+    let kind: VetKind = match grant.format { .Pdf => .Pdf, .Pptx => .Pptx, .Odp => .Odp, _ => return .None }
+    let bytes = freemix.presentations.read_deck(grant) catch { _ => return .None }
+    let fault = Vetting.check(kind, bytes.view_of())?
+    .Some(fault.message())
+}
+
 priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch>, root: str, now_ms: u64) -> Vec<DeckMounted>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, Vetting }
     fails { DeckFault } {
     if decks.len() > MAX_DECKS { fail DeckFault { message: "at most ${MAX_DECKS} presentations can be launched" } }
     let grants: Vec<freemix.presentations.DeckGrant> = []
@@ -217,6 +225,10 @@ priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch
             available: freemix.live_sink.Volume.available(root) ?? 0, reserve: IMPORT_RESERVE_BYTES
         }
         let settings = freemix.presentations.PlayoutSettings { hold_frames: decks[i].hold_frames, include_hidden: decks[i].hidden }
+        if vet_grant(grants[i]) is .Some(why) {
+            let clean = discard_decks(staged, 0)
+            fail deck_fault("input ${id}: ${why}", clean, false)
+        }
         let made = provide { freemix.presentations.RenderStop.Never } {
             try freemix.presentations.stage_drawn_presentation(root, grants[i], decks[i].pages, settings, budget, deck_scratch())
         }

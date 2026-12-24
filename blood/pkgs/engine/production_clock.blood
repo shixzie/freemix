@@ -161,6 +161,8 @@ pub enum ProductionClockEdit {
     Put { clock: freemix.model.ProductionClock, setup: freemix.model.ProductionClockSetup, index: Option<u64> = .None,
         zone: Option<freemix.clock.ZoneRules> = .None }
     Remove { clock: u64 }
+    /// What the show's time of day goes by. `None` is the machine's clock.
+    Timecode { setup: Option<freemix.model.HouseTimecode> }
 }
 
 pub fn ShowState.saved_clock_index(show: ShowState, id: u64) -> Option<u64> {
@@ -250,7 +252,7 @@ pub fn production_clock_uses_input(show: ShowState, input: freemix.types.InputId
 
 /// What takes `edit` back. Call it before the edit.
 pub fn production_clock_inverse(show: ShowState, edit: ProductionClockEdit) -> Option<ProductionClockEdit> {
-    let id = match edit { .Put { clock, .. } => clock.id, .Remove { clock } => clock }
+    let id = match edit { .Put { clock, .. } => clock.id, .Remove { clock } => clock, .Timecode { .. } => return .Some(.Timecode { setup: show.house.setup.clone() }) }
     let .Some(at) = show.saved_clock_index(id) else { return .Some(.Remove { clock: id }) }
     let old = show.clocks[at].saved.clone()?
     .Some(.Put { clock: old, setup: show.clocks[at].rule(), index: .Some(at), zone: show.clocks[at].zone.clone() })
@@ -277,6 +279,7 @@ pub fn edit_production_clock(mut show: ShowState, edit: ProductionClockEdit, mut
     -> Result<(), freemix.command.Rejection> {
     if show.project_locked { return .Err(reject_project_locked()) }
     match edit {
+        .Timecode { setup } => edit_house_timecode(mut show, setup, mut events)?,
         .Remove { clock } => {
             let .Some(at) = show.saved_clock_index(clock) else {
                 return .Err(reject_not_found("clock", "unknown_clock", "the show has no such production clock"))
@@ -380,7 +383,8 @@ pub fn production_clock_text(value_ms: i64, format: freemix.model.ProductionCloc
     }
 }
 
-priv fn clock_reading(show: ShowState, clock: ShowClock, utc_ms: Option<i64>) -> ProductionClockReading {
+priv fn clock_reading(show: ShowState, clock: ShowClock, host_ms: Option<i64>) -> ProductionClockReading {
+    let utc_ms = house_clocks_ms(show, host_ms)
     let rule = clock.rule()
     let kind = if clock.saved is .Some(d) { d.kind } else { freemix.model.ProductionClockKind.ShowElapsed }
     let phase = ProductionClockPhase.Unavailable

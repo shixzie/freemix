@@ -24,27 +24,27 @@ priv layer SharedBook.Memory: SharedBook {
 /// Patterned frames on a clock of their own: 777 plus the salt.
 priv layer SharedRenderer: PictureRenderer needs { SharedBook } {
     fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        mut frames: Vec<freemix.render.SourceFrame>, route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
         fail freemix.live_video.VideoError.MissingBus
     }
     fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
-        project: freemix.model.Project, frames: [freemix.render.SourceFrame]) {}
+        project: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>) {}
     fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64)
+        mut frames: Vec<freemix.render.SourceFrame>, id: freemix.types.OutputId, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
         SharedBook.note("draw output ${width}")
         if SharedBook.failing() { fail freemix.live_video.VideoError.ProviderRequired(3) }
         owned_omt_picture(width, height, 10)
     }
     fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
+        mut frames: Vec<freemix.render.SourceFrame>, bus: freemix.live_video.Bus, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
         SharedBook.note(if bus == .Program { "draw program ${width}" } else { "draw other ${width}" })
         owned_omt_picture(width, height, 20)
     }
     fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-        frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        mut frames: Vec<freemix.render.SourceFrame>, wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
         -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
         fail freemix.live_video.MultiviewRenderError.EmptySlot(0)
     }

@@ -65,9 +65,13 @@ priv fn dispatch_ptz_control(mut core: ServerCore, index: u64, session: u64,
         return dispatch_report(core, session, .RateLimited { retryable: true }, false)
     }
     core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
+    // A stop is never held back by a key.
+    let change: Option<DeskChange> = if allowed && !(request.command is .Stop { .. }) { desk_change(caller, request.retry_key, "ptz:${std.json.encode(request.command)}") } else { .None }
+    if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let result = if allowed { PtzHost.ptz_control(caller, request, now_ms) } else {
         rejected_command_result(id, "forbidden", "not authorized to move cameras", revision, false, .Some(.PermissionDenied))
     }
+    if result is .Accepted { .. } { desk_made(mut core, index, change, .Done(result.clone())) }
     let _ = enqueue_command_result_at(mut core, index, result, now_ms)
     dispatch_report(core, session, .Handled, allowed)
 }

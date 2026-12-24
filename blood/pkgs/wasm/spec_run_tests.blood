@@ -221,6 +221,20 @@ priv fn spec_line(mut run: SpecRun, line: str) {
         return
     }
     let text = spec_rest(words)
+    if kind == "Q" {
+        let source: Option<str> = try std.bytes.to_str(spec_bytes(words[1]))
+        // A text that is no UTF-8 never gets as far as the parser.
+        let verdict = match source { .None => "refused", .Some(wat) => match (try wat_load(wat, spec_limits())) {
+            .Err(why) => if why.checked is .Some(.Unsupported { feature, .. }) { feature.clone() } else { "refused" },
+            .Ok(_) => "accepted",
+        } }
+        match verdict {
+            "refused" => run.passed += 1,
+            "accepted" => run.failures.push("text: ${text}: ${source ?? ""}"),
+            _ => spec_leave_out(mut run, "text refusal of a module with ${verdict}"),
+        }
+        return
+    }
     let loaded = try wasm_load(spec_bytes(words[1]), spec_limits())
     let verdict = match loaded {
         .Err(.Malformed { .. }) => "B",
@@ -239,7 +253,7 @@ priv fn spec_line(mut run: SpecRun, line: str) {
 priv fn spec_file(packed: str) -> str {
     let run = SpecRun { modules: [], current: .None, passed: 0, failures: [], left_out: [], refused: "" }
     for line in spec_text(packed).split("\n") { if line != "" { spec_line(mut run, line) } }
-    if !run.failures.is_empty() { return "FAILED ${run.failures.len()}: ${run.failures[0].len()} ${run.failures[0][0..std.num.min(run.failures[0].len(), 150)]}" }
+    if !run.failures.is_empty() { return "FAILED ${run.failures.len()}: ${run.failures[0][0..std.num.min(run.failures[0].len(), 300)]}" }
     let out = "passed ${run.passed}"
     for s in run.left_out { out = "${out}; ${s.count} ${s.why}" }
     if !run.failures.is_empty() {

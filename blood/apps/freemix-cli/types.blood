@@ -49,6 +49,10 @@ pub struct CliFailure {
     pub message: str
     /// The token does not grant the role that was asked for. Nothing was sent.
     pub role_denied: bool = false
+    /// The daemon has too many control sessions now. Nothing was sent.
+    pub retry_after_ms: Option<u64> = .None
+    /// The daemon knows no such token. Nothing was sent.
+    pub token_refused: bool = false
 }
 
 pub fn CliFailure.domain(message: str) -> CliFailure {
@@ -65,9 +69,11 @@ pub struct CliUsageError {
 @derive(Eq, Show)
 pub enum CliInvocation {
     Help
+    Version
     Artwork { call: ArtworkCli }
     VirtualSet { call: VirtualSetCli }
     Settings { call: SettingsCli }
+    Keymap { call: KeymapCli }
     New { path: str, name: str }
     Status { path: str, json: bool }
     Routing { path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>, key: Option<str>,

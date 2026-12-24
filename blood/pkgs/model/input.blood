@@ -309,7 +309,7 @@ pub fn is_audio_file_name(path: str) -> bool {
 }
 
 pub fn is_video_file_name(path: str) -> bool {
-    has_extension_in(path, ["mp4", "m4v", "mov", "mkv", "mxf", "ts", "m2ts", "mts", "webm", "avi", "nut", "mpg", "mpeg"])
+    has_extension_in(path, ["mp4", "m4v", "mov", "mkv", "mxf", "ts", "m2ts", "mts", "webm", "avi", "nut", "mpg", "mpeg", "flv"])
 }
 
 pub fn extension_of(path: str) -> str {
@@ -984,7 +984,7 @@ pub enum InputSourceSpec {
         tone_hz: Option<u32> = Option.None
     }
     Media { asset_uri: str = "" }
-    Device { stable_key: str = "" }
+    Device { stable_key: str = "", capture: CaptureConfig = CaptureConfig {} }
     Network { @std.Json(default: true) config: NetworkStreamConfig }
     SystemAudio { @std.Json(default: true) config: SystemAudioConfig }
     Image { @std.Json(default: true) config: ImageInputConfig }
@@ -1019,7 +1019,8 @@ pub fn InputSourceSpec.validate(spec: InputSourceSpec) -> () fails { ModelError 
                 fail ModelError.FormatMismatch { field: "source.asset_uri" }
             }
         },
-        .Device { stable_key } => {
+        .Device { stable_key, capture } => {
+            capture.validate()?
             if stable_key.trim().is_empty() || stable_key.len() > MAX_INPUT_SOURCE_BYTES {
                 fail ModelError.OutOfRange { field: "source.stable_key" }
             }

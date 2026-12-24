@@ -55,6 +55,13 @@ pub enum VmixReplayPlay { Number, Last, Selected, All, Ids }
 @derive(Copy, Eq, Show)
 pub enum VmixPick { First, Last, Next, Previous, Scroll }
 
+@derive(Copy, Eq, Show)
+pub enum VmixAuto { Play, Pause, Restart }
+
+/// The speed that a replay event keeps for itself.
+@derive(Copy, Eq, Show)
+pub enum VmixOwnSpeed { Current, Default, Value }
+
 /// Decks count from 1. None is the deck that the client selected.
 @derive(Copy, Eq, Show)
 pub enum VmixReplay {
@@ -72,6 +79,22 @@ pub enum VmixReplay {
     /// 0 is A, 1 is B and 2 is both.
     Channel(u8)
     FastJumps(bool)
+    /// Which list of events the others mean. 0 is all, and from 1 the bins of the library.
+    List(u8)
+    SelectAll
+    CopyTo(bool)
+    MoveTo(bool)
+    Export
+    Backward(VmixWant)
+    PlayBackward
+    /// 1 forwards and -1 backwards.
+    Shuttle(i64)
+    Future, MarkCancel, MarkInHere
+    /// This deck, from 0, goes where the other one stands, with its camera if true.
+    Align(u8, bool)
+    Swap
+    Recording(VmixWant)
+    OwnSpeed(VmixOwnSpeed)
 }
 
 /// What a mapped function does. Bus 0 is Master, 1 to 7 are A to G.
@@ -128,13 +151,37 @@ pub enum VmixOp {
     Replay(VmixReplay)
     SlowMotion, SaveDelay
     KeyPress, Undo
+    /// Bus 0 to 7. None is the fader of an input.
+    VolumeFade(Option<u8>)
+    Fullscreen(VmixWant)
+    FullscreenSource(u8)
+    Srt(VmixWant)
+    Auto(VmixAuto, bool)
+    VirtualInput
+    /// True swaps two layers, false brings an input to one.
+    LayerSwap(bool)
+    DelayRecord(VmixWant)
     DynamicInput(u8)
     DynamicValue(u8)
 }
 
-/// Why FreeMix has nothing that the function could act on.
+/// Why FreeMix has nothing that the function could act on. The listing groups by it.
 @derive(Copy, Eq, Show)
-pub enum VmixAbsence { Window, Product, Unsafe, Preset, Secret, External, Deck, Bus, Refresh, PreviewOverlay, Setting }
+pub enum VmixAbsence {
+    Window, Product, Unsafe, Preset, Secret, External, Fader, StingerTitle, Still, PreviewOverlay, BusPlugin, Bus, Gain,
+    MasterSend, Headphones, ChannelPreset, InputPicture, GradeLuma, Slides, Delay, Unstated, TitlePart, TitleAnimation,
+    EmptyList, ListFile, ListHighlight, OnePlayList, Deck, ReplayAngles, ReplayText, ReplayOrder, ReplayMarks,
+    ReplayQuad, ReplayAudio, ReplayClock, PtzVirtual, DataPlay, OmtPick, BrowserInput, ScriptOnly, OneStudio, Refresh,
+    Setting
+}
+
+pub const VMIX_ABSENCES: [VmixAbsence; 43] = [
+    VmixAbsence.Window, .Product, .Unsafe, .Preset, .Secret, .External, .Fader, .StingerTitle, .Still, .PreviewOverlay,
+    .BusPlugin, .Bus, .Gain, .MasterSend, .Headphones, .ChannelPreset, .InputPicture, .GradeLuma, .Slides, .Delay,
+    .Unstated, .TitlePart, .TitleAnimation, .EmptyList, .ListFile, .ListHighlight, .OnePlayList, .Deck, .ReplayAngles,
+    .ReplayText, .ReplayOrder, .ReplayMarks, .ReplayQuad, .ReplayAudio, .ReplayClock, .PtzVirtual, .DataPlay, .OmtPick,
+    .BrowserInput, .ScriptOnly, .OneStudio, .Refresh, .Setting,
+]
 
 pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
     match why {
@@ -144,57 +191,49 @@ pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
         .Preset => "projects are not opened or saved over this API",
         .Secret => "stream destinations and their secrets are not set over this API",
         .External => "FreeMix has no external renderer output",
-        .Deck => "FreeMix has two replay decks",
-        .Bus => "FreeMix buses have no such switch",
-        .Refresh => "FreeMix has no controller lights of its own to refresh",
-        .PreviewOverlay => "FreeMix does not preview an overlay channel",
-        .Setting => "FreeMix has no such setting",
-    }
-}
-
-/// FreeMix has something close, but nothing that would do this.
-@derive(Copy, Eq, Show)
-pub enum VmixGap {
-    VolumeFade, Fader, Plugin, Gain, Headphones, MasterSend, ChannelPreset, Crop, LayerMotion, Fullscreen, Still, Srt, DataPlay, AutoPlay, EmptyList
-    Delay, DelayRecord, PtzVirtual, Replay, ReplayDirection, ReplayAngles, ReplayText, ReplayLists, ReplayMarks, ReplaySpeed, ReplayRecord, General
-}
-
-pub fn VmixGap.reason(gap: VmixGap) -> str {
-    match gap {
-        .VolumeFade => "FreeMix moves no fader over time by itself; set the volume in steps",
         .Fader => "the main T-bar has no control command",
-        .Plugin => "only the audio plugins of inputs can be switched, not those of buses",
-        .Gain => "a FreeMix strip has one fader and no input gain beside it",
-        .Headphones => "FreeMix has no headphone level or pre-fader listening to set",
-        .MasterSend => "the Master send has no level of its own",
-        .ChannelPreset => "FreeMix keeps no named channel presets",
-        .Crop => "an input is cropped as a layer of a scene, not by itself",
-        .LayerMotion => "layers change at once and are not animated over this API",
-        .Fullscreen => "a display output needs the display's own name, which this function does not carry",
+        .StingerTitle => "a FreeMix stinger plays a movie or pictures, not a title",
         .Still => "no control command saves a still picture",
-        .Srt => "SRT destinations are streams; use StartStreaming and StopStreaming",
-        .DataPlay => "a data source moves when it is told to and does not play by itself",
-        .AutoPlay => "inputs have no setting to play or pause as they go on or off air",
-        .EmptyList => "a media list keeps at least one item",
+        .PreviewOverlay => "FreeMix does not preview an overlay channel",
+        .BusPlugin => "only the audio plugins of inputs can be switched, not those of buses",
+        .Bus => "FreeMix buses have no solo and never feed Master",
+        .Gain => "a FreeMix strip has one fader and no input gain beside it",
+        .MasterSend => "the Master send of an input has no level of its own",
+        .Headphones => "headphones and their pre-fader listening belong to each listener, not to the show",
+        .ChannelPreset => "FreeMix keeps no named channel presets",
+        .InputPicture => "an input has no crop, place, transparency or effects of its own; a layer of a scene has",
+        .GradeLuma => "the FreeMix grade has no luma-only wheels and no hue",
+        .Slides => "how a slideshow changes its pictures is set when the input is made",
         .Delay => "the video delay of an input has no control command",
-        .DelayRecord => "a live delay records all the time; use SaveVideoDelay",
-        .PtzVirtual => "PTZ cameras recall presets and have no home position or virtual inputs here",
-        .Replay => "no replay command does this",
-        .ReplayDirection => "replay decks play forwards, at full speed at most",
+        .Unstated => "the vMix reference does not say what this does",
+        .TitlePart => "only the values of title fields change; what is shown, and how, belongs to the design",
+        .TitleAnimation => "a title plays its animations as it goes on and off air, not by itself",
+        .EmptyList => "a media list keeps at least one item",
+        .ListFile => "no control command writes a playlist to a file",
+        .ListHighlight => "this plays the item highlighted in the vMix window, and FreeMix has no such window",
+        .OnePlayList => "a show has one playlist",
+        .Deck => "FreeMix has two replay decks",
         .ReplayAngles => "the cameras of a replay event are fixed when it is made",
         .ReplayText => "a replay event has one name, not one for each camera",
-        .ReplayLists => "replay events stay in one list, in the order they were made",
-        .ReplayMarks => "replay marks are set at the live picture and not changed later",
-        .ReplaySpeed => "a replay event has no speed of its own",
-        .ReplayRecord => "replay records as long as the show has replay inputs",
-        .General => "this function is not mapped",
+        .ReplayOrder => "a replay event is not doubled, and events stay in the order they were made",
+        .ReplayMarks => "the in and out points of a replay event are fixed when it is made",
+        .ReplayQuad => "each viewer opens the four-camera view for itself",
+        .ReplayAudio => "a replay deck plays the sound of the camera that it shows",
+        .ReplayClock => "replay positions are frames and have no time of day",
+        .PtzVirtual => "PTZ cameras recall presets and have no home position or virtual inputs here",
+        .DataPlay => "a data source moves when it is told to and does not play by itself",
+        .OmtPick => "an OMT source is chosen by its address when the input is made",
+        .BrowserInput => "whether a page takes keys and clicks is approved when the server starts",
+        .ScriptOnly => "this makes only a vMix script wait",
+        .OneStudio => "the category shown is a choice of each Studio window",
+        .Refresh => "FreeMix has no controller lights of its own to refresh",
+        .Setting => "FreeMix has no such setting or log",
     }
 }
 
 @derive(Copy, Eq, Show)
 pub enum VmixSupport {
     Mapped(VmixOp)
-    NotMapped(VmixGap)
     NoEquivalent(VmixAbsence)
 }
 
@@ -215,28 +254,36 @@ pub fn vmix_function(name: str) -> Option<VmixFunction> {
     .None
 }
 
-/// Mapped, not mapped and without an equivalent, of the documented names.
-pub fn vmix_function_counts() -> (u64, u64, u64) {
+/// Mapped and without an equivalent, of the documented names. There is no third kind.
+pub fn vmix_function_counts() -> (u64, u64) {
     let mapped: u64 = 0
-    let missing: u64 = 0
     let absent: u64 = 0
     for row in VMIX_FUNCTIONS {
         if !row.listed { continue }
-        match row.support { .Mapped(_) => mapped += 1, .NotMapped(_) => missing += 1, .NoEquivalent(_) => absent += 1 }
+        match row.support { .Mapped(_) => mapped += 1, .NoEquivalent(_) => absent += 1 }
     }
-    (mapped, missing, absent)
+    (mapped, absent)
 }
 
 /// One line per function: name, category, parameters and what became of it.
+/// After an empty line the functions without an equivalent follow once more,
+/// one line for each reason.
 pub fn vmix_function_listing() -> str {
     let out = std.text.Builder.new()
     for row in VMIX_FUNCTIONS {
-        let state = match row.support {
-            .Mapped(_) => "implemented",
-            .NotMapped(gap) => "not supported: ${gap.reason()}",
-            .NoEquivalent(why) => "no equivalent: ${why.reason()}",
-        }
+        let state = match row.support { .Mapped(_) => "implemented", .NoEquivalent(why) => "no equivalent: ${why.reason()}" }
         out.push_str("${row.name} | ${row.category} | ${row.parameters} | ${state}\n")
     }
+    out.push_str("\n")
+    for why in VMIX_ABSENCES {
+        let names = vmix_functions_without(why)
+        out.push_str("${names.len()} without an equivalent, ${why.reason()}: ${std.text.join(names, " ")}\n")
+    }
     out.to_str()
+}
+
+pub fn vmix_functions_without(why: VmixAbsence) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in VMIX_FUNCTIONS { if row.support == .NoEquivalent(why) { names.push(row.name.clone()) } }
+    names
 }

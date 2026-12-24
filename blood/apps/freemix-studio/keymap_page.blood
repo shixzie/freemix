@@ -1,0 +1,587 @@
+namespace freemix_studio_main
+
+// The Console Keys page without a window (RC-004): the keys, clicks and turns
+// of the wheel that belong to this console, not to the show. The Shortcuts page
+// has those of the show. An edit is saved at once; one that would leave a
+// binding that never fires is refused, and the page says which one it is.
+
+priv const KY_FIRST: i64 = 3701
+priv const KY_RECORD: i64 = 3701
+priv const KY_SAVE: i64 = 3702
+priv const KY_NEW: i64 = 3703
+priv const KY_REMOVE: i64 = 3704
+priv const KY_TEST: i64 = 3705
+priv const KY_TEMPLATE: i64 = 3706
+priv const KY_IMPORT: i64 = 3707
+priv const KY_EXPORT: i64 = 3708
+priv const KY_BACK: i64 = 3709
+priv const KY_MORE: i64 = 3710
+priv const KY_ROW: i64 = 3720
+priv const KY_ROWS: u64 = 10
+priv const KY_LAST: i64 = 3799
+
+priv const KEYS_RECORD_MS: u64 = 8_000
+priv const KEYS_AGAIN_MS: u64 = 5_000
+
+/// The file of this console, as its worker last read or wrote it.
+@derive(Copy, Eq, Show)
+priv enum KeysFile { Absent, Loading, Ready, Broken }
+
+@derive(Eq, Show)
+priv struct KeysDraft {
+    keys: str = ""
+    does: str = ""
+    page: str = ""
+    tile: bool = false
+    name: str = ""
+    repeats: bool = false
+    on: bool = true
+}
+
+/// From the session, each pass.
+priv struct KeysData {
+    view: freemix.studio_admin.OutputView = freemix.studio_admin.OutputView {}
+    selected: Option<u64> = .None
+    levels: Option<Vec<freemix.automation.KeymapDeskLevel>> = .None
+    platform: freemix.automation.KeymapPlatform = .Mac
+}
+
+priv struct KeysPage {
+    file: KeysFile = .Absent
+    map: freemix.automation.Keymap = freemix.automation.Keymap {}
+    issues: Vec<freemix.automation.KeymapIssue> = []
+    menus: Vec<freemix.automation.KeyStroke> = []
+    platform: freemix.automation.KeymapPlatform = .Mac
+    hand: freemix.automation.KeymapHand = freemix.automation.KeymapHand {}
+    /// The binding in the form; none for a new one.
+    chosen: Option<u64> = .None
+    draft: KeysDraft = KeysDraft {}
+    find: str = ""
+    page: u64 = 0
+    template: str = "freemix"
+    path: str = ""
+    recording_until: u64 = 0
+    recorded: Vec<freemix.automation.KeyStroke> = []
+    again: i64 = 0
+    again_until: u64 = 0
+    /// File work that the worker has not answered.
+    out: Vec<KeysJob> = []
+    busy: bool = false
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// The form was changed here, and the window does not show it yet.
+    fresh: bool = false
+}
+
+/// `Save` names the text it was made from: another window may have saved since.
+@derive(Eq)
+priv enum KeysJob { Save { text: str, base: str }, Import(str), Export { path: str, text: str } }
+
+priv fn keys_say(mut s: KeysPage, en: str, es: str) { s.note = freemix.ui.guide_text(en, es) }
+
+/// Studio's own menu keys, which AppKit takes before any binding.
+priv fn keys_menus(rows: [MenuRow]) -> Vec<freemix.automation.KeyStroke> {
+    let out: Vec<freemix.automation.KeyStroke> = []
+    for row in rows {
+        if row.key.is_empty() { continue }
+        let name = menu_key_name(row.key)
+        let code = match name { "-" => "Minus", "=" | "+" => "Equals", "," => "Comma", "." => "Period", "/" => "Slash", "[" => "BracketLeft", "]" => "BracketRight", _ => name.clone() }
+        let .Some(key) = freemix.automation.keymap_key(code) else { continue }
+        let upper = row.key.len() == 1 && row.key.byte(0) >= 'A' && row.key.byte(0) <= 'Z'
+        let mods = keys_modifiers(row.flags)
+        if upper { mods = mods.union(freemix.automation.Modifiers.shift()) }
+        out.push(freemix.automation.KeyStroke { key, modifiers: mods })
+    }
+    out
+}
+
+/// AppKit's modifier flags.
+priv fn keys_modifiers(flags: u64) -> freemix.automation.Modifiers {
+    let out = freemix.automation.Modifiers.none()
+    if (flags & 0x20000) != 0 { out = out.union(freemix.automation.Modifiers.shift()) }
+    if (flags & 0x40000) != 0 { out = out.union(freemix.automation.Modifiers.control()) }
+    if (flags & 0x80000) != 0 { out = out.union(freemix.automation.Modifiers.alt()) }
+    if (flags & 0x100000) != 0 { out = out.union(freemix.automation.Modifiers.meta()) }
+    out
+}
+
+priv fn keys_check(mut s: KeysPage) { s.issues = freemix.automation.keymap_issues(s.map, s.platform, s.menus) }
+
+/// What the worker read, at start or because another window saved.
+priv fn keys_loaded(mut s: KeysPage, read: Result<freemix.automation.Keymap, str>) {
+    match read {
+        .Ok(map) => {
+            s.file = .Ready
+            if map == s.map { return }
+            s.map = map.clone()
+            s.hand.calm()
+            keys_check(mut s)
+            if s.chosen is .Some(i) && i >= s.map.bindings.len() { s.chosen = .None }
+        }
+        .Err(why) => {
+            // The last good keys go on working.
+            s.file = .Broken
+            keys_say(mut s, "The key file was not read: ${why}", "No se ha leído el archivo de teclas: ${why}")
+        }
+    }
+}
+
+priv fn keys_draft(b: freemix.automation.KeymapBinding) -> KeysDraft {
+    KeysDraft { keys: freemix.automation.keymap_chord_text(b.chord), does: freemix.automation.keymap_action_text(b.action),
+        page: freemix.automation.keymap_scope_word(b.scope), tile: b.spot == .Tile, name: b.name.clone(), repeats: b.repeats, on: b.enabled }
+}
+
+priv fn keys_binding(d: KeysDraft) -> Result<freemix.automation.KeymapBinding, freemix.ui.GuideText> {
+    match freemix.automation.keymap_binding(d.keys.trim(), d.does.trim(), d.page, if d.tile { "tile" } else { "" }, d.name.trim()) {
+        .Ok(b) => {
+            b.repeats = d.repeats
+            b.enabled = d.on
+            .Ok(b)
+        }
+        .Err(field) => .Err(match field {
+            .Keys => freemix.ui.guide_text("Record the keys, or write them as Primary+Shift+K. Put a space between the steps of a sequence.", "Captura las teclas o escríbelas como Primary+Shift+K. Separa con un espacio los pasos de una secuencia."),
+            .Action => freemix.ui.guide_text("Write what it does, such as cut, take 3, fade 30 preview or level +1 master.", "Escribe qué hace, como cut, take 3, fade 30 preview o level +1 master."),
+            .Name => freemix.ui.guide_text("The name is too long.", "El nombre es demasiado largo."),
+            _ => freemix.ui.guide_text("Choose where it works.", "Elige dónde funciona."),
+        }),
+    }
+}
+
+/// A problem in both languages. `other` is the binding it clashes with.
+priv fn keys_problem(map: freemix.automation.Keymap, i: freemix.automation.KeymapIssue) -> freemix.ui.GuideText {
+    let other = if i.other is .Some(j) && j < map.bindings.len() {
+        "${freemix.automation.keymap_chord_text(map.bindings[j].chord)} (${freemix.automation.keymap_action_text(map.bindings[j].action)})"
+    } else { "" }
+    match i.problem {
+        .Same => freemix.ui.guide_text("The same keys already do something here: ${other}.", "Las mismas teclas ya hacen algo aquí: ${other}."),
+        .Prefix => freemix.ui.guide_text("One is the beginning of the other, so the longer one would never fire: ${other}.", "Una es el comienzo de la otra, así que la más larga nunca se ejecutaría: ${other}."),
+        .Reserved => freemix.ui.guide_text("The system or a menu of Studio takes these keys first.", "El sistema o un menú de Studio usa antes estas teclas."),
+        .Typing => freemix.ui.guide_text("It does nothing while you type in a text field.", "No hace nada mientras escribes en un campo de texto."),
+        .Region => freemix.ui.guide_text("Only a click or the wheel works on a multiview tile, and “pointed” needs one.", "En una celda del multiview solo sirven el clic y la rueda, y “pointed” necesita una celda."),
+        .System => freemix.ui.guide_text("A system-wide key is one F key, or one key with Cmd, Ctrl or Option.", "Una tecla global es una tecla F, o una tecla con Cmd, Ctrl u Opción."),
+        .Click => freemix.ui.guide_text("A plain click needs a multiview tile, or a modifier.", "Un clic simple necesita una celda del multiview o un modificador."),
+        .Wheel => freemix.ui.guide_text("The wheel cannot be part of a sequence.", "La rueda no puede formar parte de una secuencia."),
+    }
+}
+
+/// The map with the draft in it, or why not. Problems between other bindings
+/// do not stand in the way of this one.
+priv fn keys_with(s: KeysPage) -> Result<freemix.automation.Keymap, freemix.ui.GuideText> {
+    let b = match keys_binding(s.draft) { .Ok(b) => b, .Err(why) => return .Err(why) }
+    let map = s.map.clone()
+    let at: u64 = 0
+    if s.chosen is .Some(i) {
+        if map.bindings[i] == b { return .Err(freemix.ui.guide_text("Nothing to save.", "Nada que guardar.")) }
+        map.bindings[i] = b
+        at = i
+    } else {
+        if map.bindings.len() >= freemix.automation.KEYMAP_MAX_BINDINGS { return .Err(freemix.ui.guide_text("The console has as many keys as it can hold.", "La consola ya no admite más teclas.")) }
+        at = map.bindings.len()
+        map.bindings.push(b)
+    }
+    for issue in freemix.automation.keymap_issues(map, s.platform, s.menus) {
+        if issue.problem.warns_only() { continue }
+        if issue.binding == at { return .Err(keys_problem(map, issue)) }
+        if issue.other == .Some(at) { return .Err(keys_problem(map, freemix.automation.KeymapIssue { other: .Some(issue.binding), ..issue })) }
+    }
+    .Ok(map)
+}
+
+/// Why no edit is possible at all.
+priv fn keys_shut(s: KeysPage) -> freemix.ui.GuideText {
+    if s.file == .Absent { return freemix.ui.guide_text("This Studio has no folder for its settings, so keys cannot be kept.", "Este Studio no tiene carpeta de ajustes, así que no puede guardar teclas.") }
+    if s.file == .Loading { return freemix.ui.guide_text("Reading the keys of this console.", "Leyendo las teclas de esta consola.") }
+    if s.file == .Broken { return freemix.ui.guide_text("The key file cannot be read. Repair or remove it first.", "No se puede leer el archivo de teclas. Repáralo o quítalo antes.") }
+    if s.busy || !s.out.is_empty() { return freemix.ui.guide_text("Saving.", "Guardando.") }
+    freemix.ui.guide_text("", "")
+}
+
+/// The show as the keys see it from this window.
+priv fn keys_show(d: KeysData, pointed: Option<u64> = .None) -> freemix.automation.KeymapShow {
+    let overlays: Vec<(u8, u64)> = []
+    for row in d.view.overlays { if row.active && row.source is .Some(id) { overlays.push((row.channel.number, id.value)) } }
+    freemix.automation.KeymapShow { inputs: d.view.inputs.map { row => (row.id, row.name.clone()) }, program: d.view.program, preview: d.view.preview,
+        selected: d.selected, pointed, overlays, levels: d.levels.clone() }
+}
+
+/// What the draft would do now. It sends nothing.
+priv fn keys_try(s: KeysPage, d: KeysData) -> Result<str, freemix.ui.GuideText> {
+    let b = match keys_binding(s.draft) { .Ok(b) => b, .Err(why) => return .Err(why) }
+    if !d.view.online { return .Err(freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.")) }
+    // As if the pointer were on what is on Preview.
+    let show = keys_show(d, if b.spot == .Tile { .Some(d.view.preview) } else { .None })
+    match freemix.automation.keymap_order(b.action, show) {
+        .Ok(order) => .Ok(freemix.automation.keymap_order_text(order, show))
+        .Err(why) => .Err(keys_refusal(why))
+    }
+}
+
+priv fn keys_refusal(why: freemix.automation.KeymapRefusal) -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Now it would do nothing: ${why.message()}.", "Ahora no haría nada: ${match why {
+        .NoInput => "no existe esa entrada", .Ambiguous => "varias entradas tienen ese nombre", .NothingSelected => "no hay entrada elegida en la página Entradas",
+        .NothingPointed => "el puntero no está en una entrada del multiview", .OnProgram => "ya está en Programa", .OnPreview => "ya está en Previo",
+        .NoLevels => "aún no se ha leído el mezclador", .NoFader => "el mezclador no tiene ese fader", .AtEnd => "el fader ya está al final",
+        .OverlayIsOff => "esa superposición ya está apagada",
+    }}.")
+}
+
+/// Why a button is off, or "".
+priv fn keys_off(s: KeysPage, d: KeysData, tag: i64) -> freemix.ui.GuideText {
+    let fine = freemix.ui.guide_text("", "")
+    let shut = keys_shut(s)
+    match tag {
+        KY_BACK => if s.page > 0 { fine } else { freemix.ui.guide_text("These are the first ones.", "Son las primeras.") }
+        KY_MORE => if (s.page + 1) * KY_ROWS < keys_found(s).len() { fine } else { freemix.ui.guide_text("These are the last ones.", "Son las últimas.") }
+        KY_RECORD | KY_NEW => fine
+        KY_TEST => match keys_try(s, d) { .Ok(_) => fine, .Err(why) => why }
+        KY_SAVE => if !shut.en.is_empty() { shut } else { match keys_with(s) { .Ok(_) => fine, .Err(why) => why } }
+        KY_REMOVE => if !shut.en.is_empty() { shut } else if s.chosen.is_none() { freemix.ui.guide_text("Choose a key in the list first.", "Elige antes una tecla de la lista.") } else { fine }
+        KY_EXPORT => if s.map.bindings.is_empty() { freemix.ui.guide_text("There are no keys to export.", "No hay teclas que exportar.") } else if !s.path.trim().starts_with("/") { keys_need_path() }
+            else if s.busy || !s.out.is_empty() { shut } else { fine }
+        KY_IMPORT => if !shut.en.is_empty() { shut } else if !s.path.trim().starts_with("/") { keys_need_path() } else { fine }
+        KY_TEMPLATE => shut
+        _ => fine
+    }
+}
+
+priv fn keys_need_path() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Give the full path of a file, from the first /.", "Escribe la ruta completa de un archivo, desde la primera /.")
+}
+
+/// The bindings that fit the search, by their place in the map.
+priv fn keys_found(s: KeysPage) -> Vec<u64> {
+    let want = lower_text(s.find.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.map.bindings.len() {
+        let d = keys_draft(s.map.bindings[i])
+        if want.is_empty() || lower_text("${d.keys} ${d.does} ${d.page} ${d.name}").contains(want) { out.push(i) }
+    }
+    out
+}
+
+priv fn keys_row(s: KeysPage, line: u64) -> Option<u64> { keys_found(s).get_cloned(s.page * KY_ROWS + line) }
+
+/// What is wrong with a saved binding, the worst first.
+priv fn keys_row_problem(s: KeysPage, i: u64) -> Option<freemix.automation.KeymapIssue> {
+    let mild: Option<freemix.automation.KeymapIssue> = .None
+    for issue in s.issues {
+        if issue.binding != i && issue.other != .Some(i) { continue }
+        if !issue.problem.warns_only() { return .Some(if issue.binding == i { issue } else { freemix.automation.KeymapIssue { binding: i, other: .Some(issue.binding), ..issue } }) }
+        mild = .Some(issue)
+    }
+    mild
+}
+
+/// A shortcut of the show with the same key. This console's goes first.
+priv fn keys_covers(s: KeysPage, d: KeysData) -> str {
+    let .Ok(b) = keys_binding(s.draft) else { return "" }
+    if b.chord.strokes.len() != 1 || b.spot == .Tile { return "" }
+    let stroke = freemix.automation.keymap_on(b.chord.strokes[0], s.platform)
+    if stroke.modifiers.has(freemix.automation.MOD_CONTROL) && s.platform == .Mac { return "" }
+    let mine = freemix.protocol.WireShortcutKey { key: stroke.key.clone(), command: stroke.modifiers.has(freemix.automation.MOD_META) || stroke.modifiers.has(freemix.automation.MOD_CONTROL),
+        shift: stroke.modifiers.has(freemix.automation.MOD_SHIFT), alt: stroke.modifiers.has(freemix.automation.MOD_ALT), scope: .None }
+    for row in d.view.shortcuts { if row.enabled && row.key is .Some(key) && freemix.protocol.WireShortcutKey.same_stroke(spelled(key), mine) { return row.name.clone() } }
+    ""
+}
+
+/// The line under the form: the first thing wrong with the draft, or what it covers.
+priv fn keys_hint(s: KeysPage, d: KeysData) -> freemix.ui.GuideText {
+    if s.recording_until > 0 { return freemix.ui.guide_text("Press the keys, or click or turn the wheel here. Escape or a pause ends it.", "Pulsa las teclas, haz clic o gira la rueda aquí. Escape o una pausa lo termina.") }
+    if s.draft == (KeysDraft {}) { return freemix.ui.guide_text("Choose a key to change it, or make a new one.", "Elige una tecla para cambiarla o crea una nueva.") }
+    if keys_with(s) is .Err(why) && !(s.chosen is .Some(i) && keys_draft(s.map.bindings[i]) == s.draft) { return why }
+    let show = keys_covers(s, d)
+    if !show.is_empty() { return freemix.ui.guide_text("On this console it goes before the show's shortcut “${show}”.", "En esta consola va antes que el atajo “${show}” del programa.") }
+    let .Ok(b) = keys_binding(s.draft) else { return freemix.ui.guide_text("", "") }
+    if freemix.automation.keymap_needs_levels(b.action) && d.levels.is_none() { return freemix.ui.guide_text("It needs the audio right, and starts to work once the mixer was read.", "Necesita permiso de audio y funciona cuando se haya leído el mezclador.") }
+    for issue in freemix.automation.keymap_issues(freemix.automation.Keymap { bindings: [b] }, s.platform, s.menus) { if issue.problem.warns_only() { return keys_problem(s.map, issue) } }
+    freemix.ui.guide_text("", "")
+}
+
+// ------------------------------------------------------------------ presses
+
+priv fn keys_choose(mut s: KeysPage, i: u64) {
+    if i >= s.map.bindings.len() { return }
+    s.chosen = .Some(i)
+    s.draft = keys_draft(s.map.bindings[i])
+    s.recording_until = 0
+    s.again = 0
+    s.note = freemix.ui.guide_text("", "")
+}
+
+// The page shows it at once; the worker writes it. A refusal reads the file again.
+priv fn keys_put(mut s: KeysPage, map: freemix.automation.Keymap) {
+    s.out.push(.Save { text: map.text(), base: s.map.text() })
+    s.map = map.clone()
+    s.hand.calm()
+    keys_check(mut s)
+}
+
+priv fn keys_take(mut s: KeysPage, other: freemix.automation.Keymap) {
+    let map = s.map.clone()
+    let replaced = match map.merge(other, s.platform) {
+        .Ok(n) => n
+        .Err(why) => return keys_say(mut s, "Not added: ${why.message()}.", "No se ha añadido: son demasiadas teclas.")
+    }
+    for issue in freemix.automation.keymap_issues(map, s.platform, s.menus) {
+        if issue.problem.warns_only() { continue }
+        let why = keys_problem(map, issue)
+        let which = freemix.automation.keymap_chord_text(map.bindings[issue.binding].chord)
+        return keys_say(mut s, "Not added, because of ${which}. ${why.en}", "No se ha añadido, por ${which}. ${why.es}")
+    }
+    keys_put(mut s, map)
+    s.chosen = .None
+    s.draft = KeysDraft {}
+    s.page = 0
+    let count = other.bindings.len()
+    keys_say(mut s, "${count} keys added, ${replaced} of them in place of yours.", "${count} teclas añadidas, ${replaced} de ellas en lugar de las tuyas.")
+}
+
+priv fn keys_press(mut s: KeysPage, d: KeysData, tag: i64, now_ms: u64) {
+    if tag >= KY_ROW && tag < KY_ROW + KY_ROWS.to_i64() {
+        if keys_row(s, (tag - KY_ROW).to_u64()) is .Some(i) { keys_choose(mut s, i) }
+        return
+    }
+    let why = keys_off(s, d, tag)
+    if !why.en.is_empty() {
+        s.note = why
+        return
+    }
+    // Taking bindings away, or many at once, needs a second press.
+    let twice = tag == KY_REMOVE || (tag == KY_TEMPLATE && !s.map.bindings.is_empty())
+    if twice && (s.again != tag || now_ms >= s.again_until) {
+        s.again = tag
+        s.again_until = now_ms.saturating_add(KEYS_AGAIN_MS)
+        return if tag == KY_REMOVE { keys_say(mut s, "Press again to remove this key.", "Pulsa otra vez para quitar esta tecla.") }
+            else { keys_say(mut s, "Press again. The set replaces your bindings of the same keys and keeps the rest.", "Pulsa otra vez. El conjunto reemplaza tus asignaciones de las mismas teclas y conserva el resto.") }
+    }
+    s.again = 0
+    s.note = freemix.ui.guide_text("", "")
+    match tag {
+        KY_BACK => s.page -= 1,
+        KY_MORE => s.page += 1,
+        KY_RECORD => {
+            let on = s.recording_until > 0
+            s.recording_until = if on { 0 } else { now_ms.saturating_add(KEYS_RECORD_MS) }
+            s.recorded.clear()
+        }
+        KY_NEW => {
+            s.chosen = .None
+            s.draft = KeysDraft {}
+        }
+        KY_SAVE => if keys_with(s) is .Ok(map) {
+            let at = s.chosen ?? s.map.bindings.len()
+            keys_put(mut s, map)
+            keys_choose(mut s, at)
+            keys_say(mut s, "Saved. It works now.", "Guardado. Ya funciona.")
+        }
+        KY_REMOVE => if s.chosen is .Some(i) {
+            let map = s.map.clone()
+            let _ = map.bindings.try_remove(i)
+            keys_put(mut s, map)
+            s.chosen = .None
+            s.draft = KeysDraft {}
+            keys_say(mut s, "Removed.", "Quitada.")
+        }
+        KY_TEST => if keys_try(s, d) is .Ok(does) { keys_say(mut s, "Now it would do this, and nothing was sent: ${does}.", "Ahora haría esto, y no se ha enviado nada: ${does}.") }
+        KY_TEMPLATE => {
+            let fps = d.view.show_rate
+            if freemix.automation.keymap_template(s.template, keys_frames(fps)) is .Some(map) { keys_take(mut s, map) }
+        }
+        KY_IMPORT => s.out.push(.Import(s.path.trim().clone())),
+        KY_EXPORT => s.out.push(.Export { path: s.path.trim().clone(), text: s.map.text() }),
+        _ => {},
+    }
+}
+
+// Whole frames in a second.
+priv fn keys_frames(rate: freemix.types.FrameRate) -> u32 {
+    let n = rate.num
+    let d = std.num.max(1u64, rate.den)
+    std.num.max(1u64, std.num.min(240u64, (n + d / 2) / d)).to_u32()
+}
+
+// ------------------------------------------------------------------- answers
+
+@derive(Eq)
+priv enum KeysReply {
+    /// The file, at start and whenever it changes.
+    Loaded(Result<freemix.automation.Keymap, str>)
+    Saved
+    /// It was changed in between; `Loaded` follows.
+    Overtaken
+    Imported(Result<freemix.automation.Keymap, str>)
+    Exported
+    Failed(str)
+}
+
+priv fn keys_answer(mut s: KeysPage, reply: KeysReply) {
+    // An import empties the form.
+    s.fresh = s.fresh || reply is .Imported(_)
+    match reply {
+        .Loaded(read) => {
+            // What was just edited here is newer than what the worker saw.
+            if s.busy || !s.out.is_empty() { return }
+            keys_loaded(mut s, read)
+        }
+        .Saved => s.busy = false,
+        .Overtaken => {
+            s.busy = false
+            s.out.clear()
+            keys_say(mut s, "Not saved: another window changed the keys first. Look, and save again.", "No se ha guardado: otra ventana cambió antes las teclas. Míralas y guarda otra vez.")
+        }
+        .Imported(read) => {
+            s.busy = false
+            match read {
+                .Ok(map) => keys_take(mut s, map)
+                .Err(why) => keys_say(mut s, "Not imported: ${why}.", "No se ha importado: ${why}.")
+            }
+        }
+        .Exported => {
+            s.busy = false
+            keys_say(mut s, "Exported ${s.map.bindings.len()} keys.", "${s.map.bindings.len()} teclas exportadas.")
+        }
+        .Failed(why) => {
+            s.busy = false
+            s.out.clear()
+            keys_say(mut s, "Not written: ${why}.", "No se ha escrito: ${why}.")
+        }
+    }
+}
+
+// ------------------------------------------------------------------- events
+
+/// What a press, click or notch did.
+@derive(Eq)
+priv enum KeysAnswer { Pass, Used, Ask(freemix.studio_admin.KeymapAsk) }
+
+/// Offers one press to the recorder or to the bindings of this console. Send
+/// the event on only for `Pass`.
+priv fn keys_event(mut s: KeysPage, press: freemix.automation.KeymapPress, page: Option<str>, focus: freemix.automation.KeymapFocus, selected: Option<u64>, now_ms: u64) -> KeysAnswer {
+    if s.recording_until > 0 {
+        if press.stroke.key == "Escape" || now_ms >= s.recording_until {
+            keys_recorded(mut s)
+            return .Used
+        }
+        // The click that ends the recording belongs to the window.
+        if press.stroke.key == "MouseLeft" && press.stroke.modifiers.bits == 0 { return .Pass }
+        if press.repeated { return .Used }
+        s.fresh = true
+        s.recorded.push(keys_portable(press.stroke, s.platform))
+        s.draft.keys = std.text.join(s.recorded.map { r => freemix.automation.keymap_stroke_text(r) }, " ")
+        s.recording_until = now_ms.saturating_add(freemix.automation.KEYMAP_SEQUENCE_MS)
+        let wheel = freemix.automation.keymap_key_is_wheel(press.stroke.key)
+        if wheel || s.recorded.len() >= freemix.automation.MAX_CHORD_STROKES { keys_recorded(mut s) }
+        return .Used
+    }
+    if s.map.bindings.is_empty() { return .Pass }
+    match s.hand.press(s.map, press, page, focus, s.platform, now_ms) {
+        .Pass => .Pass
+        .Used => .Used
+        .Run(i) => .Ask(freemix.studio_admin.KeymapAsk { action: s.map.bindings[i].action.clone(), selected, pointed: press.tile })
+    }
+}
+
+priv fn keys_recorded(mut s: KeysPage) {
+    s.recording_until = 0
+    s.recorded.clear()
+}
+
+/// A recorded command key is written as Primary, so that the file also fits
+/// the other platforms.
+priv fn keys_portable(k: freemix.automation.KeyStroke, on: freemix.automation.KeymapPlatform) -> freemix.automation.KeyStroke {
+    let real = if on == .Mac { freemix.automation.MOD_META } else { freemix.automation.MOD_CONTROL }
+    if !k.modifiers.has(real) { return k.clone() }
+    freemix.automation.KeyStroke { key: k.key.clone(), modifiers: freemix.automation.Modifiers { bits: (k.modifiers.bits ^ real) | freemix.automation.MOD_PRIMARY } }
+}
+
+/// Once per pass: a recording ends by itself.
+priv fn keys_sync(mut s: KeysPage, now_ms: u64) {
+    if s.recording_until > 0 && now_ms >= s.recording_until { keys_recorded(mut s) }
+    if now_ms >= s.again_until { s.again = 0 }
+    let count = keys_found(s).len()
+    if s.page > 0 && s.page * KY_ROWS >= count { s.page = if count == 0 { 0 } else { (count - 1) / KY_ROWS } }
+}
+
+/// Whether the mixer must be followed for these keys.
+priv fn keys_want_levels(s: KeysPage) -> bool { s.map.bindings.any { b => b.enabled && freemix.automation.keymap_needs_levels(b.action) } }
+
+// -------------------------------------------------------------------- words
+
+priv fn keys_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        KY_RECORD => (freemix.ui.guide_text("Record keys", "Capturar teclas"), freemix.ui.guide_text("Takes the next keys, click or turn of the wheel. Up to four in a row make a sequence.", "Toma las siguientes teclas, el clic o el giro de la rueda. Hasta cuatro seguidas forman una secuencia.")),
+        KY_SAVE => (freemix.ui.guide_text("Save key", "Guardar tecla"), freemix.ui.guide_text("Saves it on this console. It works at once.", "La guarda en esta consola. Funciona al instante.")),
+        KY_NEW => (freemix.ui.guide_text("New key", "Tecla nueva"), freemix.ui.guide_text("Empties the form for another key.", "Vacía el formulario para otra tecla.")),
+        KY_REMOVE => (freemix.ui.guide_text("Remove key", "Quitar tecla"), freemix.ui.guide_text("Press twice. The key does nothing afterwards.", "Pulsa dos veces. La tecla deja de hacer nada.")),
+        KY_TEST => (freemix.ui.guide_text("Try without sending", "Probar sin enviar"), freemix.ui.guide_text("Says what it would do in the show right now.", "Dice qué haría ahora mismo en el programa.")),
+        KY_TEMPLATE => (freemix.ui.guide_text("Add ready-made set", "Añadir conjunto"), freemix.ui.guide_text("Adds a whole set of keys. Yours stay unless they are the same.", "Añade un conjunto completo. Las tuyas se quedan salvo que sean las mismas.")),
+        KY_IMPORT => (freemix.ui.guide_text("Import keys", "Importar teclas"), freemix.ui.guide_text("Adds the keys of a file that Studio exported.", "Añade las teclas de un archivo que exportó Studio.")),
+        KY_EXPORT => (freemix.ui.guide_text("Export keys", "Exportar teclas"), freemix.ui.guide_text("Writes every key to a new file.", "Escribe todas las teclas en un archivo nuevo.")),
+        KY_BACK => (freemix.ui.guide_text("Previous keys", "Teclas anteriores"), freemix.ui.guide_text("Shows the lines before these.", "Muestra las líneas anteriores.")),
+        KY_MORE => (freemix.ui.guide_text("Next keys", "Teclas siguientes"), freemix.ui.guide_text("Shows the lines after these.", "Muestra las líneas siguientes.")),
+        _ => (freemix.ui.guide_text("Key line", "Línea de tecla"), freemix.ui.guide_text("Opens this key in the form.", "Abre esta tecla en el formulario.")),
+    }
+}
+
+priv fn keys_template_word(name: str) -> freemix.ui.GuideText {
+    match name {
+        "vmix" => freemix.ui.guide_text("Like vMix", "Como vMix"), "atem" => freemix.ui.guide_text("Like an ATEM", "Como un ATEM"), _ => freemix.ui.guide_text("FreeMix", "FreeMix"),
+    }
+}
+
+priv fn keys_scope_word(page: str) -> freemix.ui.GuideText {
+    match page {
+        "" => freemix.ui.guide_text("Everywhere in Studio", "En todo Studio"), "system" => freemix.ui.guide_text("System-wide", "En todo el sistema"),
+        "transitions" => freemix.ui.guide_text("Mixes page", "Página Mezclas"), "outputs" => freemix.ui.guide_text("Outputs and Routing pages", "Páginas Salidas y Rutas"),
+        "inputs" => freemix.ui.guide_text("Inputs page", "Página Entradas"), "stingers" => freemix.ui.guide_text("Stingers page", "Página Stingers"),
+        "playlist" => freemix.ui.guide_text("Playlist page", "Página Lista"), "titles" => freemix.ui.guide_text("Titles page", "Página Títulos"),
+        "mixer" => freemix.ui.guide_text("Mixer page", "Página Mezclador"), "cues" => freemix.ui.guide_text("Cues page", "Página Cues"),
+        "replay" => freemix.ui.guide_text("Replay Angles page", "Página Ángulos"), "animation" => freemix.ui.guide_text("Keyframes page", "Página Fotogramas clave"),
+        "designer" => freemix.ui.guide_text("Layers page", "Página Capas"), "multiview" => freemix.ui.guide_text("Multiview window", "Ventana Multiview"),
+        _ => freemix.ui.guide_text("Shortcuts and Console Keys pages", "Páginas Atajos y Teclas de consola"),
+    }
+}
+
+/// One line of the list: the keys, what they do and where, and what is wrong.
+priv fn keys_line(s: KeysPage, i: u64, lang: freemix.ui.GuideLanguage) -> (str, str, str) {
+    let d = keys_draft(s.map.bindings[i])
+    let place = if d.tile { freemix.ui.guide_text("Multiview tile", "Celda del multiview") } else { keys_scope_word(d.page) }
+    let state = if !d.on { freemix.ui.guide_text("Off", "Apagada") } else {
+        match keys_row_problem(s, i) {
+            .Some(issue) => if issue.problem.warns_only() { place } else { freemix.ui.guide_text("CONFLICT", "CONFLICTO") }
+            .None => place
+        }
+    }
+    (d.keys, if d.name.is_empty() { d.does } else { "${d.name}: ${d.does}" }, state.pick(lang))
+}
+
+priv const KEYS_PAGE_IDS: [(str, i64); 10] = [("console-keys.record", KY_RECORD), ("console-keys.save", KY_SAVE), ("console-keys.new", KY_NEW), ("console-keys.remove", KY_REMOVE),
+    ("console-keys.test", KY_TEST), ("console-keys.template", KY_TEMPLATE), ("console-keys.import", KY_IMPORT), ("console-keys.export", KY_EXPORT), ("console-keys.back", KY_BACK), ("console-keys.more", KY_MORE)]
+priv const GUIDE_KEYS_FIELDS: [str; 10] = ["console-keys.find", "console-keys.keys", "console-keys.does", "console-keys.where", "console-keys.tile", "console-keys.name", "console-keys.repeats",
+    "console-keys.on", "console-keys.set", "console-keys.file"]
+
+priv fn keys_page_guides(mut o: Vec<GuideEntry>) {
+    for row in KEYS_PAGE_IDS {
+        let (title, help) = keys_words(row.1)
+        guide_add(mut o, row.0, row.1, 1, .Open, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "console-keys.row", KY_ROW, KY_ROWS.to_i64(), .Open, "Key line {n}", "Línea de tecla {n}", "Opens this key in the form.", "Abre esta tecla en el formulario.")
+}
+
+priv fn keys_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "console-keys.find", .Open, "Find a key", "Buscar una tecla", "Part of the keys, the action, the page or the name.", "Parte de las teclas, la acción, la página o el nombre.")
+    guide_field(mut o, "console-keys.keys", .Open, "Keys, click or wheel", "Teclas, clic o rueda", "Such as F9, Primary+K, G 2 or WheelUp. Primary is Cmd on a Mac.", "Como F9, Primary+K, G 2 o WheelUp. Primary es Cmd en un Mac.")
+    guide_field(mut o, "console-keys.does", .Open, "What the key does", "Qué hace la tecla", "Such as cut, preview next, take name:Cam 1, fade 30 selected or level -1 master.", "Como cut, preview next, take name:Cam 1, fade 30 selected o level -1 master.")
+    guide_field(mut o, "console-keys.where", .Open, "Where the key works", "Dónde funciona la tecla", "The key of a page goes before the same key for everywhere.", "La tecla de una página va antes que la misma tecla para todo.")
+    guide_field(mut o, "console-keys.tile", .Open, "Only on a multiview tile", "Solo en una celda del multiview", "For clicks and the wheel. The input “pointed” is the one under the pointer.", "Para clics y la rueda. La entrada “pointed” es la que está bajo el puntero.")
+    guide_field(mut o, "console-keys.name", .Open, "Name of the key", "Nombre de la tecla", "Only for the list. It may stay empty.", "Solo para la lista. Puede quedar vacío.")
+    guide_field(mut o, "console-keys.repeats", .Open, "Repeat while held", "Repetir mientras se mantiene", "For steps, such as a level. A cut fires once either way you hold it.", "Para pasos, como un nivel. Sin esto se ejecuta una sola vez.")
+    guide_field(mut o, "console-keys.on", .Open, "Key is on", "Tecla activada", "Off keeps it in the list without any effect.", "Apagada sigue en la lista sin efecto.")
+    guide_field(mut o, "console-keys.set", .Open, "Ready-made set", "Conjunto preparado", "Keys for the habits of another switcher.", "Teclas para las costumbres de otro mezclador.")
+    guide_field(mut o, "console-keys.file", .Open, "File to import or export", "Archivo que se importa o exporta", "A keymap file. An existing file is never replaced.", "Un archivo de teclas. Nunca se reemplaza uno existente.")
+}
+
+priv fn keys_page_menu() -> Vec<MenuRow> {
+    [menu_row("New Key", KY_NEW), menu_row("Record Keys", KY_RECORD), menu_row("Save Key", KY_SAVE), menu_row("Try Without Sending", KY_TEST), menu_row("Remove Key", KY_REMOVE)].to_vec()
+}
+
+priv fn guide_keys_reason(s: KeysPage, d: KeysData, tag: i64) -> str { guide_joined(if tag == 0 { keys_shut(s) } else { keys_off(s, d, tag) }) }

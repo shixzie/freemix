@@ -1,0 +1,119 @@
+namespace freemix_cli_main
+
+priv const HEX64: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn doctor_called(words: str) -> DoctorCli fails { CliUsageError } { parse_doctor(words.split(" ").view_of())? }
+
+test "install: doctor takes its options and refuses others" {
+    let call = doctor_called("doctor --state-dir /s --port 80 --port 8871 --files --json")?
+    assert call == DoctorCli { state: .Some("/s"), ports: [80u16, 8871u16].to_vec(), files: true, json: true }
+    for bad in ["doctor --port", "doctor --port 0", "doctor --port 65536", "doctor --state-dir /a --state-dir /b", "doctor now"] {
+        assert (try doctor_called(bad)).is_err()
+    }
+}
+
+priv fn desktop_row(daemon: Option<freemix.install.VersionAnswer>, there: bool, whole: bool, text: Option<str>) -> DoctorRow {
+    doctor_program("freemix-desktop", "/usr/bin/freemix-desktop", there, whole, daemon, text)
+}
+
+test "install: a helper that is missing, silent, old or of another wire is a fault" {
+    let daemon = freemix.install.read_version("freemixd ${freemix.install.RELEASE}\ndesktop-bridge 1\n")
+    assert desktop_row(daemon, true, true, .Some("freemix-desktop ${freemix.install.RELEASE}\ndesktop-bridge 1\n")).state == .Fine
+    assert desktop_row(daemon, false, true, .None).state == .Failed && desktop_row(daemon, false, false, .None).state == .Warning
+    assert desktop_row(daemon, true, true, .None).state == .Failed
+    assert desktop_row(daemon, true, true, .Some("freemix-desktop 0.0.1\ndesktop-bridge 1\n")).text == "freemix-desktop is release 0.0.1, and this is ${freemix.install.RELEASE}"
+    assert desktop_row(daemon, true, true, .Some("freemix-desktop ${freemix.install.RELEASE}\ndesktop-bridge 2\n")).text == "freemix-desktop and freemixd speak different versions of desktop-bridge"
+    assert desktop_row(daemon, true, true, .Some("freemix-browser ${freemix.install.RELEASE}\n")).state == .Failed
+}
+
+test "install: a codec counts by its name and not by a description" {
+    let listing = "Encoders:\n V....D libx264              libx264 H.264 / AVC (codec h264)\n A....D aac                  AAC (Advanced Audio Coding)\n  E mov,mp4,m4a          QuickTime\n  tcp\n"
+    for name in ["libx264", "aac", "mp4", "tcp"] { assert doctor_lists(listing, name) }
+    for name in ["h264", "codec", "libx26", "QuickTime"] { assert !doctor_lists(listing, name) }
+}
+
+test "install: the list of files is read strictly" {
+    let good = "# FreeMix\n${HEX64}\t3\t755\tbin/freemixd\n"
+    let .Some(rows) = read_manifest(good) else { assert false; return }
+    assert rows.len() == 1 && rows[0].size == 3 && rows[0].path == "bin/freemixd"
+    for bad in ["", "# only a remark\n", "${HEX64}\t3\t755\t/etc/passwd\n", "${HEX64}\t3\t755\ta/../../b\n", "${HEX64}\tx\t755\ta\n", "ab\t3\t755\ta\n", "${HEX64}\t3\ta\n"] {
+        assert read_manifest(bad).is_none()
+    }
+}
+
+test "install: a changed or missing file is named" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/bin")?
+        std.sys.Fs.write_atomic("/p/bin/a", b"abc")?
+        let digest = freemix.persistence.sha256_hex(b"abc")
+        std.sys.Fs.write_atomic("/p/m", std.bytes.of_str("${digest}\t3\t755\tbin/a\n").view_of())?
+        let all = DoctorCli { files: true }
+        let out: Vec<DoctorRow> = []
+        doctor_files(all, "/p/m", "/p", mut out)
+        assert out.len() == 1 && out[0].state == .Fine
+        std.sys.Fs.write_atomic("/p/bin/a", b"abd")?
+        doctor_files(DoctorCli {}, "/p/m", "/p", mut out)
+        doctor_files(all, "/p/m", "/p", mut out)
+        std.sys.Fs.remove("/p/bin/a")?
+        doctor_files(DoctorCli {}, "/p/m", "/p", mut out)
+        assert out[1].state == .Fine && out[2].state == .Failed && out[3].state == .Failed && out[3].text.contains("/p/bin/a")
+    }
+}
+
+test "install: the answer has an exit status, and JSON for programs" {
+    let rows = [doctor_fine("place", "FreeMix"), DoctorRow { id: "port.80", state: .Warning, text: "port 80 is taken, by a running freemixd or by another program" }]
+    let fine = doctor_answer(rows, false)
+    assert fine.exit_code == 0 && fine.stdout.contains("WARNING  port 80")
+    let bad = doctor_answer([DoctorRow { id: "media.ffmpeg", state: .Failed, text: "x \"y\"", fix: "z" }], true)
+    assert bad.exit_code == 1
+    assert bad.stdout == "{\"ok\":false,\"release\":\"${freemix.install.RELEASE}\",\"failed\":1,\"warnings\":0,\"checks\":[{\"check\":\"media.ffmpeg\",\"state\":\"failed\",\"detail\":\"x \\\"y\\\"\",\"fix\":\"z\"}]}\n"
+}
+
+test "install: Tab offers commands, then their words and options" {
+    let help = help_text()
+    let first = complete_words(help, [""])
+    for name in ["new", "status", "doctor", "remote", "completions", "manual", "help"] { assert first.contains(name) }
+    for name in first { assert is_typed(name) }
+    assert complete_words(help, ["comp"]) == ["completions"].to_vec()
+    assert complete_words(help, ["completions", ""]) == ["bash", "fish", "zsh"].to_vec()
+    assert complete_words(help, ["doctor", "--"]) == ["--files", "--json", "--port", "--state-dir"].to_vec()
+    // A file belongs here, so the shell offers files.
+    assert complete_words(help, ["status", ""]).is_empty()
+    let remote = complete_words(help, ["remote", "127.0.0.1:8871", "rec"])
+    assert remote.contains("record")
+    assert complete_words(help, ["remote", "127.0.0.1:8871", "record", "sta"]) == ["start", "status"].to_vec()
+    assert complete_words(help, []).is_empty()
+    assert complete_words(help, ["playlist-p"]) == ["playlist-pause", "playlist-previous"].to_vec()
+    assert complete_words(help, ["remote", "127.0.0.1:8871", "input", "re"]) == ["remove", "rename", "reopen", "reorder", "replace", "resume"].to_vec()
+}
+
+test "install: a manual page holds every line of the help and no roff request from it" {
+    let page = manual_page("freemix-cli", "Title - x\n\nUsage:\n  freemix-cli a\\b --json\n.so /etc/passwd\n'x\n")
+    assert page.contains(".SH NAME\nfreemix\\-cli \\- Title \\- x\n") && page.contains(".SH \"Usage\"\n.nf\n  freemix\\-cli a\\eb \\-\\-json\n")
+    assert page.contains("\n\\&.so /etc/passwd\n\\&'x\n") && page.ends_with(".fi\n")
+}
+
+test "install: every sentence of doctor has Spanish" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let daemon = freemix.install.read_version("freemixd ${freemix.install.RELEASE}\nx 1\n")
+        let rows = [
+            doctor_program("freemixd", "/b/freemixd", false, true, .None, .None),
+            doctor_program("freemixd", "/b/freemixd", true, true, .None, .None),
+            doctor_program("freemixd", "/b/freemixd", true, true, .None, .Some("freemixd 9\n")),
+            doctor_program("freemix-desktop", "/b/freemix-desktop", true, true, daemon, .Some("freemix-desktop ${freemix.install.RELEASE}\nx 2\n")),
+        ].to_vec()
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+            doctor_media(mut rows)
+            doctor_data(false, mut rows)
+            doctor_state(DoctorCli {}, mut rows)
+            doctor_state(DoctorCli { state: .Some("/none") }, mut rows)
+            doctor_files(DoctorCli {}, "/none", "/", mut rows)
+        }
+        assert rows.len() >= 9
+        for row in rows {
+            assert cli_translate(row.text, "es") != row.text
+            assert row.fix.is_empty() || cli_translate(row.fix, "es") != row.fix
+        }
+        assert cli_translate("this FFmpeg lacks the encoder libopus, needed for guests over WebRTC", "es") == "a este FFmpeg le falta libopus (encoder), necesario para: invitados por WebRTC"
+    }
+}

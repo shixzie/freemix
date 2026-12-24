@@ -1,0 +1,169 @@
+namespace freemix.routing
+
+// A list of inputs in one text, CSV or JSON, that becomes one edit. The CLI
+// reads it from a file and the desktop app from its import field.
+//
+//   id,name,source,category,color
+//   ,Truck 1,admission:3,Remotes,teal
+//
+// Only name and source are needed. An empty id takes the next free one, and a
+// category is named, not numbered. Errors give a row and never quote it.
+
+pub const INPUT_LIST_USAGE: str = "a list needs the columns name and source, and may have id, category and color; JSON is a list of objects with these names"
+
+pub const MAX_INPUT_LIST_BYTES: u64 = 262_144
+
+@derive(Eq, Show)
+pub struct InputListRow {
+    /// 0 takes the next free one.
+    pub id: u64 = 0
+    pub name: str
+    pub source: freemix.protocol.WireInputSource
+    pub category: str = ""
+    pub color: Option<freemix.protocol.InputColorLabel> = .None
+}
+
+/// Whether a text is meant as such a list and not as plain file names.
+pub fn is_input_list(text: str) -> bool {
+    let body = text.replace("\u{feff}", "").trim()
+    if body.starts_with("[") { return true }
+    let first = std.text.ascii_lower_str(body.replace("\r", "\n").split("\n")[0])
+    let names = first.split(",")
+    let has_name = names.any { n => n.trim() == "name" }
+    has_name && names.any { n => n.trim() == "source" }
+}
+
+priv fn list_problem(row: u64, message: str) -> Usage { problem("row ${row}: ${message}") }
+
+/// Fields in quotes may hold commas, line ends and doubled quotes.
+priv fn csv_rows(text: str) -> Vec<Vec<str>> fails { Usage } {
+    let bytes = std.bytes.of_str(text)
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let field: Vec<u8> = []
+    let quoted = false
+    let i = 0u64
+    let any = false
+    while i <= bytes.len() {
+        let end = i == bytes.len()
+        let c: u8 = if end { '\n' } else { bytes[i] }
+        i += 1
+        if quoted {
+            if end { fail list_problem(rows.len() + 1, "a quote is not closed") }
+            if c != '"' { field.push(c); continue }
+            if i < bytes.len() && bytes[i] == '"' { field.push(c); i += 1; continue }
+            quoted = false
+            continue
+        }
+        if c == '"' {
+            if !field.is_empty() { fail list_problem(rows.len() + 1, "a quote inside a field must be doubled and the field quoted") }
+            quoted = true
+            any = true
+            continue
+        }
+        if c == '\r' { continue }
+        if c != ',' && c != '\n' { field.push(c); any = true; continue }
+        let done = std.bytes.to_str(field.view_of()) catch { _ => fail list_problem(rows.len() + 1, "it is not UTF-8 text") }
+        row.push(done)
+        field = []
+        if c == ',' { any = true; continue }
+        if any { rows.push(row.clone()) }
+        row = []
+        any = false
+    }
+    rows
+}
+
+priv fn list_column(name: str) -> Option<u64> {
+    match std.text.ascii_lower_str(name.trim()) { "id" => .Some(0), "name" => .Some(1), "source" => .Some(2), "category" => .Some(3), "color" => .Some(4), _ => .None }
+}
+
+/// `cells` are id, name, source, category and color.
+priv fn list_row(at: u64, cells: Vec<str>) -> InputListRow fails { Usage } {
+    let id: u64 = if cells[0].trim().is_empty() { 0 } else { positive(cells[0].trim(), "id") catch { _ => fail list_problem(at, "id must be a positive number or empty") } }
+    let text = cells[2].trim()
+    // A bare path is a file to import.
+    let source = input_source(if text.starts_with("/") { "media:${text}" } else { text }) catch { _ => fail list_problem(at, "unknown source; ${SOURCE_USAGE}") }
+    if source is .Scene { .. } | .Replay { fail list_problem(at, "add a scene or a replay deck by itself") }
+    let tint = cells[4].trim()
+    let color = input_color(if tint.is_empty() { "-" } else { tint }) catch { _ => fail list_problem(at, "unknown color") }
+    InputListRow { id, name: cells[1].trim(), source, category: cells[3].trim(), color }
+}
+
+priv fn json_cell(value: std.json.Value) -> Option<str> {
+    if value.as_str() is .Some(text) { return .Some(text) }
+    if value.as_i64() is .Some(n) { return .Some("${n}") }
+    if value is .Null { .Some("") } else { .None }
+}
+
+priv fn json_rows(text: str) -> Vec<Vec<str>> fails { Usage } {
+    let whole = std.json.decode_value_bytes(std.bytes.of_str(text), 4) catch { _ => fail problem("this is not valid JSON") }
+    let .List { items } = whole else { fail problem(INPUT_LIST_USAGE) }
+    let out: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { fail list_problem(i + 1, INPUT_LIST_USAGE) }
+        let cells: Vec<str> = ["", "", "", "", ""]
+        let seen: Vec<u64> = []
+        for k in 0..keys.len() {
+            let .Some(column) = list_column(keys[k]) else { fail list_problem(i + 1, "unknown name; ${INPUT_LIST_USAGE}") }
+            let .Some(cell) = json_cell(values[k]) else { fail list_problem(i + 1, "every value must be a text or a number") }
+            if seen.contains(column) { fail list_problem(i + 1, "a name is there twice") }
+            seen.push(column)
+            cells[column] = cell
+        }
+        out.push(cells)
+    }
+    out
+}
+
+/// Every row is right, or none is taken.
+pub fn parse_input_list(text: str) -> Vec<InputListRow> fails { Usage } {
+    if text.len() > MAX_INPUT_LIST_BYTES { fail problem("the list is longer than 256 KiB") }
+    // A spreadsheet writes this mark before UTF-8 text.
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
+    let table: Vec<Vec<str>> = []
+    if body.trim().starts_with("[") { table = json_rows(body)? } else {
+        let raw = csv_rows(body)?
+        if raw.is_empty() { fail problem(INPUT_LIST_USAGE) }
+        let columns: Vec<u64> = []
+        for name in raw[0] {
+            let .Some(column) = list_column(name) else { fail problem("unknown column; ${INPUT_LIST_USAGE}") }
+            if columns.contains(column) { fail problem("a column is there twice") }
+            columns.push(column)
+        }
+        if !columns.contains(1) || !columns.contains(2) { fail problem(INPUT_LIST_USAGE) }
+        for r in 1..raw.len() {
+            if raw[r].len() != columns.len() { fail list_problem(r, "it has ${raw[r].len()} fields and the first line has ${columns.len()}") }
+            let cells: Vec<str> = ["", "", "", "", ""]
+            for k in 0..columns.len() { cells[columns[k]] = raw[r][k].clone() }
+            table.push(cells)
+        }
+    }
+    if table.is_empty() || table.len() > freemix.protocol.MAX_BATCH_IMPORT_ITEMS { fail problem("a list holds 1 to ${freemix.protocol.MAX_BATCH_IMPORT_ITEMS} inputs") }
+    let out: Vec<InputListRow> = []
+    for i in 0..table.len() { out.push(list_row(i + 1, table[i])?) }
+    out
+}
+
+/// The edit for this show: free IDs filled in and categories looked up.
+pub fn place_input_list(rows: Vec<InputListRow>, inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus])
+    -> freemix.protocol.InputCommand fails { Usage } {
+    let next = 1u64
+    for row in inputs { if row.input.value >= next && row.input.value < std.u64.MAX { next = row.input.value + 1 } }
+    for row in rows { if row.id >= next && row.id < std.u64.MAX { next = row.id + 1 } }
+    let items: Vec<freemix.protocol.WireBatchInput> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let id = row.id
+        if id == 0 { id = next; next += 1 }
+        let category: Option<u64> = .None
+        if !row.category.is_empty() {
+            for g in groups { if g.name == row.category { category = .Some(g.id) } }
+            if category.is_none() { fail list_problem(i + 1, "this show has no such category; add it first") }
+        }
+        items.push(freemix.protocol.WireBatchInput { input: freemix.protocol.WireInputId { value: id }, name: row.name.clone(), source: row.source.clone(), category, color: row.color })
+    }
+    let out: freemix.protocol.InputCommand = .Batch { items }
+    out.validate() catch { _ => fail problem("two rows share an id or name, or a name is empty or too long") }
+    out
+}

@@ -56,12 +56,26 @@ pub fn LightWriter.new(pixel: freemix.types.PixelFormat, color: freemix.types.Co
     .Some(w)
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn lane_pair(a: [f32; 4]) -> simd<f32, 8> { std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], a[0], a[1], a[2], a[3]]) }
+
+/// What is added to channel `k` of eight scaled pixels in line `y`.
+@inline(always)
+priv fn LightWriter.offset8(w: LightWriter, k: u64, y: u64) -> simd<f32, 8> {
+    let o: [f32; 8] = [w.zero[k]; 8]
+    for x in 0..8 { o[x] = o[x] + dither_offset(x, y).to_f32() * w.nudged[k] }
+    std.simd.f32x8.from_array(o)
+}
+
+/// Channel `k` as codes, NaN as the lowest one.
+@inline(always) @overflow(wrap)
+priv fn LightWriter.code8(w: LightWriter, k: u64, v: simd<f32, 8>, add: simd<f32, 8>) -> simd<i32, 8> {
+    lane_codes(v * lanes(w.scale[k]) + add, lanes(w.low[k]), lanes(w.high[k]))
+}
 
 /// What is added to a scaled pair before it is cut to codes, for the four
 /// pairs of columns that repeat along line `y`.
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn LightWriter.offsets(w: LightWriter, y: u64) -> [simd<f32, 8>; 4] {
     let out: [simd<f32, 8>; 4] = [lanes(0.0), lanes(0.0), lanes(0.0), lanes(0.0)]
     for n in 0..4 {
@@ -75,20 +89,20 @@ priv fn LightWriter.offsets(w: LightWriter, y: u64) -> [simd<f32, 8>; 4] {
 }
 
 /// NaN becomes the lowest code.
-@inline @budget(max_heap_allocs: 0)
+@inline(always) @overflow(wrap)
 priv fn lane_codes(v: simd<f32, 8>, low: simd<f32, 8>, high: simd<f32, 8>) -> simd<i32, 8> {
     std.simd.f32x8.min(std.simd.f32x8.max(v, low), high).to_i32()
 }
 
 /// Two pixels of `line` from sample `i`; past the end there is nothing.
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn lane_load(line: [f32], i: u64) -> simd<f32, 8> {
     if i + 8 <= line.len() { return std.simd.f32x8.load_slice(line, i) }
     std.simd.f32x8.from_array([line[i], line[i + 1], line[i + 2], line[i + 3], 0.0, 0.0, 0.0, 0.0])
 }
 
 /// Line `y` as packed pixels: four bytes each, or sixteen for `Rgba32F`.
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0) @overflow(wrap)
 pub fn LightWriter.packed_row(w: LightWriter, line: [f32], y: u64, mut out: [u8]) {
     let m = lane_matrix(w.signal.from_working)
     let i: u64 = 0
@@ -104,6 +118,15 @@ pub fn LightWriter.packed_row(w: LightWriter, line: [f32], y: u64, mut out: [u8]
     }
     let (scale, low, high) = (lane_pair(w.scale), lane_pair(w.low), lane_pair(w.high))
     let add = w.offsets(y)
+    let wide = lane_rows(w.signal.from_working)
+    let add8 = [w.offset8(0, y), w.offset8(1, y), w.offset8(2, y), w.offset8(3, y)]
+    while i + 32 <= line.len() {
+        let p = lane_encoded8(w.signal, wide, lane_pixels(line, i))
+        let c = w.code8(0, p.r, add8[0]) | (w.code8(1, p.g, add8[1]) << std.simd.i32x8.splat(8)) |
+            (w.code8(2, p.b, add8[2]) << std.simd.i32x8.splat(16)) | (w.code8(3, p.a, add8[3]) << std.simd.i32x8.splat(24))
+        c.store(mut out, i)
+        i += 32
+    }
     while i < line.len() {
         let c = lane_codes(lane_encoded(w.signal, m, lane_load(line, i)) * scale + add[i / 8 & 3], low, high)
         std.bytes.store_u32_le_slice(mut out, i, (c.lane(0) | (c.lane(1) << 8) | (c.lane(2) << 16)).to_u32() | (c.lane(3).to_u32() << 24))
@@ -115,13 +138,24 @@ pub fn LightWriter.packed_row(w: LightWriter, line: [f32], y: u64, mut out: [u8]
 }
 
 /// One line of `luma`, and the line's Y'CbCr in `signal` for `chroma_row`.
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0) @overflow(wrap)
 pub fn LightWriter.luma_row(w: LightWriter, line: [f32], y: u64, mut luma: [u8], mut signal: [f32]) {
     let m = lane_matrix(w.signal.from_working)
     let n = lane_matrix(w.matrix)
     let (scale, low, high) = (lane_pair(w.scale), lane_pair(w.low), lane_pair(w.high))
     let add = w.offsets(y)
     let i: u64 = 0
+    let (wide, turn) = (lane_rows(w.signal.from_working), lane_rows(w.matrix))
+    let add8 = w.offset8(0, y)
+    while i + 32 <= line.len() {
+        let p = lane_turn8(turn, lane_encoded8(w.signal, wide, lane_pixels(line, i)))
+        lane_put(p, mut signal, i)
+        // Codes in the upper ten bits of each sample.
+        let c = w.code8(0, p.r, add8) << std.simd.i32x8.splat(6)
+        (std.simd.i32x4.from_array([c.lane(0), c.lane(2), c.lane(4), c.lane(6)]) |
+            (std.simd.i32x4.from_array([c.lane(1), c.lane(3), c.lane(5), c.lane(7)]) << std.simd.i32x4.splat(16))).store(mut luma, i / 2)
+        i += 32
+    }
     while i < line.len() {
         let v = lane_turn(n, lane_encoded(w.signal, m, lane_load(line, i)))
         let c = lane_codes(v * scale + add[i / 8 & 3], low, high)
@@ -139,7 +173,7 @@ pub fn LightWriter.luma_row(w: LightWriter, line: [f32], y: u64, mut luma: [u8],
 
 /// The chroma line of two `luma_row` signals; give the last line of an odd
 /// picture twice.
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0) @overflow(wrap)
 pub fn LightWriter.chroma_row(w: LightWriter, upper: [f32], lower: [f32], mut chroma: [u8]) {
     let width = upper.len() / 4
     // Weights of the pixel and of its neighbours, over both lines.

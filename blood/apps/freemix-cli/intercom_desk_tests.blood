@@ -1,0 +1,114 @@
+namespace freemix_cli_main
+
+// Intercom and output patch on the real engine and projection, over the
+// connection of `desk_tests.blood`.
+
+priv fn rt_caller(s: DtState) -> freemix.ingress.CallerContext { freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role, web: false } }
+
+priv fn rt_plan(s: DtState, operation: freemix.protocol.AudioRouteCommand, expected: Option<u64>)
+    -> Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> {
+    match freemix.control.audio_route_plan(operation, s.show, rt_caller(s), s.revision, expected) {
+        .Ok(command) => .Ok(freemix.control.ControlCommandPlan { commands: [command] }),
+        .Err(why) => .Err(why),
+    }
+}
+
+priv fn rt_read(s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.AudioRoutesRequest) -> str {
+    match freemix.control.audio_routes_reply(s.show, server, s.revision, rt_caller(s), req) {
+        .Ok(msg) => dt_line(.AudioRoutes(msg)), .Err(_) => dt_error(req.request_id, "permission_denied"),
+    }
+}
+
+test "intercom: cli: grammar, roles and options" {
+    let set = remote_parsed("127.0.0.1:9 intercom set 3 name=Cameras feed=aux2 feed-db=-6.5 dim=off listener=none output=2 page=on --expect 7 --json")?
+    assert set.action == .Routes { call: .Put { number: 3, name: .Some("Cameras"), edits: [.Feed(.Aux { number: 2 }), .FeedGain(-6_500), .Dim(false), .Listener(.None), .Output(.Some(2)), .Page(true)] } }
+    assert set.expect_revision == .Some(7) && set.json && remote_role(set.action) == .Audio
+    assert remote_parsed("127.0.0.1:9 intercom talk 1 4 3")?.action == .Routes { call: .Key { number: 1, input: 4, down: true, seconds: .Some(3) } }
+    assert remote_parsed("127.0.0.1:9 patch output route aux3:right 16 -3")?.action == .Routes { call: .Route { bus: 3, side: .Right, channel: 15, gain: .Some(-3_000) } }
+    // The other patch, of the inputs' channels, is still there.
+    assert remote_parsed("127.0.0.1:9 patch show 1")?.action is .Desk { .. }
+    for bad in ["intercom", "intercom show 1", "intercom set 3", "intercom set 9 dim=on", "intercom set 3 dim=maybe", "intercom set 3 dim=on dim=off", "intercom set 3 x=1",
+        "intercom set 3 feed=aux8", "intercom set 3 feed-db=12.001", "intercom set 3 feed-db=-", "intercom set 3 feed-db=1.2345", "intercom hear 3", "intercom hear 3 4 loud",
+        "intercom talk 3 4 5", "intercom end 3 4 5", "intercom show --expect 1", "intercom talk 3 4 --expect 1", "intercom remove 3 --key a",
+        "patch output", "patch output device 17", "patch output route aux1 1", "patch output route aux1:up 1", "patch output route program:left 0", "patch output unroute program:left 1 0"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    let .Err(e) = (try remote_parsed("127.0.0.1:9 intercom set 3 00987654=1")) else { assert false; return }
+    assert !e.message.contains(PIN)
+}
+
+test "intercom: cli: a channel is set up, talked on and taken away" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("intercom show")?.stdout.contains("No intercom channels") && DtDaemon.role() == .Audio
+            assert dt_run("intercom hear 3 2")?.stderr.contains("no intercom channel 3") && DtDaemon.commands().is_empty()
+            assert dt_run("intercom set 3 name=Cameras page=on feed=master feed-db=-6")?.stdout == "intercom_put accepted revision=6\n"
+            assert DtDaemon.commands()[0].expected_revision == .Some(5)
+            assert dt_run("intercom hear 3 2")?.exit_code == 0 && dt_run("intercom hear 3 4 muted")?.exit_code == 0
+            // What was not typed stays, and what is so already is not sent.
+            assert dt_run("intercom set 3 dim=off")?.exit_code == 0
+            let _ = DtDaemon.commands()
+            assert dt_run("intercom set 3 dim=off")?.stdout.starts_with("nothing to change") && DtDaemon.commands().is_empty()
+            let shown = dt_run("intercom show")?.stdout
+            assert shown.contains("channel=3 name=\"Cameras\" feed=master feed-db=-6 talk-db=0 dim=off listener=none output=none page=on\n  heard-by=2\n  heard-by=4 muted\n")
+            // A key names no revision.
+            assert dt_run("intercom talk 3 2 4")?.stdout.starts_with("intercom_key accepted")
+            assert DtDaemon.commands()[0].expected_revision.is_none()
+            assert dt_run("intercom show")?.stdout.contains("talking=2 momentary")
+            assert dt_run("intercom talk 3 2")?.exit_code == 0 && dt_run("intercom show")?.stdout.contains("talking=2\n")
+            assert dt_run("intercom end 3 2")?.exit_code == 0 && !dt_run("intercom show")?.stdout.contains("talking")
+            assert dt_run("intercom talk 3 99")?.stderr.contains("input 99 cannot talk")
+            let view = std.json.decode<RoutesView>(dt_run("intercom show --json")?.stdout)?
+            assert view.channels.len() == 1 && view.channels[0].members.len() == 2 && view.channels[0].page
+            assert dt_run("intercom unhear 3 4")?.exit_code == 0 && dt_run("intercom remove 3")?.stdout.starts_with("intercom_remove accepted")
+            assert dt_run("intercom show")?.stdout.contains("No intercom channels")
+            // Somebody else is first.
+            let _ = DtDaemon.commands()
+            DtDaemon.set(.Race)
+            let late = dt_run("intercom set 1 name=A")?
+            assert late.exit_code == 1 && late.stderr.contains("nothing was applied") && DtDaemon.commands().len() == 1
+            DtDaemon.set(.Max(.Graphics))
+            assert dt_run("intercom show")?.stderr.contains("needs audio access")
+        }
+    }
+}
+
+test "audio patch: cli: device, routes and clear" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("patch output show")?.stdout.contains("No output patch") && dt_run("patch output clear")?.stdout.starts_with("nothing to change")
+            assert dt_run("patch output route program:left 1")?.stderr.contains("patch output device")
+            assert dt_run("patch output device 8")?.stdout.starts_with("audio_patch_set accepted")
+            assert dt_run("patch output route program:left 7")?.exit_code == 0 && dt_run("patch output route aux1:right 8 -3.5")?.exit_code == 0
+            // The same route again only has another gain.
+            assert dt_run("patch output route aux1:right 8 -4")?.exit_code == 0
+            assert dt_run("patch output show")?.stdout.ends_with("device-channels=8\n  program:left -> 7 0 dB\n  aux1:right -> 8 -4 dB\n")
+            for row in [("route program:left 9", "only 8 channels"), ("device 7", "above channel 7"), ("unroute aux2:left 1", "no such route")] {
+                assert dt_run("patch output ${row.0}")?.stderr.contains(row.1)
+            }
+            assert dt_run("patch output unroute aux1:right 8")?.exit_code == 0 && dt_run("patch output device 7")?.exit_code == 0
+            assert dt_run("patch output clear")?.exit_code == 0 && dt_run("patch output show")?.stdout.contains("No output patch")
+        }
+    }
+}
+
+test "monitor: cli: source, level, cues and taps, live and without a revision" {
+    for bad in ["monitor", "monitor show 1", "monitor source aux8", "monitor source mix:17", "monitor source output:0", "monitor level 13", "monitor dim maybe",
+        "monitor tap both", "monitor cue all", "monitor cue 1 2", "monitor up 1", "monitor dim on --expect 1", "monitor dim on --key a"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    assert remote_parsed("127.0.0.1:9 monitor source output:2")?.action == .Routes { call: .Monitor { edit: .Source { source: .Output { output: freemix.protocol.WireOutputId { value: 2 } } } } }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("monitor show")?.stdout.contains("headphones=none source=as-launched level=as-saved dim=as-launched mute=as-saved tap=pfl\n") && DtDaemon.role() == .Audio
+            for words in ["source aux2", "level -6.5", "dim on", "mute off", "tap afl", "cue 1", "cue 2", "uncue 1"] {
+                assert dt_run("monitor ${words}")?.stdout.starts_with("audio_monitor accepted")
+            }
+            for command in DtDaemon.commands() { assert command.expected_revision.is_none() }
+            assert dt_run("monitor show")?.stdout.ends_with("headphones=none source=aux2 level=-6.5 dim=on mute=off tap=afl\n  cued=2\n")
+            assert dt_run("monitor cue 99")?.exit_code != 0 && dt_run("monitor uncue all")?.exit_code == 0
+            let view = std.json.decode<RoutesView>(dt_run("monitor show --json")?.stdout)?
+            assert view.monitor is .Some(m) && m.cues.is_empty() && m.dimmed == .Some(true)
+        }
+    }
+}

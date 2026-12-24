@@ -55,6 +55,7 @@ pub layer MidiWhen(mac: bool, place: freemix.raw_midi.RawPlace): MidiSystem need
                 for event in s.ports.take() {
                     out.push(match event {
                         .Short { tag, count, first, second, third } => MidiEvent.Short { tag, count, first, second, third }
+                        .Place { tag, hours, minutes, seconds, frames } => MidiEvent.Place { tag, hours, minutes, seconds, frames }
                         .Changed { id } => MidiEvent.Changed { object: id }
                     })
                 }

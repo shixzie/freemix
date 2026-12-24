@@ -117,6 +117,38 @@ priv fn float_solid(run: FloatRun, c: Canvas, r: u8, g: u8, b: u8, a: u8) -> fre
 priv fn float_decode(
     run: FloatRun, f: freemix.types.RawVideo, area: Option<freemix.compositor.CropRect>, width: u64, height: u64, own: bool,
 ) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
+    let job = read_job(run, f, area, width, height, own)?
+    let out = float_blank(width, height)
+    // A frame is refused with its first bad line, whoever reached it first.
+    if !Bands.rows(mut out.data, width, .Read { job, frame: f }) { read_rows(job, f, 0, mut out.data)? }
+    move out
+}
+
+/// A clip with a grade of its own. A 10-bit BT.709 clip is in the signal that
+/// grades work on, so it goes to light once, after the grade, not three times.
+priv fn float_clip_graded(
+    mut cache: Cache, run: FloatRun, c: Canvas, show: freemix.engine.ShowState, id: freemix.types.InputId, f: freemix.types.RawVideo,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
+    let color = f.format.color
+    if packed_deep(f.format.pixel) && color.transfer == .Rec709 && color.primaries == .Rec709 && source_curve(run.options, .Rec709) is .None {
+        for item in show.grading.inputs {
+            if item.input != id { continue }
+            let spec = freemix.render.GradeSpec.new(resolve_grade(show.grading, item.source)?, 0)
+            if spec.is_identity() || spec.grade.depth.is_some() { break }
+            let job = read_job(run, f, .None, c.width, c.height, false)?
+            let key = freemix.render.grade_cache_key(1, id.value, spec.clone())
+            let grade = cache.grades.get_or_compile(key, spec) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
+            let out = float_blank(c.width, c.height)
+            if Bands.rows(mut out.data, c.width, .ReadGraded { job, frame: f, by: grade }) { return move out }
+            break
+        }
+    }
+    float_input_grade(mut cache, run, show, id, float_decode(run, f, .None, c.width, c.height, false)?)?
+}
+
+priv fn read_job(
+    run: FloatRun, f: freemix.types.RawVideo, area: Option<freemix.compositor.CropRect>, width: u64, height: u64, own: bool,
+) -> ReadJob fails { VideoError } {
     freemix.video.float_check(f) catch { e => fail float_video_failure(e) }
     let format = f.format
     let whole = freemix.compositor.CropRect.new(0, 0, format.dims.width, format.dims.height)
@@ -127,15 +159,11 @@ priv fn float_decode(
     let range = if (own && eight) || mislabelled { freemix.types.SignalRange.Full } else { format.color.range }
     let signal = freemix.color.FloatSignal.new(format.color, .Straight)
     let order = freemix.video.float_byte_order(format.pixel)
-    let job = ReadJob {
+    ReadJob {
         options: run.options, area: r, width, height, range, signal, curve: source_curve(run.options, format.color.transfer), order
         table: if order is .Some(_) { signal.code_table(freemix.video.float_code_levels(range)) } else { [] }
         deep: if packed_deep(format.pixel) { .Some(freemix.color.DeepReader.new(format.color, format.pixel == .Ayuv64)) } else { .None }
     }
-    let out = float_blank(width, height)
-    // A frame is refused with its first bad line, whoever reached it first.
-    if !Bands.rows(mut out.data, width, .Read { job, frame: f }) { read_rows(job, f, 0, mut out.data)? }
-    move out
 }
 
 priv fn float_own(run: FloatRun, c: Canvas, f: freemix.types.RawVideo) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
@@ -311,6 +339,7 @@ priv fn float_source(
         if c.clip_local { local.frame = c.tick }
         bus_light(run, cache.mixes.buses, local, feed)?
     } else if float_provided(sources, id)? is .Some(i) {
+        if !c.shared { return float_clip_graded(mut cache, run, c, show, id, sources[i].frame)? }
         float_decode(run, sources[i].frame, .None, c.width, c.height, false)?
     } else if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
         return float_solid(run, c, 0, 0, 0, 0)?

@@ -16,9 +16,10 @@ pub fn submit_feed_fields(mut core: ControlCore, input: freemix.types.InputId, g
     let now = core.now_ms
     // Each provider numbers its batches from one on opening. A fresh log ID
     // keeps their receipts distinct even when a show resumes at the same frame.
-    let key = "feed ${freemix.persistence.sha256_text(core.server.log_id)} ${batch}"
+    let adapter: freemix.protocol.Adapter = .Feed(input.value)
+    let key = automation_key(adapter, "${freemix.persistence.sha256_text(core.server.log_id)}-${batch}")
     let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision),
-        origin: .DataFeed { input: input.value, batch } }
+        origin: .DataFeed { input: input.value, batch }, actor: .Some(.Automation(adapter)) }
     let result = submit_plan(mut core, intent, ControlCommandPlan { commands: [command.clone()] }, now) catch {
         _ => return .Some(.Unavailable)
     }

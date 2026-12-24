@@ -1,0 +1,476 @@
+namespace freemixd_main
+
+// The station's admissions while the daemon runs. The reactor only changes
+// the list in memory. A worker finds out what an admission opens and writes
+// the file, and only then does the admission count: what is in force is
+// always on disk. A revocation counts at once and is written until it is.
+
+pub const MAX_ADMISSION_FILE_BYTES: u64 = 1_048_576
+priv const MAX_ADMISSION_NOTES: u64 = 200
+
+/// `project` keeps another show on this station from using it.
+@derive(Eq, std.Json)
+priv struct AdmissionSaved {
+    id: u64
+    project: str
+    name: str
+    source: freemix.protocol.AdmissionSource
+}
+
+/// The audit: who changed what and when, never an address or a path.
+@derive(Eq, std.Json)
+priv struct AdmissionNote {
+    at_ms: i64
+    principal: u64
+    project: str
+    revision: u64
+    action: str
+    admission: u64
+    kind: str
+    name: str
+}
+
+@derive(Eq, std.Json)
+priv struct AdmissionFileJson {
+    version: u64 = 1
+    next: u64 = 1
+    rows: Vec<AdmissionSaved> = []
+    notes: Vec<AdmissionNote> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum AdmissionStage { Looking, Writing, Ready, Failed(AdmissionFault) }
+
+priv struct AdmissionEntry {
+    row: AdmissionSaved
+    stage: AdmissionStage = .Looking
+    found: AdmissionFound = AdmissionFound {}
+    /// Rises when it is looked at again, so that a late answer is dropped.
+    turn: u64 = 0
+    /// Written before: it stays in the file whatever a new look finds.
+    kept: bool = false
+}
+
+priv struct AdmissionBook {
+    project: str = ""
+    next: u64 = 1
+    entries: Vec<AdmissionEntry> = []
+    /// Of other projects.
+    others: Vec<AdmissionSaved> = []
+    notes: Vec<AdmissionNote> = []
+    /// Changes not yet in the file.
+    edits: u64 = 0
+    written: u64 = 0
+    stored: str = ""
+    conflict: bool = false
+    failed: bool = false
+    /// Rises with every change of what is in force.
+    generation: u64 = 0
+    launch_secrets: Vec<NetworkSecret> = []
+    closed: bool = false
+}
+
+/// One admitted source for the media side.
+priv struct AdmittedFeed {
+    id: u64
+    kind: freemix.model.InputKind
+    omt: Option<OmtInputGrant> = .None
+    screen: Option<freemix.devices.ScreenTarget> = .None
+}
+
+/// Everything in force.
+pub struct AdmissionSet {
+    /// Whether this daemon admits at all.
+    on: bool = false
+    generation: u64 = 0
+    feeds: Vec<AdmittedFeed> = []
+    secrets: Vec<NetworkSecret> = []
+}
+
+@derive(Eq, Show)
+pub struct AdmissionRefusal { pub code: str, pub message: str, pub retry: bool = false }
+
+/// Who asks, and what only the show knows.
+pub struct AdmissionAsk {
+    pub principal: u64
+    pub admin: bool
+    pub revision: u64
+    pub uses: Vec<(u64, freemix.model.InputKind)> = []
+}
+
+pub shareable service Admissions default Admissions.Off {
+    fn enabled() -> bool
+    /// Reads the file. `begin_admissions` also looks at this project's rows.
+    fn begin(project: str) fails { AdmissionFileError }
+    fn ask(action: freemix.protocol.AdmissionAction, ask: AdmissionAsk) -> Result<freemix.protocol.AdmissionMessage, AdmissionRefusal>
+    /// None while the caller already has what is in force.
+    fn changed(seen: u64) -> Option<AdmissionSet>
+    /// The files that may be imported now.
+    fn files() -> Vec<ImportFile>
+    /// For the worker: the next admission to look at, and what was found.
+    fn look() -> Option<AdmissionLook>
+    fn found(look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>)
+    /// Writes the file if a change waits. `false` when nothing was done.
+    fn save() -> bool
+    fn close()
+    fn closed() -> bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum AdmissionFileError { Unreadable, Unprotected, InsideProject, Invalid }
+
+pub fn AdmissionFileError.message(e: AdmissionFileError) -> str {
+    match e {
+        .Unreadable => "its file could not be read or made; the folder must exist"
+        .Unprotected => "other users can read or change its file or folder; allow the owner only (chmod 600)"
+        .InsideProject => "its file must lie outside every project"
+        .Invalid => "its file is not a list of admissions of version 1"
+    }
+}
+
+priv fn admissions_absent() -> AdmissionRefusal {
+    AdmissionRefusal { code: "unavailable", message: "start the daemon with --admissions FILE to admit sources while it runs" }
+}
+
+pub layer Admissions.Off: Admissions {
+    fn enabled() -> bool { false }
+    fn begin(project: str) fails { AdmissionFileError } {}
+    fn ask(action: freemix.protocol.AdmissionAction, ask: AdmissionAsk) -> Result<freemix.protocol.AdmissionMessage, AdmissionRefusal> { .Err(admissions_absent()) }
+    fn changed(seen: u64) -> Option<AdmissionSet> { .None }
+    fn files() -> Vec<ImportFile> { [] }
+    fn look() -> Option<AdmissionLook> { .None }
+    fn found(look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>) {}
+    fn save() -> bool { false }
+    fn close() {}
+    fn closed() -> bool { true }
+}
+
+// ---- The file ---------------------------------------------------------------
+
+/// Replaces the file whole. It is the owner's only from its first byte on.
+priv fn write_private(path: str, text: str, mode: u32 = 0o600) -> bool needs { std.sys.Fs } {
+    let staged = std.sys.AtomicFile.create(path, mode) catch { _ => return false }
+    if (try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text))).is_err() {
+        std.sys.AtomicFile.abort(move staged)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move staged, .Stable)).is_ok()
+}
+
+priv fn read_admissions(path: str, bundle: str) -> str needs { std.sys.Fs } fails { AdmissionFileError } {
+    if !(std.sys.Fs.exists(path) catch { _ => fail AdmissionFileError.Unreadable }) {
+        let folder = std.sys.Fs.stat(parent_folder(path)) catch { _ => fail AdmissionFileError.Unreadable }
+        if (folder.mode & 0o022) != 0 { fail AdmissionFileError.Unprotected }
+        if !write_private(path, std.json.encode(AdmissionFileJson {})) { fail AdmissionFileError.Unreadable }
+    }
+    let bytes = try { read_feed_file(path, feed_project_root(bundle)?, MAX_ADMISSION_FILE_BYTES)? } catch {
+        FeedManifestError.InsideProject => fail AdmissionFileError.InsideProject
+        FeedManifestError.Unprotected => fail AdmissionFileError.Unprotected
+        FeedManifestError.TooLarge => fail AdmissionFileError.Invalid
+        _ => fail AdmissionFileError.Unreadable
+    }
+    let mode = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.mode } catch { _ => fail AdmissionFileError.Unreadable }
+    // It holds addresses, as the launch's own files do.
+    if (mode & 0o077) != 0 { fail AdmissionFileError.Unprotected }
+    bytes.to_str() catch { _ => fail AdmissionFileError.Invalid }
+}
+
+priv fn parse_admissions(text: str) -> AdmissionFileJson fails { AdmissionFileError } {
+    let raw = std.json.decode_value_bytes(std.bytes.of_str(text), 12) catch { _ => fail AdmissionFileError.Invalid }
+    if feed_repeats_name(raw) { fail AdmissionFileError.Invalid }
+    let file = std.json.decode<AdmissionFileJson>(text) catch { _ => fail AdmissionFileError.Invalid }
+    if file.version != 1 || file.notes.len() > MAX_ADMISSION_NOTES { fail AdmissionFileError.Invalid }
+    for i in 0..file.rows.len() {
+        let row = file.rows[i]
+        if row.id == 0 || row.id >= file.next || row.name.is_empty() || row.name.len() > freemix.protocol.MAX_ADMISSION_NAME || (try row.source.validate()).is_err() { fail AdmissionFileError.Invalid }
+        for j in 0..i { if file.rows[j].id == row.id { fail AdmissionFileError.Invalid } }
+    }
+    file
+}
+
+/// What the file should hold now. An admission that waits is in it already.
+priv fn admissions_text(b: AdmissionBook) -> str {
+    let file = AdmissionFileJson { next: b.next, rows: b.others.clone(), notes: b.notes.clone() }
+    for e in b.entries { if e.kept || e.stage is .Writing | .Ready { file.rows.push(e.row.clone()) } }
+    std.json.encode(file)
+}
+
+// ---- The list ---------------------------------------------------------------
+
+/// From what the file would hold, so it changes with every accepted change.
+priv fn admissions_version(b: AdmissionBook) -> str {
+    let text = ""
+    for e in b.entries { text.push("${e.row.id}:${std.json.encode(e.row.source)}:${e.row.name}:${e.turn}\n") }
+    freemix.persistence.sha256_text(text)[0..12].clone()
+}
+
+priv fn admission_index(b: AdmissionBook, id: u64) -> Option<u64> {
+    for i in 0..b.entries.len() { if b.entries[i].row.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn note_admission(mut b: AdmissionBook, ask: AdmissionAsk, action: str, row: AdmissionSaved) {
+    if b.notes.len() >= MAX_ADMISSION_NOTES { let _ = b.notes.try_remove(0) }
+    // The worker, which has a clock, fills the time in.
+    b.notes.push(AdmissionNote { at_ms: 0, principal: ask.principal, project: b.project.clone(), revision: ask.revision, action: action.clone(),
+        admission: row.id, kind: row.source.token(), name: row.name.clone() })
+    b.edits += 1
+}
+
+priv fn admission_uses(e: AdmissionEntry, ask: AdmissionAsk) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(kind) = admission_kind(e.row.source) else { return out }
+    for (input, used) in ask.uses { if used == kind { out.push(input) } }
+    out
+}
+
+priv fn change_admissions(mut b: AdmissionBook, action: freemix.protocol.AdmissionAction, ask: AdmissionAsk) -> u64 fails { AdmissionRefusal } {
+    let version: str = match action {
+        .Admit { version, .. } | .Revoke { version, .. } | .Check { version, .. } => version.clone()
+        _ => return 0
+    }
+    if version != admissions_version(b) {
+        fail AdmissionRefusal { code: "admissions_changed", message: "the admissions changed first; read them again", retry: true }
+    }
+    let gone = AdmissionRefusal { code: "not_found", message: "there is no such admission" }
+    match action {
+        .Admit { name, source, .. } => {
+            if b.entries.len() >= freemix.protocol.MAX_ADMISSIONS { fail AdmissionRefusal { code: "resource_exhausted", message: "this station already holds ${freemix.protocol.MAX_ADMISSIONS} admissions for this show" } }
+            let kind = admission_kind(source)
+            for e in b.entries {
+                if e.row.name == name { fail AdmissionRefusal { code: "conflict", message: "admission ${e.row.id} already has this name" } }
+                if e.row.source == source || (kind.is_some() && admission_kind(e.row.source) == kind) { fail AdmissionRefusal { code: "conflict", message: "this source is admission ${e.row.id} already" } }
+            }
+            let row = AdmissionSaved { id: b.next, project: b.project.clone(), name: name.clone(), source: source.clone() }
+            b.next += 1
+            note_admission(mut b, ask, "admit", row)
+            b.entries.push(AdmissionEntry { row: row.clone() })
+            row.id
+        }
+        .Revoke { admission, .. } => {
+            let .Some(i) = admission_index(b, admission) else { fail gone }
+            let row = b.entries[i].row.clone()
+            if row.source is .Login { .. } {
+                for e in b.entries { if e.row.source is .Network { login, .. } && login == row.name { fail AdmissionRefusal { code: "conflict", message: "admission ${e.row.id} uses this login; revoke it first" } } }
+            }
+            let _ = b.entries.try_remove(i)
+            note_admission(mut b, ask, "revoke", row)
+            b.generation += 1
+            row.id
+        }
+        .Check { admission, .. } => {
+            let .Some(i) = admission_index(b, admission) else { fail gone }
+            let row = b.entries[i].row.clone()
+            b.entries[i].turn += 1
+            b.entries[i].stage = .Looking
+            note_admission(mut b, ask, "check", row)
+            b.generation += 1
+            row.id
+        }
+        _ => 0
+    }
+}
+
+priv fn admissions_page(b: AdmissionBook, action: freemix.protocol.AdmissionAction, ask: AdmissionAsk, changed: u64) -> freemix.protocol.AdmissionMessage {
+    let out = freemix.protocol.AdmissionMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }, request_id: "",
+        version: admissions_version(b), total: b.entries.len().to_u32(), changed: if changed == 0 { .None } else { .Some(changed) },
+        file: if b.conflict { "conflict" } else if b.failed { "failed" } else if b.edits != b.written { "writing" } else { "saved" },
+    }
+    if action is .List { from } { out.from = from }
+    for i in 0..b.entries.len() {
+        let e = b.entries[i]
+        let one = if action is .Files { admission, .. } { e.row.id == admission } else if changed != 0 { e.row.id == changed } else { i >= out.from.to_u64() }
+        if !one || out.rows.len() >= freemix.protocol.MAX_ADMISSION_PAGE { continue }
+        let row = freemix.protocol.AdmissionRow { id: e.row.id, name: e.row.name.clone(), kind: e.row.source.token(), state: "checking",
+            source: if ask.admin { .Some(e.row.source.clone()) } else { .None }, inputs: admission_uses(e, ask), files: e.found.files.len().to_u32() }
+        match e.stage {
+            .Ready => row.state = "ready"
+            .Failed(why) => { row.state = "failed"; row.reason = admission_fault_text(why) }
+            _ => ()
+        }
+        out.rows.push(row)
+        if action is .Files { from, .. } && ask.admin {
+            out.files_total = e.found.files.len().to_u32()
+            for k in 0..e.found.files.len() { if k >= from.to_u64() && out.files.len() < freemix.protocol.MAX_ADMISSION_FILE_PAGE { out.files.push(e.found.files[k].path.clone()) } }
+        }
+    }
+    out
+}
+
+priv fn admission_secrets(b: AdmissionBook) -> Vec<NetworkSecret> {
+    let out = b.launch_secrets.clone()
+    for e in b.entries { if e.stage is .Ready && e.found.secret is .Some(secret) && !(out.any { s => s.name == secret.name }) { out.push(secret.clone()) } }
+    out
+}
+
+priv fn admission_set(b: AdmissionBook) -> AdmissionSet {
+    let set = AdmissionSet { on: true, generation: b.generation, secrets: admission_secrets(b) }
+    for e in b.entries {
+        if !(e.stage is .Ready) { continue }
+        if e.found.kind is .Some(kind) { set.feeds.push(AdmittedFeed { id: e.row.id, kind: kind.clone(), omt: e.found.omt.clone(), screen: e.found.screen.clone() }) }
+    }
+    set
+}
+
+/// What the authority needs of it.
+fn AdmissionSet.sources(s: AdmissionSet) -> Vec<freemix.control.AdmittedSource> {
+    s.feeds.map { f => freemix.control.AdmittedSource { id: f.id, kind: f.kind.clone() } }
+}
+
+priv struct AdmissionLook { id: u64, turn: u64, name: str, source: freemix.protocol.AdmissionSource, secrets: Vec<NetworkSecret> }
+
+/// Logins come first, since addresses are checked against them.
+priv fn next_look(b: AdmissionBook) -> Option<AdmissionLook> {
+    for logins in [true, false] {
+        for e in b.entries {
+            if e.stage is .Looking && (e.row.source is .Login { .. }) == logins {
+                return .Some(AdmissionLook { id: e.row.id, turn: e.turn, name: e.row.name.clone(), source: e.row.source.clone(), secrets: admission_secrets(b) })
+            }
+        }
+    }
+    .None
+}
+
+/// `false` for an answer that came too late.
+priv fn end_look(mut b: AdmissionBook, look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>) -> bool {
+    let .Some(i) = admission_index(b, look.id) else { return false }
+    if b.entries[i].turn != look.turn || !(b.entries[i].stage is .Looking) { return false }
+    match result {
+        .Ok(found) => {
+            b.entries[i].found = move found
+            b.entries[i].stage = if b.entries[i].kept { .Ready } else if b.conflict { .Failed(.Store) } else { .Writing }
+            if b.entries[i].kept { b.generation += 1 } else { b.edits += 1 }
+        }
+        .Err(why) => {
+            b.entries[i].found = AdmissionFound {}
+            b.entries[i].stage = .Failed(why)
+        }
+    }
+    true
+}
+
+priv fn end_write(mut b: AdmissionBook, text: str, edits: u64, written: bool, same: bool) {
+    b.conflict = !same
+    b.failed = same && !written
+    if written { b.stored = text.clone(); b.written = edits }
+    let fresh = false
+    for e in mut b.entries {
+        if !(e.stage is .Writing) { continue }
+        // One that came after this text was made waits for the next.
+        if written && b.edits != edits { continue }
+        if written { e.stage = .Ready; e.kept = true; fresh = true } else { e.stage = .Failed(.Store) }
+    }
+    if fresh { b.generation += 1 }
+}
+
+/// `launch.file` is the file of `--admissions`. Without one every request is
+/// refused and nothing is admitted.
+pub layer Admissions.Live(launch: AdmissionLaunch, secrets: Vec<NetworkSecretFile>, bundle: str): Admissions
+    needs { std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Mutex<AdmissionBook> = std.sync.Mutex.new(AdmissionBook {})
+
+    fn enabled() -> bool { launch.file.is_some() }
+
+    fn begin(project: str) fails { AdmissionFileError } {
+        let .Some(path) = launch.file else { return }
+        let text = read_admissions(path, bundle)?
+        let file = parse_admissions(text)?
+        let book = AdmissionBook { project: project.clone(), next: file.next, notes: file.notes.clone(), stored: text }
+        // An unreadable launch login stops the launch in its own place.
+        if (try load_network_secrets(secrets.view_of(), bundle)) is .Ok(known) { book.launch_secrets = known }
+        for row in file.rows {
+            if row.project == project { book.entries.push(AdmissionEntry { row: row.clone(), kept: true }) } else { book.others.push(row.clone()) }
+        }
+        book.generation += 1
+        state.with { mut b => b = move book }
+    }
+
+    fn ask(action: freemix.protocol.AdmissionAction, ask: AdmissionAsk) -> Result<freemix.protocol.AdmissionMessage, AdmissionRefusal> {
+        if launch.file.is_none() { return .Err(admissions_absent()) }
+        state.with { mut b =>
+            match (try change_admissions(mut b, action, ask)) {
+                .Err(why) => .Err(why)
+                .Ok(changed) => .Ok(admissions_page(b, action, ask, changed))
+            }
+        }
+    }
+
+    fn changed(seen: u64) -> Option<AdmissionSet> {
+        if launch.file.is_none() { return .None }
+        state.with { b => if b.generation == seen { .None } else { .Some(admission_set(b)) } }
+    }
+
+    fn files() -> Vec<ImportFile> {
+        state.with { b =>
+            let out: Vec<ImportFile> = []
+            for e in b.entries { if e.stage is .Ready { for f in e.found.files { out.push(f.clone()) } } }
+            out
+        }
+    }
+
+    fn look() -> Option<AdmissionLook> { if launch.file.is_none() { .None } else { state.with { b => next_look(b) } } }
+
+    fn found(look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>) {
+        state.with { mut b => { let _ = end_look(mut b, look, move result) } }
+    }
+
+    fn save() -> bool {
+        let .Some(path) = launch.file else { return false }
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let due: Option<(str, str, u64)> = state.with { mut b =>
+            if b.edits == b.written || b.conflict { return .None }
+            for n in mut b.notes { if n.at_ms == 0 { n.at_ms = now } }
+            .Some((admissions_text(b), b.stored.clone(), b.edits))
+        }
+        let .Some((text, stored, edits)) = due else { return false }
+        // Whoever changed the file by hand meant it: it is left alone.
+        let same = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ADMISSION_FILE_BYTES)) is .Ok(bytes) && (try bytes.to_str()) == .Ok(stored)
+        let written = same && write_private(path, text)
+        state.with { mut b => end_write(mut b, text, edits, written, same) }
+        // A full disk is asked again, but not in a loop.
+        written
+    }
+    fn close() { state.with { mut b => b.closed = true } }
+    fn closed() -> bool { state.with { b => b.closed } }
+}
+
+/// What a look needs from the launch.
+@derive(Eq)
+priv struct AdmissionPlace { folders: Vec<str>, bundle: str, mac: bool }
+
+/// One look or one write. `false` when nothing was due.
+priv fn work_admissions(place: AdmissionPlace) -> bool needs { Admissions, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(look) = Admissions.look() else { return Admissions.save() }
+    let result = try resolve_admission(look.name, look.source, place.folders, look.secrets, place.bundle, place.mac)
+    Admissions.found(look, move result)
+    true
+}
+
+/// Before the show opens.
+priv fn begin_admissions(project: str, place: AdmissionPlace) needs { Admissions, std.sys.Fs, std.sys.Process, std.sys.Env } fails { AdmissionFileError } {
+    Admissions.begin(project)?
+    while Admissions.look().is_some() { let _ = work_admissions(place) }
+}
+
+pub fn admission_worker(place: AdmissionPlace) needs { Admissions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    while !Admissions.closed() { if !work_admissions(place) { std.sys.Clock.sleep(std.time.millis(100)) } }
+    let _ = Admissions.save()
+}
+
+/// Called with the authority's lock held.
+priv fn answer_admission(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.AdmissionRequest)
+    -> Result<freemix.protocol.AdmissionMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, Admissions } {
+    let id = request.request_id
+    if freemix.control.authorize_admission(core, caller, request) is .Some(refusal) { return .Err(refusal) }
+    let admin = caller.role == .Admin && freemix.protocol.principal_owner(caller.principal_id) == ADMIN_PRINCIPAL_ID && caller.session_id != 0
+    if request.action.changes() && !admin {
+        return .Err(freemix.control.admission_refused(core, id, "forbidden", "only this station's own Admin can admit a source", false))
+    }
+    let ask = AdmissionAsk { principal: caller.principal_id, admin, revision: core.revision() }
+    for row in freemix.engine.authority_show_view(core.engine).inputs { if row.saved_kind is .Some(kind) { ask.uses.push((row.id.value, kind.clone())) } }
+    match Admissions.ask(request.action, ask) {
+        .Ok(page) => .Ok(freemix.protocol.AdmissionMessage { server: core.server.clone(), request_id: id.clone(), ..page })
+        .Err(why) => .Err(freemix.control.admission_refused(core, id, why.code, why.message, why.retry))
+    }
+}

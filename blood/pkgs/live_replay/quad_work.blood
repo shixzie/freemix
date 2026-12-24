@@ -20,6 +20,8 @@ priv struct QuadScene {
     event_angles: Vec<freemix.replay.CameraId>
     recording: Vec<freemix.replay.CameraId>
     frame_ns: u64
+    /// Of the event's angles in recording files: the store time of the frame at the cue's moment.
+    filed: Vec<(freemix.replay.CameraId, i64)> = []
 }
 
 priv struct QuadPlan {
@@ -118,7 +120,13 @@ priv fn quad_plan(wish: QuadWish, scene: QuadScene, timeline: freemix.replay.Sou
     let live = match wish.choice.mode { .Follow => scene.live, .Live => true, .Recorded => false }
     let there = if live { scene.recording.clone() } else { scene.event_angles.clone() }
     if live && there.is_empty() { return .Nothing(.NoCameras) }
-    let cameras = quad_angles(there, wish.choice.angles, scene.angle)
+    let chosen: Vec<freemix.replay.CameraId> = []
+    for camera in wish.choice.angles {
+        // People choose an input. An event made of recording files shows it from there.
+        let file = freemix.replay.recorded_camera(camera.value) ?? camera
+        chosen.push(if !there.contains(camera) && there.contains(file) { file } else { camera })
+    }
+    let cameras = quad_angles(there, chosen, scene.angle)
     let event: Option<freemix.replay.EventId> = .None
     let target: i64 = 0
     if live {
@@ -134,7 +142,10 @@ priv fn quad_plan(wish: QuadWish, scene: QuadScene, timeline: freemix.replay.Sou
     let angles: Vec<QuadAngle> = []
     for camera in cameras {
         let angle = QuadAngle { camera }
-        if !there.contains(camera) { angle.gap = .Some(.NotRecorded) } else {
+        if !there.contains(camera) { angle.gap = .Some(.NotRecorded) } else if camera.is_recorded() {
+            for (filed, at_ns) in scene.filed { if filed == camera { angle.at_ns = .Some(at_ns) } }
+            if angle.at_ns.is_none() { angle.gap = .Some(.NoMedia) }
+        } else {
             match (try freemix.replay.SourceTimeline.resolve(timeline, camera, target)) {
                 .Ok(o) if target - o.synchronized_at_ns < QUAD_LATE_NS => { angle.at_ns = .Some(o.synchronized_at_ns) }
                 _ => { angle.gap = .Some(if live { .Late } else { .NoMedia }) }
@@ -323,23 +334,34 @@ priv fn quad_scene(w: Worker, deck: freemix.replay.ReplayChannelId) -> QuadScene
         if freemix.replay.EventDatabase.event(w.store.state.events, id) is .Some(event) { angles = event.angles.clone() }
         else { cue = .None }
     }
+    let filed: Vec<(freemix.replay.CameraId, i64)> = []
+    if cue is .Some((_, cursor)) {
+        for angle in angles {
+            if angle.is_recorded() && w.store.recorded_frame_at(angle, cursor) is .Some((file, frame)) {
+                filed.push((angle, file.time_at(file.offset_of(frame))))
+            }
+        }
+    }
     QuadScene {
         live: p.live || cued(c).is_none(), angle: c.angle, cue, event_angles: angles,
-        recording: w.recording.clone(), frame_ns: tick_ns(w.rate, 1),
+        recording: w.recording.clone(), frame_ns: tick_ns(w.rate, 1), filed,
     }
 }
 
+/// Nothing while the frame still has to be decoded.
 priv fn quad_read(store: freemix.replay_io.ReplayStore, camera: freemix.replay.CameraId, at_ns: i64, width: u64, height: u64)
-    -> Result<freemix.live_video.QuadPicture, QuadGap> needs { std.sys.Fs } {
+    -> Option<Result<freemix.live_video.QuadPicture, QuadGap>> needs { std.sys.Fs } {
     let raw = std.bytes.Bytes.new()
-    match (try store.frame_at(camera, at_ns, mut raw)) {
+    let got: Result<freemix.live_video.QuadPicture, QuadGap> = match (try store.frame_at(camera, at_ns, mut raw)) {
         .Ok(f) => match (try freemix.live_video.quad_tile(raw.view_of(), f.width, f.height, width, height)) {
             .Ok(picture) => .Ok(move picture),
             .Err(_) => .Err(.Damaged),
         },
+        .Err(.NotReady { .. }) => return .None,
         .Err(.NoMedia { .. }) => .Err(.NoMedia),
         .Err(_) => .Err(.Damaged),
     }
+    .Some(move got)
 }
 
 /// One frame to read from the store.
@@ -390,7 +412,7 @@ priv fn quad_done(mut q: QuadWork, job: QuadJob, move got: Result<freemix.live_v
 
 /// Uses the time `take_turn` would rest for at most one frame, and returns what
 /// is left of it.
-priv fn quad_turn(mut q: QuadWork, w: Worker, rest_ns: u64) -> u64
+priv fn quad_turn(mut q: QuadWork, mut w: Worker, rest_ns: u64) -> u64
     needs { ReplayFeed, QuadFeed, std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if !quad_may_run(mut q, rest_ns, ReplayFeed.relaxed(), now) { return rest_ns }
@@ -401,7 +423,11 @@ priv fn quad_turn(mut q: QuadWork, w: Worker, rest_ns: u64) -> u64
             continue
         }
         let .Some(job) = quad_advance(mut q, deck, wish, quad_scene(w, deck), w.store.timeline, now) else { continue }
-        let got = quad_read(w.store, job.camera, job.at_ns, job.width, job.height)
+        let .Some(got) = quad_read(w.store, job.camera, job.at_ns, job.width, job.height) else {
+            // The set stays as far as it is and asks again.
+            w.decoding.wants.push(freemix.replay_io.DecodeWant { camera: job.camera, at_ns: job.at_ns })
+            continue
+        }
         quad_done(mut q, job, move got, std.sys.Clock.now().saturating_sub(now))
         return 0
     }

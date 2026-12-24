@@ -2,6 +2,7 @@ Package {
     name: "freemix.devices"
     deps: [
         Dep { name: "freemix.io" }
+        Dep { name: "freemix.install" }
     ]
     ffi: Ffi {
         symbols: [

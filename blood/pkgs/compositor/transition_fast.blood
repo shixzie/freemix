@@ -1,0 +1,143 @@
+namespace freemix.compositor
+
+// `execute_transition` by whole rows: moved pictures are copied in runs, and
+// mixes work on eight pixels at once. The same bytes; kinds without a row
+// form go to `execute_transition` itself.
+
+/// Up to here a quotient of the mix is exact in `f32`; see `mix_row`.
+priv const MIX_MOST: u64 = 10_000
+
+priv fn rows_can(plan: TransitionPlan) -> bool {
+    match plan.kind {
+        .Fade | .AlphaFade => plan.denominator <= MIX_MOST
+        .Wipe { soft_edge, .. } => soft_edge == 0
+        .Slide { .. } | .Zoom | .Merge => true
+        _ => false
+    }
+}
+
+/// Whether `transition_band` can draw this one.
+pub fn TransitionPlan.by_rows(plan: TransitionPlan) -> bool {
+    plan.numerator > 0 && plan.numerator < plan.denominator && rows_can(plan)
+}
+
+/// `execute_transition`, faster.
+pub fn execute_transition_fast(
+    plan: TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo,
+) -> freemix.types.RawVideo fails { TransitionError } {
+    if !plan.by_rows() { return execute_transition(plan, from, to)? }
+    transition_validate_frames(from, to)?
+    let d = from.format.dims
+    let data = Vec.zeroed_u8(d.width * d.height * 4)
+    transition_band(plan, from.data, to.data, d.width, d.height, 0, mut data)
+    freemix.types.RawVideo { data, format: from.format, pts_ns: from.pts_ns, duration_ns: from.duration_ns, keyframe: from.keyframe }
+}
+
+/// Whole rows of a transition from `row` on. Both pictures are packed RGBA8
+/// of `width` by `height`, and the plan is one that goes `by_rows`.
+pub fn transition_band(plan: TransitionPlan, from: [u8], to: [u8], width: u64, height: u64, row: u64, mut band: [u8]) {
+    let line = width * 4
+    let (n, d) = (plan.numerator, plan.denominator)
+    // Which source pixel each column of a zoom shows; the same for every row.
+    let cols: Vec<u64> = []
+    if plan.kind is .Zoom { for x in 0..width * n / d { cols.push(x * width / (width * n / d) * 4) } }
+    for k in 0..band.len() / line {
+        let y = row + k
+        let at = y * line
+        transition_line(plan.kind, from, to, from[at..at + line], to[at..at + line], width, height, y, n, d, cols, mut band[k * line..(k + 1) * line])
+    }
+}
+
+/// `left` bytes of one picture, then the rest of the other.
+@inline @budget(max_heap_allocs: 0)
+priv fn put_two(first: [u8], second: [u8], mut out: [u8]) {
+    let split = first.len()
+    let end = out.len()
+    let _ = std.slice.copy_bytes(mut out[0..split], first)
+    let _ = std.slice.copy_bytes(mut out[split..end], second)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transition_line(
+    kind: TransitionKind, from: [u8], to: [u8], a: [u8], b: [u8], width: u64, height: u64, y: u64, n: u64, d: u64, cols: [u64], mut out: [u8],
+) {
+    let line = width * 4
+    let across = width * n / d * 4
+    let down = height * n / d
+    match kind {
+        .Fade | .AlphaFade => mix_row(a, b, n, d, mut out)
+        .Wipe { direction, .. } => match direction {
+            .LeftToRight => put_two(b[0..across], a[across..line], mut out)
+            .RightToLeft => put_two(a[0..line - across], b[line - across..line], mut out)
+            .TopToBottom => { let _ = std.slice.copy_bytes(mut out, if y < down { b } else { a }) }
+            .BottomToTop => { let _ = std.slice.copy_bytes(mut out, if y >= height - down { b } else { a }) }
+        }
+        .Slide { direction } => match direction {
+            .LeftToRight => put_two(a[across..line], b[0..across], mut out)
+            .RightToLeft => put_two(b[line - across..line], a[0..line - across], mut out)
+            .TopToBottom => {
+                let _ = std.slice.copy_bytes(mut out, if y + down < height { from[(y + down) * line..(y + down + 1) * line] } else { to[(y + down - height) * line..(y + down - height + 1) * line] })
+            }
+            .BottomToTop => {
+                let _ = std.slice.copy_bytes(mut out, if y >= down { from[(y - down) * line..(y - down + 1) * line] } else { to[(height - down + y) * line..(height - down + y + 1) * line] })
+            }
+        }
+        .Merge => {
+            let half = width / 2
+            let left = half * n / d
+            let right = (width - half) * n / d
+            put_two(b[(half - left) * 4..half * 4], a[left * 4..line], mut out)
+            let _ = std.slice.copy_bytes(mut out[(width - right) * 4..line], b[half * 4..(half + right) * 4])
+        }
+        _ => {
+            let _ = std.slice.copy_bytes(mut out, a)
+            let zw = cols.len()
+            let top = (height - down) / 2
+            if zw == 0 || down == 0 || y < top || y >= top + down { return }
+            let sy = (y - top) * height / down * line
+            let left = (width - zw) / 2 * 4
+            pick_pixels(to[sy..sy + line], cols, mut out[left..left + zw * 4])
+        }
+    }
+}
+
+/// `blend_channel_u8` on every byte. Quotients lie 1/denominator apart, so
+/// for denominators up to `MIX_MOST` a step of 5e-5 up is more than the
+/// error of `f32` below 256 (4e-5) and never reaches the next whole number.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn mix_row(a: [u8], b: [u8], numerator: u64, denominator: u64, mut out: [u8]) {
+    let byte = std.simd.i32x8.splat(255)
+    let keep = std.simd.i32x8.splat((denominator - numerator).to_i32())
+    let take = std.simd.i32x8.splat(numerator.to_i32())
+    let half = std.simd.i32x8.splat((denominator / 2).to_i32())
+    let per = std.simd.f32x8.splat(1.0f32 / denominator.to_f32())
+    let up = std.simd.f32x8.splat(0.00005)
+    let (s8, s16, s24) = (std.simd.i32x8.splat(8), std.simd.i32x8.splat(16), std.simd.i32x8.splat(24))
+    let i: u64 = 0
+    while i + 32 <= out.len() {
+        let p = std.simd.i32x8.load(a, i)
+        let q = std.simd.i32x8.load(b, i)
+        let c0 = (((p & byte) * keep + (q & byte) * take + half).to_f32() * per + up).to_i32()
+        let c1 = ((((p >> s8) & byte) * keep + ((q >> s8) & byte) * take + half).to_f32() * per + up).to_i32()
+        let c2 = ((((p >> s16) & byte) * keep + ((q >> s16) & byte) * take + half).to_f32() * per + up).to_i32()
+        let c3 = ((((p >> s24) & byte) * keep + ((q >> s24) & byte) * take + half).to_f32() * per + up).to_i32()
+        (c0 | (c1 << s8) | (c2 << s16) | (c3 << s24)).store(mut out, i)
+        i += 32
+    }
+    while i < out.len() {
+        out[i] = blend_channel_u8(a[i], b[i], numerator, denominator)
+        i += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_pixels(from: [u8], cols: [u64], mut out: [u8]) {
+    let i: u64 = 0
+    for col in cols {
+        out[i] = from[col]
+        out[i + 1] = from[col + 1]
+        out[i + 2] = from[col + 2]
+        out[i + 3] = from[col + 3]
+        i += 4
+    }
+}

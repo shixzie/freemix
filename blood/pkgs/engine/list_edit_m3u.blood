@@ -10,10 +10,7 @@ pub const MAX_LIST_M3U_BYTES: u64 = 32 * 1024
 
 /// One entry as an asset address, without checking it.
 priv fn m3u_asset(folder: str, path: str) -> Option<str> {
-    if path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':') { return .None }
-    let rest = path.clone()
-    while rest.starts_with("./") { rest = rest[2..rest.len()].clone() }
-    .Some(if folder.is_empty() { "asset://${rest}" } else { "asset://${folder}/${rest}" })
+    .Some("asset://${freemix.playback.m3u_below(folder, path)?}")
 }
 
 priv fn m3u_refusal(why: freemix.playback.M3uError) -> freemix.command.Rejection {
@@ -24,9 +21,9 @@ priv fn m3u_refusal(why: freemix.playback.M3uError) -> freemix.command.Rejection
         .UrlUnsupported { line } =>
             reject_unavailable("text", "unapproved_source", "line ${line} is a network address; only project files can be added"),
         .TitleTooLong { line, .. } => reject_invalid("text", "invalid_title", "the title in line ${line} is too long"),
-        .BlankPath { line } | .PathTooLong { line, .. } | .ControlCharacter { line } | .MissingPath { line } =>
+        .BlankPath { line } | .PathTooLong { line, .. } | .ControlCharacter { line } | .InvalidFileUrl { line } | .MissingPath { line } =>
             reject_invalid("text", "invalid_playlist", "line ${line} of the playlist is invalid"),
-        .InvalidUtf8 => reject_invalid("text", "invalid_playlist", "the playlist is not UTF-8 text"),
+        .InvalidUtf8 => reject_invalid("text", "invalid_playlist", "the playlist is not text"),
     }
 }
 

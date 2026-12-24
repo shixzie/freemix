@@ -1,0 +1,63 @@
+namespace freemixd_main
+
+// In memory only: a synthetic show, no device, codec process or socket.
+
+priv fn rmp_frame(width: u64, height: u64, value: u8, alpha: u8) -> freemix.types.RawVideo {
+    let format = freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width, height }, pixel: .Rgba8, ..freemix.model.default_video_format() }
+    let data: Vec<u8> = Vec.filled(width * height * 4, value)
+    for i in 0..width * height { data[i * 4 + 3] = alpha }
+    freemix.types.RawVideo { format, pts_ns: 0, duration_ns: 1, data }
+}
+
+priv fn rmp_at(cells: RoomCells, x: u64, y: u64) -> u8 { cells.pixels[(y * 640 + x) * 4] }
+
+test "web room: a cell is centred on black, and a picture that does not fit is left out" {
+    let cells = RoomCells { height: 180, pixels: Vec.filled(640 * 180 * 4, 9u8) }
+    room_place(mut cells, rmp_frame(100, 180, 200, 255), 320, 0, 320, 180)
+    assert rmp_at(cells, 319, 0) == 9 && rmp_at(cells, 320, 0) == 0 && rmp_at(cells, 429, 90) == 0 && rmp_at(cells, 430, 90) == 200 && rmp_at(cells, 529, 179) == 200 && rmp_at(cells, 530, 179) == 0
+    room_place(mut cells, rmp_frame(100, 180, 200, 128), 320, 0, 320, 180)
+    assert cells.pixels[(90 * 640 + 430) * 4] == 100 && cells.pixels[(90 * 640 + 430) * 4 + 3] == 255
+    room_place(mut cells, rmp_frame(400, 180, 200, 255), 320, 0, 320, 180)
+    assert cells.pixels[(90 * 640 + 430) * 4] == 0
+    assert room_fit(freemix.types.VideoDimensions { width: 1_920, height: 1_080 }, 320, 180) == (320, 180)
+    assert room_fit(freemix.types.VideoDimensions { width: 1_080, height: 1_920 }, 320, 180) == (101, 180)
+    assert room_fit(freemix.types.VideoDimensions { width: 2_560, height: 1_080 }, 320, 180) == (320, 135)
+}
+
+test "web room: a picture is due five times in a second at most, and one at a time" {
+    let s = RoomShelf {}
+    assert room_due(mut s, 1_000) && !room_due(mut s, 1_199) && !room_due(mut s, 1_300)
+    s.begun_ms = .None
+    assert !room_due(mut s, 1_199) && room_due(mut s, 1_200)
+    // A drawing that nobody finished does not hold the next ones back for ever.
+    assert !room_due(mut s, 1_200 + ROOM_STUCK_MS - 1) && room_due(mut s, 1_200 + ROOM_STUCK_MS)
+    s.begun_ms = .None
+    s.closed = true
+    assert !room_due(mut s, 60_000)
+}
+
+test "web room: the worker's JPEG is served once to each viewer with its frame and inputs" {
+    provide { RoomPictures.Live } {
+        assert RoomPictures.look(0, 1_000) is .None && RoomPictures.due(1_000)
+        let sheet = RoomSheet { frame: 77, inputs: [3, 5], picture: image.Image { w: 640, h: 270, pixels: Vec.filled(640 * 270 * 4, 90u8) } }
+        assert RoomPictures.offer(move sheet) && room_step()
+        let .Some(shot) = RoomPictures.look(0, 1_050) else { assert false; return }
+        assert shot.sequence == 1 && shot.frame == 77 && shot.inputs == "3,5" && shot.jpeg[0] == 255 && shot.jpeg[1] == 216
+        assert RoomPictures.look(1, 1_050) is .None && RoomPictures.look(0, 1_000 + ROOM_OLD_MS) is .None && !RoomPictures.due(1_100) && RoomPictures.due(1_200)
+        RoomPictures.close()
+        assert !room_step() && !RoomPictures.due(9_000)
+    }
+}
+
+test "web room: a recall names a camera, a preset and what the page saw, or it is none" {
+    let .Some(.Recall { target, slot }) = room_recall("input=2&slot=3&run=7&generation=1&epoch=0") else { assert false; return }
+    assert target.input.value == 2 && slot == 3 && target.run == 7 && target.generation == 1 && target.epoch == 0
+    for bad in ["", "input=2&slot=3&run=7&generation=1", "input=2&slot=70000&run=7&generation=1&epoch=0", "input=x&slot=3&run=7&generation=1&epoch=0"] { assert room_recall(bad) is .None }
+}
+
+test "web room: a browser gets the machine's figures without a name of a volume, thread or interface" {
+    let rows: Vec<freemix.protocol.StatisticsRow> = [freemix.protocol.StatisticsRow { metric: "cpu.system", unit: "permille", value: .Some(5) }]
+    for name in ["/srv/people/ana", "eth0"] { rows.push(freemix.protocol.StatisticsRow { metric: "disk.free", unit: "bytes", subject: name.clone(), value: .Some(1) }) }
+    let figures = room_figures(rows)
+    assert figures.len() == 1 && figures[0].metric == "cpu.system"
+}

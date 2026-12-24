@@ -198,13 +198,12 @@ test "reel guard: fades of another frame rate are not guessed" {
     assert guard_apply(mut faded, 1, guard_base(faded[0].clone()), "x", [guard_clip(5, 1)]).contains("another frame rate")
 }
 
-test "reel guard: edits stay within what a status can list" {
+test "reel guard: a library has room for more reels than a status lists" {
     let reels: Vec<freemix.replay.NamedReel> = []
     for id in 1..=8 { reels.push(guard_reel(id, [guard_clip(4, 1)])?) }
-    assert guard_apply(mut reels, 9, .New, "x", [guard_clip(4, 1)]).contains("already 8 reels")
+    assert guard_apply(mut reels, 9, .New, "x", [guard_clip(4, 1)]) == "" && reels.len() == 9
     assert guard_apply(mut reels, 8, guard_base(reels[7].clone()), "x", [guard_clip(5, 1)]) == ""
     let many: Vec<freemix.protocol.ReelClip> = []
     for _ in 0..64 { many.push(guard_clip(4, 1)) }
-    for id in 1..=3 { assert guard_apply(mut reels, id, guard_base(reels[id - 1].clone()), "x", many) == "" }
-    assert guard_apply(mut reels, 4, guard_base(reels[3].clone()), "x", many).contains("at most 256 clips")
+    for id in 1..=9 { assert guard_apply(mut reels, id, guard_base(reels[id - 1].clone()), "x", many) == "" }
 }

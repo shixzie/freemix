@@ -26,7 +26,8 @@ priv fn agent_replay_library_specs(mut out: Vec<AgentSpec>) {
     let tags = freemix.protocol.MAX_REPLAY_TAGS
     let bin = agent_param("bin", .Id, "Bin ID from replay.bins.")
     let name = agent_param("name", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "Bin name, used once.")
-    out.push(agent_spec("replay.bins", "Bins with the IDs of their events. reels.list tells the bins of reels.", .Viewer, "inspect", false))
+    out.push(agent_spec("replay.bins", "Bins by ID with how many events are in each. replay.events with 'bin' lists those, and reels.list tells the bins of reels.", .Viewer, "inspect", false,
+        [agent_param("after", .Counter, "Return bins with a higher ID. Pass 'next' from the last page.", true)]))
     out.push(agent_spec("replay.tagEvents", "Add and remove tags of events. An event has at most 8.", .Replay, "replay", true, [
         events.clone(), agent_param("add", .Array { limit: tags }, "Tags to add.", true), agent_param("remove", .Array { limit: tags }, "Tags to remove.", true),
     ]))
@@ -191,17 +192,13 @@ priv fn agent_reel_library(path: str, args: std.json.Value) -> Option<freemix.pr
 }
 
 @derive(std.Json)
-priv struct AgentReplayBin { bin: str, name: str, events: Vec<str> }
+priv struct AgentReplayBin { bin: str, name: str, events: u64 }
 
 @derive(std.Json)
-priv struct AgentReplayBins { bins: Vec<AgentReplayBin> }
+priv struct AgentReplayBins { bins: Vec<AgentReplayBin>, total: u64, next: Option<str> }
 
 priv fn agent_replay_bins_data(s: freemix.protocol.ReplayStatusMessage) -> std.json.Value fails { AgentError } {
-    let bins: Vec<AgentReplayBin> = []
-    for b in s.bins {
-        let events: Vec<str> = []
-        for e in s.events { if e.bins.contains(b.id) { events.push("${e.id}") } }
-        bins.push(AgentReplayBin { bin: "${b.id}", name: remote_clean(b.name), events })
-    }
-    agent_value(AgentReplayBins { bins })?
+    let .Some(part) = s.library else { fail agent_replay_bad_reply() }
+    let bins = s.bins.map { b => AgentReplayBin { bin: "${b.id}", name: remote_clean(b.name), events: b.events ?? 0 } }
+    agent_value(AgentReplayBins { bins, total: part.bins, next: agent_replay_id(part.next_bin) })?
 }

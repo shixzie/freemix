@@ -1,17 +1,71 @@
 namespace freemix_cli_main
 
 // Start at the same argument dispatcher as main. All I/O is provided here:
-// captured standard streams, a fixed environment, a virtual clock, and the
+// captured standard streams, a fixed environment, a clock of its own, and the
 // in-memory daemon that exercises the wire codecs and actual show reducer.
 priv fn agt_run(args: Vec<str>, input: str = "", token: str = OPERATOR) -> CliOutcome
     needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
     let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, token.clone()), (REMOTE_PIN_ENV, PIN)])?
-    provide { DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, VsSteps(AGT_POLL_NS), DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
         std.sys.Stdio.Capture.feed_text(input)
         let exit_code = agent_cli(args)
         CliOutcome { exit_code, stdout: std.sys.Stdio.Capture.stdout_text()?, stderr: std.sys.Stdio.Capture.stderr_text()? }
     }
 }
+
+test "agent session: a run keeps its session, and opens another when the daemon ended it" {
+    let ask = r#"{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"freemix_call","arguments":{"method":"PATH"}}}"#
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let lines: Vec<str> = []
+        for i in 0..200u64 { lines.push(ask.replace("ID", "${i + 1}").replace("PATH", if i % 2 == 0 { "show.get" } else { "cues.list" })) }
+        let out = agt_run(["mcp", "--control", AGT_LOCAL], "${std.text.join(lines, "\n")}\n")?
+        assert out.stdout.trim().split("\n").len() == 200 && !out.stdout.contains("\"isError\":true")
+        assert DtDaemon.counts() == (1, 1)
+        // `mixer.buses` needs another role, and this daemon has one session at a time.
+        let code = agt_ok(agt_code("const a = await fm.show.get({}); await fm.mixer.buses({}); const b = await fm.show.get({}); return a.revision === b.revision;")?)?
+        assert code.get("result")?.encode() == "true" && DtDaemon.counts() == (4, 4)
+    }
+}
+
+test "agent session: a call waits while the daemon has no session free, and says so if none comes" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { DtBusy(3) } {
+        assert agent_text(agt_ok(agt_call("show.get")?)?, "revision")? == "5" && DtDaemon.counts() == (4, 4)
+    } }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { DtBusy(100_000) } {
+        provide { VsSteps(100_000_000), DtNet, std.sys.Random.Fixed } {
+            let access = AgentAccess { endpoint: AGT_LOCAL }
+            let done = try agent_dial(access, .Viewer, "agent", OPERATOR)
+            assert done is .Err(e) && e.code == "session_limit" && e.retryable && !e.unknown
+            assert DtDaemon.counts().0 > 3 && DtDaemon.counts().0 == DtDaemon.counts().1 && DtDaemon.commands().is_empty()
+        }
+    } }
+}
+
+/// Refuses the first `times` sessions as a daemon at its limit does.
+priv layer DtBusy(times: u64): DtDaemon needs { DtDaemon } {
+    let said: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn dial() {
+        DtDaemon.dial()
+        said.with { mut n => n = 0 }
+    }
+    fn hear(bytes: [u8]) { if DtDaemon.counts().0 > times { DtDaemon.hear(bytes) } }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        if DtDaemon.counts().0 > times { return DtDaemon.take(max) }
+        let text = dt_line(.Error(freemix.protocol.ErrorMessage { request_id: .None, current_revision: .None,
+            error: freemix.server.AdmissionError.RateLimited { retry_after_ns: 15_000_000 }.to_structured() }))
+        let from = said.with { mut n =>
+            let at = n
+            n = std.num.min<u64>(at + max, text.len())
+            at
+        }
+        .Some(std.bytes.of_str(text[from..std.num.min<u64>(from + max, text.len())]))
+    }
+    ..
+}
+
+/// One poll of the control session. `SimClock` stands still in a native test, and
+/// `MemFs` makes a test native: a wait for a silent daemon would then never end.
+priv const AGT_POLL_NS: u64 = 5_000_000
 
 priv const AGT_LOCAL: str = "127.0.0.1:9"
 priv const AGT_PREVIEW: str = r#"{"project":"1","log":"log-1","revision":"5","retryKey":"take.3","input":"3"}"#
@@ -65,7 +119,8 @@ test "agent session: catalogue has one schema and one grant per method, with no 
         assert catalogue[index] == spec
         if spec.write {
             assert !agent_enabled(AgentAccess {}, spec)
-            for required in ["project", "log", "revision", "retryKey"] { assert fields.contains(required) }
+            for required in ["project", "retryKey"] { assert fields.contains(required) }
+            assert fields.contains("revision") == (spec.bind == .Show) && fields.contains("log") == (spec.bind != .Console)
         } else if agent_enabled(AgentAccess {}, spec) { reads += 1 }
         let schema = agent_schema(agent_parameters(spec))
         assert schema.get("properties")?.len() == fields.len() && !agent_bool(schema, "additionalProperties")?
@@ -156,7 +211,8 @@ test "agent session: all static calls preflight together and later failures pres
         let completed = error.get("completed")?
         assert completed.len() == 1 && agent_text(completed.at(0)?, "method")? == "switcher.preview"
         assert agent_text(completed.at(0)?, "retryKey")? == "b.1" && agent_text(error, "path")? == "switcher.cut"
-        assert DtDaemon.revision() == 6 && DtDaemon.counts() == (3, 3)
+        // One session to read the show, one to change it.
+        assert DtDaemon.revision() == 6 && DtDaemon.counts() == (2, 2)
     }
 }
 
@@ -169,7 +225,7 @@ test "agent session: a receipt can guard the next command and readback confirms 
             return [after.program,after.preview];"#, "switch")?)?
         assert run.get("calls")?.as_u64() == .Some(4)
         assert run.get("completed")?.len() == 2 && run.get("result")?.encode() == r#"["4","1"]"#
-        assert DtDaemon.revision() == 7 && DtDaemon.counts() == (4, 4)
+        assert DtDaemon.revision() == 7 && DtDaemon.counts() == (3, 3)
     }
 }
 
@@ -215,6 +271,22 @@ test "agent session: MCP uses the same catalogue, grants and Code Mode over capt
         assert agent_bool(asw_json(lines[4])?.get("result")?, "isError")? && lines[4].contains("grant_required")
         let modern = asw_json(lines[5])?.get("result")?
         assert agent_text(modern, "resultType")? == "complete" && agent_text(modern.get("structuredContent")?, "preview")? == "2"
-        assert DtDaemon.counts() == (2, 2) && DtDaemon.commands().is_empty()
+        assert DtDaemon.counts() == (1, 1) && DtDaemon.commands().is_empty()
     }
+}
+
+test "actor: agent key prints the key that every agent session signs in with, and never the token" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let own = agt_run(["agent", "key"])?
+        assert own.exit_code == 0 && own.stdout == "${freemix.protocol.agent_key(OPERATOR)}\n" && !own.stdout.contains(OPERATOR)
+        // An agent that holds only the key gets the same one.
+        assert agt_run(["agent", "key"], "", freemix.protocol.agent_key(OPERATOR))?.stdout == own.stdout
+        assert agt_run(["agent", "key"], "", "")?.exit_code == 2
+    }
+}
+
+test "actor: a refused token says that a paired browser has no agent key, and is not tried again" {
+    let refused = agent_role_error(CliFailure { code: 1, token_refused: true, message: "the daemon refused" }, .Operator)
+    assert refused.code == "token_refused" && !refused.retryable && refused.message.contains("paired browser") && refused.message.contains("agent key")
+    assert agent_role_error(CliFailure { code: 1, message: "lost" }, .Operator).code == "connection_failed"
 }

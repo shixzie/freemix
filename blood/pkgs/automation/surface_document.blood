@@ -222,7 +222,7 @@ pub fn SurfaceDocument.unbind(mut d: SurfaceDocument, device: str, kind: Surface
 /// Adds a MIDI device, or gives the one with this id another name or role.
 pub fn SurfaceDocument.device(mut d: SurfaceDocument, id: str, midi: str, role: str) fails { SurfacePlanError } {
     let next = d.file.clone()
-    let made = SurfaceFileDevice { id: id.clone(), midi: .Some(midi.clone()), role: role.clone() }
+    let made = SurfaceFileDevice { id: id.clone(), midi: .Some(midi.clone()), role: role.clone(), launchpad: d.file.devices.any({ r => r.id == id && r.launchpad }) }
     if next.devices.find_index({ r => r.id == id }) is .Some(i) {
         if role != "audio" { made.deck = next.devices[i].deck.clone() }
         next.devices[i] = move made

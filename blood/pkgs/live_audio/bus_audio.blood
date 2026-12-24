@@ -198,7 +198,8 @@ priv fn preview_returns(mut bank: Bank, show: freemix.engine.ShowState, channels
                 if strip_feed(show, ch.source) != .Some(.Preview) { continue }
                 let .Some(k) = show.input_index(ch.id) else { continue }
                 let strip = show.inputs[k].strip
-                if !strip.muted && (strip.master_send || (strip.aux_sends.any { s => s.enabled })) { return true }
+                // The block in which it is muted still carries its fade.
+                if (!strip.muted || (ch.fade ?? 0.0) > 0.0) && (strip.master_send || (strip.aux_sends.any { s => s.enabled })) { return true }
             }
             continue
         }
@@ -275,10 +276,14 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
     let r = pr * br * fader
     let level = ride(ch.level, Level { left: l, right: r })
     ch.level = if frozen || strip.muted || ch.group_mute { .None } else { .Some(level.to) }
+    let fade = mute_fade(if frozen { .None } else { ch.fade }, strip.muted || ch.group_mute)
+    ch.fade = if frozen { .None } else { .Some(fade.to) }
+    let sends = send_glides(if frozen { .None } else { ch.sends }, strip)
+    ch.sends = if frozen { .None } else { .Some(send_levels(sends)) }
     let selected = strip.soloed || ch.group_solo
     let audible = !solo || selected || !(mode is .InPlace)
     // A frozen feed runs on in every group, so all of them resume together.
-    let muted = frozen || strip.muted || ch.group_mute
+    let muted = frozen || is_silent(fade)
     ch.stereo = StereoPeaks {}
     for g in 0..mixes.len() {
         let minus = mixes[g].minus
@@ -300,6 +305,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
             run_voice(mut b.voices[at], mut block, mut scratch)?
         }
         if muted { continue }
+        apply_ramp(mut block, fade)
         glide_block(block, level, mut scratch)
         for lane in mut lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
         for lane in mut b.lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
@@ -315,11 +321,10 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
         }
         for j in 0..strip.aux_sends.len() {
             let s = strip.aux_sends[j]
-            if !s.enabled { continue }
-            let gain = linear(s.level_millidb)
+            if is_silent(sends[j]) { continue }
             let base = (j + 1) * block.len()
-            if s.pre_fader { freemix.audio.mix_accumulate_stereo_at(block, gain, gain, mut mixes[g].samples, base) }
-            else { freemix.audio.mix_accumulate_stereo_at(scratch, gain, gain, mut mixes[g].samples, base) }
+            if s.pre_fader { accumulate_ramp(block, sends[j], mut mixes[g].samples[base..base + block.len()]) }
+            else { accumulate_ramp(scratch, sends[j], mut mixes[g].samples[base..base + block.len()]) }
         }
     }
     if muted || is_silent(gate) || !audible { ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15) }

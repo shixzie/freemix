@@ -175,24 +175,27 @@ test "alerts: remote commands read, edit and acknowledge through the daemon's ow
 
 test "alerts: agent methods declare their roles, act only with the station grant and refuse in words" {
     let specs = agent_catalogue().filter { s => agent_station_owns(s.path) }
-    assert specs.len() == 7
+    assert specs.len() == 8
     for s in specs {
         let reads = s.path is "stats.get" | "alerts.list" | "alerts.rules"
-        assert s.role == (if reads { freemix.protocol.Role.Viewer } else { freemix.protocol.Role.Operator }) && s.grant == (if reads { "inspect" } else { "station" }) && !s.write
+        assert s.role == (if reads { freemix.protocol.Role.Viewer } else { freemix.protocol.Role.Operator }) && s.grant == (if reads { "inspect" } else { "station" })
+        assert s.write == !(reads || s.path == "support.read") && (!s.write || s.bind == .Run)
     }
     let archive = std.json.encode(sbt_archive()?)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { SbtMemory(bt_core()?, archive) } {
         let stats = agt_ok(agt_call("stats.get")?)?
         assert agent_text(stats, "revision")? == "5" && agent_text(stats.get("rows")?.at(1)?, "missing")? == "no_reader"
         assert agent_text(agt_ok(agt_call("alerts.list")?)?.get("alerts")?.at(0)?, "rule")? == "DiskLow"
-        let change = r#"{"rule":"memory_high","enabled":true,"severity":"warning","trigger_milli":800,"clear_milli":700,"hold_ms":0}"#
+        let version = agent_text(agt_ok(agt_call("alerts.rules")?)?, "version")?
+        let run = r#"{"project":"1","log":"log-1","retryKey":"a.1","#
+        let change = "${run}${r#""rule":"memory_high","enabled":true,"severity":"warning","trigger_milli":800,"clear_milli":700,"hold_ms":0,"#}\"version\":\"${version}\"}"
         let _ = agt_err(agt_call("alerts.rule_set", change)?, "grant_required")?
         let _ = agt_err(agt_call("alerts.rule_set", change.replace("700", "900"), "station")?, "invalid_argument")?
         assert agt_call("alerts.rule_set", change, "station")?.stdout.contains("\"trigger_milli\":800")
-        let _ = agt_err(agt_call("alerts.ack", r#"{"rule":"cpu_saturated"}"#, "station")?, "conflict")?
-        assert !agt_call("alerts.ack", r#"{"rule":"disk_low"}"#, "station")?.stdout.contains("\"acknowledged_until_ms\":null")
-        assert agent_text(agt_ok(agt_call("support.bundle", "{}", "station")?)?, "bundle")? == "4"
-        assert agent_text(agt_ok(agt_call("support.bundle", r#"{"bundle":"4","offset":0}"#, "station")?)?, "state")? == "gathering"
+        let _ = agt_err(agt_call("alerts.ack", "${run}\"rule\":\"cpu_saturated\"}", "station")?, "conflict")?
+        assert !agt_call("alerts.ack", "${run}\"rule\":\"disk_low\"}", "station")?.stdout.contains("\"acknowledged_until_ms\":null")
+        assert agent_text(agt_ok(agt_call("support.bundle", "${run[0..run.len() - 1]}}", "station")?)?, "bundle")? == "4"
+        assert agent_text(agt_ok(agt_call("support.read", r#"{"bundle":"4","offset":0}"#, "station")?)?, "state")? == "gathering"
     } }
 }
 

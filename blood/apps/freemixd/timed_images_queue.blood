@@ -106,20 +106,37 @@ pub layer TimedImageQueue.Live: TimedImageQueue {
     }
 }
 
+/// Pictures a child has read before.
+priv layer VettedImages: freemix.live_source.ImageAssets needs { freemix.live_source.ImageAssets, Vetting } {
+    fn list(folder: str, limit: u64) -> Vec<str> fails { freemix.live_source.ImagesFault } {
+        freemix.live_source.ImageAssets.list(folder, limit)?
+    }
+    fn read(uri: str, limit: u64) -> freemix.live_source.ImageFile fails { freemix.live_source.ImagesFault } {
+        let file = freemix.live_source.ImageAssets.read(uri, limit)?
+        if Vetting.check(.Picture, file.bytes.view_of()) is .Some(fault) {
+            fail if fault.passes_later() { freemix.live_source.ImagesFault.Unreadable } else { freemix.live_source.ImagesFault.Corrupt }
+        }
+        move file
+    }
+    fn verify(uri: str, original: std.sys.Stat) fails { freemix.live_source.ImagesFault } {
+        freemix.live_source.ImageAssets.verify(uri, original)?
+    }
+}
+
 /// Does one job, or one slice of a clip, unless it was cancelled.
-priv fn answer_timed_image(move request: TimedImageRequest) -> TimedImageReply needs { TimedImageQueue, std.sys.Fs } {
+priv fn answer_timed_image(move request: TimedImageRequest) -> TimedImageReply needs { TimedImageQueue, std.sys.Fs, Vetting } {
     let answer = TimedImageReply { ticket: request.job.ticket }
     if !TimedImageQueue.current(answer.ticket) { return move answer }
     if request.clip.take() is .Some(clip) {
         answer.clip = .Some(run_sting_slice(request.root, move clip))
     } else {
-        provide { freemix.live_source.ImageAssets.Bundle(request.root) } { answer.reply = .Some(request.job.run()) }
+        provide { freemix.live_source.ImageAssets.Bundle(request.root) } { provide { VettedImages } { answer.reply = .Some(request.job.run()) } }
     }
     move answer
 }
 
 /// Lists, reads and decodes until `TimedImageQueue.close`. Up to MAX_TIMED_JOBS of these may run.
-priv fn timed_image_worker() needs { TimedImageQueue, std.sys.Fs } {
+priv fn timed_image_worker() needs { TimedImageQueue, std.sys.Fs, Vetting } {
     while TimedImageQueue.next() is .Some(request) {
         if !TimedImageQueue.finish(answer_timed_image(move request)) { break }
     }

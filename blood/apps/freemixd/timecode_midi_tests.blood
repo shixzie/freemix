@@ -1,0 +1,123 @@
+namespace freemixd_main
+
+priv const TM_FULL: [u8; 10] = [0xF0u8, 0x7F, 0x7F, 1, 1, 0x2A, 0, 0, 0, 0xF7]
+
+test "hostile: malformed timecode messages in a packet are passed over or end the search, and no byte is read past its end" {
+    assert midi_next(TM_FULL, 0) == .Some((0, 10))
+    for cut in 0..10u64 { assert midi_next(TM_FULL[0..cut], 0).is_none() }
+    for at in 1..9u64 {
+        let bad = TM_FULL
+        bad[at] = 0x80
+        assert midi_next(bad, 0).is_none()
+    }
+    // Another universal message, one too long, one without its end.
+    for (at, value) in [(1u64, 0x7Eu8), (3u64, 2u8), (4u64, 2u8), (9u64, 0u8), (0u64, 0xF7u8)] {
+        let bad = TM_FULL
+        bad[at] = value
+        assert midi_next(bad, 0).is_none()
+    }
+    assert midi_next([0xF1u8], 0).is_none() && midi_next([0xF1u8, 0x80], 0).is_none() && midi_next([0xF1u8, 0x7F], 0) == .Some((0, 2))
+    assert midi_next([0xF8u8, 0xF1, 0x35, 0x90, 60, 1], 0) == .Some((1, 2))
+    let record = midi_short_record(TM_FULL, 0, 10, 77)
+    assert midi_event(record) == .Some(.Place { tag: 77, hours: 0x2A, minutes: 0, seconds: 0, frames: 0 })
+    assert freemix.automation.midi_full_frame([0x7Fu8, 0x7F]).is_none() && freemix.automation.midi_full_frame([0x7Fu8; 9]).is_none()
+}
+
+priv fn tm_play(first: u64, from: u64, to: u64) needs { MidiSim } {
+    for q in from..to {
+        let at = 4 * first + q
+        MidiSim.play(1, freemix.timecode_ltc.mtc_quarter(freemix.timecode_ltc.ltc_label(at / 8 * 2, 25, false), 25, at % 8))
+    }
+}
+
+test "timecode midi: a surface and timecode share one device, and each gets its own messages" {
+    provide { MidiSystem.Sim, std.sys.Clock.Test } { provide { SurfaceMidi.Live } {
+        assert TimecodeMidi.timecode_take().is_none()
+        TimecodeMidi.timecode_grant("Desk")
+        MidiSim.plug(mt_desk())
+        // Timecode alone opens the system and the device.
+        assert TimecodeMidi.timecode_take() is .Some((here, _)) && here && MidiSim.links().len() == 1
+        assert SurfaceMidi.open([(0, "Desk")])
+        let .Some(now) = SurfaceMidi.connection(0) else { assert false; return }
+        assert MidiSim.links() == [(1u32, midi_tag(0, now))].to_vec()
+        MidiSim.play(1, [0xB0u8, 7, 1, 0xF1, 0x35, 0xB0, 7, 2])
+        MidiSim.play(1, TM_FULL)
+        let .Some((here, events)) = TimecodeMidi.timecode_take() else { assert false; return }
+        assert here && events.len() == 2 && events[0] is .Short { first: 0xF1, second: 0x35, .. } && events[1] is .Place { hours: 0x2A, .. }
+        assert SurfaceMidi.read(0, now, 64) == [0xB0u8, 7, 1, 0xB0, 7, 2].to_vec()
+        assert TimecodeMidi.timecode_send(TM_FULL) && MidiSim.sent() == [(2u32, TM_FULL.to_vec())].to_vec()
+        // The surface goes; timecode stays.
+        SurfaceMidi.close()
+        assert MidiSim.is_open() && TimecodeMidi.timecode_take() is .Some((still, _)) && still
+        // A device with another name only: a flood is bounded, and channel messages wait for nobody.
+        for _ in 0..40 {
+            tm_play(90_000, 0, 200)
+            let _ = SurfaceMidi.connection(0)
+        }
+        assert TimecodeMidi.timecode_take() is .Some((_, many)) && many.len() <= TIMECODE_MIDI_WAITING
+        MidiSim.plug([])
+        mt_wait()
+        assert TimecodeMidi.timecode_take() is .Some((gone, _)) && !gone && !TimecodeMidi.timecode_send(TM_FULL)
+        TimecodeMidi.timecode_end()
+        assert !MidiSim.is_open() && TimecodeMidi.timecode_take().is_none()
+    } }
+}
+
+test "timecode midi: the desk follows the device and sends the show's time at every rate" {
+    for rate in [freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_50, freemix.types.FPS_5994] {
+        let show = td_show(rate)
+        let setup = td_setup(show)?
+        setup.input = .None
+        setup.midi = .Some(.Both)
+        show.house.setup = .Some(setup)
+        let desk = TimecodeDesk {}
+        let frame_ms = timecode_frame_ms(rate)
+        let sent = freemix.timecode_ltc.MtcFollower.new(400)
+        let first = 90_000u64
+        let q: u64 = 0
+        let jumps: u64 = 0
+        for tick in 0..1_000u64 {
+            let now = 5 * tick
+            let events: Vec<MidiEvent> = []
+            while 10 * q <= now {
+                let at = 4 * first + q
+                let m = freemix.timecode_ltc.mtc_quarter(freemix.timecode_ltc.ltc_label(at / 8 * 2, 25, false), 25, at % 8)
+                events.push(.Short { tag: 1, count: 2, first: m[0], second: m[1], third: 0 })
+                q += 1
+            }
+            for m in timecode_midi_turn(mut desk, true, events.view_of(), now) {
+                if m[0] == 0xF1 { sent.quarter(m[1], now.to_f64()) }
+            }
+            while (show.current_frame - 1_000).to_f64() * frame_ms <= now.to_f64() {
+                timecode_tick(mut desk, show, [], td_samples(show.current_frame, rate), now)
+                show.current_frame += 1
+            }
+            // Until the device was read it was the machine's time: one jump.
+            if tick < 200 {
+                jumps = sent.jumps
+                continue
+            }
+            // It said 01:00:00:00 at 0 ms.
+            let s = desk.sample ?? fail std.NotFound {}
+            let due = 3_600_000.0 + (show.current_frame - 1_000).to_f64() * frame_ms
+            assert s.phase == .Locked && s.rate == 25 && std.f64.abs((s.label_us ?? 0).to_f64() / 1000.0 - due) < 8.0
+            assert sent.jumps == jumps && jumps <= 1 && sent.place(now.to_f64()) is .Some(p) &&
+                std.f64.abs(p.day_us().to_f64() / 1000.0 - 3_600_000.0 - now.to_f64()) < 45.0
+        }
+        // Unplugged: held, then the status says that the device is missing.
+        for _ in 0..80 {
+            let now = ((show.current_frame - 1_000).to_f64() * frame_ms + 1.0).to_u64()
+            assert timecode_midi_turn(mut desk, false, [], now).is_empty()
+            timecode_tick(mut desk, show, [], td_samples(show.current_frame, rate), now)
+            show.current_frame += 1
+        }
+        assert desk.sample is .Some(s) && s.phase == .NoChannel && s.label_us.is_none()
+    }
+}
+
+test "timecode midi: the launch option is taken out once, with a name" {
+    let (rest, name) = take_timecode_midi_option(["serve", "a", "--timecode-midi", "Desk", "--x"].to_vec())?
+    assert rest == ["serve", "a", "--x"].to_vec() && name == .Some("Desk")
+    for bad in [["--timecode-midi"], ["--timecode-midi="]] { assert (try take_timecode_midi_option(bad.to_vec())).is_err() }
+    assert (try take_timecode_midi_option(["--timecode-midi=a", "--timecode-midi=b"].to_vec())).is_err()
+}

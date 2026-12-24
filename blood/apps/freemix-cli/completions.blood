@@ -1,0 +1,235 @@
+namespace freemix_cli_main
+
+// Shell completion and manual pages. Both come from the help, which is the
+// one list of every command: a new line there is completed and in the manual
+// without another word about it. The shells ask this program at each Tab, so
+// their scripts never go out of date.
+
+pub const INSTALL_USAGE: str = "completions bash|zsh|fish"
+pub const MANUAL_USAGE: str = "manual [freemixd]"
+
+priv fn install_help() -> str {
+    let out = "\nInstallation:\n"
+    out.push("  freemix-cli ${DOCTOR_USAGE}\n")
+    out.push("  Checks this installation: programs, FFmpeg, languages, time zones, state folder and ports. It changes nothing.\n")
+    out.push("  --files also compares the content of every installed file. The exit status is 0, or 1 if there are faults.\n")
+    out.push("  freemix-cli ${INSTALL_USAGE}\n")
+    out.push("  Prints a script for that shell, so that Tab completes commands and options.\n")
+    out.push("  freemix-cli ${MANUAL_USAGE}\n")
+    out.push("  Prints the manual page of freemix-cli, in the chosen language, or that of freemixd, in English.\n")
+    out
+}
+
+/// The words of a usage line that a person types as they stand, each with its
+/// choices. None stands for a value such as `<show.freemix>` or `NAME`.
+priv fn usage_words(line: str) -> (Vec<Option<Vec<str>>>, Vec<str>) {
+    let words: Vec<Option<Vec<str>>> = []
+    let options: Vec<str> = []
+    let depth: u64 = 0
+    for raw in line.split(" ") {
+        if raw.is_empty() { continue }
+        let word = raw.replace("[", "").replace("]", "").replace("(", "").replace(")", "").replace(",", "")
+        let optional = depth > 0 || raw.starts_with("[")
+        for b in std.bytes.of_str(raw) { if b == '[' { depth += 1 } else if b == ']' && depth > 0 { depth -= 1 } }
+        if word.starts_with("--") {
+            for part in word.split("|") {
+                let name = part.split("=")[0].clone()
+                if name.starts_with("--") && name.len() > 2 && !options.contains(name) { options.push(name) }
+            }
+            continue
+        }
+        if optional || word.is_empty() || word == "..." { continue }
+        let choices: Vec<str> = []
+        for part in word.split("|") { if is_typed(part) { choices.push(part.clone()) } }
+        words.push(if choices.is_empty() { .None } else { .Some(choices) })
+    }
+    (words, options)
+}
+
+/// Lower-case letters, digits and dashes: a command and no value.
+priv fn is_typed(word: str) -> bool {
+    if word.is_empty() || word.starts_with("-") { return false }
+    for b in std.bytes.of_str(word) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false } }
+    word.byte(0) >= 'a'
+}
+
+/// `a b | c D | e` at the end of a usage line, outside brackets.
+priv fn usage_ways(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let way = ""
+    for word in line.split(" ") {
+        if word == "|" && depth == 0 {
+            out.push(way.clone())
+            way = ""
+            continue
+        }
+        for b in std.bytes.of_str(word) { if b == '[' { depth += 1 } else if b == ']' && depth > 0 { depth -= 1 } }
+        if !way.is_empty() { way.push(" ") }
+        way.push(word)
+    }
+    out.push(way)
+    out
+}
+
+priv struct UsageRow { words: Vec<Option<Vec<str>>>, options: Vec<str> }
+
+/// Every way to write every command of the help.
+priv fn usage_rows(help: str) -> Vec<UsageRow> {
+    let out: Vec<UsageRow> = []
+    let groups: Vec<(str, Vec<str>)> = []
+    for raw in help.split("\n") {
+        let text = raw.trim()
+        if !text.starts_with("freemix-cli ") { continue }
+        let line = text[12..text.len()].clone()
+        let head = line.split(" ")[0].clone()
+        let ways = usage_ways(line)
+        let (first, options) = usage_words(ways[0])
+        // Such as `playlist-VERB`: its verbs are those of `remote ADDRESS playlist`.
+        if head.ends_with("-VERB") { groups.push((head[0..head.len() - 5].clone(), options.clone())); continue }
+        if first.is_empty() || first[0].is_none() { continue }
+        // The other ways begin where the last word of the first way stands.
+        let at: u64 = 0
+        for i in 0..first.len() { if first[i].is_some() { at = i } }
+        for i in 1..ways.len() {
+            let (words, more) = usage_words(ways[i])
+            let whole = first[0..at].to_vec()
+            for word in words { whole.push(word.clone()) }
+            out.push(UsageRow { words: whole, options: more })
+        }
+        out.push(UsageRow { words: first, options })
+    }
+    for group in groups {
+        let name = if group.0 == "secondary-mix" { "mix" } else { group.0.clone() }
+        let verbs: Vec<str> = []
+        for row in out {
+            if row.words.len() < 4 || !usage_has(row.words[0], "remote") || !usage_has(row.words[2], name) { continue }
+            if row.words[3] is .Some(choices) { for verb in choices { if !verbs.contains(verb) && verb != "mix" { verbs.push(verb.clone()) } } }
+        }
+        let full: Vec<str> = []
+        for verb in verbs { if verb != "list" { full.push("${group.0}-${verb}") } }
+        if !full.is_empty() { let words: Vec<Option<Vec<str>>> = []; words.push(.Some(full)); words.push(.None); out.push(UsageRow { words, options: group.1.clone() }) }
+    }
+    out
+}
+
+priv fn usage_has(word: Option<Vec<str>>, name: str) -> bool { if word is .Some(choices) { choices.contains(name) } else { false } }
+
+/// What can stand next. `typed` ends with the word under the cursor, which may
+/// be empty. Nothing where a file or a value belongs, so that the shell offers files.
+priv fn complete_words(help: str, typed: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if typed.len == 0 { return out }
+    let start = typed[typed.len - 1].clone()
+    let before: Vec<str> = []
+    for word in typed[0..typed.len - 1] { if !word.starts_with("-") { before.push(word.clone()) } }
+    for row in usage_rows(help) {
+        let fits = true
+        for i in 0..before.len() {
+            // More values may follow the words of a line.
+            if i < row.words.len() && row.words[i].is_some() && !usage_has(row.words[i], before[i]) { fits = false }
+        }
+        if !fits { continue }
+        if start.starts_with("-") {
+            // An option needs its command first.
+            if before.is_empty() { continue }
+            for name in row.options { if name.starts_with(start) && !out.contains(name) { out.push(name.clone()) } }
+        } else if before.len() < row.words.len() {
+            if row.words[before.len()] is .Some(choices) { for name in choices { if name.starts_with(start) && !out.contains(name) { out.push(name.clone()) } } }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv const BASH_SCRIPT: str = r#"# bash completion for freemix-cli. Printed by `freemix-cli completions bash`.
+_freemix_cli() {
+    # Bash itself parts words at a colon, as in 127.0.0.1:8871.
+    local line=${COMP_LINE:0:COMP_POINT} words
+    read -ra words <<<"$line"
+    [[ $line == *[[:space:]] ]] && words+=("")
+    local IFS=$'\n'
+    COMPREPLY=($(freemix-cli complete "${words[@]:1}" 2>/dev/null))
+}
+complete -o default -o bashdefault -F _freemix_cli freemix-cli
+"#
+
+priv const ZSH_SCRIPT: str = r#"#compdef freemix-cli
+# zsh completion for freemix-cli. Printed by `freemix-cli completions zsh`.
+_freemix_cli() {
+    local -a found
+    found=("${(@f)$(freemix-cli complete "${(@)words[2,CURRENT]}" 2>/dev/null)}")
+    if [[ -n "${found[1]}" ]]; then compadd -- "${found[@]}"; else _files; fi
+}
+if [[ "$funcstack[1]" == _freemix_cli ]]; then _freemix_cli "$@"; else compdef _freemix_cli freemix-cli; fi
+"#
+
+priv const FISH_SCRIPT: str = r#"# fish completion for freemix-cli. Printed by `freemix-cli completions fish`.
+function __freemix_cli
+    set -l words (commandline -opc) (commandline -ct)
+    freemix-cli complete $words[2..-1] 2>/dev/null
+end
+complete -c freemix-cli -a '(__freemix_cli)'
+"#
+
+/// Text for roff: no line of it is taken for a request, and dashes stay dashes.
+priv fn roff_line(line: str) -> str {
+    let out = line.replace("\\", "\\e").replace("-", "\\-")
+    if out.starts_with(".") || out.starts_with("'") { "\\&${out}" } else { out }
+}
+
+/// A manual page from a help text: a line at the margin that ends in a colon
+/// begins a section, and the rest is shown as it stands.
+priv fn manual_page(name: str, help: str) -> str {
+    let out = ".TH ${std.text.ascii_upper_str(name).replace("-", "\\-")} 1 \"\" \"FreeMix ${freemix.install.RELEASE}\"\n.nh\n"
+    let open = false
+    let title = ""
+    for line in help.split("\n") {
+        if line.is_empty() { if open { out.push("\n") }; continue }
+        if !line.starts_with(" ") && line.ends_with(":") {
+            if open { out.push(".fi\n") }
+            let head = line[0..line.len() - 1].clone()
+            out.push(".SH \"${roff_line(head.replace("\"", ""))}\"\n.nf\n")
+            open = true
+            continue
+        }
+        if title.is_empty() && !open {
+            title = line.clone()
+            out.push(".SH NAME\n${roff_line(name)} \\- ${roff_line(line)}\n")
+            continue
+        }
+        if !open {
+            out.push(".PP\n${roff_line(line)}\n")
+            continue
+        }
+        out.push("${roff_line(line)}\n")
+    }
+    if open { out.push(".fi\n") }
+    out
+}
+
+priv fn is_install_word(args: [str]) -> bool { args.len > 0 && (args[0] == "completions" || args[0] == "complete" || args[0] == "manual") }
+
+/// `help` is the help in the chosen language.
+priv fn run_install_word(args: [str], help: str) -> CliOutcome needs { std.sys.Process } {
+    if args[0] == "complete" {
+        let out = ""
+        for word in complete_words(help_text(), args[1..]) { out.push("${word}\n") }
+        return CliOutcome.success(out)
+    }
+    if args[0] == "completions" && args.len == 2 {
+        match args[1] {
+            "bash" => return CliOutcome.success(BASH_SCRIPT)
+            "zsh" => return CliOutcome.success(ZSH_SCRIPT)
+            "fish" => return CliOutcome.success(FISH_SCRIPT)
+            _ => ()
+        }
+    }
+    if args[0] == "manual" && args.len == 1 { return CliOutcome.success(manual_page("freemix-cli", help)) }
+    if args[0] == "manual" && args.len == 2 && args[1] == "freemixd" {
+        let path = freemix.install.program_path(freemix.install.own_dir(), "freemixd")
+        if doctor_run(path, ["help"]) is .Some(text) { return CliOutcome.success(manual_page("freemixd", text)) }
+        return CliOutcome { exit_code: 1, stdout: "", stderr: "error: freemixd does not run" }
+    }
+    CliOutcome { exit_code: 2, stdout: "", stderr: "error: use freemix-cli ${if args[0] == "manual" { MANUAL_USAGE } else { INSTALL_USAGE }}\nrun `freemix-cli help` for usage" }
+}

@@ -2390,4 +2390,6 @@ pub enum WireInputSource {
     PreviewFeed
     /// A scene of the same show. Only a new input can have it.
     Scene { scene: WireSceneId }
+    /// A source that this station admitted, by its number.
+    Admitted { admission: u64 }
 }

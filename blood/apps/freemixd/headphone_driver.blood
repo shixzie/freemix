@@ -66,6 +66,31 @@ priv fn sync_headphones(mut live: MediaState, project: freemix.model.Project, ra
     live.headphone_output = .Some(move out)
 }
 
+/// What the operator chose while the show runs, over the launch and the
+/// project. Call it after `sync_headphones`.
+priv fn follow_monitor(mut live: MediaState, show: freemix.engine.ShowState) {
+    if live.listeners.is_empty() { return }
+    let want = show.monitor
+    let c = live.listeners[0].controls()
+    if want.source is .Some(source) {
+        c.source = match source {
+            .Program => .Program, .Master => .Master, .Aux { bus } => .Aux { bus: bus.to_u64() }, .Mix { number } => .Mix { number },
+            .Output { output } => .Output { output },
+        }
+    }
+    c.tap = if want.after_fader { .Afl } else { .Pfl }
+    if want.gain_millidb is .Some(gain) { c.gain_millidb = gain }
+    if want.dimmed is .Some(on) { c.dimmed = on }
+    if want.muted is .Some(on) { c.muted = on }
+    let _ = try live.listeners[0].set(c)
+    let cues = freemix.engine.monitor_cues(show)
+    for row in show.inputs {
+        let cued = cues.any { q => q.input == row.id }
+        if cued == live.listeners[0].is_cued(row.id) { continue }
+        if cued { let _ = try live.listeners[0].cue(show, row.id) } else { live.listeners[0].uncue(row.id) }
+    }
+}
+
 priv fn deliver_headphones(mut live: MediaState) {
     if !live.headphone_allowed || live.listeners.is_empty() { return }
     if live.headphone_output.take() is .Some(out) {
@@ -86,6 +111,15 @@ priv fn close_headphones(mut live: MediaState) -> bool needs { freemix.process.P
     live.listeners.clear()
     if live.headphone_output.take() is .Some(out) { return stop_headphones(mut out) }
     true
+}
+
+/// For native clients with the audio permission, who alone get the page.
+priv fn tell_headphones(live: MediaState, mut page: freemix.protocol.AudioRoutesMessage) {
+    let .Some(status) = headphone_status(live) else { return }
+    let .Some(desk) = page.monitor.take() else { return }
+    desk.device = .Some(status.state.clone())
+    desk.fault = status.fault.clone()
+    page.monitor = .Some(move desk)
 }
 
 priv fn headphone_status(live: MediaState) -> Option<HeadphoneOutputStatus> {

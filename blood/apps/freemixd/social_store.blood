@@ -39,7 +39,7 @@ priv fn social_store_key(name: str) -> Option<str> {
 
 /// Written pixels come back the same, so the key proves the file. It is
 /// decoded like a stranger's bytes: a project can come from anywhere.
-priv fn social_store_picture(folder: str, key: str) -> Option<freemix.social.Picture> needs { std.sys.Fs } {
+priv fn social_store_picture(folder: str, key: str) -> Option<freemix.social.Picture> needs { std.sys.Fs, Vetting } {
     let path = freemix.persistence.join_path(folder, "${key}.png")
     let .Ok(.Some(bytes)) = try freemix.persistence.read_private(path, SOCIAL_STORE_FILE_BYTES) else { return .None }
     let .Ok(picture) = try social_decode(bytes.view_of()) else { return .None }
@@ -49,7 +49,7 @@ priv fn social_store_picture(folder: str, key: str) -> Option<freemix.social.Pic
 
 /// The last run's desk, or `None` if there is none. `Err` if there is one
 /// that cannot be read; it is then set aside and not written over.
-priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Option<SocialKept> needs { std.sys.Fs } fails { SocialStoreError } {
+priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Option<SocialKept> needs { std.sys.Fs, Vetting } fails { SocialStoreError } {
     let folder = social_store_folder(root)
     let path = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
     let found: Option<Vec<u8>> = freemix.persistence.read_private(path, SOCIAL_STORE_DESK_BYTES) catch { _ => fail social_store_aside(folder) }
@@ -140,7 +140,7 @@ priv fn social_store_lane(root: str, had: Vec<str>) needs { SocialDesk, std.sys.
 }
 
 /// Hands the last run to the desk, before `open`. Answers the keys on disk.
-priv fn resume_social(root: str, launch: SocialLaunch) -> Vec<str> needs { SocialDesk, std.sys.Fs, std.sys.Stdio } {
+priv fn resume_social(root: str, launch: SocialLaunch) -> Vec<str> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } {
     let keys: Vec<str> = []
     match (try load_social_store(root, launch.desk)) {
         .Ok(.None) => {}

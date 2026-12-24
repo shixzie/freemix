@@ -1,0 +1,317 @@
+namespace freemix_studio_main
+
+// The Intercom & Output Patch page and its session over the scripted in-memory
+// transport. There is no daemon, sound or window here.
+
+priv struct IrtRig { link: IrLink, page: IrMount = IrMount {}, now: u64 = 1_000, revision: u64 = 5, locked: bool = false,
+    channels: Vec<freemix.protocol.IntercomChannel> = [], talkers: Vec<freemix.protocol.IntercomTalker> = [], patch: Option<freemix.protocol.AudioPatch> = .None }
+
+priv fn irt_channel(number: u8, name: str) -> freemix.protocol.IntercomChannel {
+    freemix.protocol.IntercomChannel { number, name: name.clone(), feed: .Master, feed_gain_millidb: -6_500, talk_gain_millidb: 0, dim: true,
+        members: [freemix.protocol.IntercomMember { input: freemix.protocol.WireInputId { value: 4 }, muted: false }], listener: .None, output: .None, page: false }
+}
+
+priv fn irt_pass(mut r: IrtRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 100
+    ir_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        ir_mount_take(mut r.page, ir_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+}
+
+// Answers reads like the daemon. Returns the commands.
+priv fn irt_serve(mut r: IrtRig) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..12 {
+        irt_pass(mut r)?
+        for message in td_sent()? {
+            if message is .Command(command) { out.push(command.clone()) }
+            let .AudioRoutesRequest(ask) = message else { continue }
+            td_inject(.AudioRoutes(freemix.protocol.AudioRoutesMessage { request_id: ask.request_id.clone(), server: td_server(), revision: r.revision, locked: r.locked,
+                channels: r.channels.clone(), talkers: r.talkers.clone(), patch: r.patch.clone(),
+                microphones: [freemix.protocol.IntercomMicrophone { input: freemix.protocol.WireInputId { value: 2 }, generation: 7 }] }))?
+        }
+    }
+    out
+}
+
+priv fn irt_open(role: freemix.protocol.Role, channels: Vec<freemix.protocol.IntercomChannel>) -> IrtRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = IrtRig { link: new_ir_link("run1"), channels: channels.clone() }
+    r.link.scrub = false
+    r.page.state.inputs = [(2u64, "Director"), (4u64, "Ana"), (5u64, "Bo")].to_vec()
+    ir_link_job(mut r.link, .Show { visible: true }, r.now)
+    irt_pass(mut r)?
+    td_hello(role)?
+    let _ = irt_serve(mut r)?
+    move r
+}
+
+priv fn irt_press(mut r: IrtRig, tag: i64) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(order) = ir_press(mut r.page.state, r.page.data, tag) else { return false }
+    ir_link_job(mut r.link, .Send { epoch, order: move order }, r.now)
+    true
+}
+
+priv fn irt_accept(command: freemix.protocol.CommandMessage) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Accepted { id: command.id.clone(), revision: 9, scheduled_frame: .None })?
+}
+
+priv fn irt_reject(command: freemix.protocol.CommandMessage, code: str, issue: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Rejected { id: command.id.clone(), code: code.clone(), message: "x", fields: if issue.is_empty() { [] } else { [freemix.protocol.FieldIssue { field: "channel", code: issue.clone(), message: "x" }] },
+        current_revision: 9, retryable: false, reason: .None })?
+}
+
+test "intercom: page: gains are read and written alike" {
+    for (text, gain) in [("0", 0i32), ("-6", -6_000), ("-6.5", -6_500), ("+3,25", 3_250), (" 12 ", 12_000), ("-0.125", -125), ("-96", -96_000)] { assert ir_gain(text) == .Some(gain) && ir_gain(ir_gain_text(gain)) == .Some(gain) }
+    for text in ["", "-", ".", "12.001", "-96.1", "1.2345", "a", "1.2.3", "99999999999999999999"] { assert ir_gain(text).is_none() }
+    assert ir_gain_text(-6_500) == "-6.5" && ir_gain_text(0) == "0" && ir_gain_text(-125) == "-0.125"
+}
+
+test "intercom: page: keys go out at once without a revision, also under the padlock" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = irt_open(.Operator, [irt_channel(1, "Cameras")])?
+        std.test.assert_eq("quiet", ir_talk_line(r.page.state, r.page.data).es, "Nadie habla")
+        std.test.assert_eq("heard", ir_hear_line(r.page.state, r.page.data).en, "Heard by: 4 Ana")
+        assert !irt_press(mut r, IR_TALK) && r.page.state.note.en.contains("Choose who talks")
+        r.locked = true
+        let _ = irt_serve(mut r)?
+        r.page.state.talker = 2
+        assert irt_press(mut r, IR_TALK) && !irt_press(mut r, IR_LATCH)
+        let sent = irt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].expected_revision.is_none()
+        let input = freemix.protocol.WireInputId { value: 2 }
+        assert sent[0].payload == .AudioRoute { operation: .Key { channel: 1, input, generation: 7, down: true, hold_ms: .Some(4_000) } }
+        irt_accept(sent[0])?
+        r.talkers = [freemix.protocol.IntercomTalker { channel: 1, input, held: true }]
+        assert irt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("4 seconds")
+        assert ir_talk_line(r.page.state, r.page.data).en == "TALKING: 2 Director (for a moment)"
+        // An edit is refused before it is sent, and says why.
+        r.page.state.form.name = "Crew"
+        for tag in [IR_SAVE, IR_REMOVE, IR_HEAR, IR_WIDTH, IR_CLEAR, IR_ROUTE] { assert ir_off(r.page.state, r.page.data, tag).es == "El candado del proyecto está cerrado." }
+        assert irt_press(mut r, IR_END)
+        let end = irt_serve(mut r)?
+        assert end.len() == 1 && end[0].payload == .AudioRoute { operation: .Key { channel: 1, input, generation: 7, down: false, hold_ms: .None } }
+        irt_reject(end[0], "conflict", "input_changed")?
+        assert irt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("closed or replaced")
+    }
+}
+
+test "intercom: page: a channel is saved with the revision it was checked at and keeps its hearers" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = irt_open(.Admin, [irt_channel(1, "Cameras")])?
+        assert r.page.state.form.name == "Cameras" && r.page.state.form.feed == 1 && r.page.state.form.feed_gain == "-6.5"
+        assert !irt_press(mut r, IR_SAVE) && r.page.state.note.en == "Nothing here is unsaved."
+        r.page.state.form = IrForm { name: " Crew ", feed: 4, feed_gain: "-3", talk_gain: "2", dim: false, page: true, output: 6, listener: 5 }
+        assert irt_press(mut r, IR_SAVE)
+        let first = irt_serve(mut r)?
+        assert first.len() == 1 && first[0].expected_revision == .Some(5)
+        let made = freemix.protocol.IntercomChannel { number: 1, name: "Crew", feed: .Aux { number: 3 }, feed_gain_millidb: -3_000, talk_gain_millidb: 2_000, dim: false,
+            members: irt_channel(1, "x").members, listener: .Some(freemix.protocol.WireInputId { value: 5 }), output: .Some(freemix.protocol.WireOutputId { value: 6 }), page: true }
+        assert first[0].payload == .AudioRoute { operation: .PutChannel { channel: made.clone() } }
+        // A cut came first: it is checked and sent again.
+        r.revision = 6
+        irt_reject(first[0], "revision_conflict", "")?
+        let second = irt_serve(mut r)?
+        assert second.len() == 1 && second[0].expected_revision == .Some(6) && second[0].id != first[0].id
+        irt_accept(second[0])?
+        r.channels = [made]
+        assert irt_serve(mut r)?.is_empty() && r.page.state.note.es.contains("Deshacer") && r.page.state.form == r.page.state.base && r.page.state.form.name == "Crew"
+        // The hearers change at once, whatever is typed.
+        r.page.state.form.name = "Half typed"
+        r.page.state.hearer = 4
+        assert irt_press(mut r, IR_MUTE)
+        let mute = irt_serve(mut r)?
+        assert mute.len() == 1 && mute[0].payload is .AudioRoute { operation: .PutChannel { channel } } && channel.name == "Crew" && channel.members.len() == 1 && channel.members[0].muted
+        irt_accept(mute[0])?
+        r.channels[0].members[0].muted = true
+        let _ = irt_serve(mut r)?
+        assert r.page.state.form.name == "Half typed" && ir_hear_line(r.page.state, r.page.data).es == "Lo oyen: 4 Ana (silenciado)"
+    }
+}
+
+test "intercom: page: somebody else's edit is never written over" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = irt_open(.Admin, [irt_channel(1, "Cameras")])?
+        r.page.state.form.name = "Mine"
+        assert irt_press(mut r, IR_SAVE)
+        r.channels = [irt_channel(1, "Theirs")]
+        assert irt_serve(mut r)?.is_empty() && r.page.state.note.en == "Somebody changed it first. Check it and press again."
+        assert r.page.state.form.name == "Mine" && !irt_press(mut r, IR_SAVE) && r.page.state.note.en.contains("Revert")
+        assert !irt_press(mut r, IR_REVERT) && r.page.state.form.name == "Theirs"
+        // Without anything typed the page just follows.
+        r.channels = [irt_channel(1, "Later")]
+        let _ = irt_serve(mut r)?
+        assert r.page.state.form.name == "Later"
+        // With the command out, a broken connection leaves its end unknown, and it is not sent again.
+        assert irt_press(mut r, IR_REMOVE) && irt_serve(mut r)?.len() == 1
+        freemix.client.ClientTransport.reset()
+        irt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.note.en.contains("may have been done") && r.page.state.out.is_none()
+    }
+}
+
+test "audio patch: page: the device's channels, a route, its gain and its end are one command each" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = irt_open(.Audio, [])?
+        assert ir_patch_line(r.page.data).en.contains("silent") && !irt_press(mut r, IR_ROUTE)
+        r.page.state.width = 8
+        let patch = freemix.protocol.AudioPatch { channels: 8, routes: [] }
+        for step in 0..4u64 {
+            let tag = IR_WIDTH
+            if step == 1 {
+                r.page.state.bus = 2
+                r.page.state.side = .Right
+                r.page.state.to = 6
+                tag = IR_ROUTE
+                patch.routes = [freemix.protocol.AudioPatchRoute { bus: 2, side: .Right, channel: 6, gain_millidb: 0 }]
+            }
+            if step == 2 {
+                r.page.state.gain = "-4.5"
+                tag = IR_ROUTE
+                patch.routes[0].gain_millidb = -4_500
+            }
+            if step == 3 {
+                tag = IR_UNROUTE
+                patch.routes = []
+            }
+            assert irt_press(mut r, tag)
+            let sent = irt_serve(mut r)?
+            assert sent.len() == 1 && sent[0].expected_revision == .Some(5) && sent[0].payload == .AudioRoute { operation: .SetPatch { patch: .Some(patch.clone()) } }
+            irt_accept(sent[0])?
+            r.patch = .Some(patch.clone())
+            let _ = irt_serve(mut r)?
+            if step == 2 {
+                assert ir_route_lines(r.page.data)[0].en == "Aux 2 Right to 7 (-4.5 dB)" && !irt_press(mut r, IR_ROUTE)
+                r.page.state.width = 4
+                assert !irt_press(mut r, IR_WIDTH) && r.page.state.note.es.contains("por encima del canal 4")
+            }
+        }
+        assert irt_press(mut r, IR_CLEAR)
+        let gone = irt_serve(mut r)?
+        assert gone.len() == 1 && gone[0].payload == .AudioRoute { operation: .SetPatch { patch: .None } }
+    }
+}
+
+test "audio patch: page: many routes say how many are not shown" {
+    let p = freemix.protocol.AudioPatch { channels: 16, routes: [] }
+    for i in 0..20u32 { p.routes.push(freemix.protocol.AudioPatchRoute { bus: (i / 16).to_u8(), side: .Left, channel: i % 16, gain_millidb: 0 }) }
+    let d = IrData { patch: .Some(p) }
+    let lines = ir_route_lines(d)
+    assert lines.len() == IR_ROUTE_LINES
+    let hidden = 20 - 3 * (IR_ROUTE_LINES - 1)
+    assert lines[lines.len() - 1].en == "and ${hidden} more" && lines[lines.len() - 1].es == "y ${hidden} más"
+    // Never more lines than the pane has, whatever the number of routes, and none is lost silently.
+    for n in 0..=freemix.protocol.MAX_AUDIO_ROUTE_PATCHES {
+        let some = freemix.protocol.AudioPatch { channels: 16, routes: [] }
+        for i in 0..n.to_u32() { some.routes.push(freemix.protocol.AudioPatchRoute { bus: (i / 16).to_u8(), side: .Left, channel: i % 16, gain_millidb: 0 }) }
+        let few = ir_route_lines(IrData { patch: .Some(some) })
+        assert few.len() <= IR_ROUTE_LINES && few.any({ line => line.en.ends_with(" more") }) == (n > 3 * IR_ROUTE_LINES)
+    }
+}
+
+test "intercom: page: a key without the audio right reads nothing" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let v = irt_open(.Viewer, [])?
+        assert ir_line(v.page.state, v.page.data).es.contains("Requiere una clave de audio") && !irt_press(mut v, IR_TALK) && !irt_press(mut v, IR_SAVE)
+    }
+}
+
+test "intercom: page: a tag, title, help and reason for every control" {
+    let actions = guide_actions()
+    for row in INTERCOM_PAGE_IDS {
+        assert native_tag_page(row.1) == .Some(.Intercom)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != IR_REFRESH { mpt_known(row.0, guide_intercom_reason(IrMount {}, ProducerDesk {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in intercom_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert t_options(["--project", "a.freemix", "--intercom"].to_vec())?.page == .Intercom
+    // A thing that went stays chosen instead of the first row.
+    assert ir_id_rows([(1u64, "a")].to_vec(), 9, "None") == [(0u64, "None"), (1u64, "1   a"), (9u64, "9   ?")]
+}
+
+priv fn irt_own() -> (IrState, IrData, ProducerDesk) {
+    let v = ProducerDesk { mic_key: "coreaudio:mic" }
+    producer_take(mut v.port, ProducerFrame { online: true, epoch: 1, access: .Granted, devices: pat_devices() })
+    producer_attend(mut v.port, true, true, 1_000)
+    let d = IrData { online: true, epoch: 1, role: .Some(.Operator), current: true, channels: [irt_channel(1, "Cameras"), irt_channel(2, "Sound")] }
+    (IrState { epoch: 1 }, d, v)
+}
+
+test "intercom: page: the talk key talks while it is held and the button until it is pressed again" {
+    let (s, d, v) = irt_own()
+    let o = IrOwn {}
+    // The key explains itself while the microphone is off.
+    assert ir_own_key(mut o, s, d, mut v, .Down) && v.port.wish.channels.is_empty() && !v.port.note.is_empty()
+    ir_own_press(mut o, s, d, mut v, IR_MIC)
+    assert v.port.wish.mic is .Some(pick) && pick.key == "coreaudio:mic"
+    let on = v.port.frame.clone()
+    on.mic = .On
+    on.level = 4
+    producer_take(mut v.port, on)
+    assert ir_own_line(d, v).en.contains("■■■■□□□□□□") && ir_own_line(d, v).en.contains("nobody hears you")
+    assert ir_own_key(mut o, s, d, mut v, .Down) && v.port.wish.channels == [1u8]
+    // Another channel is chosen with the key down: it still ends where it began.
+    s.channel = 2
+    assert ir_own_key(mut o, s, d, mut v, .Up) && v.port.wish.channels.is_empty() && !ir_own_key(mut o, s, d, mut v, .Up)
+    // The button latches, and the key does not end the latch.
+    ir_own_looked(mut o, s, v)
+    ir_own_press(mut o, s, d, mut v, IR_OWN)
+    ir_own_looked(mut o, s, v)
+    assert v.port.wish.channels == [2u8] && ir_own_title(s, v, IR_OWN).en == "Stop talking" && ir_own_line(d, v).en.contains("Sound")
+    let _ = ir_own_key(mut o, s, d, mut v, .Down)
+    let _ = ir_own_key(mut o, s, d, mut v, .Up)
+    assert v.port.wish.channels == [2u8]
+    ir_own_press(mut o, s, d, mut v, IR_OWN)
+    assert v.port.wish.channels.is_empty()
+    // It went up by itself after it was painted: the old "Stop talking" does not start again.
+    ir_own_press(mut o, s, d, mut v, IR_OWN)
+    assert v.port.wish.channels.is_empty()
+}
+
+test "intercom: page: a channel that is gone or not saved is not talked on, and the reasons say so" {
+    let (s, d, v) = irt_own()
+    let o = IrOwn {}
+    assert ir_own_off(s, d, v, IR_MIC).en.is_empty() && ir_own_off(s, d, v, IR_OWN).en.contains("microphone")
+    ir_own_press(mut o, s, d, mut v, IR_MIC)
+    let on = v.port.frame.clone()
+    on.mic = .On
+    producer_take(mut v.port, on)
+    s.channel = 5
+    assert ir_own_off(s, d, v, IR_OWN).es == "Guarda antes este canal."
+    s.channel = 1
+    let _ = ir_own_key(mut o, s, d, mut v, .Down)
+    d.channels = [irt_channel(2, "Sound")]
+    d.current = false
+    ir_own_follow(mut o, d, mut v)
+    assert v.port.wish.channels == [1u8]
+    d.current = true
+    ir_own_follow(mut o, d, mut v)
+    assert v.port.wish.channels.is_empty() && o.held.is_none()
+    // macOS asks only after a press that says so.
+    v.port.wish.mic = .None
+    v.port.frame.access = .NotAsked
+    assert ir_own_title(s, v, IR_MIC).en == "Allow my mic" && ir_own_off(s, d, v, IR_MIC).en.is_empty()
+    ir_own_looked(mut o, s, v)
+    ir_own_press(mut o, s, d, mut v, IR_MIC)
+    assert v.port.wish.mic.is_none() && v.port.jobs == [ProducerJob.AllowMic]
+}
+
+test "intercom: page: only a plain T is the talk key, and Command lets go of it" {
+    assert ir_own_reading(EVENT_KEY, IR_OWN_KEY, 0, false, false) == .Down && ir_own_reading(EVENT_KEY_UP, IR_OWN_KEY, 0, false, true) == .Up
+    // Shift and Caps Lock change nothing.
+    assert ir_own_reading(EVENT_KEY, IR_OWN_KEY, 0x3_0000, false, false) == .Down
+    assert ir_own_reading(EVENT_KEY, IR_OWN_KEY, 0, true, false) == .Other && ir_own_reading(EVENT_KEY, IR_OWN_KEY, 0, false, true) == .Other
+    assert ir_own_reading(EVENT_KEY, 18, 0, false, false) == .Other
+    for flags in [0x4_0000u64, 0x8_0000, 0x10_0000] {
+        assert ir_own_reading(EVENT_KEY_FLAGS, 55, flags, false, false) == .Up && ir_own_reading(EVENT_KEY, IR_OWN_KEY, flags, false, false) == .Up
+    }
+}

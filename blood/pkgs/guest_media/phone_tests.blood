@@ -1,0 +1,30 @@
+namespace freemix.guest_media
+
+priv fn pt_level(samples: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for v in samples { sum += v * v }
+    std.f32.sqrt(2.0 * sum / samples.len.to_f32())
+}
+
+test "sip: speech passes both ways through the telephone's band and nothing above it folds back" {
+    for (hz, low, high) in [(400.0f32, 0.95f32, 1.05f32), (3_000.0, 0.8, 1.05), (6_000.0, 0.0, 0.02), (9_000.0, 0.0, 0.01)] {
+        let stereo: Vec<f32> = []
+        for i in 0..9_600 {
+            let v = std.f32.sin(2.0 * std.f32.PI * hz * i.to_f32() / 48_000.0)
+            stereo.push(v)
+            stereo.push(v)
+        }
+        let f = PhoneFilter.new()
+        let phone = f.down(stereo[..7_000])
+        for v in f.down(stereo[7_000..]) { phone.push(v) }
+        assert phone.len() == 1_600
+        let level = pt_level(phone[200..])
+        assert level >= low && level <= high
+        if hz > 3_400.0 { continue }
+        let g = PhoneFilter.new()
+        let back = g.up(phone_decode(.Pcma, phone_encode(.Pcma, phone.view_of()).view_of()).view_of())
+        assert back.len() == 9_600
+        let again = pt_level(back[1_500..])
+        assert again >= low * 0.9 && again <= high * 1.05
+    }
+}

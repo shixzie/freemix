@@ -301,7 +301,7 @@ test "timed images: caches share one budget and an input that cannot fit is refu
 }
 
 test "timed images: the worker drains jobs and stops when the queue closes" {
-    provide { std.sys.MemFs, TimedImageQueue.Live, std.tasks.PoolTasks } {
+    provide { Vetting.Off, std.sys.MemFs, TimedImageQueue.Live, std.tasks.PoolTasks } {
         put_timed("f_1.png", 10, 0)?
         let p = timed_project([timed_sequence(.Loop)])?
         let show = freemix.engine.from_project(p)?
@@ -320,7 +320,7 @@ test "timed images: the worker drains jobs and stops when the queue closes" {
         assert joined.is_ok() && loaded
         assert !TimedImageQueue.room() && TimedImageQueue.next().is_none()
     }
-    provide { TimedImageQueue.Off, std.sys.MemFs } {
+    provide { Vetting.Off, TimedImageQueue.Off, std.sys.MemFs } {
         let p = timed_project([timed_sequence(.Loop)])?
         let show = freemix.engine.from_project(p)?
         let timed = mount_timed(show, p, 1)?

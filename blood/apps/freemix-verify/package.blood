@@ -3,6 +3,7 @@ Package {
     src: "."
     entry: "freemix_verify.main"
     deps: [
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.catalog" }
         Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
         Dep { name: "toml", source: .Blood }

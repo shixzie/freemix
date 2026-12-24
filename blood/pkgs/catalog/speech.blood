@@ -34,6 +34,19 @@ priv fn speech_start(text: str) -> str {
     std.enc.hex_str_in(std.bytes.of_str(text).view_of()[0..2], .Lower)
 }
 
+/// The speech of a table in the program, `(English, translation)` with `{name}` for values.
+/// A pair whose values differ is left out.
+pub fn catalog_pairs_speech(tag: str, surface: str, rows: [(str, str)]) -> CatalogSpeech {
+    let messages: Vec<CatalogMessage> = []
+    for row in rows { messages.push(CatalogMessage { surface: surface.clone(), en: row.0.clone(), es: row.1.clone() }) }
+    let entries = catalog_entries(messages.view_of())
+    let (loaded, _) = catalog_from_po("built in", "es", write_po(catalog_file(entries.view_of(), "es")))
+    let .Some(c) = loaded else { return catalog_numbers(tag) }
+    let out = catalog_speech(c, surface)
+    out.tag = tag.clone()
+    out
+}
+
 /// The texts of one surface of a loaded file, ready to be asked for often.
 pub fn catalog_speech(c: Catalog, surface: str) -> CatalogSpeech {
     let out = CatalogSpeech { tag: c.tag.clone(), rtl: c.rtl, display: display_locale(c.tag) }
@@ -136,7 +149,7 @@ priv fn CatalogSpeech.ruled(mut s: CatalogSpeech, text: str, depth: u64) -> Opti
         if weight < 2 || (best is .Some(b) && weight < s.rules[b].weight) { continue }
         let .Some(values) = catalog_match(s.rules[i].source.view_of(), text) else { continue }
         // What counts is a number, never "3 plugins, on 1".
-        if !s.rules[i].forms.is_empty() && !values.is_empty() && !speech_number(values[0].1) { continue }
+        if !s.rules[i].forms.is_empty() && !values.is_empty() && !speech_number(values[catalog_count_at(values.view_of())].1) { continue }
         if best is .Some(b) && weight == s.rules[b].weight {
             // Two messages with the same words that say the same are no doubt.
             if catalog_fill(s.rules[b].text.view_of(), found.view_of(), false) != catalog_fill(s.rules[i].text.view_of(), values.view_of(), false) { tie = true }

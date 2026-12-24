@@ -5,7 +5,7 @@ namespace freemix.capture_node
 // options: camera selectors, input format/fps, audio device mapping, protocol,
 // broker listen/connect address, and deterministic simulation flags).
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = freemix.install.RELEASE
 pub const DEFAULT_MAX_PUBLICATIONS: u64 = 32
 pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 250
 pub const DEFAULT_MAX_BACKOFF_MS: u64 = 10_000
@@ -289,7 +289,7 @@ simulation and prints a summary without opening hardware or sockets."
 }
 
 pub fn version_text() -> str {
-    "freemix-capture-node ${VERSION}"
+    freemix.install.version_answer("freemix-capture-node", [("relay", "${RELAY_PROTOCOL}")]).trim()
 }
 
 pub fn parse_args(args: Vec<str>) -> Command fails { ArgsError } {

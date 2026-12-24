@@ -99,9 +99,20 @@ priv fn full_url(url: str, access: Option<Access>) -> str {
     out
 }
 
+/// Whether an address that is not named like a playlist may turn out to be one. The first run refuses
+/// it by its format, before anything it lists is fetched.
+priv fn may_be_playlist(spec: SourceSpec) -> bool { spec.input is .Url(url) && url.starts_with("http") && !is_playlist(url) }
+
+/// Whether a login would go to connections FFmpeg does not check, now that `url` is known to be a playlist.
+priv fn leaks_login(spec: SourceSpec) -> bool {
+    let .Url(url) = spec.input else { return false }
+    let .Some(a) = spec.access else { return false }
+    url.starts_with("https://") && !a.allow_unchecked && (a.user.is_some() || a.bearer.is_some() || a.query.is_some())
+}
+
 /// Options of FFmpeg's demuxer and protocol for this URL, by name and plain value.
-priv fn url_options(url: str, spec: SourceSpec, allowed: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = [("protocol_whitelist".clone(), allowed.clone()), ("format_whitelist".clone(), URL_FORMATS.clone())]
+priv fn url_options(url: str, spec: SourceSpec, allowed: str, playlist: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("protocol_whitelist".clone(), allowed.clone()), ("format_whitelist".clone(), if playlist { "hls,${URL_FORMATS}" } else { URL_FORMATS.clone() })]
     let secure = url.starts_with("https://") || url.starts_with("rtmps://") || url.starts_with("rtsps://")
     // Newer FFmpegs know it for rtsps too.
     if secure { out.push(("tls_verify".clone(), "1".clone())) }
@@ -153,20 +164,23 @@ priv fn graph_word(value: str, levels: u64) -> str {
 /// it goes nowhere else. None for other inputs.
 ///
 /// A playlist of several qualities needs the `movie` filter: it opens the chosen streams alone, where
-/// `concat` would download every quality.
-priv fn url_script(spec: SourceSpec) -> Option<str> {
+/// `concat` would download every quality. `listed` says that the address is one whatever its name.
+priv fn url_script(spec: SourceSpec, listed: bool = false) -> Option<str> {
     let .Url(url) = spec.input else { return .None }
     let .Some(allowed) = protocols(url) else { return .None }
     let address = full_url(url, spec.access)
-    let options = url_options(url, spec, allowed)
-    if is_playlist(url) {
+    let playlist = listed || is_playlist(url)
+    let options = url_options(url, spec, allowed, playlist)
+    if playlist {
         let list = "".clone()
         for (name, value) in options { list.push("${if list.len() == 0 { "" } else { ":" }}${name}=${graph_word(value, 1)}") }
         // The first quality, as FFmpeg chooses by itself.
         let streams = if spec.video is .None { "a:0" } else if spec.audio { "v:0+a:0" } else { "v:0" }
         let outs = if spec.video is .Some(_) && spec.audio { "[out0][out1]" } else { "[out0]" }
         let source = if spec.video is .None { "amovie" } else { "movie" }
-        return .Some("${source}=filename=${graph_word(address, 2)}:streams=${graph_word(streams, 2)}:format_opts=${graph_word(list, 2)}${outs}")
+        // FFmpeg goes by the name or the content type. This one has neither, or the first run saw the type.
+        let format = if listed { ":format_name=hls" } else { "" }
+        return .Some("${source}=filename=${graph_word(address, 2)}${format}:streams=${graph_word(streams, 2)}:format_opts=${graph_word(list, 2)}${outs}")
     }
     let out = "ffconcat version 1.0\nfile ${script_word(address)}\n"
     // The stream itself gets neither the pipe nor another script.
@@ -175,8 +189,8 @@ priv fn url_script(spec: SourceSpec) -> Option<str> {
 }
 
 /// The arguments that go with `url_script`. Every user of the machine can read them.
-priv fn url_input(mut args: Vec<str>, url: str, allowed: str) {
-    if is_playlist(url) {
+priv fn url_input(mut args: Vec<str>, url: str, allowed: str, listed: bool) {
+    if listed || is_playlist(url) {
         pair(mut args, "-protocol_whitelist", "pipe")
         pair(mut args, "-format_whitelist", "lavfi")
         pair(mut args, "-f", "lavfi")

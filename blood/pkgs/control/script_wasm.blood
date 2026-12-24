@@ -70,8 +70,25 @@ priv fn script_module_refusal(mut core: ControlCore, source: str) -> Option<Cont
         message: "the text does not describe the module; use the source that the daemon gave for it", retryable: false, reason: .Some(.InvalidCommand) })
 }
 
+/// The module, if `piece` is the last one missing and all have the digest they were sent with.
+priv fn whole_module(files: ScriptFiles, piece: freemix.protocol.ScriptModulePiece) -> Option<Vec<u8>> {
+    if piece.bytes > freemix.script.MAX_WASM_SCRIPT_BYTES || piece.offset >= piece.bytes { return .None }
+    if piece.data.len() / 4 * 3 + 3 < piece.bytes - piece.offset { return .None }
+    let .Ok(data) = (try std.enc.base64_decode_vec(piece.data, .Standard)) else { return .None }
+    if data.len() != piece.bytes - piece.offset { return .None }
+    let whole: Vec<u8> = []
+    if piece.offset > 0 {
+        for upload in files.uploads { if upload.sha256 == piece.sha256 && upload.bytes == piece.bytes { whole = upload.data.clone() } }
+    }
+    if whole.len() != piece.offset { return .None }
+    for b in data { whole.push(b) }
+    if freemix.persistence.sha256_hex(whole.view_of()) != piece.sha256 { return .None }
+    .Some(whole)
+}
+
 /// Takes one piece. The last one checks, compiles and stores the module.
-priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptModulePiece) -> freemix.protocol.ScriptModuleState
+priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptModulePiece, request: str)
+    -> freemix.protocol.ScriptModuleState
     needs { freemix.persistence.ProjectPersistence } {
     let state = freemix.protocol.ScriptModuleState { sha256: piece.sha256.clone(), received: 0 }
     let at: Option<u64> = .None
@@ -108,13 +125,24 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
         state.problem = .Some("the show has no project folder for the module")
         return state
     }
+    // Before anything reads them: a trial was of the bytes with this digest.
+    if freemix.persistence.sha256_hex(upload.data.view_of()) != piece.sha256 {
+        state.problem = .Some("the module does not have the digest it was sent with")
+        return state
+    }
+    if input_refusal(core, request) is .Some(refusal) {
+        state.problem = .Some(refusal.message.clone())
+        if refusal.retryable {
+            // Kept but for this piece, so that it can be sent again.
+            upload.data.truncate(piece.offset)
+            state.received = upload.data.len()
+            core.script_files.uploads.push(upload)
+        }
+        return state
+    }
     match freemix.script.load_wasm_script(upload.data) {
         .Err(why) => state.problem = .Some(script_log_text(why)),
         .Ok(script) => {
-            if script.sha256 != piece.sha256 {
-                state.problem = .Some("the module does not have the digest it was sent with")
-                return state
-            }
             if (try freemix.persistence.ProjectPersistence.store_asset(root, upload.data)).is_err() {
                 state.problem = .Some("the project folder did not take the module")
                 return state
@@ -139,7 +167,7 @@ pub fn answer_script_desk(mut core: ControlCore, caller: freemix.ingress.CallerC
     if !freemix.protocol.script_desk_allows(caller.role, caller.web) || (try request.validate()).is_err() { return .None }
     let reply: freemix.protocol.ScriptDeskReply = if request.module is .Some(piece) {
         if !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
-        .Module { module: take_module_piece(mut core, piece) }
+        .Module { module: take_module_piece(mut core, piece, request.request_id) }
     } else { .Log { log: core.script_log.page(request.script, request.log ?? 0) } }
     let msg = freemix.protocol.ScriptDeskMessage { request_id: request.request_id.clone(), server: core.server.clone(),
         revision: core.revision(), frame: core.now_frame, reply }

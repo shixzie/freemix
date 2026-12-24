@@ -1,0 +1,56 @@
+namespace freemix.control
+
+// The timecode source between the wire and the engine.
+
+priv fn house_timecode_edit(source: Option<freemix.protocol.ClockDeskTimecode>, show: freemix.engine.ShowState, answers: [ClockZoneAnswer])
+    -> Result<freemix.engine.ProductionClockEdit, ControlRefusal> {
+    let .Some(t) = source.clone() else { return .Ok(.Timecode { setup: .None }) }
+    let input: Option<freemix.types.InputId> = .None
+    if t.input is .Some(id) { input = .Some(freemix.types.InputId { value: id.value }) }
+    let output: Option<freemix.model.TimecodeOutput> = .None
+    if t.output is .Some(o) {
+        output = .Some(freemix.model.TimecodeOutput { bus: o.bus, side: match o.side { .Left => .Left, .Right => .Right }, level_millidb: o.level_millidb })
+    }
+    let midi: Option<freemix.model.TimecodeMidi> = .None
+    if t.midi is .Some(way) { midi = .Some(match way { .In => .In, .Out => .Out, .Both => .Both }) }
+    // The server's present rules, or those the source has if there are none.
+    let found = clock_zone_rules(t.zone, show, answers)
+    if found.is_err() && show.house.setup is .Some(old) && old.zone.name == t.zone { found = .Ok(old.zone.clone()) }
+    let zone = found?
+    .Ok(.Timecode { setup: .Some(freemix.model.HouseTimecode {
+        input, channel: t.channel, rate: t.rate, zone, hold_ms: t.hold_ms, starts: t.starts, clocks: t.clocks, recording: t.recording, output, midi,
+    }) })
+}
+
+pub fn house_timecode_status(show: freemix.engine.ShowState) -> Option<freemix.protocol.ClockDeskTimecodeStatus> {
+    let setup = show.house.setup.clone()?
+    let input: Option<freemix.protocol.WireInputId> = .None
+    if setup.input is .Some(id) { input = .Some(freemix.protocol.WireInputId { value: id.value }) }
+    let output: Option<freemix.protocol.ClockDeskTimecodeOutput> = .None
+    if setup.output is .Some(o) {
+        output = .Some(freemix.protocol.ClockDeskTimecodeOutput { bus: o.bus, side: match o.side { .Left => .Left, .Right => .Right }, level_millidb: o.level_millidb })
+    }
+    let midi: Option<freemix.protocol.ClockDeskTimecodeMidi> = .None
+    if setup.midi is .Some(way) { midi = .Some(match way { .In => .In, .Out => .Out, .Both => .Both }) }
+    let follows = setup.follows()
+    let out = freemix.protocol.ClockDeskTimecodeStatus {
+        source: freemix.protocol.ClockDeskTimecode {
+            input, channel: setup.channel, rate: setup.rate, zone: setup.zone.name.clone(), hold_ms: setup.hold_ms,
+            starts: setup.starts, clocks: setup.clocks, recording: setup.recording, output, midi,
+        }
+        state: if follows { .Waiting } else { .Internal }
+        alarm: follows, offset_ms: show.house.offset_ms,
+    }
+    let .Some(s) = show.house.sample else { return .Some(out) }
+    if s.sent is .Some(label) { out.sent = .Some(label.format()) }
+    if !follows { return .Some(out) }
+    out.state = match s.phase { .Waiting => .Waiting, .Locked => .Locked, .Holding => .Holding, .Lost => .Lost, .NoChannel => .NoChannel }
+    out.alarm = !(s.phase is .Locked)
+    out.jumps = s.jumps
+    if s.timecode is .Some(label) {
+        out.text = .Some(label.format())
+        out.rate = .Some(s.rate)
+        out.speed_permille = .Some(s.speed_permille)
+    }
+    .Some(out)
+}

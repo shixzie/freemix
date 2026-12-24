@@ -31,6 +31,10 @@ moq: no
 paths:
   all_others:
     srtReadPassphrase: impaired-path
+  # Media here keeps its sender's clock. Elsewhere the server dates it by its arrival, and what a stalled
+  # sender catches up on then has picture and sound up to 0.5 s apart before any reader sees it.
+  "~^clock-":
+    useAbsoluteTimestamp: yes
 """
 
 PASS = ("a", {"passphrase": "impaired-path"})
@@ -40,6 +44,9 @@ play = FF + ["-re", "-i", movie, "-c", "copy"]
 
 
 def to_server(name):
+    if name.startswith("clock-"):
+        # The one protocol whose sender tells the server the time of its media.
+        return play + ["-pkt_size", "600", "-f", "rtsp", "-rtsp_transport", "tcp", f"rtsp://127.0.0.1:8554/{name}"]
     # Not over rtsp: FFmpeg packs 0.7 s of sound into one packet there and mediamtx dates it by its arrival.
     return play + ["-f", "flv", f"rtmp://127.0.0.1:1935/{name}"]
 
@@ -111,6 +118,8 @@ def judge(name, case, text, hung, rss, ended, base):
     first = plays[0] if plays else ms
     back = None
     if ended is not None:
+        if base is None:
+            base = statistics.median([o for t, o in syncs if t < 8000] or [0])
         syncs = [x for x in syncs if x[0] > ended + 500]
         later = [p for p in plays if p >= ended - 300]
         broke = bool(re.search(r"Recovering", text))
@@ -131,8 +140,6 @@ def judge(name, case, text, hung, rss, ended, base):
     mid = statistics.median(offs) if offs else None
     if mid is None:
         bad.append("no beep met its flash")
-    elif name.startswith("rtsp") and case == "stalled":
-        pass  # The server dates what the sender catches up on by its arrival; the other transports carry its clock.
     # One mark may straddle damage; most may not.
     elif base is not None and (abs(mid - base) > SYNC_MS or sum(abs(o - base) > SYNC_MS for o in offs) > len(offs) / 4):
         bad.append(f"sync {offs}")
@@ -172,11 +179,13 @@ def transport(name, index, results):
     base, good = None, True
     for case in CASES:
         # Every case starts with a fresh sender, so none runs out of film.
-        sender = Sender(args, log)
-        time.sleep(6 if name == "hls" else 2)
-        got = run_case(name, case, url.replace("PORT", str(port)), options, net, sender)
+        # The server passes media with a clock on only after the sender's second report, some 10 s in.
+        clocked = name.startswith("rtsp") and case == "stalled"
+        sender = Sender(to_server("clock-" + name) if clocked else args, log)
+        time.sleep(15 if clocked else 6 if name == "hls" else 2)
+        got = run_case(name, case, url.replace("PORT", str(port)).replace("/rtsp-", "/clock-rtsp-" if clocked else "/rtsp-"), options, net, sender)
         sender.stop()
-        mid, line, ok = judge(name, case, *got, base)
+        mid, line, ok = judge(name, case, *got, None if clocked else base)
         if case == "clean":
             base = mid
         good = good and ok

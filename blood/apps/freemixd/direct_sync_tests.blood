@@ -17,22 +17,12 @@ test "direct timecode: the session's clock is its earliest tick of the last two 
     assert session_clock(t) == .Some(DirectSessionClock { session: "b", zero_ns: 20 * ms })
 }
 
-test "direct timecode: a delay is a granted input's own and stays within ten seconds" {
-    let launch = DirectLaunch {}
-    direct_option(mut launch, "--record-direct", "3=/rec/cam.mp4")?
-    direct_option(mut launch, "--record-direct-delay", "3=-120")?
-    assert launch_delay(launch, 3) == .Some(-120) && launch_delay(launch, 4) is .None
-    for bad in ["3=5", "4=", "4=x", "4=10001", "4=-10001", "0=5"] { assert (try direct_option(mut launch, "--record-direct-delay", bad)).is_err() }
-    direct_option(mut launch, "--record-direct-delay", "4=5")?
-    assert (try check_direct_launch(launch, .None)) is .Err(e) && e.message.contains("needs --record-direct 4")
-}
-
 test "direct timecode: the sheet beside a movie tells where it lies, and a later session does not take it" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/rec")?
         let plan = DirectPlan {
             source: IsoSource { input: freemix.types.InputId { value: 3 }, kind: .Color }, from: freemix.live_sink.DirectSource { url: "rtsp://a/b" }
-            path: "/rec/cam.mp4", recording: freemix.live_sink.RecordPlan { fallback: .None, minimum_free: 1 }, delay_ms: .Some(100)
+            path: "/rec/cam.mp4", recording: freemix.live_sink.RecordPlan { fallback: .None, minimum_free: 1 }
         }
         let row = DirectRow { plan: move plan }
         row.phase = .Recording
@@ -44,7 +34,7 @@ test "direct timecode: the sheet beside a movie tells where it lies, and a later
         take_arrivals(mut row.sync, "/rec/cam.mp4", got)
         direct_sync(mut row, .Some(clock.clone()), 1_000)
         let read = freemix.record.read_arrival_sheet(std.sys.Fs.read_text("/rec/cam.mp4.sync.json")?)
-        assert read is .Some(s) && s.session == "s-1" && s.arrival_us == 2_250_000 && s.start_us() == .Some(2_150_000) && s.spread_us == 0 && !s.finished && s.length_us == 4_000_000
+        assert read is .Some(s) && s.session == "s-1" && s.arrival_us == 2_250_000 && s.start_us(100) == 2_150_000 && s.spread_us == 0 && !s.finished && s.length_us == 4_000_000
         take_arrivals(mut row.sync, "/rec/cam.mp4", [freemix.live_sink.DirectArrival { media_ns: 4_500_000_000, at_ns: 99_000_000_000 }])
         direct_sync(mut row, .Some(DirectSessionClock { session: "s-2", zero_ns: 90_000_000_000 }), 5_000)
         let last = freemix.record.read_arrival_sheet(std.sys.Fs.read_text("/rec/cam.mp4.sync.json")?)

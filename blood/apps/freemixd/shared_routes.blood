@@ -68,9 +68,9 @@ priv fn begin_shared_ports(mut live: MediaState, show: freemix.engine.ShowState,
             if route is .Some(r) && !routes.contains(r) { routes.push(r) }
         }
         if live.meters.error.is_none() {
-            draw_device_ports(mut live.device_ports, mut live.video, show, p, live.frames, live.audio, mut sent, now_ms)
+            draw_device_ports(mut live.device_ports, mut live.video, show, p, mut live.frames, live.audio, mut sent, now_ms)
         } else {
-            draw_device_ports(mut live.device_ports, mut live.video, show, p, live.frames, .None, mut sent, now_ms)
+            draw_device_ports(mut live.device_ports, mut live.video, show, p, mut live.frames, .None, mut sent, now_ms)
         }
     }
     if routes.is_empty() { pump_device_ports(mut live.device_ports, now_ms) }
@@ -96,6 +96,7 @@ priv fn encode_shared_outputs(mut live: MediaState, show: freemix.engine.ShowSta
     let plan = SharedPlan {}
     plan.ports = begin_shared_ports(mut live, show, project, now_ms)
     plan.omt = begin_shared_omt(mut live, show, project)
+    resume_streams(mut live, now_ms)
     sync_renditions(mut live.renditions, show, now_ms)
     provide { SharedTapsLive } { shared_output_tick(mut live, mut plan, show, project, now_ms) }
     if live.omt_status.is_some() { live.omt_status = describe_omt(live.omt) }

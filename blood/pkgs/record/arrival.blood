@@ -92,11 +92,9 @@ pub struct ArrivalSheet {
     pub hevc: bool
     /// Session time at which the packets of the first picture came, in microseconds. It never changes.
     pub arrival_us: i64
-    /// What the operator said that the pictures are later than those of recorded cameras.
-    pub delay_ms: Option<i64>
     pub spread_us: u64
     pub drift_us: u64
-    /// The sender's clock jumped so often. Null-free: 0 when it never did.
+    /// The sender's clock jumped so often. 0 when it never did.
     pub jumps: u64
     /// Movie time and pictures that this covers.
     pub length_us: u64
@@ -115,17 +113,11 @@ pub fn read_arrival_sheet(text: str) -> Option<ArrivalSheet> {
     if s.width == 0 || s.height == 0 || s.width > 8192 || s.height > 8192 { return .None }
     if s.arrival_us < -hour || s.arrival_us > 1000 * hour || s.length_us > (1000 * hour).to_u64() { return .None }
     if s.spread_us > hour.to_u64() || s.drift_us > hour.to_u64() { return .None }
-    if s.delay_ms is .Some(d) && (d < -MAX_DIRECT_DELAY_MS || d > MAX_DIRECT_DELAY_MS) { return .None }
     .Some(s.clone())
 }
 
-pub const MAX_DIRECT_DELAY_MS: i64 = 10_000
-
-/// Session time of the movie's first picture, or nothing if nobody said how long the way is.
-pub fn ArrivalSheet.start_us(s: ArrivalSheet) -> Option<i64> {
-    let delay = s.delay_ms ?? return .None
-    .Some(s.arrival_us - delay * 1000)
-}
+/// Session time of the movie's first picture, if its pictures come `delay_ms` later than the cameras'.
+pub fn ArrivalSheet.start_us(s: ArrivalSheet, delay_ms: i64) -> i64 { s.arrival_us - delay_ms * 1000 }
 
 /// Show frames by which a picture may be early or late: what was measured, and one for rounding on either side.
 pub fn ArrivalSheet.uncertain_frames(s: ArrivalSheet, fps_num: u64, fps_den: u64) -> u64 {

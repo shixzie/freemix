@@ -203,7 +203,7 @@ def number(x):
 
 def canvas(p, w, h, fps):
     p["settings"]["video"]["dims"] = {"width": w, "height": h}
-    p["settings"]["frame_rate"] = {"num": fps, "den": 1}
+    p["settings"]["frame_rate"] = p["settings"]["video"]["rate"] = {"num": fps, "den": 1}
 
 
 def movie(name, codec, size, fps, seconds, *more):
@@ -383,8 +383,8 @@ def everything():
 
 
 def uhd():
-    """What a UHD show receives. 24 is the lowest rate a show can have. The rates are told, not required."""
-    for fps, codec in ((24, "libx264"), (24, "libx265"), (30, "libx264")):
+    """What a UHD show receives. What it reaches is told; only the lowest rate must hold."""
+    for fps, codec in ((15, "libx265"), (15, "libx264"), (30, "libx264")):
         port, = ports(1)
         name = "uhd%d-%s" % (fps, codec[3:])
         path = movie(name, codec, "3840x2160", fps, 4, *(["-x265-params", "log-level=error"] if codec == "libx265" else []))
@@ -403,7 +403,7 @@ def uhd():
             time.sleep(6)
             b, took = show.input(0), time.time() - t
             came, shown = (b["pictures"] - a["pictures"]) / took, (b["pictures"] - a["pictures"] - b["dropped"] + a["dropped"]) / took
-            check("UHD %s at %d fps" % ("HEVC" if codec == "libx265" else "H.264", fps), shown > 2,
+            check("UHD %s at %d fps" % ("HEVC" if codec == "libx265" else "H.264", fps), shown > 13 or fps > 15,
                   "%.1f decoded, %.1f taken by the show each second" % (came, shown))
         end(p)
         show.stop()

@@ -377,7 +377,7 @@ pub fn control_submit_at(
         let held = std.mem.replace(mut core.script_held, freemix.engine.ScriptHeld {})
         let intent = Submission {
             id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-            expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()),
+            expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
         }
         let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
             { mut c, remaining, plan =>
@@ -442,6 +442,7 @@ pub fn control_submit_at(
     // Live transport starts on the next picture, so even a one-frame entry
     // is visible. The daemon clock submits its boundaries during that tick.
     let frame = if cmd.payload is .Playlist { .. } { core.now_frame.saturating_add(1) } else { core.now_frame }
+    if input_refusal(core, cmd.idempotency_key) is .Some(refusal) { return refused_result(cmd.id, refusal, core.revision()) }
     let plan = match peer_plan(core, caller, cmd, frame) {
         .Ok(value) => value
         .Err(refusal) => return refused_result(cmd.id.clone(), refusal, core.revision()),
@@ -452,14 +453,14 @@ pub fn control_submit_at(
     }
     let intent = Submission {
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
     }
     let answer = submit_plan(mut core, intent, plan, now_ms)?
     if answer is .Accepted { .. } {
         core.script_grants.capture(freemix.engine.authority_show_view(core.engine), caller.web,
             caller_script_capabilities(caller))
         let frame = core.now_frame
-        core.script_log.follow(core.script_grants, frame, script_log_asker(caller, cmd.id))
+        core.script_log.follow(core.script_grants, frame, script_log_asker(caller))
         core.script_modules.prune(core.script_grants)
         load_script_modules(mut core)
     }
@@ -537,6 +538,7 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             scene_input_admission(caller, core.revision(), cmd.expected_revision)?
             catalogue_plan(operation)
         },
+        .Inputs { operation } if operation.names_admission() => inputs_plan(core, operation),
         _ => command_payload_to_engine_plan(cmd.payload, show, frame, caller.web),
     }
 }
@@ -552,12 +554,24 @@ priv enum Origin {
     MicLaunch
 }
 
+/// The key of what the station does by itself, which names what did it. No
+/// client can write such a key: its own is only ever a digest.
+priv fn automation_key(adapter: freemix.protocol.Adapter, rest: str) -> str { "${freemix.protocol.Actor.Automation(adapter).token()}-${rest}" }
+
 priv struct Submission {
     id: str
     idempotency_key: str
     expected_revision: Option<u64>
     deadline_ms: Option<u64> = .None
     origin: Origin
+    actor: Option<freemix.protocol.Actor> = .None
+}
+
+/// None unless the key has this caller's own scope. A key of another form
+/// comes from inside the daemon and says nothing about the caller.
+priv fn submission_actor(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.Actor> {
+    let scope = freemix.protocol.principal_scope(caller.principal_id, caller.via)
+    if cmd.idempotency_key.starts_with("${scope}-") { .Some(caller.actor()) } else { .None }
 }
 
 priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64)
@@ -620,13 +634,13 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     // the same complete revision before either is published.
                     let staged = if catalogue {
                         match catalogue_admission(core.project_template, draft_project, draft_show, core.server,
-                            new_revision, prepared.events()) {
+                            new_revision, prepared.events(), cmd.actor) {
                             .Ok(batch) => move batch,
                             .Err(refusal) => return refused_result(cmd.id, refusal, core.revision()),
                         }
                     } else {
                         let batch = durable_batch_from_engine(core.server, new_revision, draft_show, prepared.events(),
-                            "{\"revision\":${new_revision}}")
+                            "{\"revision\":${new_revision}}", cmd.actor)
                         if (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))).is_err() {
                             let refusal = catalogue_limit("the complete revision exceeds the control record limit")
                             refusal.field = "events"
@@ -645,7 +659,15 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     }
                     match core.bundle_root.clone() {
                         .Some(root) => {
-                            confirm_checkpoint(mut core, root)?
+                            match (try confirm_checkpoint(mut core, root)) {
+                                .Ok(_) => {},
+                                .Err(why) => {
+                                    if core.uncertain_key == .Some(cmd.idempotency_key.clone()) {
+                                        fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: authority_error_words(why) }
+                                    }
+                                    fail why
+                                },
+                            }
                             // Recovery uses the project delta, which already contains
                             // private settings. Omit PINs, display selectors,
                             // device keys and source locators from audit data.
@@ -704,6 +726,13 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                             } catch {
                                 error => {
                                     failed_append(mut core, error)
+                                    // The whole record can be there: a plain refusal would invite a new key, and then the
+                                    // edit is made twice after the next start.
+                                    // Reading the disk again settles it when no record got there.
+                                    if core.append_uncertain() && (try confirm_checkpoint(mut core, root)).is_err() {
+                                        core.uncertain_key = .Some(cmd.idempotency_key.clone())
+                                        fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: error.message() }
+                                    }
                                     fail authority_error_from_persistence(error)
                                 }
                             }

@@ -162,7 +162,7 @@ priv fn osc_fire(trigger: OscTrigger) -> OscOutcome needs { freemix.ingress.Auth
     // The same identity the operator token gives over HTTP. The authority
     // checks this role against every action of the shortcut.
     let caller = freemix.ingress.CallerContext {
-        principal_id: OPERATOR_PRINCIPAL_ID, session_id: OPERATOR_PRINCIPAL_ID, role: .Operator,
+        principal_id: OPERATOR_PRINCIPAL_ID, session_id: OPERATOR_PRINCIPAL_ID, role: .Operator, via: .Some(.Osc),
     }
     match (try freemix.ingress.Authority.submit(caller, command)) {
         .Ok(.Accepted { .. }) => .Accepted

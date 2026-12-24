@@ -182,13 +182,15 @@ priv fn direct_abandon(mut desk: DirectDesk)
     let _ = pump_direct(mut desk, direct_now())
 }
 
+priv fn direct_rows(job: DirectJob) -> Vec<DirectRow> { job.plans.map { plan => DirectRow { plan: plan.clone(), take: plan.used } } }
+
 /// Runs until `DirectControl.close`, then finishes the files. False if one
 /// could not be finalized, or a copier could not start.
 priv fn direct_worker(job: DirectJob) -> bool
     needs { DirectControl, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume, std.tasks.Tasks } {
     if job.plans.is_empty() { return true }
     let desk = DirectDesk { ffmpeg: job.ffmpeg.clone() }
-    for plan in job.plans { desk.rows.push(DirectRow { plan: plan.clone() }) }
+    desk.rows = direct_rows(job)
     let told = direct_now()
     DirectControl.publish(describe_direct(desk), told, false)
     let turns = 0u64

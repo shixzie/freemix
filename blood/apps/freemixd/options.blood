@@ -39,6 +39,8 @@ pub struct DaemonRuntimeOptions {
     /// The optional UDP listener is always on 127.0.0.1.
     osc_listen: Option<u16> = .None
     surface_file: Option<str> = .None
+    timecode_midi: Option<str> = .None
+    admissions: AdmissionLaunch = AdmissionLaunch {}
     pub advertise: bool = false
     pub sim_mode: bool
     pub recover_to_checkpoint: bool = false
@@ -57,6 +59,8 @@ pub struct DaemonRuntimeOptions {
     recorder_formats: RecorderFormats = RecorderFormats {}
     record_tracks: RecordTrackRequests = RecordTrackRequests {}
     renditions: RenditionLaunch = RenditionLaunch {}
+    /// Refuses outputs that already exist instead of going on after them.
+    strict_paths: bool = false
     direct: DirectLaunch = DirectLaunch {}
     delays: LiveDelayLaunch = LiveDelayLaunch {}
     decks: Vec<DeckLaunch> = []
@@ -290,6 +294,8 @@ pub fn daemon_help_text() -> str {
     out.push(freemix.daemon_arguments.REJOIN_HELP)
     out.push(OSC_HELP)
     out.push(SURFACE_HELP)
+    out.push(TIMECODE_MIDI_HELP)
+    out.push(ADMISSION_HELP)
     out.push(freemix.ptz.PTZ_HELP)
     out.push("                                requires --native-media, a 32+ byte operator token and a\n")
     out.push("                                trusted camera network (VISCA does not authenticate peers)\n")
@@ -313,6 +319,7 @@ pub fn daemon_help_text() -> str {
     out.push(RENDITIONS_HELP)
     out.push(RTMP_PUBLISH_HELP)
     out.push(DIRECT_HELP)
+    out.push(RESTART_HELP)
     out.push(ISO_HELP)
     out.push(LIVE_DELAY_HELP)
     out.push(PRESENTATION_HELP)
@@ -321,6 +328,7 @@ pub fn daemon_help_text() -> str {
     out.push(TALK_DESK_HELP)
     out.push(LOCALE_HELP)
     out.push(GUEST_RTC_HELP)
+    out.push(GUEST_SIP_HELP)
     out.push(KEY_FILL_HELP)
     out.push(MIC_AUTOMIX_HELP)
     out.push(PLUGIN_HELP)
@@ -486,6 +494,9 @@ priv fn resolve_serve(
             message: "--viewer-token must be 1..=256 visible ASCII characters with no spaces"
         }
     }
+    if freemix.protocol.is_agent_key(token) || freemix.protocol.is_agent_key(viewer_token) || freemix.protocol.is_agent_key(admin_opt ?? "") {
+        fail freemix.daemon_arguments.ArgError { message: "an agent key cannot be an access token; the daemon knows the agent key of each token by itself" }
+    }
     if token == viewer_token {
         fail freemix.daemon_arguments.ArgError {
             message: "--token and --viewer-token must differ"
@@ -568,9 +579,11 @@ priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
     let (launch, rejoin) = freemix.daemon_arguments.take_rejoin_options(args)?
+    let (launch, admissions) = take_admission_options(launch)?
     let (launch, vmix_role) = take_vmix_role_option(launch)?
     let (controllers, osc) = take_osc_option(launch)?
     let (remaining, surface) = take_surface_option(controllers)?
+    let (remaining, timecode_midi) = take_timecode_midi_option(remaining)?
     let (rest, mic) = take_mic_option(remaining)?
     let (extras, ptz) = freemix.ptz.take_ptz_options(rest) catch {
         error => fail freemix.daemon_arguments.ArgError { message: error.message.clone() }
@@ -583,6 +596,7 @@ priv fn resolve_options_with_tokens(
     let (recorders, browser) = take_browser_options(pages)?
     let (tracks, formats) = take_recorder_formats(recorders)?
     let (streams, record_tracks) = take_record_tracks(tracks)?
+    let (streams, strict_paths) = take_restart_option(streams)?
     let (sound, renditions) = take_rendition_options(streams)?
     let (voices, plugins) = take_plugin_options(sound)?
     let (drawing, guests) = take_guest_options(voices)?
@@ -608,6 +622,10 @@ priv fn resolve_options_with_tokens(
             check_rejoin_option(rejoin, options)?
             options.rejoin = rejoin
             options.surface_file = move surface
+            if timecode_midi.is_some() && options.native.is_none() {
+                fail freemix.daemon_arguments.ArgError { message: "--timecode-midi requires --native-media" }
+            }
+            options.timecode_midi = move timecode_midi
             options.mic_automix = move mic
             if plugins.file.is_some() && options.native.is_none() {
                 fail freemix.daemon_arguments.ArgError { message: "--audio-plugins requires --native-media" }
@@ -668,6 +686,7 @@ priv fn resolve_options_with_tokens(
             options.key_fill = move secrets.key_fill
             check_rendition_launch(renditions, options.native, options.key_fill)?
             options.renditions = move renditions
+            options.strict_paths = strict_paths
             options.linear_video = secrets.linear_video
             if secrets.replay_audio.is_some() {
                 if !(options.native is .Some(c) && c.replay_dir.is_some()) {
@@ -710,6 +729,8 @@ priv fn resolve_options_with_tokens(
             if !network_secrets.is_empty() && options.native.is_none() { fail network_secret_error("--network-secret requires --native-media") }
             options.network_secrets = move network_secrets
             check_launch_files(options)?
+            check_admission_launch(admissions, options)?
+            options.admissions = move admissions
             if !omt.is_empty() || !srt.is_empty() || srt.rendezvous {
                 let .Some(native) = options.native else {
                     fail freemix.daemon_arguments.ArgError { message: "OMT and SRT need --native-media" }

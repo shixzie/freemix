@@ -1,0 +1,87 @@
+namespace freemix.playback
+
+// Lists as other programs write them, by hand after their documented forms
+// and, for VLC, its m3u export module. No file here comes from the programs.
+
+priv fn mw(path: str, title: str, seconds: i64) -> M3uEntry {
+    M3uEntry { path: path.clone(), title: .Some(title.clone()), duration_seconds: .Some(seconds) }
+}
+
+test "m3u: VLC writes Windows paths, options and URLs, and keeps every backslash" {
+    let text = "#EXTM3U\r\n#EXTINF:83,Les Amis - États\r\n#EXTVLCOPT:start-time=5\r\nC:\\États.mp4\r\n#EXTINF:12,new clip\r\nC:\\new\\table\\readme\\x41.mp4\r\n#EXTINF:-1,Encoded\r\nfile:///D:/Clips/50%25%20off%20%C3%89t%C3%A9.mp4\r\n"
+    assert parse_m3u(text)? == [mw("C:\\États.mp4", "Les Amis - États", 83), mw("C:\\new\\table\\readme\\x41.mp4", "new clip", 12),
+        mw("D:/Clips/50% off Été.mp4", "Encoded", -1)]
+}
+
+test "m3u: Winamp writes ANSI bytes, UNC shares and relative names, with or without a header" {
+    // `Café – Olé.mp4` in Windows-1252: é is E9, the dash is 96.
+    let ansi: Vec<u8> = std.bytes.of_str("#EXTM3U\r\n#EXTINF:201,Caf")
+    for b in [0xe9u8, ' ', 0x96, ' ', 'O', 'l', 0xe9, '\r', '\n'] { ansi.push(b) }
+    for b in std.bytes.of_str("..\\Caf") { ansi.push(b) }
+    ansi.push(0xe9)
+    for b in std.bytes.of_str(".mp4\r\n\\\\nas\\video\\intro.mov\r\nsub\\one.mp4\r\n\\root.mp4\r\n") { ansi.push(b) }
+    let rows = parse_m3u(decode_m3u(ansi)?)?
+    assert rows == [mw("..\\Café.mp4", "Café – Olé", 201), M3uEntry.new("\\\\nas\\video\\intro.mov"), M3uEntry.new("sub\\one.mp4"), M3uEntry.new("\\root.mp4")]
+    assert parse_m3u("one.mp4\r\n100%25.mp4\r\n")? == [M3uEntry.new("one.mp4"), M3uEntry.new("100%25.mp4")]
+}
+
+test "m3u: foobar2000 writes UTF-8 with a byte order mark and only paths" {
+    let text = decode_m3u(std.bytes.of_str("\u{feff}#EXTM3U\r\nM:\\音楽\\曲 (1).mov\r\nM:\\音楽\\,comma, name.mov\r\n"))?
+    assert parse_m3u(text)? == [M3uEntry.new("M:\\音楽\\曲 (1).mov"), M3uEntry.new("M:\\音楽\\,comma, name.mov")]
+}
+
+test "m3u: Apple Music and iTunes write lone returns on a Mac, and players write fractions and attributes" {
+    let mac = "#EXTM3U\r#EXTINF:187,Song, with a comma - The \"Band\"\r/Users/ana/Music/Song, with a comma.m4a\r#EXTINF:9,Next\r/Volumes/Set 1/a:b.mov\r"
+    assert parse_m3u(mac)? == [mw("/Users/ana/Music/Song, with a comma.m4a", "Song, with a comma - The \"Band\"", 187), mw("/Volumes/Set 1/a:b.mov", "Next", 9)]
+    let rows = parse_m3u("#EXTM3U\n#EXTENC: UTF-8\n#PLAYLIST:Show\n#EXTINF:12.6 tvg-name=\"a,b\" group=\"c\",Title, \"x\"\na.mp4\n#EXTINF:0.4,\nb.mp4\n#EXTINF:nonsense,C\nc.mp4\n")?
+    assert rows[0] == mw("a.mp4", "Title, \"x\"", 13)
+    assert rows[1] == M3uEntry { path: "b.mp4", title: .None, duration_seconds: .Some(0) }
+    assert rows[2] == M3uEntry { path: "c.mp4", title: .Some("C"), duration_seconds: .None }
+}
+
+test "m3u: file URLs name a path on every system, and broken ones are refused with their line" {
+    for (url, path) in [("file:///Users/a%20b.mov", "/Users/a b.mov"), ("file://localhost/Users/a.mov", "/Users/a.mov"), ("FILE:/Users/a.mov", "/Users/a.mov"),
+        ("file:///C|/old.mov", "C:/old.mov"), ("file://C:/two.mov", "C:/two.mov"), ("file://nas/share/a%23b.mov", "\\\\nas\\share\\a#b.mov"),
+        ("file:///a/what?#1.mov", "/a/what?#1.mov"), ("file:///Caf%E9.mov", "/Café.mov")] {
+        let rows = parse_m3u("#EXTM3U\n${url}\n")?
+        assert rows.len() == 1 && rows[0].path == path
+    }
+    for bad in ["file:///a%2", "file:///a%zz.mov", "file://", "file:///"] {
+        assert (try parse_m3u("x.mov\n${bad}\n")) == .Err(.InvalidFileUrl { line: 2 })
+    }
+    assert (try parse_m3u("file:///a%0ab.mov\n")) == .Err(.ControlCharacter { line: 1 })
+    assert (try parse_m3u("smb://nas/a.mov\n")) == .Err(.UrlUnsupported { line: 1 })
+}
+
+test "m3u: the encoding comes from the mark, then from the bytes" {
+    let wide: Vec<u8> = [0xff, 0xfe]
+    for unit in [0x61u32, 0xe9, 0xd83d, 0xde00, 0x0a] { wide.push((unit % 256).to_u8()); wide.push((unit / 256).to_u8()) }
+    assert decode_m3u(wide)? == "aé😀\n"
+    let big: Vec<u8> = [0xfe, 0xff, 0x20, 0xac]
+    assert decode_m3u(big)? == "€"
+    for bad in [[0xffu8, 0xfe, 0x61], [0xff, 0xfe, 0x3d], [0xfe, 0xff, 0xde]] { assert (try decode_m3u(bad)).is_err() }
+    assert (try decode_m3u([0xffu8, 0xfe, 0x3d, 0xd8])).is_err() && (try decode_m3u([0xfeu8, 0xff, 0xde, 0x00])).is_err()
+    let old: Vec<u8> = [0x80, 0x9f, 0xff, 'a']
+    assert decode_m3u(old)? == "€Ÿÿa"
+    // A byte that Windows-1252 does not use cannot reach a path.
+    assert (try parse_m3u(decode_m3u([0x81u8, 'a'])?)) == .Err(.ControlCharacter { line: 1 })
+}
+
+test "m3u: a relative name is resolved below the folder of its list, and nothing leaves the root" {
+    assert m3u_below("shows/today", "one.mp4") == .Some("shows/today/one.mp4")
+    assert m3u_below("shows/today", ".\\sub\\two.mp4") == .Some("shows/today/sub/two.mp4")
+    assert m3u_below("shows/today", "..\\music/./three.mp4") == .Some("shows/music/three.mp4")
+    assert m3u_below("", "a.mp4") == .Some("a.mp4")
+    for out in ["../../../x.mp4", "/x.mp4", "\\x.mp4", "C:\\x.mp4", "C:x.mp4", "\\\\nas\\s\\x.mp4", "", "../.."] { assert m3u_below("shows/today", out).is_none() }
+}
+
+test "m3u: FreeMix reads back what it wrote, plain when it can and marked when it must" {
+    let plain = [mw("clips/a, b.mp4", "One, two", 4), M3uEntry.new("C:\\new\\x41.mp4"), M3uEntry.new("50%25.mp4")]
+    let text = serialize_m3u(plain.to_vec())
+    assert text == "#EXTM3U\n#EXTINF:4,One, two\nclips/a, b.mp4\nC:\\new\\x41.mp4\n50%25.mp4\n" && parse_m3u(text)? == plain
+    let hard = [mw("#1.mp4", " edge\\new ", 4), M3uEntry.new("file:odd"), M3uEntry.new("line\nbreak\\.mp4")]
+    let marked = serialize_m3u(hard.to_vec())
+    assert marked.starts_with("#EXTM3U\n${M3U_ESCAPED}\n") && parse_m3u(marked)? == hard
+    // The marker counts only where FreeMix puts it.
+    assert parse_m3u("#EXTM3U\na.mp4\n${M3U_ESCAPED}\nC:\\new.mp4\n")?[1].path == "C:\\new.mp4"
+}

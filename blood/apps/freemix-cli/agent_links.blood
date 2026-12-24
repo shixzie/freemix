@@ -1,0 +1,145 @@
+namespace freemix_cli_main
+
+// The control sessions of one run of `mcp`, `code` or `agent call`. The daemon
+// admits only so many new sessions at once, so a session stays open for the
+// next call: one for each role that was needed, since a session has one role.
+// The daemon ends a session that rests for 15 seconds. The next call finds that
+// out before it sends anything, and opens another.
+
+/// Requests that one session may send at once, and then per second. The daemon
+/// takes 100 and 100, and refuses what is above.
+priv const LINK_BURST: u64 = 80
+priv const LINK_PER_SECOND: u64 = 80
+/// How long a call waits for a daemon that has no session free.
+priv const LINK_PATIENCE_MS: u64 = 30_000
+
+priv struct AgentLink {
+    raw: i32
+    role: freemix.protocol.Role
+    wire: RemoteWire
+    /// Thousandths of a request that may go out now, counted at `paced_ms`.
+    credit: u64
+    paced_ms: u64
+}
+
+priv service AgentLinks {
+    fn take(role: freemix.protocol.Role) -> Option<AgentLink>
+    fn keep(move link: AgentLink)
+}
+
+priv struct AgentHeld { links: Vec<AgentLink> = [] }
+
+priv layer HeldAgentLinks: AgentLinks {
+    let state: std.sync.Mutex<AgentHeld> = std.sync.Mutex.new(AgentHeld {})
+    fn take(role: freemix.protocol.Role) -> Option<AgentLink> {
+        state.with { mut held =>
+            for i in 0..held.links.len() { if held.links[i].role == role { return held.links.try_remove(i) } }
+            .None
+        }
+    }
+    fn keep(move link: AgentLink) { state.with { mut held => held.links.push(link.clone()) } }
+}
+
+/// Before the program ends.
+priv fn agent_hang_up() needs { AgentLinks, std.sys.Net } {
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics, .Replay, .Operator, .Admin] {
+        while AgentLinks.take(role) is .Some(link) { std.sys.Net.close_quiet(std.os.from_raw(link.raw)) }
+    }
+}
+
+/// Waits until the session may send `requests` more.
+priv fn agent_pace(mut link: AgentLink, requests: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let price = requests * 1_000
+    loop {
+        let now = remote_now()
+        link.credit = std.num.min<u64>(link.credit + now.saturating_sub(link.paced_ms) * LINK_PER_SECOND, LINK_BURST * 1_000)
+        link.paced_ms = now
+        if link.credit >= price {
+            link.credit -= price
+            return
+        }
+        agent_rest((price - link.credit) / LINK_PER_SECOND + 1)?
+    }
+}
+
+priv fn agent_rest(ms: u64) needs { std.tasks.Tasks } fails { AgentError } {
+    std.tasks.sleep(std.time.millis(ms.to_i64())) catch { _ => fail agent_error("cancelled", "The call was cancelled before anything was sent.") }
+}
+
+/// Reads the show on a session that is open. `None` if the session has ended,
+/// which it may do at any time between two calls. Nothing was changed then.
+priv fn agent_look(mut link: AgentLink, until: u64) -> Option<freemix.protocol.SnapshotMessage>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AgentError } {
+    agent_pace(mut link, 1)?
+    let fd = std.os.from_raw(link.raw)
+    let seen = try remote_look(fd, mut link.wire, until)
+    let _ = std.os.into_raw(move fd)
+    match seen { .Ok(snapshot) => .Some(snapshot), .Err(_) => .None }
+}
+
+priv fn remote_look(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.SnapshotMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let ask = freemix.protocol.encode_client_line(.SnapshotRequest(freemix.protocol.SnapshotRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid command")
+    }
+    remote_write(fd, w, ask, until)?
+    let .Some(server) = w.server.clone() else { fail remote_fault(w, "the control session changed") }
+    // Whatever came in while the session rested is passed over on the way.
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .Server(.Snapshot(snapshot)) => {
+                if !snapshot.engine.matches_server(server) { fail remote_fault(w, "the control session changed") }
+                w.playlist = freemix.protocol.PlaylistStatus {}
+                if snapshot.playlist_follows { w.playlist = remote_playlist(fd, mut w, snapshot, until)? }
+                return snapshot.clone()
+            }
+            .Server(.Error(_)) => fail remote_fault(w, "the daemon reported an error"),
+            _ => (),
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+/// Opens a session. While the daemon has none free, waits as long as it says,
+/// and a little more each time so that many clients do not come back together.
+priv fn agent_dial(access: AgentAccess, role: freemix.protocol.Role, token: str, owner: str)
+    -> (AgentLink, freemix.protocol.SnapshotMessage)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AgentError } {
+    let addr = remote_address(access.endpoint) catch { _ => fail agent_error("endpoint", "A loopback control endpoint is required.") }
+    let patience = remote_now() + LINK_PATIENCE_MS
+    let tries: u64 = 0
+    loop {
+        let limit = std.os.Timespec {
+            sec: (access.timeout_ms / 1_000).to_i64(), nsec: (access.timeout_ms % 1_000 * 1_000_000).to_i64(),
+        }
+        let fd = std.sys.Net.connect(addr, .Some(limit)) catch {
+            _ => fail AgentError { code: "unavailable", message: "Cannot reach the control listener.", retryable: true }
+        }
+        let wire = RemoteWire {
+            rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [token.clone(), owner.clone()],
+        }
+        let hello = try remote_hello(fd, mut wire, token, role, remote_now() + access.timeout_ms)
+        let failure = match hello {
+            .Ok(snapshot) => return (AgentLink { raw: std.os.into_raw(move fd), role, wire: move wire,
+                credit: LINK_BURST * 1_000, paced_ms: remote_now() }, snapshot.clone()),
+            .Err(error) => error.clone(),
+        }
+        std.sys.Net.close_quiet(move fd)
+        let .Some(wait) = failure.retry_after_ms else { fail agent_role_error(failure, role) }
+        tries += 1
+        let spread: Vec<u8> = std.sys.Random.bytes(1) catch { _ => [128u8].to_vec() }
+        let pause = wait + spread[0].to_u64() * std.num.min<u64>(tries, 8) / 4
+        if remote_now() + pause >= patience {
+            fail AgentError { code: "session_limit", retryable: true,
+                message: "The daemon has no control session free, and none came free in ${LINK_PATIENCE_MS / 1_000} seconds. Nothing was sent." }
+        }
+        agent_rest(pause)?
+    }
+}
+
+/// Whether the session is still in step after this failure: the daemon gave a
+/// whole answer, and nothing more is due.
+priv fn agent_settled(error: AgentError) -> bool {
+    !error.unknown && !(error.code is "connection_failed" | "timeout" | "identity_mismatch" | "stale_reply" | "cancelled" | "withheld" | "internal" | "project_mismatch")
+}

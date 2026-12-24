@@ -1,0 +1,98 @@
+namespace freemix_cli_main
+
+// Inputs from sources that the station's Admin admitted (IN-026). An agent
+// reads which there are, without addresses, and makes inputs from them. It
+// can never admit one: that stays with a person.
+
+priv fn agent_sources_owns(path: str) -> bool {
+    path is "sources.list" | "inputs.addSource" | "inputs.replaceSource" | "inputs.setCategory" | "inputs.setCategories" | "inputs.batch"
+}
+
+priv fn agent_sources_specs(mut out: Vec<AgentSpec>) {
+    let source = agent_param("source", .Id, "Source ID from sources.list. Its state must be ready.")
+    let input = agent_param("input", .Id, "Input ID from inputs.list.")
+    out.push(agent_spec("sources.list", "Sources that the station's Admin admitted for this show: cameras, screens, network and OMT streams, and folders of files. ID, name, kind, state and the inputs that use it, never an address. Only a person can admit another.",
+        .Operator, "inspect", false, [agent_param("from", .Int { low: 0, high: freemix.protocol.MAX_ADMISSIONS.to_i64() }, "First source to return. Default 0.", true)]))
+    out.push(agent_spec("inputs.addSource", "Adds an input that opens an admitted source.", .Graphics, "edit", true, [
+        agent_param("input", .Id, "Unused ID for the new input."), agent_param("name", .Text { bytes: 128 }, "Display name."), source.clone()]))
+    out.push(agent_spec("inputs.replaceSource", "Gives an input an admitted source instead of its own. Refused while it is on air or locked.", .Graphics, "edit", true, [input.clone(), source]))
+    out.push(agent_spec("inputs.setCategory", "Puts an input in a category, or in none.", .Graphics, "edit", true, [input,
+        agent_param("category", .Id, "Category ID from inputs.list. Leave it out for none.", true)]))
+    out.push(agent_spec("inputs.setCategories", "Replaces the list of input categories. Refused if an input still uses one that is left out.", .Graphics, "edit", true, [
+        agent_param("categories", .Array { limit: freemix.protocol.MAX_INPUT_CATEGORIES }, "All categories in order, as texts of the form ID~NAME.")]))
+    out.push(agent_spec("inputs.batch", "Adds 1 to 64 inputs as one edit that one undo takes back. If one row is wrong, none is added and the refusal names the row.", .Graphics, "edit", true, [
+        agent_param("rows", .Array { limit: freemix.protocol.MAX_BATCH_IMPORT_ITEMS }, "Objects with input (unused ID), name, source (admission:ID, media:asset://FILE, image:asset://FILE, solid:RRGGBBAA or bars), and optionally category (ID) and color.")]))
+}
+
+priv fn agent_batch_row(row: std.json.Value) -> freemix.protocol.WireBatchInput fails { AgentError } {
+    agent_replay_fields(row, ["input", "name", "source", "category", "color"])?
+    let word = agent_text(row, "source")?
+    // Files outside the show, devices and addresses are not for an agent to name.
+    if !(word.starts_with("admission:") || word.starts_with("media:asset://") || word.starts_with("image:asset://") || word.starts_with("solid:") || word == "bars" || word.starts_with("bars:")) { fail agent_bad("source") }
+    freemix.protocol.WireBatchInput {
+        input: freemix.protocol.WireInputId { value: agent_id(row, "input")? }, name: agent_text(row, "name")?,
+        source: freemix.routing.input_source(word) catch { _ => fail agent_bad("source") },
+        category: if agent_has(row, "category") { .Some(agent_id(row, "category")?) } else { .None },
+        color: if agent_has(row, "color") { freemix.routing.input_color(agent_text(row, "color")?) catch { _ => fail agent_bad("color") } } else { .None },
+    }
+}
+
+priv fn agent_sources_input(path: str, args: std.json.Value) -> freemix.protocol.InputCommand fails { AgentError } {
+    match path {
+        "inputs.addSource" => .Create { input: agent_switch_input(args)?, name: agent_text(args, "name")?, source: .Admitted { admission: agent_id(args, "source")? } },
+        "inputs.replaceSource" => .Replace { input: agent_switch_input(args)?, source: .Admitted { admission: agent_id(args, "source")? } },
+        "inputs.setCategory" => .Category { input: agent_switch_input(args)?, category: if agent_has(args, "category") { .Some(agent_id(args, "category")?) } else { .None } },
+        "inputs.setCategories" => {
+            let categories: Vec<freemix.protocol.InputCategoryStatus> = []
+            for i in 0..agent_replay_rows(args, "categories", freemix.protocol.MAX_INPUT_CATEGORIES)? {
+                let .Some(word) = agent_replay_row(args, "categories", i)?.as_str() else { fail agent_bad("categories") }
+                let pair = std.text.split_once(word, "~") catch { _ => fail agent_bad("categories") }
+                let id = std.num.parse_u64(pair.before) catch { _ => fail agent_bad("categories") }
+                categories.push(freemix.protocol.InputCategoryStatus { id, name: pair.after.clone() })
+            }
+            .Categories { categories }
+        }
+        "inputs.batch" => {
+            let items: Vec<freemix.protocol.WireBatchInput> = []
+            for i in 0..agent_replay_rows(args, "rows", freemix.protocol.MAX_BATCH_IMPORT_ITEMS)? {
+                items.push(agent_batch_row(agent_replay_row(args, "rows", i)?) catch { e => fail agent_replay_row_error("rows", i, e) })
+            }
+            .Batch { items }
+        }
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_sources_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "sources.list" {
+        let from: u32 = if agent_has(args, "from") { agent_small(args, "from")? } else { 0 }
+        return .Ask(.AdmissionRequest(freemix.protocol.AdmissionRequest { request_id: id.clone(), action: .List { from } }))
+    }
+    let operation = agent_sources_input(path, args)?
+    operation.validate() catch { _ => fail agent_bad(if path == "inputs.batch" { "rows" } else { "input, name or source" }) }
+    .Change(.Inputs { operation })
+}
+
+priv fn agent_sources_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    let .Admission(page) = msg else { return .None }
+    if page.request_id != id { return .None }
+    if page.server != server { fail agent_foreign() }
+    let rows: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for row in page.rows {
+        let one = std.json.object()
+        one.push("source", agent_string("${row.id}"))
+        one.push("name", agent_string(row.name))
+        one.push("kind", agent_string(row.kind))
+        one.push("state", agent_string(row.state))
+        if !row.reason.is_empty() { one.push("reason", agent_string(row.reason)) }
+        let inputs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for input in row.inputs { inputs.push(agent_string("${input}")) }
+        one.push("inputs", .List { items: move inputs })
+        rows.push(one.finish())
+    }
+    let out = std.json.object()
+    out.push("sources", .List { items: move rows })
+    out.push("from", agent_value(page.from)?)
+    out.push("total", agent_value(page.total)?)
+    .Some(AgentReply { revision: 0, data: out.finish() })
+}

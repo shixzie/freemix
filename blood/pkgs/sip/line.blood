@@ -1,0 +1,300 @@
+/// The sound of one call: RTP and RTCP both ways, dialled digits, and the way down to 8 kHz.
+namespace freemix.sip
+
+pub const SIP_FRAME: u64 = 160
+priv const FRAME_MS: u64 = 20
+priv const DOWN_STEP: u64 = 6
+priv const DOWN_TAPS: u64 = 144
+/// The telephone's band ends at 3.4 kHz; above 4 kHz it would fold back.
+priv const DOWN_EDGE_HZ: f32 = 3_600.0
+/// The studio's sound waits this long before it goes out, and at most this long.
+priv const BACK_START: u64 = 480
+priv const BACK_MOST: u64 = 2_400
+priv const RTCP_EVERY_MS: u64 = 5_000
+priv const MAX_PRESSED: u64 = 32
+priv const DIGITS: str = "0123456789*#ABCD"
+
+pub struct SipDown {
+    priv taps: Vec<f32>
+    priv past: Vec<f32>
+}
+
+pub fn SipDown.new() -> SipDown {
+    let taps: Vec<f32> = []
+    let sum: f32 = 0.0
+    let middle = (DOWN_TAPS - 1).to_f32() / 2.0
+    for i in 0..DOWN_TAPS {
+        // Never zero, for the middle lies between two taps.
+        let x = i.to_f32() - middle
+        let v = std.f32.sin(2.0 * std.f32.PI * DOWN_EDGE_HZ / 48_000.0 * x) / x * (0.5 + 0.5 * std.f32.cos(std.f32.PI * x / (middle + 1.0)))
+        taps.push(v)
+        sum += v
+    }
+    SipDown { taps: taps.map { v => v / sum }, past: Vec.filled(DOWN_TAPS - DOWN_STEP, 0.0f32) }
+}
+
+/// Interleaved stereo at 48 kHz to mono at 8 kHz. Whole groups of six frames, the rest waits.
+pub fn SipDown.take(mut d: SipDown, stereo: [f32]) -> Vec<f32> {
+    for i in 0..stereo.len / 2 { d.past.push((stereo[2 * i] + stereo[2 * i + 1]) * 0.5) }
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at + DOWN_TAPS <= d.past.len() {
+        let v: f32 = 0.0
+        for k in 0..DOWN_TAPS { v += d.taps[k] * d.past[at + k] }
+        out.push(v)
+        at += DOWN_STEP
+    }
+    d.past.drop_front(at)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct SipLineStats {
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    pub lost: i64 = 0
+    pub jitter_ms: u64 = 0
+    /// What they say of our sound: lost in the last interval, of 256.
+    pub their_loss: u8 = 0
+    /// Datagrams from elsewhere, or not RTP.
+    pub foreign: u64 = 0
+    pub play: SipPlayStats = SipPlayStats {}
+}
+
+pub struct SipDatagram {
+    pub rtcp: bool
+    pub to: std.sys.SocketAddr
+    pub bytes: Vec<u8>
+}
+
+pub struct SipLine {
+    priv media: SipMedia
+    /// Where signalling comes from: behind a router its SDP is mistaken about the address.
+    priv peer: std.sys.SocketAddr
+    priv from: Option<std.sys.SocketAddr> = .None
+    priv source: Option<u32> = .None
+    priv reception: freemix.network.RtpReception
+    priv play: SipPlayout
+    priv down: SipDown
+    priv back: Vec<f32> = []
+    priv flowing: bool = false
+    priv ssrc: u32
+    priv sequence: u16
+    priv stamp: u32
+    priv send_ms: u64
+    priv began: bool = false
+    priv rtcp_ms: u64
+    priv heard_ms: u64
+    priv octets: u32 = 0
+    /// The digit going out, how many packets of it did, and those waiting.
+    priv pressed: Vec<u8> = []
+    priv press_at: u64 = 0
+    priv press_stamp: u32 = 0
+    priv digit_stamp: Option<u32> = .None
+    priv digits: Vec<str> = []
+    priv stats: SipLineStats = SipLineStats {}
+}
+
+/// `random` is at least 10 bytes.
+pub fn SipLine.new(media: SipMedia, peer: std.sys.SocketAddr, random: [u8], now_ms: u64) -> SipLine requires random.len >= 10 {
+    SipLine {
+        media, peer, reception: freemix.network.RtpReception.new(0, 8_000), play: SipPlayout.new(), down: SipDown.new(),
+        ssrc: std.bytes.load_u32_be(random, 0), sequence: std.bytes.load_u16_be(random, 4) >> 1, stamp: std.bytes.load_u32_be(random, 6),
+        send_ms: now_ms, rtcp_ms: now_ms + 1_000, heard_ms: now_ms,
+    }
+}
+
+/// The call was agreed anew: on hold, back, or to another place.
+pub fn SipLine.change(mut l: SipLine, media: SipMedia, now_ms: u64) {
+    if l.media.at != media.at { l.from = .None }
+    if media.sends && !l.media.sends { l.play.reset() }
+    l.media = media
+    l.heard_ms = now_ms
+}
+
+pub fn SipLine.media(l: SipLine) -> SipMedia { l.media }
+
+pub fn SipLine.stats(l: SipLine) -> SipLineStats {
+    let out = l.stats
+    out.play = l.play.stats()
+    out
+}
+
+/// How long nothing came although they should be sending.
+pub fn SipLine.silent_ms(l: SipLine, now_ms: u64) -> u64 { if l.media.sends { now_ms.saturating_sub(l.heard_ms) } else { 0 } }
+
+pub fn SipLine.take_digits(mut l: SipLine) -> Vec<str> { std.mem.replace(mut l.digits, []) }
+
+/// The first sender with the address of the SDP or of the signalling counts, and nobody after it.
+priv fn line_knows(l: SipLine, from: std.sys.SocketAddr) -> bool {
+    match l.from {
+        .Some(known) => known == from,
+        .None => sip_same_host(from, l.media.at) || sip_same_host(from, l.peer),
+    }
+}
+
+/// One datagram on the call's port for sound.
+pub fn SipLine.packet(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8]) {
+    let packet = freemix.network.RtpPacket.parse(bytes) catch { _ => {
+        l.stats.foreign += 1
+        return
+    } }
+    if !line_knows(l, from) {
+        l.stats.foreign += 1
+        return
+    }
+    l.from = .Some(from)
+    l.heard_ms = now_ms
+    if l.source != .Some(packet.ssrc) {
+        l.source = .Some(packet.ssrc)
+        l.reception = freemix.network.RtpReception.new(packet.ssrc, 8_000)
+        l.play.reset()
+        l.digit_stamp = .None
+    }
+    l.reception.packet(now_ms, packet.sequence, packet.timestamp)
+    l.stats.received += 1
+    if l.media.digits == .Some(packet.payload_type) {
+        // Three packets end a digit and all of one have the same timestamp, so one is enough.
+        if packet.payload.len() >= 4 && packet.payload[0] < 16 && l.digit_stamp != .Some(packet.timestamp) {
+            l.digit_stamp = .Some(packet.timestamp)
+            let k = packet.payload[0].to_u64()
+            if l.digits.len() < MAX_PRESSED { l.digits.push(DIGITS[k..k + 1].clone()) }
+        }
+        return
+    }
+    // Both laws are taken whenever they come; their types never mean anything else.
+    let pcmu = packet.payload_type == 0
+    if !pcmu && packet.payload_type != 8 { return }
+    if packet.payload.len() > 960 || !l.media.sends { return }
+    let samples: Vec<f32> = Vec.with_capacity(packet.payload.len())
+    for b in packet.payload { samples.push((if pcmu { freemix.network.pcmu_decode(b) } else { freemix.network.pcma_decode(b) }).to_f32() / 32_768.0) }
+    l.play.push(packet.timestamp, samples.view_of())
+}
+
+/// One datagram on the port after it.
+pub fn SipLine.report(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, bytes: [u8]) {
+    if !(sip_same_host(from, l.media.at) || sip_same_host(from, l.peer)) { return }
+    let packets = freemix.network.rtcp_parse(bytes, false) catch { _ => return }
+    for p in packets {
+        match p {
+            .SenderReport { ssrc, ntp, reports, .. } => {
+                if l.source == .Some(ssrc) { l.reception.sender_report(now_ms, ntp) }
+                for r in reports { if r.ssrc == l.ssrc { l.stats.their_loss = r.fraction } }
+            }
+            .ReceiverReport { reports, .. } => for r in reports { if r.ssrc == l.ssrc { l.stats.their_loss = r.fraction } },
+            _ => {}
+        }
+    }
+}
+
+/// The caller, mono at 48 kHz: exactly `frames` samples.
+pub fn SipLine.hear(mut l: SipLine, frames: u64) -> Vec<f32> { l.play.pull(frames) }
+
+/// What the caller is to hear: interleaved stereo at 48 kHz.
+pub fn SipLine.speak(mut l: SipLine, stereo: [f32]) {
+    for v in l.down.take(stereo) { l.back.push(v) }
+    if l.back.len() > BACK_MOST { l.back.drop_front(l.back.len() - BACK_START) }
+}
+
+/// Dials into the call. Characters that no telephone has are left out.
+pub fn SipLine.press(mut l: SipLine, keys: str) {
+    for i in 0..keys.len() {
+        let b = keys.byte(i)
+        for k in 0..DIGITS.len() { if DIGITS.byte(k) == b && l.pressed.len() < MAX_PRESSED { l.pressed.push(k.to_u8()) } }
+    }
+}
+
+/// 160 samples of what waits. A little is taken more or less, stretched over the frame, so that
+/// two clocks that differ neither starve nor overfill it.
+priv fn line_frame(mut l: SipLine) -> Vec<f32> {
+    if !l.flowing && l.back.len() >= BACK_START { l.flowing = true }
+    if !l.flowing || l.back.len() < SIP_FRAME + 2 {
+        l.flowing = false
+        return Vec.filled(SIP_FRAME, 0.0f32)
+    }
+    let count = if l.back.len() > BACK_START + SIP_FRAME * 2 { SIP_FRAME + 1 } else if l.back.len() < SIP_FRAME * 2 { SIP_FRAME - 1 } else { SIP_FRAME }
+    let out: Vec<f32> = l.back[..SIP_FRAME].to_vec()
+    if count != SIP_FRAME {
+        for i in 0..SIP_FRAME {
+            let at = i * count
+            let k = at / SIP_FRAME
+            let part = (at % SIP_FRAME).to_f32() / SIP_FRAME.to_f32()
+            out[i] = l.back[k] * (1.0 - part) + l.back[k + 1] * part
+        }
+    }
+    l.back.drop_front(count)
+    out
+}
+
+/// Everything that is due by now.
+pub fn SipLine.sends(mut l: SipLine, now_ms: u64) -> Vec<SipDatagram> {
+    let out: Vec<SipDatagram> = []
+    // After a pause of the whole process nothing is made up for.
+    if now_ms > l.send_ms + 200 { l.send_ms = now_ms }
+    let to = l.from ?? l.media.at
+    while now_ms >= l.send_ms {
+        l.send_ms += FRAME_MS
+        let frame = line_frame(mut l)
+        l.stamp = l.stamp.wrapping_add(SIP_FRAME.to_u32())
+        if !l.media.hears { continue }
+        let kind = l.media.codec.payload_type()
+        let stamp = l.stamp
+        let payload: Vec<u8> = []
+        let first = !l.began
+        if l.media.digits is .Some(digits) && !l.pressed.is_empty() {
+            // 100 ms of a digit, its end three times, and 60 ms of nothing before the next.
+            if l.press_at == 0 { l.press_stamp = l.stamp }
+            let k = l.press_at
+            l.press_at += 1
+            if k < 8 {
+                kind = digits
+                stamp = l.press_stamp
+                first = k == 0
+                let long = std.num.min(k + 1, 6) * SIP_FRAME
+                payload = [l.pressed[0], if k >= 5 { 0x8a } else { 0x0a }, (long >> 8).to_u8(), (long & 255).to_u8()]
+            } else if k >= 11 {
+                l.pressed.drop_front(1)
+                l.press_at = 0
+            }
+        }
+        if payload.is_empty() {
+            for s in frame {
+                let v = (std.num.clamp(s, -1.0, 1.0) * 32_767.0).to_i32()
+                payload.push(if l.media.codec == .Pcmu { freemix.network.pcmu_encode(v) } else { freemix.network.pcma_encode(v) })
+            }
+        }
+        l.sequence = l.sequence.wrapping_add(1)
+        l.octets = l.octets.wrapping_add(payload.len().to_u32())
+        let packet = freemix.network.RtpPacket { marker: first, payload_type: kind, sequence: l.sequence, timestamp: stamp, ssrc: l.ssrc, csrc: [], extension: .None, payload }
+        let bytes = packet.build() catch { _ => continue }
+        l.began = true
+        l.stats.sent += 1
+        out.push(SipDatagram { rtcp: false, to, bytes })
+    }
+    if now_ms >= l.rtcp_ms {
+        l.rtcp_ms = now_ms + RTCP_EVERY_MS
+        let reports: Vec<freemix.network.RtcpReport> = []
+        if l.source is .Some(_) {
+            let r = l.reception.report(now_ms)
+            l.stats.lost = r.lost
+            l.stats.jitter_ms = r.jitter.to_u64() / 8
+            reports.push(r)
+        }
+        // The clock of the reports need only run evenly; nobody lines it up with the wall.
+        let ntp = ((now_ms / 1000) << 32) | (((now_ms % 1000) << 32) / 1000)
+        let head: freemix.network.RtcpPacket = if l.began { .SenderReport { ssrc: l.ssrc, ntp, rtp_time: l.stamp, packets: (l.stats.sent & 0xffff_ffff).to_u32(), octets: l.octets, reports } }
+            else { .ReceiverReport { ssrc: l.ssrc, reports } }
+        let bytes = freemix.network.rtcp_build([head, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: l.ssrc, cname: "freemix" }] }]) catch { _ => return out }
+        if to.port() < 65_535 { out.push(SipDatagram { rtcp: true, to: to.with_port(to.port() + 1), bytes }) }
+    }
+    out
+}
+
+/// Says that the sound ends. For the last moment of a call.
+pub fn SipLine.goodbye(l: SipLine) -> Option<SipDatagram> {
+    let to = l.from ?? l.media.at
+    if !l.began || to.port() == 65_535 { return .None }
+    let bytes = freemix.network.rtcp_build([.ReceiverReport { ssrc: l.ssrc, reports: [] }, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: l.ssrc, cname: "freemix" }] },
+        .Bye { sources: [l.ssrc] }]) catch { _ => return .None }
+    .Some(SipDatagram { rtcp: true, to: to.with_port(to.port() + 1), bytes })
+}

@@ -147,7 +147,7 @@ priv fn output_grid(
     for i in 0..cells.len() {
         for j in 0..i { if cells[i] == cells[j] { fail VideoError.InvalidOutput(id.value) } }
     }
-    let c = begin(mut cache, show, project, width, height)?
+    let c = canvas_now(show, project, width, height)?
     let grid = try {
         freemix.compositor.plan_grid(width, height, freemix.compositor.GridLayout.for_cells(cells.len())?, cells.len())?
     } catch { _ => fail VideoError.InvalidCanvas }

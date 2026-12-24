@@ -103,10 +103,10 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     solo
 }
 
-priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, reads: u64, bus: u64, block: [f32], l: f32, r: f32) {
+priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, reads: u64, bus: u64, block: [f32], g: Ramp) {
     for mix in mut mixes {
         if excludes(mix.minus, heard, reads) { continue }
-        freemix.audio.mix_accumulate_stereo_at(block, l, r, mut mix.samples, bus * block.len())
+        accumulate_ramp(block, g, mut mix.samples[bus * block.len()..(bus + 1) * block.len()])
     }
 }
 
@@ -123,6 +123,8 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     if frozen {
         ch.stereo = StereoPeaks {}
         ch.level = .None
+        ch.fade = .None
+        ch.sends = .None
         ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15)
         return
     }
@@ -132,7 +134,12 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     let l = pl * bl * fader
     let r = pr * br * fader
     let level = ride(ch.level, Level { left: l, right: r })
-    ch.level = if strip.muted || ch.group_mute { .None } else { .Some(level.to) }
+    let muted = strip.muted || ch.group_mute
+    ch.level = if muted { .None } else { .Some(level.to) }
+    let fade = mute_fade(ch.fade, muted)
+    ch.fade = .Some(fade.to)
+    let sends = send_glides(ch.sends, strip)
+    ch.sends = .Some(send_levels(sends))
     let selected = strip.soloed || ch.group_solo
     ch.stereo = StereoPeaks {}
     if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
@@ -143,10 +150,11 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     for h in mut phones { cue_headphones(mut h, k, block, level) }
     let wanted = !is_silent(gate) || buses_want(buses, k)
     for lane in lanes { if !is_silent(lane.gains[k]) { wanted = true } }
-    if !wanted || strip.muted || ch.group_mute {
+    if !wanted || is_silent(fade) {
         ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15)
         return
     }
+    apply_ramp(mut block, fade)
     glide_block(block, level, mut scratch)
     for lane in mut lanes { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) }
     for lane in mut buses.lanes { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) }
@@ -162,10 +170,9 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
         apply_glide(mut scratch, auto.views[AUX_VIEW].glide)
         for j in 0..strip.aux_sends.len() {
             let s = strip.aux_sends[j]
-            if !s.enabled || s.pre_fader { continue }
-            let g = linear(s.level_millidb)
-            send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, g, g)
-            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, scratch, g, g)
+            if s.pre_fader || is_silent(sends[j]) { continue }
+            send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, sends[j])
+            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, scratch, sends[j])
         }
         glide_block(block, level, mut scratch)
     }
@@ -175,19 +182,18 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     if audible { ch.stereo = peaks }
     ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
     if strip.master_send && audible {
-        send(mut mixes, ch.heard, ch.patch.reads, 0, scratch, 1.0, 1.0)
-        send(mut buses.dry, ch.heard, ch.patch.reads, 0, scratch, 1.0, 1.0)
+        send(mut mixes, ch.heard, ch.patch.reads, 0, scratch, Ramp {})
+        send(mut buses.dry, ch.heard, ch.patch.reads, 0, scratch, Ramp {})
     }
     for j in 0..strip.aux_sends.len() {
         let s = strip.aux_sends[j]
-        if !s.enabled { continue }
-        let g = linear(s.level_millidb)
+        if is_silent(sends[j]) { continue }
         if s.pre_fader {
-            send(mut mixes, ch.heard, ch.patch.reads, j+1, block, g, g)
-            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, block, g, g)
+            send(mut mixes, ch.heard, ch.patch.reads, j+1, block, sends[j])
+            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, block, sends[j])
         } else if !split {
-            send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, g, g)
-            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, scratch, g, g)
+            send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, sends[j])
+            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, scratch, sends[j])
         }
     }
 }
@@ -338,7 +344,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         finish_mix(mut mix, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n], a.bank.cues[1], tracks)?
     }
     commit_buses(mut a.buses, show, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n], a.bank.cues[1], tracks)?
-    a.levels = .Some(bus_levels(gains, show))
+    a.levels = .Some(bus_levels(gains))
     a.fade = program_fade(show)
     for lane in mut a.lanes {
         if lane.feed is .Mix(number) && number <= 16 && a.bank.cues[number.to_u64()] is .Some(cue) {
@@ -363,9 +369,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         }
         if d.project_bus is .Some(i) {
             let gain = a.project.gain[i].to_f32()
-            // Silence may be a mute, which is a cut.
-            let last = d.level ?? gain
-            ramp.from *= if last == 0.0 || gain == 0.0 { gain } else { last }
+            ramp.from *= d.level ?? gain
             ramp.to *= gain
             d.level = .Some(gain)
         }

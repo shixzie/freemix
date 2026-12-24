@@ -104,7 +104,7 @@ priv fn classify(reason: str, fallback: DeviceError) -> DeviceError {
 // children. Use the same environment for probe and acquisition.
 priv fn invoke(program: str, args: Vec<str>, limit: u64, timeout_ms: u64) -> std.sys.BytesOutput
     needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
-    let cmd = std.sys.command(program)
+    let cmd = std.sys.command(freemix.install.program_path(freemix.install.own_dir(), program))
     for arg in args { std.sys.arg(mut cmd, arg) }
     let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
     for name in ["HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR", "PIPEWIRE_REMOTE"] {

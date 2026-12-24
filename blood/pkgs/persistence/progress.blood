@@ -13,7 +13,8 @@ pub struct JournalProgress {
     pub project_sha256: str
     pub frame: u64
     pub movie: Option<freemix.model.PlaylistMovie> = .None
-    /// New anchors of running timers, after the machine's clock was set.
+    /// New anchors of running timers, after the machine's clock was set. They
+    /// have a file of their own: an older daemon refuses a mark that has them.
     @std.Json(omit_empty: true) pub timers: Vec<ProgressTimer> = []
 }
 
@@ -46,8 +47,47 @@ priv struct ProgressDocument {
     checksum: str
 }
 
+/// A mark as another version may have written it: with fields unknown here.
+@derive(Eq, Show, std.Json)
+priv struct SavedProgress {
+    sequence: u64
+    revision: u64
+    project_sha256: str
+    frame: u64
+    movie: Option<freemix.model.PlaylistMovie> = .None
+    timers: Vec<ProgressTimer> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SavedDocument { progress: SavedProgress, checksum: str }
+
+/// The anchors, bound to the same project and watermarks as the mark.
+@derive(Eq, Show, std.Json)
+priv struct TimerAnchors {
+    sequence: u64
+    revision: u64
+    project_sha256: str
+    timers: Vec<ProgressTimer>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AnchorDocument { anchors: TimerAnchors, checksum: str }
+
 pub fn journal_progress_path(root: str) -> str {
     join_path(journal_directory(root), "journal_progress")
+}
+
+pub fn journal_timers_path(root: str) -> str {
+    join_path(journal_directory(root), "journal_timers")
+}
+
+/// The checksum covers the bytes as they were written, so it also holds for
+/// fields that this version does not know: `{"NAME":BODY,"checksum":"SUM"}`.
+priv fn sealed_body(text: str, name: str, checksum: str) -> bool {
+    let head = "{\"${name}\":"
+    let tail = ",\"checksum\":\"${checksum}\"}"
+    if !text.starts_with(head) || !text.ends_with(tail) || text.len < head.len + tail.len { return false }
+    checksum == sha256_text(text[head.len..text.len - tail.len].clone())
 }
 
 pub fn project_digest(project: freemix.model.Project) -> str fails { PersistenceError } {
@@ -60,13 +100,12 @@ priv fn invalid_progress() -> PersistenceError {
 
 /// Check the parent and leaf separately. A dangling symlink is not an
 /// absent file, and no recovery operation may redirect to another bundle.
-priv fn progress_exists(root: str) -> bool needs { std.sys.Fs } fails { PersistenceError } {
+priv fn progress_exists(root: str, path: str) -> bool needs { std.sys.Fs } fails { PersistenceError } {
     let dir = journal_directory(root)
     let st = std.sys.Fs.lstat(dir) catch {
         e => { if e.kind == .NotFound { return false }; fail fs_io_error(dir, e) }
     }
     if st.kind != .Dir { fail invalid_progress() }
-    let path = journal_progress_path(root)
     let leaf = std.sys.Fs.lstat(path) catch {
         e => { if e.kind == .NotFound { return false }; fail fs_io_error(path, e) }
     }
@@ -78,19 +117,39 @@ pub fn write_journal_progress(root: str, progress: JournalProgress) needs { std.
     require_bundle_root(root)?
     if progress.revision > progress.sequence || progress.project_sha256.len() != 64 ||
         progress.frame > freemix.model.MAX_PLAYLIST_FRAME { fail invalid_progress() }
-    let replacing = progress_exists(root)?
+    let replacing = progress_exists(root, journal_progress_path(root))?
     ensure_dir(journal_directory(root))?
-    let checksum = sha256_text(std.json.encode(progress))
-    let bytes = std.bytes.of_str(std.json.encode(ProgressDocument { progress: progress.clone(), checksum }))
+    // First the anchors: they hold with the mark that is there already.
+    write_timer_anchors(root, progress)?
+    let mark = JournalProgress { timers: [], ..progress.clone() }
+    let checksum = sha256_text(std.json.encode(mark))
+    let bytes = std.bytes.of_str(std.json.encode(ProgressDocument { progress: move mark, checksum }))
     if bytes.len() > MAX_JOURNAL_PROGRESS_BYTES { fail invalid_progress() }
     publish_private(journal_progress_path(root), bytes)?
     // The first idle sample can create journal/ before the first command.
     if !replacing { sync_manifest_directory(root)? }
 }
 
+priv fn write_timer_anchors(root: str, progress: JournalProgress) needs { std.sys.Fs } fails { PersistenceError } {
+    let path = journal_timers_path(root)
+    if progress.timers.is_empty() { discard_file(root, path)?; return }
+    if progress.timers.len() > MAX_PROGRESS_TIMERS { fail invalid_progress() }
+    let _ = progress_exists(root, path)?
+    let anchors = TimerAnchors { sequence: progress.sequence, revision: progress.revision,
+        project_sha256: progress.project_sha256.clone(), timers: progress.timers.clone() }
+    let checksum = sha256_text(std.json.encode(anchors))
+    let bytes = std.bytes.of_str(std.json.encode(AnchorDocument { anchors: move anchors, checksum }))
+    if bytes.len() > MAX_JOURNAL_PROGRESS_BYTES { fail invalid_progress() }
+    publish_private(path, bytes)?
+}
+
 priv fn discard_progress(root: str) needs { std.sys.Fs } fails { PersistenceError } {
-    if !progress_exists(root)? { return }
-    let path = journal_progress_path(root)
+    discard_file(root, journal_timers_path(root))?
+    discard_file(root, journal_progress_path(root))?
+}
+
+priv fn discard_file(root: str, path: str) needs { std.sys.Fs } fails { PersistenceError } {
+    if !progress_exists(root, path)? { return }
     std.sys.Fs.remove(path) catch { e => fail fs_io_detail(path, e) }
     let dir = journal_directory(root)
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail fs_io_detail(dir, e) }
@@ -133,22 +192,33 @@ pub fn verify_progress(base: freemix.model.Project, progress: JournalProgress) f
     }
 }
 
-priv fn read_progress(root: str, project: freemix.model.Project, sequence: u64, revision: u64)
-    -> Option<JournalProgress> needs { std.sys.Fs } fails { PersistenceError } {
-    if !progress_exists(root)? { return .None }
-    let path = journal_progress_path(root)
+priv fn read_sealed(root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { PersistenceError } {
+    if !progress_exists(root, path)? { return .None }
     let st = std.sys.Fs.lstat(path) catch { e => fail fs_io_error(path, e) }
     if st.len > MAX_JOURNAL_PROGRESS_BYTES {
         fail PersistenceError.TooLarge { what: "journal progress", bytes: st.len, maximum: MAX_JOURNAL_PROGRESS_BYTES }
     }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_JOURNAL_PROGRESS_BYTES) catch { e => fail fs_io_error(path, e) }
-    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail invalid_progress() }
-    let doc = std.json.decode<ProgressDocument>(text) catch { _ => fail invalid_progress() }
-    let mark = doc.progress
-    if doc.checksum != sha256_text(std.json.encode(mark)) { fail invalid_progress() }
-    if mark.sequence != sequence || mark.revision != revision || mark.project_sha256 != project_digest(project)? {
+    .Some(std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail invalid_progress() })
+}
+
+priv fn read_progress(root: str, project: freemix.model.Project, sequence: u64, revision: u64)
+    -> Option<JournalProgress> needs { std.sys.Fs } fails { PersistenceError } {
+    let .Some(text) = read_sealed(root, journal_progress_path(root))? else { return .None }
+    let doc = std.json.decode<SavedDocument>(text) catch { _ => fail invalid_progress() }
+    if !sealed_body(text, "progress", doc.checksum) { fail invalid_progress() }
+    let saved = doc.progress
+    let digest = project_digest(project)?
+    if saved.sequence != sequence || saved.revision != revision || saved.project_sha256 != digest {
         // A worker may have finished an older write after the next append.
         return .None
+    }
+    let mark = JournalProgress { sequence, revision, project_sha256: digest, frame: saved.frame, movie: saved.movie, timers: saved.timers.clone() }
+    if read_sealed(root, journal_timers_path(root))? is .Some(more) {
+        let own = std.json.decode<AnchorDocument>(more) catch { _ => fail invalid_progress() }
+        if !sealed_body(more, "anchors", own.checksum) { fail invalid_progress() }
+        let a = own.anchors
+        if a.sequence == sequence && a.revision == revision && a.project_sha256 == mark.project_sha256 { mark.timers = a.timers.clone() }
     }
     verify_progress(project, mark)?
     .Some(mark)

@@ -1,0 +1,354 @@
+namespace freemix.webui
+
+// The control room in a browser (RC-007). It has no rules of its own: the
+// gateway feeds Studio's reducer (`freemix.ui`) what a session of Studio is
+// sent, and the reducer decides what an operator may do and which command that
+// is. This file only turns its state into what the page draws, and a press on
+// the page into the reducer's message.
+
+/// Input tiles of the picture. The other inputs have buttons without one.
+pub const ROOM_TILES: u64 = 16
+/// Longest transition the page can ask for.
+pub const ROOM_MAX_MS: u64 = 10_000
+
+/// The reducer after everything a new session gets. `None` when the show
+/// cannot be read, so that nothing is drawn or sent from half a state.
+pub fn room_studio(response: freemix.protocol.HandshakeResponse, snapshot: freemix.protocol.SnapshotMessage,
+    playlist: Option<freemix.protocol.PlaylistStateMessage>, now_ms: u64) -> Option<freemix.ui.StudioModel> {
+    let model = freemix.ui.StudioModel.new()
+    model.connection = .Ready
+    let greeted = freemix.ui.apply_server_message(model, .HandshakeResponse(response.clone()), now_ms)
+    let applied = freemix.ui.apply_server_message(greeted.model, .Snapshot(snapshot.clone()), now_ms)
+    if !applied.handled { return .None }
+    let state = applied.model.clone()
+    if playlist is .Some(message) {
+        let listed = freemix.ui.apply_server_message(state, .PlaylistState(message.clone()), now_ms)
+        if !listed.handled { return .None }
+        state = listed.model.clone()
+    }
+    if state.has_view { .Some(state) } else { .None }
+}
+
+/// One press on the page, as its form carries it.
+@derive(Eq, Show)
+pub struct RoomPress {
+    pub op: str
+    pub slot: u64 = 0
+    pub input: u64 = 0
+    pub ms: u64 = 0
+    pub kind: str = ""
+}
+
+@derive(Eq, Show)
+pub enum RoomAnswer {
+    Send(freemix.protocol.CommandPayload)
+    /// Why the reducer does not send it, in both languages.
+    Refused { en: str, es: str }
+    /// Not something this page can send.
+    Invalid
+}
+
+/// Milliseconds as frames of the show, to the nearest and never none.
+pub fn room_frames(ms: u64, rate: freemix.types.FrameRate) -> Option<u32> {
+    if ms == 0 || ms > ROOM_MAX_MS || rate.num == 0 || rate.den == 0 || rate.num > 1_000_000 || rate.den > 1_000_000 { return .None }
+    let part = rate.den * 1_000
+    .Some(std.num.max((ms * rate.num + part / 2) / part, 1).to_u32())
+}
+
+priv fn room_slot(press: RoomPress) -> Option<u8> {
+    if press.slot == 0 || press.slot > 255 { .None } else { .Some(press.slot.to_u8()) }
+}
+
+priv fn room_bank(model: freemix.ui.StudioModel, press: RoomPress) -> Option<freemix.protocol.BankCommand> {
+    let slot = room_slot(press)?
+    let number = freemix.protocol.WireMixNumber { number: slot }
+    let bank: freemix.protocol.BankCommand = match press.op {
+        "stinger" => .Stinger { slot: freemix.protocol.WireStingerSlotId { number: slot }, duration_frames: room_frames(press.ms, model.show_rate)? },
+        "mix-preview" => .SecondaryMixSelectPreview { number, source: .Input(freemix.protocol.WireInputId { value: press.input }) },
+        "mix-cut" => .SecondaryMixCut { number },
+        "mix-auto" => .SecondaryMixTransition { number, kind: freemix.protocol.AutoTransitionKind.from_token(press.kind)?,
+            duration_frames: room_frames(press.ms, model.show_rate)? },
+        "mix-take" => .SecondaryMixCutTo { number, source: .Input(freemix.protocol.WireInputId { value: press.input }) },
+        _ => return .None,
+    }
+    .Some(bank)
+}
+
+/// The reducer's message for a press.
+pub fn room_message(model: freemix.ui.StudioModel, press: RoomPress) -> Option<freemix.ui.StudioMsg> {
+    let input = freemix.types.InputId { value: press.input }
+    let message: freemix.ui.StudioMsg = match press.op {
+        "preview" if press.input != 0 => .SelectPreview(input),
+        "cut" => .Cut,
+        "auto" => .Transition { kind: freemix.protocol.AutoTransitionKind.from_token(press.kind)?, duration_frames: room_frames(press.ms, model.show_rate)? },
+        "black" | "restore" => .SetFadeToBlack { active: press.op == "black", duration_frames: room_frames(press.ms, model.show_rate)? },
+        "overlay-on" if press.input != 0 => .OverlayTake { channel: room_slot(press)?, source: input },
+        "overlay-off" => .OverlayOff { channel: room_slot(press)? },
+        "record" => .RecordStart(room_slot(press)?),
+        "record-stop" => .RecordStop(room_slot(press)?),
+        "stream" => .StreamStart(room_slot(press)?.to_u64()),
+        "stream-stop" => .StreamStop(room_slot(press)?.to_u64()),
+        "record-retry" => .OutputGroup(freemix.protocol.OutputGroupCommand { action: .Retry,
+            outputs: [.Recorder { slot: freemix.protocol.WireRecorderSlot { value: room_slot(press)? } }] }),
+        "stream-retry" => .OutputGroup(freemix.protocol.OutputGroupCommand { action: .Retry,
+            outputs: [.Stream { target: freemix.protocol.WireStreamTargetId { value: room_slot(press)?.to_u64() } }] }),
+        "list-go" => .Playlist(.Start { at: .Now, from: if press.input == 0 { .None } else { .Some(press.input) } }),
+        "list-stop" => .Playlist(.Stop),
+        "list-pause" => .Playlist(.Pause),
+        "list-resume" => .Playlist(.Resume),
+        "list-next" => .Playlist(.Next),
+        "list-back" => .Playlist(.Previous),
+        "list-jump" if press.input != 0 => .Playlist(.Jump { entry: press.input }),
+        "stinger" | "mix-preview" | "mix-cut" | "mix-auto" | "mix-take" => .Bank(room_bank(model, press)?),
+        _ => return .None,
+    }
+    .Some(message)
+}
+
+/// What a press comes to. Nothing of the reducer's guess about the outcome is
+/// kept: the page shows only what the show says afterwards.
+pub fn room_answer(model: freemix.ui.StudioModel, press: RoomPress) -> RoomAnswer {
+    let .Some(message) = room_message(model, press) else { return .Invalid }
+    let step = freemix.ui.update(model, message)
+    let commands = freemix.ui.emit(step)
+    if step.refused || commands.len() != 1 {
+        let (en, es) = room_reason(if step.notices.is_empty() { "" } else { step.notices[0].clone() })
+        return .Refused { en, es }
+    }
+    .Send(commands[0].clone())
+}
+
+/// Why the reducer would refuse this press now, or nothing.
+priv fn room_off(model: freemix.ui.StudioModel, press: RoomPress) -> Option<(str, str)> {
+    match room_answer(model, press) {
+        .Refused { en, es } => .Some((en, es)),
+        _ => .None,
+    }
+}
+
+/// The reducer's sentences for this page. One it does not know is still a
+/// refusal, in general words.
+pub fn room_reason(text: str) -> (str, str) {
+    for row in ROOM_REASONS { if row.0 == text { return (row.1.clone(), row.2.clone()) } }
+    if text.starts_with("Mix ") && text.ends_with(" needs an idle Preview bus for this Stinger.") {
+        return ("That mix needs a free Preview for this Stinger.", "Esa mezcla necesita una vista previa libre para este stinger.")
+    }
+    ("The show does not allow this right now.", "La producción no permite esto ahora mismo.")
+}
+
+/// Every sentence that `room_reason` can answer with.
+pub fn room_reasons() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [room_reason("Mix 2 needs an idle Preview bus for this Stinger."), room_reason("")]
+    for row in ROOM_REASONS { out.push((row.1.clone(), row.2.clone())) }
+    out
+}
+
+priv const ROOM_REASONS: [(str, str, str); 30] = [
+    ("this session lacks the select_preview permission", "Your role may not choose Preview.", "Tu rol no puede elegir la vista previa."),
+    ("this session lacks the transition permission", "Your role may not switch the show or run outputs.", "Tu rol no puede conmutar la producción ni manejar las salidas."),
+    ("this session lacks the control_audio permission", "Your role may not change the sound.", "Tu rol no puede cambiar el sonido."),
+    ("this session lacks the edit_project permission", "Your role may not edit the project.", "Tu rol no puede editar el proyecto."),
+    ("a manual T-bar transition is in progress", "Someone is moving the T-bar.", "Alguien está moviendo la palanca de transición."),
+    ("a transition is in progress; wait for it to finish", "A transition is running. Wait for it to end.", "Hay una transición en curso. Espera a que termine."),
+    ("this input is on Program", "This input is already on Program.", "Esta entrada ya está en Programa."),
+    ("the input no longer exists", "This input is no longer in the show.", "Esta entrada ya no está en la producción."),
+    ("the current state does not allow it", "The show does not allow this right now.", "La producción no permite esto ahora mismo."),
+    ("Reopen this input before previewing it.", "This input is closed. Open it first.", "Esta entrada está cerrada. Ábrela primero."),
+    ("The Preview input is closed.", "The input on Preview is closed.", "La entrada en vista previa está cerrada."),
+    ("Configure this Stinger slot first.", "This Stinger slot is empty.", "Este espacio de stinger está vacío."),
+    ("Enable preload and save this slot before firing.", "This Stinger is not set to load ahead.", "Este stinger no está configurado para precargarse."),
+    ("Wait for this Stinger slot to be ready.", "This Stinger is still loading, or its file is missing.", "Este stinger aún se está cargando o falta su archivo."),
+    ("The Stinger cut point exceeds this duration.", "The duration is shorter than this Stinger’s cut point.", "La duración es menor que el punto de corte de este stinger."),
+    ("Main needs an idle Preview bus for this Stinger.", "Put another input on Preview first, and let transitions end.", "Pon antes otra entrada en vista previa y deja que terminen las transiciones."),
+    ("Choose a duration of 1 to 3600 frames.", "Choose a duration up to 10 seconds.", "Elige una duración de hasta 10 segundos."),
+    ("transition duration must be 1..=3600 frames", "Choose a duration up to 10 seconds.", "Elige una duración de hasta 10 segundos."),
+    ("A transition is running on this mix.", "A transition is running on this mix.", "Hay una transición en curso en esta mezcla."),
+    ("This mix has no Preview. Choose a direct take.", "This mix has no Preview. Take an input directly.", "Esta mezcla no tiene vista previa. Saca una entrada directamente."),
+    ("Direct takes require an output-only mix.", "This mix is switched through its Preview.", "Esta mezcla se conmuta desde su vista previa."),
+    ("That source is already on Program.", "That input is already on Program.", "Esa entrada ya está en Programa."),
+    ("Choose an existing source.", "This input is no longer in the show.", "Esta entrada ya no está en la producción."),
+    ("Choose a configured secondary mix.", "This mix is no longer in the show.", "Esta mezcla ya no está en la producción."),
+    ("Stop the active playlist first.", "The playlist is already running.", "La lista ya está en marcha."),
+    ("Enable at least one entry.", "The playlist has nothing to play.", "La lista no tiene nada que reproducir."),
+    ("Start the playlist before navigating.", "Start the playlist first.", "Inicia antes la lista."),
+    ("recorder slot must be 1 or 2", "There is no such recorder.", "Ese grabador no existe."),
+    ("a group names 1 to 7 different outputs", "There is no such output.", "Esa salida no existe."),
+    ("Wait for the complete playlist.", "The playlist is still loading.", "La lista aún se está cargando."),
+]
+
+// ------------------------------- what is drawn ------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct RoomInput {
+    pub id: u64
+    pub name: str
+    /// "program", "preview" or "idle".
+    pub light: str
+    /// Its place in the picture, from 1; 0 has none.
+    pub tile: u64
+    /// Why it cannot go to Preview: an index into `why`, or 0.
+    pub off: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoomOverlay { pub slot: u64, pub source: u64, pub on: bool }
+
+@derive(Eq, Show, std.Json)
+pub struct RoomStinger { pub slot: u64, pub input: u64, pub ready: bool }
+
+@derive(Eq, Show, std.Json)
+pub struct RoomMix {
+    pub slot: u64
+    pub name: str
+    /// 0 for nothing, or for another mix.
+    pub program: u64
+    pub preview: u64
+    /// It has no Preview of its own.
+    pub direct: bool
+    pub busy: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoomOutput {
+    /// "record" or "stream".
+    pub kind: str
+    pub slot: u64
+    pub name: str
+    pub wanted: bool
+    /// A state word of the stream, or "".
+    pub state: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoomEntry { pub id: u64, pub input: u64, pub live: bool, pub enabled: bool, pub frames: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct RoomList { pub state: str, pub entries: Vec<RoomEntry>, pub more: bool }
+
+/// Everything of the show that the page draws, for one role.
+@derive(Eq, Show, std.Json)
+pub struct RoomView {
+    pub revision: u64
+    pub frame: u64
+    pub show: str
+    pub program: u64
+    pub preview: u64
+    /// Frames of the running transition; 0 of 0 when there is none.
+    pub done: u64
+    pub total: u64
+    pub black: bool
+    /// 0 is the picture, 1000 is black.
+    pub dark: u64
+    pub inputs: Vec<RoomInput>
+    pub overlays: Vec<RoomOverlay>
+    pub stingers: Vec<RoomStinger>
+    pub mixes: Vec<RoomMix>
+    pub outputs: Vec<RoomOutput>
+    pub playlist: RoomList
+    /// Reasons in the page's two languages, "en|es". The first is empty.
+    pub why: Vec<str>
+    /// Indexes into `why` for Cut, Auto, black, overlays and outputs.
+    pub cut: u64
+    pub auto: u64
+    pub ftb: u64
+    pub layer: u64
+    pub output: u64
+}
+
+/// Rows of the playlist on the page.
+pub const ROOM_ENTRIES: u64 = 100
+
+priv fn room_note(mut why: Vec<str>, reason: Option<(str, str)>) -> u64 {
+    let .Some((en, es)) = reason else { return 0 }
+    let text = "${en}|${es}"
+    for i in 0..why.len() { if why[i] == text { return i } }
+    why.push(text)
+    why.len() - 1
+}
+
+priv fn room_source(source: Option<freemix.protocol.WireSecondaryMixSource>) -> u64 {
+    match source { .Some(.Input(id)) => id.value, _ => 0 }
+}
+
+/// The inputs in the picture: the first ones in the order of the show.
+pub fn room_tiles(snapshot: freemix.protocol.SnapshotMessage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in snapshot.inputs {
+        if out.len() == ROOM_TILES { break }
+        out.push(row.input.value)
+    }
+    out
+}
+
+/// `on_air` and `cued` say which lights are on, also inside mixes and scenes.
+pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.SnapshotMessage, on_air: Vec<u64>, cued: Vec<u64>) -> RoomView {
+    let why: Vec<str> = [""]
+    let inputs: Vec<RoomInput> = []
+    for entry in model.inputs {
+        let id = entry.input.value
+        let light = if on_air.contains(id) { "program" } else if cued.contains(id) { "preview" } else { "idle" }
+        inputs.push(RoomInput {
+            id, name: entry.name.clone(), light, tile: if inputs.len() < ROOM_TILES { inputs.len() + 1 } else { 0 },
+            off: room_note(mut why, room_off(model, RoomPress { op: "preview", input: id })),
+        })
+    }
+    let mixes: Vec<RoomMix> = []
+    for config in model.secondary_mixes {
+        for state in model.secondary_mix_states {
+            if state.number != config.number { continue }
+            mixes.push(RoomMix {
+                slot: config.number.number.to_u64(), name: config.name.clone(), program: room_source(state.program),
+                preview: room_source(state.preview), direct: config.mode is .OutputOnly, busy: state.kind.is_some(),
+            })
+        }
+    }
+    let outputs: Vec<RoomOutput> = []
+    for row in model.recordings {
+        outputs.push(RoomOutput { kind: "record", slot: row.slot.to_u64(), name: "", wanted: row.desired_active, state: "" })
+    }
+    for row in model.streams {
+        outputs.push(RoomOutput { kind: "stream", slot: row.target, name: row.name.clone(), wanted: row.desired_running, state: row.realized.token() })
+    }
+    let entries: Vec<RoomEntry> = []
+    let status = model.playlist_status
+    let live: Option<u64> = match status.state { .Playing { entry, .. } => .Some(entry), .Paused { entry, .. } => .Some(entry), _ => .None }
+    for row in status.entries {
+        if entries.len() == ROOM_ENTRIES { break }
+        entries.push(RoomEntry { id: row.id, input: row.input.value, live: live == .Some(row.id), enabled: row.enabled, frames: row.duration_frames })
+    }
+    let fade = RoomPress { op: "auto", kind: "fade", ms: 1_000 }
+    let black = model.realized_fade_to_black.target_active
+    RoomView {
+        revision: snapshot.revision, frame: snapshot.frame, show: model.show_name.clone(),
+        program: model.realized_program.value, preview: model.realized_preview.value,
+        done: snapshot.transition_elapsed_frames.to_u64(), total: snapshot.transition_duration_frames.to_u64(),
+        black, dark: std.num.min(model.realized_fade_to_black.position.numerator.to_u64() * 1_000 / freemix.protocol.FadeToBlackPosition.black().numerator.to_u64(), 1_000),
+        inputs, mixes, outputs,
+        overlays: snapshot.overlays.map { o => RoomOverlay { slot: o.channel.number.to_u64(), source: if o.source is .Some(s) { s.value } else { 0 }, on: o.active } },
+        stingers: model.stingers.map { s => RoomStinger { slot: s.slot.number.to_u64(), input: s.media_input.value, ready: s.preload && s.readiness == .Ready } },
+        playlist: RoomList {
+            state: match status.state { .Stopped => "stopped", .Armed { .. } => "armed", .Playing { .. } => "playing", .Paused { .. } => "paused", .Finished { .. } => "finished" },
+            more: status.entries.len() > entries.len(), entries,
+        },
+        cut: room_note(mut why, room_off(model, RoomPress { op: "cut" })), auto: room_note(mut why, room_off(model, fade)),
+        ftb: room_note(mut why, room_off(model, RoomPress { op: if black { "restore" } else { "black" }, ms: 1_000 })),
+        layer: room_note(mut why, room_off(model, RoomPress { op: "overlay-on", slot: 1, input: model.realized_program.value })),
+        output: room_note(mut why, room_off(model, RoomPress { op: "record", slot: 1 })),
+        why,
+    }
+}
+
+// ---------------------------------- sound ----------------------------------
+
+/// Studio's fader scale: 0 is the bottom and 1000 the top.
+pub fn room_fader_at(millidb: i32) -> u64 { freemix.ui.fader_slider_permille(millidb).to_u64() }
+pub fn room_fader_gain(at: u64) -> i32 { freemix.ui.slider_permille_to_mdb(std.num.min(at, 1_000).to_u16()) }
+pub fn room_gain_text(millidb: i32) -> str { freemix.ui.format_gain_text(millidb) }
+
+/// The lines of Studio's statistics page, "en|es".
+pub fn room_statistics(rows: Vec<freemix.protocol.StatisticsRow>) -> Vec<str> {
+    rows.map { row =>
+        let text = freemix.ui.station_row_text(row)
+        "${text.en}|${text.es}"
+    }
+}

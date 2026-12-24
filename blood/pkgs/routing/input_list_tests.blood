@@ -1,0 +1,29 @@
+namespace freemix.routing
+
+priv fn list_failure(text: str) -> str { match (try parse_input_list(text)) { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "batch import: CSV and JSON give the same rows, quotes and all" {
+    let csv = "\u{feff}Name,source,id,category,color\r\n\"Truck, \"\"A\"\"\",admission:3,,Remotes,teal\r\nClip,/media/a b.mov,12,,\r\n\r\nBars,bars:1000,,,\r\n"
+    let json = r#"[{"name":"Truck, \"A\"","source":"admission:3","category":"Remotes","color":"teal"},{"id":12,"name":"Clip","source":"/media/a b.mov"},{"name":"Bars","source":"bars:1000"}]"#
+    let rows = parse_input_list(csv)?
+    assert rows == parse_input_list(json)? && rows.len() == 3 && rows[0].name == "Truck, \"A\""
+    assert rows[0].source == .Admitted { admission: 3 } && rows[1].source == .Media { uri: "/media/a b.mov" }
+    assert is_input_list(csv) && is_input_list(json) && is_input_list("id,name,source\n") && !is_input_list("clip.mov\nother, name.mov")
+    let groups = [freemix.protocol.InputCategoryStatus { id: 4, name: "Remotes" }].to_vec()
+    let .Batch { items } = place_input_list(rows, [], groups.view_of())? else { assert false; return }
+    assert items[0].input.value == 13 && items[1].input.value == 12 && items[2].input.value == 14 && items[0].category == .Some(4)
+    assert (try place_input_list(rows, [], [])) is .Err(e) && e.message.starts_with("row 1:")
+}
+
+test "batch import: a wrong row is named and never quoted" {
+    assert list_failure("name,source\nA,bars\nB,secret-thing").starts_with("row 2:") && !list_failure("name,source\nB,secret-thing").contains("secret")
+    assert list_failure("name,source\nA").starts_with("row 1:")
+    assert list_failure("name,source\n\"A,bars").contains("not closed")
+    assert list_failure("name,colour,source\nA,red,bars").contains("unknown column")
+    assert list_failure("name\nA").contains("columns") && list_failure("").contains("columns") && list_failure("name,source\n").contains("1 to 64")
+    assert list_failure(r#"[{"name":"A","source":"bars","colour":"red"}]"#).contains("unknown name")
+    assert list_failure(r#"[{"name":"A","source":["bars"]}]"#).contains("text or a number") && list_failure("[").contains("JSON")
+    assert list_failure("name,source\nA,scene:2").contains("by itself") && list_failure("id,name,source\n-1,A,bars").contains("positive")
+    let twins = parse_input_list("id,name,source\n5,A,bars\n5,B,bars")?
+    assert (try place_input_list(twins, [], [])).is_err()
+}

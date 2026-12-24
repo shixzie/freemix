@@ -1,0 +1,7 @@
+/// `freemix.timecode_ltc`: SMPTE 12M linear timecode as sound, read and written, and MIDI timecode as bytes.
+Package {
+    name: "freemix.timecode_ltc"
+    deps: [
+        Dep { name: "freemix.types" }
+    ]
+}

@@ -182,7 +182,8 @@ priv fn status_of(s: Source) -> SourceStatus {
         id: s.id, state, paused: s.paused, generation: s.generation, clip: at.clip, position_ms: at.base_ms,
         duration_ms: duration, growth: growth_status(s), buffered_frames: s.frames.len(), buffered_samples: held(s), dropped: s.dropped,
         underruns: s.underruns, reconnects: s.reconnects, last_error: s.last_error, message_bytes: s.messages,
-        channels, tls_unchecked: s.spec.input is .Url(url) && tls_unchecked(url)
+        channels, tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
+        parked: s.parked
     }
 }
 
@@ -195,11 +196,12 @@ priv struct Pass {
     child: Option<u64> = .None
 }
 
-priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } {
+priv fn pump_all(mut t: Table, now: u64, short: bool) -> Pass needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } {
     let pass = Pass {}
     bury(mut t.dead)
     share_burst(mut t.sources)
     for i in 0..t.sources.len() {
+        t.sources[i].short = short
         if pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
         if hungry(t.sources[i]) {
             pass.hungry = true
@@ -234,7 +236,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         let deadline = std.sys.Clock.now() + std.num.min<u64>(budget_ms, 1000) * NS_PER_MS
         loop {
             let now = std.sys.Clock.now()
-            let pass = state.with { mut t => pump_all(mut t, now) }
+            let pass = state.with { mut t => pump_all(mut t, now, budget_ms == 0) }
             if budget_ms == 0 || std.sys.Clock.now() >= deadline { break }
             if pass.moved { continue }
             if !pass.hungry { break }
@@ -268,6 +270,8 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         state.with_try { mut t =>
             let i = index_of(t, id)?
             t.sources[i].paused = false
+            if t.sources[i].parked { t.sources[i].stage = .Waiting { until: 0 } }
+            t.sources[i].parked = false
         }
     }
 

@@ -64,6 +64,23 @@ priv fn cases() -> Vec<(str, freemix.color.Grade)> {
     move out
 }
 
+/// `grade` a little further on, as keyframes on exposure, gain and power make it.
+priv fn keyed(grade: freemix.color.Grade, n: u64) -> freemix.color.Grade {
+    let out = grade.clone()
+    out.exposure_millistops += n.to_i16()
+    if out.depth is .Some(depth) {
+        let next = depth
+        if next.wheels is .Some(wheels) {
+            let own = wheels
+            own.gain.master += n.to_i32() * 1_000
+            own.power.master += n.to_i32() * 1_000
+            next.wheels = .Some(own)
+        }
+        out.depth = .Some(next)
+    }
+    move out
+}
+
 priv fn line(name: str, move times: Vec<u64>) -> str {
     times.sort()
     "${name}: median ${times[times.len() / 2] / 1_000} us, best ${times[0] / 1_000} us\n"
@@ -92,7 +109,25 @@ priv fn run() -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
         let float: Vec<u64> = []
         let eight_wide: Vec<u64> = []
         let float_wide: Vec<u64> = []
-        for _ in 0..ROUNDS {
+        let made: Vec<u64> = []
+        let moved: Vec<u64> = []
+        let moved_float: Vec<u64> = []
+        for n in 0..ROUNDS {
+            // Keyframes: another grade on every frame.
+            let next = keyed(grade, n + 1)
+            let g = std.sys.Clock.now()
+            let own = (try freemix.color.DeepGrade.new(next)).ok()?
+            made.push(std.sys.Clock.now() - g)
+            let pixels = source.clone()
+            let h = std.sys.Clock.now()
+            let own = (try freemix.color.DeepGrade.new(next)).ok()?
+            own.apply_rgba8_wide(table, mut pixels)
+            moved.push(std.sys.Clock.now() - h)
+            let row = rows.clone()
+            let h = std.sys.Clock.now()
+            let own = (try freemix.color.DeepGrade.new(next)).ok()?
+            own.apply_working_wide(table, signal, mut row)
+            moved_float.push(std.sys.Clock.now() - h)
             let pixels = source.clone()
             let a = std.sys.Clock.now()
             deep.apply_rgba8(table, mut pixels)
@@ -114,6 +149,9 @@ priv fn run() -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
         out.push(line("${name}, 8 bits, every worker", move eight_wide))
         out.push(line("${name}, float", move float))
         out.push(line("${name}, float, every worker", move float_wide))
+        out.push(line("${name}, only its tables", move made))
+        out.push(line("${name}, keyed, 8 bits, every worker", move moved))
+        out.push(line("${name}, keyed, float, every worker", move moved_float))
     }
     .Some(move out)
 }

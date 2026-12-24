@@ -38,6 +38,7 @@ pub fn ControlCore.offer_lut_file(mut core: ControlCore, answer: Option<LutFileA
 pub fn lut_import_early(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
     -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     if read_peer_receipt(core, caller, cmd) is .Some(answer) { return .Some(answer) }
+    if import_in_doubt(core, caller, cmd) is .Some(open) { return .Some(open) }
     let .Grade { operation } = cmd.payload else { return .None }
     let show = freemix.engine.authority_show_view(core.engine)
     let .Err(why) = grade_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation) else { return .None }

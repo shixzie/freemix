@@ -1,0 +1,19 @@
+namespace freemix.video
+
+priv fn sh_size(width: u64, height: u64) -> freemix.types.VideoDimensions { freemix.types.VideoDimensions { width, height } }
+
+test "presentation input: a slide drawn one line too high fills the screen without a black line" {
+    let pixels: Vec<u8> = Vec.filled(960 * 541 * 4, 255u8)
+    let png = png_encode_rgba8(FrameBuffer.from_packed(960, 541, move pixels)?)?
+    let shown = decode_still_for_output(png.view_of(), StillDecodeLimits.default(), sh_size(960, 540), .Fit)?.frame
+    for y in 0..540u64 { assert shown.pixels[y * 960 * 4] == 255 && shown.pixels[y * 960 * 4 + 959 * 4] == 255 }
+    assert without_hairline(.Fit, sh_size(1920, 1081), sh_size(1280, 720)) == .Stretch
+    assert without_hairline(.Fit, sh_size(1441, 1080), sh_size(1440, 1080)) == .Stretch
+    // Another shape keeps its bars, and every other way of placing a picture stays what it is.
+    assert without_hairline(.Fit, sh_size(1440, 1080), sh_size(1920, 1080)) == .Fit
+    assert without_hairline(.Fit, sh_size(1920, 1090), sh_size(1920, 1080)) == .Fit
+    assert without_hairline(.Fill, sh_size(1920, 1081), sh_size(1280, 720)) == .Fill
+    assert without_hairline(.OneToOne, sh_size(1920, 1081), sh_size(1920, 1080)) == .OneToOne
+    // A tiny raster has no rounding error to hide.
+    assert without_hairline(.Fit, sh_size(4, 3), sh_size(4, 4)) == .Fit
+}

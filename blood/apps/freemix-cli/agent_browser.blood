@@ -15,6 +15,8 @@ priv enum AgentPage {
     Ptz(freemix.protocol.PtzControlRequest)
     /// An ISO take or live delay order, from `agent_live.blood`.
     Live(AgentLiveOrder)
+    /// A change to a desk outside the project, with its key; `agent_desks.blood`.
+    Desk(freemix.protocol.ClientMessage)
 }
 
 priv fn agent_browser_specs(mut out: Vec<AgentSpec>) {
@@ -179,6 +181,7 @@ priv fn agent_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol
     -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
     match plan {
         .Surface(req) => agent_surface_order(fd, mut wire, server, path, args, req, basis, until)?,
+        .Desk(order) => agent_desk_order(fd, mut wire, server, path, args, id, order, basis, until)?,
         .Order(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .BrowserControlRequest(req.clone()), basis, until)?,
         .Draw(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .DrawOrderRequest(req.clone()), basis, until)?,
         .Ptz(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .PtzControlRequest(req.clone()), basis, until)?,

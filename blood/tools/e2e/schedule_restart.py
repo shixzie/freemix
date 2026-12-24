@@ -13,7 +13,13 @@ BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 BUNDLE = WORK + "/show.freemix"
 ADMIN, OPERATOR, VIEWER = (secrets.token_hex(32) for _ in range(3))
 FPS, ITEMS, CLIPS = 30, 210, 30
-FAILED, DAEMONS = [], []
+# A new daemon's reader opens and seeks its movie while the show clock already runs: the picture is that much behind.
+OPENING = 0.4
+# The end of a movie is known when its last frame is out; the next take follows some pictures later.
+STAND_LIMIT = 5
+# How far from its time an item that was joined late may end. Set from schedule_late.sh.
+LATE_LIMIT = 0.2
+FAILED, DAEMONS, STANDS, SETTLED = [], [], [], []
 
 
 def check(name, good, detail=""):
@@ -170,6 +176,7 @@ class Item:
     """One unbroken run of a clip's pictures in a recording. Times are seconds in the recording."""
     def __init__(self, clip, frame, at):
         self.clip, self.first, self.last, self.begin, self.end = clip, frame, frame, at, at
+        self.reached = at  # when `last` was first seen; it may stand until `end`
 
 
 class Start:
@@ -186,7 +193,9 @@ def items_of(pictures):
         clip, frame = p
         t = n / FPS
         if out and out[-1].clip == clip and frame >= out[-1].last and t - out[-1].end < 0.5:
-            out[-1].last, out[-1].end = frame, t
+            if frame > out[-1].last:
+                out[-1].last, out[-1].reached = frame, t
+            out[-1].end = t
         else:
             out.append(Item(clip, frame, t))
     return out
@@ -219,9 +228,6 @@ def read_recording(d, entries):
     best = max(offsets, key=lambda o: sum(abs(o - x) < 0.1 for x in offsets), default=None)
     near = sorted(o for o in offsets if abs(o - best) < 0.1) if best is not None else []
     d.origin = statistics.median(near) if len(near) > 2 else None
-    # When this daemon first counted a frame of the show, as far as its answers tell.
-    playing = [s for s in d.seen if s["state"] == "Playing"]
-    d.ready_on_air = playing[0]["wall"] - (playing[0]["frame"] - playing[0]["playlist"]["state"]["Playing"]["started_frame"]) / FPS if playing else 0
     d.answers = len(near)
 
 
@@ -247,18 +253,26 @@ def judge_order(daemons, entries, starts):
                 if late:
                     s = late[-1]
                     # Up to a second late counts as on time: the entry then starts at its beginning.
-                    prompt = d.ready_on_air - s.at < 1.0
-                    entry, gone = (s.entry, into) if prompt else place(entries, s.entry, wall - s.at)
+                    takes = [x for x in d.seen if x["state"] == "Playing" and x["entry"] >= s.entry]
+                    prompt = bool(takes) and takes[0]["entry"] == s.entry and not takes[0]["playlist"].get("joined_frames")
+                    entry, gone = (s.entry, 0.0) if prompt else place(entries, s.entry, wall - s.at)
                     if entries[entry - 1].card:
                         entry, gone = entry + 1, 0.0
-                    offs.append(into - gone if not prompt else 0.0)
-                    ok = abs(into - gone) < 0.25 and not (prompt and into > 0.15)
+                    ok = -OPENING < into - gone < 0.15
                     # Within the tolerance of an item's edge the neighbour is right too.
                     if entries[entry - 1].clip.number != i.clip:
-                        for near in (-0.25, 0.25):
+                        for near in (-OPENING, 0.15):
                             other, rest = place(entries, s.entry, wall - s.at + near)
                             if entries[other - 1].clip.number == i.clip and not entries[other - 1].card:
-                                entry, ok = other, abs(rest - into) < 0.5
+                                entry, gone = other, rest
+                                ok = abs(rest - into) < 0.15
+                    offs.append((s.id, into - gone))
+                    if not prompt and not i.first == i.last:
+                        # By the end of the item it has made up for the opening of its reader.
+                        behind = d.origin + i.reached - i.last / rate - (wall - gone)
+                        SETTLED.append(behind)
+                        if abs(behind) > LATE_LIMIT:
+                            wrong.append("run %d: the item joined late ends %.2f s behind its time" % (d.number, behind))
                     why = "start %d, %.2f s late: entry %d at %.2f s (due: %.2f)" % (s.id, wall - s.at, entry, into, gone)
                 else:
                     entry, gone, when = before
@@ -282,7 +296,7 @@ def judge_order(daemons, entries, starts):
                 if hit or waits:
                     s = (hit or waits)[0]
                     entry = s.entry
-                    offs.append(began - s.at if hit else 0.0)
+                    offs.append((s.id, began - s.at if hit else 0.0))
                     report.append("run %d start %d: entry %d %.3f s after its wall time%s" % (d.number, s.id, entry, began - s.at, " (it waited for the item on air)" if waits else ""))
                     if waits and previous.last < previous_clip.frames - 2:
                         wrong.append("start %d cut the item it had to wait for" % s.id)
@@ -304,8 +318,14 @@ def judge_order(daemons, entries, starts):
                 if i.first > (entries[entry - 1].fade + 2) * rate / FPS + 1:
                     wrong.append("run %d: entry %d begins at frame %d" % (d.number, entry, i.first))
             spent = (i.last - i.first) / rate
-            if abs((i.end - i.begin) - spent) > 0.15:
-                wrong.append("run %d: entry %d shows %.2f s of its clip in %.2f s" % (d.number, entry, spent, i.end - i.begin))
+            if abs((i.reached - i.begin) - spent) > 0.15:
+                wrong.append("run %d: entry %d shows %.2f s of its clip in %.2f s" % (d.number, entry, spent, i.reached - i.begin))
+            # Its last picture stands only under the fade that follows, or when the list is over.
+            stands = i.end - i.reached
+            if entry < len(entries) and n + 1 < len(d.items) and not entries[entry].fade and not entries[entry].card:
+                STANDS.append(round(stands * FPS))
+            if entry < len(entries) and round(stands * FPS) > entries[entry].fade + STAND_LIMIT:
+                wrong.append("run %d: entry %d stands on its last picture for %.2f s" % (d.number, entry, stands))
             done.setdefault(entry, []).append((d.number, into, i.last / rate))
             current, previous, previous_clip = entry, i, clip
         before = d.last
@@ -425,8 +445,14 @@ def main():
     for line in wrong[:25]:
         note("WRONG " + line)
     check("the right item is on air at the right place, each once, in every recording", not wrong, "%d items of %d were on air" % (len(done), ITEMS))
-    check("no timed start is lost or doubled", len([x for x in report if "start " in x]) == 5, "largest distance from the wall clock %.3f s" % max(map(abs, offs), default=9))
+    # Start 6 lies in the seconds that its killed daemon had not written yet.
+    sixth = sorted({round(x["wall"] - x["offset"] / FPS - f.at, 3) for x in DAEMONS[5].seen if x["state"] == "Playing" and x["entry"] == f.entry})
+    on_time = bool(sixth) and max(map(abs, sixth)) < 0.15
+    check("no timed start is lost or doubled", sorted(x[0] for x in offs) == [1, 2, 3, 5] and on_time,
+          "from its place by the wall clock: %s; start 6, from the daemon's answers: %s" % (", ".join("start %d %+.3f s" % x for x in offs), ", ".join("%+.3f s" % x for x in sixth)))
     check("items follow each other without a hole", max(holes, default=9) < 1.1, "longest without a readable picture %.3f s (cards and fades)" % max(holes, default=9))
+    note("at the end of the item that was joined late it is %s behind its time by the wall clock" % ", ".join("%.3f s" % x for x in SETTLED))
+    note("extra pictures that a clip's last frame stands at a plain cut (limit %d): %s" % (STAND_LIMIT, ", ".join("%d in %d cuts" % (k, STANDS.count(k)) for k in sorted(set(STANDS)))))
     sound, stray = [], []
     for d in DAEMONS:
         good, bad = judge_sound(d, entries, clips)
@@ -441,13 +467,19 @@ def main():
     # Those seconds are in no recording. What the daemon answered then has to be the list, going on without a jump.
     jumps, tail = [], 0
     for d in DAEMONS:
+        first = {d.seen[0]["take"]}  # the item its reader opens for
         for x, y in zip(d.seen, d.seen[1:]):
             if x["state"] != "Playing" or y["state"] != "Playing" or any(x["wall"] - 0.1 <= s.at <= y["wall"] + 0.1 for s in starts) or e.at <= y["wall"] <= e.at + 3:
                 continue
+            # Its first answers may still show the place it was killed at: no frame has run yet.
+            due = [s for s in starts if "skip" not in s.options and d.number > 1 and DAEMONS[d.number - 2].ended < s.at < y["wall"] and s.at < d.begun + 3]
+            if due and x["take"] == d.seen[0]["take"] and x["entry"] < due[-1].entry <= y["entry"]:
+                first.add(y["take"])
+                continue
             tail += d.origin is not None and y["wall"] > d.origin + d.length
             gone = x["offset"] / FPS + y["wall"] - x["wall"]
-            near = [place(entries, x["entry"], max(0, gone + k)) for k in (-0.25, 0, 0.25)]
-            if y["entry"] not in [n[0] for n in near] or (y["entry"] == near[1][0] and abs(y["offset"] / FPS - near[1][1]) > 0.25):
+            near = [place(entries, x["entry"], max(0, gone + k)) for k in ((-0.25 if x["take"] not in first else -OPENING - 0.1), 0, 0.25)]
+            if y["entry"] not in [n[0] for n in near] or (y["entry"] == near[1][0] and not near[1][1] - (0.25 if x["take"] not in first else OPENING + 0.1) < y["offset"] / FPS < near[1][1] + 0.25):
                 jumps.append("run %d: entry %d at %.2f s, %.2f s later entry %d at %.2f s" % (d.number, x["entry"], x["offset"] / FPS, y["wall"] - x["wall"], y["entry"], y["offset"] / FPS))
     check("the daemon's own answers follow the list too", not jumps and tail > 20, "%d answers in the seconds without a recording; %s" % (tail, jumps[:6]))
     finish()

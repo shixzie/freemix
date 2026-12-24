@@ -96,8 +96,19 @@ pub fn pipewire_buffers(least: u64, size: u64, stride: u64) -> Vec<u8> {
     pwf_object(PW_TYPE_OBJECT_PARAM_BUFFERS, PW_PARAM_BUFFERS, rows)
 }
 
-// Where red, green and blue are in one pixel.
-priv fn pwf_order(format: u64) -> (u64, u64, u64) {
+pub const PW_PARAM_META: u64 = 6
+pub const PW_META_VIDEO_CROP: u64 = 2
+
+/// Asks for the part of the picture that counts. A desktop that shares one window
+/// sends a picture as large as the screen with the window in a corner of it.
+pub fn pipewire_crop_wish() -> Vec<u8> {
+    pwf_object(0x4_0005, PW_PARAM_META, [
+        PipewireProperty { key: 1, value: .Id { value: PW_META_VIDEO_CROP } }, pwf_int(2, 16),
+    ])
+}
+
+/// Where red, green and blue are in the four bytes of a pixel.
+pub fn pipewire_order(format: u64) -> (u64, u64, u64) {
     match format {
         PW_VIDEO_BGRX | PW_VIDEO_BGRA => (2, 1, 0),
         PW_VIDEO_XRGB | PW_VIDEO_ARGB => (1, 2, 3),
@@ -111,7 +122,7 @@ pub fn pipewire_to_rgba(v: PipewireRawVideo, bytes: [u8], stride: u64, x: u64, y
     let step = if stride == 0 { v.width * 4 } else { stride }
     if step < v.width * 4 || step > 0x100_0000 || width == 0 || height == 0 || x + width > v.width || y + height > v.height { return .None }
     if (v.height - 1) * step + v.width * 4 > bytes.len() { return .None }
-    let (r, g, b) = pwf_order(v.format)
+    let (r, g, b) = pipewire_order(v.format)
     let out: Vec<u8> = Vec.zeroed_u8(width * height * 4)
     let to = 0u64
     for row in 0..height {

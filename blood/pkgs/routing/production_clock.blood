@@ -1,6 +1,6 @@
 namespace freemix.routing
 
-pub const PRODUCTION_CLOCK_USAGE: str = "clock list | zones | refresh ZONE... | start|pause|reset|remove ID | set|adjust ID TIME | add KIND NAME [OPTION...] | edit ID KIND NAME [OPTION...]"
+pub const PRODUCTION_CLOCK_USAGE: str = "clock list | zones | refresh ZONE... | timecode off|OPTION... | start|pause|reset|remove ID | set|adjust ID TIME | add KIND NAME [OPTION...] | edit ID KIND NAME [OPTION...]"
 pub const PRODUCTION_CLOCK_OPTION_USAGE: str = "KIND = up|down|day|media|until|since|replay|rec. TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM or zone=Europe/Madrid (day), zone=ZONE and at=[YYYY-MM-DDT]HH:MM[:SS] (until, since), overrun (until with a date), deck=a|b and left (replay), recorder=1|2|iso (rec), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
 
 @derive(Eq, Show)
@@ -9,6 +9,7 @@ pub enum ClockDeskAction {
     /// Lists the clocks after comparing the show with the server's zone files.
     Zones
     RefreshZones { zones: Vec<str> }
+    Timecode { source: Option<freemix.protocol.ClockDeskTimecode> }
     Operate { clock: u64, operation: freemix.protocol.ClockDeskOperation }
     Remove { clock: u64 }
     /// Without a clock ID it is a new one.
@@ -27,6 +28,7 @@ pub fn ClockDeskAction.command(action: ClockDeskAction, rows: [freemix.protocol.
     match action {
         .List | .Zones => .None,
         .RefreshZones { zones } => .Some(.RefreshZones { zones: zones.clone() }),
+        .Timecode { source } => .Some(.Timecode { source: source.clone() }),
         .Operate { clock, operation } => .Some(.Operate { clock, fingerprint: clock_seen(rows, clock)?, operation }),
         .Remove { clock } => .Some(.Remove { clock, fingerprint: clock_seen(rows, clock)? }),
         .Define { clock: .Some(clock), name, kind, format } => .Some(.Replace {
@@ -157,6 +159,7 @@ pub fn parse_production_clock(words: [str]) -> ClockDeskAction fails { Usage } {
             if (try freemix.protocol.ClockDeskCommand.RefreshZones { zones: zones.clone() }.validate()).is_err() { fail problem(PRODUCTION_CLOCK_USAGE) }
             .RefreshZones { zones }
         },
+        "timecode" => clock_timecode(words[2..])?,
         "start" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Start },
         "pause" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Pause },
         "reset" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Reset },

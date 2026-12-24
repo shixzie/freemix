@@ -187,3 +187,21 @@ test "catalogs: a page changes its words and never a name or a tag" {
         assert mirror.starts_with("<html lang='ar-XB' dir='rtl'>") && mirror.contains("\u{200F}\u{202E}Save\u{202C}\u{200F}")
     }
 }
+
+test "catalogs: the browser's languages are weighed, and a region falls back to its language" {
+    let have = ["ar".clone(), "pt-BR".clone()]
+    for row in [("ar-EG,ar;q=0.9,en;q=0.8", "ar"), ("fr,es;q=0.5,en;q=0.7", "en"), ("es-MX", "es-MX"), ("pt-BR", "pt-BR"), ("pt", ""), ("de", ""), ("", ""),
+        ("ar;q=0,es;q=0.1", "es"), ("ar;q=2,es", "es"), ("ar;q=x,en", "en"), ("*", ""), ("../../x,en", "en")] {
+        std.test.assert_eq("for ${row.0}", catalog_accept(row.0, have), row.1)
+    }
+    assert catalog_accept("${std.text.repeat("en,", 400)}es", have) == ""
+}
+
+test "catalogs: units are written as the language does, and timecode, versions and names stay" {
+    let es = display_locale("es")
+    for row in [("-6.5 dB", "-6,5 dB"), ("12.5%", "12,5\u{A0}%"), ("CPU 40 %, 1.25 s", "CPU 40\u{A0}%, 1,25 s"), ("01:02:03.5 s", "01:02:03.5 s"), ("v1.2.3 dB", "v1.2.3 dB"),
+        ("10.0.0.1", "10.0.0.1"), ("Cam2.5 dBx", "Cam2.5 dBx"), ("9.5", "9.5"), ("", "")] {
+        std.test.assert_eq("for ${row.0}", es.restyle_units(row.0), row.1)
+    }
+    assert display_locale("en").restyle_units("-6.5 dB, 50%") == "-6.5 dB, 50%"
+}

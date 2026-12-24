@@ -34,15 +34,15 @@ BLOCKS='blocks=([5-9][0-9]|[1-9][0-9][0-9]) rate=48000'
 CLOSE='worst=[0-3](\.[0-9]+)? ordered=[Tt]rue'
 
 port=6410
-# out NAME MODE WIDTH HEIGHT KIND PATTERN: FreeMix sends, the reference receives
+# out NAME MODE WIDTH HEIGHT KIND PATTERN ARGS...: FreeMix sends, the reference receives
 out() {
-    port=$((port + 1))
-    probe send --port $port --mode "$2" --width "$3" --height "$4" --seconds 8 >"$FM_WORK/$1.ours" 2>&1 & a=$!; PIDS="$PIDS $a"
-    until_line "$FM_WORK/$1.ours" '^ready' || { bad=$((bad + 1)); return 0; }
-    reference receive "omt://127.0.0.1:$port" 5 "$5" >"$FM_WORK/$1.theirs" 2>&1 || true
+    port=$((port + 1)); name="$1"; mode="$2"; w="$3"; h="$4"; kind="$5"; pattern="$6"; shift 6
+    probe send --port $port --mode "$mode" --width "$w" --height "$h" --seconds 8 "$@" >"$FM_WORK/$name.ours" 2>&1 & a=$!; PIDS="$PIDS $a"
+    until_line "$FM_WORK/$name.ours" '^ready' || { bad=$((bad + 1)); return 0; }
+    reference receive "omt://127.0.0.1:$port" 5 "$kind" >"$FM_WORK/$name.theirs" 2>&1 || true
     wait $a || true
-    want "$1 (reference receives)" "$FM_WORK/$1.theirs" "$MANY" "$6" "$CLOSE" "$BLOCKS" "$TONE" 'sender=FreeMix'
-    want "$1 (FreeMix sends)" "$FM_WORK/$1.ours" 'frames=[1-9][0-9]+ ' 'missed=0 receivers=[12] preview=true program=true'
+    want "$name (reference receives)" "$FM_WORK/$name.theirs" "$MANY" "$pattern" "$CLOSE" "$BLOCKS" "$TONE" 'sender=FreeMix'
+    want "$name (FreeMix sends)" "$FM_WORK/$name.ours" 'frames=[1-9][0-9]+ ' 'missed=0 receivers=[12] preview=true program=true'
 }
 # back NAME KIND WIDTH HEIGHT PATTERN ARGS...: the reference sends, FreeMix receives
 back() {
@@ -57,6 +57,8 @@ back() {
 
 out vmx-720 vmx 1280 720 bgra '1280x720@30/1 codec=BGRA'
 out vmx-1080 vmx 1920 1080 bgra '1920x1080@30/1 codec=BGRA'
+out vmx-1080i vmx 1920 1080 bgra '1920x1080@30000/1001 codec=BGRA flags=Interlaced' --interlaced --rate 30000 --rate-den 1001
+out vmx10-1080i vmx10 1920 1080 deep '1920x1080@30/1 codec=P216 flags=Interlaced,HighBitDepth' --interlaced
 out vmx-alpha vmx-alpha 1280 720 bgra '1280x720@30/1 codec=BGRA flags=Alpha'
 out vmx10 vmx10 1280 720 deep '1280x720@30/1 codec=P216 flags=HighBitDepth'
 out vmx10-alpha vmx10-alpha 1280 720 deep '1280x720@30/1 codec=PA16 flags=Alpha,HighBitDepth'

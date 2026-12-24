@@ -1,0 +1,64 @@
+namespace freemix.control
+
+priv fn itr_cmd(core: ControlCore, key: str, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandMessage {
+    let cmd = pc_cmd(key, key, payload)
+    cmd.expected_revision = .Some(core.revision())
+    cmd
+}
+
+priv fn itr_create(name: str) -> freemix.protocol.CommandPayload {
+    .TitleDesign { operation: .Create { input: tdc_wire(), name: name.clone(), preset: .LowerThird, width: 1280, height: 720, logo: .None } }
+}
+
+test "vetting: only a command that would be read here is tried, and the child reads the same" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let admin = tdc_caller(.Admin, false)
+        let cmd = itr_cmd(core, "new", itr_create("Name"))
+        let .Some(trial) = core.input_trial(admin, .Command(cmd.clone())) else { assert false; return }
+        let .TitleEdit { text } = trial.input else { assert false; return }
+        assert try_title_edit(text) is .Some(design) && design.name == "Name"
+        assert try_title_edit("") == .None && try_title_edit("{}") == .None
+        // Answered without a look at the contents.
+        assert core.input_trial(tdc_caller(.Viewer, false), .Command(cmd.clone())) == .None && core.input_trial(tdc_caller(.Admin, true), .Command(cmd.clone())) == .None
+        let old = cmd.clone()
+        old.expected_revision = .Some(core.revision() + 1)
+        assert core.input_trial(admin, .Command(old)) == .None
+        assert core.input_trial(admin, .Command(itr_cmd(core, "undo", .Undo { expected_edit: 1 }))) == .None
+
+        // The fault is of one command. Nothing is kept of the refusal, so the key may come again.
+        let scoped = peer_command(admin, cmd)
+        core.offer_input_fault(.Some(InputFault { about: trial.about.clone(), code: "checker_failed", message: "no" }))
+        let before = core.revision()
+        assert control_submit_at(mut core, admin, scoped, 0)? is .Rejected { code: "checker_failed", message: "no", retryable: false, .. }
+        assert core.revision() == before && core.input_trial(admin, .Command(cmd.clone())) == .Some(trial)
+        core.offer_input_fault(.Some(InputFault { about: "another", code: "checker_failed", message: "no" }))
+        assert control_submit_at(mut core, admin, scoped, 0)? is .Accepted { .. }
+        core.offer_input_fault(.None)
+        // With a receipt there is nothing to read again.
+        assert core.input_trial(admin, .Command(cmd.clone())) == .None
+        let edit = itr_cmd(core, "edit", .TitleDesign { operation: tdc_edit([.Rename { name: "Other" }]) })
+        assert core.input_trial(admin, .Command(edit)) is .Some(next) && next.input is .TitleEdit { text: more } &&
+            try_title_edit(more) is .Some(changed) && changed.name == "Other"
+    }
+}
+
+test "vetting: a module is tried when its last piece comes, and a refused one leaves nothing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let admin = tdc_caller(.Admin, false)
+        let bytes = sw_bytes(WASM_CUTTER)
+        let (first, last) = (sw_piece(bytes, 0, 10), sw_piece(bytes, 10, bytes.len()))
+        last.request_id = "last"
+        assert core.input_trial(admin, .ScriptDeskRequest(first.clone())) == .None && core.input_trial(admin, .ScriptDeskRequest(last.clone())) == .None
+        let _ = answer_script_desk(mut core, admin, first)
+        assert core.input_trial(admin, .ScriptDeskRequest(last.clone())) == .Some(InputTrial { about: "last", input: .Module { bytes } })
+        assert core.input_trial(tdc_caller(.Viewer, false), .ScriptDeskRequest(last.clone())) == .None
+        // One that may pass later keeps what came before the last piece.
+        core.offer_input_fault(.Some(InputFault { about: "last", code: "checker_busy", message: "later", retryable: true }))
+        assert answer_script_desk(mut core, admin, last) is .Some(busy) && busy.reply is .Module { module } && module.problem == .Some("later") && module.received == 10
+        core.offer_input_fault(.Some(InputFault { about: "last", code: "checker_failed", message: "no" }))
+        assert answer_script_desk(mut core, admin, last) is .Some(bad) && bad.reply is .Module { module: gone } && gone.problem == .Some("no")
+        assert core.script_files.uploads.is_empty() && core.script_modules.loaded.is_empty()
+    }
+}

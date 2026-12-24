@@ -27,6 +27,9 @@ pub fn validate_request_id(value: str) -> () fails { WireError } {
     }
 }
 
+/// The optional key of a desk change has the same shape as a request ID.
+priv fn validate_retry_key(key: Option<str>) fails { WireError } { if key is .Some(text) { validate_request_id(text)? } }
+
 /// Encodes one wire message as a bounded newline-terminated JSON record.
 pub fn encode_line(message: WireMessage) -> str fails { WireError } {
     validate_wire_message(message)?
@@ -127,6 +130,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .DrawOrderRequest(req) => req.validate()?,
         .StatisticsRequest(req) => req.validate()?,
         .SurfaceDeskRequest(req) => req.validate()?,
+        .AdmissionRequest(req) => req.validate()?,
         .RelayDeskRequest(req) => req.validate()?,
         .GuestLobby(req) => req.validate()?,
         .Talkback(req) => req.validate()?,
@@ -150,6 +154,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .MultiviewFrameRequest(req) => validate_multiview_frame_request(req)?,
         .PtzDeskRequest(req) => req.validate()?,
         .PtzControlRequest(req) => req.validate()?,
+        .SnapshotRequest(req) => validate_request_id(req.request_id)?,
         .PtzPresetsRequest(req) => {
             check_protocol_version(req.protocol)?
             validate_request_id(req.request_id)?
@@ -251,6 +256,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .DrawBoards(msg) => msg.validate()?,
         .Statistics(msg) => msg.validate()?,
         .SurfaceDesk(msg) => msg.validate()?,
+        .Admission(msg) => msg.validate()?,
         .RelayDesk(msg) => msg.validate()?,
         .GuestLobby(msg) => msg.validate()?,
         .Talkback(msg) => msg.validate()?,

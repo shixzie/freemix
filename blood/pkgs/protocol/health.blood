@@ -217,10 +217,14 @@ pub struct HealthAlertRequest {
     pub request_id: str,
     pub rule: HealthAlertRule,
     pub action: HealthAlertAction,
+    /// Names this change, so that one sent twice is made once and gets the
+    /// first answer again. The daemon forgets it when it stops.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
 }
 
 pub fn HealthAlertRequest.validate(req: HealthAlertRequest) -> () fails { WireError } {
     validate_request_id(req.request_id)?
+    validate_retry_key(req.retry_key)?
     if !HealthAlertAction.is_valid(req.action) {
         fail WireError.InvalidField {
             field: "action",

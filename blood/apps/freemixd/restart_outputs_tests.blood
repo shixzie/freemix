@@ -1,0 +1,112 @@
+namespace freemixd_main
+
+test "restart outputs: one option brings back the refusal" {
+    let (rest, strict) = take_restart_option(["--strict-new-paths", "--port=1"].to_vec())?
+    assert strict && rest == ["--port=1"]
+    assert !take_restart_option(["--port=1"].to_vec())?.1
+    assert (try take_restart_option(["--strict-new-paths", "--strict-new-paths"].to_vec())) is .Err(_)
+}
+
+test "restart outputs: takes go on after the highest number, in place only where an HLS output was" {
+    let fresh = HlsPlace {}
+    assert hls_number(fresh, 1) == 1 && hls_number(fresh, 2) == 2
+    let again = HlsPlace { again: true, used: 4 }
+    assert hls_number(again, 1) == 1 && hls_number(again, 2) == 5 && hls_number(again, 3) == 6
+    let foreign = HlsPlace { first: false, used: 1 }
+    assert hls_number(foreign, 1) == 2 && hls_number(foreign, 2) == 3
+}
+
+test "restart outputs: the same launch is accepted again and names files and streams after the old ones" {
+    provide { RtmHost, RtmSpace } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let config = rend_config()
+        config.stream_targets = [5]
+        config.record_program = .Some("/live/show.mp4")
+        for launch in 0..3 {
+            let show = rend_show(p, true)?
+            show.recording_desired = [false, false]
+            let live = new_media()
+            prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {})?
+            // What a killed show's encoders are still writing is left to them.
+            let old = std.sys.Fs.exists("/live/main/seg-000004.ts")?
+            live.destinations[1].status.desired = true
+            for at in [0u64, HLS_LEFT_MS - 1] {
+                resume_streams(mut live, at)
+                assert hls_waits(live.destinations[1]) == (launch > 0) && std.sys.Fs.exists("/live/main/seg-000004.ts")? == old
+            }
+            resume_streams(mut live, HLS_LEFT_MS)
+            assert !hls_waits(live.destinations[1])
+            let (movie, web) = (live.destinations[0].status.clone(), live.destinations[1].status.clone())
+            if launch == 0 {
+                assert movie.continues.is_none() && web.continues.is_none() && !std.json.encode(movie).contains("continues")
+                std.sys.Fs.write_atomic("/live/show.mp4", [1u8])?
+                std.sys.Fs.make_dir_all("/live/main")?
+                std.sys.Fs.write_atomic("/live/main/seg-000004.ts", [1u8])?
+                continue
+            }
+            assert movie.continues == .Some(2) && live.destinations[0].used == 1
+            assert web.continues == .Some(if launch == 1 { 5 } else { 0 }) && live.destinations[1].hls.again
+            // Nothing that was recorded has been touched.
+            assert std.sys.Fs.read("/live/show.mp4")? == [1u8]
+        }
+        let show = rend_show(p, true)?
+        show.recording_desired = [false, false]
+        let live = new_media()
+        let refused = try prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {}, RecordTrackRequests {}, true)
+        assert refused is .Err(e) && e.message.contains("already exists")
+        // A folder of somebody else's files is left alone.
+        std.sys.Fs.write_atomic("/live/main/holiday.jpg", [1u8])?
+        assert hls_place("/live/main", false) == HlsPlace { first: false, used: 1 }
+    } }
+}
+
+test "restart outputs: a ladder goes on in its directory with the same numbers in every rendition" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        for launch in 0..2 {
+            let show = rend_show(rend_project()?, true)?
+            let desk = rend_desk(rend_project()?)?
+            desk.runs[0].place = hls_place("/live/main", false)
+            for i in 1..=140 {
+                let _ = rend_tick(mut desk, mut show, rend_good(), i * 33)
+                if launch == 1 && i * 33 < HLS_LEFT_MS { assert desk.runs[0].take == 0 }
+            }
+            let report = describe_renditions(desk)[0].clone()
+            std.test.assert_eq("launch ${launch}: ${report}", "${report.state} ${report.continues.is_some()}", "live ${launch == 1}")
+            assert !std.sys.Fs.exists("/live/main-002")?
+            for rung in 0..desk.runs[0].plan.ladder.rungs.len() {
+                let list = std.sys.Fs.read_text("/live/main/${rung}/index.m3u8")?
+                assert list.contains("#EXT-X-DISCONTINUITY\n#EXTINF:2.000000,\nseg-000001.ts") == (launch == 1) && list.contains("seg-000000.ts")
+            }
+        }
+    } }
+}
+
+test "restart outputs: the next session names the one before it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rec")?
+        assert session_before([("/rec/show.mp4", [])]) is .None
+        for (id, ms, file) in [("a1", 1_000u64, "show.mp4"), ("a2", 2_000, "show-002.mp4"), ("a3", 3_000, "other.mp4")] {
+            let .Some(log) = freemix.record.SessionLog.begin(id, 0, ms, 0, 30, 1) else { assert false; return }
+            let _ = log.open(freemix.record.SessionOpening { role: .Program { recorder: 1 }, path: "/rec/${file}", wav: .None, video: .None, audio: .None }, 0)
+            if id == "a2" { log.continues = .Some("a1") }
+            freemix.record.save_session(log.manifest("/rec", false), "/rec")?
+        }
+        assert session_before([("/rec/show.mp4", [])]) == .Some("a2")
+        let .Loaded { manifest: m } = freemix.record.load_session("/rec", "a2") else { assert false; return }
+        assert m.continues == .Some("a1")
+        let .Loaded { manifest: first } = freemix.record.load_session("/rec", "a1") else { assert false; return }
+        assert first.continues.is_none() && !freemix.record.encode_session(first).contains("continues")
+    }
+}
+
+test "restart outputs: the worker that copies a camera goes on with the number found at launch" {
+    let source = IsoSource { input: freemix.types.InputId { value: 7 }, kind: .Color }
+    let from = freemix.live_sink.DirectSource { url: "rtsp://127.0.0.1/x" }
+    let plan = DirectPlan { source: move source, from: move from, path: "/rec/cam.mp4", recording: freemix.live_sink.RecordPlan { minimum_free: SPACE_FLOOR }, used: 4 }
+    let desk = DirectDesk {}
+    desk.rows.push(DirectRow { plan: move plan })
+    let (_, job) = direct_split(desk)
+    assert direct_rows(job)[0].take == 4
+}

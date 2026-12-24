@@ -7,7 +7,7 @@ namespace freemix.api
 priv fn vc_id(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
 
 test "vmix compat: the function table holds every documented name once and says what became of it" {
-    assert vmix_function_counts() == (479, 166, 130)
+    assert vmix_function_counts() == (555, 220)
     let documented: u64 = 0
     for i in 0..VMIX_FUNCTIONS.len() {
         let row = VMIX_FUNCTIONS[i]
@@ -31,7 +31,6 @@ test "vmix compat: a function without support never succeeds, and says why over 
     for row in VMIX_FUNCTIONS {
         let why = match row.support {
             .Mapped(_) => continue,
-            .NotMapped(gap) => gap.reason(),
             .NoEquivalent(absence) => absence.reason(),
         }
         refused += 1
@@ -45,7 +44,23 @@ test "vmix compat: a function without support never succeeds, and says why over 
             .Dispatch(_) => assert false,
         }
     }
-    assert refused == 296 && !session.function_pending()
+    assert refused == 220 && !session.function_pending()
+}
+
+test "vmix compat: every function without an equivalent is listed under its reason" {
+    let listing = vmix_function_listing()
+    let parts = std.text.split(listing, "\n\n")
+    assert parts.len() == 2 && std.text.split(parts[0], "\n").len() == VMIX_FUNCTIONS.len()
+    let total: u64 = 0
+    for i in 0..VMIX_ABSENCES.len() {
+        let why = VMIX_ABSENCES[i]
+        let names = vmix_functions_without(why)
+        assert !names.is_empty()
+        total += names.len()
+        for j in i + 1..VMIX_ABSENCES.len() { assert VMIX_ABSENCES[j].reason() != why.reason() }
+        assert parts[1].contains("${names.len()} without an equivalent, ${why.reason()}: ${std.text.join(names, " ")}\n")
+    }
+    assert total == 220
 }
 
 /// One of each thing that the document can hold.
@@ -84,13 +99,15 @@ priv fn vc_state() -> VmixCompatState fails { VmixStateError } {
     state.buses = [VmixBusLevel { bus: 0, gain_millidb: 0, muted: false }, VmixBusLevel { bus: 1, gain_millidb: 0, muted: true }]
     state.presets.values[1] = "x&y"
     state.show_name = "Demo"
+    state.headphones_millidb = .Some(vmix_level_to_millidb(50.0))
+    state.project = .Some("demo.freemix")
     state.revision = 7
     state
 }
 
 test "vmix compat: the state document is that of vMix 29, with FreeMix data in its own namespace" {
     let want = [
-        "<vmix><version>29.0.0.1</version><edition>Max</edition><inputs>",
+        "<vmix><version>29.0.0.1</version><edition>Max</edition><preset>demo.freemix</preset><inputs>",
         "<input key=\"00000000-0000-0000-0000-000000000001\" number=\"1\" type=\"Capture\" title=\"Camera &amp; One\" shortTitle=\"Camera &amp; One\" state=\"Running\" position=\"0\" duration=\"0\" loop=\"False\" muted=\"False\" volume=\"100\" balance=\"0\" solo=\"False\" audiobusses=\"M,A\" meterF1=\"0\" meterF2=\"0\" gainDb=\"0\">Camera &amp; One</input>",
         "<input key=\"00000000-0000-0000-0000-000000000002\" number=\"2\" type=\"GT\" title=\"Lower &lt;third&gt;\" shortTitle=\"Lower &lt;third&gt;\" state=\"Paused\" position=\"0\" duration=\"0\" loop=\"False\" selectedIndex=\"0\">Lower &lt;third&gt;",
         "<text index=\"0\" name=\"Headline.Text\">A &lt; B</text><image index=\"0\" name=\"Logo.Source\" /><color index=\"0\" name=\"Backdrop.Fill.Color\">#173E5A</color>",
@@ -105,7 +122,7 @@ test "vmix compat: the state document is that of vMix 29, with FreeMix data in i
         "<recording duration=\"61\">True</recording><external>False</external><streaming channel1=\"True\" channel2=\"False\">True</streaming>",
         "<playList>False</playList><multiCorder>False</multiCorder><fullscreen>False</fullscreen>",
         "<mix number=\"2\"><preview></preview><active>1</active></mix>",
-        "<audio><master volume=\"100\" muted=\"False\" meterF1=\"0\" meterF2=\"0\" /><busA volume=\"100\" muted=\"True\" meterF1=\"0\" meterF2=\"0\" /></audio>",
+        "<audio><master volume=\"100\" muted=\"False\" meterF1=\"0\" meterF2=\"0\" headphonesVolume=\"6.25\" /><busA volume=\"100\" muted=\"True\" meterF1=\"0\" meterF2=\"0\" sendToMaster=\"False\" /></audio>",
         "<dynamic><input1></input1><input2></input2><input3></input3><input4></input4><value1></value1><value2>x&amp;y</value2><value3></value3><value4></value4></dynamic>",
         "<freemix:show xmlns:freemix=\"urn:freemix:vmix-extension:1\" name=\"Demo\" revision=\"7\" /></vmix>",
     ]

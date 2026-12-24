@@ -1,0 +1,126 @@
+namespace freemixd_main
+
+priv const ACT_OPERATOR: str = "act-operator-0123456789-0123456789"
+priv const ACT_ADMIN: str = "act-admin-0123456789-0123456789-0123"
+
+priv fn act_keys() -> StaticDigests {
+    StaticDigests { operator: freemix.auth.TokenDigest.from_token(ACT_OPERATOR), viewer: freemix.auth.TokenDigest.from_token("act-viewer"),
+        admin: .Some(freemix.auth.TokenDigest.from_token(ACT_ADMIN)) }
+}
+
+test "actor: an agent key signs in with the rights of its token, as an agent, and no other key does" {
+    provide { StaticTokens(act_keys()) } {
+        for row in [(ACT_OPERATOR, 1u64, freemix.protocol.Role.Operator), ("act-viewer", VIEWER_PRINCIPAL_ID, freemix.protocol.Role.Viewer),
+            (ACT_ADMIN, ADMIN_PRINCIPAL_ID, freemix.protocol.Role.Admin)] {
+            let key = freemix.protocol.agent_key(row.0)
+            assert freemix.api.TokenAuthenticator.authenticate(row.0) is .Some(person) && person.actor() == .Person && person.principal_id == row.1
+            assert freemix.api.TokenAuthenticator.authenticate(key) is .Some(agent) && agent.actor() == .Agent && agent.role == row.2
+                && freemix.protocol.principal_owner(agent.principal_id) == row.1
+            let digest = std.enc.hex_32(std.crypto.sha256(row.0))
+            for bad in [digest.clone(), "fmagent1_${digest}", key[9..].clone(), "${key} "] { assert freemix.api.TokenAuthenticator.authenticate(bad) is .None }
+        }
+        assert freemix.api.TokenAuthenticator.authenticate(freemix.protocol.agent_key("another")) is .None
+        // No administrator on the web, agent or not.
+        provide { PublicTokens } { assert freemix.api.TokenAuthenticator.authenticate(freemix.protocol.agent_key(ACT_ADMIN)) is .None }
+    }
+    let args = opt_strings(["serve", "show.freemix", "--port", "8123"])
+    assert (try resolve_options_with_tokens(args, .Some(freemix.protocol.agent_key(ACT_OPERATOR)), .None)).is_err()
+}
+
+priv fn act_lines(fd: std.os.Fd, mut rx: freemix.transport.TcpLineSplitter, count: u64) -> Vec<str>
+    needs { std.sys.Net, freemix.session_io.SessionIo } fails { freemix.transport.TcpFramingError } {
+    let lines: Vec<str> = []
+    for _ in 0..2_000 {
+        let _ = freemix.session_io.SessionIo.poll_once(1)
+        if (try std.sys.Net.recv_upto(fd, mut rx.buffer, 4_096)) is .Ok(n) && n > 0 { for line in rx.extract_lines()? { lines.push(line.clone()) } }
+        if lines.len() >= count { break }
+    }
+    lines
+}
+
+priv fn act_say(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Net.send(fd, bytes.view_of())?
+}
+
+test "actor: over TCP each session is what its key says, in the events that all clients see and in the journal" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Net.Live } {
+        let ready = ensure_daemon_bundle("actor.freemix")?
+        let config = control_config_for(daemon_options("actor.freemix")?, ready.project.clone())
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config.clone(), "actor.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                StaticTokens(act_keys()), freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory,
+                freemix.session_io.SessionIo.Live(freemix.session_io.Config { ports: freemix.session_io.Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = freemix.session_io.SessionIo.open()?
+                defer freemix.session_io.SessionIo.close()
+                let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+                let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0", client_type: .Studio, desired_role: .Operator, resume_cursor: .None,
+                }))?
+                for row in [(ACT_OPERATOR, "agent-1", freemix.protocol.Actor.Person), (freemix.protocol.agent_key(ACT_OPERATOR), "peer-1", freemix.protocol.Actor.Agent)] {
+                    let fd = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    let rx = freemix.transport.TcpLineSplitter.new()
+                    let cut = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+                        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: row.1.clone(), idempotency_key: row.1.clone(),
+                        payload: .Cut, expected_revision: .None, deadline_ms: .None }))?
+                    // A field that claims to be somebody is no part of a command and changes nothing.
+                    let other = if row.2 == .Agent { "Person" } else { "Agent" }
+                    let forged = cut.replace("\"payload\":", "\"actor\":\"${other}\",\"payload\":").replace(row.1, "${row.1}0")
+                    assert forged != cut
+                    act_say(fd, "Bearer ${row.0}\n${hello}${cut}")?
+                    let lines = act_lines(fd, mut rx, 4)?
+                    act_say(fd, forged)?
+                    for line in act_lines(fd, mut rx, 2)? { lines.push(line.clone()) }
+                    let seen: u64 = 0
+                    for line in lines {
+                        // A command result has an envelope of its own.
+                        if line.starts_with("{\"kind\":\"command_result\"") { continue }
+                        if freemix.protocol.decode_server_line(line)? is .DurableEventBatch(b) {
+                            seen += 1
+                            assert b.actor == .Some(row.2.token())
+                        }
+                    }
+                    assert seen == 2
+                }
+            }
+            let rows = freemix.persistence.scan_journal("actor.freemix")?.records
+            assert rows.len() == 4
+            for i in 0..4u64 { assert freemix.protocol.journal_actor(rows[i].idempotency_key) == .Some(if i < 2 { freemix.protocol.Actor.Person } else { freemix.protocol.Actor.Agent }) }
+        }
+    }
+}
+
+test "actor: the vMix, OSC and surface entry points are automation in the journal, with the operator's own token too" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let ready = ensure_daemon_bundle("panel.freemix")?
+        let config = control_config_for(daemon_options("panel.freemix")?, ready.project.clone())
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "panel.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), StaticTokens(act_keys()) } {
+                let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
+                assert osc_save(1, "cut-to", .Input(input), true)? > 0
+                let presets = freemix.api.VmixPresets.new()
+                assert dv_call("Function=Cut", "panel-1", mut presets) is .None
+                // vMix over HTTP has a bearer token, a person's or an agent's.
+                for token in [ACT_OPERATOR, freemix.protocol.agent_key(ACT_OPERATOR)] {
+                    let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { assert false; return }
+                    let .Call(call) = freemix.api.parse_http_query("Function=Cut")? else { assert false; return }
+                    let snapshot = freemix.ingress.Authority.snapshot()?
+                    freemix.api.vmix_execute(caller, snapshot, dv_state(caller, snapshot, presets), call, "peer-1-x", 1_000, mut presets)?
+                }
+                let at = freemix.ingress.Authority.snapshot()?.revision
+                assert osc_fire(OscTrigger { name: "cut-to", request: "a", revision: at, selected: .None, sequence: .None }) == .Accepted
+                assert surface_submit(freemix.automation.SurfaceOrder { device: 1, operator: true, command: .Shortcut { shortcut: 1 } }, "surface:1:1", .None).is_some()
+            }
+        }
+        let seen: Vec<str> = []
+        for row in freemix.persistence.scan_journal("panel.freemix")?.records {
+            seen.push(if freemix.protocol.journal_actor(row.idempotency_key) is .Some(actor) { actor.token() } else { "nobody" })
+        }
+        assert seen == ["person", "automation:vmix", "automation:vmix", "automation:vmix", "automation:osc", "automation:surface"]
+    }
+}

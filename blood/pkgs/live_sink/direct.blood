@@ -99,7 +99,7 @@ priv fn direct_accept(mut f: DirectFile, bytes: [u8]) needs { std.sys.Fs, Volume
         f.status.codecs = f.gate.codecs
         f.status.fragments = f.gate.fragments
         f.status.gaps = f.gate.gaps
-        if f.marks.len() < DIRECT_MARKS { f.marks.push(f.gate.length_ns) }
+        if f.marks.len() < DIRECT_MARKS && f.gate.length_ns > 0 { f.marks.push(f.gate.length_ns) }
     }
 }
 
@@ -187,6 +187,8 @@ priv fn direct_args(s: DirectSource) -> Vec<str> fails { SinkError } {
     ])
     // AAC in MPEG-TS has headers that MP4 must not have. No other sound is accepted.
     if s.url.starts_with("srt://") { add(mut args, ["-bsf:a", "aac_adtstoasc"]) }
+    // FFmpeg marks no AAC packet from RTSP as a key packet. A copy would drop them all and wait for sound for ever.
+    if s.url.starts_with("rtsp") { add(mut args, ["-copyinkf:a"]) }
     add(mut args, [
         "-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1",
     ])

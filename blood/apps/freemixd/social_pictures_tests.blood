@@ -59,7 +59,7 @@ priv fn pic_field(core: freemix.control.ControlCore, id: u64) -> str {
 
 test "social pictures: a title shows the picture of the message on air and nothing from the one before" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    provide { SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
+    provide { Vetting.Off, SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
         http.Client.Stub(http.ClientStubConfig.empty()) } {
         for (name, red) in [("one", 203u8), ("photo", 90), ("two", 37)] {
             http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.bsky.app/${name}" }, 200, pic_file(8, red))
@@ -107,7 +107,7 @@ test "social pictures: a title shows the picture of the message on air and nothi
 
 test "social pictures: an unreadable picture leaves the title's text alone and its element empty" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    provide { SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
+    provide { Vetting.Off, SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
         http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on(.Get, .Any, 200, "<html>")
         let core = fd_core(pic_show())
@@ -125,23 +125,25 @@ test "social pictures: an unreadable picture leaves the title's text alone and i
 }
 
 test "social pictures: untrusted bytes are decoded within limits or not at all" {
-    let good = social_decode(pic_file(8, 77).view_of())?
-    assert good.width == 8 && good.height == 8 && good.rgba[0] == 77
-    // Large but allowed: made smaller, in shape.
-    let wide = image.png_encode(image.Image { w: 2_048, h: 512, pixels: Vec.filled(2_048 * 512 * 4, 200u8) })?
-    let kept = social_decode(wide.view_of())?
-    assert kept.width == 1_024 && kept.height == 256 && kept.rgba.len() == 1_024 * 256 * 4
-    // One pixel too wide, though only a few hundred bytes long.
-    let long = image.png_encode(image.Image { w: 4_097, h: 1, pixels: Vec.filled(4_097 * 4, 9u8) })?
-    assert (try social_decode(long.view_of())) is .Err(.TooManyPixels)
-    let cut = pic_file(8, 77)
-    cut.truncate(cut.len() - 20)
-    assert (try social_decode(cut.view_of())) is .Err(.Damaged)
-    for bytes in [std.bytes.of_str("GIF89a"), std.bytes.of_str("RIFF\u{4}\u{0}\u{0}\u{0}WEBP"), [0xffu8, 0xd8, 0xff, 0xe0, 0, 1]] {
-        assert (try social_decode(bytes.view_of())) is .Err(.Damaged)
-    }
-    for text in ["", "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>", "BM", "P6 1 1 255 abc"] {
-        assert (try social_decode(std.bytes.of_str(text).view_of())) is .Err(.NotAPicture)
+    provide { Vetting.Off } {
+        let good = social_decode(pic_file(8, 77).view_of())?
+        assert good.width == 8 && good.height == 8 && good.rgba[0] == 77
+        // Large but allowed: made smaller, in shape.
+        let wide = image.png_encode(image.Image { w: 2_048, h: 512, pixels: Vec.filled(2_048 * 512 * 4, 200u8) })?
+        let kept = social_decode(wide.view_of())?
+        assert kept.width == 1_024 && kept.height == 256 && kept.rgba.len() == 1_024 * 256 * 4
+        // One pixel too wide, though only a few hundred bytes long.
+        let long = image.png_encode(image.Image { w: 4_097, h: 1, pixels: Vec.filled(4_097 * 4, 9u8) })?
+        assert (try social_decode(long.view_of())) is .Err(.TooManyPixels)
+        let cut = pic_file(8, 77)
+        cut.truncate(cut.len() - 20)
+        assert (try social_decode(cut.view_of())) is .Err(.Damaged)
+        for bytes in [std.bytes.of_str("GIF89a"), std.bytes.of_str("RIFF\u{4}\u{0}\u{0}\u{0}WEBP"), [0xffu8, 0xd8, 0xff, 0xe0, 0, 1]] {
+            assert (try social_decode(bytes.view_of())) is .Err(.Damaged)
+        }
+        for text in ["", "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>", "BM", "P6 1 1 255 abc"] {
+            assert (try social_decode(std.bytes.of_str(text).view_of())) is .Err(.NotAPicture)
+        }
     }
 }
 
@@ -157,7 +159,7 @@ test "social pictures: states and pixels are for moderators, and no address is s
         freemix.api.TokenBinding { token: graphics.clone(), caller: social_caller(.Graphics) }
         freemix.api.TokenBinding { token: viewer.clone(), caller: social_caller(.Viewer) }
     ].to_vec()
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+    provide { Vetting.Off, std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
         http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.bsky.app/one" }, 200, pic_file(400, 203))
         SocialDesk.open(1_900_000_000_000, 0)
@@ -220,7 +222,7 @@ test "social pictures: the launch file sets hosts and image fields, and a wrong 
 }
 
 test "social pictures: a saved title that names a gone picture still opens, without it" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         let p = dtl_project()?
         let spec = dtl_spec(dtl_design(5, social_picture_uri(std.text.repeat("a", 64))))?
         let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }

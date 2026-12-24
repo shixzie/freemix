@@ -67,6 +67,9 @@ priv struct Channel {
     stereo: StereoPeaks = StereoPeaks {}
     /// Fader, pan and balance at the end of the last block it was heard in.
     level: Option<Level> = .None
+    /// Where the last block left the mute and the aux sends.
+    fade: Option<f32> = .None
+    sends: Option<[f32; 7]> = .None
 }
 
 priv struct Mix {

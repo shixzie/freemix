@@ -151,12 +151,12 @@ priv fn patch_status(slot: Option<PatchOutput>) -> Option<HeadphoneOutputStatus>
 
 // ---- PulseAudio and PipeWire ----
 
-/// Channel c of stdin is channel c of the sink.
-priv fn sink_args(sink: str, channels: u64) -> Vec<str> {
-    let map = "aux0".clone()
-    for c in 1..channels { map.push(",aux${c}") }
+/// Channel c of stdin is channel c of the sink, or its left and right.
+priv fn sink_args(sink: str, channels: u64, stereo: bool = false) -> Vec<str> {
+    let map = if stereo { "front-left,front-right".clone() } else { "aux0".clone() }
+    if !stereo { for c in 1..channels { map.push(",aux${c}") } }
     ["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=${channels}", "--channel-map=${map}", "--no-remix",
-        "--latency-msec=60", "--client-name=FreeMix", "--stream-name=Output patch",
+        "--latency-msec=60", "--client-name=FreeMix", "--stream-name=${if stereo { "Headphones" } else { "Output patch" }}",
         "--property=node.dont-reconnect=true", "--property=node.dont-fallback=true", "--device=${sink}"].to_vec()
 }
 

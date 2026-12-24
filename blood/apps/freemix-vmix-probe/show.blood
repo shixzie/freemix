@@ -58,6 +58,12 @@ priv fn vp_project() -> freemix.model.Project fails { freemix.model.ModelError }
         project.stream_targets.push(freemix.model.StreamTarget { id: n, name: "Stream ${n}", endpoint: "127.0.0.1/live${n}", key: .Some("probe"),
             output: freemix.types.OutputId { value: 1 } })
     }
+    project.stream_targets.push(freemix.model.StreamTarget { id: 3, name: "SRT", protocol: .Srt, endpoint: "srt://127.0.0.1:9000", key: .Some("probe"),
+        output: freemix.types.OutputId { value: 1 } })
+    project.display_outputs = [freemix.model.DisplayOutputEntry { slot: freemix.model.DisplayOutputSlot(1),
+        config: freemix.model.DisplayOutputConfig { display: .Name { name: "Stage" } } },
+        freemix.model.DisplayOutputEntry { slot: freemix.model.DisplayOutputSlot(2),
+        config: freemix.model.DisplayOutputConfig { display: .Name { name: "Foyer" } } }]
     for n in 1..9 {
         project.stingers.push(freemix.model.StingerConfig { slot: freemix.model.StingerSlot(n), media_input: vp_id(CLIP) })
     }

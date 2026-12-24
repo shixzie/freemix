@@ -83,6 +83,7 @@ priv layer OmtScripted: OmtPeers needs { OmtBook } {
     fn picture(input: u64) -> Option<freemix.types.RawVideo> { OmtBook.take_picture(input) }
     fn sound(input: u64) -> Option<freemix.types.RawAudio> { OmtBook.take_sound(input) }
     fn tally(input: u64, preview: bool, program: bool) { OmtBook.note_tally(input, preview, program) }
+    fn admit(_grant: OmtInputGrant) -> bool { true }
     fn revoke(input: u64) { OmtBook.note_revoke(input) }
     fn wanted(output: u64) -> (bool, bool) { OmtBook.wants(output) }
     fn show(output: u64, picture: freemix.types.RawVideo) -> bool {

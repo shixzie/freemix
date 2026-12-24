@@ -53,6 +53,7 @@ priv layer freemix.live_replay.ReplayDesk.Tap: freemix.live_replay.ReplayDesk {
             view: freemix.live_replay.ReplayView {},
         }
     }
+    fn page(_ask: freemix.live_replay.LibraryAsk) -> freemix.live_replay.ReplayLibrary { freemix.live_replay.ReplayLibrary {} }
     fn library() -> freemix.live_replay.ReplayLibrary { freemix.live_replay.ReplayLibrary {} }
     fn shutdown() {}
 }
@@ -306,6 +307,8 @@ test "only a lost worker result leaves a refusal open" {
     assert !remote_outcome_unknown(worker, "unavailable", true, "replay is busy")
     assert !remote_outcome_unknown(worker, "unavailable", false, "replay is not enabled")
     assert !remote_outcome_unknown(worker, "conflict", false, "replay action refused")
+    // The daemon's own word for a record that may be on the disk, whatever the command.
+    assert remote_outcome_unknown(.Cut, "outcome_unknown", true, "disk error")
     let project: freemix.protocol.CommandPayload = .Replay { operation: .Configure { settings: freemix.protocol.ReplaySettings.default() } }
     assert !remote_outcome_unknown(project, "unavailable", false, "anything else")
 }

@@ -17,6 +17,16 @@ priv fn open_title_design(id: freemix.types.InputId, instance: u64, design: free
     (move title, design.fonts.map { font => design_font(font) })
 }
 
+/// Without media no worker opens inputs, but a title whose design the project
+/// holds needs none: after a restart it is opened here, one each tick, or
+/// nobody could edit it. Its pictures and typefaces stay unloaded, as they
+/// were when it was made without media.
+priv fn saved_title_activation(show: freemix.engine.ShowState) -> Option<InputActivation> {
+    let .Some(title) = freemix.engine.next_unopened_title(show) else { return .None }
+    let .Some(row) = show.input_by_id(title.input) else { return .None }
+    .Some(.Title { ticket: input_ticket(row), title })
+}
+
 // --------------------------- template documents ---------------------------
 
 priv fn hex_nibble(b: u8) -> Option<u64> {

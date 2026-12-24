@@ -1,0 +1,62 @@
+namespace freemix.model
+
+// Timecode from outside as the show's time of day (SW-013, OR-015). Without a
+// row here the machine's clock is the only time, as before.
+
+pub const MAX_TIMECODE_HOLD_MS: u32 = 10_000
+pub const MIN_TIMECODE_LEVEL_MILLIDB: i64 = -60_000
+
+/// Where the show's own timecode is sent as sound: one side of aux A to G.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TimecodeOutput {
+    /// 1 is aux A.
+    pub bus: u8
+    pub side: StripSide
+    pub level_millidb: i64 = -18_000
+}
+
+/// What the MIDI device that the daemon was given is used for.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimecodeMidi { In, Out, Both }
+
+pub fn TimecodeMidi.reads(m: TimecodeMidi) -> bool { m is .In | .Both }
+pub fn TimecodeMidi.sends(m: TimecodeMidi) -> bool { m is .Out | .Both }
+
+@derive(Eq, Show, std.Json)
+pub struct HouseTimecode {
+    /// The input whose sound carries SMPTE linear timecode. Without one only
+    /// the output is used, and it counts from the machine's clock.
+    @std.Json(omit_empty: true) pub input: Option<freemix.types.InputId> = .None
+    /// 1 is the first channel.
+    pub channel: u8 = 1
+    /// Frames a second on the label: 24, 25 or 30. Found out when left open.
+    @std.Json(omit_empty: true) pub rate: Option<u8> = .None
+    /// The zone whose time of day the labels show.
+    pub zone: freemix.clock.ZoneRules
+    /// How long it runs on by itself through a dropout before it counts as lost.
+    pub hold_ms: u32 = 2_000
+    /// What goes by it: timed playlist starts, clocks that show or count to a
+    /// time of day, and the timecode of recordings.
+    pub starts: bool = true
+    pub clocks: bool = true
+    pub recording: bool = true
+    @std.Json(omit_empty: true) pub output: Option<TimecodeOutput> = .None
+    /// MIDI timecode instead of an input's sound, or as an output, or both.
+    @std.Json(omit_empty: true) pub midi: Option<TimecodeMidi> = .None
+}
+
+/// Whether the time comes from outside, and not only goes there.
+pub fn HouseTimecode.follows(row: HouseTimecode) -> bool { row.input.is_some() || (row.midi is .Some(way) && way.reads()) }
+
+pub fn validate_house_timecode(row: HouseTimecode, inputs: [freemix.types.InputId]) fails { ModelError } {
+    if row.input is .Some(id) && !(inputs.any { i => i == id }) { fail ModelError.UnknownInput { id: id.value } }
+    if row.input.is_some() && row.midi is .Some(way) && way.reads() { fail ModelError.Invalid { field: "house_timecode.midi", detail: "two sources" } }
+    if row.input.is_none() && row.output.is_none() && row.midi.is_none() { fail ModelError.Invalid { field: "house_timecode.input", detail: "neither an input nor an output" } }
+    if row.channel < 1 || row.channel.to_u64() > MAX_AUDIO_CHANNELS { fail ModelError.OutOfRange { field: "house_timecode.channel" } }
+    if row.rate is .Some(n) && n != 24 && n != 25 && n != 30 { fail ModelError.OutOfRange { field: "house_timecode.rate" } }
+    if row.hold_ms > MAX_TIMECODE_HOLD_MS { fail ModelError.OutOfRange { field: "house_timecode.hold_ms" } }
+    if row.output is .Some(o) && (o.bus < 1 || o.bus > 7 || o.level_millidb < MIN_TIMECODE_LEVEL_MILLIDB || o.level_millidb > 0) {
+        fail ModelError.OutOfRange { field: "house_timecode.output" }
+    }
+    if (try row.zone.validate()).is_err() { fail ModelError.Invalid { field: "house_timecode.zone", detail: "time zone rules" } }
+}

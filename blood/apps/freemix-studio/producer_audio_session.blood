@@ -316,8 +316,16 @@ priv fn producer_look(mut s: ProducerSession, now_ms: u64) needs { freemix.devic
 /// Whom the operator is talking to now. Nobody without focus, without fresh
 /// word from the window, or without a microphone.
 priv fn producer_targets(s: ProducerSession, now_ms: u64) -> Vec<freemix.protocol.TalkGuest> {
-    let holds = s.wish.shown && s.wish.focused && s.mic.stage == .On && now_ms.saturating_sub(s.wished_ms) < PRODUCER_PULSE_MS
-    if holds { s.wish.talk.clone() } else { [] }
+    if producer_holds(s, now_ms) { s.wish.talk.clone() } else { [] }
+}
+
+/// The intercom channels, under the same conditions.
+priv fn producer_channels(s: ProducerSession, now_ms: u64) -> Vec<u8> {
+    if producer_holds(s, now_ms) { s.wish.channels.clone() } else { [] }
+}
+
+priv fn producer_holds(s: ProducerSession, now_ms: u64) -> bool {
+    s.wish.shown && s.wish.focused && s.mic.stage == .On && now_ms.saturating_sub(s.wished_ms) < PRODUCER_PULSE_MS
 }
 
 priv fn producer_talking(status: freemix.protocol.TalkDeskStatus, guest: freemix.protocol.TalkGuest, listen: bool) -> bool {
@@ -328,15 +336,18 @@ priv fn producer_talking(status: freemix.protocol.TalkDeskStatus, guest: freemix
 priv fn producer_due(mut s: ProducerSession, now_ms: u64) -> Option<freemix.protocol.TalkbackAction> {
     let .Some(status) = s.status.clone() else { return .Some(.Status) }
     let talk = producer_targets(s, now_ms)
+    let channels = producer_channels(s, now_ms)
     let listen: Vec<freemix.protocol.TalkGuest> = if s.ear.stage == .On { s.wish.listen.clone() } else { [] }
     let seat = s.mic.stage != .Off || s.ear.stage != .Off
     if s.link.lease() is .Some(lease) {
         for l in status.lines { if l.talking && !talk.contains(l.guest) { return .Some(.Talk { lease, guest: l.guest, on: false }) } }
+        for n in status.channels { if !channels.contains(n) { return .Some(.TalkChannel { lease, channel: n, on: false }) } }
         for l in status.lines { if l.listening && !listen.contains(l.guest) { return .Some(.Listen { lease, guest: l.guest, on: false }) } }
         if !seat { return .Some(.Release { lease }) }
         // After a refusal, first a new status.
         if s.status_at == 0 { return .Some(.Status) }
         for g in talk { if status.lines.any({ l => l.guest == g }) && !producer_talking(status, g, false) { return .Some(.Talk { lease, guest: g, on: true }) } }
+        for n in channels { if !status.channels.contains(n) { return .Some(.TalkChannel { lease, channel: n, on: true }) } }
         for g in listen { if status.lines.any({ l => l.guest == g }) && !producer_talking(status, g, true) { return .Some(.Listen { lease, guest: g, on: true }) } }
     } else {
         if s.status_at == 0 { return .Some(.Status) }
@@ -359,7 +370,7 @@ priv fn producer_ask(mut s: ProducerSession, now_ms: u64) needs { freemix.client
     if s.out.is_some() { return }
     let .Some(action) = producer_due(mut s, now_ms) else { return }
     // A key that goes up does not wait.
-    let up = action is .Talk { on: false, .. } || action is .Release { .. }
+    let up = action is .Talk { on: false, .. } || action is .TalkChannel { on: false, .. } || action is .Release { .. }
     if now_ms < s.rest_until && !up { return }
     let .Some(request) = s.link.ask(action) else { return }
     s.out = .Some((request.request_id.clone(), now_ms.saturating_add(PRODUCER_ANSWER_MS)))
@@ -371,8 +382,10 @@ priv fn producer_ask(mut s: ProducerSession, now_ms: u64) needs { freemix.client
 /// The microphone is open to exactly those who were chosen.
 priv fn producer_may_speak(s: ProducerSession, now_ms: u64) -> bool {
     let talk = producer_targets(s, now_ms)
+    let channels = producer_channels(s, now_ms)
     let .Some(status) = s.status else { return false }
-    !talk.is_empty() && !(status.lines.any { l => l.talking && !talk.contains(l.guest) })
+    if talk.is_empty() && channels.is_empty() { return false }
+    !(status.lines.any { l => l.talking && !talk.contains(l.guest) }) && !(status.channels.any { n => !channels.contains(n) })
 }
 
 priv fn producer_level(samples: [f32]) -> u8 {
@@ -449,7 +462,10 @@ priv fn producer_step(mut s: ProducerSession, target: DeckTarget, now_ms: u64) n
     if now_ms.saturating_sub(s.wished_ms) >= PRODUCER_GONE_MS { s.wish = ProducerWish {} }
     // After a device held this thread up, the wishes that waited are old too.
     // The window sends the next one in a moment.
-    if now_ms.saturating_sub(s.stepped_ms) >= PRODUCER_STALE_MS { s.wish.talk.clear() }
+    if now_ms.saturating_sub(s.stepped_ms) >= PRODUCER_STALE_MS {
+        s.wish.talk.clear()
+        s.wish.channels.clear()
+    }
     producer_connect(mut s, target, now_ms)
     producer_look(mut s, now_ms)
     let live = s.phase == .Live

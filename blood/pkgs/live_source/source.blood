@@ -34,6 +34,7 @@ priv struct Source {
     repeat: bool
     paused: bool
     stage: Stage = .Waiting { until: 0 }
+    parked: bool = false
     child: Option<u64> = .None
     /// What the child has yet to read on standard input. None once that is closed.
     script: Option<Vec<u8>> = .None
@@ -44,6 +45,8 @@ priv struct Source {
     probe: Vec<u8> = []
     deinterlacer: Option<Deinterlacer> = .None
     watch: Watch = Watch {}
+    /// The address proved to be an HLS playlist although its name does not say so.
+    listed: bool = false
     /// This run reads a growing file only up to its edge.
     partway: bool = false
     /// Of the pictures the running child sends.
@@ -56,6 +59,8 @@ priv struct Source {
     moved_at: u64 = 0
     /// The frame being received and how much of it has arrived.
     partial: Vec<u8> = []
+    /// This pass has no time to spend: some bytes from each pipe, not whole pictures.
+    short: bool = false
     filled: u64 = 0
     frames: Vec<Vec<u8>> = []
     /// Extends a picture shorter than its sound.
@@ -225,11 +230,15 @@ priv fn child_env() -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false) -> u64
+/// What the decoder of a file may send ahead of a read. With 64 KiB it stops 127 times for one 1080p
+/// picture, 250 times for a 10-bit one, and a file beside others then comes late. Never for a live source: what waits in a pipe there is delay.
+priv const PICTURE_PIPE: u64 = 1_048_576
+
+priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false, pipe: u64 = 0) -> u64
     needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
     let spec = freemix.process.ProcSpec {
         program: program.clone(), args: args.clone(), env: .Some(child_env()), stdin, stdout,
-        extra: if extra { .FromChild } else { .Off }
+        stdout_bytes: pipe, extra: if extra { .FromChild } else { .Off }
     }
     try { freemix.process.Processes.start(spec)? } catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SourceError.MissingTool,
@@ -251,6 +260,9 @@ priv fn check_child(child: u64) -> freemix.process.ProcStatus
 priv fn release_child(child: u64) needs { freemix.process.Processes } fails { SourceError } {
     try { freemix.process.Processes.release(child)? } catch { _ => fail SourceError.Process }
 }
+
+/// How often a parked source looks whether its file is still the same.
+priv const PARK_LOOK_NS: u64 = 200_000_000
 
 /// Starts decoding the current clip or live input, or probing a clip not seen before.
 priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } fails { SourceError } {
@@ -330,12 +342,17 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
             }
         }
         let _ = check_clip_path(clips[s.clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes, s.watch.birth)?
+        s.parked = s.spec.parked && s.paused
+        if s.parked {
+            s.stage = .Waiting { until: now + PARK_LOOK_NS }
+            return
+        }
     }
-    let script = url_script(s.spec)
+    let script = url_script(s.spec, s.listed)
     if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
         s.child = .Some(spawn("/bin/sh", pulse_args(d, channels), false, true)?)
     } else {
-        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look)?, video, audio, script.is_some())?)
+        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed)?, video, audio, script.is_some(), if !is_live(s) { PICTURE_PIPE } else { 0 })?)
     }
     s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
     s.stage = .Running
@@ -384,6 +401,9 @@ priv fn healthy(mut s: Source, now: u64) {
     s.attempts = 0
 }
 
+/// The most a source reads of its pictures in a pass without a budget: well under a millisecond.
+priv const SHORT_READ: u64 = 524_288
+
 priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
     let live = is_live(s)
@@ -393,7 +413,8 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
     let finished: u64 = 0
     while !s.video_done && finished < cap && (live && !holds(s) || s.frames.len() < run_places(s) || live && sound_short(s)) {
         if s.partial.len() == 0 { s.partial = Vec.zeroed_u8(size) }
-        match read_port(child, .Stdout, mut s.partial[s.filled..])? {
+        let end = if s.short { std.num.min<u64>(size, s.filled + SHORT_READ) } else { size }
+        match read_port(child, .Stdout, mut s.partial[s.filled..end])? {
             .Blocked => break,
             .Closed => {
                 if s.spec.require_video && (s.filled != 0 || frames_in(s) == s.run_frames) {
@@ -410,7 +431,10 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
                 moved = true
                 s.filled += bytes
                 healthy(mut s, now)
-                if s.filled < size { continue }
+                if s.filled < size {
+                    if s.short { break }
+                    continue
+                }
                 s.filled = 0
                 finished += 1
                 if s.skip_frames > 0 {
@@ -421,6 +445,7 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
                 std.mem.swap(mut done, mut s.partial)
                 s.frames.push(move done)
                 if s.frames.len() > run_places(s) && !widen(mut s) { drop_tick(mut s) }
+                if s.short { break }
             }
         }
     }
@@ -573,7 +598,20 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     let aligned = live || align(mut s)
     if s.video_done && s.audio_done {
         if status.phase is .Exited { exit } {
-            if exit != (freemix.process.ProcExit.Code { code: 0 }) { fail child_error(child, exit)? }
+            if exit != (freemix.process.ProcExit.Code { code: 0 }) {
+                let error = child_error(child, exit)?
+                // A page of another kind may stand where the stream will be, so the next try starts over.
+                if s.listed && error == .UnsupportedMedia { s.listed = false }
+                else if error == .UnsupportedMedia && frames_in(s) == s.run_frames && samples_in(s) == s.run_samples && may_be_playlist(s.spec) {
+                    if leaks_login(s.spec) { fail SourceError.Untrusted }
+                    s.listed = true
+                    release_child(child)?
+                    s.child = .None
+                    s.stage = .Waiting { until: now }
+                    return true
+                }
+                fail error
+            }
             if live { fail SourceError.Disconnected }
             if aligned {
                 release_child(child)?

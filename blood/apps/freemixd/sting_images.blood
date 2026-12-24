@@ -94,7 +94,7 @@ priv fn reserve_sting_image(mut pool: StingerPool, mut held: u64, bytes: u64) ->
     let total = pool.bytes - held + bytes
     let refused = bytes > held && total > freemix.live_video.STINGER_PICTURE_LIMIT
     if refused { return false }
-    if (try freemix.live_source.Sources.reserve_stinger_bytes(total)).is_err() && bytes > held { return false }
+    if (try freemix.live_source.Sources.reserve_stinger_bytes(total + pool.roll.bytes)).is_err() && bytes > held { return false }
     pool.bytes = total
     held = bytes
     true
@@ -221,8 +221,8 @@ priv fn next_sting_slice(mut images: StingImages) -> Option<freemix.live_source.
 
 /// The worker's part.
 priv fn run_sting_slice(root: str, move clip: freemix.live_source.ImageClip) -> freemix.live_source.ImageClip
-    needs { std.sys.Fs } {
-    provide { freemix.live_source.ImageAssets.Bundle(root) } { clip.work() }
+    needs { std.sys.Fs, Vetting } {
+    provide { freemix.live_source.ImageAssets.Bundle(root) } { provide { VettedImages } { clip.work() } }
     move clip
 }
 

@@ -6,13 +6,13 @@ priv fn field(form: str, name: str) -> str {
 
 /// `deck` is true where the replay, title and mixer pages are mounted.
 priv fn page(path: str, deck: bool) -> bool {
-    (deck && (path == "/replay" || path == "/titles" || mixer_path(path))) || path == "/operator" || path == "/tally" || path == "/status" || path == "/inputs" || path == "/whoami"
+    (deck && (path == "/replay" || path == "/titles" || path == ROOM || mixer_path(path))) || path == "/operator" || path == "/tally" || path == "/status" || path == "/inputs" || path == "/whoami"
 }
 
 /// Scripts name the charset of a form as well; plain forms never do.
 priv fn form_type(kind: str, path: str) -> bool {
     kind == "application/x-www-form-urlencoded"
-        || ((path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK) && std.text.ascii_lower_str(kind) == "application/x-www-form-urlencoded;charset=utf-8")
+        || ((path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == ROOM_DO) && std.text.ascii_lower_str(kind) == "application/x-www-form-urlencoded;charset=utf-8")
 }
 
 priv fn origin_page(form: str, deck: bool) -> str {
@@ -60,6 +60,8 @@ priv fn page_for(path: str, deck: bool) -> str {
         "/replay" if !deck => "/operator",
         "/titles" if !deck => "/inputs",
         "/titles/action" => "/titles",
+        "/room" if !deck => "/operator",
+        _ if room_path(path) => ROOM.clone(),
         _ if tally_path_input(path) is .Some(_) => "/tally",
         "/mixer" | "/mixer/buses" if !deck => "/operator",
         "/mixer/action" => "/mixer",
@@ -80,7 +82,7 @@ priv fn sign_out(move res: http.Response, paired: bool) -> http.Response {
     if paired { set_cookie(move out, DEVICE, "", 0) } else { out }
 }
 
-priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>, deck: bool) -> http.Response
+priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>, room: std.sync.Mutex<RoomDesk>, deck: bool) -> http.Response
     needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock,
         freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews } {
     if path == ICON_PATH { return http.Response.ok(ICON.clone()).with_content_type("image/svg+xml") }
@@ -89,7 +91,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     let es = freemix.catalog.catalog_language(field(query, "lang")) == "es"
     let host = req.header("Host") ?? ""
     let posting = path == "/login" || path == "/logout" || path == "/action" || path == "/titles/action" || path == "/mixer/action"
-        || path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK
+        || path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == ROOM_DO
     let form: str = ""
     if posting {
         if req.method() != .Post { return http.Response.wrong_method("POST") }
@@ -108,11 +110,11 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
         find_session(sessions, key, host)
     }
     // Answers for a page, not pages: they never carry a sign-in form.
-    let image = path == "/monitor/program" || path == "/monitor/preview" || path == TALLY_EVENTS || path == PREVIEW_STATE || path == PREVIEW_IMAGE
+    let image = path == "/monitor/program" || path == "/monitor/preview" || path == TALLY_EVENTS || path == PREVIEW_STATE || path == PREVIEW_IMAGE || path == ROOM_STATE || path == ROOM_PICTURE
     let wanted = page_for(field(query, "page"), deck)
     let current = if path != "/pair" { page_for(path, deck) } else if page(wanted, deck) { wanted } else { "/operator" }
     // A title page with a draft must never reload itself.
-    let live = current != "/titles" && (field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0"))
+    let live = current != "/titles" && current != ROOM && (field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0"))
     // A pairing link opened by a browser that is signed in already names its page in the query.
     let named = tally_path_input(if path == "/pair" { field(query, "page") } else { path.clone() })
     let focus = if named is .Some(input) { input } else if current == "/tally" || current == "/titles" { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }
@@ -152,11 +154,13 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     if path == TALLY_DO { return tally_do(web, form) }
     if path == PREVIEW_ASK { return preview_ask(session, web, std.num.parse_u64(field(query, "input")) ?? 0, form) }
     if path == PREVIEW_STATE || path == PREVIEW_IMAGE { return preview_look(req, path, session, web, query) }
+    if path == ROOM_DO { return room_do(room, session, web, form) }
+    if path == ROOM_STATE || path == ROOM_PICTURE { return room_look(req, room, path, session, web, query) }
     if image { return monitor(path, session.token) }
     let plain = field(query, "plain") == "1"
     let ctx = Context { path: current.clone(), es, live, csrf: session.csrf.clone(), paired, deck, focus, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1",
         push: current == "/tally" && !posting && !plain && TallyDesk.enabled(), plain: plain && TallyDesk.enabled(), preview: WebPreviews.enabled() }
-    let res = answer(ctx, session, web, form, posting)
+    let res = if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else { answer(ctx, session, web, form, posting) }
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
         return set_cookie(move fresh, DEVICE, session.token, DEVICE_TTL)
@@ -223,6 +227,7 @@ pub layer Browser: http.App needs {
     freemix.ingress.Authority, std.sys.Clock, std.sys.Random
 } {
     let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
+    let room: std.sync.Mutex<RoomDesk> = room_desk()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -234,7 +239,7 @@ pub layer Browser: http.App needs {
         if browser_path(path) {
             provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
                 TallyDesk.Off, WebPreviews.Off } {
-                return protect(spoken(serve(req, path, store, false), page_spanish(req)), false)
+                return protect(spoken(serve(req, path, store, room, false), page_spanish(req)), false)
             }
         }
         http.App.handle(mut req)
@@ -242,17 +247,17 @@ pub layer Browser: http.App needs {
 }
 
 priv fn paired_path(path: str) -> bool {
-    browser_path(path) || path == "/pair" || path == "/titles" || path == "/titles/action" || path == "/replay" || mixer_path(path) || path == "/mixer/action"
+    browser_path(path) || path == "/pair" || path == "/titles" || path == "/titles/action" || path == "/replay" || mixer_path(path) || path == "/mixer/action" || room_path(path)
         || path == TALLY_EVENTS || path == TALLY_SEEN || path == TALLY_DO || path == PREVIEW_ASK || path == PREVIEW_STATE || path == PREVIEW_IMAGE
         || tally_path_input(path) is .Some(_)
 }
 
 priv fn paired_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     browser_routes(mut b)?
-    for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses", TALLY_EVENTS, "/tally/{input}", PREVIEW_STATE, PREVIEW_IMAGE] {
+    for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses", TALLY_EVENTS, "/tally/{input}", PREVIEW_STATE, PREVIEW_IMAGE, ROOM, ROOM_STATE, ROOM_PICTURE] {
         b.add(.Get, path, b.len().to_u32())?
     }
-    for path in ["/titles/action", "/mixer/action", TALLY_SEEN, TALLY_DO, PREVIEW_ASK] {
+    for path in ["/titles/action", "/mixer/action", TALLY_SEEN, TALLY_DO, PREVIEW_ASK, ROOM_DO] {
         b.add(.Post, path, b.len().to_u32())?
     }
 }
@@ -268,6 +273,7 @@ pub layer PairedBrowser: http.App needs {
     freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews
 } {
     let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
+    let room: std.sync.Mutex<RoomDesk> = room_desk()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -277,7 +283,7 @@ pub layer PairedBrowser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if paired_path(path) {
-            return protect(spoken(serve(req, path, store, true), page_spanish(req)), freemix.web_access.WebAccess.enabled(), path)
+            return protect(spoken(serve(req, path, store, room, true), page_spanish(req)), freemix.web_access.WebAccess.enabled(), path)
         }
         http.App.handle(mut req)
     }

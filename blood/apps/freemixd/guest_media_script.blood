@@ -179,8 +179,12 @@ async function start(host){
   /// Tries WebRTC. Nothing is sent before `steer` attaches a track.
   async function direct(){
     if(typeof RTCPeerConnection!=='function')return false;
-    // No servers: no third party learns of this, and the studio is reached directly or not at all.
-    const mine=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
+    // Servers only if the operator named some. Otherwise no third party learns of this, and the
+    // studio is reached directly or not at all.
+    let helpers=[];
+    try{const r=await ask('rtc/servers',{});if(!r.ok)return false;helpers=(await r.json()).servers;}catch(e){return false;}
+    if(over)return false;
+    const mine=new RTCPeerConnection({iceServers:helpers,bundlePolicy:'max-bundle'});
     let up=false;
     try{
       const a=mine.addTransceiver('audio',{direction:'sendrecv'}),v=mine.addTransceiver('video',{direction:'sendrecv'});
@@ -188,12 +192,17 @@ async function start(host){
       const stream=new MediaStream();
       mine.ontrack=e=>stream.addTrack(e.track);
       await mine.setLocalDescription(await mine.createOffer());
+      // The studio's router, or its relay, must know where this guest comes from.
+      if(helpers.length)await new Promise(done=>{
+        const timer=setTimeout(done,3000),look=()=>{if(mine.iceGatheringState==='complete'||over){clearTimeout(timer);done();}};
+        mine.onicegatheringstatechange=look;look();
+      });
       first=2147483649;
       const r=await ask('rtc',{offer:mine.localDescription.sdp});
       if(!r.ok)throw new Error('refused');
       await mine.setRemoteDescription({type:'answer',sdp:(await r.json()).answer});
       up=await new Promise(done=>{
-        const timer=setTimeout(()=>done(false),6000);
+        const timer=setTimeout(()=>done(false),helpers.length?12000:6000);
         const look=()=>{
           const s=mine.connectionState;
           if(s==='connected'||s==='failed'||s==='closed'||over){clearTimeout(timer);done(s==='connected'&&!over);}
@@ -411,7 +420,14 @@ async function start(host){
     button.after(sharing);
     // Not waited for: until then the page can already take tracks away.
     (async()=>{
-      if(await direct()&&await follow())leave();
+      // A guest who changes networks needs a new connection. A few in a row, then the requests.
+      for(let tries=0;tries<3&&!over;){
+        const from=performance.now();
+        if(!await direct())break;
+        if(!await follow())return;
+        leave();
+        tries=performance.now()-from>60000?0:tries+1;
+      }
       if(over||peer)return;
       soundLoop(out);
       pictureLoop();

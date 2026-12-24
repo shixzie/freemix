@@ -1,0 +1,40 @@
+namespace freemix.install
+
+/// The release all programs of one installation share.
+pub const RELEASE: str = "0.1.0"
+
+/// The answer to `--version`: the name and release, then one line for each
+/// wire this program speaks. `freemix-cli doctor` compares them, so that no
+/// helper of another release is taken for one of this.
+pub fn version_answer(name: str, wires: [(str, str)]) -> str {
+    let out = "${name} ${RELEASE}\n"
+    for wire in wires { out.push("${wire.0} ${wire.1}\n") }
+    out
+}
+
+/// Prints it, for a program that only has to say this.
+pub fn tell_version(name: str, wires: [(str, str)]) -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(version_answer(name, wires))
+    if (try std.sys.Stdio.write_out(bytes.view_of())).is_err() { 1 } else { 0 }
+}
+
+pub struct VersionAnswer { pub name: str, pub release: str, pub wires: Vec<(str, str)> }
+
+/// Reads such an answer. None for anything else.
+pub fn read_version(text: str) -> Option<VersionAnswer> {
+    let rows: Vec<(str, str)> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let words = line.split(" ")
+        if words.len() != 2 || words[0].is_empty() || words[1].is_empty() || rows.len() >= 16 { return .None }
+        rows.push((words[0].clone(), words[1].clone()))
+    }
+    if rows.is_empty() || !is_own(rows[0].0) { return .None }
+    .Some(VersionAnswer { name: rows[0].0.clone(), release: rows[0].1.clone(), wires: rows[1..].to_vec() })
+}
+
+/// The first wire that both speak in another version.
+pub fn wire_conflict(a: VersionAnswer, b: VersionAnswer) -> Option<str> {
+    for x in a.wires { for y in b.wires { if x.0 == y.0 && x.1 != y.1 { return .Some(x.0.clone()) } } }
+    .None
+}

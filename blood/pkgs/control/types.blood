@@ -143,6 +143,8 @@ pub struct ControlCore {
     /// Process-local capability and tally. Neither belongs in a project file.
     priv recorded_replay: Option<RecordedReplay> = .None
     priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
+    /// What this station admitted while it runs.
+    priv admitted: Vec<AdmittedSource> = []
     /// What the host last read for a clock command's time zone.
     priv clock_zones: Vec<ClockZoneAnswer> = []
     /// What the system's files now say of saved zones that differ from them.
@@ -151,6 +153,8 @@ pub struct ControlCore {
     priv zones_asked: Option<u64> = .None
     /// What the host read for a LUT import.
     priv lut_file: Option<LutFileAnswer> = .None
+    /// Why the host will not have the next command's contents read here.
+    priv input_fault: Option<InputFault> = .None
     priv playlist_retry: Option<PlaylistRetry> = .None
     priv cue_retries: CueClockRetries = CueClockRetries {}
     /// Grants never survive a restart. Held runs require a fresh decision.
@@ -174,6 +178,8 @@ pub struct ControlCore {
     /// reused from the appended delta during ordinary control operations.
     priv project_sha256: str = ""
     priv uncertain_checkpoint: Option<str> = .None
+    /// The retry key of the command whose record may be on the disk.
+    priv uncertain_key: Option<str> = .None
     priv pending_manifest_sync: bool = false
     pub runtime_events: Vec<freemix.engine.EngineRuntimeEvent>
     pub bundle_root: Option<str>

@@ -148,6 +148,8 @@ pub struct SessionManifest {
     pub switches: Vec<SessionSwitch>
     /// Every switch before this offset is listed.
     pub switches_known_to: u64
+    /// The session whose recordings this one goes on with, after the show was launched again.
+    @std.Json(omit_empty: true) pub continues: Option<str> = .None
 }
 
 @derive(Eq, Show)

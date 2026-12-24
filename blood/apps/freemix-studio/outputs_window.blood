@@ -18,10 +18,10 @@ priv const TAG_MINIMIZE: i64 = 6
 priv const TAG_PAGE: i64 = 3001
 priv const TAG_PAGE_LAST: i64 = 3039
 // Closed intervals in page order for the independently connected desks.
-priv const PAGE_TAG_RANGES: [(i64, i64); 24] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
+priv const PAGE_TAG_RANGES: [(i64, i64); 26] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
     (VS_FIRST, VS_LAST), (PD_FIRST, PD_LAST), (DP_FIRST, DP_LAST), (CK_FIRST, CK_LAST), (MB_FIRST, MB_LAST), (SB_FIRST, SB_LAST),
     (SX_FIRST, SX_PAGE_LAST), (GB_FIRST, GB_LAST), (DB_FIRST, DB_LAST), (TB_FIRST, TB_LAST), (OB_FIRST, OB_LAST),
-    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST), (DF_FIRST, DF_LAST), (SP_FIRST, SP_LAST), (RN_FIRST, RN_LAST), (ST_FIRST, ST_LAST), (SR_FIRST, SR_LAST)]
+    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST), (DF_FIRST, DF_LAST), (SP_FIRST, SP_LAST), (RN_FIRST, RN_LAST), (ST_FIRST, ST_LAST), (SR_FIRST, SR_LAST), (KY_FIRST, KY_LAST), (IR_FIRST, IR_LAST)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_GROUP_START: i64 = 13
 priv const TAG_GROUP_STOP: i64 = 14
@@ -838,6 +838,9 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
     let mode = given("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
     let released = 0u64
+    let wheel = WheelRest {}
+    let system = KeysSystem {}
+    defer keys_system_end(mut system)
     loop {
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
@@ -848,6 +851,9 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         // What saved shortcuts ask for, and why one did not fire.
         let fired: Vec<freemix.studio_admin.OutputAction> = []
         let unfired = ""
+        // What the keys of this console ask for.
+        let asks: Vec<freemix.studio_admin.KeymapAsk> = []
+        let chosen: Option<u64> = if b.roster.loaded == 0 { .None } else { .Some(b.roster.loaded) }
         for _ in 0..32 {
             let until = OutputKit.until(OutputKit.date_class(), wait)
             let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else {
@@ -858,10 +864,20 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             // Continue to service the run loop without admitting edits after
             // its final barrier. The close attempt ends within two seconds.
             if draining { continue }
+            if !offscreen && keys_system_event(system, mut native.console, event, chosen, std.sys.Clock.now()) is .Some(ask) {
+                asks.push(ask)
+                continue
+            }
+            // Recording takes a key before the page that would use it.
+            if !offscreen && native.console.recording_until > 0 &&
+                keys_window_event(mut native.console, mut wheel, b.win, event, keys_scope(b.page), .None, chosen, std.sys.Clock.now(), mut asks) { continue }
             if !offscreen && b.page == .Mixes && bar_event(mut b.mixes, b.win, app, frame.view, event) { continue }
             if !offscreen {
                 if native_event(mut panes, mut native, b.page, frame.view, b.win, app, event) { continue }
                 if author_event(mut panes.author, mut native.author, b.page, b.win, app, event) { continue }
+                // The page with the show's shortcuts records its own keys.
+                if panes.keymap.form.recording_until == 0 &&
+                    keys_window_event(mut native.console, mut wheel, b.win, event, keys_scope(b.page), .None, chosen, std.sys.Clock.now(), mut asks) { continue }
                 match native_key(mut panes, native, b.page, frame.view, b.roster.loaded, b.win, event, std.sys.Clock.now()) {
                     .Pass => {}
                     .Used => continue,
@@ -908,6 +924,10 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
                 if b.page == .Settings && tag <= SX_LAST { settings_mount_pressed(panes.settings, mut native.settings, frame.view, tag, now / 1_000_000, wires.settings) }
                 continue
             }
+            if native_tag_page(tag) == .Some(.ConsoleKeys) {
+                keys_pane_pressed(panes.media.console, mut native.console, keys_data(native.console, frame.view, native.feed, b.roster.loaded), tag, now / 1_000_000)
+                continue
+            }
             if media_press(mut panes.media, mut native, frame.view, tag, now, wires) { continue }
             if native_press(mut panes, mut native, frame.view, b.roster.loaded, b.win, tag, now) is .Some(action) { input.actions.push(action) }
         }
@@ -922,6 +942,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             }
         }
         for action in fired { input.actions.push(action.clone()) }
+        for ask in asks { input.actions.push(.Keymap(ask.clone())) }
         // The pointer never waits for the worker. What does not fit is
         // replaced by the next position or offered again.
         while bar_request(b.mixes.hand) is .Some(request) {
@@ -960,6 +981,9 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         paint_board(mut b, view, now, frame.inventory, if native_page(b.page) { frame.native.problem } else { frame.problem })
         native_pass(mut panes, mut native, b.page, view, b.roster.loaded, now)
         media_pass(mut panes.media, mut native, b.page, view, b.win, sight, now, wires)
+        keys_pull(mut native.console, wires.console_jobs, wires.console_replies)
+        if !offscreen && !draining { keys_system_follow(mut system, mut native.console) }
+        keys_pane_turn(mut panes.media.console, mut native.console, keys_data(native.console, view, native.feed, b.roster.loaded), seen && b.page == .ConsoleKeys, now / 1_000_000)
         author_pass(mut panes.author, mut native.author, b.page, view, sight, now, wires.author)
         // Before the turn, which sends it in the same pass.
         if language_unsaved(mut tongue) is .Some(next) && settings_mount_remember(mut native.settings, next) { tongue.asked = true }
@@ -1004,7 +1028,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
 /// in that file does not replace it.
 priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>, quad: Result<QuadTarget, str>, picture: Option<str>,
     locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls, preferences: Option<str> = .None, chosen: bool = false,
-    move files: GuideFiles = GuideFiles {})
+    move files: GuideFiles = GuideFiles {}, keys_path: Option<str> = .None)
     needs { OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
@@ -1029,6 +1053,8 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
         if quad is .Err(why) { native.quad_problem = why.clone() }
         // The daemon decides whether this key is an administrator's.
         native.devices.enabled = !offscreen
+        native.console.menus = keys_menus(keys_studio_menus())
+        if keys_path.is_some() && !offscreen { native.console.file = .Loading }
         let guide = build_guidance(mut b, mut panes, locale, move files)
         if offscreen && guide.unpaired > 0 { fail OutputsError.CheckFailed }
         set_page(mut b, window_page(page))
@@ -1057,6 +1083,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let feeds = fork { if deck is .Some(to) { feed_worker(to, nonce.text(), wires.feed_jobs, wires.feed_frames) } }
             let controllers = fork { if deck is .Some(to) { surface_worker(to, nonce.text(), wires.surface_jobs, wires.surface_frames) } }
             let scripts = fork { if deck is .Some(to) { scripts_worker(to, nonce.text(), wires.script_jobs, wires.script_frames) } }
+            let intercom = fork { if deck is .Some(to) { ir_worker(to, nonce.text(), wires.intercom_jobs, wires.intercom_frames) } }
             let capture = fork { if deck is .Some(to) { relay_page_worker(to, nonce.text(), wires.node_jobs, wires.node_frames) } }
             let grades = fork { if deck is .Some(to) { author_grade_worker(to, nonce.text(), wires.author.grade_jobs, wires.author.grade_frames) } }
             let strips = fork { if deck is .Some(to) { dsp_worker(to, nonce.text(), wires.author.dsp_jobs, wires.author.dsp_frames) } }
@@ -1067,6 +1094,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let templates = fork { if deck is .Some(to) { author_template_worker(to, nonce.text(), wires.author.template_jobs, wires.author.template_frames) } }
             let writing = fork { if deck is .Some(to) { author_cue_worker(to, wires.author.cue_jobs, wires.author.cue_frames) } }
             // Nor can a snapshot read or write a file of this console.
+            let bindings = fork { if !offscreen { keys_worker(keys_path.clone(), wires.console_jobs, wires.console_replies) } }
             let files = fork { if !offscreen { settings_worker(wires.settings.jobs, wires.settings.replies) } }
             let views_of = fork { if quad is .Ok(from) { browser_view_worker(from, wires.browser_asks, wires.browser_shots) } }
             let angles = fork { if quad is .Ok(from) { quad_worker(from, wires.quad_orders, wires.quad_events) } }
@@ -1102,6 +1130,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             capture.join_ok()
             controllers.join_ok()
             scripts.join_ok()
+            intercom.join_ok()
             devices.join_ok()
             grades.join_ok()
             strips.join_ok()
@@ -1112,6 +1141,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             templates.join_ok()
             writing.join_ok()
             files.join_ok()
+            bindings.join_ok()
             view
         }
         guest_mount_end(mut native.guests, wires.guest_frames)

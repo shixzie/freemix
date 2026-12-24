@@ -1,0 +1,78 @@
+namespace freemix_ltc_probe
+
+// Evidence, not product: the reader and the writer of `freemix.timecode_ltc`
+// on files, so that they can be held against another maker's tools.
+// `read` prints a line for each frame: label, first sample, user bits, F or R.
+
+priv const USAGE: str = "usage: freemix-ltc-probe read IN.wav [CHANNEL] | write OUT.wav SAMPLE_RATE FPS_NUM FPS_DEN df|ndf FIRST_FRAME FRAMES [USER_BITS]"
+
+priv struct ProbeError { why: str }
+
+priv fn number(text: str) -> u64 fails { ProbeError } { std.num.parse_u64(text) catch { _ => fail ProbeError { why: USAGE.clone() } } }
+
+priv fn bad_wav(e: freemix.record.RecError) -> ProbeError { ProbeError { why: "WAV: ${std.text.show(e)}" } }
+
+priv fn read(path: str, channel: u64) -> str needs { std.sys.Fs } fails { ProbeError } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail ProbeError { why: "cannot read ${path}" } }
+    let info = freemix.record.parse_wav_header(bytes.view_of()) catch { e => fail bad_wav(e) }
+    if info.format.kind.bytes_per_sample() != 2 || channel >= info.format.channels { fail ProbeError { why: "needs 16-bit samples and that channel" } }
+    let decoder = freemix.timecode_ltc.LtcDecoder.new(info.format.sample_rate)
+    let rows: Vec<freemix.timecode_ltc.LtcRead> = []
+    let step = info.format.block_align()
+    let at = info.data_offset + 2 * channel
+    let end = info.data_offset + info.data_size
+    let part: Vec<f32> = []
+    // In pieces of 1000 samples, as sound comes.
+    while at + 2 <= end {
+        let raw = bytes[at].to_i64() + 256 * bytes[at + 1].to_i64()
+        if raw >= 32_768 { raw -= 65_536 }
+        part.push(raw.to_f32() / 32_768.0)
+        at += step
+        if part.len() == 1000 {
+            decoder.push(part, 1, 0, mut rows)
+            part.clear()
+        }
+    }
+    decoder.push(part, 1, 0, mut rows)
+    let out: str = ""
+    for r in rows { out.push("${r.label.timecode.format()} ${std.f64.round(r.start).to_i64()} ${r.label.user_bits} ${if r.reverse { "R" } else { "F" }}\n") }
+    out
+}
+
+priv fn write(args: [str]) -> str needs { std.sys.Fs } fails { ProbeError } {
+    let (rate, num, den, first, frames) = (number(args[1])?, number(args[2])?, number(args[3])?, number(args[5])?, number(args[6])?)
+    if den == 0 || num == 0 || rate == 0 { fail ProbeError { why: USAGE.clone() } }
+    let count = (num + den - 1) / den
+    let drop = args[4] == "df"
+    if !freemix.timecode_ltc.ltc_count_fits(count) { fail ProbeError { why: "24, 25 or 30 frames on the label" } }
+    let user = if args.len() > 7 { number(args[7])?.to_u32() } else { 0u32 }
+    let format = freemix.record.WavFormat.new(1, rate, .Pcm16) catch { e => fail bad_wav(e) }
+    let wav = freemix.record.WavWriter.new(format) catch { e => fail bad_wav(e) }
+    let encoder = freemix.timecode_ltc.LtcEncoder.new(rate, 0.5)
+    let day = freemix.timecode_ltc.ltc_day(count, drop)
+    for n in 0..frames {
+        let sound: Vec<f32> = []
+        let label = freemix.timecode_ltc.LtcLabel { timecode: freemix.timecode_ltc.ltc_label((first + n) % day, count, drop), user_bits: user }
+        encoder.render(label, count, 0, 1, (n + 1) * rate * den / num - n * rate * den / num, mut sound)
+        wav.write_samples(sound) catch { e => fail bad_wav(e) }
+    }
+    let bytes = wav.finalize() catch { e => fail bad_wav(e) }
+    std.sys.Fs.write_atomic(args[0], bytes.view_of()) catch { _ => fail ProbeError { why: "cannot write ${args[0]}" } }
+    "wrote ${frames} frames\n"
+}
+
+priv fn run(args: [str]) -> str needs { std.sys.Fs } fails { ProbeError } {
+    if args.len() >= 2 && args.len() <= 3 && args[0] == "read" { return read(args[1], if args.len() == 3 { number(args[2])? } else { 0u64 })? }
+    if args.len() >= 8 && args.len() <= 9 && args[0] == "write" { return write(args[1..])? }
+    fail ProbeError { why: USAGE.clone() }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match (try run(std.os.args())) {
+        .Ok(text) => if (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_err() { 1 } else { 0 },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.why)
+            1
+        }
+    }
+}

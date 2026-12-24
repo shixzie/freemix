@@ -57,8 +57,15 @@ priv layer RendCalls(trouble: RendTrouble): freemix.live_sink.Sinks needs { std.
             all.len()
         }
         let made = try {
-            std.sys.Fs.create_dir_mode(dir, 493)?
-            if id != trouble.blank {
+            if spec.resume is .None { std.sys.Fs.create_dir_mode(dir, 493)? } else { std.sys.Fs.make_dir_all(dir)? }
+            if id != trouble.blank && spec.resume is .Some(again) && again.joined {
+                // It goes on in the list that is there.
+                let leaf = "seg-${freemix.record.zero_padded(again.next, 6)}.ts"
+                std.sys.Fs.write("${dir}/${leaf}", rend_segment())?
+                let raw = std.sys.Fs.read("${dir}/index.m3u8")?
+                let list = std.text.from_utf8_lossy(raw.view_of())
+                std.sys.Fs.write_atomic("${dir}/index.m3u8", std.bytes.of_str("${list}#EXT-X-DISCONTINUITY\n#EXTINF:2.000000,\n${leaf}\n"))?
+            } else if id != trouble.blank {
                 let length = if id == trouble.skewed { "1.500000" } else { "2.000000" }
                 let list = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n"
                 list.push("#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:${length},\nseg-000000.ts\n")

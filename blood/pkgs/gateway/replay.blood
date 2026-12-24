@@ -146,9 +146,9 @@ priv fn deck(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protocol.
     let (class, tally) = tally_look(es, state, id)
     let mode = if player.live { tr(es, "Live", "En vivo") } else if player.playing { tr(es, "Playing", "Reproduciendo") }
         else if player.event is .Some(_) { tr(es, "Paused", "En pausa") } else { tr(es, "No event cued", "Sin evento preparado") }
-    let out = "<section class='${class}' id='deck-${id}'><b>${tally}</b><h3>${source(state, id)}</h3><p>${mode} · ${player.speed.percent()}%"
-    if player.event is .Some(e) { out.push(" · ${event_name(desk, e)}") }
-    if player.angle is .Some(a) { out.push(" · ${source(state, a.value)}") }
+    let out = "<section class='${class}' id='deck-${id}'><b>${tally}</b><h3><bdi>${source(state, id)}</bdi></h3><p>${mode} · ${player.speed.percent()}%"
+    if player.event is .Some(e) { out.push(" · <bdi>${event_name(desk, e)}</bdi>") }
+    if player.angle is .Some(a) { out.push(" · <bdi>${source(state, a.value)}</bdi>") }
     out.push("</p>")
     let begin = "${start}${hidden("input", "${id}")}"
     if role.allows_replay() {

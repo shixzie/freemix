@@ -1,0 +1,84 @@
+namespace freemix.io
+
+test "virtual device: a camera that is too slow for its pictures loses no sound" {
+    let c = virtual_test_config(freemix.types.FPS_30, true)?
+    let f = VirtualFeed.open(1, 7, c, 0)?
+    let s = virtual_component(1, c, true)
+    virtual_settle(mut f, mut s, 0)?
+    let picture: Vec<u8> = Vec.filled(512, 1u8)
+    // The pipe takes every third picture.
+    for n in 1..=60 {
+        let got = f.offer(n, picture, virtual_level(1600, 0.5), n * 33)?
+        assert got == (if n % 3 == 1 { VirtualOffer.Queued } else { VirtualOffer.Dropped })
+        if n % 3 == 0 { virtual_settle(mut f, mut s, n * 33)?; s.tick()?; virtual_settle(mut f, mut s, n * 33)? }
+    }
+    let status = f.status()
+    assert s.fault.is_none() && status.sent == 20 && status.dropped == 40 && status.presented == 20 && status.in_flight == 0
+    assert s.alone.len() == 40 && s.alone[0] == 2 && s.alone[39] == 60 && f.host.lost == 0
+}
+
+test "virtual device: sound for a component that reads nothing stays bounded, and a silent camera sends none" {
+    let c = virtual_test_config(freemix.types.FPS_30, true)?
+    let f = VirtualFeed.open(1, 7, c, 0)?
+    let s = virtual_component(1, c, true)
+    virtual_settle(mut f, mut s, 0)?
+    let picture: Vec<u8> = Vec.filled(512, 1u8)
+    for n in 1..=500 { let _ = f.offer(n, picture, virtual_level(1600, 0.5), 0)? }
+    let waiting = 0u64
+    while !f.host.outbox.is_empty() { waiting += f.host.outbox.next().len(); f.host.outbox.sent(1_000_000) }
+    assert waiting < 9 * 13_000 && f.host.lost == 0
+    let quiet = virtual_test_config(freemix.types.FPS_30, false)?
+    let q = VirtualFeed.open(1, 8, quiet, 0)?
+    let t = virtual_component(1, quiet, false)
+    virtual_settle(mut q, mut t, 0)?
+    for n in 1..=3 { let _ = q.offer(n, picture, [], 0)? }
+    virtual_settle(mut q, mut t, 0)?
+    assert t.fault.is_none() && t.alone.is_empty() && (try q.host.offer_sound(9, [])) is .Err(.Order)
+}
+
+test "virtual device: sound alone is measured like any other record and no adapter may send it" {
+    let c = virtual_test_config(freemix.types.FPS_30, true)?
+    let whole = bridge_encode_media(c, BridgeMedia { frame: 3, picture: [], sound: virtual_level(1600, 0.25) }, true)?
+    assert whole.len() == 1600 * 8 + BRIDGE_MEDIA_TAIL
+    assert bridge_decode_media(c, whole.clone(), true)?.sound == virtual_level(1600, 0.25)
+    assert (try bridge_decode_media(c, whole.clone())).is_err()
+    assert (try bridge_decode_media(c, whole[1..].to_vec(), true)).is_err()
+    assert (try bridge_encode_media(c, BridgeMedia { frame: 3, picture: [], sound: virtual_level(1600, 0.25) })) is .Err(.Size)
+    let f = VirtualFeed.open(1, 7, c, 0)?
+    let s = virtual_component(1, c, true)
+    virtual_settle(mut f, mut s, 0)?
+    let header = BridgeHeader { kind: .Sound, version: BRIDGE_VERSION, session: 7, sequence: f.host.received, length: whole.len() }
+    assert (try f.host.receive(BridgeRecord { header, payload: whole.clone() })) is .Err(.Order)
+}
+
+test "device bridge: a component that never announced sound is never sent it" {
+    let c = virtual_test_config(freemix.types.FPS_30, true)?
+    let f = VirtualFeed.open(1, 7, c, 0)?
+    let s = virtual_component(1, c, true, false)
+    virtual_settle(mut f, mut s, 0)?
+    assert !f.host.takes_sound()
+    let picture: Vec<u8> = Vec.filled(512, 1u8)
+    let kinds: Vec<BridgeKind> = []
+    for n in 1..=30 {
+        let _ = f.offer(n, picture, virtual_level(1600, 0.5), n * 33)?
+        for chunk in f.host.outbox.chunks { if chunk.len() == BRIDGE_HEADER_BYTES { kinds.push(bridge_parse_header(chunk)?.kind) } }
+        if n % 3 == 0 { virtual_settle(mut f, mut s, n * 33)?; s.tick()?; virtual_settle(mut f, mut s, n * 33)? }
+    }
+    assert kinds.len() >= 10 && !kinds.contains(.Sound) && s.fault.is_none() && s.alone.is_empty()
+    assert f.status().sent == 10 && f.status().dropped == 20 && f.status().presented == 10
+    // Its own caps are byte for byte what they were before there was such a record.
+    let .Some(old) = virtual_caps(1, "component", [c.mode], true) else { assert false; return }
+    let .Some(new) = virtual_caps(1, "component", [c.mode], true, true) else { assert false; return }
+    let short = bridge_encode_caps(old)?
+    let long = bridge_encode_caps(new)?
+    assert long.len() == short.len() + 1 && long[0..short.len()].to_vec() == short && bridge_decode_caps(short.clone())? == old
+    assert bridge_decode_caps(long.clone())? == new
+    long[short.len()] = 0xfe
+    assert bridge_decode_caps(long.clone())? == old
+    long.push(0)
+    assert (try bridge_decode_caps(long.clone())).is_err()
+    // A component that gets one anyway ends the session instead of guessing.
+    let sound = bridge_encode_media(c, BridgeMedia { frame: 40, picture: [], sound: virtual_level(1600, 0.5) }, true)?
+    let header = BridgeHeader { kind: .Sound, version: BRIDGE_VERSION, session: 7, sequence: s.peer.received, length: sound.len() }
+    assert (try s.peer.receive(BridgeRecord { header, payload: sound.clone() })) is .Err(.Order)
+}

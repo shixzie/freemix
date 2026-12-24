@@ -1,0 +1,72 @@
+/// The gateway as a service: what an operator, the mixer and the network loop share.
+namespace freemix.sip
+
+/// Off unless an application mounts `Live`.
+pub shareable service SipDesk default SipDesk.Off {
+    /// The calls, and what happened after event number `after`.
+    fn status(after: u64) -> SipStatus
+    /// The number of the call.
+    fn run(command: SipCommand) -> u64 fails { SipRefusal }
+    /// The caller at 48 kHz mono, `frames` samples; empty without such a call.
+    fn hear(id: u64, frames: u64) -> Vec<f32>
+    /// Interleaved stereo at 48 kHz for the caller to hear.
+    fn speak(id: u64, stereo: Vec<f32>)
+    /// One round of the network and of time.
+    fn step()
+    /// Ends every call and takes back the registration, as well as one round allows.
+    fn close()
+}
+
+pub layer SipDesk.Off: SipDesk {
+    fn status(_after: u64) -> SipStatus { SipStatus {} }
+    fn run(_command: SipCommand) -> u64 fails { SipRefusal } { fail SipRefusal.Off }
+    fn hear(_id: u64, _frames: u64) -> Vec<f32> { [] }
+    fn speak(_id: u64, _stereo: Vec<f32>) {}
+    fn step() {}
+    fn close() {}
+}
+
+priv fn sip_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn flush(outs: Vec<SipOut>) needs { SipWire } { for out in outs { SipWire.send(out) } }
+
+/// The setup stays with the layer, so the state gets a copy.
+priv fn desk_state(setup: SipSetup, seed: Vec<u8>) -> std.sync.Mutex<SipSwitch> {
+    std.sync.Mutex.new(SipSwitch.new(SipSetup { agent: setup.agent.again(), silence_ms: setup.silence_ms }, seed.view_of()))
+}
+
+/// `seed` is 32 random bytes.
+pub layer SipDesk.Live(move setup: SipSetup, seed: Vec<u8>): SipDesk needs { SipWire, std.sys.Clock } {
+    let state: std.sync.Mutex<SipSwitch> = desk_state(setup, seed)
+
+    fn status(after: u64) -> SipStatus { state.with { s => s.status(after) } }
+
+    fn run(command: SipCommand) -> u64 fails { SipRefusal } {
+        let now = sip_now()
+        let result: Result<u64, SipRefusal> = state.with { mut s => try s.run(now, command) }
+        flush(state.with { mut s => s.take_outs() })
+        match result { .Ok(id) => id, .Err(why) => fail why }
+    }
+
+    fn hear(id: u64, frames: u64) -> Vec<f32> { state.with { mut s => s.hear(id, frames) } }
+
+    fn speak(id: u64, stereo: Vec<f32>) { state.with { mut s => s.speak(id, stereo.view_of()) } }
+
+    fn step() {
+        let arrivals = SipWire.poll()
+        let now = sip_now()
+        flush(state.with { mut s =>
+            for a in arrivals { s.receive(now, a) }
+            s.tick(now)
+            s.take_outs()
+        })
+    }
+
+    fn close() {
+        let now = sip_now()
+        flush(state.with { mut s =>
+            s.close(now)
+            s.take_outs()
+        })
+    }
+}

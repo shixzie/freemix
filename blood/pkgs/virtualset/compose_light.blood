@@ -170,6 +170,31 @@ priv fn light_general(mut band: [f32], width: u64, first: i64, end: i64, d: Ligh
     }
 }
 
+@inline(always)
+priv fn light_both(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)])
+}
+
+@inline(always)
+priv fn light_each(a: f32, b: f32) -> simd<f32, 8> { std.simd.f32x8.from_array([a, a, a, a, b, b, b, b]) }
+
+/// Two pixels of `light_upright` side by side.
+@inline(always)
+priv fn light_two(mut band: [f32], i: u64, s: LightSource, p: AxisStep, q: AxisStep, row: AxisStep, strength: simd<f32, 4>) {
+    let across = light_each(p.weight, q.weight)
+    let a = light_both(light_texel(s, p.low, row.low), light_texel(s, q.low, row.low))
+    let b = light_both(light_texel(s, p.high, row.low), light_texel(s, q.high, row.low))
+    let upper = a + (b - a) * across
+    let e = light_both(light_texel(s, p.low, row.high), light_texel(s, q.low, row.high))
+    let f = light_both(light_texel(s, p.high, row.high), light_texel(s, q.high, row.high))
+    let lower = e + (f - e) * across
+    let light = (upper + (lower - upper) * std.simd.f32x8.splat(row.weight)) *
+        light_each((row.cover * p.cover).to_f32(), (row.cover * q.cover).to_f32()) * light_both(strength, strength)
+    let alpha = light_each(light.lane(3), light.lane(7))
+    let under = std.simd.f32x8.load_slice(band, i)
+    std.simd.f32x8.select(alpha > std.simd.f32x8.splat(0.0), light + under * (std.simd.f32x8.splat(1.0) - alpha), under).store_slice(mut band, i)
+}
+
 /// `light_general` with the map split into columns and rows: the same bits.
 priv fn light_upright(mut band: [f32], width: u64, first: i64, end: i64, d: LightLayer, s: LightSource) {
     let y = std.num.max(d.win.top, first)
@@ -180,8 +205,17 @@ priv fn light_upright(mut band: [f32], width: u64, first: i64, end: i64, d: Ligh
         let i = ((y - first).to_u64() * width + d.win.left.to_u64()) * 4
         y += 1
         if row.cover <= 0.0 { continue }
-        for c in 0..d.columns.len() {
+        // Two pixels at a time where both are inside, with the arithmetic of one.
+        let c: u64 = 0
+        while c < d.columns.len() {
+            if c + 2 <= d.columns.len() && d.columns[c].cover > 0.0 && d.columns[c + 1].cover > 0.0 {
+                light_two(mut band, i, s, d.columns[c], d.columns[c + 1], row, strength)
+                c += 2
+                i += 8
+                continue
+            }
             let col = d.columns[c]
+            c += 1
             if col.cover > 0.0 {
                 let upper = light_between(light_texel(s, col.low, row.low), light_texel(s, col.high, row.low), col.weight)
                 let lower = light_between(light_texel(s, col.low, row.high), light_texel(s, col.high, row.high), col.weight)

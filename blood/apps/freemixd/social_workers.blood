@@ -133,8 +133,7 @@ priv fn social_chat_source(launch: SocialLaunch, n: u64) -> Option<u64> {
 
 /// Reads until [[SocialDesk.close]]. A lane with nothing to do ends at once.
 /// After closing, a poll in flight may take its whole ten second limit.
-pub fn social_worker(launch: SocialLaunch, lane: u64) needs {
-    SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+pub fn social_worker(launch: SocialLaunch, lane: u64) needs { Vetting, SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
 } {
     provide { freemix.social.SocialRoute.Memory } { provide { freemix.social.SocialNet, freemix.social.SocialLookup } { provide { http.ClientFetch(freemix.social.social_https_config()) } {
         if lane >= SOCIAL_PICTURE_LANE {

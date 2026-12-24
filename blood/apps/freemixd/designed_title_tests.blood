@@ -36,7 +36,7 @@ priv fn dtl_input() -> freemix.types.InputId { freemix.types.InputId { value: 77
 
 /// One turn of the worker for a title that is open.
 priv fn dtl_turn(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project)
-    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths, std.test.Asserts } fails { MediaError } {
+    needs { Vetting, InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths, std.test.Asserts } fails { MediaError } {
     dispatch_title_assets(mut live, show, freemix.control.project_from_show(p, show), native_canvas(p)?)
     assert InputQueue.finish(complete_preparation(pending_request()?))
     let .Some(answer) = InputQueue.take(false) else { assert false; return }
@@ -74,7 +74,7 @@ test "designed title mount: a stored template's hex colours and plain IDs open l
 }
 
 test "designed title mount: a design in the project opens with its picture and without a template file" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         dtl_store("home.png", 203)?
         dtl_store("away.png", 37)?
         let id = dtl_input()
@@ -100,7 +100,7 @@ test "designed title mount: a design in the project opens with its picture and w
 }
 
 test "designed title mount: missing files, bad typefaces and unfit fields keep a design closed" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         dtl_store("home.png", 203)?
         let id = dtl_input()
         let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
@@ -278,4 +278,51 @@ test "designed title mount: a key and fill grant ends with the exact title it wa
     hold_key_fill(mut desk, show)
     let .Some(after) = desk.plan else { assert false; return }
     assert kf_bound(show, p, after.source, after.source_held).is_none()
+}
+
+/// Saves as the project file does, and starts a show from it as a new daemon would.
+priv fn dtl_restarted(p: freemix.model.Project, show: freemix.engine.ShowState) -> freemix.engine.ShowState
+    fails { std.json.Bad, freemix.engine.EngineLoadError } {
+    freemix.engine.from_project(std.json.decode<freemix.model.Project>(std.json.encode(freemix.control.project_from_show(p, show)))?)?
+}
+
+test "runtime title: a title made at runtime is saved whole and can be edited after a restart without media" {
+    provide { MediaDriver.Generated } {
+        let p = dtl_project()?
+        let live = new_media()
+        let design = freemix.titles.TitlePreset.LowerThird.design(freemix.titles.TemplateId.new(77), "Lower", 1920, 1080)?
+        let show = with_input(freemix.engine.from_project(p)?, .CreateDesignedTitle { input: dtl_input(), name: "Lower", design: design.clone() })
+        let key = design.template.fields[0].id
+        show = with_input(show, .SetTitleField { input: dtl_input(), field: key, value: .Text("before") })
+        // The picture stays with this run; the design goes with the project.
+        for round in 0..3u64 {
+            let next = dtl_restarted(p, show)?
+            assert next.title_index(dtl_input()).is_none() && freemix.engine.saved_title_design(next, dtl_input()) == freemix.engine.saved_title_design(show, dtl_input())
+            let .Some(found) = MediaDriver.catalogue(mut live, next, p) else { assert false; return }
+            activate_input(mut next, found)
+            assert MediaDriver.catalogue(mut live, next, p) is .None
+            let .Some(title) = next.title_by_input(dtl_input()) else { assert false; return }
+            assert title.runtime.scene.value(key) == .Some(.Text(if round == 0 { "before" } else { "after ${round}" }))
+            // Its text and its design can both be edited again.
+            next = with_input(next, .SetTitleField { input: dtl_input(), field: key, value: .Text("after ${round + 1}") })
+            next = with_input(next, dtl_put(design.edited([.Rename { name: "Renamed ${round}" }])?))
+            assert next.title_index(dtl_input()) is .Some(_)
+            show = next
+        }
+    }
+}
+
+test "runtime title: a closed title stays closed after a restart and opens when it is wanted again" {
+    provide { MediaDriver.Generated } {
+        let p = dtl_project()?
+        let live = new_media()
+        let show = with_input(freemix.engine.from_project(p)?, .CreateDesignedTitle { input: dtl_input(), name: "Logo", design: dtl_design(77, "") })
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: dtl_input(), closed: true } })
+        let next = dtl_restarted(p, show)?
+        assert MediaDriver.catalogue(mut live, next, p) is .None
+        next = with_input(next, .SetInputLifecycle { edit: .SetClosed { input: dtl_input(), closed: false } })
+        let .Some(found) = MediaDriver.catalogue(mut live, next, p) else { assert false; return }
+        activate_input(mut next, found)
+        assert next.title_index(dtl_input()) is .Some(_)
+    }
 }

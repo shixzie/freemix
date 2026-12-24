@@ -1,0 +1,60 @@
+/// Client transactions (RFC 3261 §17.1): one request of ours until its final answer.
+namespace freemix.sip
+
+pub const SIP_T1_MS: u64 = 500
+pub const SIP_T2_MS: u64 = 4_000
+/// 64 times T1: how long anything is waited for.
+pub const SIP_GIVE_UP_MS: u64 = 32_000
+
+/// The next hop. Answers go back to where a request came from.
+@derive(Copy, Eq, Show)
+pub struct SipFlow {
+    pub tcp: bool
+    pub at: std.sys.SocketAddr
+}
+
+pub struct SipSend {
+    pub flow: SipFlow
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SipDue { Nothing, Again, TimedOut }
+
+pub struct SipTxn {
+    pub method: str
+    pub cseq: u64
+    pub branch: str
+    pub flow: SipFlow
+    pub bytes: Vec<u8>
+    /// A provisional answer came.
+    pub heard: bool = false
+    /// How often it was sent with credentials.
+    pub proven: u64 = 0
+    priv again_ms: u64
+    priv wait_ms: u64 = SIP_T1_MS
+    priv until_ms: u64
+}
+
+pub fn SipTxn.new(now_ms: u64, method: str, cseq: u64, branch: str, flow: SipFlow, bytes: Vec<u8>) -> SipTxn {
+    SipTxn { method: method.clone(), cseq, branch: branch.clone(), flow, bytes: bytes.clone(), again_ms: now_ms + SIP_T1_MS, until_ms: now_ms + SIP_GIVE_UP_MS }
+}
+
+pub fn SipTxn.provisional(mut t: SipTxn, now_ms: u64) {
+    t.heard = true
+    if t.method != "INVITE" {
+        t.wait_ms = SIP_T2_MS
+        t.again_ms = now_ms + SIP_T2_MS
+    }
+}
+
+/// Timers A, B, E and F. TCP repeats nothing.
+pub fn SipTxn.tick(mut t: SipTxn, now_ms: u64) -> SipDue {
+    // A ringing telephone may ring for long; whoever dialled limits that.
+    if t.method == "INVITE" && t.heard { return .Nothing }
+    if now_ms >= t.until_ms { return .TimedOut }
+    if t.flow.tcp || now_ms < t.again_ms { return .Nothing }
+    t.wait_ms = if t.method == "INVITE" { t.wait_ms * 2 } else { std.num.min(t.wait_ms * 2, SIP_T2_MS) }
+    t.again_ms = now_ms + t.wait_ms
+    .Again
+}

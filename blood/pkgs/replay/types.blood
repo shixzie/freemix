@@ -6,14 +6,11 @@ pub const NANOS_PER_SECOND: i64 = 1_000_000_000
 pub const NANOS_PER_MILLI: i64 = 1_000_000
 pub const MAX_REPLAY_SOURCES: u64 = 8
 pub const MAX_AUDIO_CHANNELS: u64 = 4
-pub const MAX_EVENTS: u64 = 4_096
 pub const MAX_LISTS: u64 = 64
 pub const MAX_EVENTS_PER_LIST: u64 = 4_096
-pub const MAX_FOLDERS: u64 = 256
 pub const MAX_TAGS_PER_EVENT: u64 = 32
 pub const MAX_HIGHLIGHT_ITEMS: u64 = 256
 pub const MAX_REEL_CLIPS: u64 = 256
-pub const MAX_REEL_LIBRARY: u64 = 64
 pub const MAX_STORAGE_ROOTS: u64 = 256
 pub const MAX_SEGMENTS: u64 = 65_536
 pub const MAX_RECORD_EXPORT_JOBS: u64 = 32
@@ -168,7 +165,6 @@ pub enum ReplayError {
     EventNotInList { event: EventId, list: ListId }
     DuplicateReel(ReelId)
     UnknownReel(ReelId)
-    TooManyReels
     TooManyLists
     TooManyListEntries
     DuplicateTag
@@ -209,8 +205,8 @@ pub enum ReplayError {
     InvalidLastN
     AngleNotInEvent { event: EventId, camera: CameraId }
     PreferredAngleUnavailable(CameraId)
-    TooManyEvents
-    TooManyFolders
+    /// The library's file is damaged before its last line, at this byte.
+    LibraryDamaged { at: u64 }
     TooManyTags
     TooManyReelItems
     TrimLeavesNoMedia

@@ -4,8 +4,8 @@ namespace freemixd_main
 /// between the decoder reaching a mark and the command's revision check.
 priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types.InputId, from: u32) -> bool
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
-    let id = "advance-${core.server.log_id}-${input.value}-${core.now_frame}"
-    let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role: .Operator }
+    let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role: .Operator, via: .Some(.Playout) }
+    let id = caller.scoped_key("advance-${core.server.log_id}-${input.value}-${core.now_frame}")
     let cmd = freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
         id: id.clone(), idempotency_key: id,

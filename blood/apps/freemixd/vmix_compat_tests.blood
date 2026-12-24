@@ -42,6 +42,12 @@ test "vmix compat: the daemon's own show answers vMix functions and fills the st
                 assert state.xml_text("vmix/overlays/overlay[2]")? == "4"
                 assert state.xml_text("vmix/inputs/input[1]/@type")? == "Colour"
                 assert freemix.ingress.Authority.snapshot()?.revision == 4
+                // The project's folder, but not where it is.
+                assert state.xml_text("vmix/preset")? == "show.freemix"
+                let shown = freemix.server.ProductionHost.show_facts()
+                assert shown.displays.is_empty() && shown.srt.is_empty() && shown.headphones == .Some(0)
+                // Without a replay desk there is nobody to take a wheel's order.
+                assert freemix.server.ReplayHost.deck_order(viewer, .ClearMarks) is .None
             }
         }
     }
@@ -161,6 +167,34 @@ test "vmix compat: SetText over the daemon's TCP listener needs the grant, a cut
                         }
                         assert freemix.ingress.Authority.snapshot()?.revision == (if role is .Operator { 1 } else { 2 })
                     }
+                }
+            }
+        }
+    }
+}
+
+test "vmix compat: the daemon's listener carries a fade on after its client has left" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Net.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = dv_titled()?
+        let options = daemon_options("show.freemix")?
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+            StaticTokens(options.keys), freemix.session_io.BearerRoles } {
+            provide { freemix.server.SessionServer.Memory } {
+                provide { freemix.session_io.SessionIo.Live(socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) }, .Operator)) } {
+                    let bound = freemix.session_io.SessionIo.open()?
+                    defer freemix.session_io.SessionIo.close()
+                    assert dv_talk(bound.vmix_tcp ?? 0, "FUNCTION SetVolumeFade Input=1&Value=0,1000\r\nQUIT\r\n", 3)?.contains("FUNCTION OK Completed\r\n")
+                    let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 3, role: .Operator }
+                    let request = freemix.protocol.MixerDeskRequest { request_id: "fade", query: .Strips { offset: 0 } }
+                    let levels: Vec<i32> = []
+                    for now in [100u64, 500, 1_100, 1_200] {
+                        let _ = freemix.session_io.SessionIo.poll_once(now)
+                        let .Some(page) = freemix.ingress.Editors.mixer_desk(caller, request) else { assert false }
+                        let .Strips { strips, .. } = page.reply else { assert false }
+                        for row in strips { if row.input.value == 1 { levels.push(row.gain_millidb) } }
+                    }
+                    assert levels.len() == 4 && levels[0] > levels[1] && levels[1] > levels[2] && levels[2] == levels[3]
+                    assert levels[2] == freemix.protocol.MIN_MIXER_GAIN_MILLIDB
                 }
             }
         }

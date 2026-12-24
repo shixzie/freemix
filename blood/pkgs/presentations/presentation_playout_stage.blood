@@ -49,7 +49,7 @@ pub fn grant_deck(path: str) -> DeckGrant needs { std.sys.Fs } fails { PlayoutEr
 }
 
 /// The whole file, or nothing if it is not, or stops being, the granted one.
-priv fn read_deck(grant: DeckGrant) -> std.bytes.Bytes needs { std.sys.Fs } fails { PlayoutError } {
+pub fn read_deck(grant: DeckGrant) -> std.bytes.Bytes needs { std.sys.Fs } fails { PlayoutError } {
     let named = std.sys.Fs.lstat(grant.path) catch { _ => fail PlayoutError.DeckUnavailable }
     if named != grant.stat { fail PlayoutError.DeckChanged }
     let fd = std.sys.Fs.open(grant.path, .ReadNonBlockNoFollow) catch { _ => fail PlayoutError.DeckUnavailable }

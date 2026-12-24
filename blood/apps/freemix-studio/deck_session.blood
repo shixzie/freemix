@@ -66,7 +66,26 @@ pub struct DeckView {
     pub tone: freemix.studio_admin.OutputTone = .Quiet
 }
 
+/// Something of the library that the regular reports may have no room for.
+pub enum DeckLook {
+    Events(freemix.protocol.ReplayEventFilter)
+    OneReel(u64)
+}
+
+/// What a look has found so far.
+pub struct DeckLooked {
+    pub events: Vec<freemix.protocol.ReplayEventStatus> = []
+    pub reels: Vec<freemix.protocol.ReelStatus> = []
+    pub total: u64 = 0
+    pub done: bool = false
+    /// Done, and nothing went wrong on the way.
+    pub whole: bool = false
+    priv id: str = ""
+    priv page: freemix.protocol.ReplayPage = freemix.protocol.ReplayPage {}
+}
+
 pub struct DeckSession {
+    looked: DeckLooked = DeckLooked {}
     view: DeckView = DeckView {}
     phase: DeckPhase = .Idle
     role: freemix.protocol.Role = .Viewer
@@ -142,6 +161,7 @@ priv fn deck_offline(mut s: DeckSession, reason: str, now_ms: u64, slow: bool = 
     s.view.status = .None
     s.view.reels = .None
     s.view.problem = ""
+    s.looked.done = true
 }
 
 priv fn deck_greet(mut s: DeckSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
@@ -234,6 +254,57 @@ priv fn deck_ask_one(mut s: DeckSession, reels: bool, now_ms: u64) needs { freem
     if !deck_send(mut s, line) { deck_offline(mut s, "the control connection was lost", now_ms) }
 }
 
+/// Starts reading a part of the library, page by page, in place of any earlier look.
+pub fn DeckSession.look(mut s: DeckSession, what: DeckLook, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.looked = DeckLooked {}
+    match what {
+        .Events(filter) => {
+            s.looked.page = freemix.protocol.ReplayPage { filter: .Some(filter.clone()), bins_after: 4_294_967_295 }
+            deck_look_on(mut s, now_ms)
+        }
+        .OneReel(reel) => {
+            let id = deck_look_id(mut s)
+            deck_look_send(mut s, .ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: id, page: .Some(freemix.protocol.ReelPage { only: .Some(reel) }) }), now_ms)
+        }
+    }
+}
+
+pub fn DeckSession.looked(s: DeckSession) -> DeckLooked { s.looked.clone() }
+
+priv fn deck_look_id(mut s: DeckSession) -> str {
+    s.serial += 1
+    s.looked.id = "${s.nonce}-q${s.serial}"
+    s.looked.id.clone()
+}
+
+priv fn deck_look_on(mut s: DeckSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let id = deck_look_id(mut s)
+    deck_look_send(mut s, .ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: id, page: .Some(s.looked.page.clone()) }), now_ms)
+}
+
+priv fn deck_look_send(mut s: DeckSession, move request: freemix.protocol.ClientMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let line = freemix.protocol.encode_client_line(request) catch { _ => {
+        s.looked.done = true
+        return
+    } }
+    if s.phase != .Live { s.looked.done = true } else if !deck_send(mut s, line) { deck_offline(mut s, "the control connection was lost", now_ms) }
+}
+
+priv fn deck_look_take(mut s: DeckSession, m: freemix.protocol.ReplayStatusMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    for e in m.events { s.looked.events.push(e.clone()) }
+    if m.library is .Some(part) {
+        s.looked.total = part.events
+        if part.next_event is .Some(next) && next > s.looked.page.after {
+            s.looked.page.after = next
+            return deck_look_on(mut s, now_ms)
+        }
+        s.looked.whole = part.next_event.is_none()
+    }
+    s.looked.done = true
+}
+
+priv fn deck_look_is(s: DeckSession, id: Option<str>) -> bool { !s.looked.done && !s.looked.id.is_empty() && id == .Some(s.looked.id.clone()) }
+
 priv fn deck_answers(asked: Option<DeckAsk>, id: Option<str>) -> bool {
     if asked is .Some(ask) && id is .Some(got) { ask.id == got } else { false }
 }
@@ -289,6 +360,7 @@ priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.
             }
             .ReplayStatus(status) => {
                 if s.phase != .Live || s.server != .Some(status.server.clone()) { return }
+                if deck_look_is(s, status.request_id) { return deck_look_take(mut s, status, now_ms) }
                 if deck_answers(s.asked, status.request_id) { s.asked = .None }
                 // A report made before a newer one may arrive after it.
                 if s.view.status is .Some(old) && status.sequence < old.sequence { return }
@@ -299,6 +371,12 @@ priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.
             }
             .ReelStatus(status) => {
                 if s.phase != .Live || s.server != .Some(status.server.clone()) { return }
+                if deck_look_is(s, status.request_id) {
+                    s.looked.reels = status.reels.clone()
+                    s.looked.done = true
+                    s.looked.whole = true
+                    return
+                }
                 if deck_answers(s.asked_reels, status.request_id) { s.asked_reels = .None }
                 if s.view.reels is .Some(old) && status.sequence < old.sequence { return }
                 s.reels_at = now_ms
@@ -306,6 +384,10 @@ priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.
             }
             .Error(error) => {
                 if s.phase == .Greeting { return deck_offline(mut s, "the daemon refused the control session", now_ms, true) }
+                if deck_look_is(s, error.request_id) {
+                    s.looked.done = true
+                    return
+                }
                 deck_error(mut s, error, now_ms)
             }
             _ => (),

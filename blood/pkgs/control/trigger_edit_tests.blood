@@ -96,6 +96,8 @@ test "trigger edit: a saved rule does nothing until an operator arms it, and the
         assert tec_do(mut rig, "again", .Cut)
         tec_tick(mut rig, 4)
         assert tec_program(rig) == 3 && rig.core.revision() == 4
+        // Events and journal name the rule, not the operator whose cut it saw.
+        assert acr_seen(rig.core) is .Some(.Automation(.Trigger(_)))
         assert tec_ask(mut rig, .Operator, .Disarm { input: 2 }).is_some()
         assert rig.core.input_watch.is_off() && tec_states(mut rig, 2) == [.Held]
     }

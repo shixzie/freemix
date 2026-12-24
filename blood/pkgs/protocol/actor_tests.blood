@@ -1,0 +1,44 @@
+namespace freemix.protocol
+
+test "actor: an agent key belongs to one token, is an agent key of itself and does not show the token" {
+    let token = "operator-0123456789abcdef"
+    let key = agent_key(token)
+    assert is_agent_key(key) && !is_agent_key(token) && key.len() <= 256
+    assert agent_key(key) == key && agent_key("other") != key && !key.contains(token)
+    assert key == agent_key_from_digest(std.enc.hex_32(std.crypto.sha256(token)))
+    assert key != "fmagent1_${std.enc.hex_32(std.crypto.sha256(token))}"
+    for bad in ["", "fmagent1_", "fmagent1_${std.text.repeat("A", 64)}", "${key}0", key[1..].clone()] { assert !is_agent_key(bad) }
+}
+
+test "actor: agents have principals, receipts and scopes of their own" {
+    for owner in [1u64, 2, 4, 7, 0xffff_ffff] {
+        let agent = agent_principal(owner)
+        assert agent != owner && principal_actor(owner) == .Person && principal_actor(agent) == .Agent
+        assert principal_owner(agent) == owner && principal_owner(owner) == owner && agent < 0x20_0000_0000_0000
+        assert principal_scope(owner) == "peer-${owner}" && principal_scope(agent) == "agent-${owner}"
+    }
+    // Every paired device is a person, whatever its other bits are.
+    for device in [0x10_0000_0000_0000u64, 0x18_0000_0000_0000, 0x1f_ffff_ffff_ffff] { assert principal_actor(device) == .Person && principal_owner(device) == device }
+    let sha = std.text.repeat("0a", 32)
+    assert journal_actor("agent-1-${sha}") == .Some(.Agent) && journal_actor("peer-1-${sha}") == .Some(.Person)
+    assert journal_actor("replay result agent-4-${sha}") == .Some(.Agent)
+    for own in ["", "agent-1", "agent-x-${sha}", "agent-1-${sha}0", "mv-7", "automation:vmix", "automation:nobody-1-${sha}", "automation:script-1", "my-automation:vmix-1-${sha}", "script-clock-1-2-3", "my-agent-1-${sha}"] { assert journal_actor(own).is_none() }
+}
+
+test "actor: every kind of automation has one name, which the journal gives back" {
+    let kinds: [Adapter] = [.Vmix, .Osc, .Surface, .Script(7), .Schedule, .Playlist, .Cue(2), .Trigger(3), .Feed(4), .Playout, .Launch]
+    let seen: Vec<str> = []
+    for kind in kinds {
+        let actor: Actor = .Automation(kind)
+        let word = actor.token()
+        assert word.starts_with("automation:") && !word.contains("-") && !word.contains(" ") && !seen.contains(word)
+        assert Actor.from_token(word) == .Some(actor)
+        // By a caller with a principal, and by a clock of the daemon.
+        assert journal_actor("${principal_scope(7, .Some(kind))}-${std.text.repeat("0a", 32)}") == .Some(actor)
+        assert journal_actor("${word}-12-3") == .Some(actor) && journal_actor("replay result ${word}-1-x") == .Some(actor)
+        seen.push(word)
+    }
+    assert principal_scope(7, .Some(.Vmix)) == "automation:vmix-7"
+    for bad in ["", "Person", "automation", "automation:", "automation:script", "automation:script:", "automation:script:x", "automation:script:07",
+        "automation:script:-1", "automation:script:99999999999999999999", "automation:vmix:1", "person:1"] { assert Actor.from_token(bad).is_none() }
+}

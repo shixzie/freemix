@@ -152,7 +152,7 @@ priv fn title_shown(es: bool, value: freemix.protocol.WireTitleValue) -> str {
         return tr(es, "An image that browsers are not shown", "Una imagen que no se muestra en el navegador")
     }
     let plain = title_plain(value)
-    if plain.is_empty() { tr(es, "(empty)", "(vacío)") } else { "<span class='value'>${esc(plain)}</span>" }
+    if plain.is_empty() { tr(es, "(empty)", "(vacío)") } else { "<span class='value' dir='auto'>${esc(plain)}</span>" }
 }
 
 /// The person's change to this field, if there still is one.

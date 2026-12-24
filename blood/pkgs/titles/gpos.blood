@@ -490,6 +490,8 @@ fn Shaper.close_gap(mut s: Shaper, assets: TitleAssets, start: u64, first: u64, 
             before = .Some(glyph)
         }
     }
+    // A rule may also open room before the letter that stands before the space.
+    if start < first { s.out[start].kern += room[0] }
     // The letters on both sides were placed already: only the gap is new.
     for i in first..last {
         let more = room[i - start] + (if i + 1 == last { room[i + 1 - start] } else { 0 }) + (if i == first && first > start { room_by_marks(room, first - start) } else { 0 })

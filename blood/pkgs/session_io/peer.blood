@@ -57,7 +57,18 @@ priv fn authenticate(mut peer: Peer, line: str, now: u64) -> bool
     needs { freemix.api.TokenAuthenticator, freemix.server.SessionServer } {
     let end = if std.text.ends_with(line, "\r\n") { line.len() - 2 } else { line.len() - 1 }
     if end <= 7 || end > 263 || !std.text.starts_with(line, "Bearer ") { return false }
-    let .Ok(link) = (try open_link(line[7..end].clone(), false, now)) else { return false }
+    let link = open_link(line[7..end].clone(), false, now) catch {
+        // A client with a good token learns that it came too early, and when
+        // to come again. Any other is only hung up on.
+        error => {
+            if error.retry_after_ms() is .None { return false }
+            let text = freemix.protocol.encode_server_line(.Error(freemix.protocol.ErrorMessage {
+                request_id: .None, current_revision: .None, error: error.to_structured(),
+            })) catch { _ => return false }
+            peer.closing = true
+            return queue(mut peer, text, now)
+        }
+    }
     peer.link = .Some(move link)
     peer.rx.max_line_bytes = freemix.protocol.MAX_LINE_BYTES
     true
@@ -106,7 +117,7 @@ priv fn receive(mut peer: Peer, config: Config, mut desk: VmixDesk, mut sequence
             if report.state is .Closed || report.state is .Draining { break }
         } else if !authenticate(mut peer, line, now) {
             return false
-        }
+        } else if peer.closing { break }
     }
     if peer.next_line >= peer.pending.len() { peer.pending.clear() }
     true

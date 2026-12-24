@@ -127,9 +127,11 @@ test "agent production: methods have least grants and unique valid names" {
             assert (c >= 'a' && c <= 'z') || (at > 0 && c >= 'A' && c <= 'Z')
         }
         assert spec.role != .Admin && !spec.about.is_empty()
-        // A module is stored without a command, but only for whoever may edit.
-        assert spec.write == (spec.grant != "inspect") || spec.path is "scripts.send" | "data.refresh" | "data.select" && spec.grant == "edit"
-        if spec.write { assert parts[0] == "cues" || parts[0] == "clocks" || spec.path == "scripts.module" }
+        assert spec.write == (spec.grant != "inspect")
+        // A module or a row is not in the project, but only for whoever may edit.
+        let desk = spec.path is "scripts.send" | "data.refresh" | "data.select"
+        assert desk == (spec.bind == .Run) && (!desk || spec.grant == "edit")
+        if spec.write { assert desk || parts[0] == "cues" || parts[0] == "clocks" || spec.path == "scripts.module" }
         for j in 0..i { assert specs[j].path != spec.path }
         for a in 0..spec.params.len() {
             assert !(spec.params[a].name is "show" | "revision" | "key")
@@ -137,8 +139,9 @@ test "agent production: methods have least grants and unique valid names" {
         }
         // Every method in the catalogue has a plan of the kind it declares.
         let args = "{\"list\":\"1\",\"cue\":\"2\",\"in_ms\":5,\"clock\":\"3\",\"fingerprint\":\"4\",\"value_ms\":1,\"delta_ms\":-1,\"name\":\"A\",\"kind\":\"count_up\",\"script\":\"5\",\"bytes\":3,\"data\":\"AAAA\",\"sha256\":\"${std.text.repeat("a", 64)}\",\"manifest\":\"# freemix-wasm 1\",\"zones\":[\"Europe/Madrid\"]}"
+        if spec.path == "clocks.setTimecode" { args = "{\"zone\":\"UTC\",\"output_bus\":\"a\"}" }
         if parts[0] == "data" { args = "{\"mapping\":\"lower\",\"run\":\"1\",\"input\":\"7\",\"generation\":\"1\",\"serial\":\"0\",\"row\":0}" }
-        let planned = if spec.write { apt_change(spec.path, args).is_some() } else { apt_ask(spec.path, args).is_some() }
+        let planned = if spec.write && !desk { apt_change(spec.path, args).is_some() } else { apt_ask(spec.path, args).is_some() }
         assert "${spec.path} ${planned}" == "${spec.path} true"
     }
     for path in ["cues.fire", "clocks.list2", "feeds.resume", "scripts.resume", "scripts.remove", "iso.start", "mixer.list", ""] {

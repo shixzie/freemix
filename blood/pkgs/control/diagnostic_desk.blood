@@ -96,6 +96,14 @@ pub fn authorize_statistics(core: ControlCore, caller: freemix.ingress.CallerCon
     .None
 }
 
+/// Changes with every edit of a rule.
+pub fn alert_rules_version(rules: Vec<freemix.protocol.AlertRuleConfig>) -> str { freemix.persistence.sha256_text(std.json.encode(rules)) }
+
+/// Another edit came first.
+pub fn alert_rules_moved(core: ControlCore, id: str) -> freemix.protocol.CommandResult {
+    simple_rejected(id, "conflict", "the alert rules were changed since; read them again", core.revision(), false, .Some(.Conflict))
+}
+
 pub fn statistics_refused(core: ControlCore, id: str, code: str, message: str) -> freemix.protocol.CommandResult {
     simple_rejected(id, code, message, core.revision(), true, .Some(.Unavailable))
 }

@@ -1,0 +1,48 @@
+namespace freemix.timecode_ltc
+
+// Labels to sound. Each frame fills exactly the samples it is given, so the
+// timecode cannot drift from the pictures it names, whatever their rate.
+
+/// SMPTE 12M asks for steps of 40 microseconds, give or take 10, from 10 to 90 percent.
+priv const LTC_RISE_SECONDS: f64 = 0.00005
+
+pub struct LtcEncoder {
+    priv rise: f64
+    priv level: f32
+    /// Where the level goes, and where it comes from, since a step so many samples ago.
+    priv up: bool = false
+    priv ago: f64 = 1_000_000.0
+}
+
+/// `level` is the peak, 1 at full scale.
+pub fn LtcEncoder.new(rate: u64, level: f32) -> LtcEncoder {
+    LtcEncoder { rise: std.f64.max(1.0, rate.to_f64() * LTC_RISE_SECONDS), level: std.num.clamp<f32>(level, 0.0, 1.0) }
+}
+
+pub fn LtcEncoder.set_level(mut e: LtcEncoder, level: f32) { e.level = std.num.clamp<f32>(level, 0.0, 1.0) }
+
+/// Adds `samples` samples with part `part` of `parts` of a label's frame. A
+/// picture rate of 50 or 60 has two pictures to a frame of timecode.
+pub fn LtcEncoder.render(mut e: LtcEncoder, label: LtcLabel, count: u64, part: u64, parts: u64, samples: u64, mut out: Vec<f32>) {
+    if samples == 0 || parts == 0 || part >= parts || 80 % parts != 0 { return }
+    let word = ltc_pack(label, count)
+    let first = LTC_FRAME_BITS / parts * part
+    let bits = LTC_FRAME_BITS / parts
+    // Half bits: every even one begins with a step, an odd one only in a one.
+    let halves = (bits * 2).to_f64() / samples.to_f64()
+    let next: u64 = 0
+    for i in 0..samples {
+        while next < bits * 2 && next.to_f64() / halves <= i.to_f64() {
+            let bit = first + next / 2
+            let one = if bit < 64 { (word >> bit.to_u32()) & 1 == 1 } else { (LTC_SYNC.to_u64() >> (bit - 64).to_u32()) & 1 == 1 }
+            if next % 2 == 0 || one {
+                e.up = !e.up
+                e.ago = i.to_f64() - next.to_f64() / halves
+            }
+            next += 1
+        }
+        let way = std.f64.min(1.0, e.ago / e.rise) * 2.0 - 1.0
+        out.push((if e.up { way } else { -way }).to_f32() * e.level)
+        e.ago += 1.0
+    }
+}

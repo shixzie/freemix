@@ -1,0 +1,10 @@
+/// `freemix.sip`: a SIP user agent with G.711 sound (RFC 3261, 3264, 3550, 4733), without a vendor SDK.
+Package {
+    name: "freemix.sip"
+    deps: [
+        Dep { name: "freemix.network" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

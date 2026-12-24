@@ -36,8 +36,8 @@ pub fn DeepReader.new(color: freemix.types.ColorMetadata, yuv: bool) -> DeepRead
 }
 
 /// Two packed pixels, at byte offsets `a` and `b`, as light.
-@inline @budget(max_heap_allocs: 0)
-priv fn DeepReader.pair(d: DeepReader, m: LaneMatrix, line: [u8], a: u64, b: u64) -> simd<f32, 8> {
+@inline(always)
+priv fn DeepReader.pair(d: DeepReader, light: bool, m: LaneMatrix, line: [u8], a: u64, b: u64) -> simd<f32, 8> {
     let p = std.bytes.load_u32_le(line, a)
     let q = std.bytes.load_u32_le(line, a + 4)
     let r = std.bytes.load_u32_le(line, b)
@@ -45,35 +45,147 @@ priv fn DeepReader.pair(d: DeepReader, m: LaneMatrix, line: [u8], a: u64, b: u64
     let v = std.simd.i32x8.from_array([(p & 0xffff).to_i32(), (p >> 16).to_i32(), (q & 0xffff).to_i32(), (q >> 16).to_i32(),
         (r & 0xffff).to_i32(), (r >> 16).to_i32(), (s & 0xffff).to_i32(), (s >> 16).to_i32()]).to_f32()
     if !d.yuv {
-        return lane_working(d.signal, m, lane_light(d.signal, (v - lanes(d.black)) * lanes(d.unit)), lane_each(v, 3) * lanes(1.0 / 65535.0))
+        return d.finish2(light, m, (v - lanes(d.black)) * lanes(d.unit), lane_each(v, 3) * lanes(1.0 / 65535.0))
     }
     let y = (lane_each(v, 1) - lanes(d.black)) * lanes(d.unit)
     let cb = (lane_each(v, 2) - lanes(32_768.0)) * lanes(d.chroma)
     let cr = (lane_each(v, 3) - lanes(32_768.0)) * lanes(d.chroma)
     let rgb = y + cb * std.simd.f32x8.from_array([0.0, d.green_cb, d.blue_cb, 0.0, 0.0, d.green_cb, d.blue_cb, 0.0]) +
         cr * std.simd.f32x8.from_array([d.red_cr, d.green_cr, 0.0, 0.0, d.red_cr, d.green_cr, 0.0, 0.0])
-    lane_working(d.signal, m, lane_light(d.signal, rgb), lane_each(v, 0) * lanes(1.0 / 65535.0))
+    d.finish2(light, m, rgb, lane_each(v, 0) * lanes(1.0 / 65535.0))
+}
+
+/// Two pixels of signal as they are, or as working light.
+@inline(always)
+priv fn DeepReader.finish2(d: DeepReader, light: bool, m: LaneMatrix, rgb: simd<f32, 8>, alpha: simd<f32, 8>) -> simd<f32, 8> {
+    if light { return lane_working(d.signal, m, lane_light(d.signal, rgb), alpha) }
+    std.simd.f32x8.select(lane_coverage() > lanes(0.5), alpha, rgb)
+}
+
+@inline(always)
+priv fn DeepReader.finish8(d: DeepReader, light: bool, m: LaneRows, p: LanePixels) -> LanePixels {
+    if light { lane_working8(d.signal, m, p) } else { p }
+}
+
+/// Sample `k` of eight packed pixels side by side.
+@inline(always)
+priv fn deep_channel(p: [simd<u16, 16>; 2], k: u64) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([p[0].lane(k).to_i32(), p[0].lane(k + 4).to_i32(), p[0].lane(k + 8).to_i32(), p[0].lane(k + 12).to_i32(),
+        p[1].lane(k).to_i32(), p[1].lane(k + 4).to_i32(), p[1].lane(k + 8).to_i32(), p[1].lane(k + 12).to_i32()])
+}
+
+/// Eight packed pixels from byte `at` on.
+@inline(always)
+priv fn DeepReader.next8(d: DeepReader, light: bool, m: LaneRows, line: [u8], at: u64) -> LanePixels {
+    let p = [std.simd.u16x16.load(line, at), std.simd.u16x16.load(line, at + 32)]
+    d.working8(light, m, deep_channel(p, 0), deep_channel(p, 1), deep_channel(p, 2), deep_channel(p, 3))
+}
+
+/// Eight packed pixels, each at its own byte offset.
+@inline(always)
+priv fn DeepReader.eight(d: DeepReader, light: bool, m: LaneRows, line: [u8], at: [u64; 8]) -> LanePixels {
+    let (c0, c1, c2, c3) = ([0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8])
+    for k in 0..8 {
+        let p = std.bytes.load_u32_le(line, at[k])
+        let q = std.bytes.load_u32_le(line, at[k] + 4)
+        c0[k] = (p & 0xffff).to_i32()
+        c1[k] = (p >> 16).to_i32()
+        c2[k] = (q & 0xffff).to_i32()
+        c3[k] = (q >> 16).to_i32()
+    }
+    d.working8(light, m, std.simd.i32x8.from_array(c0), std.simd.i32x8.from_array(c1), std.simd.i32x8.from_array(c2), std.simd.i32x8.from_array(c3))
+}
+
+/// The four samples of eight pixels.
+@inline(always)
+priv fn DeepReader.working8(d: DeepReader, light: bool, m: LaneRows, s0: simd<i32, 8>, s1: simd<i32, 8>, s2: simd<i32, 8>, s3: simd<i32, 8>) -> LanePixels {
+    let (v0, v1, v2, v3) = (lane_whole(s0), lane_whole(s1), lane_whole(s2), lane_whole(s3))
+    if !d.yuv {
+        let (black, unit) = (lanes(d.black), lanes(d.unit))
+        return d.finish8(light, m, LanePixels { r: (v0 - black) * unit, g: (v1 - black) * unit, b: (v2 - black) * unit, a: v3 * lanes(1.0 / 65535.0) })
+    }
+    let y = (v1 - lanes(d.black)) * lanes(d.unit)
+    let cb = (v2 - lanes(32_768.0)) * lanes(d.chroma)
+    let cr = (v3 - lanes(32_768.0)) * lanes(d.chroma)
+    d.finish8(light, m, LanePixels { r: y + cr * lanes(d.red_cr), g: y + cb * lanes(d.green_cb) + cr * lanes(d.green_cr),
+        b: y + cb * lanes(d.blue_cb), a: v0 * lanes(1.0 / 65535.0) })
 }
 
 /// Fills `row` from pixels `start .. start + span` of the packed line `line`,
 /// picking the pixels that nearest scaling picks.
+@budget(max_heap_allocs: 0) @overflow(wrap)
+pub fn DeepReader.read_row(d: DeepReader, line: [u8], start: u64, span: u64, mut row: [f32]) { d.fill_row(true, line, start, span, mut row) }
+
+/// `read_row` that stops at the picture's own signal, straight R'G'B'A.
+@budget(max_heap_allocs: 0) @overflow(wrap)
+pub fn DeepReader.signal_row(d: DeepReader, line: [u8], start: u64, span: u64, mut row: [f32]) { d.fill_row(false, line, start, span, mut row) }
+
+/// `apply_working_row` for a row that is still in the signal that grades are
+/// made for, as `signal_row` gives it. It comes out as working light. That
+/// saves the way to light and back before the grade.
 @budget(max_heap_allocs: 0)
-pub fn DeepReader.read_row(d: DeepReader, line: [u8], start: u64, span: u64, mut row: [f32]) {
+pub fn CompiledGrade.apply_signal_row(g: CompiledGrade, signal: FloatSignal, mut row: [f32]) {
+    let i: u64 = 0
+    if g.simple() && !g.identity {
+        while i + 4 <= row.len() {
+            let n = std.num.min((row.len() - i) / 4, 8)
+            lanes_put(g.lanes_basic(lanes_pick(row, i, n)), mut row, i, n)
+            i += n * 4
+        }
+    } else if !g.identity {
+        while i + 4 <= row.len() {
+            let out = g.evaluate_float(color.Rgb.new(row[i], row[i + 1], row[i + 2]))
+            row[i] = out.r
+            row[i + 1] = out.g
+            row[i + 2] = out.b
+            i += 4
+        }
+    }
+    signal.decode_row(mut row)
+}
+
+@inline(always) @overflow(wrap)
+priv fn DeepReader.fill_row(d: DeepReader, light: bool, line: [u8], start: u64, span: u64, mut row: [f32]) {
     let width = row.len() / 4
     let m = lane_matrix(d.signal.to_working)
+    let wide = lane_rows(d.signal.to_working)
     let x: u64 = 0
+    // `x * span / width` without a division for each pixel: the quotient and
+    // what is left over. It is always below `span`.
+    let (step, more) = if width == 0 { (0u64, 0u64) } else { (span / width, span % width) }
+    let (pick, left) = (0u64, 0u64)
+    if span == width {
+        while x + 8 <= width {
+            lane_put(d.next8(light, wide, line, (start + x) * 8), mut row, x * 4)
+            x += 8
+        }
+    }
+    while x + 8 <= width {
+        let at: [u64; 8] = [0u64; 8]
+        for k in 0..8 {
+            at[k] = (start + pick) * 8
+            pick += step
+            left += more
+            if left >= width {
+                left -= width
+                pick += 1
+            }
+        }
+        lane_put(d.eight(light, wide, line, at), mut row, x * 4)
+        x += 8
+    }
     while x + 2 <= width {
-        d.pair(m, line, deep_pick(start, span, width, x), deep_pick(start, span, width, x + 1)).store_slice(mut row, x * 4)
+        d.pair(light, m, line, deep_pick(start, span, width, x), deep_pick(start, span, width, x + 1)).store_slice(mut row, x * 4)
         x += 2
     }
     if x < width {
         let at = deep_pick(start, span, width, x)
-        let out = d.pair(m, line, at, at).to_array()
+        let out = d.pair(light, m, line, at, at).to_array()
         for k in 0..4 { row[x * 4 + k] = out[k] }
     }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline(always)
 priv fn deep_pick(start: u64, span: u64, width: u64, x: u64) -> u64 {
     (start + (if span == width { x } else { std.num.min<u64>(x * span / width, span - 1) })) * 8
 }

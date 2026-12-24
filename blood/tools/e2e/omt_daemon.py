@@ -16,8 +16,9 @@ def picture_ok(name, r, shape, codec="BGRA", flags="None", lost=3, tones=None, c
     return check(name, good, brief(r))
 
 
-def recorded(path, w, h, num, den):
-    """(frames, numbers missing, repeats, ms of each beep after its flash) of a file with the sender's pattern"""
+def recorded(path, w, h, num, den, settle=0):
+    """(frames, numbers missing, repeats, ms of each beep after its flash) of a file with
+    the sender's pattern. Numbers count from `settle` seconds on."""
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "gray",
                           "-vf", "scale=in_range=limited:out_range=full", "-fps_mode", "passthrough", "-"], capture_output=True).stdout
     sound = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0", "-f", "f32le", "-ac", "1", "-ar", "48000", "-"], capture_output=True).stdout
@@ -28,7 +29,7 @@ def recorded(path, w, h, num, den):
         if all(v < 60 or v > 195 for v in bits):
             value = int("".join("1" if v > 128 else "0" for v in bits[:16]), 2)
             stamped += 1
-            if last is not None:
+            if last is not None and n * den >= settle * num:
                 step = (value - last) & 0xffff
                 repeats += step == 0
                 missing += max(0, step - 1) if step < 0x8000 else 1000
@@ -60,7 +61,8 @@ def case_show():
     path = bundle("show%d" % Daemon.count, 1280, 720, 30, 1, {3: network()}, program=1, preview=2, change=to_bus_a)
     source = Peer("play", "Studio", "seconds=70", "flash=2")
     port = source.port()
-    words = ["--omt-input", "3=127.0.0.1:%d" % port, "--record-program", WORK + "/take%d.mp4" % Daemon.count]
+    words = ["--omt-input", "3=127.0.0.1:%d" % port, "--record-program", WORK + "/take%d.mp4" % Daemon.count,
+             "--record-iso", "3=%s/iso%d.mp4" % (WORK, Daemon.count)]
     for i, name in enumerate(["program", "1", "input-3", "guest-1"]):
         words += ["--omt-output", "%s=127.0.0.1:%d" % (name, 6500 + i)]
     words += ["--omt-output", "master=127.0.0.1:6510", "--omt-output", "bus-A=127.0.0.1:6511"]
@@ -96,6 +98,9 @@ def case_show():
     frames, stamped, missing, repeats, apart = recorded(WORK + "/take%d.mp4" % (Daemon.count - 1), 1280, 720, 30, 1)
     check("Program's recording holds the sender's frames", frames > 300 and stamped == frames and missing <= 1, "frames %d missing %d repeats %d" % (frames, missing, repeats))
     check("the recording keeps picture and sound together", len(apart) >= 4 and abs(apart[len(apart) // 2]) <= 40, "ms late " + " ".join("%.1f" % a for a in apart))
+    frames, stamped, missing, repeats, apart = recorded(WORK + "/iso%d.mp4" % (Daemon.count - 1), 1280, 720, 30, 1, settle=1)
+    check("the source's own recording does too, from its first second on", frames > 300 and stamped == frames and missing <= 1 and len(apart) >= 4 and abs(apart[len(apart) // 2]) <= 40,
+          "frames %d missing %d repeats %d ms late %s" % (frames, missing, repeats, " ".join("%.1f" % a for a in apart)))
 
 
 def case_restarts():

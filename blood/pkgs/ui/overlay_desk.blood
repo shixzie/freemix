@@ -79,6 +79,8 @@ pub fn overlay_desk_send(rows: OverlayDeskRows, gate: ControlGate, channel: u8, 
     if overlay_desk_gate(gate, live) is .Some(why) { return .Err(why) }
     let .Some(row) = rows.row(channel) else { return .Err("there is no such overlay channel") }
     if !live && row.locked { return .Err("a padlock holds the settings of this channel") }
+    let queues = intent is .Enqueue { .. } | .Dequeue { .. } | .Move { .. } | .ClearQueue
+    if queues && row.project_locked == .Some(true) { return .Err("the project padlock holds the queue") }
     let wanted = row.air is .Entering | .On
     let shown: Option<u64> = if row.source is .Some(source) { .Some(source.input.value) } else { .None }
     let operation: freemix.protocol.OverlayDeskOperation = match intent {

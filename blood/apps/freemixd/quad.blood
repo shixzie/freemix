@@ -194,7 +194,7 @@ priv fn quad_problem(gap: freemix.live_replay.QuadGap) -> str {
 priv fn quad_board(move set: freemix.live_replay.QuadSet) -> QuadBoard {
     let info = QuadInfo {
         generation: set.generation, sequence: set.sequence, live: set.live, event: .None, target_ns: set.target_ns,
-        selected: set.selected.value, in_sync: set.in_sync, skew_ns: set.skew_ns, angles: [],
+        selected: set.selected.input(), in_sync: set.in_sync, skew_ns: set.skew_ns, angles: [],
     }
     if set.event is .Some(event) { info.event = .Some(event.value) }
     let mode = if set.live { "LIVE" } else { "REPLAY" }
@@ -203,7 +203,7 @@ priv fn quad_board(move set: freemix.live_replay.QuadSet) -> QuadBoard {
     for angle in move set.angles {
         let problem: Option<str> = .None
         if angle.gap is .Some(gap) { problem = .Some(quad_problem(gap)) }
-        let camera = angle.camera.value
+        let camera = angle.camera.input()
         let label = "CAM ${camera} ${problem.clone() ?? mode.clone()}"
         info.angles.push(QuadAngleInfo { camera, at_ns: angle.at_ns, problem: move problem })
         if angle.picture is .Some(_) { shown = true }

@@ -1,9 +1,9 @@
 namespace freemix.replay
 
-/// The durable replay document: media catalog, events, playlists, reels,
-/// exports, and controller profiles are validated and published as one file, so
-/// protection can never disagree with the events that hold it.
-pub const REPLAY_DOCUMENT_VERSION: u64 = 1
+/// The durable replay document: media catalog, playlist, exports and controller
+/// profiles. Version 1 also held the library of events, bins and reels, which
+/// now has a file of its own that a document of version 2 names.
+pub const REPLAY_DOCUMENT_VERSION: u64 = 2
 
 @derive(Eq, Show, std.Json)
 pub struct NamedReel {
@@ -30,6 +30,10 @@ pub struct ReplayState {
     pub last_bin: u64 = 0,
     pub last_cue: u64 = 0,
     pub history: LibraryHistory = LibraryHistory {},
+    /// Changes of the library that its file does not have yet.
+    pub unsaved: Vec<LibraryRecord> = [],
+    /// What changed since somebody last took this. See `ReplayState.take_touched`.
+    pub touched: LibraryTouched = LibraryTouched {},
 }
 
 @derive(Eq, Show, std.Json)
@@ -48,6 +52,8 @@ priv struct ReplayDocument {
     @std.Json(omit_empty: true) last_bin: Option<u64> = .None,
     @std.Json(omit_empty: true) last_cue: Option<u64> = .None,
     @std.Json(omit_empty: true) history: Option<LibraryHistory> = .None,
+    /// Always there in version 2.
+    @std.Json(omit_empty: true) library: Option<LibraryMark> = .None,
 }
 
 /// Read ahead of the document so another version is reported as such.
@@ -86,7 +92,6 @@ pub fn ReplayState.put_reel(
         }
         i += 1
     }
-    if state.reels.len() >= MAX_REEL_LIBRARY { fail ReplayError.TooManyReels }
     state.reels.push(reel.clone())
 }
 
@@ -118,7 +123,6 @@ pub fn ReplayState.validate(
 ) -> () fails { ReplayError, ReelError, RecordExportError, BindingError } {
     EventDatabase.validate(state.events)?
     HighlightReel.validate(state.playlist)?
-    if state.reels.len() > MAX_REEL_LIBRARY { fail ReplayError.TooManyReels }
     let reels = Set.new<u64>()
     for reel in state.reels {
         check_named_reel(reel)?
@@ -156,15 +160,10 @@ pub fn ReplayState.source_prune_cutoff(state: ReplayState, requested_ns: i64) ->
     }
 }
 
-/// Validates the state, then durably replaces `path`. The previous file stays
-/// intact on any failure. The parent directory must exist.
-pub fn save_replay_state(
-    path: str,
-    state: ReplayState,
-) -> () needs { std.sys.Fs } fails { std.sys.IoError, ReplayError, ReelError, RecordExportError, BindingError } {
-    ReplayState.validate(state)?
+priv fn write_document(path: str, state: ReplayState, library: Option<LibraryMark>)
+    needs { std.sys.Fs } fails { std.sys.IoError, ReplayError } {
     let document = ReplayDocument {
-        version: REPLAY_DOCUMENT_VERSION,
+        version: if library is .Some(_) { REPLAY_DOCUMENT_VERSION } else { 1 },
         catalog: CatalogDocument.from_catalog(state.catalog),
         events: state.events.clone(),
         playlist: state.playlist.clone(),
@@ -177,6 +176,7 @@ pub fn save_replay_state(
         last_bin: some_id(state.last_bin),
         last_cue: some_id(state.last_cue),
         history: if state.history.done.is_empty() && state.history.undone.is_empty() { .None } else { .Some(state.history.clone()) },
+        library,
     }
     let _catalog = CatalogDocument.to_catalog(document.catalog)?
     let text = std.json.encode<ReplayDocument>(document)
@@ -186,18 +186,59 @@ pub fn save_replay_state(
     std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)?
 }
 
-/// Reads at most `MAX_REPLAY_DOCUMENT_BYTES` and returns only a fully valid
-/// state. Call `ReplayState.recover` next when resuming after a restart.
-pub fn load_replay_state(
+/// Validates the state, then durably replaces `path` with one document that has all of it. The previous
+/// file stays intact on any failure. The parent directory must exist.
+pub fn save_replay_state(
     path: str,
-) -> ReplayState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ReplayError, ReelError, RecordExportError, BindingError } {
+    state: ReplayState,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, ReplayError, ReelError, RecordExportError, BindingError } {
+    ReplayState.validate(state)?
+    write_document(path, state, .None)?
+}
+
+/// Durably replaces `path` with everything but the library, whose lines have to be on the disk already.
+/// Protection by events is left out: `ReplayState.recover` makes it from the events themselves.
+pub fn save_replay_document(
+    path: str,
+    state: ReplayState,
+    library: LibraryMark,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, ReplayError, ReelError, RecordExportError, BindingError } {
+    check_document(state)?
+    let catalog = state.catalog.clone()
+    for i in 0..catalog.segments.len() {
+        let kept: Vec<ProtectionRef> = []
+        for p in catalog.segments[i].protections { if !(p is .Event(_)) { kept.push(p) } }
+        catalog.segments[i].protections = kept
+    }
+    let rest = ReplayState {
+        exports: state.exports.clone(), controllers: state.controllers.clone(), recordings: state.recordings.clone()
+        last_event: state.last_event, last_clip: state.last_clip, last_bin: state.last_bin, last_cue: state.last_cue
+        playlist: state.playlist.clone(), ..ReplayState.new(catalog)
+    }
+    write_document(path, rest, .Some(library))?
+}
+
+/// The checks of `validate` that do not go through the library, which was checked change by change.
+priv fn check_document(state: ReplayState) -> () fails { ReplayError, ReelError, RecordExportError, BindingError } {
+    HighlightReel.validate(state.playlist)?
+    RecordExportQueue.validate(state.exports)?
+    if state.controllers is .Some(surface) { ControllerSurface.validate(surface)? }
+    validate_recordings(state)?
+}
+
+/// Reads at most `MAX_REPLAY_DOCUMENT_BYTES`. A document of version 1 is a fully valid state. One of
+/// version 2 comes with the library's mark, which `LibraryLog.open` needs to add the rest.
+pub fn load_replay_document(
+    path: str,
+) -> (ReplayState, Option<LibraryMark>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ReplayError, ReelError, RecordExportError, BindingError } {
     let bytes = std.sys.Fs.read_regular_bounded(path, MAX_REPLAY_DOCUMENT_BYTES)?
     let text = bytes.to_str()?
     let header = std.json.decode<ReplayDocumentHeader>(text)?
-    if header.version != REPLAY_DOCUMENT_VERSION {
+    if header.version == 0 || header.version > REPLAY_DOCUMENT_VERSION {
         fail ReplayError.UnsupportedDocumentVersion { found: header.version, expected: REPLAY_DOCUMENT_VERSION }
     }
     let document = std.json.decode<ReplayDocument>(text)?
+    if (header.version == 1) != document.library.is_none() { fail ReplayError.UnsupportedDocumentVersion { found: header.version, expected: REPLAY_DOCUMENT_VERSION } }
     let state = ReplayState {
         catalog: CatalogDocument.to_catalog(document.catalog)?,
         events: document.events.clone(),
@@ -213,6 +254,15 @@ pub fn load_replay_state(
         history: document.history.clone() ?? LibraryHistory {},
     }
     ReplayState.validate(state)?
+    (state, document.library)
+}
+
+/// `load_replay_document` for one that holds all of its state.
+pub fn load_replay_state(
+    path: str,
+) -> ReplayState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ReplayError, ReelError, RecordExportError, BindingError } {
+    let (state, library) = load_replay_document(path)?
+    if library is .Some(_) { fail ReplayError.UnsupportedDocumentVersion { found: REPLAY_DOCUMENT_VERSION, expected: 1 } }
     state
 }
 

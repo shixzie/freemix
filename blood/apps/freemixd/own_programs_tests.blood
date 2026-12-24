@@ -1,0 +1,22 @@
+namespace freemixd_main
+
+test "install: a daemon without --browser-helper uses the one of its installation" {
+    let pages = ["serve", "x.freemix", "--allow-browser", "3=https://example.com/"].to_vec()
+    let taken = own_browser(pages, .Some("/usr/bin"), false)
+    assert taken.len() == 5 && taken[4] == "--browser-helper=/usr/bin/freemix-browser"
+    let (_, launch) = take_browser_options(taken)?
+    assert launch.helper() == .Some("/usr/bin/freemix-browser")
+    assert own_browser(pages, .Some("/a/MacOS"), true)[4] == "--browser-helper=/a/MacOS/freemix-capture-node"
+    // A named helper stays, and nothing is added without a page or a known folder.
+    let named = ["serve", "x.freemix", "--browser-helper", "/mine", "--allow-browser", "3=https://example.com/"].to_vec()
+    assert own_browser(named, .Some("/usr/bin"), false) == named
+    assert own_browser(pages, .None, false) == pages && own_browser(["help"].to_vec(), .Some("/usr/bin"), false).len() == 1
+}
+
+test "install: the daemon names every wire it shares with a helper" {
+    let .Some(answer) = freemix.install.read_version(daemon_version_text()) else { assert false; return }
+    let names: Vec<str> = []
+    for wire in answer.wires { names.push(wire.0.clone()) }
+    assert names == ["protocol", "schema", "desktop-bridge", "browser-wire", "plugin-ipc", "relay"].to_vec()
+    assert answer.wires[0].1 == "2.197" && answer.wires[1].1 == "118"
+}

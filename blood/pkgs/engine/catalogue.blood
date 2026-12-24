@@ -62,6 +62,8 @@ pub enum CatalogueEdit {
     Duplicate { source: freemix.types.InputId, input: freemix.types.InputId, name: Option<str> }
     Replace { input: freemix.types.InputId, source: freemix.model.InputSourceSpec }
     Import { items: Vec<ImportItem> }
+    /// All rows or none.
+    Batch { items: Vec<BatchInput> }
     Remove { inputs: Vec<freemix.types.InputId> }
     /// Internal history operations. These are deliberately absent on the wire.
     Restore { input: freemix.types.InputId, definition: SourceDefinition }
@@ -83,6 +85,7 @@ fn CatalogueEdit.names_input(edit: CatalogueEdit, id: freemix.types.InputId) -> 
         .Create { input, .. } | .CreateScene { input, .. } | .Duplicate { input, .. } => input == id,
         .RestoreCopy { copy, .. } => copy.row.id == id,
         .Import { items } => items.any { item => item.input == id },
+        .Batch { items } => items.any { item => item.input == id },
         _ => false,
     }
 }
@@ -108,7 +111,9 @@ priv fn checked_source(show: ShowState, spec: freemix.model.InputSourceSpec)
             },
         },
         .Media { asset_uri } => .Media { asset_uri: asset_uri.clone(), playback: freemix.model.MediaPlaybackSettings {} },
-        .Device { stable_key } => .Device { stable_key: stable_key.clone(), capture: freemix.model.CaptureConfig {} },
+        .Device { stable_key, capture } => .Device { stable_key: stable_key.clone(), capture: capture.clone() },
+        // Only an admission carries one: no client can name a screen.
+        .ScreenCapture { config } => .ScreenCapture { config: config.clone() },
         .Network { config } => .NetworkStream { config: config.clone() },
         .Image { config } => .Image { config: config.clone() },
         .Slideshow { config } => .Slideshow { config: config.clone() },
@@ -133,7 +138,10 @@ priv fn set_definition(mut row: ShowInput, definition: SourceDefinition) {
 priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, definition: SourceDefinition,
     mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
     let i = require_input_index(show, input)?
-    if input_on_air(show, input) {
+    // New pages for a slideshow may come on air: the running show takes them over with its picture up.
+    // Any other source has to open first, which would leave a gap.
+    let edits_show = show.inputs[i].saved_kind is .Some(.Slideshow { .. }) && definition.kind is .Some(.Slideshow { .. })
+    if input_on_air(show, input) && !edits_show {
         return .Err(reject_conflict("input", "input_in_use", "take the source off air and clear its active assignments before replacing it"))
     }
     if show.media_list_index(input).is_some() || show.inputs[i].source is .Replay | .Scene { .. } | .Title ||
@@ -143,7 +151,7 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     match show.inputs[i].saved_kind {
         .None | .Some(.Color) | .Some(.Simulated { .. }) | .Some(.Media { .. }) | .Some(.Image { .. })
         | .Some(.Slideshow { .. }) | .Some(.NetworkStream { .. }) | .Some(.SystemAudio { .. }) | .Some(.Device { .. })
-        | .Some(.MixFeed(_)) => {},
+        | .Some(.ScreenCapture { .. }) | .Some(.MixFeed(_)) => {},
         _ => return .Err(reject_invalid("source", "not_replaceable", "this source needs its own settings")),
     }
     if definition.playback.is_none() && (show.playlist.entries.any { entry => entry.input == input && entry.follow_media }) {
@@ -156,7 +164,7 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     show.input_generation = show.input_generation.wrapping_add(1)
     show.inputs[i].generation = show.input_generation
     show.inputs[i].held_at = if show.inputs[i].lifecycle.paused { show.current_frame } else { 0 }
-    show.inputs[i].frozen = false
+    if !edits_show { show.inputs[i].frozen = false }
     set_definition(mut show.inputs[i], definition)
     events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
     .Ok(())
@@ -290,6 +298,7 @@ priv fn apply_catalogue(mut show: ShowState, edit: CatalogueEdit, mut events: Ve
             replace_definition(mut show, input, definition, mut events)?
         },
         .Restore { input, definition } => replace_definition(mut show, input, definition, mut events)?,
+        .Batch { items } => add_input_batch(mut show, items, mut events)?,
         .Import { items } => {
             check_batch_size(items.len())?
             let inputs: Vec<freemix.types.InputId> = []

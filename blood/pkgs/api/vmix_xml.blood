@@ -177,10 +177,11 @@ priv fn x_add_input(mut doc: Vec<XNode>, parent: u64, state: VmixCompatState, in
     if input.replay is .Some(deck) {
         let first = if state.decks.is_empty() { deck } else { state.decks[0] }
         let second = if state.decks.len() < 2 { VmixReplayDeck { camera: first.camera } } else { state.decks[1] }
-        // FreeMix has one list of events, so both decks play from list 1.
+        let lists = state.presets.replay_lists
+        let active = if state.presets.replay_channel == 1 { lists[1] } else { lists[0] }
         let _ = x_add_node(mut doc, at, x_node_with_attrs("replay", x_attrs([
             ("live", vmix_flag(deck.live)), ("recording", vmix_flag(state.replay_recording)), ("channelMode", vmix_replay_channel(state.presets)),
-            ("events", "1"), ("eventsA", "1"), ("eventsB", "1"),
+            ("events", "${active + 1}"), ("eventsA", "${lists[0] + 1}"), ("eventsB", "${lists[1] + 1}"),
             ("cameraA", "${first.camera}"), ("cameraB", "${second.camera}"),
             ("speed", vmix_millionths(deck.speed_milli.to_i64() * 1_000)),
             ("speedA", vmix_millionths(first.speed_milli.to_i64() * 1_000)), ("speedB", vmix_millionths(second.speed_milli.to_i64() * 1_000)),
@@ -203,6 +204,8 @@ priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
     let doc: Vec<XNode> = [x_leaf("vmix", "")]
     let _ = x_add_leaf(mut doc, 0, "version", state.version)
     let _ = x_add_leaf(mut doc, 0, "edition", "Max")
+    // vMix gives the whole path. Where the project is stays with this machine.
+    if state.project is .Some(name) { let _ = x_add_leaf(mut doc, 0, "preset", name) }
     let inputs = x_add_leaf(mut doc, 0, "inputs", "")
     for index in 0..state.inputs.len() { x_add_input(mut doc, inputs, state, index) }
     let outputs = x_add_leaf(mut doc, 0, "outputs", "")
@@ -242,8 +245,8 @@ priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
         let _ = x_add_leaf(mut doc, at, "preview", x_ordinal(state, mix.preview))
         let _ = x_add_leaf(mut doc, at, "active", x_ordinal(state, mix.program))
     }
-    // Without solo and sendToMaster of a bus and the headphone level, which
-    // FreeMix does not have. A preset is left out too: no path is given away.
+    // Without solo of a bus, which FreeMix does not have. What the buses A to G
+    // carry never goes on to Master.
     let audio = x_add_leaf(mut doc, 0, "audio", "")
     for row in state.buses {
         let name = if row.bus == 0 { "master" } else { "bus${vmix_bus_letter(row.bus)}" }
@@ -251,6 +254,9 @@ priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
             ("volume", vmix_float(vmix_gain(row.gain_millidb) * 100.0)), ("muted", vmix_flag(row.muted)),
             ("meterF1", vmix_millionths(row.meter.left.to_i64())), ("meterF2", vmix_millionths(row.meter.right.to_i64())),
         ])
+        if row.bus > 0 { attrs.push(x_attr_pair("sendToMaster", "False")) } else if state.headphones_millidb is .Some(level) {
+            attrs.push(x_attr_pair("headphonesVolume", vmix_float(vmix_gain(level) * 100.0)))
+        }
         let _ = x_add_node(mut doc, audio, x_node_with_attrs(name, attrs, ""))
     }
     let dynamic = x_add_leaf(mut doc, 0, "dynamic", "")

@@ -235,7 +235,8 @@ priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTa
         provide { GuestClipboard.Mac } {
             provide { freemix.devices.ProducerAudio.Mac } {
                 match (try run_outputs_window(target, deck, quad, opts.outputs_snapshot, locale, opts.page,
-                    opts.preferences, opts.language.is_some() || opts.language_tag.is_some(), move files)) {
+                    opts.preferences, opts.language.is_some() || opts.language_tag.is_some(), move files,
+                    studio_keys_file(opts.preferences, std.sys.Env.vars(), std.os.macos()))) {
                     .Ok(()) => 0u8,
                     .Err(error) => {
                         std.sys.Stdio.eprintln("freemix-studio: outputs window failed: ${error}")

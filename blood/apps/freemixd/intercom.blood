@@ -8,6 +8,9 @@ namespace freemixd_main
 // With guests or the talk desk, the lines are among those of `Talkback`. A
 // page only reads: it names a channel and the last packet it has, so a slow
 // or lost page costs nobody else anything, and nothing comes back from it.
+//
+//   GET /api/monitor/intercom                      the channels a page may carry
+//   GET /api/monitor/intercom?channel=3&after=17   the packets after number 17
 
 /// Packets kept for each channel: 200 ms. A page that is later loses sound.
 priv const INTERCOM_KEEP: u64 = 10
@@ -23,6 +26,7 @@ priv struct IntercomPacket {
 
 priv struct IntercomFeed {
     channel: u8
+    name: str = ""
     serial: u64 = 0
     packets: Vec<IntercomPacket> = []
     open: Vec<f32> = []
@@ -58,6 +62,7 @@ priv fn feed_intercom(mut feeds: IntercomFeeds, show: freemix.engine.ShowState, 
         if !(feeds.rows.any { row => row.channel == c.number }) { feeds.rows.push(IntercomFeed { channel: c.number }) }
         for row in mut feeds.rows {
             if row.channel != c.number { continue }
+            if row.name != c.name { row.name = c.name.clone() }
             if lines.block(freemix.live_audio.intercom_line(c.number), 0) is .Some(block) { push_intercom(mut row, block, report.first_sample) }
         }
     }
@@ -91,4 +96,70 @@ priv fn intercom_packet(feeds: IntercomFeeds, channel: u8, after: u64) -> Option
         }
     }
     .None
+}
+
+priv const INTERCOM_PATH: str = "/api/monitor/intercom"
+/// Bytes of one packet in an answer: two numbers and 960 samples.
+priv const INTERCOM_RECORD: u64 = 16 + 2 * TALK_PACKET
+
+@derive(Eq, Show, std.Json)
+pub struct IntercomPageRow { pub channel: u8, pub name: str }
+
+@derive(Show, std.Json)
+pub struct IntercomPageList {
+    pub channels: Vec<IntercomPageRow>
+    pub sample_rate: u64 = 48000
+    /// Samples of one packet.
+    pub packet: u64 = 960
+    /// Packets the server keeps for a page that is late.
+    pub kept: u64 = 10
+}
+
+/// What one page has not heard yet. `serial` is the newest there is.
+pub struct IntercomWindow { pub serial: u64, pub body: Vec<u8> }
+
+priv fn intercom_pages(feeds: IntercomFeeds) -> IntercomPageList {
+    IntercomPageList { channels: feeds.rows.map { row => IntercomPageRow { channel: row.channel, name: row.name.clone() } } }
+}
+
+/// `None` for a channel that no page may carry. A number from before the
+/// channel or the server began anew starts again with the newest packet.
+priv fn intercom_window(feeds: IntercomFeeds, channel: u8, after: u64) -> Option<IntercomWindow> {
+    for row in feeds.rows {
+        if row.channel != channel { continue }
+        let out = IntercomWindow { serial: row.serial, body: [] }
+        let have = if after > row.serial { 0u64 } else { after }
+        while intercom_packet(feeds, channel, have) is .Some(p) {
+            out.body.push_u64_le(p.serial)
+            out.body.push_u64_le(p.first_frame)
+            for i in 0..p.samples.len() / 2 {
+                // Mono: a page has one ear, and it halves the traffic.
+                let v = (p.samples[2 * i] + p.samples[2 * i + 1]) * 0.5
+                out.body.push_u16_le((v * 32767.0).to_i32().to_u16())
+            }
+            have = p.serial
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+// Only the media lock: a listening page never waits for a command.
+priv fn read_intercom_pages(media: std.sync.Mutex<MediaState>) -> IntercomPageList { media.with { live => intercom_pages(live.intercom.feeds) } }
+priv fn read_intercom_window(media: std.sync.Mutex<MediaState>, channel: u8, after: u64) -> Option<IntercomWindow> {
+    media.with { live => intercom_window(live.intercom.feeds, channel, after) }
+}
+
+/// Answers `INTERCOM_PATH`, whose caller was checked. Every signed-in role may
+/// listen: the show's `page` says that a channel is for them.
+priv fn intercom_page(query: str) -> http.Response needs { DaemonMaintenance } {
+    let .Some(asked) = freemix.api.form_field(query, "channel") else { return http.Response.json(200, DaemonMaintenance.intercom_pages()) }
+    let channel = std.num.parse_u64(asked) catch { _ => return http.Response.status(400) }
+    let after = std.num.parse_u64(freemix.api.form_field(query, "after") ?? "0") catch { _ => return http.Response.status(400) }
+    if channel == 0 || channel > freemix.protocol.MAX_AUDIO_ROUTE_CHANNELS { return http.Response.status(400) }
+    let .Some(found) = DaemonMaintenance.intercom_window(channel.to_u8(), after) else { return http.Response.status(404) }
+    let serial = "${found.serial}"
+    let response = if found.body.is_empty() { http.Response.no_content() }
+        else { http.Response.bytes(200, move found.body).with_content_type("application/octet-stream") }
+    response.with_header("X-FreeMix-Serial", serial)
 }

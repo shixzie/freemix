@@ -243,6 +243,19 @@ pub fn open_designed_title(input: freemix.types.InputId, instance: u64, design: 
     .Some(move title)
 }
 
+/// The first open input whose saved design plays nowhere yet, as its title.
+/// A show that was read from its project has such rows until each is opened.
+/// Rows whose records do not fit together are passed over.
+pub fn next_unopened_title(show: ShowState) -> Option<ShowTitle> {
+    for row in show.inputs {
+        if row.lifecycle.closed || show.title_index(row.id) is .Some(_) { continue }
+        let .Some(.Title { title: saved }) = row.saved_kind else { continue }
+        let .Some(design) = saved.design else { continue }
+        if open_designed_title(row.id, row.id.value, design, saved) is .Some(title) { return .Some(title.clone()) }
+    }
+    .None
+}
+
 // ------------------------------- editing -------------------------------
 
 /// One whole design to put in place of a title's present one.

@@ -18,7 +18,7 @@ priv fn tone_project() -> freemix.model.Project {
     p
 }
 
-test "multiview: stereo peaks retain side and polarity magnitude, and mute clears them immediately" {
+test "multiview: stereo peaks retain side and polarity magnitude, and mute clears them after its one block" {
     let show = tiny()
     let a = LiveAudio.new(freemix.model.Project {}, show)?
     let input = show.inputs[0].id
@@ -29,7 +29,7 @@ test "multiview: stereo peaks retain side and polarity magnitude, and mute clear
     let master = stereo_peaks(a.master())
     assert master.left == peak.left && master.right == peak.right
     show.inputs[0].strip.muted = true
-    let _ = a.render(show, blocks)?
+    for _ in 0..2 { let _ = a.render(show, blocks)? }
     assert a.strip_peaks(input) is .Some(s) && s.left == 0.0 && s.right == 0.0
     assert stereo_peaks(a.master()).left == 0.0
 }
@@ -174,11 +174,11 @@ test "pre and post sends, master fader, monitor and mute update without rebuildi
     assert a.aux(8) is .None
     assert a.bus_meter(.A).peak == 1.0
     show.master_muted = true
-    let _ = a.render(show, [constant(1, 1.0)])?
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 1.0)])? }
     assert a.master()[0] == 0.0
     assert a.aux(1) is .Some(x) && x[0] == 1.0
     show.inputs[0].strip.muted = true
-    let _ = a.render(show, [constant(1, 1.0)])?
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 1.0)])? }
     assert a.aux(1) is .Some(y) && y[0] == 0.0
 }
 

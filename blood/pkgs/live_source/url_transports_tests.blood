@@ -133,7 +133,7 @@ test "url transports: SRT plays as caller and as listener with a passphrase, and
             let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-c", "copy", "-f", "mpegts",
                 "srt://127.0.0.1:${port}?mode=${theirs}&passphrase=a%27long-secret&transtype=live"], root)?
             let got = collect(id, 25, if ours == "wrong" { 4_000 } else { 30_000 })?
-            if ours == "wrong" { assert got.ticks == 0 && Sources.status(id)?.last_error.is_some() }
+            if ours == "wrong" { assert got.ticks == 0 && Sources.status(id)?.last_error == .Some(.Denied) }
             else { assert got.ticks == 25 && got.images == 25 && got.loud > 15 }
             Sources.close(id)?
             freemix.process.Processes.abort(sender)?
@@ -212,6 +212,57 @@ test "url secrets: HTTP basic, bearer and query token logins open a real stream,
             assert !"${status}".contains("PLANTED")
             if access is .Some(_) { assert "${ticks} ${opened} ${status.last_error} ${want}" == "5 true Option.None ${want}" } else { assert ticks == 0 && status.state == .Failed { error: .Denied } }
             assert seen || !(std.os.target() is .Linux)
+            Sources.close(id)?
+        }
+    } } }
+}
+
+test "url transports: a playlist whose address does not say so plays, with and without its content type" {
+    let web = SourceSpec { input: .Url("https://h/live"), audio: true, access: .Some(Access { bearer: .Some("x") }) }
+    assert may_be_playlist(web) && leaks_login(web) && !may_be_playlist(SourceSpec { input: .Url("https://h/a.m3u8"), audio: true })
+    assert !leaks_login(SourceSpec { input: .Url("http://h/live"), audio: true, access: .Some(Access { bearer: .Some("x") }) })
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmbare")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let whole = std.path.join(root, "whole.ts")
+        if !make_stream(whole, 6)? { return }
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", whole.clone(), "-c", "copy", "-f", "hls", "-hls_time", "1",
+            "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "live%d.ts"), std.path.join(root, "live")])?
+        // The last one is no stream at all.
+        for (kind, page) in [("application/vnd.apple.mpegurl", false), ("text/plain", false), ("text/html", true)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer { std.sys.Net.close_quiet(move listener) }
+            std.sys.Net.set_nonblocking(listener, true)?
+            let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/cam/live"),
+                video: .Some(SMALL), audio: true, retries: 0 })?
+            let asked: Vec<str> = []
+            let ticks: u64 = 0
+            let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
+            while ticks < 10 && std.sys.Clock.now() < until {
+                if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                    defer { std.sys.Net.close_quiet(move fd) }
+                    std.sys.Net.set_nonblocking(fd, false)?
+                    let held = std.bytes.Bytes.new()
+                    if url_request(fd, mut held) is .Some(head) {
+                        let path = std.text.split(head, " ")[1].clone()
+                        let name: str = path[5..].clone()
+                        let body = if page { std.bytes.of_str("<html><body>Come back later</body></html>") }
+                            else { std.sys.Fs.read(std.path.join(root, name))? }
+                        let said = if path == "/cam/live" { kind } else { "video/mp2t" }
+                        let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: ${said}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"))
+                        let _ = try std.sys.Net.send(fd, body)
+                        asked.push(path)
+                    }
+                }
+                Sources.poll(5)
+                let b = Sources.read(id, 1920)?
+                if b.state == .Playing && b.image.is_some() { ticks += 1 }
+                if b.state is .Failed { .. } { break }
+            }
+            let status = Sources.status(id)?
+            if page { assert "${ticks} ${status.state}" == "0 ${SourceState.Failed { error: .UnsupportedMedia }}" }
+            else { assert "${kind} ${ticks} ${status.reconnects} ${asked[0]} ${asked[1]} ${status.last_error}" == "${kind} 10 0 /cam/live /cam/live Option.None" }
             Sources.close(id)?
         }
     } } }

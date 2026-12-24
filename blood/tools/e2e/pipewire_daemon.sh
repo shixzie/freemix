@@ -53,9 +53,10 @@ w, h = map(int, '$SIZE'.split()); f = frames(W + '/show.raw', w, h); x = f[-1]; 
 iw = h * 4 // 3; left = (w - iw) // 2; at = lambda u, v: pixel(x, w, left + int(iw * u), int(h * v))
 p = [at(.2, .7), at(.8, .7), at(.2, .3), at(.8, .3)]; print('  ', p)
 assert near(p[2], (200, 10, 20, 255), 6) and near(p[3], (10, 200, 20, 255), 6) and near(p[0], (10, 20, 200, 255), 6) and near(p[1], (90, 100, 110, 255), 6)"
-judge "Program sound with the captured system sound reaches the virtual microphone" "
-a = floats(W + '/show.f32'); l = steady(a[0::2]); print('   997 Hz', round(level(l, 997), 4), '; rms', round(rms(l), 4), '; 1500 Hz', round(level(l, 1500), 5))
-assert level(l, 997) > 0.02 and abs(rms(l) - level(l, 997) / math.sqrt(2)) < 0.01"
+judge "Program sound with the captured system sound reaches the virtual microphone without a hole" "
+a = floats(W + '/show.f32'); l = a[0::2]; x = steady(l); print('   997 Hz', round(level(x, 997), 4), '; rms', round(rms(x), 4))
+holes = [k for k in range(len(l) - 96000, len(l) - 4800, 48) if max(map(abs, l[k:k + 48])) < 0.02]; print('  ', len(holes), 'silent ms in the last two seconds')
+assert abs(level(x, 997) - 0.1767) < 0.01 and abs(rms(x) - level(x, 997) / math.sqrt(2)) < 0.005 and not holes"
 stop_daemon TERM
 [ "$STOPPED" = 0 ] || fail "the daemon stopped with $STOPPED"
 until_ok 50 "end of the devices" sh -c "! '$DESK' nodes | grep -q freemix-virtual"

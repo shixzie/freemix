@@ -228,3 +228,11 @@ test "list edit: a playlist import stays inside the project and comes in whole o
     let .Ok(back) = list_items_from_m3u(freemix.model.MediaList {}, text, "") else { assert false; return }
     assert (back.map { item => item.asset_uri.clone() }) == (list.items.map { item => item.asset_uri.clone() })
 }
+
+test "m3u: a Windows list lands in the project's folders, and an absolute path is refused by its number" {
+    let list = freemix.model.MediaList {}
+    let .Ok(rows) = list_items_from_m3u(list, "#EXTM3U\r\n#EXTINF:3,New\r\nnew\\États.mp4\r\n..\\b.mp4\r\n", "shows/today") else { assert false; return }
+    assert rows[0].asset_uri == "asset://shows/today/new/États.mp4" && rows[1].asset_uri == "asset://shows/b.mp4"
+    let .Err(why) = list_items_from_m3u(list, "a.mp4\nC:\\new\\clip.mp4\n", "") else { assert false; return }
+    assert why.message == "entry 2 is outside the project; import the file first"
+}

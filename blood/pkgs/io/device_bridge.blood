@@ -78,6 +78,9 @@ pub struct BridgeCaps {
     pub alphas: Vec<BridgeAlpha>
     pub timecode: bool = false
     pub queue: u64 = 3
+    /// The adapter also takes the sound of a frame whose picture was dropped (kind Sound). A component
+    /// that does not say so is never sent any.
+    pub sound_alone: bool = false
 }
 
 @derive(Copy, Eq, Show)

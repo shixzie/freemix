@@ -1,0 +1,13 @@
+/// `freemix-browser`: freemixd's browser helper for Linux. One process shows one page in a headless Chromium.
+Package {
+    name: "freemix-browser"
+    src: "."
+    entry: "freemix_browser.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.install" }
+        Dep { name: "freemix.browser", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+    ]
+}

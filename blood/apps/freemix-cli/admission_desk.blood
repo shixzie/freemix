@@ -1,0 +1,269 @@
+namespace freemix_cli_main
+
+// `remote ... source`: the sources that an Admin admits while the daemon runs
+// (IN-026), and `remote ... input batch FILE`: a list of inputs as one edit.
+// A change names the version of the list it was made from, so a repeat of one
+// that was made is refused instead of made twice.
+
+@derive(Eq, Show)
+pub enum SourceCall {
+    List
+    Files { admission: u64 }
+    /// The version is filled in from what was just read.
+    Change(freemix.protocol.AdmissionAction)
+    /// The file is read before anything connects.
+    Batch { path: str, rows: Vec<freemix.routing.InputListRow> }
+}
+
+pub const SOURCE_DESK_USAGE: str = "source [list] | source files ID | source admit NAME network URL [login=NAME] [listen] [retries=N] | source admit NAME login FILE | source admit NAME omt IP:PORT | source admit NAME camera KEY WIDTHxHEIGHT@FPS [mic=KEY] | source admit NAME sound KEY | source admit NAME screen NUMBER FPS [cursor] [audio] | source admit NAME window TITLE FPS [cursor] [audio] | source admit NAME files PATH | source revoke ID | source check ID"
+pub const INPUT_BATCH_USAGE: str = "input batch FILE"
+
+priv fn source_usage() -> CliUsageError { remote_usage(SOURCE_DESK_USAGE) }
+
+priv fn source_mode(text: str) -> (u32, u32, u32, u32) fails { CliUsageError } {
+    let rate = std.text.split_once(text, "@") catch { _ => fail source_usage() }
+    let size = std.text.split_once(rate.before, "x") catch { _ => fail source_usage() }
+    let parts = rate.after.split("/")
+    if parts.len() > 2 { fail source_usage() }
+    (remote_number(size.before, "the width", 1, 16_384)?.to_u32(), remote_number(size.after, "the height", 1, 16_384)?.to_u32(),
+        remote_number(parts[0], "the frame rate", 1, 240_000)?.to_u32(), if parts.len() == 2 { remote_number(parts[1], "the frame rate", 1, 1_001)?.to_u32() } else { 1 })
+}
+
+/// `words` begin with the kind.
+priv fn admission_words(words: [str]) -> freemix.protocol.AdmissionSource fails { CliUsageError } {
+    if words.len() < 2 { fail source_usage() }
+    let target = words[1].clone()
+    match words[0] {
+        "network" => {
+            let login = ""
+            let listener = false
+            let retries: u32 = 0
+            for word in words[2..] {
+                if word == "listen" { listener = true; continue }
+                if surface_value(word, "login") is .Some(name) { login = name; continue }
+                if surface_value(word, "retries") is .Some(text) { retries = remote_number(text, "retries", 0, 10_000)?.to_u32(); continue }
+                fail source_usage()
+            }
+            .Network { endpoint: target, login, listener, retries }
+        }
+        "login" if words.len() == 2 => .Login { file: target }
+        "omt" if words.len() == 2 => .Omt { address: target }
+        "sound" if words.len() == 2 => .Sound { key: target }
+        "files" if words.len() == 2 => .Files { path: target }
+        "camera" if words.len() == 3 || words.len() == 4 => {
+            let microphone = ""
+            if words.len() == 4 {
+                let .Some(key) = surface_value(words[3], "mic") else { fail source_usage() }
+                microphone = key
+            }
+            let (width, height, rate_num, rate_den) = source_mode(words[2])?
+            .Camera { key: target, width, height, rate_num, rate_den, microphone }
+        }
+        "screen" | "window" if words.len() >= 3 => {
+            let cursor = false
+            let audio = false
+            for word in words[3..] { match word { "cursor" => cursor = true, "audio" => audio = true, _ => fail source_usage() } }
+            let fps = remote_number(words[2], "the frame rate", 1, 240)?.to_u32()
+            if words[0] == "screen" { .Screen { screen: remote_number(target, "the screen", 1, 64)?.to_u32(), window: "", fps, cursor, audio } }
+            else { .Screen { screen: 0, window: target, fps, cursor, audio } }
+        }
+        _ => fail source_usage(),
+    }
+}
+
+/// `words` begin after `source`.
+pub fn parse_source_words(words: [str]) -> SourceCall fails { CliUsageError } {
+    let count = words.len()
+    if count == 0 || (count == 1 && words[0] == "list") { return .List }
+    let version: str = "check"
+    let action: freemix.protocol.AdmissionAction = match words[0] {
+        "files" if count == 2 => return .Files { admission: remote_number(words[1], "the admission", 1, std.u64.MAX)? }
+        "admit" if count >= 3 => .Admit { version, name: words[1].clone(), source: admission_words(words[2..])? }
+        "revoke" if count == 2 => .Revoke { version, admission: remote_number(words[1], "the admission", 1, std.u64.MAX)? }
+        "check" if count == 2 => .Check { version, admission: remote_number(words[1], "the admission", 1, std.u64.MAX)? }
+        _ => fail source_usage(),
+    }
+    let whole = freemix.protocol.AdmissionRequest { request_id: "check", action: action.clone() }
+    // A login in an address would be in every process list by now.
+    whole.validate() catch { _ => fail remote_usage("a name, address or path is empty, too long or not allowed; an address carries no user name, password, ? or #: put those in a login file") }
+    .Change(action)
+}
+
+priv fn admission_versioned(action: freemix.protocol.AdmissionAction, version: str) -> freemix.protocol.AdmissionAction {
+    let v = version.clone()
+    match action {
+        .Admit { name, source, .. } => .Admit { version: v, name: name.clone(), source: source.clone() }
+        .Revoke { admission, .. } => .Revoke { version: v, admission }
+        .Check { admission, .. } => .Check { version: v, admission }
+        .List { .. } | .Files { .. } => action.clone()
+    }
+}
+
+priv fn parse_source_desk(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    if o.repeat.is_some() { fail remote_usage("these commands take no --repeat") }
+    let words = o.words.view_of()
+    let call: SourceCall = .List
+    if words[0] == "input" {
+        if words.len() != 3 { fail remote_usage(INPUT_BATCH_USAGE) }
+        call = .Batch { path: words[2].clone(), rows: [] }
+    } else {
+        if o.expected.is_some() || o.key.is_some() { fail remote_usage("source commands take no --expect or --key; after a lost answer list the sources first") }
+        call = parse_source_words(words[1..])?
+    }
+    RemoteInvocation { endpoint: endpoint.clone(), action: .Source { call }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected, retry_key: o.key }
+}
+
+priv fn load_input_list(call: RemoteInvocation) -> RemoteInvocation needs { std.sys.Fs } fails { CliFailure } {
+    let .Source { call: .Batch { path, .. } } = call.action else { return call.clone() }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.routing.MAX_INPUT_LIST_BYTES) catch { _ => fail CliFailure { code: 2, message: "cannot read the list; it must be a regular file of at most 256 KiB" } }
+    let text = bytes.to_str() catch { _ => fail CliFailure { code: 2, message: "the list is not UTF-8 text" } }
+    let rows = freemix.routing.parse_input_list(text) catch { e => fail CliFailure { code: 2, message: e.message.clone() } }
+    // An exact repeat must ask for the same inputs.
+    if call.retry_key.is_some() && (rows.any { r => r.id == 0 }) { fail CliFailure { code: 2, message: "with --key every row needs an id" } }
+    let out = call.clone()
+    out.action = .Source { call: .Batch { path: path.clone(), rows } }
+    out
+}
+
+fn SourceCall.role(call: SourceCall) -> freemix.protocol.Role {
+    match call {
+        .List => .Operator
+        .Files { .. } | .Change(_) => .Admin
+        // A file of this computer is copied into the show, which only an Admin may ask for.
+        .Batch { rows, .. } => if (rows.any { r => r.source is .Media { uri } && uri.starts_with("/") }) { .Admin } else { .Graphics }
+    }
+}
+
+// ---- Session -------------------------------------------------------------
+
+priv fn source_ask(fd: std.os.Fd, mut w: RemoteWire, action: freemix.protocol.AdmissionAction, until: u64) -> freemix.protocol.AdmissionMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let change = action.changes()
+    let line = freemix.protocol.encode_client_line(.AdmissionRequest(freemix.protocol.AdmissionRequest { request_id: id.clone(), action: action.clone() })) catch {
+        _ => fail CliFailure.domain("invalid source query")
+    }
+    w.only_read = !change
+    w.sent = change
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.Admission(page)) && page.request_id == id {
+            w.sent = false
+            if w.server != .Some(page.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return page.clone()
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, message, .. }) && got == id {
+            w.sent = false
+            fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain(if change { "the daemon did not answer in time; list the sources to see whether the change was made" } else { "the daemon did not answer in time; nothing was changed" })
+}
+
+priv fn source_read(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.AdmissionMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let all = source_ask(fd, mut w, .List { from: 0 }, until)?
+    while all.rows.len() < all.total.to_u64() {
+        let more = source_ask(fd, mut w, .List { from: all.rows.len().to_u32() }, until)?
+        if more.version != all.version { fail CliFailure.domain("the sources changed meanwhile; try again") }
+        if more.rows.is_empty() { break }
+        for row in more.rows { all.rows.push(row.clone()) }
+    }
+    all
+}
+
+/// The admission after the daemon has looked at it and written it down.
+priv fn source_settled(fd: std.os.Fd, mut w: RemoteWire, id: u64, until: u64) -> freemix.protocol.AdmissionMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    loop {
+        let page = source_read(fd, mut w, until)?
+        page.rows.retain { r => r.id == id }
+        page.changed = .Some(id)
+        let waits = page.file == "writing" || (page.rows.any { r => r.state == "checking" })
+        if !waits { return page }
+        if remote_now() + 200 >= until { fail CliFailure { code: 3, message: "the daemon still looks at source ${id}; list the sources later" } }
+        std.tasks.sleep(std.time.millis(100)) catch { _ => fail CliFailure.domain("interrupted") }
+    }
+}
+
+priv fn admission_text(source: freemix.protocol.AdmissionSource) -> str {
+    match source {
+        .Network { endpoint, login, listener, retries } => "${remote_clean(endpoint)}${if login.is_empty() { "" } else { " login=${remote_clean(login)}" }}${if listener { " listen" } else { "" }} retries=${retries}"
+        .Login { file } => remote_clean(file)
+        .Omt { address } => remote_clean(address)
+        .Camera { key, width, height, rate_num, rate_den, microphone } => "${remote_clean(key)} ${width}x${height}@${rate_num}/${rate_den}${if microphone.is_empty() { "" } else { " mic=${remote_clean(microphone)}" }}"
+        .Sound { key } => remote_clean(key)
+        .Screen { screen, window, fps, cursor, audio } => "${if window.is_empty() { "display ${screen}" } else { "window \"${remote_clean(window)}\"" }} ${fps} fps${if cursor { " cursor" } else { "" }}${if audio { " audio" } else { "" }}"
+        .Files { path } => remote_clean(path)
+    }
+}
+
+pub fn source_page_text(page: freemix.protocol.AdmissionMessage) -> str {
+    let out = "version=${remote_clean(page.version)} file=${page.file} sources=${page.total}\n"
+    for row in page.rows {
+        out.push("source id=${row.id} name=${std.json.encode(row.name)} kind=${remote_clean(row.kind)} state=${row.state}")
+        if row.files > 0 { out.push(" files=${row.files}") }
+        if !row.inputs.is_empty() {
+            let ids: Vec<str> = []
+            for input in row.inputs { ids.push("${input}") }
+            out.push(" inputs=${std.text.join(ids, ",")}")
+        }
+        if row.source is .Some(source) { out.push(" ${admission_text(source)}") }
+        if !row.reason.is_empty() { out.push(" reason=\"${remote_clean(row.reason)}\"") }
+        out.push("\n")
+    }
+    for path in page.files { out.push("${remote_clean(path)}\n") }
+    out
+}
+
+priv fn source_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: SourceCall, snapshot: freemix.protocol.SnapshotMessage, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let page: freemix.protocol.AdmissionMessage = match action {
+        .List => source_read(fd, mut w, until)?
+        .Files { admission } => {
+            let all = source_ask(fd, mut w, .Files { admission, from: 0 }, until)?
+            if all.rows.is_empty() { fail CliFailure.domain("there is no such source") }
+            while all.files.len() < all.files_total.to_u64() {
+                let more = source_ask(fd, mut w, .Files { admission, from: all.files.len().to_u32() }, until)?
+                if more.files.is_empty() { break }
+                for path in more.files { all.files.push(path.clone()) }
+            }
+            all
+        }
+        .Change(edit) => {
+            let now = source_ask(fd, mut w, .List { from: 0 }, until)?
+            let after = source_ask(fd, mut w, admission_versioned(edit, now.version), until)?
+            let settled = source_settled(fd, mut w, after.changed ?? 0, until)?
+            if settled.file != "saved" { fail CliFailure { code: 3, message: "the change is in force but not in the station's file (${settled.file}); it is lost at a restart" } }
+            if settled.rows.len() == 1 && settled.rows[0].state == "failed" {
+                fail CliFailure.domain("source #${settled.rows[0].id} is not admitted: ${remote_text(w, settled.rows[0].reason)}; use source check or source revoke")
+            }
+            settled
+        }
+        .Batch { rows, .. } => {
+            let operation = freemix.routing.place_input_list(rows, snapshot.inputs.view_of(), snapshot.input_categories.view_of()) catch { e => fail CliFailure { code: 2, message: e.message.clone() } }
+            let (revision, _) = remote_submit_group(fd, mut w, .Inputs { operation: operation.clone() }, .Some(call.expect_revision ?? snapshot.revision), until, call.retry_key)?
+            let .Batch { items } = operation else { fail CliFailure.domain("not a list") }
+            let ids: Vec<str> = []
+            for item in items { ids.push("${item.input.value}") }
+            return if call.json { "{\"command\":\"input_batch_add\",\"revision\":${revision},\"inputs\":[${std.text.join(ids, ",")}]}\n" }
+                else { "input_batch_add accepted revision=${revision} inputs=${std.text.join(ids, ",")}\n" }
+        }
+    }
+    if call.json { "${std.json.encode(page)}\n" } else { source_page_text(page) }
+}
+
+priv fn source_remote_help() -> str {
+    let out: str = "\nSources admitted while the daemon runs, after freemix-cli remote <127.0.0.1:PORT>:\n"
+    out.push("  ${SOURCE_DESK_USAGE}\n")
+    out.push("  ${INPUT_BATCH_USAGE}\n")
+    out.push("  admit, revoke, check and files need the station's own Admin token and a daemon started with --admissions FILE.\n")
+    out.push("  Whoever may edit inputs then uses it as often as wanted: input add ID NAME admission:ID, or input replace ID admission:ID.\n")
+    out.push("  files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH.\n")
+    out.push("  revoke takes a source away at once: its inputs stay in the show and go dark.\n")
+    out.push("  batch reads CSV with the columns id,name,source,category,color, or a JSON list of objects with these names.\n")
+    out.push("  All rows become inputs in one edit that one undo takes back, or none does. An empty id takes the next free one.\n")
+    out
+}

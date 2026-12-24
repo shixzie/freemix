@@ -2,8 +2,7 @@ namespace freemix_cli_main
 
 // Statistics, alert rules and the support bundle for agents. None of them
 // touches the project, so no method takes a revision; the ones that act need
-// the `station` grant. Setting a rule or acknowledging twice changes nothing
-// more, so a call without an answer may be repeated.
+// the `station` grant, and an edit of a rule names the rules it is based on.
 
 priv fn agent_station_owns(path: str) -> bool { path.starts_with("stats.") || path.starts_with("alerts.") || path.starts_with("support.") }
 
@@ -15,20 +14,22 @@ priv fn agent_rule_names() -> Vec<str> {
 
 priv fn agent_station_specs(mut out: Vec<AgentSpec>) {
     let rule = agent_param("rule", .Choice(agent_rule_names()), "Rule from alerts.rules.")
+    let version = agent_param("version", .Text { bytes: 64 }, "version from alerts.rules. The edit is refused if a rule was changed since.")
     let limit: AgentKind = .Int { low: 0, high: 9_000_000_000_000_000 }
     out.push(agent_spec("stats.get", "Counters of the daemon and its machine, encoder pace, the show's frame budget, and whether one more 1080p60 encode fits. A counter without a value says why in missing; never read it as zero.", .Viewer, "inspect", false))
     out.push(agent_spec("alerts.list", "Alerts that fire now, the last notifications of this run (kept in memory only) and how the webhook does.", .Viewer, "inspect", false))
     out.push(agent_spec("alerts.rules", "Every alert rule with its limits, in thousandths of the rule's unit. saved says whether edits outlive this daemon.", .Viewer, "inspect", false))
-    out.push(agent_spec("alerts.ack", "Acknowledge a firing alert, so it does not remind again for a while. It keeps firing until its cause is gone.", .Operator, "station", false,
+    out.push(agent_run_spec("alerts.ack", "Acknowledge a firing alert, so it does not remind again for a while. It keeps firing until its cause is gone.", .Operator, "station",
         [rule.clone(), agent_param("minutes", .Int { low: 1, high: 1_440 }, "How long. Default 15.", true)].to_vec()))
-    out.push(agent_spec("alerts.rule_set", "Replace one rule of this station. Read alerts.rules first and send every field.", .Operator, "station", false, [
-        rule.clone(), agent_param("enabled", .Flag, "False resolves its alert and keeps it quiet."), agent_param("severity", .Choice(["info", "warning", "critical"]), "How it is shown."),
+    out.push(agent_run_spec("alerts.rule_set", "Replace one rule of this station. Read alerts.rules first and send every field.", .Operator, "station", [
+        rule.clone(), version.clone(), agent_param("enabled", .Flag, "False resolves its alert and keeps it quiet."), agent_param("severity", .Choice(["info", "warning", "critical"]), "How it is shown."),
         agent_param("trigger_milli", limit.clone(), "Where it fires."), agent_param("clear_milli", limit, "Where it resolves, on the good side of the trigger."),
         agent_param("hold_ms", .Int { low: 0, high: freemix.protocol.MAX_ALERT_HOLD_MS.to_i64() }, "How long the trigger must hold."),
     ].to_vec()))
-    out.push(agent_spec("alerts.rule_reset", "Put one rule back to its default.", .Operator, "station", false, [rule].to_vec()))
-    out.push(agent_spec("support.bundle", "A sanitized support bundle. Call without arguments to start one, then with bundle and offset until offset plus the decoded data reaches bytes. The parts are Base64 of one JSON document.", .Operator, "station", false, [
-        agent_param("bundle", .Id, "bundle from the call that started it.", true),
+    out.push(agent_run_spec("alerts.rule_reset", "Put one rule back to its default.", .Operator, "station", [rule, version].to_vec()))
+    out.push(agent_run_spec("support.bundle", "Start a sanitized support bundle of this station and answer its number. Then read it with support.read. One that is being made is not started again.", .Operator, "station"))
+    out.push(agent_spec("support.read", "Read a support bundle from offset on, until offset plus the decoded data reaches bytes. The parts are Base64 of one JSON document. Ask again while state is gathering.", .Operator, "station", false, [
+        agent_param("bundle", .Id, "bundle from support.bundle."),
         agent_param("offset", .Int { low: 0, high: freemix.protocol.MAX_SUPPORT_TOTAL_BYTES.to_i64() }, "Bytes that were already decoded. Default 0.", true),
     ].to_vec()))
 }
@@ -53,21 +54,18 @@ priv fn agent_station_plan(path: str, args: std.json.Value, id: str) -> AgentPla
             .SetRule { config }
         }
         "alerts.rule_reset" => .ResetRule { rule: agent_rule(args)? },
-        "support.bundle" => if agent_has(args, "bundle") {
-            .SupportRead { bundle: agent_id(args, "bundle")?, offset: if agent_has(args, "offset") { agent_int(args, "offset")?.to_u64() } else { 0 } }
-        } else {
-            if agent_has(args, "offset") { fail agent_bad("bundle") }
-            .SupportStart { keep_addresses: false }
-        },
+        "support.bundle" => .SupportStart { keep_addresses: false },
+        "support.read" => .SupportRead { bundle: agent_id(args, "bundle")?, offset: if agent_has(args, "offset") { agent_int(args, "offset")?.to_u64() } else { 0 } },
         _ => fail agent_unsupported(),
     }
-    .Ask(.StatisticsRequest(freemix.protocol.StatisticsRequest { request_id: id.clone(), action }))
+    .Ask(.StatisticsRequest(freemix.protocol.StatisticsRequest { request_id: id.clone(), action,
+        rules_version: if agent_has(args, "version") { .Some(agent_text(args, "version")?) } else { .None } }))
 }
 
 @derive(std.Json)
 priv struct AgentAlerts { alerts: Vec<freemix.protocol.HealthAlert>, notifications: Vec<freemix.protocol.HealthNotification>, webhook: Option<freemix.protocol.AlertWebhookStatus> = .None }
 @derive(std.Json)
-priv struct AgentRules { saved: bool, rules: Vec<freemix.protocol.AlertRuleConfig> }
+priv struct AgentRules { saved: bool, version: str, rules: Vec<freemix.protocol.AlertRuleConfig> }
 @derive(std.Json)
 priv struct AgentBundle { bundle: str, state: str, bytes: u64 = 0, sha256: str = "", offset: u64 = 0, data: str = "", message: str = "" }
 
@@ -89,8 +87,8 @@ priv fn agent_station_reply(path: str, id: str, server: freemix.protocol.ServerI
             let from = page.history.len().saturating_sub(100)
             agent_value(AgentAlerts { alerts: page.health.alerts.clone(), notifications: page.history[from..].to_vec(), webhook: .Some(page.webhook.clone()) })?
         }
-        .Alerts(page) if path.starts_with("alerts.rule") => agent_value(AgentRules { saved: page.saved, rules: page.rules.clone() })?,
-        .Support(part) if path == "support.bundle" => {
+        .Alerts(page) if path.starts_with("alerts.rule") => agent_value(AgentRules { saved: page.saved, version: freemix.control.alert_rules_version(page.rules), rules: page.rules.clone() })?,
+        .Support(part) if path.starts_with("support.") => {
             let row = AgentBundle { bundle: "${part.bundle}", state: "gathering", offset: part.offset, data: part.data.clone() }
             match part.state {
                 .Gathering => (),

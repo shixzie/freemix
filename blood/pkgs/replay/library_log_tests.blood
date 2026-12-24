@@ -1,0 +1,181 @@
+namespace freemix.replay
+
+priv fn ll_event(id: u64) -> ReplayEvent {
+    ReplayEvent {
+        id: EventId { value: id }, name: "goal ${id}", timeline: TimelineRange { start_ns: 0, end_ns: 1_000_000_000 }
+        angles: [CameraId { value: 1 }], preferred_angle: CameraId { value: 1 }, tags: [], note: "", folders: []
+    }
+}
+
+/// One second of camera 1 and nothing else.
+priv fn ll_empty() -> ReplayState fails { ReplayError } {
+    let catalog = RollingSegmentCatalog.new(0, 0)
+    RollingSegmentCatalog.add_root(mut catalog, StorageRoot { id: StorageRootId { value: 1 }, key: "media", capacity_bytes: 1 })?
+    RollingSegmentCatalog.assign_camera(mut catalog, CameraId { value: 1 }, StorageRootId { value: 1 })?
+    RollingSegmentCatalog.insert_segment(mut catalog, SegmentMetadata {
+        id: SegmentId { value: 1 }, camera_id: CameraId { value: 1 }, storage_root_id: StorageRootId { value: 1 }, source_index: 0, track_index: 0
+        recorder_segment_index: 1, start_pts_ns: 0, end_pts_ns: 1_000_000_000, file_key: "a", bytes: 1, state: .Closed, protections: []
+    })?
+    ReplayState.new(catalog)
+}
+
+priv fn ll_add(mut s: ReplayState, id: u64) fails { ReplayError } {
+    EventDatabase.insert_event(mut s.events, ll_event(id))?
+    s.last_event = id
+    ReplayState.note_captured(mut s, ll_event(id), [])
+}
+
+/// A state without the notes that no file has.
+priv fn ll_kept(s: ReplayState) -> ReplayState { ReplayState { unsaved: [], touched: LibraryTouched {}, catalog: RollingSegmentCatalog.new(0, 0), ..s.clone() } }
+
+/// Tags an event, as one change that can be taken back.
+priv fn ll_tag(mut s: ReplayState, id: u64, tag: str) fails { ReplayError } {
+    let was = LibraryBefore.of(s, [EventId { value: id }], [], [])
+    EventDatabase.add_tag(mut s.events, EventId { value: id }, tag)?
+    ReplayState.remember(mut s, was)
+}
+
+priv fn ll_read(log: LibraryLog) -> ReplayState needs { std.sys.Fs } fails { std.sys.IoError, ReplayError } {
+    let s = ll_empty()?
+    let _ = LibraryLog.open("/lib", LibraryMark { generation: log.generation, line: 0 }, mut s)?
+    ll_kept(s)
+}
+
+test "replay library: every kind of change is read back as it was, with its undo history" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let s = ll_empty()?
+        let log = LibraryLog.create("/lib", 1, s)?
+        for id in 1..6 { ll_add(mut s, id)? }
+        let was = LibraryBefore.of(s, [], [], [])
+        let bin = ReplayState.add_bin(mut s, "Best")?
+        was.add_bin(bin)
+        ReplayState.remember(mut s, was)
+        for id in [2u64, 4] {
+            let before = LibraryBefore.of(s, [EventId { value: id }], [], [])
+            EventDatabase.place_in_folder(mut s.events, EventId { value: id }, bin)?
+            ReplayState.remember(mut s, before)
+        }
+        ll_tag(mut s, 3, "home \"x\"\n")?
+        log.save(mut s)?
+        assert s.unsaved.is_empty() && ll_read(log)? == ll_kept(s)
+
+        // A deleted bin comes back with what it held.
+        let held = s.events.clone()
+        ReplayState.delete_bin(mut s, bin)?
+        assert s.events.folders.is_empty() && s.events.events.all { e => e.folders.is_empty() }
+        log.save(mut s)?
+        assert ll_read(log)? == ll_kept(s)
+        ReplayState.apply_step(mut s, false)?
+        assert s.events == held
+        log.save(mut s)?
+        assert ll_read(log)? == ll_kept(s)
+        ReplayState.apply_step(mut s, false)?
+        ReplayState.apply_step(mut s, false)?
+        ReplayState.apply_step(mut s, true)?
+        log.save(mut s)?
+        assert ll_read(log)? == ll_kept(s) && s.history.undone.len() == 2
+        // A new file of the same library says the same, and is shorter.
+        assert log.stale(s) > 0
+        let next = LibraryLog.create("/lib", 2, s)?
+        assert next.stale(s) == 0 && next.lines < log.lines && ll_read(next)? == ll_kept(s)
+    }
+}
+
+test "replay library: a file cut anywhere loses only the change that was being written" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let s = ll_empty()?
+        let log = LibraryLog.create("/lib", 1, s)?
+        let states: Vec<(u64, ReplayState)> = []
+        for id in 1..4 {
+            ll_add(mut s, id)?
+            log.save(mut s)?
+            states.push((log.bytes, ll_kept(s)))
+        }
+        let path = library_path("/lib", 1)
+        let whole = std.sys.Fs.read(path)?
+        for cut in states[0].0..=log.bytes {
+            std.sys.Fs.write_atomic(path, whole.view_of()[0..cut])?
+            let want: Option<ReplayState> = .None
+            let again = ll_empty()?
+            let opened = LibraryLog.open("/lib", LibraryMark { generation: 1, line: 0 }, mut again)?
+            for (end, state) in states { if end <= cut { want = .Some(state.clone()) } }
+            assert want == .Some(ll_kept(again))
+            // What is saved next takes the place of the torn line.
+            ll_add(mut again, 9)?
+            opened.save(mut again)?
+            assert ll_read(opened)? == ll_kept(again)
+        }
+        // The document was saved when the library had three events, so two are not enough.
+        std.sys.Fs.write_atomic(path, whole.view_of()[0..states[1].0])?
+        let short = ll_empty()?
+        let lost = try { let _ = LibraryLog.open("/lib", LibraryMark { generation: 1, line: 3 }, mut short)?; false } catch { ReplayError.LibraryDamaged { .. } => true, _ => false }
+        assert lost
+    }
+}
+
+test "replay library: damage before the last line is refused and the file stays as it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let s = ll_empty()?
+        let log = LibraryLog.create("/lib", 1, s)?
+        for id in 1..4 { ll_add(mut s, id)? }
+        log.save(mut s)?
+        let path = library_path("/lib", 1)
+        let bytes = std.sys.Fs.read(path)?.view_of().to_vec()
+        bytes[120] = if bytes[120] == 'x' { 'y' } else { 'x' }
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        let refused = try { let _ = ll_read(log)?; false } catch { ReplayError.LibraryDamaged { .. } => true, _ => false }
+        assert refused && std.sys.Fs.read(path)?.view_of() == bytes.view_of()
+    }
+}
+
+test "replay library: a hundred changes can be taken back, and the oldest goes first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let s = ll_empty()?
+        let log = LibraryLog.create("/lib", 1, s)?
+        ll_add(mut s, 1)?
+        for i in 0..LIBRARY_HISTORY + 3 {
+            let was = LibraryBefore.of(s, [EventId { value: 1 }], [], [])
+            EventDatabase.rename_event(mut s.events, EventId { value: 1 }, "name ${i}")?
+            ReplayState.remember(mut s, was)
+        }
+        log.save(mut s)?
+        assert s.history.done.len() == LIBRARY_HISTORY && ll_read(log)? == ll_kept(s)
+        for _ in 0..LIBRARY_HISTORY { ReplayState.apply_step(mut s, false)? }
+        assert s.events.events[0].name == "name 2" && (try ReplayState.apply_step(mut s, false)).is_err()
+    }
+}
+
+test "replay library: no order of changes, undo and restarts loses or invents anything" (seed: u64, mut t: std.Tape) {
+    let s = ll_empty()?
+    let read = ll_empty()?
+    for _ in 0..40 {
+        let id = t.uint_span(1, 6)
+        match t.uint_span(0, 6) {
+            0 => { if EventDatabase.event(s.events, EventId { value: id }) is .None { ll_add(mut s, id)? } }
+            1 => { let _ = try ll_tag(mut s, id, "t${t.uint_span(0, 4)}") }
+            2 => {
+                let was = LibraryBefore.of(s, [EventId { value: id }], [], [])
+                let _ = try EventDatabase.remove_event(mut s.events, EventId { value: id }, mut s.catalog)
+                ReplayState.remember(mut s, was)
+            }
+            3 => { if s.events.folders.len() > 0 { ReplayState.delete_bin(mut s, s.events.folders[0].id)? } }
+            4 => {
+                let was = LibraryBefore.of(s, [], [], [])
+                let bin = ReplayState.add_bin(mut s, "b${t.uint_span(0, 9)}")?
+                was.add_bin(bin)
+                ReplayState.remember(mut s, was)
+            }
+            5 => { let _ = try ReplayState.apply_step(mut s, false) }
+            _ => { let _ = try ReplayState.apply_step(mut s, true) }
+        }
+        for r in s.unsaved { assert r.replay(mut read) }
+        s.unsaved = []
+        // What a reader of the file makes of it is what is here, except for a newer count of IDs.
+        read.last_event = s.last_event
+        assert ll_kept(read) == ll_kept(s)
+    }
+}

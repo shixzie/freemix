@@ -1,0 +1,400 @@
+namespace freemix_cli_main
+
+// Intercom channels and the output patch of a running daemon, for people. The
+// agents have the same under `audioRoutes.*`. An edit is made from what was
+// just read and names its revision; a talk key is live and names none.
+
+@derive(Eq, Show)
+pub enum RoutesCall {
+    Intercom
+    Put { number: u8, name: Option<str>, edits: Vec<ChannelEdit> }
+    Remove { number: u8 }
+    Hear { number: u8, input: u64, on: bool, muted: bool }
+    /// `seconds`: the key goes up by itself. Without it, at `end`.
+    Key { number: u8, input: u64, down: bool, seconds: Option<u32> }
+    Patch
+    Device { channels: u32 }
+    Route { bus: u8, side: freemix.protocol.AudioRouteSide, channel: u32, gain: Option<i32> }
+    Clear
+    MonitorShow
+    Monitor { edit: freemix.protocol.MonitorEdit }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelEdit {
+    Feed(freemix.protocol.IntercomFeed)
+    FeedGain(i32)
+    TalkGain(i32)
+    Dim(bool)
+    Page(bool)
+    /// None for nobody and no output.
+    Listener(Option<u64>)
+    Output(Option<u64>)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoutesView {
+    pub revision: u64
+    pub locked: bool
+    pub channels: Vec<freemix.protocol.IntercomChannel>
+    pub talkers: Vec<freemix.protocol.IntercomTalker>
+    pub patch: Option<freemix.protocol.AudioPatch>
+    pub monitor: Option<freemix.protocol.MonitorDesk>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoutesReceipt { pub command: str, pub revision: u64 }
+
+priv const INTERCOM_DESK_USAGE: str = "intercom show | set <1-8> [name=NAME] [feed=silent|master|aux1..aux7] [feed-db=DB] [talk-db=DB] [dim=on|off] [listener=INPUT|none] [output=OUTPUT|none] [page=on|off] | remove <1-8>"
+priv const INTERCOM_KEY_USAGE: str = "intercom hear <1-8> <INPUT> [muted] | unhear <1-8> <INPUT> | talk <1-8> <INPUT> [SECONDS] | end <1-8> <INPUT>"
+priv const MONITOR_USAGE: str = "monitor show | source <program|master|aux1..aux7|mix:1..16|output:ID> | level <DB> | dim <on|off> | mute <on|off> | tap <pfl|afl> | cue <INPUT> | uncue <INPUT|all>"
+priv const PATCH_OUTPUT_USAGE: str = "patch output show | device <1-16> | route <program|aux1..aux7>:<left|right> <CHANNEL> [DB] | unroute <BUS>:<SIDE> <CHANNEL> | clear"
+
+// ---- Words ---------------------------------------------------------------
+
+priv fn routes_db(text: str) -> i32 fails { CliUsageError } {
+    let parts = text.split(".")
+    let minus = text.starts_with("-")
+    let digits = if minus { parts[0][1..].clone() } else { parts[0].clone() }
+    let bad = "a gain is -96 to 12 dB with up to three decimals"
+    if digits.is_empty() || digits.len() > 2 || parts.len() > 2 { fail remote_usage(bad) }
+    let whole = std.num.parse_u64(digits) catch { _ => fail remote_usage(bad) }
+    let part = 0u64
+    if parts.len() == 2 {
+        let tail = parts[1].clone()
+        if tail.is_empty() || tail.len() > 3 { fail remote_usage(bad) }
+        while tail.len() < 3 { tail.push("0") }
+        part = std.num.parse_u64(tail) catch { _ => fail remote_usage(bad) }
+    }
+    let gain = (whole * 1_000 + part).to_i64()
+    if minus { gain = -gain }
+    if gain < -96_000 || gain > 12_000 { fail remote_usage(bad) }
+    gain.to_i32()
+}
+
+priv fn routes_bus(text: str) -> u8 fails { CliUsageError } {
+    if text == "program" { return 0 }
+    let n = au_aux_number(text)
+    if n == 0 { fail remote_usage("a bus is program or aux1 to aux7") }
+    n
+}
+
+priv fn routes_side(text: str) -> (u8, freemix.protocol.AudioRouteSide) fails { CliUsageError } {
+    let parts = text.split(":")
+    if parts.len() != 2 || !(parts[1] is "left" | "right") { fail remote_usage("a route starts with BUS:left or BUS:right") }
+    (routes_bus(parts[0])?, if parts[1] == "left" { .Left } else { .Right })
+}
+
+priv fn routes_switch(text: str, what: str) -> bool fails { CliUsageError } {
+    if !(text is "on" | "off") { fail remote_usage("${what} is on or off") }
+    text == "on"
+}
+
+priv fn routes_id(text: str, what: str) -> Option<u64> fails { CliUsageError } {
+    if text == "none" { return .None }
+    .Some(remote_number(text, what, 1, MAX_ID)?)
+}
+
+priv fn channel_edit(key: str, value: str) -> ChannelEdit fails { CliUsageError } {
+    match key {
+        "feed" => {
+            if value == "silent" { return .Feed(.Silent) }
+            if value == "master" { return .Feed(.Master) }
+            let number = au_aux_number(value)
+            if number == 0 { fail remote_usage("feed is silent, master or aux1 to aux7") }
+            .Feed(.Aux { number })
+        },
+        "feed-db" => .FeedGain(routes_db(value)?),
+        "talk-db" => .TalkGain(routes_db(value)?),
+        "dim" => .Dim(routes_switch(value, key)?),
+        "page" => .Page(routes_switch(value, key)?),
+        "listener" => .Listener(routes_id(value, "input ID")?),
+        "output" => .Output(routes_id(value, "output ID")?),
+        _ => fail remote_usage("unknown setting of an intercom channel"),
+    }
+}
+
+priv fn intercom_call(words: Vec<str>) -> RoutesCall fails { CliUsageError } {
+    let verb = remote_word(words, 1)
+    if verb == "show" && words.len() == 2 { return .Intercom }
+    if !(verb is "set" | "remove" | "hear" | "unhear" | "talk" | "end") { fail remote_usage("intercom needs show, set, remove, hear, unhear, talk or end") }
+    let number = remote_number(remote_word(words, 2), "intercom channel", 1, freemix.protocol.MAX_AUDIO_ROUTE_CHANNELS)?.to_u8()
+    if verb == "remove" && words.len() == 3 { return .Remove { number } }
+    if verb == "set" {
+        let name: Option<str> = .None
+        let edits: Vec<ChannelEdit> = []
+        let seen: Vec<str> = []
+        for i in 3..words.len() {
+            let at = words[i].find("=") catch { _ => fail remote_usage("a setting is written as key=value") }
+            let key = words[i][0..at].clone()
+            let value = words[i][at + 1..].clone()
+            if seen.contains(key) { fail remote_usage("a setting is given twice") }
+            seen.push(key.clone())
+            if key == "name" { name = .Some(value) } else { edits.push(channel_edit(key, value)?) }
+        }
+        if seen.is_empty() { fail remote_usage("intercom set needs at least one setting") }
+        return .Put { number, name, edits }
+    }
+    if verb == "remove" || words.len() < 4 || words.len() > 5 { fail remote_usage("wrong number of words for intercom") }
+    let input = remote_number(words[3], "input ID", 1, MAX_ID)?
+    let more = words.get_cloned(4)
+    match verb {
+        "hear" => {
+            if more is .Some(word) && word != "muted" { fail remote_usage("after the input only the word muted may follow") }
+            .Hear { number, input, on: true, muted: more.is_some() }
+        },
+        "talk" => {
+            let seconds: Option<u32> = .None
+            if more is .Some(word) { seconds = .Some(remote_number(word, "seconds of talk", 1, (freemix.protocol.MAX_AUDIO_ROUTE_HOLD_MS / 1_000).to_u64())?.to_u32()) }
+            .Key { number, input, down: true, seconds }
+        },
+        _ => {
+            if more.is_some() { fail remote_usage("wrong number of words for intercom") }
+            if verb == "end" { .Key { number, input, down: false, seconds: .None } } else { .Hear { number, input, on: false, muted: false } }
+        },
+    }
+}
+
+/// `words` start with `patch output`.
+priv fn patch_output_call(words: Vec<str>) -> RoutesCall fails { CliUsageError } {
+    let verb = remote_word(words, 2)
+    if verb == "show" && words.len() == 3 { return .Patch }
+    if verb == "clear" && words.len() == 3 { return .Clear }
+    let most = freemix.protocol.MAX_AUDIO_ROUTE_DEVICE_CHANNELS.to_u64()
+    if verb == "device" && words.len() == 4 { return .Device { channels: remote_number(words[3], "device channels", 1, most)?.to_u32() } }
+    if (verb == "route" && (words.len() == 5 || words.len() == 6)) || (verb == "unroute" && words.len() == 5) {
+        let (bus, side) = routes_side(words[3])?
+        // People count from 1.
+        let channel = (remote_number(words[4], "device channel", 1, most)? - 1).to_u32()
+        let gain: Option<i32> = .None
+        if verb == "route" { gain = .Some(if words.len() == 6 { routes_db(words[5])? } else { 0 }) }
+        return .Route { bus, side, channel, gain }
+    }
+    fail remote_usage("patch output needs show, device, route, unroute or clear, with their values")
+}
+
+priv fn monitor_source_word(text: str) -> freemix.protocol.MonitorSource fails { CliUsageError } {
+    if text == "program" { return .Program }
+    if text == "master" { return .Master }
+    let number = au_aux_number(text)
+    if number != 0 { return .Aux { number } }
+    if text.starts_with("mix:") { return .Mix { number: remote_number(text[4..], "mix", 1, 16)?.to_u8() } }
+    if text.starts_with("output:") { return .Output { output: freemix.protocol.WireOutputId { value: remote_number(text[7..], "output ID", 1, MAX_ID)? } } }
+    fail remote_usage("a source is program, master, aux1 to aux7, mix:NUMBER or output:ID")
+}
+
+priv fn monitor_call(words: Vec<str>) -> RoutesCall fails { CliUsageError } {
+    let verb = remote_word(words, 1)
+    if verb == "show" && words.len() == 2 { return .MonitorShow }
+    if words.len() != 3 { fail remote_usage("monitor needs show, source, level, dim, mute, tap, cue or uncue, with their values") }
+    let value = words[2]
+    let edit: freemix.protocol.MonitorEdit = match verb {
+        "source" => .Source { source: monitor_source_word(value)? },
+        "level" => .Level { gain_millidb: routes_db(value)? },
+        "dim" => .Dim { on: routes_switch(value, verb)? },
+        "mute" => .Mute { on: routes_switch(value, verb)? },
+        "tap" => {
+            if !(value is "pfl" | "afl") { fail remote_usage("tap is pfl or afl") }
+            .AfterFader { on: value == "afl" }
+        },
+        "cue" | "uncue" => if verb == "uncue" && value == "all" { .ClearCues } else {
+            .Cue { input: freemix.protocol.WireInputId { value: remote_number(value, "input ID", 1, MAX_ID)? }, on: verb == "cue" }
+        },
+        _ => fail remote_usage("monitor needs show, source, level, dim, mute, tap, cue or uncue, with their values"),
+    }
+    .Monitor { edit }
+}
+
+priv fn parse_routes(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let call = match remote_word(o.words, 0) { "patch" => patch_output_call(o.words)?, "monitor" => monitor_call(o.words)?, _ => intercom_call(o.words)? }
+    if o.key.is_some() || o.repeat.is_some() { fail remote_usage("intercom, monitor and patch output take no --key or --repeat") }
+    if o.expected.is_some() && !routes_edits(call) { fail remote_usage("only edits of the project take --expect") }
+    RemoteInvocation { endpoint: endpoint.clone(), action: .Routes { call }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected }
+}
+
+priv fn routes_edits(call: RoutesCall) -> bool { !(call is .Intercom | .Patch | .Key { .. } | .MonitorShow | .Monitor { .. }) }
+
+// ---- From what was read to a command -------------------------------------
+
+priv fn routes_channel(seen: freemix.protocol.AudioRoutesMessage, number: u8) -> Option<freemix.protocol.IntercomChannel> {
+    for c in seen.channels { if c.number == number { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn routes_need(seen: freemix.protocol.AudioRoutesMessage, number: u8) -> freemix.protocol.IntercomChannel fails { CliFailure } {
+    let .Some(c) = routes_channel(seen, number) else { fail CliFailure.domain("the show has no intercom channel ${number}; nothing was changed") }
+    c
+}
+
+/// `None`: the project is like that already.
+priv fn routes_command(call: RoutesCall, seen: freemix.protocol.AudioRoutesMessage) -> Option<freemix.protocol.AudioRouteCommand> fails { CliFailure } {
+    if seen.locked && routes_edits(call) { fail CliFailure.domain("the project's padlock is closed; nothing was changed") }
+    let before = seen.patch.clone()
+    let made: freemix.protocol.AudioRouteCommand = match call {
+        .Intercom | .Patch | .MonitorShow => return .None,
+        .Monitor { edit } => .Monitor { edit },
+        .Put { number, name, edits } => {
+            let old = routes_channel(seen, number)
+            let c = old.clone() ?? freemix.protocol.IntercomChannel { number, name: "Channel ${number}", feed: .Silent, feed_gain_millidb: 0, talk_gain_millidb: 0,
+                dim: true, members: [], listener: .None, output: .None, page: false }
+            if name is .Some(text) { c.name = text.clone() }
+            for e in edits {
+                match e {
+                    .Feed(feed) => c.feed = feed,
+                    .FeedGain(gain) => c.feed_gain_millidb = gain,
+                    .TalkGain(gain) => c.talk_gain_millidb = gain,
+                    .Dim(on) => c.dim = on,
+                    .Page(on) => c.page = on,
+                    .Listener(id) => c.listener = if id is .Some(value) { .Some(freemix.protocol.WireInputId { value }) } else { .None },
+                    .Output(id) => c.output = if id is .Some(value) { .Some(freemix.protocol.WireOutputId { value }) } else { .None },
+                }
+            }
+            if old == .Some(c.clone()) { return .None }
+            .PutChannel { channel: move c }
+        },
+        .Remove { number } => {
+            let _ = routes_need(seen, number)?
+            .RemoveChannel { number }
+        },
+        .Hear { number, input, on, muted } => {
+            let c = routes_need(seen, number)?
+            let old = c.members.clone()
+            let id = freemix.protocol.WireInputId { value: input }
+            let at: Option<u64> = .None
+            for i in 0..old.len() { if old[i].input == id { at = .Some(i) } }
+            if on {
+                let member = freemix.protocol.IntercomMember { input: id, muted }
+                if at is .Some(i) { c.members[i] = member } else { c.members.push(member) }
+            } else { c.members.retain { m => m.input != id } }
+            if c.members == old { return .None }
+            .PutChannel { channel: move c }
+        },
+        .Key { number, input, down, seconds } => {
+            let _ = routes_need(seen, number)?
+            let generation: Option<u64> = .None
+            for m in seen.microphones { if m.input.value == input { generation = .Some(m.generation) } }
+            let .Some(now) = generation else { fail CliFailure.domain("input ${input} cannot talk: it is closed, unknown or a Program feed") }
+            .Key { channel: number, input: freemix.protocol.WireInputId { value: input }, generation: now, down,
+                hold_ms: if seconds is .Some(n) { .Some(n * 1_000) } else { .None } }
+        },
+        .Device { channels } => {
+            let p = before.clone() ?? freemix.protocol.AudioPatch { channels, routes: [] }
+            if p.routes.any({ r => r.channel >= channels }) { fail CliFailure.domain("remove the routes above channel ${channels} first; nothing was changed") }
+            p.channels = channels
+            if before == .Some(p.clone()) { return .None }
+            .SetPatch { patch: .Some(move p) }
+        },
+        .Route { bus, side, channel, gain } => {
+            let .Some(p) = before.clone() else { fail CliFailure.domain("set the device's channels first, with patch output device; nothing was changed") }
+            if channel >= p.channels { fail CliFailure.domain("the patch has only ${p.channels} channels; nothing was changed") }
+            p.routes.retain { r => !(r.bus == bus && r.side == side && r.channel == channel) }
+            if gain is .Some(gain_millidb) { p.routes.push(freemix.protocol.AudioPatchRoute { bus, side, channel, gain_millidb }) }
+            else if before == .Some(p.clone()) { fail CliFailure.domain("there is no such route; nothing was changed") }
+            .SetPatch { patch: .Some(move p) }
+        },
+        .Clear => {
+            if before.is_none() { return .None }
+            .SetPatch { patch: .None }
+        },
+    }
+    if (try made.validate()).is_err() { fail CliFailure.domain("the daemon would not accept these values; nothing was changed") }
+    .Some(move made)
+}
+
+// ---- Text ----------------------------------------------------------------
+
+priv fn routes_db_text(gain: i32) -> str { "${freemix.routing.channel_patch_gain_text(gain)} dB" }
+
+priv fn routes_bus_text(bus: u8) -> str { if bus == 0 { "program" } else { "aux${bus}" } }
+
+priv fn intercom_text(seen: freemix.protocol.AudioRoutesMessage) -> str {
+    if seen.channels.is_empty() { return "No intercom channels\n" }
+    let out = ""
+    for c in seen.channels {
+        out.push("channel=${c.number} name=\"${remote_clean(c.name)}\" feed=${au_feed_word(c.feed)} feed-db=${freemix.routing.channel_patch_gain_text(c.feed_gain_millidb)}")
+        out.push(" talk-db=${freemix.routing.channel_patch_gain_text(c.talk_gain_millidb)} dim=${remote_flag(c.dim)}")
+        out.push(" listener=${if c.listener is .Some(id) { "${id.value}" } else { "none" }} output=${if c.output is .Some(id) { "${id.value}" } else { "none" }} page=${remote_flag(c.page)}\n")
+        for m in c.members { out.push("  heard-by=${m.input.value}${if m.muted { " muted" } else { "" }}\n") }
+        for t in seen.talkers { if t.channel == c.number { out.push("  talking=${t.input.value}${if t.held { " momentary" } else { "" }}\n") } }
+    }
+    out
+}
+
+priv fn monitor_text(seen: freemix.protocol.AudioRoutesMessage) -> str {
+    let .Some(m) = seen.monitor else { return "This daemon has no monitor controls\n" }
+    let source = match m.source {
+        .None => "as-launched".clone(), .Some(.Program) => "program".clone(), .Some(.Master) => "master".clone(), .Some(.Aux { number }) => "aux${number}",
+        .Some(.Mix { number }) => "mix:${number}", .Some(.Output { output }) => "output:${output.value}",
+    }
+    let level = if m.gain_millidb is .Some(gain) { freemix.routing.channel_patch_gain_text(gain) } else { "as-saved".clone() }
+    let dim = if m.dimmed is .Some(on) { remote_flag(on).clone() } else { "as-launched".clone() }
+    let mute = if m.muted is .Some(on) { remote_flag(on).clone() } else { "as-saved".clone() }
+    let device = if m.device is .Some(word) { word.clone() } else { "none".clone() }
+    let fault = if m.fault is .Some(word) { " fault=${remote_clean(word)}" } else { "" }
+    let out = "headphones=${device}${fault} source=${source} level=${level} dim=${dim} mute=${mute} tap=${if m.after_fader { "afl" } else { "pfl" }}\n"
+    for id in m.cues { out.push("  cued=${id.value}\n") }
+    out
+}
+
+priv fn patch_output_text(seen: freemix.protocol.AudioRoutesMessage) -> str {
+    let .Some(p) = seen.patch else { return "No output patch\n" }
+    let out = "device-channels=${p.channels}\n"
+    for r in p.routes { out.push("  ${routes_bus_text(r.bus)}:${if r.side == .Left { "left" } else { "right" }} -> ${r.channel + 1} ${routes_db_text(r.gain_millidb)}\n") }
+    out
+}
+
+priv fn routes_view(m: freemix.protocol.AudioRoutesMessage) -> RoutesView {
+    RoutesView { revision: m.revision, locked: m.locked, channels: m.channels.clone(), talkers: m.talkers.clone(), patch: m.patch.clone(), monitor: m.monitor.clone() }
+}
+
+// ---- The session ---------------------------------------------------------
+
+priv fn routes_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.AudioRoutesMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.AudioRoutesRequest(freemix.protocol.AudioRoutesRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid intercom query")
+    }
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.AudioRoutes(msg)) && msg.request_id == id {
+            if w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return msg.clone()
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its intercom in time; nothing was changed")
+}
+
+priv fn routes_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: RoutesCall, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let seen = routes_ask(fd, mut w, until)?
+    if action is .Intercom | .Patch | .MonitorShow {
+        if call.json { return "${std.json.encode(routes_view(seen))}\n" }
+        return "revision=${seen.revision}\n${match action { .Intercom => intercom_text(seen), .MonitorShow => monitor_text(seen), _ => patch_output_text(seen) }}"
+    }
+    let edits = routes_edits(action)
+    let expected: Option<u64> = if edits { .Some(desk_guard(call, seen.revision)?) } else { .None }
+    let .Some(operation) = routes_command(action, seen)? else {
+        return if call.json { "${std.json.encode(RoutesReceipt { command: "none", revision: seen.revision })}\n" } else { "nothing to change; revision=${seen.revision}\n" }
+    }
+    let command = operation.token()
+    let revision = remote_submit(fd, mut w, .AudioRoute { operation }, expected, until)?
+    if call.json { "${std.json.encode(RoutesReceipt { command, revision })}\n" } else { "${command} accepted revision=${revision}\n" }
+}
+
+priv fn routes_remote_help() -> str {
+    let out: str = "\nIntercom channels and the output patch of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${INTERCOM_DESK_USAGE}\n")
+    out.push("  R ${INTERCOM_KEY_USAGE}\n")
+    out.push("  R ${PATCH_OUTPUT_USAGE}\n")
+    out.push("  R ${MONITOR_USAGE}\n")
+    out.push("  Everything here needs audio, operator or admin access. set keeps what you leave out.\n")
+    out.push("  talk opens the voice of an input on the channel, and never on air. With SECONDS, 1 to 4, it ends by itself.\n")
+    out.push("  page=on lets a listen-only web page carry the channel. output=N carries it instead of that output's own sound.\n")
+    out.push("  Device channels count from 1. The daemon's --patch-output names the device.\n")
+    out.push("  monitor is what the daemon's --headphone-output plays, and nobody else hears it. It is not saved.\n")
+    out.push("  While any input is cued, the cues are heard instead of the source: pfl before the fader, afl after it.\n")
+    out
+}

@@ -67,11 +67,6 @@ priv fn take_arrivals(mut d: DirectSync, path: str, got: Vec<freemix.live_sink.D
     for a in got { if d.waiting.len() < 256 { d.waiting.push(a) } }
 }
 
-priv fn launch_delay(launch: DirectLaunch, input: u64) -> Option<i64> {
-    for (id, ms) in launch.delays { if id == input { return .Some(ms) } }
-    .None
-}
-
 /// Measures what came since the last turn, and rewrites the sheet when it is due.
 priv fn direct_sync(mut row: DirectRow, clock: Option<DirectSessionClock>, now_ms: u64) needs { std.sys.Fs } {
     let got = std.mem.take(mut row.sync.waiting)
@@ -90,7 +85,7 @@ priv fn direct_sync(mut row: DirectRow, clock: Option<DirectSessionClock>, now_m
     let leaf = std.path.file_name(row.sync.path) ?? return
     let sheet = freemix.record.ArrivalSheet {
         version: 1, session: row.sync.session.clone(), input: row.plan.source.input.value, file: leaf, width: codecs.width, height: codecs.height
-        hevc: codecs.hevc, arrival_us: zero / 1000, delay_ms: row.plan.delay_ms, spread_us: row.sync.line.spread_ns / 1000, drift_us: row.sync.line.drift_ns / 1000
+        hevc: codecs.hevc, arrival_us: zero / 1000, spread_us: row.sync.line.spread_ns / 1000, drift_us: row.sync.line.drift_ns / 1000
         jumps: row.sync.line.jumps, length_us: row.sync.line.known_ns / 1000, pictures: s.pictures, finished
     }
     row.sync.saved_ms = now_ms

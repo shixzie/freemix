@@ -19,6 +19,8 @@ priv service Desk {
     fn playback() -> Vec<freemix.server.InputPlayback>
     fn kinds() -> Vec<(freemix.protocol.WireInputId, str)>
     fn playlist() -> bool
+    fn facts() -> freemix.server.ShowFacts
+    fn rules(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest) -> Option<freemix.protocol.TriggerEditMessage>
     fn frame(number: u64, now_ms: u64)
 }
 
@@ -80,6 +82,17 @@ priv layer ProbeShow(core: freemix.control.ControlCore): freemix.ingress.Authori
         state.with { core => freemix.api.vmix_show_kinds(freemix.engine.authority_show_view(core.engine)) }
     }
     fn playlist() -> bool { state.with { core => freemix.api.vmix_show_playlist(freemix.engine.authority_show_view(core.engine)) } }
+    fn facts() -> freemix.server.ShowFacts {
+        state.with { core =>
+            let project = core.project_template
+            let out = freemix.server.ShowFacts { displays: freemix.control.editor_display_bindings(project.display_outputs), project: .Some("probe.freemix") }
+            for t in project.stream_targets { if t.protocol == .Srt { out.srt.push(freemix.protocol.WireStreamTargetId { value: t.id }) } }
+            move out
+        }
+    }
+    fn rules(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest) -> Option<freemix.protocol.TriggerEditMessage> {
+        state.with { mut core => freemix.control.editor_trigger(mut core, caller, request) }
+    }
     fn frame(number: u64, now_ms: u64) { state.with { mut core => { let _ = core.tick_in_place(number, now_ms) } } }
 }
 
@@ -106,6 +119,11 @@ priv struct GearState {
     events: Vec<freemix.protocol.ReplayEventStatus> = []
     cued: Option<u32> = .None
     list: Vec<freemix.protocol.ReplayPlaylistEntry> = []
+    sources: Vec<freemix.protocol.WireInputId> = []
+    mark_in: Option<u64> = .None
+    /// The newest picture of the live delay.
+    edge: u64 = 400
+    reels: Vec<freemix.protocol.ReelStatus> = []
 }
 
 /// Stands in for decks, recorders, cameras, pages and feeds.
@@ -116,6 +134,11 @@ priv shareable service Gear {
     fn iso() -> (u64, bool)
     fn record(on: bool)
     fn replay(operation: freemix.protocol.ReplayOperation)
+    fn reel(operation: freemix.protocol.ReelOperation)
+    fn reels() -> Vec<freemix.protocol.ReelStatus>
+    fn deck(order: freemix.server.ReplayDeckOrder)
+    /// A second passes between two looks at the live delay.
+    fn edge() -> u64
     fn decks() -> freemix.protocol.ReplayStatusMessage
 }
 
@@ -135,6 +158,20 @@ priv fn vp_replay(mut s: GearState, operation: freemix.protocol.ReplayOperation)
         .Cue { event, .. } => s.cued = .Some(event),
         .PlaylistSet { entries, .. } => s.list = entries.clone(),
         .CaptureMarks { .. } | .CaptureLast { .. } => s.events.push(vp_event(s.events.len() + 1)),
+        .MarkIn => s.mark_in = .Some(1_000),
+        .Configure { settings } => s.sources = settings.sources.clone(),
+        .Library { change: .Place { bin, from, events, .. } } => for row in mut s.events {
+            if !events.contains(row.id) { continue }
+            let bins: Vec<u32> = [bin]
+            for known in row.bins { if from != .Some(known) && known != bin { bins.push(known) } }
+            row.bins = bins
+        },
+        .Library { change: .Take { bin, events, .. } } => for row in mut s.events {
+            if !events.contains(row.id) { continue }
+            let bins: Vec<u32> = []
+            for known in row.bins { if known != bin { bins.push(known) } }
+            row.bins = bins
+        },
         .DeleteEvent { event } => s.events.retain({ row => row.id != event }),
         .RenameEvent { event, name } => for row in mut s.events { if row.id == event { row.name = name.clone() } },
         _ => {},
@@ -148,7 +185,10 @@ priv fn vp_place(s: GearState) -> Option<u32> {
 
 priv fn vp_decks(s: GearState) -> freemix.protocol.ReplayStatusMessage {
     let settings = freemix.protocol.ReplaySettings.default()
-    for n in 1..9 { settings.sources.push(vp_wire(n)) }
+    settings.sources = s.sources.clone()
+    // The first bins of the library, which are event lists 2 to 20 of vMix.
+    let bins: Vec<freemix.protocol.ReplayBin> = []
+    for n in 1..20 { bins.push(freemix.protocol.ReplayBin { id: (n + 100).to_u32(), name: "Bin ${n}" }) }
     let player = freemix.protocol.ReplayPlayerStatus {
         input: vp_wire(DECK), event: s.cued, angle: .Some(vp_wire(1)), speed: s.speed, rate_milli: 0, shuttling: false, playing: s.playing,
         frame: .Some(100), playlist: s.list.clone(), playlist_index: vp_place(s), linked: .None, live: s.live,
@@ -157,11 +197,15 @@ priv fn vp_decks(s: GearState) -> freemix.protocol.ReplayStatusMessage {
     other.input = vp_wire(SPARE)
     freemix.protocol.ReplayStatusMessage {
         server: freemix.control.ControlConfig.default_server(), sequence: 1, request_id: .None, feed: .Recorded, settings, root: "probe",
-        live_frame: .Some(1_000), mark_in: .None, mark_out: .None, recorded: [], events: s.events.clone(), lists: [], players: [player, other], storage: .None,
+        live_frame: .Some(1_000), mark_in: s.mark_in, mark_out: .None, recorded: [], events: s.events.clone(), lists: [], players: [player, other], storage: .None, bins,
     }
 }
 
-priv fn vp_gear() -> GearState { GearState { events: [vp_event(1), vp_event(2)] } }
+priv fn vp_gear() -> GearState {
+    let out = GearState { events: [vp_event(1), vp_event(2)], cued: .Some(1) }
+    for n in 1..9 { out.sources.push(vp_wire(n)) }
+    out
+}
 
 priv layer NotedGear: Gear {
     let state: std.sync.Mutex<GearState> = std.sync.Mutex.new(vp_gear())
@@ -176,6 +220,20 @@ priv layer NotedGear: Gear {
         }
     }
     fn replay(operation: freemix.protocol.ReplayOperation) { state.with { mut s => vp_replay(mut s, operation) } }
+    fn reel(operation: freemix.protocol.ReelOperation) {
+        state.with { mut s =>
+            s.orders.push("${operation}")
+            if operation is .Set { spec } { s.reels = [freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .None, error: .None }] }
+        }
+    }
+    fn reels() -> Vec<freemix.protocol.ReelStatus> { state.with { s => s.reels.clone() } }
+    fn deck(order: freemix.server.ReplayDeckOrder) { state.with { mut s => s.orders.push("${order}") } }
+    fn edge() -> u64 {
+        state.with { mut s =>
+            s.edge += 30
+            s.edge
+        }
+    }
     fn decks() -> freemix.protocol.ReplayStatusMessage { state.with { s => vp_decks(s) } }
 }
 
@@ -185,14 +243,26 @@ priv fn vp_done(id: str) -> freemix.protocol.CommandResult {
 
 priv layer GearReplay: freemix.server.ReplayHost needs { Gear } {
     fn execute(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, _now_ms: u64) -> freemix.server.ReplaySubmission {
-        let .Replay { operation } = cmd.payload else { return .Unavailable }
-        Gear.replay(operation)
+        match cmd.payload {
+            .Replay { operation } => Gear.replay(operation),
+            .Reel { operation } => Gear.reel(operation),
+            _ => return .Unavailable,
+        }
         .Answer(vp_done(cmd.id))
     }
     fn completed(_now_ms: u64) -> Vec<freemix.server.ReplayReply> { [] }
+    fn page(_request_id: str, _ask: freemix.server.ReplayAsk) -> Option<freemix.protocol.ServerMessage> { .None }
     fn status(_request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
-        if reels { .None } else { .Some(.ReplayStatus(Gear.decks())) }
+        if !reels { return .Some(.ReplayStatus(Gear.decks())) }
+        .Some(.ReelStatus(freemix.protocol.ReelStatusMessage { server: freemix.control.ControlConfig.default_server(), sequence: 1, request_id: .None,
+            reels: Gear.reels(), exports: [] }))
     }
+    fn deck_order(caller: freemix.ingress.CallerContext, order: freemix.server.ReplayDeckOrder) -> Option<freemix.server.ReplayDeckStart> {
+        if !caller.role.allows_replay() { return .Some(.Refused) }
+        Gear.deck(order)
+        .Some(.Started(1))
+    }
+    fn deck_result(_ticket: u64) -> freemix.server.ReplayDeckResult { .Applied }
 }
 
 priv layer GearIso: freemix.server.IsoHost needs { Gear } {
@@ -252,7 +322,7 @@ priv layer ProbeProduction: freemix.server.ProductionHost needs { freemix.server
         -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> {
         .Some(.Ok(freemix.protocol.LiveDelayStatusMessage {
             request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0, run: 1, limit_bytes: 0,
-            lanes: [freemix.protocol.LiveDelayLane { input: vp_wire(1), generation: 1, state: .Live, wanted: 30, delay: 30, oldest: 100, edge: 400,
+            lanes: [freemix.protocol.LiveDelayLane { input: vp_wire(1), generation: 1, state: .Live, wanted: 30, delay: 30, oldest: 100, edge: Gear.edge(),
                 on_air: .Some(370), behind: 30, behind_ms: 500, loop_first: .None, loop_end: .None, clip: .None, clip_taken: 0, clip_frames: 0,
                 window: 600, window_ms: 10_000, hold: 0, hold_free: 0, reserved_bytes: 0, used_bytes: 0, underruns: 0, repeats: 0, silent: 0,
                 refused: 0, skipped: 0 }],
@@ -270,6 +340,10 @@ priv layer ProbeProduction: freemix.server.ProductionHost needs { freemix.server
     fn input_playback() -> Vec<freemix.server.InputPlayback> { Desk.playback() }
     fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)> { Desk.kinds() }
     fn playlist_running() -> bool { Desk.playlist() }
+    fn show_facts() -> freemix.server.ShowFacts { Desk.facts() }
+    fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest) -> Option<freemix.protocol.TriggerEditMessage> {
+        Desk.rules(caller, request)
+    }
     fn feed_desk(_caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest) -> Option<freemix.protocol.FeedDeskMessage> {
         .Some(freemix.protocol.FeedDeskMessage { request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0,
             run: 1, reply: vp_feed(request.ask) })

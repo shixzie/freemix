@@ -1,0 +1,1202 @@
+namespace freemix.wasm
+
+// From tokens to the sections of a binary module. Two passes over the fields:
+// the first gives every name its number, the second writes.
+
+@derive(Copy, Eq)
+priv enum WatSpace { Type, Func, Table, Memory, Global, Elem, Data, Local }
+
+priv fn WatSpace.word(s: WatSpace) -> str {
+    match s {
+        .Type => "type",
+        .Func => "function",
+        .Table => "table",
+        .Memory => "memory",
+        .Global => "global",
+        .Elem => "element segment",
+        .Data => "data segment",
+        .Local => "local",
+    }
+}
+
+priv fn WatSpace.index(s: WatSpace) -> u64 {
+    match s { .Type => 0, .Func => 1, .Table => 2, .Memory => 3, .Global => 4, .Elem => 5, .Data => 6, .Local => 7 }
+}
+
+/// Bytes from `at` on come from the text at `text`.
+@derive(Copy)
+priv struct WatMark { at: u32, text: u32 }
+
+priv struct WatPart { bytes: Vec<u8> = [], marks: Vec<WatMark> = [], count: u64 = 0, steps: u64 = 0 }
+
+priv fn WatPart.mark(mut out: WatPart, text: u64) { out.marks.push(WatMark { at: out.bytes.len().to_u32(), text: text.to_u32() }) }
+
+priv fn WatPart.u32(mut out: WatPart, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.bytes.push((v & 0x7f).to_u8() | 0x80)
+        v = v >> 7
+    }
+    out.bytes.push(v.to_u8())
+}
+
+priv fn WatPart.signed(mut out: WatPart, value: i64) {
+    let v = value
+    while v < -64 || v > 63 {
+        out.bytes.push((v & 0x7f).to_u8() | 0x80)
+        v = v >> 7
+    }
+    out.bytes.push((v & 0x7f).to_u8())
+}
+
+priv fn WatPart.part(mut out: WatPart, more: WatPart) {
+    let base = out.bytes.len().to_u32()
+    for m in more.marks { out.marks.push(WatMark { at: m.at + base, text: m.text }) }
+    for b in more.bytes { out.bytes.push(b) }
+}
+
+/// A list of bytes behind their count.
+priv fn WatPart.blob(mut out: WatPart, bytes: Vec<u8>) {
+    out.u32(bytes.len())
+    for b in bytes { out.bytes.push(b) }
+}
+
+priv struct WatParser {
+    src: Vec<u8>
+    tokens: Vec<WatToken>
+    at: u64
+    opcodes: Map<str, u64>
+    types: Vec<WasmFuncType>
+    /// Numbers by name, one map for each `WatSpace`.
+    names: Vec<Map<str, u64>>
+    counts: Vec<u64>
+    /// Names of the open blocks, outermost first.
+    labels: Vec<str>
+    /// The depth of the innermost open block of each name, or 0, and what it
+    /// was outside of each open block.
+    named_labels: Map<str, u64>
+    shadowed: Vec<u64>
+    /// The first type of each signature.
+    signatures: Map<str, u64>
+    /// Rounds of the loops over instructions and types, for the tests: how
+    /// long a text takes must not depend on more than its length.
+    steps: u64 = 0
+    /// By section number.
+    parts: Vec<WatPart>
+    data_count: bool = false
+}
+
+// ----------------------------------- tokens ----------------------------------
+
+@inline
+priv fn wat_peek(p: WatParser) -> WatToken { p.tokens[p.at] }
+
+@inline
+priv fn wat_here(p: WatParser) -> u64 { p.tokens[p.at].start.to_u64() }
+
+priv fn wat_text(p: WatParser, t: WatToken) -> str { std.bytes.to_str(p.src[t.start.to_u64()..t.end.to_u64()]) ?? "" }
+
+/// The word at hand, or "" if something else stands here.
+priv fn wat_word(p: WatParser) -> str { if wat_peek(p).kind is .Word { wat_text(p, wat_peek(p)) } else { "" } }
+
+/// The word behind the parenthesis at hand, or "".
+priv fn wat_head(p: WatParser) -> str {
+    if !(wat_peek(p).kind is .Open) { return "" }
+    let next = p.tokens[p.at + 1]
+    if next.kind is .Word { wat_text(p, next) } else { "" }
+}
+
+priv fn wat_found(p: WatParser) -> str {
+    let t = wat_peek(p)
+    match t.kind {
+        .End => "the end of the text",
+        .Open => { let head = wat_head(p)
+            if head.is_empty() { "(" } else { "(${wat_short(head)}" } },
+        .Close => ")",
+        .Word => wat_short(wat_text(p, t)),
+        .Text => "a string",
+    }
+}
+
+priv fn wat_short(word: str) -> str { if word.len() > 40 { "${word[0..40]}..." } else { word.clone() } }
+
+priv fn wat_expected(p: WatParser, what: str) -> WatFault { wat_fault(wat_here(p), "expected ${what}, found ${wat_found(p)}") }
+
+priv fn wat_open(mut p: WatParser, what: str) fails { WatFault } {
+    if !(wat_peek(p).kind is .Open) { fail wat_expected(p, what) }
+    p.at += 1
+}
+
+priv fn wat_close(mut p: WatParser, what: str) fails { WatFault } {
+    if !(wat_peek(p).kind is .Close) { fail wat_expected(p, ") to end ${what}") }
+    p.at += 1
+}
+
+/// Enters `(head` if it stands here.
+priv fn wat_enter(mut p: WatParser, head: str) -> bool {
+    if wat_head(p) != head { return false }
+    p.at += 2
+    true
+}
+
+priv fn wat_string(mut p: WatParser, what: str) -> Vec<u8> fails { WatFault } {
+    let t = wat_peek(p)
+    if !(t.kind is .Text) { fail wat_expected(p, what) }
+    let out: Vec<u8> = []
+    wat_push_string(mut out, p.src, t.start.to_u64(), t.end.to_u64())?
+    p.at += 1
+    out
+}
+
+priv fn wat_name(mut p: WatParser, what: str) -> Vec<u8> fails { WatFault } {
+    let at = wat_here(p)
+    let out = wat_string(mut p, what)?
+    let good: Option<str> = try std.bytes.to_str(out)
+    if good.is_none() { fail wat_fault(at, "a name must be UTF-8: malformed UTF-8 encoding") }
+    out
+}
+
+/// `$name` if one stands here.
+priv fn wat_id(mut p: WatParser) -> str fails { WatFault } {
+    let word = wat_word(p)
+    if !word.starts_with("$") { return "" }
+    if word == "$" { fail wat_fault(wat_here(p), "a name needs at least one character behind the $") }
+    p.at += 1
+    word
+}
+
+/// Gives the next number of a space to what is declared here.
+priv fn wat_declare(mut p: WatParser, space: WatSpace) -> u64 fails { WatFault } {
+    let at = wat_here(p)
+    let id = wat_id(mut p)?
+    let i = space.index()
+    let n = p.counts[i]
+    if !id.is_empty() {
+        if p.names[i].contains(id) { fail wat_fault(at, "there are two ${space.word()}s named ${wat_short(id)}") }
+        p.names[i].insert(id, n)
+    }
+    p.counts[i] = n + 1
+    n
+}
+
+/// Skips the name of something that was declared in the first pass.
+priv fn wat_skip_id(mut p: WatParser) { if wat_word(p).starts_with("$") { p.at += 1 } }
+
+priv fn wat_u32(mut p: WatParser, what: str) -> u64 fails { WatFault } {
+    let word = wat_word(p)
+    match (if word.is_empty() { WatNumber.NotOne } else { wat_integer(word, 32, false) }) {
+        .Good(n) => {
+            p.at += 1
+            n
+        },
+        .OutOfRange => fail wat_fault(wat_here(p), "${wat_short(word)} is out of range: the most is 4294967295"),
+        .NotOne => fail wat_expected(p, what),
+    }
+}
+
+/// Whether a name or number stands here.
+priv fn wat_at_index(p: WatParser) -> bool {
+    let word = wat_word(p)
+    if word.is_empty() { return false }
+    let b: [u8] = word
+    b[0] == '$' || (b[0] >= '0' && b[0] <= '9')
+}
+
+/// The number of a name, or a number as it stands. Whether there is such a
+/// thing is for validation to say.
+priv fn wat_index(mut p: WatParser, space: WatSpace) -> u64 fails { WatFault } {
+    let word = wat_word(p)
+    if !word.starts_with("$") { return wat_u32(mut p, "the name or number of a ${space.word()}")? }
+    let .Some(n) = p.names[space.index()].lookup(word) else {
+        fail wat_fault(wat_here(p), "no ${space.word()} is named ${wat_short(word)}")
+    }
+    p.at += 1
+    n
+}
+
+// ------------------------------------ types ----------------------------------
+
+priv fn wat_value_type_of(word: str) -> Option<u8> {
+    match word { "i32" => .Some(WASM_I32), "i64" => .Some(WASM_I64), "f32" => .Some(WASM_F32), "f64" => .Some(WASM_F64), _ => .None }
+}
+
+priv fn wat_value_type(mut p: WatParser) -> u8 fails { WatFault } {
+    let word = wat_word(p)
+    let .Some(ty) = wat_value_type_of(word) else {
+        if word is "funcref" | "externref" | "anyref" | "exnref" || wat_head(p) == "ref" { fail wat_unsupported(wat_here(p), "reference types") }
+        if word == "v128" { fail wat_unsupported(wat_here(p), "SIMD") }
+        fail wat_expected(p, "a type: i32, i64, f32 or f64")
+    }
+    p.at += 1
+    ty
+}
+
+/// `(param ...)` and `(result ...)`, in this order. Names go to `named` with
+/// their places, if parameters may have names here.
+priv fn wat_signature(mut p: WatParser, mut named: Vec<(str, u64)>, names: bool) -> WasmFuncType fails { WatFault } {
+    let out = WasmFuncType { params: [], results: [] }
+    while wat_enter(mut p, "param") {
+        let at = wat_here(p)
+        if wat_word(p).starts_with("$") {
+            if !names { fail wat_fault(at, "a parameter may have no name here") }
+            let id = wat_id(mut p)?
+            named.push((id, at))
+            out.params.push(wat_value_type(mut p)?)
+        } else {
+            while !(wat_peek(p).kind is .Close) {
+                named.push(("", at))
+                out.params.push(wat_value_type(mut p)?)
+            }
+        }
+        wat_close(mut p, "the parameter")?
+    }
+    while wat_enter(mut p, "result") {
+        while !(wat_peek(p).kind is .Close) { out.results.push(wat_value_type(mut p)?) }
+        wat_close(mut p, "the result")?
+    }
+    if wat_head(p) == "param" { fail wat_fault(wat_here(p), "every (param ...) must stand before the first (result ...)") }
+    out
+}
+
+/// The number of a type, which is added if there is none yet.
+priv fn wat_type_number(mut p: WatParser, ty: WasmFuncType) -> u64 {
+    // Types with a number of their own come first and are complete by now.
+    let known = p.signatures.len()
+    if known == 0 { for i in 0..p.types.len() { wat_know_type(mut p, i) } }
+    if p.signatures.lookup(wat_signature_key(ty)) is .Some(n) { return n }
+    p.types.push(ty.clone())
+    let n = p.types.len() - 1
+    wat_know_type(mut p, n)
+    n
+}
+
+priv fn wat_know_type(mut p: WatParser, n: u64) {
+    let key = wat_signature_key(p.types[n])
+    p.steps += 1
+    if !p.signatures.contains(key) { p.signatures.insert(key, n) }
+}
+
+/// One character for each type, so that equal signatures have equal keys.
+priv fn wat_signature_key(ty: WasmFuncType) -> str {
+    let out: Vec<u8> = []
+    for t in ty.params { out.push(t) }
+    out.push('>')
+    for t in ty.results { out.push(t) }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// `(type ...)`, a signature or both.
+priv fn wat_type_use(mut p: WatParser, mut named: Vec<(str, u64)>, names: bool) -> u64 fails { WatFault } {
+    let at = wat_here(p)
+    let given: Option<u64> = .None
+    if wat_enter(mut p, "type") {
+        given = .Some(wat_index(mut p, .Type)?)
+        wat_close(mut p, "the type")?
+    }
+    let inline = wat_head(p) is "param" | "result"
+    let ty = wat_signature(mut p, mut named, names)?
+    let .Some(n) = given else { return wat_type_number(mut p, ty) }
+    if n < p.types.len() {
+        if inline && p.types[n] != ty { fail wat_fault(at, "the parameters and results written here are not those of the type") }
+        if !inline { for _ in p.types[n].params { named.push(("", at)) } }
+    } else if inline { fail WatFault { at, what: "unknown type", cause: .Some(invalid(at, "unknown type")) } }
+    n
+}
+
+priv fn wat_limits(mut p: WatParser, mut out: WatPart) fails { WatFault } {
+    let min = wat_u32(mut p, "the smallest size")?
+    let max: Option<u64> = if wat_at_index(p) { .Some(wat_u32(mut p, "the largest size")?) } else { .None }
+    if wat_word(p) == "shared" { fail wat_unsupported(wat_here(p), "threads") }
+    out.bytes.push(if max.is_some() { 1 } else { 0 })
+    out.u32(min)
+    if max is .Some(top) { out.u32(top) }
+}
+
+priv fn wat_table_type(mut p: WatParser) fails { WatFault } {
+    if wat_word(p) == "externref" { fail wat_unsupported(wat_here(p), "reference types") }
+    if wat_word(p) != "funcref" { fail wat_expected(p, "funcref") }
+    p.at += 1
+}
+
+priv fn wat_global_type(mut p: WatParser, mut out: WatPart) fails { WatFault } {
+    let mutable = wat_enter(mut p, "mut")
+    out.bytes.push(wat_value_type(mut p)?)
+    if mutable { wat_close(mut p, "the type")? }
+    out.bytes.push(if mutable { 1 } else { 0 })
+}
+
+// ------------------------------------ fields ---------------------------------
+
+priv fn wat_field_space(head: str) -> Option<WatSpace> {
+    match head { "func" => .Some(.Func), "table" => .Some(.Table), "memory" => .Some(.Memory), "global" => .Some(.Global), _ => .None }
+}
+
+/// First pass over one field, whose parenthesis is at hand.
+priv fn wat_declare_field(mut p: WatParser, mut defined: bool, mut started: bool) fails { WatFault } {
+    let field = wat_here(p)
+    let head = wat_head(p)
+    p.at += 2
+    match head {
+        "type" => {
+            let _ = wat_declare(mut p, .Type)?
+            if !wat_enter(mut p, "func") {
+                if wat_head(p) is "struct" | "array" | "sub" | "cont" { fail wat_unsupported(wat_here(p), "garbage collection") }
+                fail wat_expected(p, "(func ...)")
+            }
+            let named: Vec<(str, u64)> = []
+            let ty = wat_signature(mut p, mut named, true)?
+            wat_close(mut p, "the function type")?
+            wat_close(mut p, "the type")?
+            p.types.push(ty)
+        },
+        "import" => {
+            if defined { fail wat_fault(field, "every import must stand before the first function, table, memory and global of the module") }
+            let _ = wat_string(mut p, "the module's name in quotes")?
+            let _ = wat_string(mut p, "the import's name in quotes")?
+            let kind = wat_head(p)
+            let .Some(space) = wat_field_space(kind) else {
+                if kind == "tag" { fail wat_unsupported(wat_here(p), "exception handling") }
+                fail wat_expected(p, "(func ...), (table ...), (memory ...) or (global ...)")
+            }
+            p.at += 2
+            let _ = wat_declare(mut p, space)?
+        },
+        "func" | "table" | "memory" | "global" => {
+            let space = wat_field_space(head) ?? .Func
+            let _ = wat_declare(mut p, space)?
+            while wat_head(p) == "export" { p.at = p.tokens[p.at].pair.to_u64() + 1 }
+            if wat_head(p) == "import" {
+                if defined { fail wat_fault(field, "every import must stand before the first function, table, memory and global of the module") }
+            } else {
+                defined = true
+                // Segments inside a table or memory count in their own space.
+                if space is .Table && (wat_word(p) is "funcref" | "externref") { p.counts[WatSpace.index(.Elem)] += 1 }
+                if space is .Memory && wat_head(p) == "data" { p.counts[WatSpace.index(.Data)] += 1 }
+            }
+        },
+        "elem" => { let _ = wat_declare(mut p, .Elem)? },
+        "data" => { let _ = wat_declare(mut p, .Data)? },
+        "start" => {
+            if started { fail wat_fault(field, "a module has at most one start function") }
+            started = true
+        },
+        "export" => {},
+        "rec" => fail wat_unsupported(field, "garbage collection"),
+        "tag" => fail wat_unsupported(field, "exception handling"),
+        _ => {
+            p.at -= 1
+            fail wat_expected(p, "type, import, func, table, memory, global, export, start, elem or data")
+        },
+    }
+}
+
+/// The `(export "...")` that may stand inside a definition.
+priv fn wat_inline_exports(mut p: WatParser, tag: u8, index: u64) fails { WatFault } {
+    while wat_enter(mut p, "export") {
+        let at = wat_here(p)
+        let name = wat_name(mut p, "the export's name in quotes")?
+        wat_close(mut p, "the export")?
+        wat_put_export(mut p, name, tag, index, at)
+    }
+}
+
+priv fn wat_put_export(mut p: WatParser, name: Vec<u8>, tag: u8, index: u64, at: u64) {
+    p.parts[7].count += 1
+    p.parts[7].mark(at)
+    p.parts[7].blob(name)
+    p.parts[7].bytes.push(tag)
+    p.parts[7].u32(index)
+}
+
+/// What an import is, behind its name if it has one, up to the parenthesis.
+priv fn wat_import(mut p: WatParser, space: WatSpace, module: Vec<u8>, name: Vec<u8>, at: u64) fails { WatFault } {
+    let out = WatPart {}
+    out.mark(at)
+    out.blob(module)
+    out.blob(name)
+    match space {
+        .Func => {
+            let named: Vec<(str, u64)> = []
+            let ty = wat_type_use(mut p, mut named, true)?
+            out.bytes.push(0)
+            out.u32(ty)
+        },
+        .Table => {
+            let limits = WatPart {}
+            wat_limits(mut p, mut limits)?
+            wat_table_type(mut p)?
+            out.bytes.push(1)
+            out.bytes.push(0x70)
+            out.part(limits)
+        },
+        .Memory => {
+            out.bytes.push(2)
+            wat_limits(mut p, mut out)?
+        },
+        _ => {
+            out.bytes.push(3)
+            wat_global_type(mut p, mut out)?
+        },
+    }
+    p.parts[2].count += 1
+    p.parts[2].part(out)
+}
+
+/// `(import "module" "name")` inside a definition.
+priv fn wat_inline_import(mut p: WatParser, space: WatSpace) -> bool fails { WatFault } {
+    let at = wat_here(p)
+    if !wat_enter(mut p, "import") { return false }
+    let module = wat_name(mut p, "the module's name in quotes")?
+    let name = wat_name(mut p, "the import's name in quotes")?
+    wat_close(mut p, "the import")?
+    wat_import(mut p, space, module, name, at)?
+    true
+}
+
+priv fn wat_function(mut p: WatParser, index: u64, at: u64) fails { WatFault } {
+    wat_skip_id(mut p)
+    wat_inline_exports(mut p, 0, index)?
+    if wat_inline_import(mut p, .Func)? { return }
+    let named: Vec<(str, u64)> = []
+    let ty = wat_type_use(mut p, mut named, true)?
+    p.parts[3].count += 1
+    p.parts[3].mark(at)
+    p.parts[3].u32(ty)
+    let groups: Vec<(u8, u64)> = []
+    while wat_enter(mut p, "local") {
+        let local_at = wat_here(p)
+        let one = wat_word(p).starts_with("$")
+        let id = wat_id(mut p)?
+        while one || !(wat_peek(p).kind is .Close) {
+            let local = wat_value_type(mut p)?
+            named.push((id.clone(), local_at))
+            let last = groups.len()
+            if last > 0 && groups[last - 1].0 == local { groups[last - 1].1 += 1 } else { groups.push((local, 1)) }
+            if one { break }
+        }
+        wat_close(mut p, "the local")?
+    }
+    if wat_head(p) is "param" | "result" | "type" { fail wat_fault(wat_here(p), "the type, every (param ...) and every (result ...) must stand before the first (local ...)") }
+    let space = WatSpace.index(.Local)
+    p.names[space] = Map.new()
+    for i in 0..named.len() {
+        if named[i].0.is_empty() { continue }
+        if p.names[space].contains(named[i].0) { fail wat_fault(named[i].1, "there are two locals or parameters named ${wat_short(named[i].0)}") }
+        p.names[space].insert(named[i].0.clone(), i)
+    }
+    let body = WatPart {}
+    body.mark(at)
+    body.u32(groups.len())
+    for group in groups {
+        body.u32(group.1)
+        body.bytes.push(group.0)
+    }
+    wat_instructions(mut p, mut body, false)?
+    body.mark(wat_here(p))
+    body.bytes.push(0x0b)
+    p.parts[10].count += 1
+    p.parts[10].mark(at)
+    p.parts[10].u32(body.bytes.len())
+    p.parts[10].part(body)
+}
+
+/// The instructions of a constant expression and their end.
+priv fn wat_constant(mut p: WatParser, mut out: WatPart, single: bool) fails { WatFault } {
+    out.mark(wat_here(p))
+    p.names[WatSpace.index(.Local)] = Map.new()
+    wat_instructions(mut p, mut out, single)?
+    out.bytes.push(0x0b)
+}
+
+/// `(offset ...)` or one instruction in parentheses.
+priv fn wat_offset(mut p: WatParser, mut out: WatPart) fails { WatFault } {
+    if wat_enter(mut p, "offset") {
+        wat_constant(mut p, mut out, false)?
+        wat_close(mut p, "the offset")?
+    } else { wat_constant(mut p, mut out, true)? }
+}
+
+/// Function names, or expressions that each give one. Says which it was.
+priv fn wat_elements(mut p: WatParser, mut out: WatPart, expressions: bool) fails { WatFault } {
+    let list = WatPart {}
+    while !(wat_peek(p).kind is .Close) {
+        list.count += 1
+        if !expressions {
+            list.mark(wat_here(p))
+            list.u32(wat_index(mut p, .Func)?)
+            continue
+        }
+        let item = wat_enter(mut p, "item")
+        let inner = !item || wat_peek(p).kind is .Open
+        if inner { wat_open(mut p, "(ref.func ...), (ref.null func) or (item ...)")? }
+        list.mark(wat_here(p))
+        match wat_word(p) {
+            "ref.func" => {
+                p.at += 1
+                list.bytes.push(0xd2)
+                list.u32(wat_index(mut p, .Func)?)
+            },
+            "ref.null" => {
+                p.at += 1
+                if wat_word(p) == "extern" { fail wat_unsupported(wat_here(p), "reference types") }
+                if wat_word(p) != "func" { fail wat_expected(p, "func") }
+                p.at += 1
+                list.bytes.push(0xd0)
+                list.bytes.push(0x70)
+            },
+            "global.get" => fail wat_unsupported(wat_here(p), "reference types"),
+            _ => fail wat_expected(p, "ref.func or ref.null func"),
+        }
+        list.bytes.push(0x0b)
+        if inner { wat_close(mut p, "the element")? }
+        if item { wat_close(mut p, "the item")? }
+    }
+    out.u32(list.count)
+    out.part(list)
+}
+
+/// `func` or `funcref` in front of a list. Says whether expressions follow.
+priv fn wat_element_kind(mut p: WatParser) -> bool fails { WatFault } {
+    let word = wat_word(p)
+    if word == "externref" { fail wat_unsupported(wat_here(p), "reference types") }
+    if !(word is "func" | "funcref") { fail wat_expected(p, "func and names of functions, or funcref and expressions") }
+    p.at += 1
+    word == "funcref"
+}
+
+priv fn wat_element_segment(mut p: WatParser, at: u64) fails { WatFault } {
+    wat_skip_id(mut p)
+    let out = WatPart {}
+    let expressions = false
+    let declared = wat_word(p) == "declare"
+    if declared || !(wat_peek(p).kind is .Open) {
+        if declared { p.at += 1 }
+        // Without `func`, numbers were the old way to name table 0 first.
+        expressions = wat_element_kind(mut p)?
+        out.u32((if declared { 3 } else { 1 }) + (if expressions { 4 } else { 0 }))
+        out.bytes.push(if expressions { 0x70 } else { 0 })
+    } else {
+        let table: u64 = 0
+        let named = wat_enter(mut p, "table")
+        if named {
+            table = wat_index(mut p, .Table)?
+            wat_close(mut p, "the table")?
+        }
+        let offset = WatPart {}
+        wat_offset(mut p, mut offset)?
+        let bare = !named && (wat_at_index(p) || wat_peek(p).kind is .Close)
+        if !bare { expressions = wat_element_kind(mut p)? }
+        out.u32((if table != 0 { 2 } else { 0 }) + (if expressions { 4 } else { 0 }))
+        if table != 0 { out.u32(table) }
+        out.part(offset)
+        if table != 0 { out.bytes.push(if expressions { 0x70 } else { 0 }) }
+    }
+    wat_elements(mut p, mut out, expressions)?
+    p.parts[9].count += 1
+    p.parts[9].mark(at)
+    p.parts[9].part(out)
+}
+
+priv fn wat_table(mut p: WatParser, index: u64, at: u64) fails { WatFault } {
+    wat_skip_id(mut p)
+    wat_inline_exports(mut p, 1, index)?
+    if wat_inline_import(mut p, .Table)? { return }
+    let out = WatPart {}
+    if wat_word(p) is "funcref" | "externref" {
+        wat_table_type(mut p)?
+        if !wat_enter(mut p, "elem") { fail wat_expected(p, "(elem ...), or the table's size in front of funcref") }
+        let list = WatPart {}
+        let expressions = wat_peek(p).kind is .Open
+        let from = p.at
+        wat_elements(mut p, mut list, expressions)?
+        wat_close(mut p, "the elements")?
+        let entries: u64 = 0
+        let k = from
+        while k + 1 < p.at {
+            entries += 1
+            k = if p.tokens[k].kind is .Open { p.tokens[k].pair.to_u64() + 1 } else { k + 1 }
+        }
+        out.bytes.push(1)
+        out.u32(entries)
+        out.u32(entries)
+        let segment = WatPart {}
+        segment.u32((if index != 0 { 2 } else { 0 }) + (if expressions { 4 } else { 0 }))
+        if index != 0 { segment.u32(index) }
+        segment.bytes.push(0x41)
+        segment.bytes.push(0)
+        segment.bytes.push(0x0b)
+        if index != 0 { segment.bytes.push(if expressions { 0x70 } else { 0 }) }
+        segment.part(list)
+        p.parts[9].count += 1
+        p.parts[9].mark(at)
+        p.parts[9].part(segment)
+    } else {
+        wat_limits(mut p, mut out)?
+        wat_table_type(mut p)?
+    }
+    p.parts[4].count += 1
+    p.parts[4].mark(at)
+    p.parts[4].bytes.push(0x70)
+    p.parts[4].part(out)
+}
+
+priv fn wat_strings(mut p: WatParser) -> Vec<u8> fails { WatFault } {
+    let out: Vec<u8> = []
+    while wat_peek(p).kind is .Text {
+        let t = wat_peek(p)
+        wat_push_string(mut out, p.src, t.start.to_u64(), t.end.to_u64())?
+        p.at += 1
+    }
+    out
+}
+
+priv fn wat_memory(mut p: WatParser, index: u64, at: u64) fails { WatFault } {
+    wat_skip_id(mut p)
+    wat_inline_exports(mut p, 2, index)?
+    if wat_inline_import(mut p, .Memory)? { return }
+    let out = WatPart {}
+    if wat_enter(mut p, "data") {
+        let bytes = wat_strings(mut p)?
+        wat_close(mut p, "the data")?
+        let pages = (bytes.len() + WASM_PAGE_BYTES - 1) / WASM_PAGE_BYTES
+        out.bytes.push(1)
+        out.u32(pages)
+        out.u32(pages)
+        p.parts[11].count += 1
+        p.parts[11].mark(at)
+        p.parts[11].u32(if index != 0 { 2 } else { 0 })
+        if index != 0 { p.parts[11].u32(index) }
+        p.parts[11].bytes.push(0x41)
+        p.parts[11].bytes.push(0)
+        p.parts[11].bytes.push(0x0b)
+        p.parts[11].blob(bytes)
+    } else {
+        if wat_word(p) == "i64" { fail wat_unsupported(wat_here(p), "64-bit memory") }
+        wat_limits(mut p, mut out)?
+    }
+    p.parts[5].count += 1
+    p.parts[5].mark(at)
+    p.parts[5].part(out)
+}
+
+priv fn wat_data_segment(mut p: WatParser, at: u64) fails { WatFault } {
+    wat_skip_id(mut p)
+    let out = WatPart {}
+    if wat_peek(p).kind is .Open {
+        let memory: u64 = 0
+        if wat_enter(mut p, "memory") {
+            memory = wat_index(mut p, .Memory)?
+            wat_close(mut p, "the memory")?
+        }
+        out.u32(if memory != 0 { 2 } else { 0 })
+        if memory != 0 { out.u32(memory) }
+        wat_offset(mut p, mut out)?
+    } else { out.bytes.push(1) }
+    let bytes = wat_strings(mut p)?
+    out.blob(bytes)
+    p.parts[11].count += 1
+    p.parts[11].mark(at)
+    p.parts[11].part(out)
+}
+
+/// Second pass over one field.
+priv fn wat_field(mut p: WatParser, mut seen: Vec<u64>) fails { WatFault } {
+    let at = wat_here(p)
+    let head = wat_head(p)
+    let end = p.tokens[p.at].pair.to_u64()
+    p.at += 2
+    let index: u64 = 0
+    if wat_field_space(head) is .Some(space) {
+        index = seen[space.index()]
+        seen[space.index()] += 1
+    }
+    match head {
+        "type" => p.at = end,
+        "import" => {
+            let module = wat_name(mut p, "the module's name in quotes")?
+            let name = wat_name(mut p, "the import's name in quotes")?
+            let space = wat_field_space(wat_head(p)) ?? .Func
+            seen[space.index()] += 1
+            p.at += 2
+            wat_skip_id(mut p)
+            wat_import(mut p, space, module, name, at)?
+            wat_close(mut p, "the ${space.word()}")?
+        },
+        "func" => wat_function(mut p, index, at)?,
+        "table" => wat_table(mut p, index, at)?,
+        "memory" => wat_memory(mut p, index, at)?,
+        "global" => {
+            wat_skip_id(mut p)
+            wat_inline_exports(mut p, 3, index)?
+            if !wat_inline_import(mut p, .Global)? {
+                let out = WatPart {}
+                out.mark(at)
+                wat_global_type(mut p, mut out)?
+                wat_constant(mut p, mut out, false)?
+                p.parts[6].count += 1
+                p.parts[6].part(out)
+            }
+        },
+        "export" => {
+            let name = wat_name(mut p, "the export's name in quotes")?
+            let kind = wat_head(p)
+            let .Some(space) = wat_field_space(kind) else {
+                if kind == "tag" { fail wat_unsupported(wat_here(p), "exception handling") }
+                fail wat_expected(p, "(func ...), (table ...), (memory ...) or (global ...)")
+            }
+            p.at += 2
+            let target_at = wat_here(p)
+            let target = wat_index(mut p, space)?
+            wat_close(mut p, "the export")?
+            wat_put_export(mut p, name, (space.index() - 1).to_u8(), target, target_at)
+        },
+        "start" => {
+            p.parts[8].mark(wat_here(p))
+            let f = wat_index(mut p, .Func)?
+            p.parts[8].u32(f)
+            p.parts[8].count = 1
+        },
+        "elem" => wat_element_segment(mut p, at)?,
+        _ => wat_data_segment(mut p, at)?,
+    }
+    wat_close(mut p, "the ${head}")?
+}
+
+// ---------------------------------- code -------------------------------------
+//
+// Instructions, written flat, folded into parentheses or both at once.
+
+/// What the next closing parenthesis, or `end`, belongs to.
+priv enum WatFrame {
+    /// A folded instruction, written after its operands.
+    Plain(WatPart)
+    /// A folded `block` or `loop`.
+    Block
+    /// A folded `if` before its `then`, whose condition may stand here.
+    Condition(WatCondition)
+    Then
+    /// Behind `then`, where only `else` may follow.
+    AfterThen
+    Else
+    /// `block`, `loop` or `if` up to its `end`.
+    Flat(WatFlat)
+}
+
+priv struct WatCondition { code: WatPart, label: str }
+
+@derive(Copy)
+priv struct WatFlat { is_if: bool, otherwise: bool, at: u64 }
+
+/// A name that repeats the block's own behind `end` and `else`.
+priv fn wat_same_label(mut p: WatParser) fails { WatFault } {
+    let word = wat_word(p)
+    if !word.starts_with("$") { return }
+    let own = p.labels[p.labels.len() - 1].clone()
+    if own != word { fail wat_fault(wat_here(p), if own.is_empty() { "this block has no name" } else { "this block is named ${wat_short(own)}" }) }
+    p.at += 1
+}
+
+priv fn wat_block_type(mut p: WatParser, mut out: WatPart) fails { WatFault } {
+    if !(wat_head(p) is "type" | "param" | "result") {
+        out.bytes.push(0x40)
+        return
+    }
+    let explicit = wat_head(p) == "type"
+    let named: Vec<(str, u64)> = []
+    if !explicit {
+        let ty = wat_signature(mut p, mut named, false)?
+        if ty.params.is_empty() && ty.results.len() < 2 {
+            out.bytes.push(if ty.results.is_empty() { 0x40 } else { ty.results[0] })
+            return
+        }
+        let n = wat_type_number(mut p, ty)
+        return out.signed(n.to_i64())
+    }
+    let n = wat_type_use(mut p, mut named, false)?
+    out.signed(n.to_i64())
+}
+
+priv fn wat_label(mut p: WatParser) -> u64 fails { WatFault } {
+    let word = wat_word(p)
+    if !word.starts_with("$") { return wat_u32(mut p, "the name of an open block, or how many blocks to leave")? }
+    if p.named_labels.lookup(word) is .Some(depth) && depth > 0 {
+        p.at += 1
+        return p.labels.len() - depth
+    }
+    fail wat_fault(wat_here(p), "no open block is named ${wat_short(word)}")
+}
+
+/// `offset=` and `align=`, in this order.
+priv fn wat_memory_argument(mut p: WatParser, natural: u64, mut out: WatPart) fails { WatFault } {
+    let offset: u64 = 0
+    let align = natural
+    let word = wat_word(p)
+    if word.starts_with("offset=") {
+        match wat_integer(word[7..word.len()].clone(), 32, false) {
+            .Good(n) => offset = n,
+            .OutOfRange => fail wat_fault(wat_here(p), "the offset is out of range: the most is 4294967295"),
+            .NotOne => fail wat_fault(wat_here(p), "expected a number behind offset="),
+        }
+        p.at += 1
+        word = wat_word(p)
+    }
+    if word.starts_with("align=") {
+        let .Good(n) = wat_integer(word[6..word.len()].clone(), 32, false) else { fail wat_fault(wat_here(p), "expected a number behind align=") }
+        if n == 0 || (n & (n - 1)) != 0 { fail wat_fault(wat_here(p), "the alignment must be a power of two") }
+        align = std.u64.trailing_zeros(n)
+        p.at += 1
+        if wat_word(p).starts_with("offset=") { fail wat_fault(wat_here(p), "offset= must stand before align=") }
+    }
+    out.u32(align)
+    out.u32(offset)
+}
+
+priv fn wat_literal(mut p: WatParser, ty: str) -> u64 fails { WatFault } {
+    let word = wat_word(p)
+    let value: WatNumber = if word.is_empty() { .NotOne } else {
+        match ty { "i32" => wat_integer(word, 32), "i64" => wat_integer(word, 64), "f32" => wat_float(word, false), _ => wat_float(word, true) }
+    }
+    match value {
+        .Good(bits) => {
+            p.at += 1
+            bits
+        },
+        .OutOfRange => fail wat_fault(wat_here(p), "${wat_short(word)} is out of range for ${ty}"),
+        .NotOne => fail wat_expected(p, if ty is "i32" | "i64" { "an integer" } else { "a number" }),
+    }
+}
+
+/// One instruction other than a block, with what belongs to it but operands.
+priv fn wat_plain(mut p: WatParser, mut out: WatPart) fails { WatFault } {
+    let at = wat_here(p)
+    let word = wat_word(p)
+    let .Some(op) = p.opcodes.lookup(word) else {
+        if word.is_empty() { fail wat_expected(p, "an instruction") }
+        for row in WAT_OLD { if row.0 == word { fail wat_fault(at, "${word} is now written ${row.1}") } }
+        if wat_feature(word) is .Some(feature) { fail wat_unsupported(at, feature) }
+        fail wat_fault(at, "there is no instruction ${wat_short(word)}")
+    }
+    p.at += 1
+    out.mark(at)
+    if op >= 0xfc00 {
+        out.bytes.push(0xfc)
+        out.u32(op - 0xfc00)
+        match op - 0xfc00 {
+            8 => {
+                p.data_count = true
+                out.u32(wat_index(mut p, .Data)?)
+                out.bytes.push(0)
+            },
+            9 => {
+                p.data_count = true
+                out.u32(wat_index(mut p, .Data)?)
+            },
+            10 => {
+                out.bytes.push(0)
+                out.bytes.push(0)
+            },
+            11 => out.bytes.push(0),
+            12 => {
+                // One name is the segment's; of two, the first is the table's.
+                let next = p.tokens[p.at + 1]
+                let two = wat_at_index(p) && next.kind is .Word && { let q = wat_text(p, next)
+                    let b: [u8] = q
+                    b[0] == '$' || (b[0] >= '0' && b[0] <= '9') }
+                let table: u64 = if two { wat_index(mut p, .Table)? } else { 0 }
+                out.u32(wat_index(mut p, .Elem)?)
+                out.u32(table)
+            },
+            13 => out.u32(wat_index(mut p, .Elem)?),
+            14 => {
+                let pair = wat_at_index(p)
+                out.u32(if pair { wat_index(mut p, .Table)? } else { 0 })
+                out.u32(if pair { wat_index(mut p, .Table)? } else { 0 })
+            },
+            _ => {},
+        }
+        return
+    }
+    let code = op.to_u8()
+    if code == 0x1b && wat_head(p) == "result" { fail wat_unsupported(at, "reference types") }
+    out.bytes.push(code)
+    match code {
+        0x0c | 0x0d => out.u32(wat_label(mut p)?),
+        0x0e => {
+            let list = WatPart {}
+            let last = wat_label(mut p)?
+            while wat_at_index(p) {
+                list.count += 1
+                list.u32(last)
+                last = wat_label(mut p)?
+            }
+            out.u32(list.count)
+            out.part(list)
+            out.u32(last)
+        },
+        0x10 => out.u32(wat_index(mut p, .Func)?),
+        0x11 => {
+            let table: u64 = if wat_at_index(p) { wat_index(mut p, .Table)? } else { 0 }
+            let named: Vec<(str, u64)> = []
+            out.u32(wat_type_use(mut p, mut named, false)?)
+            out.u32(table)
+        },
+        0x20 | 0x21 | 0x22 => out.u32(wat_index(mut p, .Local)?),
+        0x23 | 0x24 => out.u32(wat_index(mut p, .Global)?),
+        0x3f | 0x40 => out.bytes.push(0),
+        0x41 => out.signed(wat_literal(mut p, "i32")?.to_u32().to_i32().to_i64()),
+        0x42 => out.signed(wat_literal(mut p, "i64")?.to_i64()),
+        0x43 => wat_fixed(mut out, wat_literal(mut p, "f32")?, 4),
+        0x44 => wat_fixed(mut out, wat_literal(mut p, "f64")?, 8),
+        _ => if wasm_access(code) is .Some(m) { wat_memory_argument(mut p, m.natural.to_u64(), mut out)? },
+    }
+}
+
+priv fn wat_fixed(mut out: WatPart, bits: u64, n: u64) { for i in 0..n { out.bytes.push(((bits >> (i * 8)) & 0xff).to_u8()) } }
+
+/// `block`, `loop` or `if` with its name and type. The name is given back.
+priv fn wat_block_head(mut p: WatParser, mut out: WatPart) -> str fails { WatFault } {
+    out.mark(wat_here(p))
+    out.bytes.push(match wat_word(p) { "block" => 0x02, "loop" => 0x03, _ => 0x04 })
+    p.at += 1
+    let label = wat_id(mut p)?
+    wat_block_type(mut p, mut out)?
+    label
+}
+
+priv fn wat_enter_label(mut p: WatParser, label: str) {
+    p.labels.push(label.clone())
+    if label.is_empty() {
+        p.shadowed.push(0)
+        return
+    }
+    p.shadowed.push(p.named_labels.lookup(label) ?? 0)
+    let depth = p.labels.len()
+    p.named_labels.insert(label.clone(), depth)
+}
+
+priv fn wat_leave(mut p: WatParser) {
+    let label = p.labels.pop() ?? ""
+    let outside = p.shadowed.pop() ?? 0
+    if !label.is_empty() { p.named_labels.insert(label, outside) }
+}
+
+priv fn wat_pop(mut frames: Vec<WatFrame>) -> WatFrame { frames.pop() ?? .AfterThen }
+
+/// Everything up to a closing parenthesis that opened outside, which stays.
+/// With `single`, exactly one instruction in parentheses.
+priv fn wat_instructions(mut p: WatParser, mut out: WatPart, single: bool) fails { WatFault } {
+    let frames: Vec<WatFrame> = []
+    p.labels.clear()
+    p.named_labels = Map.new()
+    p.shadowed.clear()
+    while true {
+        p.steps += 1
+        let t = wat_peek(p)
+        let at = t.start.to_u64()
+        // Between these only operands in parentheses may stand.
+        let folded = !frames.is_empty() && (frames[frames.len() - 1] is .Plain(_) | .Condition(_) | .AfterThen)
+        match t.kind {
+            .End => fail wat_expected(p, "an instruction"),
+            .Text => fail wat_expected(p, "an instruction"),
+            .Close => {
+                if frames.is_empty() {
+                    if single { fail wat_expected(p, "an instruction in parentheses") }
+                    return
+                }
+                let top = wat_pop(mut frames)
+                p.at += 1
+                match top {
+                    .Plain(code) => out.part(code),
+                    .Block | .AfterThen => {
+                        out.mark(at)
+                        out.bytes.push(0x0b)
+                        wat_leave(mut p)
+                    },
+                    .Then => {
+                        frames.push(.AfterThen)
+                        continue
+                    },
+                    .Else => {
+                        wat_close(mut p, "the if")?
+                        out.mark(at)
+                        out.bytes.push(0x0b)
+                        wat_leave(mut p)
+                    },
+                    .Condition(_) => fail wat_fault(at, "expected (then ...) in this if"),
+                    .Flat(flat) => {
+                        let (line, _) = wat_place(p.src, flat.at)
+                        fail wat_fault(at, "expected end for the block of line ${line}, found )")
+                    },
+                }
+                if single && frames.is_empty() { return }
+            },
+            .Open => {
+                let head = wat_head(p)
+                if frames.len() >= WAT_DEPTH { fail wat_fault(at, "too many blocks inside each other") }
+                if folded && frames[frames.len() - 1] is .AfterThen {
+                    if head != "else" { fail wat_expected(p, "(else ...) or )") }
+                    p.at += 2
+                    out.mark(at)
+                    out.bytes.push(0x05)
+                    let _ = wat_pop(mut frames)
+                    frames.push(.Else)
+                    continue
+                }
+                if head == "then" {
+                    let top = wat_pop(mut frames)
+                    let .Condition(waiting) = top else { fail wat_fault(at, "(then ...) stands only in (if ...)") }
+                    p.at += 2
+                    out.part(waiting.code)
+                    wat_enter_label(mut p, waiting.label)
+                    frames.push(.Then)
+                    continue
+                }
+                if head == "else" { fail wat_fault(at, "(else ...) stands only behind (then ...)") }
+                p.at += 1
+                if head is "block" | "loop" {
+                    let label = wat_block_head(mut p, mut out)?
+                    wat_enter_label(mut p, label)
+                    frames.push(.Block)
+                } else if head == "if" {
+                    let code = WatPart {}
+                    let label = wat_block_head(mut p, mut code)?
+                    frames.push(.Condition(WatCondition { code, label }))
+                } else {
+                    let code = WatPart {}
+                    wat_plain(mut p, mut code)?
+                    frames.push(.Plain(code))
+                }
+            },
+            .Word => {
+                if single && frames.is_empty() { fail wat_expected(p, "an instruction in parentheses") }
+                if folded { fail wat_expected(p, if frames[frames.len() - 1] is .AfterThen { "(else ...) or )" } else { "an operand in parentheses, or )" }) }
+                match wat_word(p) {
+                    "block" | "loop" | "if" => {
+                        let is_if = wat_word(p) == "if"
+                        let label = wat_block_head(mut p, mut out)?
+                        wat_enter_label(mut p, label)
+                        frames.push(.Flat(WatFlat { is_if, otherwise: false, at }))
+                    },
+                    "end" => {
+                        if frames.is_empty() || !(frames[frames.len() - 1] is .Flat(_)) { fail wat_fault(at, "this end closes nothing") }
+                        p.at += 1
+                        wat_same_label(mut p)?
+                        out.mark(at)
+                        out.bytes.push(0x0b)
+                        wat_leave(mut p)
+                        let _ = wat_pop(mut frames)
+                    },
+                    "else" => {
+                        let good = !frames.is_empty() && frames[frames.len() - 1] is .Flat(flat) && flat.is_if && !flat.otherwise
+                        if !good { fail wat_fault(at, "this else belongs to no if") }
+                        p.at += 1
+                        wat_same_label(mut p)?
+                        out.mark(at)
+                        out.bytes.push(0x05)
+                        let _ = wat_pop(mut frames)
+                        frames.push(.Flat(WatFlat { is_if: true, otherwise: true, at }))
+                    },
+                    _ => wat_plain(mut p, mut out)?,
+                }
+            },
+        }
+    }
+}
+
+// --------------------------------- modules -----------------------------------
+
+/// The bytes of a module, and where in the text they come from.
+priv fn wat_build(text: [u8]) -> WatPart fails { WatFault } {
+    let tokens = wat_tokens(text)?
+    let p = WatParser { src: text.to_vec(), tokens, at: 0, opcodes: wat_opcodes(), types: [], names: [], counts: [], labels: [], named_labels: Map.new(), shadowed: [], signatures: Map.new(), parts: [] }
+    for _ in 0..8 {
+        p.names.push(Map.new())
+        p.counts.push(0)
+    }
+    for _ in 0..13 { p.parts.push(WatPart {}) }
+    let wrapped = wat_enter(mut p, "module")
+    if wrapped {
+        wat_skip_id(mut p)
+        if wat_word(p) == "binary" {
+            // Bytes that somebody else made. They come from no place in the text.
+            p.at += 1
+            let bytes = wat_strings(mut p)?
+            wat_close(mut p, "the module")?
+            if !(wat_peek(p).kind is .End) { fail wat_expected(p, "nothing behind the module") }
+            return WatPart { bytes }
+        }
+    }
+    let first = p.at
+    let defined = false
+    let started = false
+    while wat_peek(p).kind is .Open {
+        let end = p.tokens[p.at].pair.to_u64()
+        wat_declare_field(mut p, mut defined, mut started)?
+        p.at = end + 1
+    }
+    if wrapped { wat_close(mut p, "the module")? }
+    if !(wat_peek(p).kind is .End) { fail wat_expected(p, if wrapped { "nothing behind the module" } else { "a field such as (func ...)" }) }
+    if !wrapped && first == p.at { fail wat_fault(0, "expected (module ...), found an empty text") }
+    p.at = first
+    let seen: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    while wat_peek(p).kind is .Open { wat_field(mut p, mut seen)? }
+    for ty in p.types {
+        p.parts[1].count += 1
+        p.parts[1].bytes.push(0x60)
+        p.parts[1].blob(ty.params)
+        p.parts[1].blob(ty.results)
+    }
+    if p.data_count {
+        p.parts[12].count = 1
+        let n = p.parts[11].count
+        p.parts[12].u32(n)
+    }
+    let out = WatPart { steps: p.steps }
+    for b in [0u8, 'a', 's', 'm', 1, 0, 0, 0] { out.bytes.push(b) }
+    let order: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 10, 11]
+    for id in order {
+        if p.parts[id].count == 0 { continue }
+        let body = WatPart {}
+        if id != 8 && id != 12 { body.u32(p.parts[id].count) }
+        body.part(p.parts[id])
+        out.bytes.push(id.to_u8())
+        out.u32(body.bytes.len())
+        out.part(body)
+    }
+    out
+}
+
+/// The text's place of a byte of the module.
+priv fn wat_origin(out: WatPart, at: u64) -> u64 {
+    let found: u64 = 0
+    for m in out.marks { if m.at.to_u64() <= at { found = m.text.to_u64() } else { break } }
+    found
+}
+
+priv fn wat_error(src: [u8], fault: WatFault) -> WatError {
+    let (line, column) = wat_place(src, fault.at)
+    WatError { line, column, what: fault.what.clone(), checked: fault.cause.clone() }
+}
+
+/// Reads a module in the text format and checks it. Gives the binary module
+/// and the program, or the first thing that is wrong and where.
+pub fn wat_load(text: str, limits: WasmLimits) -> (Vec<u8>, WasmProgram) fails { WatError } {
+    if text.len() > MAX_WAT_BYTES {
+        fail WatError { line: 1, column: 1, what: "the text is longer than ${MAX_WAT_BYTES} bytes", checked: .Some(.TooLarge { what: "bytes", maximum: MAX_WAT_BYTES }) }
+    }
+    let src: [u8] = text
+    let made = wat_build(src) catch { fault => fail wat_error(src, fault) }
+    let program = wasm_load(made.bytes, limits) catch {
+        why => {
+            // The decoder speaks of bytes, which are of no use here.
+            let (at, what) = match why {
+                .Malformed { at, what } => (at, what.clone()),
+                .Invalid { at, what } => (at, what.clone()),
+                .Unsupported { at, feature } => (at, "${feature} is not supported"),
+                other => (0u64, other.describe()),
+            }
+            fail wat_error(src, WatFault { at: wat_origin(made, at), what, cause: .Some(why.clone()) })
+        }
+    }
+    (made.bytes, program)
+}

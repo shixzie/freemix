@@ -1,0 +1,264 @@
+namespace freemixd_main
+
+priv const AT_FILE: str = "/etc/fm/admissions.json"
+priv const AT_SHOW: str = "/shows/a.freemix"
+
+priv bundle AdmitRig = {
+    std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Empty,
+}
+
+priv fn at_launch() -> AdmissionLaunch { AdmissionLaunch { file: .Some(AT_FILE), folders: ["/media"] } }
+
+priv fn at_place(folders: Vec<str> = ["/media"]) -> AdmissionPlace { AdmissionPlace { folders: folders.clone(), bundle: AT_SHOW, mac: false } }
+
+priv fn at_disk() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/etc/fm")?
+    std.sys.Fs.make_dir_all(AT_SHOW)?
+    std.sys.Fs.make_dir_all("/media/today")?
+    std.sys.Fs.make_dir_all("/secret")?
+    std.sys.Fs.write_atomic("/media/today/b.mov", b"movie b")?
+    std.sys.Fs.write_atomic("/media/today/a.mov", b"movie a")?
+    std.sys.Fs.write_atomic("/media/today/notes.txt", b"text")?
+    std.sys.Fs.write_atomic("/secret/x.mov", b"movie x")?
+}
+
+priv fn at_text() -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_regular_bounded_nofollow(AT_FILE, MAX_ADMISSION_FILE_BYTES)) { .Ok(bytes) => bytes.to_str() ?? "", .Err(_) => "" }
+}
+
+priv fn at_ask(action: freemix.protocol.AdmissionAction, admin: bool = true) -> Result<freemix.protocol.AdmissionMessage, AdmissionRefusal> needs { Admissions } {
+    Admissions.ask(action, AdmissionAsk { principal: 1, admin, revision: 4 })
+}
+
+priv fn at_version() -> str needs { Admissions } { match at_ask(.List { from: 0 }) { .Ok(page) => page.version.clone(), .Err(_) => "" } }
+
+priv fn at_admit(name: str, source: freemix.protocol.AdmissionSource) -> u64 needs { Admissions, std.sys.Fs, std.sys.Process, std.sys.Env } fails { AdmissionRefusal } {
+    let made = at_ask(.Admit { version: at_version(), name: name.clone(), source: source.clone() })
+    let page = match made { .Ok(page) => page, .Err(why) => fail why }
+    while work_admissions(at_place()) {}
+    page.changed ?? 0
+}
+
+priv fn at_state(id: u64) -> str needs { Admissions } {
+    match at_ask(.List { from: 0 }) {
+        .Ok(page) => {
+            for row in page.rows {
+                if row.id == id { return if row.reason.is_empty() { row.state.clone() } else { "${row.state}: ${row.reason}" } }
+            }
+            "gone"
+        }
+        .Err(why) => why.code.clone()
+    }
+}
+
+test "admission: nothing is admitted without the launch option, nor from a file that is not whole" {
+    provide { Admissions.Off } { assert at_ask(.List { from: 0 }) is .Err(why) && why.message.contains("--admissions") }
+    provide { AdmitRig } {
+        at_disk()?
+        for bad in ["{\"version\":2}", "[]", "{\"version\":1,\"next\":1,\"rows\":[{\"id\":4,\"project\":\"42\",\"name\":\"A\",\"source\":{\"Sound\":{\"key\":\"k\"}}}]}"] {
+            assert write_private(AT_FILE, bad)
+            provide { Admissions.Live(at_launch(), [], AT_SHOW) } { assert (try begin_admissions("42", at_place())) is .Err(.Invalid) }
+        }
+    }
+}
+
+test "admission: it counts once it is on disk, survives a restart for its own show, and ends when revoked" {
+    provide { AdmitRig } {
+        at_disk()?
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let base = Admissions.changed(0) ?? AdmissionSet {}
+            assert base.on && base.feeds.is_empty()
+            let page = match at_ask(.Admit { version: at_version(), name: "Van", source: .Network { endpoint: "srt://10.0.0.2:9000", login: "", listener: false, retries: 9 } }) { .Ok(p) => p, .Err(e) => fail e }
+            assert page.rows[0].state == "checking" && Admissions.changed(base.generation).is_none()
+            // Looked at, but not in the file: still not in force.
+            assert work_admissions(at_place()) && Admissions.changed(base.generation).is_none() && !at_text().contains("10.0.0.2")
+            assert work_admissions(at_place())
+            let set = Admissions.changed(base.generation) ?? AdmissionSet {}
+            assert set.feeds.len() == 1 && set.feeds[0].kind is .NetworkStream { config } && config.reconnect_attempts == 9 && at_text().contains("10.0.0.2")
+            // The same source, the same name and an old list are refused.
+            assert (try at_admit("Van", .Sound { key: "k" })) is .Err(e) && e.code == "conflict"
+            assert (try at_admit("Van 2", .Network { endpoint: "srt://10.0.0.2:9000", login: "", listener: false, retries: 9 })) is .Err(e) && e.code == "conflict"
+            assert at_ask(.Revoke { version: page.version, admission: 9 }) is .Err(_)
+            assert at_admit("Cam", .Camera { key: "v4l2:/dev/video0", width: 1280, height: 720, rate_num: 30, rate_den: 1, microphone: "" })? == 2
+            // The desk sees no address. The audit has none either.
+            let seen = match at_ask(.List { from: 0 }, false) { .Ok(p) => p, .Err(e) => fail e }
+            assert seen.rows.len() == 2 && seen.rows[0].source.is_none() && !std.json.encode(seen).contains("10.0.0.2")
+            let file = parse_admissions(at_text())?
+            assert file.notes.len() == 2 && file.notes[0].action == "admit" && file.notes[0].principal == 1 && file.notes[0].revision == 4 && !std.json.encode(file.notes).contains("10.0.0.2")
+        }
+        // Another show on this station gets nothing of it, and does not lose it.
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("43", at_place())?
+            assert Admissions.changed(0) is .Some(set) && set.feeds.is_empty()
+            assert at_admit("Other", .Sound { key: "k" })? == 3
+        }
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let set = Admissions.changed(0) ?? AdmissionSet {}
+            assert set.feeds.len() == 2 && set.sources()[0].id == 1
+            let _ = match at_ask(.Revoke { version: at_version(), admission: 1 }) { .Ok(p) => p, .Err(e) => fail e }
+            // At once, before the file is written.
+            assert Admissions.changed(set.generation) is .Some(less) && less.feeds.len() == 1
+            while work_admissions(at_place()) {}
+            assert !at_text().contains("10.0.0.2") && at_text().contains("\"revoke\"")
+        }
+    }
+}
+
+test "admission: files come only from the folders of the launch, links included, and one look finds new ones" {
+    provide { AdmitRig } {
+        at_disk()?
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let id = at_admit("Today", .Files { path: "/media/today" })?
+            assert at_state(id) == "ready"
+            let files = Admissions.files()
+            assert files.len() == 2 && files[0].path == "/media/today/a.mov"
+            let out = at_admit("Secret", .Files { path: "/secret/x.mov" })?
+            assert at_state(out).contains("outside the folders") && Admissions.files().len() == 2 && !at_text().contains("/secret")
+            assert at_state(at_admit("Near", .Files { path: "/media/none" })?).contains("not found")
+            std.sys.Fs.write_atomic("/media/today/c.mov", b"movie c")?
+            let _ = at_ask(.Check { version: at_version(), admission: id })
+            while work_admissions(at_place()) {}
+            assert Admissions.files().len() == 3
+            let page = match at_ask(.Files { admission: id, from: 1 }) { .Ok(p) => p, .Err(e) => fail e }
+            assert page.files == ["/media/today/b.mov", "/media/today/c.mov"] && page.files_total == 3
+            assert at_ask(.Files { admission: id, from: 0 }, false) is .Ok(blind) && blind.files.is_empty()
+        }
+        provide { Admissions.Live(AdmissionLaunch { file: .Some(AT_FILE) }, [], AT_SHOW) } {
+            begin_admissions("42", at_place([]))?
+            assert Admissions.files().is_empty() && at_state(1).contains("--admission-folder")
+        }
+    }
+}
+
+test "admission: a login stays in its own file, and no kind can be wider than its launch option" {
+    provide { AdmitRig } {
+        at_disk()?
+        assert write_private("/etc/fm/van.json", "{\"version\":1,\"url\":\"srt://10.0.0.2:9000\",\"passphrase\":\"correct horse battery\"}")
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let bad: Vec<freemix.protocol.AdmissionSource> = [
+                .Network { endpoint: "file:///etc/passwd", login: "", listener: false, retries: 0 },
+                .Network { endpoint: "tcp://10.0.0.2:6400/omt", login: "", listener: false, retries: 0 },
+                .Network { endpoint: "rtsp://10.0.0.2/cam", login: "", listener: true, retries: 0 },
+                .Network { endpoint: "srt://10.0.0.2:9000", login: "nobody", listener: false, retries: 0 },
+                .Omt { address: "cam.local:6400" }, .Omt { address: "One@10.0.0.2" }, .Omt { address: "10.0.0.2" },
+                .Camera { key: "relay:van/cam", width: 1280, height: 720, rate_num: 30, rate_den: 1, microphone: "" },
+                .Login { file: "/etc/fm/none.json" },
+            ]
+            for i in 0..bad.len() {
+                let id = at_admit("Bad ${i}", bad[i])?
+                assert at_state(id).starts_with("failed")
+            }
+            assert Admissions.changed(0) is .Some(set) && set.feeds.is_empty() && !at_text().contains("passwd")
+        }
+    }
+}
+
+test "admission: a hand edit of the file is never overwritten" {
+    provide { AdmitRig } {
+        at_disk()?
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            assert write_private(AT_FILE, "{\"version\":1,\"next\":9}")
+            let id = at_admit("Mic", .Sound { key: "k" })?
+            assert at_state(id).contains("could not be written") && at_text() == "{\"version\":1,\"next\":9}"
+            assert at_ask(.List { from: 0 }) is .Ok(page) && page.file == "conflict"
+        }
+    }
+}
+
+test "admission: its options need Admin and native media, and never repeat a path" {
+    let (rest, launch) = take_admission_options(opt_strings(["serve", "a.freemix", "--admissions=/etc/fm/a.json", "--admission-folder", "/media", "--port", "8123"]))?
+    assert rest == opt_strings(["serve", "a.freemix", "--port", "8123"]) && launch.file == .Some(AT_FILE.replace("admissions", "a")) && launch.folders == ["/media"]
+    for bad in [["--admissions", "private.json"], ["--admissions", "/a.freemix/private.json"], ["--admission-folder", "/private"], ["--admissions", ""]] {
+        assert (try take_admission_options(opt_strings(bad))) is .Err(e) && !e.message.contains("private")
+    }
+    assert opt_error(opt_strings(["serve", "a.freemix", "--port", "8123", "--admissions", AT_FILE])).contains("--native-media")
+}
+
+/// Asks through the same function as a control session.
+test "admission: a paired Admin device and other roles are refused by the daemon" {
+    provide { AdmitRig, freemix.auth.AuthGate.Memory } {
+        at_disk()?
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+            let admit = freemix.protocol.AdmissionRequest { request_id: "a", action: .Admit { version: at_version(), name: "Mic", source: .Sound { key: "k" } } }
+            let admin = import_admin()
+            for caller in [freemix.ingress.CallerContext { principal_id: ADMIN_PRINCIPAL_ID + 1, ..admin }, freemix.ingress.CallerContext { role: .Operator, ..admin },
+                freemix.ingress.CallerContext { role: .Graphics, ..admin }, freemix.ingress.CallerContext { web: true, ..admin }] {
+                assert answer_admission(core, caller, admit) is .Err(.Rejected { .. })
+            }
+            assert !work_admissions(at_place())
+            assert answer_admission(core, admin, admit) is .Ok(page) && page.request_id == "a" && page.changed == .Some(1)
+        }
+    }
+}
+
+test "admission: only the admitted input gets a reader, and a revocation ends only that one" {
+    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off, SrtFeeds.Off,
+        SimulatedOmt, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        p.settings.frame_rate = freemix.types.FPS_30
+        let van: freemix.model.InputKind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "srt://10.0.0.2:9000" } }
+        let guest: freemix.model.InputKind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: omt_admission_url("10.0.0.3:6400") } }
+        p.inputs[1].kind = van.clone()
+        p.inputs[2].kind = guest.clone()
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let canvas = native_canvas(p)?
+        live.roster.canvas = .Some(canvas)
+        live.roster.admitted.set = AdmissionSet { on: true, generation: 1 }
+        prepare_inputs(mut live, mut show, p, freemix.daemon_arguments.DaemonConfig.new("show.freemix"))?
+        // The show starts without its sources; both wait dark.
+        assert live.feeds.is_empty() && live.roster.admitted.barred.len() == 2 && describe_media(live).inputs.any { f => f.input == show.inputs[1].id.value && f.offline.is_some() }
+        let feeds = [AdmittedFeed { id: 1, kind: van }, AdmittedFeed { id: 2, kind: guest, omt: .Some(omt_input_grant("1=10.0.0.3:6400")?) }].to_vec()
+        live.roster.admitted.set = AdmissionSet { on: true, generation: 2, feeds: feeds.clone() }
+        live.roster.admitted.due = true
+        let _ = reconcile_inputs(mut live, show, p)
+        connect_admitted(mut live, show)
+        assert live.feeds.len() == 1 && live.feeds[0].id == show.inputs[1].id && live.omt.feeds.len() == 1 && live.omt.feeds[0].id == show.inputs[2].id
+        assert live.roster.admitted.barred.is_empty()
+        // Nothing new: nothing is opened or closed again.
+        let owners = live.roster.owners.clone()
+        live.roster.admitted.due = true
+        let _ = reconcile_inputs(mut live, show, p)
+        connect_admitted(mut live, show)
+        assert live.feeds.len() == 1 && live.omt.feeds.len() == 1 && live.roster.owners == owners
+        live.roster.admitted.set = AdmissionSet { on: true, generation: 3, feeds: [feeds[0].clone()] }
+        live.roster.admitted.due = true
+        let _ = reconcile_inputs(mut live, show, p)
+        connect_admitted(mut live, show)
+        assert live.feeds.len() == 1 && live.omt.feeds.is_empty() && OmtBook.revoked().contains(show.inputs[2].id.value)
+        assert live.roster.admitted.barred == [input_ticket(show.inputs[2])]
+    }
+}
+
+// On a real disk: the one in memory keeps no permissions.
+test "admission: the station's file is the owner's only, from its first byte and after every change" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        let dir = std.test.TempDir.with_prefix("fmadmit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(std.test.TempDir.path(dir))?
+        let bundle = std.path.join(root, "show.freemix")
+        std.sys.Fs.make_dir_all(bundle)?
+        let file = std.path.join(root, "admissions.json")
+        let place = AdmissionPlace { folders: [], bundle: bundle.clone(), mac: false }
+        provide { Admissions.Live(AdmissionLaunch { file: .Some(file.clone()) }, [], bundle) } {
+            begin_admissions("42", place)?
+            assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+            let _ = at_ask(.Admit { version: at_version(), name: "Mic", source: .Sound { key: "k" } })
+            while work_admissions(place) {}
+            assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600 && at_state(1) == "ready"
+        }
+        chmod_file(file, "640")?
+        provide { Admissions.Live(AdmissionLaunch { file: .Some(file.clone()) }, [], bundle) } { assert (try begin_admissions("42", place)) is .Err(.Unprotected) }
+        let inside = std.path.join(bundle, "admissions.json")
+        assert write_private(inside, "{\"version\":1}")
+        provide { Admissions.Live(AdmissionLaunch { file: .Some(inside.clone()) }, [], bundle) } { assert (try begin_admissions("42", place)) is .Err(.InsideProject) }
+    } }
+}

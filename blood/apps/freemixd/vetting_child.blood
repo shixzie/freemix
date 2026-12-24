@@ -1,0 +1,166 @@
+namespace freemixd_main
+
+// `freemixd try-input KIND`: what `Vetting` starts. It reads bytes from its standard input, does with them
+// what the daemon would do, and ends with status 0, whether the parser took them or refused them. Its
+// limits are its own to set, before it has read a byte: no file and no socket can be opened from then on.
+
+priv const VET_COMMAND: str = "try-input"
+
+/// A word that makes this child fail on demand, for the proof against a real daemon: input with
+/// `<word>-trap` in it traps the reader, and input with `<word>-slow` keeps it busy for ever. Only this
+/// child looks at it. The daemon hands the variable on without reading it.
+priv const VET_SELFTEST: str = "FREEMIX_VET_SELFTEST"
+
+/// The most a child is fed: a full journal and what goes with it.
+priv const VET_MAX_BYTES: u64 = 256 * 1024 * 1024
+
+priv shareable extern service VetSys {
+    /// Soft and hard limit, 64 bits each on every system we run on.
+    fn set_limit(what: i32, @ptr mut pair: [u64]) -> i32 = "setrlimit";
+}
+
+priv fn vet_limits(kind: VetKind) needs { VetSys } {
+    let linux = std.os.target() is .Linux
+    let whole = kind == .Project
+    let rows: [(i32, u64); 4] = [
+        // No core file, processor seconds, address space, and no descriptor beyond the three it has.
+        (4, 0), (0, if whole { 20 } else { 5 }), (if linux { 9 } else { 5 }, if whole { 6 } else { 3 } * 1_073_741_824),
+        (if linux { 7 } else { 8 }, 3),
+    ]
+    for row in rows {
+        // The hard limit of processor time kills. A second above it, the soft one says what happened.
+        let pair: [u64; 2] = [row.1, if row.0 == 0 { row.1 + 1 } else { row.1 }]
+        let _ = VetSys.set_limit(row.0, mut pair)
+    }
+}
+
+/// None: not this command.
+priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, VetSys } {
+    if args.is_empty() || args[0] != VET_COMMAND { return .None }
+    let kind: Option<VetKind> = if args.len() == 2 { vet_kind(args[1]) } else { .None }
+    let .Some(what) = kind else {
+        std.sys.Stdio.eprintln("freemixd: try-input is for the daemon's own use")
+        return .Some(2)
+    }
+    vet_limits(what)
+    let bytes = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut bytes, 1_048_576) catch { _ => return .Some(3) }
+        if n == 0 { break }
+        if bytes.len() > VET_MAX_BYTES { return .Some(3) }
+    }
+    let word = std.sys.Env.var(VET_SELFTEST) ?? ""
+    if !word.is_empty() { vet_selftest(word, bytes.view_of()) }
+    try_input(what, bytes.view_of())
+    .Some(0)
+}
+
+priv fn vet_contains(bytes: [u8], word: str) -> bool {
+    let wanted = std.bytes.of_str(word)
+    if wanted.len() == 0 || bytes.len < wanted.len() { return false }
+    for at in 0..bytes.len - wanted.len() + 1 {
+        if bytes[at] == wanted[0] && bytes[at..at + wanted.len()] == wanted.view_of() { return true }
+    }
+    false
+}
+
+priv fn vet_trap() {
+    let none: Vec<u8> = []
+    let at = none.len()
+    // Out of bounds, as the parsers' real faults were.
+    assert none[at] == 0
+}
+
+priv fn vet_selftest(word: str, bytes: [u8]) {
+    if vet_contains(bytes, "${word}-trap") { vet_trap() }
+    if vet_contains(bytes, "${word}-slow") {
+        let turns: u64 = 0
+        while turns < std.u64.MAX { turns = turns.wrapping_add(1) % 1_000_003 }
+    }
+}
+
+/// Reads as the daemon reads. What a parser refuses is dropped: only its survival counts.
+priv fn try_input(kind: VetKind, bytes: [u8]) needs { std.sys.Fs } {
+    match kind {
+        .Project => vet_project(bytes),
+        .Edit => if (try std.text.from_utf8_slice(bytes)) is .Ok(text) && freemix.control.try_title_edit(text) is .Some(design) {
+            vet_design(design, freemix.model.TitleInput { template_uri: "", design: .Some(design.clone()) })
+        },
+        .Template => if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { vet_template(text) },
+        .Playlist => if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { let _ = try freemix.playback.parse_m3u(text) },
+        .Lut => if (try parse_lut(bytes.to_vec())) is .Ok(lut) { let _ = freemix.color.LutTable.new(lut) },
+        .Pdf => vet_deck(.Pdf, bytes),
+        .Pptx => vet_deck(.Pptx, bytes),
+        .Odp => vet_deck(.Odp, bytes),
+        .Font => {
+            let assets = freemix.titles.TitleAssets.empty()
+            let _ = try assets.add_font("Checked", .Regular, bytes.to_vec())
+        },
+        .Picture => { let _ = try freemix.video.decode_still(bytes, picture_limits()) },
+        .Module => { let _ = freemix.script.load_wasm_script(bytes.to_vec()) },
+        .Catalogue => if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { let _ = freemix.catalog.catalog_from_po("checked", "es", text) },
+        .SelftestTrap => vet_trap(),
+    }
+}
+
+priv fn vet_deck(format: freemix.presentations.DocumentFormat, bytes: [u8]) {
+    let _ = try freemix.presentations.read_deck_pages(format, bytes, 4096, 256 * 1024 * 1024)
+}
+
+/// One frame of the title at rest and one a second later, without its pictures and fonts: each of those is
+/// tried by itself.
+priv fn vet_draw(title: freemix.engine.ShowTitle) {
+    let assets = freemix.titles.TitleAssets.empty()
+    for ms in [0u64, 1000] {
+        let _ = try freemix.titles.render_scene_with(title.runtime.scene, assets, freemix.titles.RenderOptions.hold(ms))
+    }
+}
+
+priv fn vet_design(design: freemix.model.SavedTitleDesign, spec: freemix.model.TitleInput) {
+    if freemix.engine.open_designed_title(freemix.types.InputId { value: 1 }, 1, design, spec) is .Some(title) { vet_draw(title) }
+}
+
+priv fn vet_template(text: str) {
+    let .Some(document) = decode_title_document(text) else { return }
+    let runtime = freemix.titles.TitleRuntime.load(document.template, freemix.titles.TitleId.new(1)) catch { _ => return }
+    vet_draw(freemix.engine.ShowTitle { input: freemix.types.InputId { value: 1 }, runtime, template_id: document.template.id.value,
+        on_air_channel: .None })
+}
+
+// ---- A project ---------------------------------------------------------------
+
+/// Where the child keeps the project, in memory.
+priv const VET_ROOT: str = "tried.freemix"
+
+/// The start of a project as `serve_approved` makes it, on a copy in memory.
+priv fn vet_project(bytes: [u8]) needs { std.sys.Fs } {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        if (try vet_unpack(bytes)).is_err() { return }
+        let ready = ensure_daemon_bundle(VET_ROOT) catch { _ => return }
+        let config = freemix.control.ControlConfig.demo().with_bundle(VET_ROOT).with_project(ready.project)
+        let core = freemix.control.recover_control_core(config, VET_ROOT) catch { _ => return }
+        for row in core.project_template.inputs {
+            if row.kind is .Title { title } && title.design is .Some(design) { vet_design(design, title) }
+        }
+    }
+}
+
+/// Name and bytes of each file, each with its length in front: eight bytes, little end first.
+priv fn vet_unpack(bytes: [u8]) needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
+    let at: u64 = 0
+    while at + 8 <= bytes.len {
+        let name_len = std.bytes.load_u64_le(bytes, at)
+        at += 8
+        if name_len > 512 || name_len > bytes.len - at { return }
+        let name = std.text.from_utf8_slice(bytes[at..at + name_len]) catch { _ => return }
+        at += name_len
+        if bytes.len - at < 8 { return }
+        let len = std.bytes.load_u64_le(bytes, at)
+        at += 8
+        if len > bytes.len - at { return }
+        let path = freemix.persistence.join_path(VET_ROOT, name)
+        freemix.persistence.ensure_dir(freemix.persistence.path_parent(path))?
+        std.sys.Fs.write_atomic(path, bytes[at..at + len]) catch { _ => return }
+        at += len
+    }
+}

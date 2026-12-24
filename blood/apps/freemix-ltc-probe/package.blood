@@ -1,0 +1,11 @@
+/// `freemix-ltc-probe`: SMPTE linear timecode from and to WAV files. Evidence only.
+Package {
+    name: "freemix-ltc-probe"
+    src: "."
+    entry: "freemix_ltc_probe.main"
+    deps: [
+        Dep { name: "freemix.record" }
+        Dep { name: "freemix.timecode_ltc" }
+        Dep { name: "freemix.types" }
+    ]
+}

@@ -33,14 +33,19 @@ priv fn picture_job(args: Vec<str>) -> Option<PictureJob> {
 }
 
 /// None when the picture has not the bytes it should have, or the crop is outside of it.
-priv fn fit_picture(job: PictureJob, v: freemix.io.PipewireRawVideo, bytes: [u8], stride: u64) -> Option<Vec<u8>> {
-    let (x, y, w, h) = job.crop ?? (0u64, 0u64, v.width, v.height)
-    if x + 2 > v.width || y + 2 > v.height { return .None }
-    let (width, height) = (std.num.min<u64>(w, v.width - x), std.num.min<u64>(h, v.height - y))
-    let rgba = freemix.io.pipewire_to_rgba(v, bytes, stride, x, y, width, height)?
-    if width == job.width && height == job.height { return .Some(rgba) }
-    let fitted = try freemix.video.fit_rgba8(rgba, width.to_u32(), height.to_u32(), width * 4, job.width.to_u32(), job.height.to_u32(), .Fit)
-    match fitted { .Ok(out) => .Some(out.clone()), .Err(_) => .None }
+priv fn fit_picture(job: PictureJob, v: freemix.io.PipewireRawVideo, bytes: [u8], stride: u64,
+    part: Option<(u64, u64, u64, u64)> = .None) -> Option<Vec<u8>> {
+    let (px, py, pw, ph) = part ?? (0u64, 0u64, v.width, v.height)
+    if px + pw > v.width || py + ph > v.height { return .None }
+    // The operator's crop counts from the corner of the shared window.
+    let (cx, cy, w, h) = job.crop ?? (0u64, 0u64, pw, ph)
+    if cx + 2 > pw || cy + 2 > ph { return .None }
+    let (x, y) = (px + cx, py + cy)
+    let (width, height) = (std.num.min<u64>(w, pw - cx), std.num.min<u64>(h, ph - cy))
+    if width == job.width && height == job.height { return freemix.io.pipewire_to_rgba(v, bytes, stride, x, y, width, height) }
+    let step = if stride == 0 { v.width * 4 } else { stride }
+    if step < v.width * 4 || step > 0x100_0000 || (v.height - 1) * step + v.width * 4 > bytes.len() { return .None }
+    scale_opaque(bytes, step, freemix.io.pipewire_order(v.format), x, y, width, height, job.width, job.height)
 }
 
 /// Keeps the pace and the last picture. A still desktop sends nothing, and the daemon would take
@@ -120,7 +125,7 @@ priv fn run_picture(mut s: freemix.devices.PipewireStream, job: PictureJob, link
             // The others wait for this node, so convert only afterwards.
             s.finish(std.sys.Clock.now())
             if video is .Some(v) {
-                for b in blocks { if fit_picture(job, v, b.bytes, b.stride) is .Some(picture) { pacer.held = .Some(picture.clone()) } }
+                for b in blocks { if fit_picture(job, v, b.bytes, b.stride, b.crop) is .Some(picture) { pacer.held = .Some(picture.clone()) } }
             }
         }
         loop {
@@ -133,7 +138,7 @@ priv fn run_picture(mut s: freemix.devices.PipewireStream, job: PictureJob, link
                         let .Some(v) = freemix.io.pipewire_picture_format(f) else { fail Ending.Unsupported }
                         video = .Some(v)
                         let bytes = v.width * v.height * 4
-                        s.client.describe_port(port, .Some(f.clone()), freemix.io.pipewire_buffers(bytes, bytes, 0))
+                        s.client.describe_port(port, .Some(f.clone()), freemix.io.pipewire_buffers(bytes, bytes, 0), freemix.io.pipewire_crop_wish())
                     } else { s.client.describe_port(port, .None, []) }
                 },
                 .Refused { object, .. } if object == s.client.node_proxy || object == 0 => fail Ending.Broken,

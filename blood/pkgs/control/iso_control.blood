@@ -40,7 +40,7 @@ pub fn check_iso_action(
     }
     let permit = ReplayPermit {
         id: req.request_id.clone(), fingerprint: "peer-${freemix.persistence.sha256_text("iso:${std.json.encode(req.command)}")}",
-        digest: freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}"),
+        digest: caller.scoped_key(req.idempotency_key),
         operation: req.command.token(), server: core.server.clone(),
     }
     if replay_decision(core, "iso result ${permit.digest}", permit) is .Some(result) { return .Err(result) }

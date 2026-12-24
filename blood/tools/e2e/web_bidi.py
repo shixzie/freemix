@@ -18,11 +18,11 @@ def told(value):
 
 
 class Firefox:
-    def __init__(self, name="firefox", trust=None):
+    def __init__(self, name="firefox", trust=None, prefs={}):
         self.profile = os.path.join(WORK, name + ".profile")
         shutil.rmtree(self.profile, ignore_errors=True)
         os.makedirs(self.profile)
-        prefs = {
+        self.prefs = {
             "browser.shell.checkDefaultBrowser": False, "datareporting.policy.dataSubmissionEnabled": False, "app.update.enabled": False,
             "toolkit.telemetry.enabled": False, "network.captive-portal-service.enabled": False, "network.connectivity-service.enabled": False,
             "browser.safebrowsing.malware.enabled": False, "browser.safebrowsing.phishing.enabled": False, "extensions.systemAddon.update.enabled": False,
@@ -31,7 +31,7 @@ class Firefox:
             "remote.active-protocols": 1, "browser.newtabpage.enabled": False, "browser.startup.homepage": "about:blank",
         }
         with open(os.path.join(self.profile, "user.js"), "w") as f:
-            for k, v in prefs.items():
+            for k, v in dict(self.prefs, **prefs).items():
                 f.write("user_pref(%s, %s);\n" % (json.dumps(k), json.dumps(v)))
         if trust:
             for step in (["-N", "--empty-password"], ["-A", "-t", "C,,", "-n", "FreeMix", "-i", trust]):
@@ -117,7 +117,7 @@ class FirefoxPage(Page):
 
     def __init__(self, browser, context, width, height, phone):
         self.b, self.phone = browser, phone
-        self.id = browser.call("browsingContext.create", {"type": "tab", "userContext": context})["context"]
+        self.id = browser.call("browsingContext.create", {"type": getattr(browser, "pages_as", "tab"), "userContext": context})["context"]
         self.wakes, self.seen, self.logs, self.requests, self.responses = [], [], [], [], {}
         browser.pages[self.id] = self
         browser.front = self.id

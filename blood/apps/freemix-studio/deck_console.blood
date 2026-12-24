@@ -518,7 +518,21 @@ priv fn deck_free_id(used: Vec<u64>) -> u64 {
     most.saturating_add(1)
 }
 
-priv fn deck_new_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 { deck_free_id(reels.reels.map { r => r.id }) }
+priv fn deck_new_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 {
+    let used = reels.reels.map { r => r.id }
+    if reels.library is .Some(l) { used.push(l.newest) }
+    deck_free_id(used)
+}
+
+/// The reel, asked for by its ID if the status had no room for it.
+priv fn deck_one_reel(mut s: DeckSession, target: DeckTarget, reel: u64) -> Option<freemix.protocol.ReelSpec>
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.tasks.Tasks } {
+    if s.view().reels is .Some(listed) { for r in listed.reels { if r.id == reel { return .Some(r.spec.clone()) } } }
+    s.look(.OneReel(reel), std.sys.Clock.now() / 1_000_000)
+    let _ = deck_until(mut s, target, 5_000, |s| s.looked().done)
+    for r in s.looked().reels { if r.id == reel { return .Some(r.spec.clone()) } }
+    .None
+}
 
 priv fn deck_new_job(reels: freemix.protocol.ReelStatusMessage) -> u64 { deck_free_id(reels.exports.map { x => x.job }) }
 
@@ -593,8 +607,10 @@ pub fn run_deck_command(command: DeckCommand, control: Option<DeckTarget>) -> St
         }
         .Status => return StudioRunResult { exit_code: 0, stdout: deck_text(view, status), stderr: "" },
         .Find(filter) => {
-            let found = filter.pick(status.events)
-            let out = "${found.len()} of ${status.events.len()} events\n"
+            s.look(.Events(filter.clone()), std.sys.Clock.now() / 1_000_000)
+            if !deck_until(mut s, target, 30_000, |s| s.looked().done) || !s.looked().whole { return failed(1, "the daemon did not report its events in time") }
+            let found = filter.pick(s.looked().events)
+            let out = "${found.len()} of ${s.looked().total} events\n"
             for e in found { out.push("Event ${deck_event_text(view, status, e)}${deck_marks_of(status, e)}\n") }
             return StudioRunResult { exit_code: 0, stdout: out, stderr: "" }
         }
@@ -603,22 +619,17 @@ pub fn run_deck_command(command: DeckCommand, control: Option<DeckTarget>) -> St
             match command {
                 .SaveReel { reel, name, clips } => {
                     let music: Option<freemix.protocol.ReelMusic> = .None
-                    let known = reel == 0
-                    for row in reels.reels {
-                        if row.id != reel { continue }
-                        known = true
-                        music = row.spec.music.clone()
+                    if reel != 0 {
+                        let .Some(old) = deck_one_reel(mut s, target, reel) else { return failed(1, "there is no reel ${reel}; nothing was changed") }
+                        music = old.music.clone()
                     }
-                    if !known { return failed(1, "there is no reel ${reel}; nothing was changed") }
                     let id = if reel == 0 { deck_new_reel(reels) } else { reel }
                     .Reel(.Set { spec: freemix.protocol.ReelSpec { id, name: name.clone(), clips: clips.clone(), music } })
                 }
                 .Build(build) => .Reel(.Build { build: freemix.protocol.ReelBuild { reel: deck_new_reel(reels), ..build.clone() } }),
                 .Music { reel, music } => {
-                    let print: Option<u64> = .None
-                    for row in reels.reels { if row.id == reel { print = .Some(row.spec.fingerprint()) } }
-                    let .Some(fingerprint) = print else { return failed(1, "there is no reel ${reel}; nothing was changed") }
-                    .Reel(.Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint, music: music.clone() } })
+                    let .Some(old) = deck_one_reel(mut s, target, reel) else { return failed(1, "there is no reel ${reel}; nothing was changed") }
+                    .Reel(.Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint: old.fingerprint(), music: music.clone() } })
                 }
                 .Export { reel, destination } => .Reel(.Export { job: deck_new_job(reels), reel, destination: destination.clone() }),
                 _ => return StudioRunResult { exit_code: 0, stdout: deck_reels_text(view, reels), stderr: "" },

@@ -1,0 +1,33 @@
+namespace freemixd_main
+
+/// A second of a 1 kHz sine at `peak` on both sides, in ticks of 40 ms.
+priv fn rlt_play(mut d: Destination, seconds: u64, peak: f64) {
+    for tick in 0..seconds * 25 {
+        let block: Vec<f32> = []
+        for i in 0..1_920u64 {
+            let v = (peak * std.f64.sin(2.0 * 3.141592653589793 * 1_000.0 * (tick * 1_920 + i).to_f64() / 48_000.0)).to_f32()
+            block.push(v)
+            block.push(v)
+        }
+        record_loudness(mut d, block.view_of())
+    }
+}
+
+test "loudness: a recorder reports its own take, and the next take begins anew" {
+    let d = local_test_recorder(1, "/safe", false)?
+    assert d.status.loudness.is_none()
+    // EBU 3341: a stereo sine of -23 dBFS reads -23 LUFS.
+    rlt_play(mut d, 20, 0.0707945784)
+    read_record_loudness(mut d)
+    let .Some(first) = d.status.loudness else { assert false; return }
+    assert first.integrated_lufs is .Some(lufs) && lufs > -23.1 && lufs < -22.9
+    assert first.max_true_peak_dbtp is .Some(peak) && peak > -23.4 && peak < -22.8
+    // Silence is below the gate.
+    rlt_play(mut d, 20, 0.0)
+    read_record_loudness(mut d)
+    assert d.status.loudness is .Some(held) && held.integrated_lufs is .Some(lufs) && lufs > -23.1 && lufs < -22.9
+    new_record_take(mut d)
+    assert d.status.loudness.is_none() && d.loudness.is_none()
+    rlt_play(mut d, 10, 0.0223872114)
+    assert d.status.loudness is .Some(next) && next.integrated_lufs is .Some(quiet) && quiet > -33.1 && quiet < -32.9
+}

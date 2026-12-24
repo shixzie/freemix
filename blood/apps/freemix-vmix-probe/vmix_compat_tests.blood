@@ -18,19 +18,24 @@ priv fn vp_look(caller: freemix.ingress.CallerContext, presets: freemix.api.Vmix
 /// Lists, layers, grades and marks belong to the graphics role, the rest to an
 /// operator. `None` when one of them could do it.
 priv fn vp_call(query: str, id: str, mut presets: freemix.api.VmixPresets) -> Option<str> needs { freemix.api.VmixHost } {
-    let .Some(first) = vp_as(vp_caller(3, .Operator), query, id, mut presets) else { return .None }
+    let .Some(first) = vp_also(vp_caller(3, .Operator), .Some(vp_caller(2, .Graphics)), query, id, mut presets) else { return .None }
     let .Some(second) = vp_as(vp_caller(2, .Graphics), query, "${id}-g", mut presets) else { return .None }
     .Some("${first} | ${second}")
 }
 
 /// Calls `query` as a listener would.
 priv fn vp_as(caller: freemix.ingress.CallerContext, query: str, id: str, mut presets: freemix.api.VmixPresets) -> Option<str>
-    needs { freemix.api.VmixHost } {
+    needs { freemix.api.VmixHost } { vp_also(caller, .None, query, id, mut presets) }
+
+/// `also` is the other role of a listener that has two.
+priv fn vp_also(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, query: str, id: str,
+    mut presets: freemix.api.VmixPresets) -> Option<str> needs { freemix.api.VmixHost } {
     let translated = freemix.api.parse_http_query(query) catch { why => return .Some("${why}") }
     let call = match translated {
         .Call(call) => call,
         .Unsupported(report) => return .Some(report.reason.clone()),
     }
+    call.also = also
     let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return .Some("no authority") }
     let desks = freemix.api.VmixDesks {}
     let state = freemix.api.vmix_state(caller, snapshot, mut desks, freemix.api.VmixLive {}, presets, true)
@@ -60,6 +65,12 @@ priv fn vp_opposite(op: freemix.api.VmixOp) -> Option<freemix.api.VmixOp> {
         .Replay(.Pick(.Next)) => .Some(.Replay(.Pick(.First))), .Replay(.Channel(0)) => .Some(.Replay(.Channel(1))),
         .Replay(.FastJumps(false)) => .Some(.Replay(.FastJumps(true))), .Replay(.Next) => .Some(.Replay(.Event(.Number, false))),
         .Replay(.Previous) => .Some(.Replay(.Event(.Last, false))),
+        .Fullscreen(.On) => .Some(.Fullscreen(.Off)), .Srt(.Off) => .Some(.Srt(.On)), .Auto(what, false) => .Some(.Auto(what, true)),
+        .DelayRecord(.Off) => .Some(.DelayRecord(.On)), .Replay(.CopyTo(true)) | .Replay(.MoveTo(true)) | .Replay(.OwnSpeed(.Current))
+            | .Replay(.OwnSpeed(.Value)) => .Some(.Replay(.Pick(.Last))), .Replay(.OwnSpeed(.Default)) => .Some(.Replay(.OwnSpeed(.Value))),
+        .Replay(.Backward(.Off)) => .Some(.Replay(.Backward(.On))), .Replay(.List(0)) => .Some(.Replay(.List(1))),
+        .Replay(.PlayBackward) | .Replay(.Align(_, _)) | .Replay(.Swap) => .Some(.Replay(.Live(.Off))),
+        .Replay(.Recording(.On)) => .Some(.Replay(.Recording(.Off))),
         .LayerPlace(0, _) => .Some(.DynamicValue(1)), .Plugin(.On) => .Some(.Plugin(.Off)),
         _ => .None,
     }
@@ -100,6 +111,10 @@ priv fn vp_sample(op: freemix.api.VmixOp) -> str {
         .Replay(.CaptureLast) => "Value=10", .Replay(.Event(.Number, _)) => "Value=1", .Replay(.Event(.Ids, _)) => "Value=2,1",
         .Replay(.Speed) => "Value=0.5", .Replay(.SpeedChange) => "Value=-0.25", .Replay(.Step) => "Value=5",
         .Replay(.Name(_)) | .Replay(.Append(_)) => "Value=Goal", .Replay(.MainCamera(_)) => "Value=1", .Replay(.Pick(.Scroll)) => "Value=-1",
+        .VolumeFade(.None) => "Input=1&Value=50,1000", .VolumeFade(.Some(_)) => "Value=50,1000", .FullscreenSource(_) => "Value=Preview",
+        .Auto(_, _) => "Input=3", .VirtualInput | .DelayRecord(_) => "Input=1", .LayerSwap(_) => "Input=7&Value=1,2,500",
+        .Replay(.CopyTo(_)) | .Replay(.MoveTo(_)) => "Value=1", .Replay(.Shuttle(_)) => "Value=4", .Replay(.Future) => "Value=5",
+        .Replay(.OwnSpeed(.Value)) => "Value=0.5",
         .KeyPress => "Value=F5", .DynamicInput(_) => "Value=3", .DynamicValue(_) => "Value=1",
         _ => "",
     }
@@ -170,7 +185,7 @@ test "vmix compat: every mapped audio function changes the show or gives its des
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.Audio])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 65
+        assert failures.len() == 0 && tried == 74
     } }
 }
 
@@ -178,7 +193,7 @@ test "vmix compat: every mapped output function changes the show or gives its de
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.Output])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 12
+        assert failures.len() == 0 && tried == 20
     } }
 }
 
@@ -186,7 +201,7 @@ test "vmix compat: every mapped replay and PTZ function changes the show or give
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.Replay, .Ptz])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 91
+        assert failures.len() == 0 && tried == 138
     } }
 }
 
@@ -194,7 +209,7 @@ test "vmix compat: every mapped input, title and list function changes the show 
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.General, .Title, .Input, .PlayList, .Scripting, .DataSources, .Browser, .Preset, .Ndi, .Omt])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 234
+        assert failures.len() == 0 && tried == 246
     } }
 }
 
@@ -233,7 +248,7 @@ test "vmix compat: what an operator, as whom the TCP listener acts, may not do i
             }
         }
         // Titles, lists, layers and the project itself belong to other roles.
-        assert refused.len() == 204
+        assert refused.len() == 222
         for name in ["SetText", "SetCountdown", "SetLayer", "AddInput", "SetOutput2", "MarkIn", "SetLayer1Crop", "SetVolumeChannel1", "OverlayInput1Zoom"] { assert refused.contains(name) }
         for name in ["Cut", "Fade", "PreviewInput", "OverlayInput1In", "Play", "SetVolume", "StartRecording", "ReplayMarkIn", "FadeToBlack",
             "AudioPluginOn", "ReplayPlayAllEventsToOutput", "ReplaySelectLastEvent"] {
@@ -374,6 +389,6 @@ test "vmix compat: a channel level, a plugin and an overlay's place change where
             assert vp_as(editor, "Function=OverlayInput3Zoom", "zoom-${i}", mut presets) is .None
             assert "${freemix.ingress.Authority.snapshot()?.overlays[2].position}".ends_with(want)
         }
-        assert vp_as(vp_caller(3, .Operator), "Function=SaveVideoDelay&Input=1&Duration=60000", "delay", mut presets) == .Some("the live delay holds only 300 frames")
+        assert vp_as(vp_caller(3, .Operator), "Function=SaveVideoDelay&Input=1&Duration=60000", "delay", mut presets) == .Some("the live delay holds only 330 frames")
     } } }
 }

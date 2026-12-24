@@ -3,7 +3,7 @@ namespace freemixd_main
 /// Only this foreground layer can turn a file grant into an ordinary
 /// catalogue command. The wrapped authority has no host path operation.
 priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemix.ingress.Authority
-    needs { DaemonMaintenance, freemix.ingress.Authority, ImportQueue, LutQueue, std.sys.Fs } {
+    needs { DaemonMaintenance, freemix.ingress.Authority, ImportQueue, LutQueue, Admissions, std.sys.Fs } {
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         if cmd.payload is .Inputs { operation } && operation.requests_import() {
@@ -19,7 +19,9 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         now_ms: u64) -> Option<freemix.protocol.CommandResult> {
         if ImportQueue.owner().is_some() || LutQueue.owner().is_some() { return .Some(import_busy(cmd.id)) }
         if cmd.payload is .Grade { .. } { return begin_lut_import(caller, cmd) }
-        let job = match DaemonMaintenance.plan_files(files, caller, cmd, now_ms) {
+        let granted = files.clone()
+        for file in Admissions.files() { if !(granted.any { known => known.path == file.path }) { granted.push(file.clone()) } }
+        let job = match DaemonMaintenance.plan_files(granted.view_of(), caller, cmd, now_ms) {
             .Ok(request) => request,
             .Err(answer) => return .Some(answer),
         }
@@ -56,6 +58,7 @@ priv fn import_busy(id: str) -> freemix.protocol.CommandResult needs { DaemonMai
 priv fn submit_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, fingerprint: str)
     -> freemix.protocol.CommandResult needs { DaemonMaintenance } {
     DaemonMaintenance.commit_files(caller, cmd, fingerprint) catch {
+        freemix.ingress.AuthorityError.OutcomeUnknown { .. } => freemix.control.import_outcome_unknown(cmd.id, DaemonMaintenance.revision()),
         _ => import_refusal(cmd.id, DaemonMaintenance.revision(), .Unavailable,
             "the import could not be confirmed; retry with the same key", true),
     }

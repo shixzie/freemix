@@ -15,6 +15,12 @@ priv struct GuestLaunch {
     desk: bool = false
     /// `IP:PORT` for WebRTC.
     rtc: Option<str> = .None
+    /// Other ways to that socket, see `guest_rtc_reach`.
+    publics: Vec<str> = []
+    stun: Option<str> = .None
+    turn: Option<str> = .None
+    /// `IP:PORT` for guests who call by SIP.
+    sip: Option<str> = .None
 }
 
 priv fn guest_enabled(launch: GuestLaunch) -> bool { !launch.inputs.is_empty() }
@@ -34,11 +40,12 @@ priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { fr
             launch.desk = true
             continue
         }
-        if name != TALK_VOICE_OPTION && name != GUEST_RTC_OPTION {
+        if name != TALK_VOICE_OPTION && name != GUEST_RTC_OPTION && name != GUEST_SIP_OPTION && !guest_nat_option(name) {
             rest.push(raw.clone())
             continue
         }
-        if (name == GUEST_RTC_OPTION && launch.rtc is .Some(_)) || (name == TALK_VOICE_OPTION && guest_enabled(launch)) {
+        if (name == GUEST_RTC_OPTION && launch.rtc is .Some(_)) || (name == TALK_VOICE_OPTION && guest_enabled(launch))
+            || (name == GUEST_SIP_OPTION && launch.sip is .Some(_)) || (name == GUEST_RTC_STUN_OPTION && launch.stun is .Some(_)) || (name == GUEST_RTC_TURN_OPTION && launch.turn is .Some(_)) {
             fail talk_option_error("duplicate option `${name}`")
         }
         let value: str = ""
@@ -53,7 +60,10 @@ priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { fr
                 fail talk_option_error("${GUEST_RTC_OPTION} needs one IP address of this computer and a port, such as 192.168.1.20:5004")
             }
             launch.rtc = .Some(value)
-        } else { launch.inputs = parse_talk_grants(value)? }
+        } else if name == GUEST_SIP_OPTION {
+            if !guest_sip_good(value) { fail talk_option_error("${GUEST_SIP_OPTION} needs one IP address of this computer and a port up to 65000, such as 192.168.1.20:5060") }
+            launch.sip = .Some(value)
+        } else if guest_nat_option(name) { take_guest_nat(mut launch, name, value)? } else { launch.inputs = parse_talk_grants(value)? }
     }
     (rest, launch)
 }
@@ -62,8 +72,12 @@ priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { fr
 /// guests without one could never be let in.
 priv fn check_guest_launch(launch: GuestLaunch, native: bool, tls: bool, admin: bool) fails { freemix.daemon_arguments.ArgError } {
     if launch.desk && !native { fail talk_option_error("${TALK_DESK_OPTION} requires --native-media") }
+    if launch.rtc is .None && (!launch.publics.is_empty() || launch.stun is .Some(_) || launch.turn is .Some(_)) {
+        fail talk_option_error("${GUEST_RTC_PUBLIC_OPTION}, ${GUEST_RTC_STUN_OPTION} and ${GUEST_RTC_TURN_OPTION} require ${GUEST_RTC_OPTION}")
+    }
     if !guest_enabled(launch) {
         if launch.rtc is .Some(_) { fail talk_option_error("${GUEST_RTC_OPTION} requires ${TALK_VOICE_OPTION}") }
+        if launch.sip is .Some(_) { fail talk_option_error("${GUEST_SIP_OPTION} requires ${TALK_VOICE_OPTION}") }
         return
     }
     if !native { fail talk_option_error("${TALK_VOICE_OPTION} requires --native-media") }

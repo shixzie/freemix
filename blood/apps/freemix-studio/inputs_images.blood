@@ -147,6 +147,7 @@ priv fn source_summary(source: freemix.protocol.WireInputSource) -> str {
         .ProgramFeed => "Program, previous frame / Programa, fotograma anterior",
         .PreviewFeed => "Preview, previous frame / Previo, fotograma anterior",
         .Scene { scene } => "scene ${scene.value} / escena ${scene.value}",
+        .Admitted { admission } => "admitted source ${admission} / fuente admitida ${admission}",
     }
 }
 

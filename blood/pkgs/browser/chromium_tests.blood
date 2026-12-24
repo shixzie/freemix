@@ -271,7 +271,8 @@ test "browser linux: a picture is taken only when asked for, at the asked size, 
         // Nobody asked: it is neither decoded nor acknowledged, so Chromium waits.
         assert engine_events().is_empty() && Chrome.look().sizes.is_empty() && !(told().any { r => r.method == "Page.screencastFrameAck" })
         assert !WebkitEngine.snapshot(9, 9) && WebkitEngine.snapshot(2, 1)
-        assert engine_events() == [WebkitEvent.Straight { pixels: [0u8, 1, 2, 3, 4, 5, 6, 7].to_vec() }]
+        // Chromium's colours are already multiplied by alpha; the show takes them straight.
+        assert engine_events() == [WebkitEvent.Straight { pixels: [0u8, 85, 170, 3, 146, 182, 219, 7].to_vec() }]
         WebkitEngine.turn(1)
         assert told().any { r => r.method == "Page.screencastFrameAck" && r.params == "{\"sessionId\":1}" }
         // One of another size, or no base64 at all, is no picture.
@@ -283,6 +284,36 @@ test "browser linux: a picture is taken only when asked for, at the asked size, 
         // A page at rest answers with nothing new, and stays on screen.
         for _ in 0..5 { WebkitEngine.turn(100) }
         assert engine_events() == [WebkitEvent.Picture { pixels: .None }]
+    } }
+}
+
+test "browser linux: pictures refused or lost while a page arrives begin again until one is good" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        let _ = engine_events()
+        WebkitEngine.configure(WebkitSetup { width: 2, height: 1, rate_num: 30, rate_den: 1, zoom: 100, transparent: true, audio: false, interactive: true, connections: false, css: "" })
+        let _ = chrome_shows("https://a.example/", "L1")
+        let begun = told()
+        assert begun.any { r => r.method == "Page.startScreencast" }
+        // Chromium says "Not attached to an active page" just after a page arrived.
+        for r in begun { if r.method == "Page.startScreencast" { chrome_says("{\"id\":${r.id},\"error\":{\"code\":-32000,\"message\":\"Not attached to an active page\"}}") } }
+        WebkitEngine.turn(1)
+        WebkitEngine.turn(20)
+        assert told().any { r => r.method == "Page.startScreencast" }
+        // Accepted, but the only picture still had the old size.
+        assert WebkitEngine.snapshot(2, 1)
+        chrome_says(cast_frame("AAEC", 7))
+        WebkitEngine.turn(1)
+        assert !(told().any { r => r.method == "Page.startScreencast" })
+        WebkitEngine.turn(600)
+        WebkitEngine.turn(1)
+        assert told().any { r => r.method == "Page.startScreencast" }
+        // A good one ends it: a page at rest is left alone.
+        let _ = engine_events()
+        assert WebkitEngine.snapshot(2, 1)
+        chrome_says(cast_frame("AAECAwQFBgc=", 8))
+        for _ in 0..4 { WebkitEngine.turn(600) }
+        assert !(told().any { r => r.method == "Page.startScreencast" })
     } }
 }
 
@@ -388,6 +419,14 @@ test "browser linux: Chromium starts without a port, with its sandbox, and with 
     let .Some(env) = spec.env else { assert false; return }
     assert env.contains("HOME=/show/browser-profiles/input-7") && env.contains("DBUS_SESSION_BUS_ADDRESS=disabled:")
     for row in env { assert !row.starts_with("FREEMIX") }
+    // A socket below a longer folder would keep Chromium from starting.
+    for size in [60u64, 61] {
+        let deep = plan.clone()
+        deep.space = "/"
+        while deep.profile().len() < size { deep.space.push("d") }
+        let temporary = (chromium_start(deep, "/opt/chromium", 1, []).env ?? []).any { row => row.starts_with("TMPDIR=") }
+        assert temporary == (size == 60)
+    }
     let bare = plan.clone()
     bare.sandbox = false
     assert chromium_start(bare, "/opt/chromium", 1, []).args.contains("--no-sandbox")

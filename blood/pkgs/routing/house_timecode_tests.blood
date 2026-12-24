@@ -1,0 +1,30 @@
+namespace freemix.routing
+
+priv fn hw(line: str) -> Option<ClockDeskAction> { try parse_production_clock(line.split(" ")) }
+
+test "timecode words: every option is read, off clears it, and nonsense is refused" {
+    let whole = hw("clock timecode input=5 channel=2 zone=Europe/Madrid rate=30 hold=500 for=starts+recording out=c:right:-12")
+    let .Some(.Timecode { source: .Some(t) }) = whole else { assert false; return }
+    assert t.input is .Some(id) && id.value == 5 && t.channel == 2 && t.zone == "Europe/Madrid" && t.rate == .Some(30u8) && t.hold_ms == 500
+    assert t.starts && !t.clocks && t.recording
+    assert t.output == .Some(freemix.protocol.ClockDeskTimecodeOutput { bus: 3, side: .Right, level_millidb: -12_000 })
+    assert hw("clock timecode off") == .Some(.Timecode { source: .None })
+    assert hw("clock timecode out=a:left") is .Some(.Timecode { .. })
+    for bad in ["clock timecode", "clock timecode input=0", "clock timecode channel=2", "clock timecode input=5 rate=29", "clock timecode input=5 input=6",
+        "clock timecode input=5 hold=10001", "clock timecode input=5 out=h:left", "clock timecode input=5 out=a:left:3", "clock timecode input=5 zone=!",
+        "clock timecode input=5 for=timers", "clock timecode input=5 channel=17"] { assert hw(bad).is_none() }
+}
+
+test "timecode words: the line says where the time comes from and when it is lost" {
+    let status = freemix.protocol.ClockDeskTimecodeStatus {
+        source: freemix.protocol.ClockDeskTimecode { input: .Some(freemix.protocol.WireInputId { value: 5 }), zone: "UTC" }
+        state: .Locked, text: .Some("10:00:00:12"), rate: .Some(25), speed_permille: .Some(1000), offset_ms: .Some(-40),
+    }
+    assert clock_timecode_text(.Some(status.clone())) == "timecode locked from input 5 channel 1 10:00:00:12 at 25 UTC, -40 ms from the machine's clock\n"
+    status.state = .Lost
+    status.alarm = true
+    status.text = .None
+    status.rate = .None
+    assert clock_timecode_text(.Some(status.clone())).contains("timecode lost from input 5") && clock_timecode_text(.Some(status.clone())).contains("ALARM")
+    assert clock_timecode_text(.None) == ""
+}

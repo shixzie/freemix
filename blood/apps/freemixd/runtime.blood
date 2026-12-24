@@ -27,6 +27,9 @@ pub service DaemonMaintenance {
     /// The answer to a LUT import that needs no file.
     fn lut_early(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult>
     fn commit_lut(move done: LutTables) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError }
+    /// What of a client's message a child should read before this process does.
+    fn input_trial(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage) -> Option<freemix.control.InputTrial>
+    fn offer_input_fault(fault: Option<freemix.control.InputFault>)
     fn append_uncertain() -> bool
     fn progress() -> Option<ProgressWork>
     fn script_files(last: bool) -> Option<freemix.control.ScriptDiskWork>
@@ -37,6 +40,13 @@ pub service DaemonMaintenance {
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary
     fn sample_utc(utc_ms: i64)
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
+    /// The picture of the web control room, not yet encoded.
+    fn room_sheet() -> RoomSheet
+    /// Cameras and statistics for it, or the recall of a camera's preset.
+    fn room_desk(caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage
+    /// The intercom channels a page may carry, and the sound of one of them.
+    fn intercom_pages() -> IntercomPageList
+    fn intercom_window(channel: u8, after: u64) -> Option<IntercomWindow>
     /// What a browser page shows now, made small.
     fn page_view(input: u64) -> Option<PageView>
     fn meters() -> AudioStatus
@@ -58,10 +68,10 @@ pub service DaemonMaintenance {
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
-    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.GradePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow, SurfaceReplay,
+    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.GradePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow, SurfaceReplay, TimecodeLine,
     freemix.gateway.TallySource
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue, GradePreviewQueue, LutQueue, DeckQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips, ZoneFiles, StatisticsDesk, TelestratorDesk, SurfaceBook } {
+        TitlePreviewQueue, GradePreviewQueue, LutQueue, DeckQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips, ZoneFiles, StatisticsDesk, TelestratorDesk, SurfaceBook, Admissions, Vetting } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = checked_authority(core, initial)
     let delay_answers: std.sync.Mutex<freemix.control.LiveDelayReceipts> = delay_receipts(initial)
     let page_answers: std.sync.Mutex<freemix.control.BrowserReceipts> = browser_receipts(initial)
@@ -72,6 +82,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
+    }
+
+    fn timecode_line(here: bool, events: [MidiEvent], now_ms: u64) -> Vec<Vec<u8>> {
+        media.with { mut live => timecode_midi_turn(mut live.timecode, here, events, now_ms) }
     }
 
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>> { state.with { core => surface_names(core, inputs) } }
@@ -87,6 +101,14 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn playlist_running() -> bool {
         state.with { core => freemix.api.vmix_show_playlist(freemix.engine.authority_show_view(core.engine)) }
     }
+
+    fn show_facts() -> freemix.server.ShowFacts { state.with { core => vmix_show_facts(core) } }
+
+    fn deck_order(caller: freemix.ingress.CallerContext, order: freemix.server.ReplayDeckOrder) -> Option<freemix.server.ReplayDeckStart> {
+        state.with { core => vmix_deck_order(media, core, caller, order) }
+    }
+
+    fn deck_result(ticket: u64) -> freemix.server.ReplayDeckResult { freemix.live_replay.deck_order_result(ticket) }
 
     fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> {
         state.with { core => surface_replay_view(core, media, events) }
@@ -243,7 +265,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         -> Option<Result<freemix.protocol.AudioRoutesMessage, freemix.protocol.CommandResult>> {
         state.with { core =>
             match freemix.control.editor_audio_routes(core, caller, request) {
-                .Ok(page) => .Some(.Ok(move page)),
+                .Ok(page) => {
+                    media.with { live => tell_headphones(live, mut page) }
+                    .Some(.Ok(move page))
+                },
                 .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
             }
         }
@@ -332,6 +357,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => .Some(answer_surface_desk(core, caller, request, now_ms)) }
     }
 
+    fn admissions(caller: freemix.ingress.CallerContext, request: freemix.protocol.AdmissionRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.AdmissionMessage, freemix.protocol.CommandResult>> {
+        state.with { core => .Some(answer_admission(core, caller, request)) }
+    }
+
     fn relay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.RelayDeskRequest)
         -> Option<Result<freemix.protocol.RelayDeskMessage, freemix.protocol.CommandResult>> {
         let (refusal, server, revision) = state.with { core =>
@@ -398,7 +428,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn command_receipt(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage)
         -> Option<freemix.protocol.CommandResult> {
         if command.payload is .Inputs { operation } && operation.requests_import() &&
-            caller.principal_id != ADMIN_PRINCIPAL_ID { return .None }
+            freemix.protocol.principal_owner(caller.principal_id) != ADMIN_PRINCIPAL_ID { return .None }
         state.with { core =>
             if peer_page(media, core, caller, command, true) is .Some(answer) { return .Some(answer) }
             freemix.control.read_peer_receipt(core, caller, command)
@@ -495,6 +525,12 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         result
     }
 
+    fn input_trial(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage) -> Option<freemix.control.InputTrial> {
+        state.with { core => core.input_trial(caller, message) }
+    }
+
+    fn offer_input_fault(fault: Option<freemix.control.InputFault>) { state.with { mut core => core.offer_input_fault(fault) } }
+
     fn append_uncertain() -> bool { state.with { core => core.append_uncertain() } }
 
     fn progress() -> Option<ProgressWork> {
@@ -523,6 +559,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
         state.with { mut core =>
+            follow_admissions(media, mut core)
             update_inputs(media, mut core)
             let result = freemix.control.tick_control_in_place(mut core, frame, now_ms)
             if (media.with { live => live.ptz_granted }) { ptz_bind_show(core, now_ms) }
@@ -534,6 +571,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             failures += media.with { mut live => follow_decks(mut live, mut core, now_ms) }
             failures += media.with { mut live => follow_luts(mut live, freemix.engine.authority_show_view(core.engine)) }
             let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms)
+            observe_timecode(media, mut core)
             media.with { live => observe_trigger_people(mut core, live) }
             failures += commit_media_steps(mut core, media, delivered.view_of())
             if replay_return(media, mut core) == .Waiting { failures += 1 }
@@ -552,6 +590,12 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn page_view(input: u64) -> Option<PageView> { read_page_view(media, input) }
+    fn room_sheet() -> RoomSheet { state.with { core => read_room(media, core) } }
+    fn room_desk(caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage {
+        state.with { core => room_desk_page(core, caller, recall, now_ms) }
+    }
+    fn intercom_pages() -> IntercomPageList { read_intercom_pages(media) }
+    fn intercom_window(channel: u8, after: u64) -> Option<IntercomWindow> { read_intercom_window(media, channel, after) }
 
     fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
         -> Option<freemix.server.MultiviewAnswer> {
@@ -573,6 +617,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
         state.with { core => replay_message(media, core, .Some(request_id.clone()), reels) }
+    }
+
+    fn page(request_id: str, ask: freemix.server.ReplayAsk) -> Option<freemix.protocol.ServerMessage> {
+        state.with { core => replay_message(media, core, .Some(request_id.clone()), ask is .Reels(_), .Some(ask.clone())) }
     }
 
     fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage> {
@@ -630,6 +678,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         media.with { live =>
             let status = describe_media(live)
             status.direct = MediaDriver.direct_status(live)
+            let checked = Vetting.counts()
+            if checked.tried + checked.refused > 0 { status.checked = .Some(checked) }
             status.publishers = MediaDriver.publisher_status(live)
             if live.replay is .Some(session) { status.replay = .Some(session.diagnostics()) }
             move status
@@ -662,6 +712,8 @@ priv layer StaticTokens(keys: StaticDigests): freemix.api.TokenAuthenticator {
     fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
         if !valid_bearer_token(token) { return .None }
         let digest = freemix.auth.TokenDigest.from_token(token)
+        // An access token of this form would open sessions for agents only.
+        if freemix.protocol.is_agent_key(token) { return agent_caller(keys, digest) }
         let id = 0u64
         let role: freemix.protocol.Role = .Viewer
         if keys.operator.matches(digest) {
@@ -675,6 +727,21 @@ priv layer StaticTokens(keys: StaticDigests): freemix.api.TokenAuthenticator {
         } else { return .None }
         .Some(freemix.ingress.CallerContext { principal_id: id, session_id: id, role })
     }
+}
+
+/// The agent key of each access token opens a session with the same rights,
+/// under a principal that says it is an agent.
+priv fn agent_caller(keys: StaticDigests, digest: freemix.auth.TokenDigest) -> Option<freemix.ingress.CallerContext> {
+    let known: Vec<(freemix.auth.TokenDigest, u64, freemix.protocol.Role)> = [
+        (keys.operator, OPERATOR_PRINCIPAL_ID, .Operator), (keys.viewer, VIEWER_PRINCIPAL_ID, .Viewer)]
+    if keys.admin is .Some(key) { known.push((key, ADMIN_PRINCIPAL_ID, .Admin)) }
+    for row in known {
+        if freemix.auth.TokenDigest.from_token(freemix.protocol.agent_key_from_digest(row.0.to_hex())).matches(digest) {
+            let id = freemix.protocol.agent_principal(row.1)
+            return .Some(freemix.ingress.CallerContext { principal_id: id, session_id: id, role: row.2 })
+        }
+    }
+    .None
 }
 
 /// Only the authenticated control TCP session may negotiate Admin. In

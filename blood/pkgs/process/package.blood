@@ -2,5 +2,8 @@
 /// Every C call goes through std's libc extern services, so this package names no symbols itself.
 Package {
     name: "freemix.process"
+    deps: [
+        Dep { name: "freemix.install" }
+    ]
     ffi: Ffi {}
 }

@@ -1,6 +1,6 @@
 namespace freemix_dsp_host_main
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = freemix.install.RELEASE
 
 pub const HELP: str = "freemix-dsp-host - dedicated FreeMix DSP child process over a binary wire protocol\n\nUsage: freemix-dsp-host [OPTIONS]\n\nOptions:\n  --block-frames <FRAMES>  Audio block size (16..=8192) [default: 256]\n  --channels <CHANNELS>    Audio channel count (1..=64) [default: 2]\n  --deadline-us <MICROS>   Block deadline in microseconds (100..=1000000) [default: 5000]\n  --self-test, --demo      Run a deterministic built-in DSP session and print JSON summary\n  -h, --help               Print help\n  -V, --version            Print version\n\nWire protocol (stdin/stdout): 17-byte little-endian header \"FMDH\", version 1,\nu64 message id, u32 payload length, then payload tag plus little-endian fields.\nSample blocks are interleaved f32 IEEE-754 little-endian values.\nRequests: Configure, SetSlot, SetParam, Process, Bypass, SetSlotBypass,\nSetSlotEnabled, Reset, Recover, Ping, Status, Quit.\n"
 

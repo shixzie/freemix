@@ -1,0 +1,144 @@
+namespace freemix.protocol
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+priv const HZ_JSON: [str; 22] = ["", "0", "-1", "1e999", "-0", "18446744073709551615", "18446744073709551616", "340282366920938463463374607431768211456", "0.1", "null", "true", "{}", "[]",
+    "\"\"", "\\u0000", "\\ud800", "{\"0\":", "[[[[[[[[", "]", "}", "é", "\"a\":1,"]
+
+priv fn hz_wire_samples() -> Vec<str> fails { WireError } {
+    let out: Vec<str> = []
+    for message in sample_messages() { out.push(encode_line(message)?) }
+    for payload in pd_payloads() { out.push("{\"Client\":{\"0\":{\"Command\":{\"0\":{\"request_id\":\"r\",\"payload\":${std.json.encode(payload)}}}}}}\n") }
+    out
+}
+
+test "hostile: 20000 damaged protocol lines decode or are refused, in memory of their own size" {
+    let m = HzMeter { state: 0x5eed_0011 }
+    let samples = hz_wire_samples()?
+    for round in 0..20_000u64 {
+        let line = "${hz_text(mut m, samples[round % samples.len()].trim(), HZ_JSON)}\n"
+        hz_begin(mut m)
+        let back = try decode_line(line)
+        let ok = back.is_ok()
+        if back is .Ok(message) {
+            // What was let in can be written again, or it could not be journalled or passed on.
+            if (try encode_line(message)) is .Err(e) { if !(e is .LineTooLong { .. }) { std.test.fail_msg("decoded, then not encodable: ${line}") } }
+        }
+        // 96 fields of 64 KiB is the most a line could ask for; no line may cost more than 4 MiB.
+        hz_end(mut m, ok, 4 * 1024 * 1024 + 64 * line.len())
+    }
+    hz_done(m, 500, 20_000)
+}
+
+test "hostile: lines of nothing but brackets, quotes or escapes neither recurse nor stall" {
+    let m = HzMeter { state: 1 }
+    for piece in ["[", "{\"a\":", "{\"Client\":", "{\"Client\":{\"0\":", "\"", "\\u0000", "[1,", "9", "-", " ", "{\"Client\":{\"0\":{\"Command\":"] {
+        let line: str = ""
+        while line.len() + piece.len() < MAX_LINE_BYTES - 1 { line.push(piece) }
+        line.push("\n")
+        hz_begin(mut m)
+        assert (try decode_line(line)).is_err()
+        hz_end(mut m, false, 16 * 1024 * 1024)
+    }
+}

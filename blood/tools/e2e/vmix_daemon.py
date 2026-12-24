@@ -9,6 +9,8 @@ from vmix_client import Line, check, show
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 DIST, RUNS = sys.argv[1], int(sys.argv[2])
 CUTS, PLACES, TITLE = 240, 32, 5
+# The unoptimised build of the sandbox cannot record 1080p in real time, with or without vMix clients.
+WIDTH, HEIGHT = 1280, 720
 OPERATOR, VIEWER, ADMIN = (secrets.token_hex(32) for _ in range(3))
 DONE = b"FUNCTION OK Completed\r\n"
 FORBIDDEN = b"FUNCTION ER forbidden: caller role is not authorized for this command\r\n"
@@ -70,12 +72,22 @@ class Daemon:
         self.dir = f"{WORK}/{name}"
         os.makedirs(self.dir + "/rec")
         os.makedirs(self.dir + "/home")
-        self.native, self.log, self.p = native, self.dir + "/log", None
+        self.native, self.log, self.p, self.starts = native, self.dir + "/log", None, 0
         self.http, self.control, self.tcp, self.web, self.status = ports(5)
         vmix.HTTP, vmix.TCP = self.web, self.tcp
+        subprocess.run([BIN + "/freemixd", "serve", self.dir + "/show.freemix", "--port", str(self.http), "--once"], check=True, timeout=30, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, HOME=self.dir + "/home"))
+        path = self.dir + "/show.freemix/project.json"
+        with open(path) as f:
+            show = json.load(f)
+        show["project"]["settings"]["video"]["dims"] = {"width": WIDTH, "height": HEIGHT}
+        with open(path, "w") as f:
+            json.dump(show, f)
 
     def start(self, *more):
-        media = ["--native-media", "--record-program", self.dir + "/rec/show.mp4"] if self.native else ["--sim"]
+        # The daemon never writes over a recording.
+        self.starts += 1
+        media = ["--native-media", "--record-program", f"{self.dir}/rec/show{self.starts}.mp4"] if self.native else ["--sim"]
         env = dict(os.environ, HOME=self.dir + "/home", FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER, FREEMIX_ADMIN_TOKEN=ADMIN)
         at = lambda port: f"127.0.0.1:{port}"
         self.said = os.path.getsize(self.log) if os.path.exists(self.log) else 0
@@ -133,9 +145,14 @@ class Daemon:
 
     def add_title(self):
         now = self.agent("show.get", {})
-        self.agent("designs.create", {"title": str(TITLE), "name": "Lower third", "preset": "lower_third", "width": 1920, "height": 1080, "project": now["project"],
+        self.agent("designs.create", {"title": str(TITLE), "name": "Lower third", "preset": "lower_third", "width": WIDTH, "height": HEIGHT, "project": now["project"],
                                       "log": now["log"], "revision": now["revision"], "retryKey": "vmix-title"}, "--project", now["project"], "--grant", "edit")
         until("the title in the document", lambda: vmix.state(OPERATOR).find(f"inputs/input[@number='{TITLE}']/text") is not None)
+
+    def recorders(self):
+        ask = urllib.request.Request(f"http://127.0.0.1:{self.http}/api/media/status", headers={"Authorization": "Bearer " + OPERATOR})
+        with urllib.request.urlopen(ask, timeout=5) as reply:
+            return json.load(reply)["destinations"]
 
     def journal(self):
         with open(self.dir + "/show.freemix/journal/journal.log", errors="replace") as f:
@@ -160,7 +177,9 @@ def companion_done(p, log, seconds):
     except subprocess.TimeoutExpired:
         code = "none"
     text = heard(log)
-    check(code == 0, "the Companion module", code, text[-1500:])
+    if code != 0:
+        print(text[:200] + " ... " + text[-3500:], flush=True)
+    check(code == 0, "the Companion module", code)
     for line in text.splitlines():
         if re.match("PASS|LATENCY", line):
             print(line, flush=True)
@@ -227,7 +246,7 @@ def recorded(daemon):
     for line in lines:
         line.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 12000\r\n")
     first, last = vmix.follow(lines[0], lines, CUTS, b"TALLY OK 12000\r\n", b"TALLY OK 21000\r\n")
-    check(vmix.state(OPERATOR).findtext("recording") == "True", "still recording")
+    check(vmix.state(OPERATOR).findtext("recording") == "True", "still recording", daemon.recorders(), daemon.text()[-500:])
     lines[0].ask("FUNCTION StopRecording", DONE)
     seconds = time.monotonic() - begun
 
@@ -240,7 +259,7 @@ def recorded(daemon):
     for line in lines:
         line.sock.close()
     passed(f"subscribers: {CUTS} cuts by one of {PLACES} subscribers, each got every change once, client 33 was turned away")
-    passed(f"recording: started and stopped over vMix TCP around all cuts, {movie['nb_read_packets']} frames in {float(movie['duration']):.1f} s of native H.264")
+    passed(f"recording: started and stopped over vMix TCP around all cuts, {movie['nb_read_packets']} frames in {float(movie['duration']):.1f} s of {WIDTH}x{HEIGHT} H.264 from --native-media")
     print(f"LATENCY cut to tally while recording, the client that cuts: {show(first)}; until all {PLACES} had it: {show(last)}", flush=True)
 
 
@@ -277,7 +296,8 @@ class Follower(threading.Thread):
 
 
 def restarted(daemon):
-    """29 followers and the three connections of Companion are all there may be."""
+    """27 followers and Companion, which has three connections but dials five when
+    it returns. Turned away then, it loses an answer and never polls again."""
     line = Line()
     line.ask("FUNCTION PreviewInput Input=3", DONE)
     line.ask("FUNCTION Cut", DONE)
@@ -287,7 +307,7 @@ def restarted(daemon):
     time.sleep(0.1)
     app, log = companion(daemon.tcp, "follow", "3", "4")
     until("Companion before the restart", lambda: "READY" in heard(log))
-    crowd = [Follower(b"TALLY OK 00120\r\n") for _ in range(PLACES - 3)]
+    crowd = [Follower(b"TALLY OK 00120\r\n") for _ in range(PLACES - 5)]
     for one in crowd:
         one.start()
     revision = re.compile(r"graceful shutdown complete at revision (\d+)")
@@ -300,8 +320,8 @@ def restarted(daemon):
     states = collections.Counter((one.tally, one.why) for one in crowd)
     check(states == {(b"TALLY OK 00120\r\n", ""): len(crowd)}, "every client is back with the saved state", states)
     companion_done(app, log, 60)
-    # Its cut to input 1 reaches the new subscriptions as well.
-    after = collections.Counter(one.line.until(b"TALLY OK 10200\r\n")[-1] for one in crowd)
+    # Its direct cut to input 1, which leaves Preview alone, reaches the new subscriptions as well.
+    after = collections.Counter(one.line.until(b"TALLY OK 10020\r\n")[-1] for one in crowd)
     root = vmix.state(OPERATOR)
     check(sum(after.values()) == len(crowd) and root.findtext("active") == "1", "Companion's cut after the restart", root.findtext("active"))
     for one in crowd:
@@ -311,6 +331,9 @@ def restarted(daemon):
 
 
 def granted(daemon):
+    # The journal hashes what a client calls its commands, but not who it was: the vMix adapter, for the principal of this grant.
+    edits = lambda: set(re.findall(r"automation:vmix-8-[0-9a-f]{64}", daemon.journal()))
+    check(not edits(), "no edit as graphics before the grant", edits())
     line = Line()
     check(daemon.health()["vmix_tcp_role"] == "operator+graphics", "the role in the status", daemon.health())
     check("trusts all local processes as operator+graphics (--vmix-tcp-role)" in daemon.text(), "the role on stderr", daemon.text()[-800:])
@@ -324,11 +347,10 @@ def granted(daemon):
     line.ask("FUNCTION SetInputName Input=2&Value=Wide", DONE)
     for token in (VIEWER, OPERATOR):
         check(vmix.call("SetText", token, Input=str(TITLE), Value="x")[0] == 500, "SetText over HTTP")
-    keys = set(re.findall(r"vmix-graphics-\d+-\d+-\d+", daemon.journal()))
-    check(len(keys) == 2, "the journal names the role", keys)
+    check(len(edits()) == 2, "the journal tells the edits as graphics apart", edits())
     line.sock.close()
     passed("granted role: over one TCP connection SetText, SetInputName and Cut work, HTTP tokens keep their roles, status and stderr name the grant, "
-           "the journal has both edits as graphics")
+           "the journal has both edits under the principal of the graphics role")
 
 
 def sweep(number):
@@ -339,19 +361,24 @@ def sweep(number):
         daemon.start("--vmix-tcp-role", role)
         line = Line()
         refused[role] = []
-        for name in vmix.NAMES:
-            # Taking the input away would leave nothing to ask about.
-            if name == "RemoveInput":
-                continue
+        # Taking the input away leaves nothing to ask about, so that comes last.
+        for name in sorted(vmix.NAMES, key=lambda one: one == "RemoveInput"):
             line.say(f"FUNCTION {name} Input=1&Value=1")
             got = line.line()
             check(got.startswith((b"FUNCTION OK ", b"FUNCTION ER ")) and b"unknown function" not in got, name, got)
             if b"forbidden" in got or b"permission_denied" in got:
                 refused[role].append(name)
+        there = lambda: len(vmix.state(OPERATOR).findall("inputs/input[@number='1']"))
+        # After every other function the input may be in a scene, an alias, a shortcut or a grade: the show then refuses, and not the role.
+        if "graphics" in role:
+            kept = got.startswith(b"FUNCTION ER conflict")
+            check((got == DONE or kept) and there() == (1 if kept else 0), "RemoveInput for " + role, got, there())
+        else:
+            check(got == FORBIDDEN and there() == 1, "RemoveInput for " + role, got, there())
         line.sock.close()
         daemon.stop()
     check(len(refused["operator"]) > 50 and not refused["operator+graphics"], "roles", len(refused["operator"]), refused["operator+graphics"])
-    passed(f"functions: of {len(vmix.NAMES) - 1} over TCP the role refuses {len(refused['operator'])} to operator and none to operator+graphics")
+    passed(f"functions: of all {len(vmix.NAMES)} over TCP the role refuses {len(refused['operator'])} to operator and none to operator+graphics")
 
 
 def misused():

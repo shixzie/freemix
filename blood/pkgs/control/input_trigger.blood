@@ -129,7 +129,10 @@ priv fn commit_input_triggers(mut core: ControlCore, mut tick: freemix.engine.Fr
     triggers.ingest(core.input_watch.drain(), core.now_frame)
     run_input_triggers(mut core, mut triggers, mut tick, { mut c, cmd =>
         let now = c.now_ms
-        let answer = try control_submit_at(mut c, input_trigger_caller(), cmd, now)
+        let caller = input_trigger_caller()
+        // The key names the rule, and only a rule's caller has such a key.
+        if freemix.protocol.journal_actor(cmd.idempotency_key) is .Some(.Automation(rule)) { caller.via = .Some(rule) }
+        let answer = try control_submit_at(mut c, caller, cmd, now)
         InputTriggerReply { result: answer, signals: c.input_watch.drain() }
     })
     core.input_triggers = move triggers
@@ -240,7 +243,7 @@ priv fn InputTriggers.next_due(triggers: InputTriggers, frame: u64) -> Option<u6
 priv fn input_trigger_command(item: InputTriggerPending, frame: u64, revision: u64) -> freemix.protocol.CommandMessage {
     // An accepted command moves the revision, so a key from before a restart
     // cannot come back. A refused one needs a new key for its next attempt.
-    let key = "input-trigger-${revision}-${frame}-${item.rule}-${item.seq}"
+    let key = automation_key(.Trigger(item.rule), "${INPUT_TRIGGER_PRINCIPAL}-${revision}-${frame}-${item.seq}")
     freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: key.clone(), idempotency_key: key,
         expected_revision: .Some(revision), deadline_ms: .None,

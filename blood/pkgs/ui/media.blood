@@ -256,11 +256,10 @@ pub fn reel_new_from_event(
     reels: Vec<freemix.protocol.ReelStatus>,
     event: ReplayEventBrief,
 ) -> Option<(freemix.protocol.ReelStatus, freemix.protocol.ReelOperation)> {
-    if reels.len() >= freemix.protocol.MAX_REELS {
-        return Option.None
-    }
-    let max = freemix.protocol.MAX_REELS
-    let id: u64 = 1
+    // A status may list some of many reels, those with the highest IDs.
+    let max: u64 = reels.len() + 1
+    for reel in reels { max = std.num.max<u64>(max, reel.id.saturating_add(1)) }
+    let id: u64 = if reels.len() >= freemix.protocol.MAX_REELS { max } else { 1 }
     let free = false
     while id <= max && !free {
         let taken = false

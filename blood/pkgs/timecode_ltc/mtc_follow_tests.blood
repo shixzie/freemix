@@ -1,0 +1,118 @@
+namespace freemix.timecode_ltc
+
+/// A sender: message `q` of a run that begins at frame `first`, and when it is due.
+priv fn mf_piece(first: u64, count: u64, drop: bool, q: u64) -> u8 {
+    let day = 4 * ltc_day(count, drop)
+    let at = (4 * first + q) % day
+    mtc_quarter(ltc_label(at / 8 * 2, count, drop), count, at % 8)[1]
+}
+
+/// Uneven delays of 0 to 7 ms, the same in every run.
+priv fn mf_late(q: u64) -> f64 { (q * 7919 % 8).to_f64() }
+
+test "mtc: the time is exact at every rate through uneven delays, over midnight" {
+    for (count, drop) in [(24u64, false), (25u64, false), (30u64, true), (30u64, false)] {
+        let f = MtcFollower.new(2_000)
+        let first = ltc_day(count, drop) - 40
+        let ms = 250.0 / (if drop { 30.0 / 1.001 } else { count.to_f64() })
+        for q in 0..600u64 {
+            let at = 1_000.0 + ms * q.to_f64()
+            f.quarter(mf_piece(first, count, drop, q), at + mf_late(q))
+            if q < 80 { continue }
+            let p = f.place(at) ?? fail std.NotFound {}
+            let day = ltc_day(count, drop).to_f64()
+            let off = ltc_apart(p.number.to_f64() + p.part, mtc_wrap(first.to_f64() + q.to_f64() / 4.0, day), day)
+            // Less than a tenth of a frame, though every message was late.
+            assert std.f64.abs(off) < 0.1 && p.count == count && p.speed_permille == 1000
+            assert f.state(at) == .Locked && p.timecode.drop_frame == drop
+        }
+        assert f.jumps == 0
+    }
+}
+
+test "mtc: missing and wrong messages move nothing, a stop holds and is lost, and a jump is followed" {
+    let f = MtcFollower.new(500)
+    for q in 0..400u64 {
+        let at = 10.0 * q.to_f64()
+        // One missing, one with a flipped bit, and once a whole frame of them.
+        let value = mf_piece(90_000, 25, false, q)
+        if q == 101 || (q >= 200 && q < 204) { continue }
+        if q == 150 { value = value ^ 1 }
+        f.quarter(value, at)
+        if q > 40 {
+            let p = f.place(at) ?? fail std.NotFound {}
+            assert std.f64.abs(p.number.to_f64() + p.part - 90_000.0 - q.to_f64() / 4.0) < 0.05 && f.jumps == 0
+        }
+    }
+    // Stopped after frame 90 099 and three quarters.
+    assert f.state(4_050.0) == .Locked && f.state(4_400.0) == .Holding && f.state(4_600.0) == .Lost && f.place(4_600.0).is_none()
+    assert f.place(4_400.0) is .Some(p) && std.f64.abs(p.number.to_f64() + p.part - 90_110.0) < 0.05
+    // Wound to another place, which a full-frame message says: one whole label is enough.
+    f.full([(1u8 << 5) | 2, 0, 0, 0], 5_000.0)
+    assert f.state(5_000.0) == .Lost
+    for q in 0..8u64 { f.quarter(mf_piece(180_000, 25, false, q), 5_100.0 + 10.0 * q.to_f64()) }
+    assert f.place(5_180.0) is .Some(p) && std.f64.abs(p.number.to_f64() + p.part - 180_002.0) < 0.05
+    // A jump that nobody announced takes a second label.
+    for q in 0..24u64 { f.quarter(mf_piece(30_000, 25, false, q), 5_180.0 + 10.0 * q.to_f64()) }
+    assert f.place(5_420.0) is .Some(p) && std.f64.abs(p.number.to_f64() + p.part - 30_006.0) < 0.05 && f.jumps >= 1
+}
+
+test "mtc: it follows a tape at another speed and one that runs backwards" {
+    let f = MtcFollower.new(1_000)
+    for q in 0..400u64 { f.quarter(mf_piece(90_000, 25, false, q), 12.5 * q.to_f64()) }
+    assert f.place(12.5 * 400.0) is .Some(p) && std.f64.abs(p.number.to_f64() + p.part - 90_100.0) < 0.1 && p.speed_permille == 800
+    let back = MtcFollower.new(1_000)
+    for q in 0..200u64 { back.quarter(mf_piece(90_000, 25, false, 799 - q), 10.0 * q.to_f64()) }
+    assert back.place(2_000.0) is .Some(p) && std.f64.abs(p.number.to_f64() + p.part - 90_149.75) < 0.3 && p.speed_permille == -1000
+}
+
+test "hostile: any bytes leave a finite time and little memory" {
+    let seed: u64 = 99
+    let f = MtcFollower.new(10_000)
+    for i in 0..20_000u64 {
+        seed = (seed * 6_364_136_223 + 1_442_695) % 1_000_000_007
+        let b = (seed % 256).to_u8()
+        let at = i.to_f64() * (seed % 5).to_f64() / 2.0
+        if seed % 17 == 0 { f.full([b, (seed / 3 % 256).to_u8(), (seed / 7 % 256).to_u8(), (seed / 11 % 256).to_u8()], at) } else { f.quarter(b, at) }
+        if f.place(at) is .Some(p) { assert p.part >= 0.0 && p.part < 1.001 && p.number < 2_592_000 }
+        assert f.points.len() <= MTC_POINTS + 1
+    }
+}
+
+test "mtc: what we send reads back as the time, and a jump is announced by a full-frame message" {
+    for (count, drop) in [(24u64, false), (25u64, false), (30u64, true), (30u64, false)] {
+        let sender = MtcSender.new()
+        let decoder = MtcDecoder.new()
+        let first = ltc_day(count, drop) - 100
+        let fps = if drop { 30.0 / 1.001 } else { count.to_f64() }
+        let rows: Vec<MtcRead> = []
+        let pieces: u64 = 0
+        // Asked every 5 ms, as the reactor does.
+        for i in 0..2_000u64 {
+            let value = first.to_f64() + i.to_f64() * 0.005 * fps
+            let day = ltc_day(count, drop).to_f64()
+            for m in sender.due(if value >= day { value - day } else { value }, count, drop, 5 * i) {
+                if m[0] == 0xF1 { pieces += 1 }
+                let before = rows.len()
+                decoder.push(m.view_of(), mut rows)
+                if rows.len() > before && !rows[before].full {
+                    let number = ltc_number(rows[before].timecode, count) ?? fail std.NotFound {}
+                    let off = ltc_apart(number.to_f64() + 1.75, if value >= day { value - day } else { value }, day)
+                    assert off <= 0.001 && off > -0.3 && rows[before].count == count && rows[before].timecode.drop_frame == drop
+                }
+            }
+        }
+        assert rows[0].full && rows.len().to_f64() > 10.0 * fps / 2.0 - 3.0 && pieces.to_f64() > 40.0 * fps - 10.0
+        for r in rows[1..] { assert !r.full }
+        let jump = sender.due(5_000.0, count, drop, 20_000)
+        assert jump.len() == 1 && jump[0].len() == 10 && jump[0][0] == 0xF0
+    }
+}
+
+test "mtc: the bytes of the MIDI specification's own tables" {
+    // MMA RP-004/008: 01:37:52:16 at 30 drop-frame, `hh` is 0rrhhhhh with rate 2.
+    let t = freemix.types.Timecode { hours: 1, minutes: 37, seconds: 52, frames: 16, drop_frame: true }
+    let want = [0x00u8, 0x11, 0x24, 0x33, 0x45, 0x52, 0x61, 0x74]
+    for i in 0..8u64 { assert mtc_quarter(t, 30, i) == [0xF1u8, want[i]] }
+    assert mtc_full(t, 30) == [0xF0u8, 0x7F, 0x7F, 1, 1, 0x41, 37, 52, 16, 0xF7]
+}

@@ -1,0 +1,193 @@
+namespace freemix.control
+
+priv const ADM_CAMERA: str = "private-camera-serial"
+priv const ADM_URL: str = "srt://203.0.113.9:9000"
+
+priv fn adm_sources() -> Vec<AdmittedSource> {
+    let capture = freemix.model.CaptureConfig { width: 1280, height: 720, frame_rate: freemix.types.FrameRate { num: 50, den: 1 } }
+    [
+        AdmittedSource { id: 7, kind: .Device { stable_key: ADM_CAMERA, capture } },
+        AdmittedSource { id: 9, kind: .NetworkStream { config: freemix.model.NetworkStreamConfig { url: ADM_URL, credential: .Some("van") } } },
+        AdmittedSource { id: 11, kind: .ScreenCapture { config: freemix.model.ScreenCaptureConfig { screen: 1, fps: 30 } } },
+    ].to_vec()
+}
+
+priv fn adm_create(tag: str, input: u64, admission: u64) -> freemix.protocol.CommandMessage {
+    input_cmd(tag, .Create { input: pc_id(input), name: tag.clone(), source: .Admitted { admission } })
+}
+
+test "admission: only a listed source opens, by its number, and the recorded command and event name no address" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "admitted.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        assert core.bind_native_inputs([], [])
+        let editor = pc_caller(.Graphics)
+        // Nothing is admitted yet.
+        assert refusal_of(control_submit_at(mut core, editor, adm_create("Early", 5, 7), 1)?) == "unavailable"
+        core.admit_sources(adm_sources())
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), adm_create("No", 5, 7), 2)?) == "forbidden"
+        }
+        assert refusal_of(control_submit_at(mut core, editor, adm_create("Other", 5, 8), 3)?) == "unavailable"
+        assert core.revision() == 0
+        let camera = adm_create("Camera", 5, 7)
+        let receipt = control_submit_at(mut core, editor, camera, 4)?
+        assert pc_accepted_revision(receipt) == 1
+        // The saved source is the admitted one with its whole format.
+        assert core.project_template.inputs[4].kind is .Device { stable_key, capture } && stable_key == ADM_CAMERA && capture.width == 1280 && capture.frame_rate.num == 50
+        assert pc_accepted_revision(control_submit_at(mut core, editor, adm_create("Van", 6, 9), 5)?) == 2
+        assert pc_accepted_revision(control_submit_at(mut core, editor, adm_create("Desk", 7, 11), 6)?) == 3
+        // The same source typed by hand is admitted too, and any other is not.
+        let typed = input_cmd("typed", .Create { input: pc_id(8), name: "Typed", source: .Network { endpoint: "srt://203.0.113.10:9000" } })
+        assert control_submit_at(mut core, editor, typed, 7)? is .Rejected { .. }
+        assert core.inputs_using(adm_sources()[1].kind) == [6]
+        // A retry is answered as before, even after the admission is gone.
+        core.admit_sources([])
+        assert control_submit_at(mut core, editor, camera, 8)? == receipt
+        for mutation in freemix.persistence.scan_journal(root)?.records {
+            assert !mutation.payload.contains(ADM_CAMERA) && !mutation.payload.contains("203.0.113")
+        }
+        for i in 0..3 {
+            let wire = freemix.protocol.encode_server_line(.DurableEventBatch(core.events_page(i, 1).batches[0].clone()))?
+            assert !wire.contains(ADM_CAMERA) && !wire.contains("203.0.113")
+        }
+        // A restart brings the inputs back; whether they open is the station's list.
+        let restored = recover_control_core(cfg, root)?
+        assert restored.snapshot().inputs == core.snapshot().inputs && restored.project_template.inputs[5].kind == adm_sources()[1].kind
+        assert restored.bind_native_inputs([], [])
+        let rename = input_cmd("rename", .Rename { input: pc_id(6), name: "Van 2" })
+        assert pc_accepted_revision(control_submit_at(mut restored, editor, rename, 9)?) == 4
+    }
+}
+
+test "admission: a revoked source stays on the show, blocks no other edit and cannot be opened again" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        assert core.bind_native_inputs([], [])
+        core.admit_sources(adm_sources())
+        let editor = pc_caller(.Admin)
+        assert pc_accepted_revision(control_submit_at(mut core, editor, adm_create("Van", 5, 9), 1)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, editor, input_cmd("shut", .Close { input: pc_id(5), closed: true }), 2)?) == 2
+        assert pc_accepted_revision(control_submit_at(mut core, editor, input_cmd("open", .Close { input: pc_id(5), closed: false }), 3)?) == 3
+        core.admit_sources([])
+        // Other inputs, and this one's name, are still edited.
+        assert pc_accepted_revision(control_submit_at(mut core, editor, input_cmd("n1", .Rename { input: pc_id(3), name: "Other" }), 4)?) == 4
+        assert pc_accepted_revision(control_submit_at(mut core, editor, input_cmd("n2", .Rename { input: pc_id(5), name: "Gone" }), 5)?) == 5
+        assert control_submit_at(mut core, editor, input_cmd("copy", .Duplicate { source: pc_id(5), input: pc_id(6), name: .None }), 6)? is .Rejected { .. }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, input_cmd("shut2", .Close { input: pc_id(5), closed: true }), 7)?) == 6
+        assert control_submit_at(mut core, editor, input_cmd("open2", .Close { input: pc_id(5), closed: false }), 8)? is .Rejected { .. }
+        // Admitted again, it opens again.
+        core.admit_sources(adm_sources())
+        assert pc_accepted_revision(control_submit_at(mut core, editor, input_cmd("open3", .Close { input: pc_id(5), closed: false }), 9)?) == 7
+    }
+}
+
+test "admission: reading is for the desk, a change for an Admin, and a malformed request goes no further" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let list = freemix.protocol.AdmissionRequest { request_id: "a", action: .List { from: 0 } }
+        let admit = freemix.protocol.AdmissionRequest { request_id: "b", action: .Admit { version: "v", name: "Van", source: .Omt { address: "203.0.113.4:6400" } } }
+        for role in [freemix.protocol.Role.Operator, .Graphics, .Admin] { assert authorize_admission(core, pc_caller(role), list).is_none() }
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] { assert authorize_admission(core, pc_caller(role), list).is_some() }
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay, .Graphics] { assert authorize_admission(core, pc_caller(role), admit).is_some() }
+        assert authorize_admission(core, pc_caller(.Admin), admit).is_none()
+        let web = freemix.ingress.CallerContext { web: true, ..pc_caller(.Admin) }
+        assert authorize_admission(core, web, admit).is_some()
+        admit.action = .Admit { version: "v", name: "Van", source: .Network { endpoint: "srt://u:secret@203.0.113.4:9000", login: "", listener: false, retries: 1 } }
+        assert authorize_admission(core, pc_caller(.Admin), admit) is .Some(why) && !std.text.show(why).contains("secret")
+    }
+}
+
+priv fn batch_row(input: u64, name: str, source: freemix.protocol.WireInputSource) -> freemix.protocol.WireBatchInput {
+    freemix.protocol.WireBatchInput { input: pc_id(input), name: name.clone(), source: source.clone() }
+}
+
+test "batch import: ten sources of three kinds are one edit, one undo, and none if one row is wrong" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "batch.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        assert core.bind_native_inputs([], [])
+        core.admit_sources(adm_sources())
+        let editor = pc_caller(.Graphics)
+        let group = input_cmd("group", .Categories { categories: [freemix.protocol.InputCategoryStatus { id: 4, name: "Remotes" }] })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, group, 1)?) == 1
+        let rows: Vec<freemix.protocol.WireBatchInput> = []
+        for i in 5..=11 { rows.push(batch_row(i, "Clip ${i}", .Media { uri: "asset://clips/c${i}.mov" })) }
+        rows.push(freemix.protocol.WireBatchInput { category: .Some(4), color: .Some(.Teal), ..batch_row(12, "Van", .Admitted { admission: 9 }) })
+        rows.push(batch_row(13, "Camera", .Admitted { admission: 7 }))
+        rows.push(batch_row(14, "Slate", .Generator { video: .Bars, tone_hz: .None }))
+        let before = core.snapshot().inputs
+        // An unknown admission, category or a taken name refuses every row.
+        let wrong = rows.clone(); wrong[8].source = .Admitted { admission: 8 }
+        assert control_submit_at(mut core, editor, input_cmd("w1", .Batch { items: wrong }), 2)? is .Rejected { .. }
+        wrong = rows.clone(); wrong[9].category = .Some(99)
+        assert control_submit_at(mut core, editor, input_cmd("w2", .Batch { items: wrong }), 3)? is .Rejected { message, .. } && message.contains("row 10")
+        wrong = rows.clone(); wrong[3].name = before[0].name.clone()
+        assert control_submit_at(mut core, editor, input_cmd("w3", .Batch { items: wrong }), 4)? is .Rejected { message, .. } && message.contains("row 4")
+        wrong = rows.clone(); wrong[2].source = .Network { endpoint: "srt://203.0.113.77:1" }
+        assert control_submit_at(mut core, editor, input_cmd("w4", .Batch { items: wrong }), 5)? is .Rejected { .. }
+        assert core.revision() == 1 && core.snapshot().inputs == before
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), input_cmd("op", .Batch { items: rows.clone() }), 6)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, editor, input_cmd("all", .Batch { items: rows }), 7)?) == 2
+        let after = core.snapshot().inputs
+        assert after.len() == before.len() + 10 && after[11].lifecycle.category == "Remotes" && after[11].lifecycle.color_label == "teal"
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        assert pc_accepted_revision(control_submit_at(mut core, editor, pc_cmd("u", "u", .Undo { expected_edit: 2 }), 8)?) == 3
+        replica.apply_durable_batch(core.events_page(2, 1).batches[0].clone())?
+        assert core.snapshot().inputs == before && replica.snapshot is .Some(view) && view.inputs == before
+        assert pc_accepted_revision(control_submit_at(mut core, editor, pc_cmd("r", "r", .Redo { expected_edit: 2 }), 9)?) == 4
+        assert core.snapshot().inputs == after
+        assert recover_control_core(cfg, root)?.snapshot().inputs == after
+    }
+}
+
+test "input lifecycle: add, copy, order, group, colour, rename, pause, close and replace an admitted source" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        assert core.bind_native_inputs([], [])
+        core.admit_sources(adm_sources())
+        let editor = pc_caller(.Graphics)
+        let id = pc_id(5)
+        let start = core.snapshot().inputs
+        let ops: Vec<freemix.protocol.InputCommand> = [
+            .Create { input: id, name: "Van", source: .Admitted { admission: 9 } },
+            .Duplicate { source: id, input: pc_id(6), name: .Some("Van B") },
+            .Reorder { inputs: [id, pc_id(1), pc_id(2), pc_id(3), pc_id(4), pc_id(6)] },
+            .Categories { categories: [freemix.protocol.InputCategoryStatus { id: 2, name: "Remotes" }] },
+            .Category { input: id, category: .Some(2) },
+            .Color { input: id, color: .Some(.Orange) },
+            .Rename { input: id, name: "Truck" },
+            .Pause { input: id, paused: true },
+            .Pause { input: id, paused: false },
+            .Close { input: id, closed: true },
+            .Close { input: id, closed: false },
+            .Replace { input: id, source: .Admitted { admission: 7 } },
+            .Remove { inputs: [pc_id(6)] },
+        ]
+        for i in 0..ops.len() {
+            let cmd = input_cmd("op${i}", ops[i])
+            // Every one is held to the revision it was made for.
+            cmd.expected_revision = .Some(i + 1)
+            assert control_submit_at(mut core, editor, cmd, 1)? is .Rejected { .. }
+            cmd = input_cmd("go${i}", ops[i])
+            cmd.expected_revision = .Some(i)
+            assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), cmd, 1)?) == "forbidden"
+            assert pc_accepted_revision(control_submit_at(mut core, editor, cmd, 2)?) == i + 1
+        }
+        let rows = core.snapshot().inputs
+        assert rows.len() == 5 && rows[0].input == id && rows[0].name == "Truck" && rows[0].lifecycle.category == "Remotes"
+        assert core.project_template.input(freemix.types.InputId { value: 5 }) is .Some(row) && row.kind == adm_sources()[0].kind
+        // Back to where it began. Removing an input also ends the steps that named it.
+        let undone = 0u64
+        while core.snapshot().edit_history.next_undo is .Some(edit) {
+            if !(control_submit_at(mut core, editor, pc_cmd("u${undone}", "u${undone}", .Undo { expected_edit: edit }), 3)? is .Accepted { .. }) { break }
+            undone += 1
+        }
+        assert core.snapshot().edit_history.next_undo.is_none() && start.all { was => core.snapshot().inputs.any { now => now == was } }
+    }
+}

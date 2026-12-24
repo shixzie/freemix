@@ -4,7 +4,7 @@ Package {
     entry: "freemixd_main.main"
     ffi: Ffi {
         symbols: [
-            "alarm",
+            "alarm", "setrlimit",
             "MIDIClientCreate", "MIDIClientDispose", "MIDIInputPortCreate", "MIDIOutputPortCreate",
             "MIDIPortConnectSource", "MIDIPortDisconnectSource", "MIDIGetNumberOfSources", "MIDIGetSource",
             "MIDIGetNumberOfDestinations", "MIDIGetDestination", "MIDIEndpointGetEntity", "MIDIEntityGetDevice",
@@ -16,6 +16,7 @@ Package {
         macos: Link { frameworks: ["CoreMIDI", "CoreFoundation"] }
     }
     deps: [
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.clock" }
         Dep { name: "freemix.catalog" }
@@ -62,6 +63,7 @@ Package {
         Dep { name: "freemix.daemon_statistics", allow_ffi: true }
         Dep { name: "freemix.observability" }
         Dep { name: "freemix.record" }
+        Dep { name: "freemix.timecode_ltc" }
         Dep { name: "freemix.ptz" }
         Dep { name: "freemix.guest" }
         Dep { name: "freemix.guest_media", allow_ffi: true }

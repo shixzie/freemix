@@ -228,3 +228,51 @@ test "disarming the cameras preserves recorded angles, repeated cue pictures and
         }
     }
 }
+
+/// The refusal as a client reads it off the wire: its word and its sentence.
+priv fn heard_refusal(result: freemix.protocol.CommandResult) -> (str, str) fails { freemix.protocol.WireError, std.json.Bad, std.NotFound } {
+    let line = freemix.server.encode_command_result_line(result)?
+    let body = std.json.Value.parse(line)?.get("result")?.encode()
+    let .Rejected { code, message, fields, .. } = std.json.decode<freemix.protocol.CommandResult>(body)? else { return ("", "") }
+    if code != "conflict" || fields.len() != 1 || fields[0].message != message || fields[0].field != "replay" { return ("", "") }
+    (fields[0].code.clone(), message.clone())
+}
+
+test "agent replay: a refused capture says why on the wire, on a retry and after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "/refusals.freemix"
+        let config = session_config("/desk")
+        let cfg = freemix.control.ControlConfig.demo().with_bundle(root)
+        let core = freemix.control.ControlCore.from_project(cfg, session_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let session = ReplaySession.attach(mut core, config)?
+            let caller = session_caller(.Admin)
+            let operations: Vec<(freemix.protocol.CommandPayload, str, str)> = [
+                (.Replay { operation: .CaptureLast { seconds: 5 } }, "nothing_recorded", "nothing is recorded yet"),
+                (.Replay { operation: .CaptureMarks { name: .None } }, "marks_missing", "mark in and out first"),
+                (.Reel { operation: .Undo }, "nothing_to_undo", "there is no change to undo"),
+                (.Replay { operation: .Cue { input: wid(11), event: 5, angle: .None } }, "unknown_event", "there is no event 5"),
+                (.Reel { operation: .Export { job: 1, reel: 9, destination: "/exports/best.mp4" } }, "unknown_reel", "there is no reel 9"),
+            ]
+            let n = 0u64
+            for (payload, word, text) in operations {
+                let cmd = session_command("no${n}", payload)
+                n += 1
+                assert session.execute(mut core, caller, cmd, 1) is .Pending
+                consume_queue(mut w)
+                let got = session.completed(mut core, 2)
+                assert got.len() == 1
+                let heard = heard_refusal(got[0].result)?
+                std.r#test.assert_eq("word", heard.0, word)
+                std.r#test.assert_eq("sentence", heard.1, text)
+                assert session.execute(mut core, caller, cmd, 3) is .Answer(r) && r == got[0].result
+                let back = freemix.control.recover_control_core(cfg, root)?
+                let resumed = ReplaySession.attach(mut back, config)?
+                assert resumed.execute(mut back, caller, cmd, 4) is .Answer(r) && r == got[0].result
+            }
+        }
+    }
+}

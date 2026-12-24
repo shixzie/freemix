@@ -1,0 +1,29 @@
+namespace freemix.live_replay
+
+/// Starts what `freemix.server.ReplayDeckOrder` asks for. The caller must
+/// collect the answer, because the desk keeps only so many.
+pub fn ReplaySession.order_deck(s: ReplaySession, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    order: freemix.server.ReplayDeckOrder) -> freemix.server.ReplayDeckStart needs { ReplayDesk } {
+    if s.server != core.server || !caller.role.allows_replay() { return .Refused }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let action: ReplayAction = match order {
+        .Shuttle { input, permille } => {
+            let .Some(deck) = motion_deck(show, input.value) else { return .Refused }
+            .Shuttle { deck, permille }
+        }
+        .MarkIn { input } => {
+            let .Some(deck) = motion_deck(show, input.value) else { return .Refused }
+            .MarkIn { deck }
+        }
+        .ClearMarks => .ClearMarks
+    }
+    match (try ReplayDesk.submit(action)) {
+        .Ok(ticket) => .Started(ticket)
+        .Err(.Busy) => .Busy
+        .Err(_) => .Refused
+    }
+}
+
+pub fn deck_order_result(ticket: u64) -> freemix.server.ReplayDeckResult needs { ReplayDesk } {
+    match motion_result(ticket) { .Pending => .Pending, .Applied => .Applied, .Refused => .Refused }
+}

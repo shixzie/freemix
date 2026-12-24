@@ -38,12 +38,12 @@ priv fn draw_deep(
 ) -> freemix.types.RawVideo needs { PictureRenderer } fails { freemix.live_video.VideoError } {
     let options = freemix.live_video.deep_options(deep_color(sink))
     match route {
-        .Bus(bus) => PictureRenderer.light(mut live.video, show, p, live.frames, .Bus(bus), options, false)?
+        .Bus(bus) => PictureRenderer.light(mut live.video, show, p, mut live.frames, .Bus(bus), options, false)?
         .Wall(_) => fail freemix.live_video.VideoError.MissingBus
         .Output(id) => {
             let i = output_cache(mut live.output_caches, id)
             live.video.swap_rasters(mut live.output_caches[i].rasters)
-            let drawn = try PictureRenderer.light(mut live.video, show, p, live.frames, .Output(id), options, false)
+            let drawn = try PictureRenderer.light(mut live.video, show, p, mut live.frames, .Output(id), options, false)
             live.video.swap_rasters(mut live.output_caches[i].rasters)
             match drawn { .Ok(frame) => move frame, .Err(error) => fail error.clone() }
         }

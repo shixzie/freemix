@@ -1,0 +1,106 @@
+namespace freemixd_main
+
+// A take that seeks shows the movie's old picture until its reader has
+// opened again, about a tenth of a second. A second reader of the same movie
+// waits at the place of the next take, and the take changes readers. Nothing
+// that anybody sees is moved before.
+
+/// How long a late join may go on skipping what fell due while it opened.
+priv const CATCH_UP_SECONDS: u64 = 3
+
+priv struct MovieReader { handle: u64, frame: u64, settings: freemix.model.MediaPlaybackSettings }
+
+priv struct MovieAheadState {
+    reader: Option<MovieReader> = .None
+    /// Not before this frame, after a reader that could not be opened.
+    retry_frame: u64 = 0
+    /// The show frame at which a late join began to open.
+    joined_at: Option<u64> = .None
+    /// Blocks that were due while it opened and are still to be skipped.
+    behind: u64 = 0
+}
+
+priv fn close_movie_ahead(mut feed: Feed) needs { freemix.live_source.Sources } {
+    if feed.ahead.reader.take() is .Some(old) { let _ = try freemix.live_source.Sources.close(old.handle) }
+}
+
+/// Opens, keeps or closes the second reader. Without one the take seeks.
+priv fn prepare_movie(mut feed: Feed, show: freemix.engine.ShowState, ahead: [freemix.engine.MovieAhead])
+    needs { freemix.live_source.Sources } {
+    let .Some(binding) = feed.movie else { return }
+    let place: Option<u64> = .None
+    for row in ahead { if row.input == feed.id { place = .Some(row.frame) } }
+    let (.Some(frame), .Some(m), .Some(settings)) = (place, show.media_index(feed.id), feed.status.settings) else {
+        close_movie_ahead(mut feed)
+        return
+    }
+    if feed.closed || settings.is_growing() { return }
+    if feed.ahead.reader is .Some(old) {
+        if old.frame == frame && old.settings == settings { return }
+        close_movie_ahead(mut feed)
+    }
+    if show.current_frame < feed.ahead.retry_frame { return }
+    let playback = show.media[m].playback
+    let opened = try open_movie_ahead(binding, playback, settings, frame, feed.sound.want)
+    match opened {
+        .Ok(handle) => feed.ahead.reader = .Some(MovieReader { handle, frame, settings }),
+        // Such as no room for another reader. The show goes on without it.
+        .Err(_) => feed.ahead.retry_frame = show.current_frame.saturating_add(5 * show.frame_rate.fps_nominal()),
+    }
+}
+
+priv fn open_movie_ahead(binding: MovieBinding, playback: freemix.playback.MediaPlayback, settings: freemix.model.MediaPlaybackSettings,
+    frame: u64, sound: freemix.live_source.AudioChannels) -> u64 needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let spec = movie_spec(binding, playback, settings, true) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
+    let at = source_ms(frame.saturating_sub(playback.trim_in), playback.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
+    spec.audio_channels = sound
+    let handle = freemix.live_source.Sources.open(spec)?
+    if at > 0 && (try freemix.live_source.Sources.seek(handle, 0, at)) is .Err(error) {
+        let _ = try freemix.live_source.Sources.close(handle)
+        fail error
+    }
+    handle
+}
+
+/// Continues the feed at `frame`, with the reader that waits there if there is one.
+priv fn cue_movie(mut feed: Feed, show: freemix.engine.ShowState, playback: freemix.playback.MediaPlayback, frame: u64)
+    needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let ready = false
+    if feed.ahead.reader is .Some(r) { ready = r.frame == frame && feed.status.settings == Option.Some(r.settings) && feed.sound.now == feed.sound.want }
+    if ready && feed.ahead.reader.take() is .Some(next) {
+        let _ = try freemix.live_source.Sources.close(feed.handle)
+        feed.handle = next.handle
+        feed.paused = true
+    } else {
+        let at = source_ms(frame.saturating_sub(playback.trim_in), playback.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
+        freemix.live_source.Sources.seek(feed.handle, 0, at)?
+    }
+    feed.ahead.behind = 0
+    feed.ahead.joined_at = if freemix.engine.joined_late(show, feed.id) && playback.state == .Playing { .Some(show.current_frame) } else { .None }
+}
+
+/// The next block of a movie. A late join first drops what fell due while its
+/// reader opened, so that it goes on where the schedule is.
+priv fn read_movie(mut feed: Feed, show: freemix.engine.ShowState, samples: u64, mut steps: Vec<MediaStep>)
+    -> freemix.live_source.Block needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let block = freemix.live_source.Sources.read(feed.handle, samples)?
+    if feed.ahead.joined_at is .Some(since) {
+        let waited = show.current_frame.saturating_sub(since)
+        if feed.paused || waited > CATCH_UP_SECONDS * show.frame_rate.fps_nominal() {
+            feed.ahead.joined_at = .None
+            feed.ahead.behind = 0
+        } else if block.state == .Playing {
+            feed.ahead.behind = waited
+            feed.ahead.joined_at = .None
+        }
+    }
+    while feed.ahead.behind > 0 && block.state == .Playing && !block.clip_end {
+        if freemix.live_source.Sources.status(feed.handle)?.buffered_frames == 0 { break }
+        steps.push(.Delivered { input: feed.id, cue: feed.cue })
+        feed.ahead.behind -= 1
+        block = freemix.live_source.Sources.read(feed.handle, samples)?
+    }
+    // The schedule also goes on while the decoder catches its breath.
+    if feed.ahead.behind > 0 { feed.ahead.behind = if block.state == .Buffering { feed.ahead.behind + 1 } else if block.state == .Playing { feed.ahead.behind } else { 0 } }
+    move block
+}

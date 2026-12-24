@@ -1,0 +1,102 @@
+namespace freemix_studio_main
+
+// The key file of this console, beside its preferences. Only this worker
+// touches it. It looks for changes twice a second, so that every window of
+// Studio has the same keys, and never writes over one that it did not see.
+
+priv const KEYS_FILE_NAME: str = "keymap.json"
+priv const KEYS_LOOK_MS: u64 = 500
+
+/// `preferences` is the file of `--preferences`; without it, the usual one.
+priv fn studio_keys_file(preferences: Option<str>, vars: Vec<(str, str)>, macos: bool) -> Option<str> {
+    let env: Map<str, str> = Map.new()
+    for v in vars { env.insert(v.0.clone(), v.1.clone()) }
+    let .Some(prefs) = (if preferences.is_some() { preferences.clone() } else { freemix.studio.studio_preferences_path(env, false, macos) }) else { return .None }
+    let slash = std.text.rfind(prefs, "/") catch { _ => return .None }
+    if !prefs.starts_with("/") || slash == 0 { return .None }
+    .Some("${prefs[0..slash]}/${KEYS_FILE_NAME}")
+}
+
+/// The text of the file, or "" without one.
+priv fn keys_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) catch { _ => return .Err("it cannot be read") }) { return .Ok("") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.automation.KEYMAP_MAX_FILE_BYTES) catch { _ => return .Err("it cannot be read, or is too large") }
+    let text = bytes.to_str() catch { _ => return .Err("it is not text") }
+    .Ok(text.clone())
+}
+
+priv fn keys_read(text: str) -> Result<freemix.automation.Keymap, str> {
+    if text.is_empty() { return .Ok(freemix.automation.Keymap {}) }
+    match (try freemix.automation.Keymap.read(text)) { .Ok(map) => .Ok(map), .Err(why) => .Err(why.message()) }
+}
+
+/// One job. `seen` is the text that the worker last read or wrote.
+priv fn keys_work(path: str, mut seen: str, job: KeysJob) -> KeysReply needs { std.sys.Fs } {
+    match job {
+        .Save { text, base } => {
+            let now = match keys_read_text(path) { .Ok(now) => now, .Err(why) => return .Failed(why) }
+            // The page writes files in its own way, so compare what they mean.
+            let same = match (keys_read(now), keys_read(base)) { (.Ok(a), .Ok(b)) => a == b, _ => false }
+            if !same { return .Overtaken }
+            let slash = std.text.rfind(path, "/") catch { _ => return .Failed("it has no folder") }
+            std.sys.Fs.make_dir_all(path[0..slash].clone()) catch { _ => return .Failed("its folder cannot be made") }
+            std.sys.Fs.write_atomic(path, text) catch { _ => return .Failed("the disk refused it") }
+            seen = text.clone()
+            .Saved
+        }
+        .Import(from) => match keys_read_text(from) {
+            .Ok(text) => if text.is_empty() { .Imported(.Err("there is no such file, or it is empty")) } else { .Imported(keys_read(text)) }
+            .Err(why) => .Imported(.Err(why))
+        }
+        .Export { path: to, text } => {
+            if std.sys.Fs.exists(to) ?? true { return .Failed("the file exists already; choose another name") }
+            std.sys.Fs.write_atomic(to, text) catch { _ => return .Failed("the file cannot be made there") }
+            .Exported
+        }
+    }
+}
+
+/// Without a path it only answers imports and exports.
+priv fn keys_worker(path: Option<str>, jobs: std.sync.Channel<KeysJob>, replies: std.sync.Channel<KeysReply>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let seen = ""
+    let told = false
+    let look: u64 = 0
+    let answer: Option<KeysReply> = .None
+    loop {
+        if jobs.is_closed() { return }
+        let now = std.sys.Clock.now() / 1_000_000
+        // An answer that the window has no room for is kept, not dropped.
+        if answer.take() is .Some(reply) {
+            if replies.try_send(reply.clone()) is .Err(_) { answer = .Some(reply) }
+        } else {
+            match jobs.try_recv() {
+                .Ok(job) => { answer = .Some(keys_work(path.clone() ?? "/", mut seen, job)) }
+                .Err(.Closed) => return,
+                .Err(.Empty) => if path is .Some(file) && now >= look {
+                    look = now + KEYS_LOOK_MS
+                    let read = keys_read_text(file)
+                    let text = match read { .Ok(whole) => whole.clone(), .Err(why) => "\u{0}${why}" }
+                    if !told || text != seen {
+                        let reply: KeysReply = .Loaded(match read { .Ok(whole) => keys_read(whole), .Err(why) => .Err(why) })
+                        if replies.try_send(reply) is .Ok(_) {
+                            told = true
+                            seen = text
+                        }
+                    }
+                }
+            }
+        }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => return }
+    }
+}
+
+/// Takes the worker's answers and gives it the next job.
+priv fn keys_pull(mut s: KeysPage, jobs: std.sync.Channel<KeysJob>, replies: std.sync.Channel<KeysReply>) {
+    while replies.try_recv() is .Ok(reply) { keys_answer(mut s, reply) }
+    if s.busy || s.out.is_empty() { return }
+    let next = s.out[0].clone()
+    if jobs.try_send(next) is .Ok(_) {
+        s.busy = true
+        let _ = s.out.try_remove(0)
+    }
+}

@@ -17,6 +17,9 @@ pub shareable service GuestLobby default GuestLobby.Off {
 
     /// `key` is random text the browser repeats if the answer got lost.
     fn claim(code: str, pin: Option<str>, name: str, key: str) -> LobbySeat fails { LobbyRefusal }
+    /// A seat in the waiting room without an invitation. Only for a gateway whose operator allows
+    /// strangers to ring; the page never offers it. `key` as for `claim`.
+    fn walk_in(name: str, key: str) -> LobbySeat fails { LobbyRefusal }
     fn connect(token: str) -> LobbyLink fails { LobbyRefusal }
     fn resolve(token: str, epoch: u64) -> LobbyLink fails { LobbyRefusal }
     /// Also acknowledges the negotiation messages up to `signals_after`.
@@ -54,6 +57,7 @@ pub layer GuestLobby.Off: GuestLobby {
     fn claim(_code: str, _pin: Option<str>, _name: str, _key: str) -> LobbySeat fails { LobbyRefusal } {
         fail LobbyRefusal.Unavailable
     }
+    fn walk_in(_name: str, _key: str) -> LobbySeat fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn connect(_token: str) -> LobbyLink fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn resolve(_token: str, _epoch: u64) -> LobbyLink fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn poll(_link: LobbyLink, _after: u64, _signals_after: u64) -> LobbyGuestView fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
@@ -154,6 +158,16 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
         let guest = state.with_try { mut s =>
             let at = lobby_sweep(mut s, now)
             lobby_claim(mut s, code, pin, name, key, token, at)?
+        }
+        LobbySeat { guest, token }
+    }
+
+    fn walk_in(name: str, key: str) -> LobbySeat fails { LobbyRefusal } {
+        let token = lobby_secret(LOBBY_SEAT_PREFIX)?
+        let now = lobby_now()
+        let guest = state.with_try { mut s =>
+            let at = lobby_sweep(mut s, now)
+            lobby_walk_in(mut s, name, key, token, at)?
         }
         LobbySeat { guest, token }
     }

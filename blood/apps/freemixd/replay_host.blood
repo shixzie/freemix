@@ -28,11 +28,11 @@ priv fn replay_results(media: std.sync.Mutex<MediaState>, mut core: freemix.cont
     }
 }
 
-priv fn replay_message(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, request: Option<str>, reels: bool)
-    -> Option<freemix.protocol.ServerMessage> needs { freemix.live_replay.ReplayDesk } {
+priv fn replay_message(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, request: Option<str>, reels: bool,
+    page: Option<freemix.server.ReplayAsk> = .None) -> Option<freemix.protocol.ServerMessage> needs { freemix.live_replay.ReplayDesk } {
     media.with { mut live =>
         let .Some(session) = live.replay.take() else { return Option<freemix.protocol.ServerMessage>.None }
-        let message = session.message(freemix.engine.authority_show_view(core.engine), request, reels)
+        let message = session.message(freemix.engine.authority_show_view(core.engine), request, reels, page)
         live.replay = .Some(move session)
         .Some(move message)
     }

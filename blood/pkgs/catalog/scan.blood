@@ -488,7 +488,10 @@ pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
                     for n in known.counts {
                         let texts: Vec<str> = []
                         for k in n..n + 4 { if k < rows.len() && rows[k].1 - rows[k].0 == 1 && t[rows[k].0].kind == .Text { texts.push(t[rows[k].0].text.clone()) } }
-                        if texts.len() == 4 { out.push(CatalogMessage { surface: surface.clone(), en: texts[0].clone(), es: texts[2].clone(), place: place.clone(), many: texts[1].clone(), varios: texts[3].clone() }) }
+                        // Values beside the count have one name in all four texts.
+                        let names: Vec<(str, str)> = []
+                        for k in 0..texts.len() { texts[k] = scan_pattern(texts[k], mut names) ?? "" }
+                        if texts.len() == 4 && !(texts.any { x => x.is_empty() }) { out.push(CatalogMessage { surface: surface.clone(), en: texts[0].clone(), es: texts[2].clone(), place: place.clone(), many: texts[1].clone(), varios: texts[3].clone() }) }
                     }
                     break
                 }

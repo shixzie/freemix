@@ -344,7 +344,7 @@ priv fn multiview_on(
 ) -> MultiviewPicture needs { Raster, Bands } fails { MultiviewRenderError } {
     let plan = multiview_plan(project, slot, view, width, height)?
     // Refuse a bad clock or canvas here; only cell faults are isolated below.
-    let c = try { begin(mut cache, show, project, width, height)? } catch { e => fail MultiviewRenderError.Video(e) }
+    let c = try { canvas_now(show, project, width, height)? } catch { e => fail MultiviewRenderError.Video(e) }
     let .Some(main) = show.switcher.mix(1) else { fail MultiviewRenderError.Video(.MissingBus) }
     let (w, h) = cell_picture_size(plan, c.design)
     let out = solid(c, 0, 0, 0, 255)

@@ -146,10 +146,10 @@ pub fn EventDatabase.new() -> EventDatabase {
 pub fn EventDatabase.event_count(db: EventDatabase) -> u64 { db.events.len() }
 
 pub fn EventDatabase.event(db: EventDatabase, id: EventId) -> Option<ReplayEvent> {
-    for event in db.events {
-        if event.id == id { return Option.Some(event.clone()) }
+    match find_event_index(db, id) {
+        Option.Some(index) => Option.Some(db.events[index].clone()),
+        Option.None => Option.None,
     }
-    Option.None
 }
 
 pub fn EventDatabase.folder(db: EventDatabase, id: FolderId) -> Option<EventFolder> {
@@ -175,10 +175,7 @@ priv fn validate_name_bytes(name: str) -> () fails { ReplayError } {
 
 priv fn validate_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayError } {
     check_event(db, event)?
-    for existing in db.events {
-        if existing.id == event.id { fail ReplayError.DuplicateEvent(event.id) }
-    }
-    if db.events.len() >= MAX_EVENTS { fail ReplayError.TooManyEvents }
+    if find_event_index(db, event.id) is .Some(_) { fail ReplayError.DuplicateEvent(event.id) }
 }
 
 /// Everything an event needs apart from a unique ID and a free slot.
@@ -239,7 +236,7 @@ pub fn EventDatabase.insert_event(
     event: ReplayEvent,
 ) -> () fails { ReplayError } {
     validate_event(db, event)?
-    db.events.push(event.clone())
+    place_event(mut db, event)
 }
 
 /// Validates an event against recorded media for every angle, protects its
@@ -278,7 +275,7 @@ pub fn EventDatabase.capture_event(
         timeline: event.timeline,
         angles: spans,
     }
-    db.events.push(event.clone())
+    place_event(mut db, event)
     captured
 }
 
@@ -315,13 +312,42 @@ pub fn EventDatabase.remove_event(
     removed
 }
 
-priv fn find_event_index(db: EventDatabase, id: EventId) -> Option<u64> {
-    let i: u64 = 0
-    while i < db.events.len() {
-        if db.events[i].id == id { return Option.Some(i) }
-        i += 1
+/// Number of events with a lower ID. Events are always kept in the order of their IDs.
+priv fn events_below(db: EventDatabase, id: EventId) -> u64 {
+    let low: u64 = 0
+    let high = db.events.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if db.events[middle].id.value < id.value { low = middle + 1 } else { high = middle }
     }
-    Option.None
+    low
+}
+
+priv fn find_event_index(db: EventDatabase, id: EventId) -> Option<u64> {
+    let at = events_below(db, id)
+    if at < db.events.len() && db.events[at].id == id { Option.Some(at) } else { Option.None }
+}
+
+/// Puts an event at the place of its ID, instead of the one that has it. New ones go to the end.
+priv fn place_event(mut db: EventDatabase, event: ReplayEvent) {
+    let at = events_below(db, event.id)
+    if at < db.events.len() && db.events[at].id == event.id {
+        db.events[at] = event.clone()
+        return
+    }
+    db.events.push(event.clone())
+    let i = db.events.len() - 1
+    while i > at {
+        std.Vec.swap(mut db.events, i, i - 1)
+        i -= 1
+    }
+}
+
+/// Up to `limit` events with a higher ID than `after`, in the order of their IDs.
+pub fn EventDatabase.events_after(db: EventDatabase, after: u64, limit: u64) -> Vec<ReplayEvent> {
+    if after == std.u64.MAX { return Vec.new() }
+    let from = events_below(db, EventId { value: after + 1 })
+    db.events[from..from + min_u64(limit, db.events.len() - from)].to_vec()
 }
 
 pub fn EventDatabase.set_note(
@@ -367,7 +393,6 @@ pub fn EventDatabase.add_folder(
     for existing in db.folders {
         if existing.id == folder.id { fail ReplayError.DuplicateFolder(folder.id) }
     }
-    if db.folders.len() >= MAX_FOLDERS { fail ReplayError.TooManyFolders }
     db.folders.push(folder.clone())
 }
 

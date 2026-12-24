@@ -47,6 +47,19 @@ pub struct RtcHelper {
     pub credential: Option<str> = .None
 }
 
+/// Another one, secrets and all.
+pub fn RtcReach.again(r: RtcReach) -> RtcReach {
+    let turn: Option<RtcTurnServer> = .None
+    if r.turn is .Some(t) {
+        let account: RtcTurnAccount = match t.account {
+            .Fixed { username, password } => .Fixed { username: username.clone(), password: password.clone() },
+            .Shared { secret } => .Shared { secret: secret.clone() },
+        }
+        turn = .Some(RtcTurnServer { at: t.at, tcp: t.tcp, account: move account })
+    }
+    RtcReach { publics: r.publics.clone(), stun: r.stun, turn: move turn }
+}
+
 /// What guests are told to use. An account names nobody.
 pub fn RtcReach.helpers(r: RtcReach, unix_s: u64) -> Vec<RtcHelper> {
     let out: Vec<RtcHelper> = []

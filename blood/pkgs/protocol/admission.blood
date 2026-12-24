@@ -1,0 +1,178 @@
+namespace freemix.protocol
+
+// Sources that an Admin admits while the daemon runs (IN-026). An admission
+// names one exact source and lives in the station's own file, never in the
+// project. Operators then make inputs from it by its number. Nothing here
+// carries a login: a login is a protected file that only its path names.
+
+pub const MAX_ADMISSIONS: u64 = 64
+pub const MAX_ADMISSION_PAGE: u64 = 16
+pub const MAX_ADMISSION_FILES: u64 = 256
+pub const MAX_ADMISSION_FILE_PAGE: u64 = 32
+pub const MAX_ADMISSION_NAME: u64 = 64
+
+/// Exactly one kind of source.
+@derive(Eq, Show, std.Json)
+pub enum AdmissionSource {
+    /// `login` names a login that was granted at launch or admitted before.
+    Network { endpoint: str, login: str, listener: bool, retries: u32 }
+    /// The row's name is the login's name.
+    Login { file: str }
+    /// A numeric address and port.
+    Omt { address: str }
+    /// `microphone` may be empty.
+    Camera { key: str, width: u32, height: u32, rate_num: u32, rate_den: u32, microphone: str }
+    Sound { key: str }
+    /// Counts displays from 1. A window wins over the display.
+    Screen { screen: u32, window: str, fps: u32, cursor: bool, audio: bool }
+    /// One media file, or the media files in one folder.
+    Files { path: str }
+}
+
+pub fn AdmissionSource.token(s: AdmissionSource) -> str {
+    match s {
+        .Network { .. } => "network", .Login { .. } => "login", .Omt { .. } => "omt", .Camera { .. } => "camera",
+        .Sound { .. } => "sound", .Screen { .. } => "screen", .Files { .. } => "files",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AdmissionAction {
+    List { from: u32 }
+    /// The files that a `Files` admission found.
+    Files { admission: u64, from: u32 }
+    Admit { version: str, name: str, source: AdmissionSource }
+    Revoke { version: str, admission: u64 }
+    /// Looks at a folder, screen or login file again.
+    Check { version: str, admission: u64 }
+}
+
+pub fn AdmissionAction.changes(a: AdmissionAction) -> bool { !(a is .List { .. } | .Files { .. }) }
+
+@derive(Eq, Show, std.Json)
+pub struct AdmissionRequest { pub request_id: str, pub action: AdmissionAction }
+
+@derive(Eq, Show, std.Json)
+pub struct AdmissionRow {
+    pub id: u64
+    pub name: str
+    pub kind: str
+    /// checking, ready or failed.
+    pub state: str
+    /// Why it failed, without a path or an address.
+    @std.Json(omit_empty: true) pub reason: str = ""
+    /// What was admitted. Only an Admin reads it.
+    pub source: Option<AdmissionSource> = .None
+    pub inputs: Vec<u64> = []
+    pub files: u32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AdmissionMessage {
+    pub server: ServerIdentity
+    pub request_id: str
+    /// Of the admissions, for the next change.
+    pub version: str
+    /// saved, writing, failed, or conflict when the file was changed by hand.
+    pub file: str
+    pub rows: Vec<AdmissionRow> = []
+    pub from: u32 = 0
+    pub total: u32 = 0
+    /// Absolute paths, only for `Files` and only for an Admin.
+    pub files: Vec<str> = []
+    pub files_total: u32 = 0
+    /// The admission a change made or changed.
+    pub changed: Option<u64> = .None
+}
+
+/// One row of a list that becomes inputs all at once or not at all.
+@derive(Eq, Show, std.Json)
+pub struct WireBatchInput {
+    pub input: WireInputId
+    pub name: str
+    pub source: WireInputSource
+    pub category: Option<u64> = .None
+    pub color: Option<InputColorLabel> = .None
+}
+
+priv fn bad_admission(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid source admission" } }
+
+priv fn admission_text(text: str, field: str, most: u64, empty_ok: bool = false) fails { WireError } {
+    if (text.is_empty() && !empty_ok) || !printable(text, most) { fail bad_admission(field) }
+}
+
+/// The daemon checks the rest with the same functions as at launch.
+pub fn AdmissionSource.validate(s: AdmissionSource) fails { WireError } {
+    match s {
+        .Network { endpoint, login, retries, .. } => {
+            admission_text(endpoint, "endpoint", MAX_INPUT_SOURCE_BYTES)?
+            admission_text(login, "login", MAX_ADMISSION_NAME, true)?
+            if endpoint.contains("@") || endpoint.contains("?") || endpoint.contains("#") || retries > 10_000 { fail bad_admission("endpoint") }
+        }
+        .Login { file } => if !valid_import_path(file) { fail bad_admission("file") }
+        .Omt { address } => admission_text(address, "address", 64)?
+        .Camera { key, width, height, rate_num, rate_den, microphone } => {
+            admission_text(key, "key", MAX_INPUT_SOURCE_BYTES)?
+            admission_text(microphone, "microphone", MAX_INPUT_SOURCE_BYTES, true)?
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 || rate_num == 0 || rate_den == 0 { fail bad_admission("mode") }
+        }
+        .Sound { key } => admission_text(key, "key", MAX_INPUT_SOURCE_BYTES)?
+        .Screen { screen, window, fps, .. } => {
+            admission_text(window, "window", 1_024, true)?
+            if (screen == 0 && window.trim().is_empty()) || fps == 0 || fps > 240 { fail bad_admission("screen") }
+        }
+        .Files { path } => if !valid_import_path(path) { fail bad_admission("path") }
+    }
+}
+
+pub fn AdmissionRequest.validate(r: AdmissionRequest) fails { WireError } {
+    validate_request_id(r.request_id)?
+    match r.action {
+        .List { .. } => ()
+        .Files { admission, .. } => if admission == 0 { fail bad_admission("admission") }
+        .Admit { version, name, source } => {
+            admission_text(version, "version", 16)?
+            admission_text(name, "name", MAX_ADMISSION_NAME)?
+            source.validate()?
+        }
+        .Revoke { version, admission } | .Check { version, admission } => {
+            admission_text(version, "version", 16)?
+            if admission == 0 { fail bad_admission("admission") }
+        }
+    }
+}
+
+pub fn AdmissionMessage.validate(m: AdmissionMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    admission_text(m.version, "version", 16)?
+    if !(m.file is "saved" | "writing" | "failed" | "conflict") { fail bad_admission("file") }
+    if m.rows.len() > MAX_ADMISSION_PAGE || m.files.len() > MAX_ADMISSION_FILE_PAGE || m.total.to_u64() > MAX_ADMISSIONS ||
+        (!m.rows.is_empty() && m.from.to_u64() + m.rows.len() > m.total.to_u64()) { fail bad_admission("rows") }
+    for row in m.rows {
+        if row.id == 0 || row.inputs.len() > MAX_LIST_ITEMS || !(row.state is "checking" | "ready" | "failed") { fail bad_admission("rows") }
+        admission_text(row.name, "name", MAX_ADMISSION_NAME)?
+        admission_text(row.kind, "kind", 16)?
+        admission_text(row.reason, "reason", 200, true)?
+        if row.source is .Some(source) { source.validate()? }
+    }
+    for path in m.files { if !valid_import_path(path) { fail bad_admission("files") } }
+}
+
+pub fn InputCommand.names_admission(cmd: InputCommand) -> bool {
+    match cmd {
+        .Create { source: .Admitted { .. }, .. } | .Replace { source: .Admitted { .. }, .. } => true
+        .Batch { items } => items.any { item => item.source is .Admitted { .. } }
+        _ => false
+    }
+}
+
+priv fn batch_valid(items: [WireBatchInput]) -> bool {
+    if items.is_empty() || items.len() > MAX_BATCH_IMPORT_ITEMS { return false }
+    for i in 0..items.len() {
+        let row = items[i]
+        if row.input.value == 0 || !valid_label(row.name, 128) || row.category == .Some(0) || row.source is .Scene { .. } { return false }
+        if !source_valid(row.source) && !(row.source is .Media { uri } && valid_import_path(uri)) { return false }
+        for j in 0..i { if items[j].input == row.input || items[j].name == row.name { return false } }
+    }
+    true
+}

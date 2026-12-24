@@ -53,8 +53,11 @@ pub enum RemoteAction {
     VirtualDesk { action: VirtualDeskAction, repeat: Option<ProductionRepeat> }
     Browser { action: BrowserCall, repeat: Option<ProductionRepeat> }
     Surface { call: SurfaceCall }
+    Source { call: SourceCall }
+    ListFile { call: ListFileCall }
     Statistics { action: StatisticsCall }
     Relay { action: RelayCall }
+    Routes { call: RoutesCall }
 }
 
 @derive(Eq, Show)
@@ -183,7 +186,7 @@ priv fn remote_options(args: Vec<str>, guests: bool = false) -> RemoteOptions fa
 /// The first words that also have a `remote-VERB` form, besides the routing words.
 priv fn is_board_word(word: str) -> bool {
     is_desk_word(word) || is_production_word(word) || word is "mic" | "ptz" | "live-delay"
-        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset" | "browser" | "surface" | "stats" | "alerts" | "relay"
+        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset" | "browser" | "surface" | "source" | "stats" | "alerts" | "relay" | "monitor" | "intercom"
 }
 
 /// The command words of `remote-VERB`: `cues` stays one word, and `cue-go`
@@ -219,6 +222,7 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     let _ = remote_address(endpoint)?
     let command = remote_word(args, 1)
     if command == "replay" || command == "reel" { return parse_deck(endpoint, args)? }
+    if command == "intercom" || command == "monitor" || (command == "patch" && remote_word(args, 2) == "output") { return parse_routes(endpoint, args)? }
     if is_desk_word(command) { return parse_desk(endpoint, args)? }
     if is_production_word(command) { return parse_production(endpoint, args)? }
     if command == "mic" { return parse_mic(endpoint, args)? }
@@ -231,6 +235,8 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     if command == "vset" { return parse_virtual_desk_remote(endpoint, args)? }
     if command == "browser" { return parse_browser(endpoint, args)? }
     if command == "surface" { return parse_surface_desk(endpoint, args)? }
+    if command == "source" || (command == "input" && remote_word(args, 2) == "batch") { return parse_source_desk(endpoint, args)? }
+    if command == "list" { return parse_list_file(endpoint, args)? }
     if command == "relay" { return parse_relay(endpoint, args)? }
     if command == "stats" || command == "alerts" { return parse_statistics(endpoint, args)? }
     if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
@@ -408,8 +414,11 @@ pub fn remote_help() -> str {
     out.push(virtual_desk_remote_help())
     out.push(browser_remote_help())
     out.push(surface_remote_help())
+    out.push(source_remote_help())
+    out.push(list_file_help())
     out.push(statistics_remote_help())
     out.push(relay_remote_help())
+    out.push(routes_remote_help())
     out.push("  remote-VERB <127.0.0.1:PORT> is short for the cue, patch, mixer, iso, script, feed, clock, mic, ptz,\n")
     out.push("  live-delay, plugin, guest, talk, page, disc and vset commands too, such as remote-cues, remote-cue-go, remote-ptz-stop or remote-live-delay.\n")
     out.push(remote_deck_help())

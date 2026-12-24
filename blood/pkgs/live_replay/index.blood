@@ -1,0 +1,244 @@
+namespace freemix.live_replay
+
+// The reactor's copy of the library. The worker tells what changed, so that a
+// new event costs the same in a library of any size, and clients read it a
+// page at a time without waiting for the worker.
+
+/// Events that one page looks at before it says where to go on.
+priv const PAGE_SCAN: u64 = 2_000
+
+/// JSON that tags, marks and bins together may take in a status. What does not fit goes to the next page.
+priv const LIBRARY_BUDGET: u64 = 12_000
+/// The part of it that the list of bins may take.
+priv const BINS_BUDGET: u64 = 2_500
+
+/// Part of the library, in the order of IDs.
+@derive(Eq, Show)
+pub enum LibraryAsk {
+    /// `fps_num` over `fps_den` counts the filter's frames.
+    Events { page: freemix.protocol.ReplayPage, fps_num: u64, fps_den: u64 }
+    Reels { page: freemix.protocol.ReelPage }
+}
+
+/// What the worker changed. Something without a value is gone.
+pub struct LibraryNews {
+    /// Forget everything that was told before.
+    pub whole: bool = false
+    pub events: Vec<(freemix.replay.EventId, Option<freemix.replay.ReplayEvent>)> = []
+    pub bins: Vec<(freemix.replay.FolderId, Option<freemix.replay.EventFolder>)> = []
+    pub reels: Vec<(freemix.replay.ReelId, Option<freemix.replay.NamedReel>)> = []
+    pub exports: Vec<ReplayExportInfo> = []
+    pub lists: Vec<freemix.replay.EventList> = []
+    pub list_overrides: Vec<freemix.replay.ListOverrideEntry> = []
+    pub incomplete: Vec<freemix.replay.EventId> = []
+    pub recordings: Vec<freemix.replay.RecordingRef> = []
+}
+
+priv struct LibraryIndex {
+    db: freemix.replay.EventDatabase
+    reels: Vec<freemix.replay.NamedReel> = []
+    exports: Vec<ReplayExportInfo> = []
+    incomplete: Vec<freemix.replay.EventId> = []
+    recordings: Vec<freemix.replay.RecordingRef> = []
+}
+
+priv fn new_index() -> LibraryIndex { LibraryIndex { db: freemix.replay.EventDatabase.new() } }
+
+priv fn follow(mut x: LibraryIndex, move news: LibraryNews) {
+    if news.whole { x = new_index() }
+    for (id, e) in news.events { freemix.replay.set_event(mut x.db, id, e) }
+    for (id, b) in news.bins { freemix.replay.set_bin(mut x.db, id, b) }
+    for (id, r) in news.reels {
+        if r is .Some(reel) && (x.reels.any { o => o.id == id }) {
+            for old in mut x.reels { if old.id == id { old = reel.clone() } }
+            continue
+        }
+        if r is .Some(reel) { x.reels.push(reel.clone()) } else { x.reels.retain { o => o.id != id } }
+    }
+    x.exports = move news.exports
+    x.db.lists = move news.lists
+    x.db.overrides = move news.list_overrides
+    x.incomplete = move news.incomplete
+    x.recordings = move news.recordings
+}
+
+/// Room that the organisation of one event takes in a status.
+priv fn event_size(e: freemix.replay.ReplayEvent) -> u64 {
+    let size: u64 = 0
+    for t in e.tags { size += 1 + std.json.encode<str>(t).len() }
+    if !e.tags.is_empty() { size += 10 }
+    if !e.folders.is_empty() { size += 10 + e.folders.len() * 11 }
+    if e.grade is .Some(_) { size += 52 }
+    if !e.angles.is_empty() && e.angles[0] != e.preferred_angle { size += 46 }
+    size
+}
+
+priv fn bin_size(b: freemix.replay.EventFolder) -> u64 { 24 + std.json.encode<str>(b.name).len() }
+
+/// Every event that a reel uses, so that its length can be told.
+priv fn reel_events(x: LibraryIndex, reels: Vec<freemix.replay.NamedReel>) -> Vec<freemix.replay.ReplayEvent> {
+    let db = freemix.replay.EventDatabase.new()
+    for r in reels {
+        for c in r.timeline.clips { freemix.replay.set_event(mut db, c.event_id, freemix.replay.EventDatabase.event(x.db, c.event_id)) }
+    }
+    db.events
+}
+
+/// The bins that `events` and `reels` are in, then the newest, within the budget and in the order of their IDs.
+priv fn listed_bins(x: LibraryIndex, events: Vec<freemix.replay.ReplayEvent>, reels: Vec<freemix.replay.NamedReel>) -> Vec<freemix.replay.EventFolder> {
+    let used: Vec<freemix.replay.FolderId> = []
+    for e in events { for f in e.folders { if !used.contains(f) { used.push(f) } } }
+    for r in reels { for f in r.folders { if !used.contains(f) { used.push(f) } } }
+    let out = freemix.replay.EventDatabase.new()
+    let room = BINS_BUDGET
+    for first in [true, false] {
+        for i in 0..x.db.folders.len() {
+            let b = x.db.folders[x.db.folders.len() - 1 - i].clone()
+            if used.contains(b.id) != first { continue }
+            if out.folders.len() >= freemix.protocol.MAX_REPLAY_BINS { break }
+            let size = bin_size(b)
+            if size > room { continue }
+            room -= size
+            out.folders.push(b)
+        }
+    }
+    out.folders.sort_by_key { b => b.id.value }
+    out.folders
+}
+
+priv fn counted(x: LibraryIndex) -> ReplayLibrary {
+    let newest: u64 = 0
+    for r in x.reels { newest = std.num.max<u64>(newest, r.id.value) }
+    ReplayLibrary {
+        exports: x.exports.clone(), recordings: x.recordings.clone(), event_total: x.db.events.len(), bin_total: x.db.folders.len()
+        reel_total: x.reels.len(), newest_reel: newest
+    }
+}
+
+priv fn missing_of(x: LibraryIndex, events: Vec<freemix.replay.ReplayEvent>) -> Vec<freemix.replay.EventId> {
+    let out: Vec<freemix.replay.EventId> = []
+    for e in events { if x.incomplete.contains(e.id) { out.push(e.id) } }
+    out
+}
+
+/// Events that are listed for their use, however old they are.
+priv const NEEDED_EVENTS: u64 = 40
+
+/// The events on the decks, those of the playlists, then those of `reels`.
+priv fn needed_events(v: ReplayView, reels: Vec<freemix.replay.NamedReel>) -> Vec<freemix.replay.EventId> {
+    let ids: Vec<freemix.replay.EventId> = []
+    if v.decks is .Some(d) {
+        for c in [d.a, d.b] { if c.mode is .Recorded { event_id, .. } { ids.push(event_id) } }
+    }
+    for p in [v.player_a.clone(), v.player_b.clone()] { for e in p.playlist { ids.push(e.event) } }
+    for r in reels { for c in r.timeline.clips { ids.push(c.event_id) } }
+    ids
+}
+
+/// The newest events and the reels with the highest IDs, as many as a status lists, with the events
+/// that these reels and the decks use.
+priv fn newest_part(x: LibraryIndex, v: ReplayView) -> ReplayLibrary {
+    let out = counted(x)
+    let ids = x.reels.map { r => r.id.value }
+    ids.sort()
+    let least = ids.get_cloned(ids.len().saturating_sub(freemix.protocol.MAX_REELS)) ?? 0
+    for r in x.reels { if r.id.value >= least { out.reels.push(r.clone()) } }
+    out.used = reel_events(x, out.reels)
+    let all = x.db.events.len()
+    let listed = freemix.replay.EventDatabase.new()
+    let room = LIBRARY_BUDGET - BINS_BUDGET
+    if all > freemix.protocol.MAX_REPLAY_EVENTS {
+        for id in needed_events(v, out.reels) {
+            if listed.events.len() >= NEEDED_EVENTS { break }
+            let .Some(e) = freemix.replay.EventDatabase.event(x.db, id) else { continue }
+            if freemix.replay.EventDatabase.event(listed, id).is_some() || event_size(e) > room { continue }
+            room -= event_size(e)
+            freemix.replay.set_event(mut listed, id, .Some(e))
+        }
+    }
+    let i = all
+    while i > 0 && listed.events.len() < freemix.protocol.MAX_REPLAY_EVENTS {
+        i -= 1
+        let e = x.db.events[i].clone()
+        if freemix.replay.EventDatabase.event(listed, e.id).is_some() { continue }
+        let size = event_size(e)
+        if size > room { break }
+        room -= size
+        freemix.replay.set_event(mut listed, x.db.events[i].id, .Some(e))
+    }
+    out.events = listed.events.clone()
+    out.bins = listed_bins(x, out.events, out.reels)
+    out.lists = x.db.lists.clone()
+    out.list_overrides = x.db.overrides.clone()
+    out.incomplete = missing_of(x, out.events)
+    out
+}
+
+priv fn event_page(x: LibraryIndex, page: freemix.protocol.ReplayPage, rate: TickRate) -> ReplayLibrary {
+    let out = counted(x)
+    let room = LIBRARY_BUDGET - BINS_BUDGET
+    let found = freemix.replay.EventDatabase.events_after(x.db, page.after.to_u64(), PAGE_SCAN)
+    let last = page.after.to_u64()
+    let more = false
+    for e in found {
+        if page.filter is .Some(f) && !f.matches(event_row(rate, e, [], true)) {
+            last = e.id.value
+            continue
+        }
+        let size = event_size(e)
+        if out.events.len() >= page.limit.to_u64() || (size > room && !out.events.is_empty()) {
+            more = true
+            break
+        }
+        room = room.saturating_sub(size)
+        last = e.id.value
+        out.events.push(e.clone())
+    }
+    if more || found.len() == PAGE_SCAN { out.next_event = .Some(last) }
+    let bins = freemix.replay.EventDatabase.new()
+    for b in x.db.folders { if b.id.value > page.bins_after.to_u64() { bins.folders.push(b.clone()) } }
+    bins.folders.sort_by_key { b => b.id.value }
+    room = BINS_BUDGET
+    for b in bins.folders {
+        let size = bin_size(b)
+        if out.bins.len() >= freemix.protocol.MAX_REPLAY_BINS || size > room {
+            out.next_bin = .Some(out.bins[out.bins.len() - 1].id.value)
+            break
+        }
+        room -= size
+        out.bins.push(b.clone())
+        out.bin_events.push(0)
+    }
+    if !out.bins.is_empty() {
+        for e in x.db.events {
+            for f in e.folders { for i in 0..out.bins.len() { if out.bins[i].id == f { out.bin_events[i] += 1 } } }
+        }
+    }
+    out.incomplete = missing_of(x, out.events)
+    out
+}
+
+/// One reel more than a page lists, since the caller sees only then how much room they take.
+priv fn reel_page(x: LibraryIndex, page: freemix.protocol.ReelPage) -> ReplayLibrary {
+    let out = counted(x)
+    out.exports = []
+    if page.only is .Some(id) {
+        for r in x.reels { if r.id.value == id { out.reels.push(r.clone()) } }
+    } else {
+        let ids: Vec<u64> = []
+        for r in x.reels { if r.id.value > page.after { ids.push(r.id.value) } }
+        ids.sort()
+        for i in 0..std.num.min<u64>(ids.len(), freemix.protocol.MAX_REELS + 1) {
+            for r in x.reels { if r.id.value == ids[i] { out.reels.push(r.clone()) } }
+        }
+    }
+    out.used = reel_events(x, out.reels)
+    out
+}
+
+priv fn library_part(x: LibraryIndex, ask: LibraryAsk) -> ReplayLibrary {
+    match ask {
+        .Events { page, fps_num, fps_den } => event_page(x, page, if fps_num == 0 || fps_den == 0 { TickRate { num: 1, den: 1 } } else { TickRate { num: fps_num, den: fps_den } }),
+        .Reels { page } => reel_page(x, page),
+    }
+}

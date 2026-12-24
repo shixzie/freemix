@@ -27,9 +27,12 @@ priv fn mixer_link(path: str, es: bool, live: bool, offset: u64) -> str {
 priv fn mixer_name(es: bool, seat: MixerSeat) -> str {
     match seat.target {
         .Strip(id) => "#${id} · ${esc(seat.name)}",
-        .Bus(id) => "Bus ${id} · ${esc(seat.name)}",
-        .Aux(aux) => "Aux ${mixer_aux_letter(aux)} · ${esc(seat.name)}",
-        .Master => "Master",
+        .Bus(id) => "${tr(es, "Bus ${id}", "Bus ${id}")} · ${esc(seat.name)}",
+        .Aux(aux) => {
+            let letter = mixer_aux_letter(aux)
+            "${tr(es, "Aux ${letter}", "Aux ${letter}")} · ${esc(seat.name)}"
+        },
+        .Master => tr(es, "Master", "Máster"),
         .Desk => tr(es, "All inputs", "Todas las entradas"),
     }
 }
@@ -56,7 +59,7 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
     if !seat.label.is_empty() && seat.label != seat.name { out.push("${named(seat.label)} · ") }
     out.push("<span class='value'>${tr(es, mixer_db(false, seat.gain), mixer_db(true, seat.gain))} dB</span>")
     if seat.muted { out.push(" <span class='hot'>${tr(es, "Muted", "Silenciado")}</span>") }
-    if seat.soloed { out.push(" <span class='hot'>Solo</span>") }
+    if seat.soloed { out.push(" <span class='hot'>${tr(es, "Solo", "Solo")}</span>") }
     if strip && seat.follow { out.push(" <span class='badge'>${tr(es, "Follows video", "Sigue al vídeo")}</span>") }
     if seat.group is .Some(group) { out.push(" <span class='badge'>${tr(es, "Group", "Grupo")} ${group}</span>") }
     if seat.target is .Strip(id) && on_air(state, id) { out.push(" <span class='hot'>${tr(es, "On air", "Al aire")}</span>") }
@@ -86,7 +89,7 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
         let confirm = if typed is .Some(d) { d.confirm } else { false }
         out.push(if seat.soloed { mixer_button("mixer-unsolo", tr(es, "Solo off", "Quitar solo"), name) }
             else if confirm { mixer_button("mixer-solo-now", tr(es, "Confirm solo", "Confirmar solo"), name) }
-            else { mixer_button("mixer-solo", "Solo", name) })
+            else { mixer_button("mixer-solo", tr(es, "Solo", "Solo"), name) })
         out.push(if seat.follow { mixer_button("mixer-unfollow", tr(es, "Stop following video", "Dejar de seguir al vídeo"), name) }
             else { mixer_button("mixer-follow", tr(es, "Follow video", "Seguir al vídeo"), name) })
     }

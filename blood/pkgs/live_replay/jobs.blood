@@ -30,7 +30,7 @@ priv fn note_job(mut w: Worker, job: freemix.replay.ExportJobId, reel: freemix.r
     let text = std.json.encode<JobBook>(JobBook { version: JOBS_VERSION, jobs: jobs.clone() })
     let path = "${w.config.store.dir}/jobs.json"
     if (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)) is .Err(e) {
-        fail LiveReplayError.Refused { detail: "the export could not be saved: ${e.kind}" }
+        fail LiveReplayError.Refused { code: "export_not_saved", detail: "the export could not be saved: ${e.kind}" }
     }
     w.jobs = jobs
 }

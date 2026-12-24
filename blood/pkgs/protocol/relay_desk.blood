@@ -38,7 +38,13 @@ pub enum RelayDeskAction {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct RelayDeskRequest { pub request_id: str, pub action: RelayDeskAction }
+pub struct RelayDeskRequest {
+    pub request_id: str
+    pub action: RelayDeskAction
+    /// Names this change, so that one sent twice is made once and gets the
+    /// first answer again. The daemon forgets it when it stops.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
+}
 
 @derive(Eq, Show, std.Json)
 pub struct RelayDeskNode {
@@ -98,6 +104,7 @@ priv fn check_relay_row(node: str, code: str, sources: Vec<RelaySource>) fails {
 
 pub fn RelayDeskRequest.validate(r: RelayDeskRequest) fails { WireError } {
     validate_request_id(r.request_id)?
+    validate_retry_key(r.retry_key)?
     match r.action {
         .List => (),
         .Approve { node, code, sources, .. } => check_relay_row(node, code, sources)?,

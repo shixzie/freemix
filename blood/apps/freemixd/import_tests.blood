@@ -222,7 +222,14 @@ test "host import: a definite journal refusal discards copies and a lost append 
                 // The worker may not see the wakeup until shutdown.
                 ImportQueue.close()
                 assert resolve_staged(move batch) == (lost, true)
-                assert result is .Some(.Rejected { reason: .Some(.Unavailable), .. })
+                if lost {
+                    assert result is .Some(.Rejected { code: "outcome_unknown", .. })
+                    // The same key stays open; a key that was never tried is refused for certain.
+                    assert freemix.server.ImportHost.begin_import(admin, cmd, 3) is .Some(.Rejected { code: "outcome_unknown", .. })
+                    let other = cmd.clone()
+                    other.idempotency_key = "another-key"
+                    assert freemix.server.ImportHost.begin_import(admin, other, 3) is .Some(.Rejected { code: "unavailable", .. })
+                } else { assert result is .Some(.Rejected { reason: .Some(.Unavailable), .. }) }
                 assert DaemonMaintenance.revision() == 0 && DaemonMaintenance.append_uncertain() == lost
             }
             let back = freemix.control.recover_control_core(cfg, IMPORT_ROOT)?

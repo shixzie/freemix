@@ -25,6 +25,23 @@ pub struct VmixPresets {
     pub replay_seconds: bool = false
     /// Where an overlay channel was before it was zoomed to the full frame.
     pub zoomed: Vec<Option<freemix.protocol.OverlayPositionPreset>>
+    /// For each deck: the list that its functions mean (0 is all events),
+    /// whether every event of it is selected, and whether it plays backwards.
+    pub replay_lists: Vec<u8>
+    pub replay_all: Vec<bool>
+    pub replay_back: Vec<bool>
+    /// The speeds that events keep for themselves.
+    pub replay_speeds: Vec<(u32, freemix.protocol.ReplaySpeed)> = []
+    /// What replay recorded before it was stopped here.
+    pub replay_sources: Vec<freemix.protocol.WireInputId> = []
+    /// The display outputs that were turned off here.
+    pub displays: Vec<freemix.protocol.DisplayBinding> = []
+    /// Where the recordings of live delays began.
+    pub delays: Vec<VmixDelayMark> = []
+    /// Work that goes on after its function was answered; see `vmix_tick`.
+    pub timed: Vec<VmixTimed> = []
+    /// Deck orders whose answer is still out.
+    pub tickets: Vec<u64> = []
     /// False where nothing outlives one request, so that setting is refused.
     pub kept: bool = true
 }
@@ -33,7 +50,7 @@ pub fn VmixPresets.new() -> VmixPresets {
     VmixPresets {
         effects: [freemix.protocol.AutoTransitionKind.Fade, .Merge, .Wipe, .CubeZoom], cuts: [false, false, false, false],
         millis: [500u32, 1_000, 1_000, 1_000], inputs: ["", "", "", ""], values: ["", "", "", ""],
-        replay_events: [0, 0], zoomed: [.None, .None, .None, .None, .None, .None, .None, .None],
+        replay_events: [0, 0], replay_lists: [0, 0], replay_all: [false, false], replay_back: [false, false], zoomed: [.None, .None, .None, .None, .None, .None, .None, .None],
     }
 }
 

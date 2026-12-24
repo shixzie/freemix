@@ -64,10 +64,15 @@ pub struct RenditionReport {
     pub gaps: u64 = 0
     pub free_bytes: Option<u64> = .None
     pub rungs: Vec<RenditionRungReport> = []
+    /// An earlier launch had begun this stream: the number of this take's first segment.
+    @std.Json(omit_empty: true) pub continues: Option<u64> = .None
 }
 
 priv struct RenditionRun {
     plan: RenditionPlan
+    place: HlsPlace = HlsPlace {}
+    /// This take goes on in the directory of an earlier launch.
+    resume: Option<freemix.live_sink.HlsResume> = .None
     desired: bool = false
     /// The stream's start count this run has acted on.
     starts: u64 = 0
@@ -109,6 +114,8 @@ priv struct RenditionRun {
 priv struct RenditionDesk {
     runs: Vec<RenditionRun> = []
     black: Vec<u8> = []
+    /// When the first tick was.
+    since: Option<u64> = .None
     /// Shutdown has begun.
     closed: bool = false
 }
@@ -173,8 +180,17 @@ priv fn open_rendition(mut r: RenditionRun, now_ms: u64)
         return
     }
     r.take += 1
-    let path = rendition_dir(r.plan.ladder.dir, r.take)
-    if (try std.sys.Fs.create_dir_mode(path, 493)) is .Err(error) {
+    let path = rendition_dir(r.plan.ladder.dir, hls_number(r.place, r.take))
+    r.resume = .None
+    if r.place.again && r.take == 1 && (try freemix.live_sink.resume_ladder(path, r.plan.ladder.rungs.len())) is .Ok(again) {
+        r.resume = .Some(again)
+    } else if r.place.again && r.take == 1 {
+        // Not even that directory can be read. One of its own is better than none.
+        r.place = HlsPlace { first: false, used: std.num.max<u64>(r.place.used, 1) }
+        r.take = 0
+        open_rendition(mut r, now_ms)
+        return
+    } else if (try std.sys.Fs.create_dir_mode(path, 493)) is .Err(error) {
         fail_rendition(mut r, if error.kind == .Exists { "directory_exists" } else { "storage" }, false, now_ms)
         return
     }
@@ -216,6 +232,7 @@ priv fn retire_rendition(mut r: RenditionRun) needs { std.sys.Fs } {
 priv fn sync_renditions(mut desk: RenditionDesk, show: freemix.engine.ShowState, now_ms: u64)
     needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs } {
     if desk.closed { return }
+    let settled = now_ms.saturating_sub(first_tick(mut desk.since, now_ms)) >= HLS_LEFT_MS
     for r in mut desk.runs {
         retire_rendition(mut r)
         let wanted = false
@@ -235,7 +252,7 @@ priv fn sync_renditions(mut desk: RenditionDesk, show: freemix.engine.ShowState,
             if !wanted || r.group is .Some(_) { halt_rendition(mut r, false, now_ms) }
         }
         retry_rendition(mut r, show, now_ms)
-        open_rendition(mut r, now_ms)
+        if settled || r.take > 0 || !r.place.again || r.place.ended { open_rendition(mut r, now_ms) }
     }
 }
 
@@ -253,6 +270,7 @@ priv fn launch_rendition(mut r: RenditionRun, now_ms: u64) needs { freemix.live_
     r.ready = false
     let ladder = r.plan.ladder.clone()
     ladder.dir = root.path.clone()
+    ladder.resume = r.resume
     match (try freemix.live_sink.RenditionGroup.start(ladder)) {
         .Ok(group) => {
             r.rows = group.status()
@@ -585,7 +603,7 @@ priv fn describe_renditions(desk: RenditionDesk) -> Vec<RenditionReport> {
         out.push(RenditionReport {
             target: r.plan.target, output: r.plan.output.value, state: rendition_state(r), reason: r.fault.clone(),
             take: r.take, segment_seconds: r.plan.ladder.seconds, ticks: r.counts.ticks, dropped: r.counts.dropped,
-            skipped: r.counts.skipped, silent: r.counts.silent, gaps: r.gaps, free_bytes: r.free_bytes, rungs: move rungs,
+            skipped: r.counts.skipped, silent: r.counts.silent, gaps: r.gaps, free_bytes: r.free_bytes, rungs: move rungs, continues: if r.resume is .Some(again) { .Some(again.next) } else { .None },
         })
     }
     out

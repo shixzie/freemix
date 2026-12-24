@@ -17,13 +17,15 @@ priv struct AgentAccess {
     project: str = ""
     grants: Vec<str> = []
     timeout_ms: u64 = 3_000
+    /// The key file of this console, if the launch named one.
+    keymap: str = ""
 }
 
 priv fn agent_enabled(access: AgentAccess, spec: AgentSpec) -> bool {
     // An administrator's methods need their own named grant.
     if spec.role == .Admin && spec.grant != "pairing" { return false }
-    // A request that is no command but still acts, such as `scripts.send`, has
-    // the grant of a change and needs the project named like one.
+    // A read of what only some may see has a grant of its own, such as
+    // `relay.nodes`, and needs the project named like a change.
     if spec.grant == "inspect" || spec.grant == "graphics-read" { if spec.write { return false } }
     else if access.project.is_empty() { return false }
     spec.grant == "inspect" || agent_holds(access, spec.grant)
@@ -41,8 +43,8 @@ priv fn agent_parameters(spec: AgentSpec) -> Vec<AgentParam> {
     let out = spec.params.clone()
     if spec.write {
         out.push(agent_param("project", .Text { bytes: 128 }, "Project ID from show.get; must match the launch grant."))
-        out.push(agent_param("log", .Text { bytes: 128 }, "Current daemon log ID from show.get. Changes on restart."))
-        out.push(agent_param("revision", .Counter, "Exact revision read or returned by the previous accepted command."))
+        if spec.bind != .Console { out.push(agent_param("log", .Text { bytes: 128 }, "Current daemon log ID from show.get. Changes on restart.")) }
+        if spec.bind == .Show { out.push(agent_param("revision", .Counter, "Exact revision read or returned by the previous accepted command.")) }
         out.push(agent_param("retryKey", .Text { bytes: 96 }, "Unique operation key: letters, digits, dot, colon, underscore, hyphen. Reuse only for an identical retry."))
     }
     move out
@@ -58,11 +60,10 @@ priv fn agent_identifier(text: str) -> bool {
 }
 
 priv fn agent_validate_names(params: Vec<AgentParam>, names: Vec<str>) fails { AgentError } {
-    if names.len() > params.len() { fail agent_error("invalid_argument", "Too many fields. Use only the documented arguments.") }
     for i in 0..names.len() {
         let found = false
         for p in params { if p.name == names[i] { found = true; break } }
-        if !found { fail agent_error("unknown_field", "An argument is not in this method's input schema.") }
+        if !found { fail agent_error("unknown_field", if params.is_empty() { "This takes no arguments." } else { "Use only ${std.text.join(params.map { p => p.name.clone() }, ", ")}." }) }
         for k in 0..i {
             if names[k] == names[i] { fail agent_error("duplicate_field", "Each field may appear only once.") }
         }
@@ -216,7 +217,10 @@ priv struct AgentListing {
     role: str
     enabled: bool
     write: bool
+    annotations: std.json.Value
     inputSchema: std.json.Value
+    /// Fields of the answer, or "" where they are not stated.
+    @std.Json(omit_empty: true) returns: str = ""
 }
 
 @derive(std.Json)
@@ -245,7 +249,7 @@ priv fn agent_search(catalogue: Vec<AgentSpec>, access: AgentAccess, args: std.j
         let spec = listed[at[k]]
         items.push(AgentListing {
             method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
-            enabled: agent_enabled(access, spec), write: spec.write, inputSchema: agent_method_schema(spec),
+            enabled: agent_enabled(access, spec), write: spec.write, annotations: agent_annotations(spec), inputSchema: agent_method_schema(spec), returns: agent_returns(spec),
         })
     }
     let end = offset + items.len()

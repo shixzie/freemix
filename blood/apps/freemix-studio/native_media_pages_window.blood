@@ -21,6 +21,8 @@ priv struct MediaPanes {
     nodes: RelayPagePane
     surfaces: SurfaceDeskPane
     scripts: ScriptsPane
+    intercom: IrPane
+    console: KeysPane
     // Whether the last pass had the Guests page on screen.
     guests_shown: bool = false
     lang: freemix.ui.GuideLanguage = .En
@@ -50,6 +52,8 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit, StudioWords
         nodes: build_relay_page_pane(b.natives[page_index(.Nodes) - NATIVE_FIRST], b.picks),
         surfaces: build_surface_desk_pane(b.natives[page_index(.Surfaces) - NATIVE_FIRST], b.picks),
         scripts: build_scripts_pane(b.natives[page_index(.Scripts) - NATIVE_FIRST], b.picks),
+        intercom: build_ir_pane(b.natives[page_index(.Intercom) - NATIVE_FIRST], b.picks),
+        console: build_keys_pane(b.natives[page_index(.ConsoleKeys) - NATIVE_FIRST], b.picks),
     }
 }
 
@@ -66,6 +70,8 @@ priv fn media_collect(mut p: MediaPanes, mut n: NativeState, page: WindowPage) n
     if page == .Nodes { relay_pane_collect(p.nodes, mut n.nodes) }
     if page == .Surfaces { surface_desk_collect(p.surfaces, mut n.surfaces) }
     if page == .Scripts { scripts_pane_collect(p.scripts, mut n.scripts.state, n.scripts.data) }
+    if page == .Intercom { ir_pane_collect(p.intercom, mut n.intercom.state, n.intercom.data) }
+    if page == .ConsoleKeys && n.console.recording_until == 0 { keys_pane_collect(p.console, mut n.console) }
 }
 
 /// Whether anyone can see the window. A snapshot counts.
@@ -101,6 +107,11 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_
         .Nodes => relay_pane_pressed(p.nodes, mut n.nodes, tag, now / 1_000_000, w.node_jobs),
         .Surfaces => surface_desk_pressed(mut p.surfaces, mut n.surfaces, tag, now / 1_000_000, w.surface_jobs),
         .Scripts => scripts_pane_pressed(p.scripts, mut n.scripts, tag, now / 1_000_000, w.script_jobs),
+        .Intercom => if ir_own_tag(tag) {
+            ir_pane_own(mut p.intercom, mut n.voice)
+            ir_own_press(mut n.intercom.own, n.intercom.state, n.intercom.data, mut n.voice, tag)
+            media_voice_say(n, w)
+        } else { ir_pane_pressed(p.intercom, mut n.intercom, tag, w.intercom_jobs) },
         _ => return false,
     }
     true
@@ -153,6 +164,7 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
     let surface_names: Vec<(u64, str)> = if seen && page == .Surfaces { media_names(view) } else { [] }
     surface_desk_turn(mut p.surfaces, mut n.surfaces, seen && page == .Surfaces, surface_names, now_ms, w.surface_jobs, w.surface_frames)
     scripts_pane_turn(mut p.scripts, mut n.scripts, seen && page == .Scripts, now_ms, w.script_jobs, w.script_frames)
+    ir_pane_turn(mut p.intercom, mut n.intercom, mut n.voice, seen && page == .Intercom, view, w.intercom_jobs, w.intercom_frames)
 }
 
 /// Puts the titles that the Guests page wrote into the window's language, on

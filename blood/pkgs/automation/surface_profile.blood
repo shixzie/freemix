@@ -18,7 +18,9 @@ pub enum SurfaceProfile {
     XTouch
     /// Akai APC mini, first version: 64 pads in three colours, nine faders.
     ApcMini
-    /// Novation Launchpad X, Mini MK3 or MK2 in programmer mode.
+    /// Novation Launchpad X or Mini MK3, put into programmer mode when it
+    /// connects, or an MK2 that the operator put there. Use its MIDI port,
+    /// not the one named DAW.
     Launchpad
     /// The jog wheel, Play and Cue of the left deck of a DJ controller.
     DjJog
@@ -124,7 +126,7 @@ priv fn ProfileRows.mackie(mut p: ProfileRows, u: SurfaceProfileUse, main: bool)
 pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse) fails { SurfacePlanError } {
     let p = ProfileRows { file: d.file.clone(), id: u.id.clone() }
     let role: str = if u.operator { "operator" } else if u.profile is .DjJog | .Shuttle { "replay" } else { "audio" }
-    let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: role.clone() }
+    let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: role.clone(), launchpad: u.profile is .Launchpad }
     saved_without(mut p.file, u.id)
     if p.file.devices.find_index({ r => r.id == u.id }) is .Some(i) { p.file.devices[i] = move made } else { p.file.devices.push(move made) }
     match u.profile {

@@ -11,7 +11,7 @@ namespace freemix_studio_main
 pub service StudioWords default StudioWords.BuiltIn {
     fn say(text: str) -> str;
     /// The operator chose a built-in language: the file is not used any more,
-    /// but numbers are written as that language does.
+    /// but numbers are written as that language does, and Spanish has its table.
     fn built_in(tag: str);
 }
 
@@ -25,7 +25,7 @@ priv fn studio_held(speech: freemix.catalog.CatalogSpeech) -> std.sync.Mutex<fre
 
 // A layer's step calls a named fn; the closure lives there.
 priv fn studio_say(state: std.sync.Mutex<freemix.catalog.CatalogSpeech>, text: str) -> str { state.with { mut s => s.say(text) } }
-priv fn studio_built_in(state: std.sync.Mutex<freemix.catalog.CatalogSpeech>, tag: str) { state.with { mut s => { s = freemix.catalog.catalog_numbers(tag) } } }
+priv fn studio_built_in(state: std.sync.Mutex<freemix.catalog.CatalogSpeech>, tag: str) { state.with { mut s => { s = studio_own(tag) } } }
 
 pub layer StudioWords.Loaded(speech: freemix.catalog.CatalogSpeech): StudioWords {
     let state: std.sync.Mutex<freemix.catalog.CatalogSpeech> = studio_held(speech)
@@ -34,8 +34,13 @@ pub layer StudioWords.Loaded(speech: freemix.catalog.CatalogSpeech): StudioWords
     fn built_in(tag: str) { studio_built_in(state, tag) }
 }
 
+/// A built-in language: its numbers, and for Spanish what the code has in English only.
+priv fn studio_own(tag: str) -> freemix.catalog.CatalogSpeech {
+    if tag == "es" { freemix.catalog.catalog_pairs_speech("es", "studio", studio_spanish().view_of()) } else { freemix.catalog.catalog_numbers(tag) }
+}
+
 /// The speech for a loaded file in use, or one that only knows the numbers of
 /// the language Studio starts in.
 priv fn studio_speech(f: GuideFiles, language: freemix.ui.GuideLanguage = .En) -> freemix.catalog.CatalogSpeech {
-    if f.at is .Some(at) { freemix.catalog.catalog_speech(f.files[at], "studio") } else { freemix.catalog.catalog_numbers(if language == .Es { "es" } else { "en" }) }
+    if f.at is .Some(at) { freemix.catalog.catalog_speech(f.files[at], "studio") } else { studio_own(if language == .Es { "es" } else { "en" }) }
 }

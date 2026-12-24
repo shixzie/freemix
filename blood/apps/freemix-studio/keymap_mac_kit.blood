@@ -31,6 +31,23 @@ pub extern service KeyKit {
     // Mouse events only.
     @objc("buttonNumber")
     priv fn button(event: Ref) -> i64;
+    // Events of the wheel or a trackpad only.
+    @objc("scrollingDeltaX")
+    priv fn turn_x(event: Ref) -> f64;
+    @objc("scrollingDeltaY")
+    priv fn turn_y(event: Ref) -> f64;
+    @objc("hasPreciseScrollingDeltas")
+    priv fn fine(event: Ref) -> bool;
+    // Events of the system only.
+    @objc("subtype")
+    priv fn subtype(event: Ref) -> i16;
+    @objc("data1")
+    priv fn data(event: Ref) -> i64;
+    // System-wide keys. `id` is two 32-bit numbers that C passes in one
+    // register. No permission is needed: the system gives us only these keys.
+    priv fn hot_target() -> u64 = "GetApplicationEventTarget";
+    priv fn hot_add(code: u32, modifiers: u32, id: u64, target: u64, options: u32, @ptr mut out: [u64]) -> i32 = "RegisterEventHotKey";
+    priv fn hot_drop(key: u64) -> i32 = "UnregisterEventHotKey";
 }
 
 priv fn window_responder(win: Ref) -> Responder needs { OutputKit, KeyKit } {

@@ -1,0 +1,470 @@
+namespace freemix_studio_main
+
+// The Intercom & Output Patch page's session and its mount. The session has a
+// connection of its own, like Scripts. An edit is read again before it is
+// sent: if the project still has what the page showed, one command names that
+// revision. A key goes out at once.
+
+priv const IR_JOB_ROOM: u64 = 8
+priv const IR_FRAME_ROOM: u64 = 2
+priv const IR_LINK_STEP_MS: u64 = 5_000
+priv const IR_LINK_POLL_MS: u64 = 400
+/// How often an edit is checked again after another change of the show came
+/// first. A refusal for the revision proves that nothing was done.
+priv const IR_LINK_TRIES: u64 = 4
+
+priv enum IrJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Refresh
+    /// `epoch` is that of the picture the order was made on.
+    Send { epoch: u64, order: IrOrder }
+}
+
+priv struct IrLinkAnswer { token: u64, outcome: IrOutcome }
+
+priv struct IrFrame { data: IrData, answers: Vec<IrLinkAnswer> = [] }
+
+/// The order under way. `command`: it is no longer only being checked.
+priv struct IrWork { token: u64, wish: IrWish, command: bool = false, id: str = "", until_ms: u64 = 0, tries: u64 = 0 }
+
+priv struct IrLink {
+    nonce: str
+    phase: PluginLinkPhase = .Idle
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    serial: u64 = 0
+    seen: Option<freemix.protocol.AudioRoutesMessage> = .None
+    current: bool = false
+    ask: Option<(str, u64)> = .None
+    poll_at: u64 = 0
+    work: Option<IrWork> = .None
+    last_token: u64 = 0
+    answers: Vec<IrLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line. A live session drops them at once:
+    // one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every request's name.
+priv fn new_ir_link(nonce: str) -> IrLink { IrLink { nonce: nonce.clone() } }
+
+/// `stop`: trying again by itself would not help.
+priv fn ir_link_offline(mut s: IrLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.seen = .None
+    s.current = false
+    s.ask = .None
+    s.work = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= PLUGIN_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = freemix.ui.guide_text(en, es)
+    s.changed = true
+}
+
+priv fn ir_link_write(s: IrLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+priv fn ir_link_lost(mut s: IrLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    ir_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn ir_link_greet(mut s: IrLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext, so it stays on this computer.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return ir_link_offline(mut s, "The intercom is managed only over local control.", "El intercomunicador solo se gestiona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return ir_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return ir_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !ir_link_write(s, "Bearer ${target.token}\n") || !ir_link_write(s, hello) { ir_link_lost(mut s, now_ms) }
+}
+
+/// Begins a new round of reads at `at_ms`.
+priv fn ir_link_again(mut s: IrLink, at_ms: u64) {
+    s.ask = .None
+    s.poll_at = at_ms
+}
+
+/// Advances the session without waiting. Call it every few milliseconds.
+priv fn ir_link_step(mut s: IrLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        ir_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PLUGIN_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return ir_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            ir_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            if s.phase == .Greeting && s.server.is_none() {
+                return ir_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return ir_link_lost(mut s, now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= PLUGIN_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= PLUGIN_LINK_GREET_MS) {
+        return ir_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.work is .Some(work) {
+        if now_ms < work.until_ms { return }
+        // Before the command nothing can have changed.
+        let late: IrOutcome = if work.command { .Unknown } else { .Refused { why: freemix.ui.guide_text("The server did not answer in time. Nothing was changed.", "El servidor no respondió a tiempo. No se cambió nada.") } }
+        ir_link_settle(mut s, late, now_ms)
+    }
+    if !s.wanted {
+        if now_ms.saturating_sub(s.hidden_at) >= PLUGIN_LINK_HIDDEN_MS {
+            ir_link_offline(mut s, "", "", now_ms)
+            s.attempts = 0
+            s.stopped = false
+        }
+        return
+    }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.1) < PLUGIN_LINK_ASK_MS { return }
+        ir_link_again(mut s, now_ms)
+    }
+    if now_ms < s.poll_at { return }
+    s.serial += 1
+    let id = "${s.nonce}-intercom-read-${s.serial}"
+    s.ask = .Some((id.clone(), now_ms))
+    if !ir_link_ask(s, id) { ir_link_lost(mut s, now_ms) }
+}
+
+priv fn ir_link_ask(s: IrLink, id: str) -> bool needs { freemix.client.ClientTransport } {
+    let line = freemix.protocol.encode_client_line(.AudioRoutesRequest(freemix.protocol.AudioRoutesRequest { request_id: id.clone() })) catch { _ => return true }
+    ir_link_write(s, line)
+}
+
+priv fn ir_link_accept(mut s: IrLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => return ir_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms)
+    }
+    match move frame {
+        .CommandResult(result) => {
+            let .Some(work) = s.work else { return }
+            if work.command && work.id == freemix.client.command_result_id(result) { ir_work_result(mut s, result, now_ms) }
+        }
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return ir_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() { return ir_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms) }
+                s.role = .Some(response.granted_role)
+                s.server = .Some(response.server.clone())
+            }
+            .Snapshot(_) => {
+                if s.phase == .Live { return }
+                if s.server.is_none() { return ir_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+                s.phase = .Live
+                s.problem = freemix.ui.guide_text("", "")
+                s.changed = true
+                ir_link_again(mut s, 0)
+            }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return ir_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !ir_link_write(s, answer) { ir_link_lost(mut s, now_ms) }
+            }
+            .AudioRoutes(reply) => {
+                if s.server != .Some(reply.server.clone()) || (try reply.validate()).is_err() { return }
+                if s.work is .Some(work) && !work.command && work.id == reply.request_id {
+                    s.seen = .Some(reply.clone())
+                    return ir_work_command(mut s, reply, now_ms)
+                }
+                if s.ask is .Some(ask) && ask.0 == reply.request_id {
+                    s.seen = .Some(reply.clone())
+                    s.current = true
+                    s.problem = freemix.ui.guide_text("", "")
+                    s.changed = true
+                    ir_link_again(mut s, now_ms.saturating_add(IR_LINK_POLL_MS))
+                }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return ir_link_offline(mut s, "The server refused the intercom session.", "El servidor rechazó la sesión de intercomunicación.", now_ms, true)
+                }
+                let .Some(id) = error.request_id else { return }
+                let code = error.error.code
+                if s.work is .Some(work) && work.id == id {
+                    // Only these are answered before a command is looked at.
+                    let outcome: IrOutcome = if code == "resource_exhausted" { .Unsent }
+                        else if code == "permission_denied" || !work.command { .Refused { why: ir_issue(code) } } else { .Unknown }
+                    return ir_link_settle(mut s, outcome, now_ms)
+                }
+                if s.ask is .Some(ask) && ask.0 == id {
+                    ir_link_again(mut s, now_ms.saturating_add(PLUGIN_LINK_REST_MS))
+                    if code == "resource_exhausted" { return }
+                    s.current = false
+                    s.problem = if code == "permission_denied" { ir_issue(code) } else { freemix.ui.guide_text("The server does not answer about the intercom.", "El servidor no responde sobre el intercomunicador.") }
+                    s.changed = true
+                }
+            }
+            _ => (),
+        },
+    }
+}
+
+// ---- An order ------------------------------------------------------------
+
+priv fn ir_link_settle(mut s: IrLink, outcome: IrOutcome, now_ms: u64) {
+    let .Some(work) = s.work.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds.
+    s.current = false
+    ir_link_again(mut s, now_ms)
+    s.answers.push(IrLinkAnswer { token: work.token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+priv fn ir_link_send(mut s: IrLink, epoch: u64, order: IrOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke, or sent already.
+    if epoch != s.epoch || order.token <= s.last_token { return }
+    s.last_token = order.token
+    if s.phase != .Live || s.work.is_some() {
+        s.answers.push(IrLinkAnswer { token: order.token, outcome: .Unsent })
+        s.changed = true
+        return
+    }
+    // An answer to a read that is out describes the time before the order.
+    ir_link_again(mut s, now_ms)
+    let work = IrWork { token: order.token, wish: order.wish.clone() }
+    if order.wish is .Key { channel, input, generation, down, hold_ms } {
+        return ir_work_send(mut s, move work, .Key { channel, input: freemix.protocol.WireInputId { value: input }, generation, down, hold_ms }, .None, now_ms)
+    }
+    ir_work_read(mut s, move work, now_ms)
+}
+
+/// Reads what the project has now, before the command.
+priv fn ir_work_read(mut s: IrLink, move work: IrWork, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.serial += 1
+    work.id = "${s.nonce}-intercom-check-${s.serial}"
+    work.until_ms = now_ms.saturating_add(IR_LINK_STEP_MS)
+    work.command = false
+    let id = work.id.clone()
+    s.work = .Some(move work)
+    if !ir_link_ask(s, id) { ir_link_lost(mut s, now_ms) }
+}
+
+priv fn ir_routes_channel(m: freemix.protocol.AudioRoutesMessage, number: u8) -> Option<freemix.protocol.IntercomChannel> {
+    for c in m.channels { if c.number == number { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn ir_work_command(mut s: IrLink, now: freemix.protocol.AudioRoutesMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(work) = s.work.take() else { return }
+    let same = match work.wish {
+        .Put { channel, seen } => ir_routes_channel(now, channel.number) == seen,
+        .Remove { number, seen } => ir_routes_channel(now, number) == seen,
+        .Patch { seen, .. } => now.patch == seen,
+        .Key { .. } => true,
+    }
+    let operation: freemix.protocol.AudioRouteCommand = match work.wish {
+        .Put { channel, .. } => .PutChannel { channel: channel.clone() },
+        .Remove { number, .. } => .RemoveChannel { number },
+        .Patch { patch, .. } => .SetPatch { patch: patch.clone() },
+        .Key { channel, input, generation, down, hold_ms } => .Key { channel, input: freemix.protocol.WireInputId { value: input }, generation, down, hold_ms },
+    }
+    if !same || now.locked {
+        s.work = .Some(move work)
+        let why = if now.locked { ir_issue("project_locked") } else { freemix.ui.guide_text("Somebody changed it first. Check it and press again.", "Alguien lo cambió antes. Compruébalo y pulsa otra vez.") }
+        return ir_link_settle(mut s, .Refused { why }, now_ms)
+    }
+    ir_work_send(mut s, move work, operation, .Some(now.revision), now_ms)
+}
+
+priv fn ir_work_send(mut s: IrLink, move work: IrWork, operation: freemix.protocol.AudioRouteCommand, revision: Option<u64>, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.serial += 1
+    work.command = true
+    work.id = "${s.nonce}-intercom-${work.token}-${s.serial}"
+    work.until_ms = now_ms.saturating_add(IR_LINK_STEP_MS)
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: work.id.clone(), idempotency_key: work.id.clone(),
+        expected_revision: revision, deadline_ms: .None, payload: .AudioRoute { operation: operation.clone() },
+    })) catch {
+        _ => {
+            s.work = .Some(move work)
+            return ir_link_settle(mut s, .Unsent, now_ms)
+        }
+    }
+    s.work = .Some(move work)
+    // Part of the line may have left.
+    if !ir_link_write(s, line) { ir_link_lost(mut s, now_ms) }
+}
+
+/// Only a refusal that names its reason proves that nothing was done.
+priv fn ir_work_result(mut s: IrLink, result: freemix.protocol.CommandResult, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match result {
+        .Accepted { .. } => ir_link_settle(mut s, .Done, now_ms),
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" || code == "unavailable" { return ir_link_settle(mut s, .Unknown, now_ms) }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) {
+                let .Some(work) = s.work.take() else { return }
+                work.tries += 1
+                if work.tries < IR_LINK_TRIES { return ir_work_read(mut s, move work, now_ms) }
+                s.work = .Some(move work)
+                return ir_link_settle(mut s, .Refused { why: freemix.ui.guide_text("The project is changing too quickly. Nothing was done. Try again.", "El proyecto está cambiando demasiado rápido. No se hizo nada. Inténtalo otra vez.") }, now_ms)
+            }
+            ir_link_settle(mut s, .Refused { why: ir_issue(if fields.is_empty() { code } else { fields[0].code }) }, now_ms)
+        }
+    }
+}
+
+priv fn ir_link_job(mut s: IrLink, job: IrJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let retry = false
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            retry = visible
+        }
+        .Refresh => {
+            retry = true
+            if s.work.is_none() { ir_link_again(mut s, now_ms) }
+        }
+        .Send { epoch, order } => ir_link_send(mut s, epoch, order, now_ms),
+    }
+    if retry && s.phase == .Idle {
+        s.stopped = false
+        s.attempts = 0
+        s.retry_at = now_ms
+        s.problem = freemix.ui.guide_text("", "")
+    }
+    s.changed = true
+}
+
+priv fn ir_link_frame(s: IrLink) -> IrFrame {
+    let answers: Vec<IrLinkAnswer> = []
+    for a in s.answers { answers.push(IrLinkAnswer { token: a.token, outcome: a.outcome.clone() }) }
+    let data = IrData { online: s.phase == .Live, epoch: s.epoch, role: s.role, problem: s.problem.clone(), current: s.current && s.work.is_none() }
+    if s.seen is .Some(m) {
+        data.locked = m.locked
+        data.channels = m.channels.clone()
+        data.talkers = m.talkers.clone()
+        data.microphones = m.microphones.clone()
+        data.patch = m.patch.clone()
+    }
+    IrFrame { data, answers }
+}
+
+/// Owns the session until `jobs` is closed. Nothing that still waits then is sent.
+priv fn ir_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<IrJob>, frames: std.sync.Channel<IrFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_ir_link(nonce)
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..IR_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => ir_link_job(mut s, job, now),
+                    .Err(.Closed) => {
+                        freemix.client.ClientTransport.reset()
+                        return
+                    }
+                    .Err(.Empty) => break,
+                }
+            }
+            ir_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(ir_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch {
+                _ => {
+                    freemix.client.ClientTransport.reset()
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The page and what it knows of its session. Main thread.
+priv struct IrMount {
+    state: IrState = IrState {}
+    data: IrData = IrData {}
+    own: IrOwn = IrOwn {}
+    told: bool = false
+}
+
+priv fn ir_mount_take(mut m: IrMount, move frame: IrFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
+        for answer in frame.answers { ir_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    m.data = frame.data.clone()
+    ir_sync(mut m.state, m.data)
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+priv fn ir_mount_pull(mut m: IrMount, visible: bool, jobs: std.sync.Channel<IrJob>, frames: std.sync.Channel<IrFrame>) {
+    while frames.try_recv() is .Ok(frame) { ir_mount_take(mut m, move frame) }
+    ir_sync(mut m.state, m.data)
+    let wanted = visible || m.state.out.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+}
+
+priv fn ir_mount_press(mut m: IrMount, tag: i64, jobs: std.sync.Channel<IrJob>) {
+    if tag == IR_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let .Some(order) = ir_press(mut m.state, m.data, tag) else { return }
+    let token = order.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, order: move order }) is .Err(_) { ir_answer(mut m.state, token, .Unsent) }
+}
+
+/// Call after the worker has ended. True: an order may or may not have been done.
+priv fn ir_mount_end(mut m: IrMount, frames: std.sync.Channel<IrFrame>) -> bool {
+    while frames.try_recv() is .Ok(frame) { ir_mount_take(mut m, move frame) }
+    let open = m.state.out.is_some()
+    m.state = IrState {}
+    m.data = IrData {}
+    m.own = IrOwn {}
+    open
+}
+
+priv fn ir_mount_reported(m: IrMount) -> bool { !m.data.problem.en.is_empty() || (m.data.online && m.data.current) }

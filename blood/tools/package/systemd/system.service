@@ -1,0 +1,56 @@
+[Unit]
+Description=FreeMix live production daemon
+Documentation=man:freemixd(1)
+After=network-online.target time-sync.target sound.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=freemix
+Group=freemix
+SupplementaryGroups=video audio
+StateDirectory=freemix
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/freemix
+Environment=HOME=/var/lib/freemix
+Environment="FREEMIX_OPTIONS=--native-media --listen 127.0.0.1:8870 --control-listen 127.0.0.1:8871"
+EnvironmentFile=-/etc/default/freemix
+ExecStart=@PREFIX@/lib/freemix/start /var/lib/freemix $FREEMIX_OPTIONS
+
+# A crash starts it again with the saved show. A stop on purpose ends with 0,
+# and bad options with 2: starting again would not help those.
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2 126 127
+# SIGTERM goes to freemixd alone, which finishes recordings and ends FFmpeg
+# itself. Whatever is left after that is killed.
+KillMode=mixed
+TimeoutStopSec=60
+LimitNOFILE=65536
+
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Not set on purpose. RestrictNamespaces: Chromium builds its own sandbox for
+# browser inputs from user namespaces. MemoryDenyWriteExecute: its JavaScript
+# needs such memory. PrivateDevices: capture devices are real devices.
+# Recording outside /var/lib/freemix needs a drop-in with ReadWritePaths=/DIR.
+
+[Install]
+WantedBy=multi-user.target

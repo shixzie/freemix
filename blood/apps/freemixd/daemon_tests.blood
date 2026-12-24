@@ -2,7 +2,8 @@ namespace freemixd_main
 
 // A test must explicitly opt into either of the asynchronous host services.
 priv bundle DetachedLiveDesks = {
-    SurfaceBook.Off, ScriptDisk.Off, StatisticsDesk.Off, GuestStudio.Off, DiscFeeds.Off, TelestratorDesk.Off, SocialDesk.Off, RtmpInlets.Off, RtmpTape.Off, LutQueue.Off, DeckQueue.Off,
+    Vetting.Off,
+    Admissions.Off, StingerPasses.Off, SurfaceBook.Off, ScriptDisk.Off, StatisticsDesk.Off, GuestStudio.Off, DiscFeeds.Off, TelestratorDesk.Off, SocialDesk.Off, RtmpInlets.Off, RtmpTape.Off, LutQueue.Off, DeckQueue.Off,
 }
 priv bundle DetachedWorkers = {
     TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.playback.LiveClips.Off, DetachedLiveDesks,

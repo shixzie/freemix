@@ -1,0 +1,113 @@
+namespace freemix.control
+
+// Commands go in as the daemon submits them for a client: scoped to the
+// principal of its session, then answered under the client's own id.
+
+priv fn acr_caller(actor: freemix.protocol.Actor) -> freemix.ingress.CallerContext {
+    let id: u64 = if actor is .Agent { freemix.protocol.agent_principal(1) } else { 1 }
+    freemix.ingress.CallerContext { principal_id: id, session_id: 9, role: .Operator }
+}
+
+/// Everything a client can write to look like somebody else.
+priv fn acr_claims(actor: freemix.protocol.Actor) -> Vec<str> {
+    let sha = std.text.repeat("0a", 32)
+    let other = if actor is .Agent { "peer" } else { "agent" }
+    ["${other}-1-${sha}", "${other}-${sha}", "${other}-key-1", "${other}"].to_vec()
+}
+
+priv fn acr_seen(core: ControlCore) -> Option<freemix.protocol.Actor> {
+    if core.batches[core.batches.len() - 1].actor is .Some(word) { freemix.protocol.Actor.from_token(word) } else { .None }
+}
+
+test "actor: no id or key of a client changes who the journal, the receipts and the events name" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        for actor in [freemix.protocol.Actor.Person, freemix.protocol.Actor.Agent] {
+            for claim in acr_claims(actor) {
+                let before = core.revision()
+                assert sc_issue(recovery_submit(mut core, acr_caller(actor), pc_cmd(claim, claim, .Cut))?) == "accepted"
+                assert core.revision() == before + 1 && acr_seen(core) == .Some(actor)
+                let line = freemix.protocol.encode_server_line(.DurableEventBatch(core.batches[core.batches.len() - 1].clone()))?
+                assert line.contains("\"actor\":\"${actor.token()}\"")
+                assert freemix.protocol.decode_server_line(line)? is .DurableEventBatch(back) && back.actor == .Some(actor.token())
+                let rows = freemix.persistence.scan_journal(SW_ROOT)?.records
+                let last = rows[rows.len() - 1].clone()
+                assert last.revision == before + 1 && freemix.protocol.journal_actor(last.idempotency_key) == .Some(actor)
+                assert !last.idempotency_key.contains(claim) && last.receipt is .Some(kept) && kept.idempotency_key == last.idempotency_key
+            }
+        }
+        // What the daemon does by itself has nobody behind it.
+        assert sc_issue(control_submit_at(mut core, acr_caller(.Agent), pc_cmd("clock-1", "clock-1", .Cut), 1)?) == "accepted"
+        assert acr_seen(core).is_none()
+    }
+}
+
+test "actor: a retry, a restart and the other kind of session with the same key leave the first actor alone" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sc_issue(recovery_submit(mut core, acr_caller(.Agent), pc_cmd("one", "take", .Cut))?) == "accepted"
+        let after = core.revision()
+        assert sc_issue(recovery_submit(mut core, acr_caller(.Agent), pc_cmd("two", "take", .Cut))?) == "accepted" && core.revision() == after
+        let back = recover_control_core(sw_config(), SW_ROOT)?
+        assert back.revision() == after
+        assert sc_issue(recovery_submit(mut back, acr_caller(.Agent), pc_cmd("three", "take", .Cut))?) == "accepted" && back.revision() == after
+        let first = freemix.persistence.scan_journal(SW_ROOT)?.records
+        assert freemix.protocol.journal_actor(first[first.len() - 1].idempotency_key) == .Some(.Agent)
+        // A person cannot read or take over the receipt of an agent.
+        assert read_peer_receipt(back, acr_caller(.Person), pc_cmd("four", "take", .Cut)).is_none()
+        assert sc_issue(recovery_submit(mut back, acr_caller(.Person), pc_cmd("four", "take", .Cut))?) == "accepted"
+        assert back.revision() == after + 1 && acr_seen(back) == .Some(.Person)
+        let rows = freemix.persistence.scan_journal(SW_ROOT)?.records
+        assert rows.len() == first.len() + 1 && rows[first.len() - 1] == first[first.len() - 1]
+    }
+}
+
+test "actor: the log of a script names the session that started and stopped it, whatever the ids say" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let source = sw_send(mut core, WASM_CUTTER)?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "accepted"
+        assert sc_issue(recovery_submit(mut core, acr_caller(.Person), pc_cmd("agent-1", "agent-1", .RunScript { script: 1 }))?) == "accepted"
+        assert sc_issue(recovery_submit(mut core, acr_caller(.Agent), pc_cmd("peer-1", "peer-1", .StopScript { runs: [] }))?) == "accepted"
+        assert sw_log(mut core, 1)? == ["started by operator", "stopped by an agent as operator"]
+    }
+}
+
+test "actor: what comes through an adapter is automation, whoever's token it has, and a client cannot say so" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let kinds: [freemix.protocol.Adapter] = [.Vmix, .Osc, .Surface]
+        for kind in kinds {
+            for owner in [freemix.protocol.Actor.Person, freemix.protocol.Actor.Agent] {
+                let caller = freemix.ingress.CallerContext { via: .Some(kind), ..acr_caller(owner) }
+                let key = "peer-1-${std.text.repeat("0a", 32)}"
+                assert sc_issue(recovery_submit(mut core, caller, pc_cmd("one", key, .Cut))?) == "accepted" && acr_seen(core) == .Some(.Automation(kind))
+                let after = core.revision()
+                assert sc_issue(recovery_submit(mut core, caller, pc_cmd("two", key, .Cut))?) == "accepted" && core.revision() == after
+                let rows = freemix.persistence.scan_journal(SW_ROOT)?.records
+                assert freemix.protocol.journal_actor(rows[rows.len() - 1].idempotency_key) == .Some(.Automation(kind))
+                // The owner of the token has another receipt for that key.
+                assert read_peer_receipt(core, acr_caller(owner), pc_cmd("three", key, .Cut)).is_none()
+            }
+        }
+        for claim in ["automation:vmix-1-${std.text.repeat("0a", 32)}", "automation:schedule-1-2", "automation:script:1-1-2-1"] {
+            assert sc_issue(recovery_submit(mut core, acr_caller(.Person), pc_cmd(claim, claim, .Cut))?) == "accepted" && acr_seen(core) == .Some(.Person)
+        }
+        let after = core.revision()
+        let back = recover_control_core(sw_config(), SW_ROOT)?
+        let vmix = freemix.ingress.CallerContext { via: .Some(.Vmix), ..acr_caller(.Person) }
+        assert sc_issue(recovery_submit(mut back, vmix, pc_cmd("late", "peer-1-${std.text.repeat("0a", 32)}", .Cut))?) == "accepted" && back.revision() == after
+    }
+}
+
+test "actor: a script that runs on is not the one who started it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("own.freemix").with_checkpoint_cadence(0, 0), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        sp_start(mut core, 1, "cut 3\nwait 5\ncut 2\n")?
+        for frame in 1..=7u64 { let _ = sp_tick(mut core, frame) }
+        assert acr_seen(core) == .Some(.Automation(.Script(1)))
+        let rows = freemix.persistence.scan_journal("own.freemix")?.records
+        assert freemix.protocol.journal_actor(rows[rows.len() - 1].idempotency_key) == .Some(.Automation(.Script(1)))
+    }
+}

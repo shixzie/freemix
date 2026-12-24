@@ -1,0 +1,450 @@
+namespace freemixd_main
+
+// Long Stinger clips through the real loader, engine tick, worker turn and picture cache. The decoder is
+// scripted, so a test says how far it gets. A picture carries its ordinal, the file version and its input.
+
+priv const PAGED_BYTES: u64 = 1920 * 1080 * 4
+priv const PAGED_FRAMES: u64 = 60
+
+@derive(Copy)
+priv struct ReelReader { id: u64, input: u8, version: u8, sound: bool, next: u64 = 0 }
+
+priv struct ReelState {
+    readers: Vec<ReelReader> = []
+    opened: u64 = 0
+    version: u8 = 1
+    gone: bool = false
+    /// Pictures that passes may still decode.
+    credit: u64 = std.u64.MAX
+    reserved: u64 = 0
+    most: u64 = 0
+}
+
+priv service ReelBench {
+    fn credit(pictures: u64)
+    fn replace(gone: bool)
+    fn passes() -> u64
+    fn opened() -> u64
+    fn most() -> u64
+}
+
+priv fn reel_number(spec: freemix.live_source.SourceSpec) -> u8 {
+    let .Clips { clips, .. } = spec.input else { return 0 }
+    for n in 0..8u64 { if clips[0].path == "show/assets/s${n}.mov" { return n.to_u8() } }
+    99
+}
+
+priv fn reel_picture(ordinal: u64, version: u8, input: u8) -> freemix.types.RawVideo {
+    let data = Vec.zeroed_u8(PAGED_BYTES)
+    data[0] = ordinal.to_u8()
+    data[1] = version
+    data[2] = input
+    data[3] = 128
+    freemix.types.RawVideo { format: freemix.sim.sim_video_format(1920, 1080, freemix.types.FPS_30), pts_ns: 0, duration_ns: 1, data: move data }
+}
+
+priv fn reel_block(mut s: ReelState, id: u64, samples: u64) -> freemix.live_source.Block {
+    let wait = freemix.live_source.Block { state: .Buffering }
+    for i in 0..s.readers.len() {
+        let r = s.readers[i]
+        if r.id != id { continue }
+        if s.gone { return freemix.live_source.Block { state: .Failed { error: .Replaced } } }
+        if r.next >= PAGED_FRAMES { return freemix.live_source.Block { state: .Ended } }
+        if !r.sound {
+            if s.credit == 0 { return move wait }
+            if s.credit != std.u64.MAX { s.credit -= 1 }
+        }
+        s.readers[i].next += 1
+        return freemix.live_source.Block { state: .Playing, image: .Some(reel_picture(r.next, r.version, r.input))
+            audio: if r.sound { .Some(Vec.filled(samples * 2, 0.25f32)) } else { .None } }
+    }
+    move wait
+}
+
+priv fn reel_open(mut s: ReelState, spec: freemix.live_source.SourceSpec) -> u64 {
+    s.opened += 1
+    s.readers.push(ReelReader { id: s.opened, input: reel_number(spec), version: s.version, sound: spec.audio })
+    s.opened
+}
+
+priv layer ReelDecoder: freemix.live_source.Sources, ReelBench {
+    let state: std.sync.Mutex<ReelState> = std.sync.Mutex.new(ReelState {})
+    fn credit(pictures: u64) { state.with { mut s => s.credit = pictures } }
+    fn replace(gone: bool) { state.with { mut s => s.version += 1; s.gone = gone } }
+    fn passes() -> u64 { state.with { mut s => (s.readers.filter { r => !r.sound }).len() } }
+    fn opened() -> u64 { state.with { mut s => s.opened } }
+    fn most() -> u64 { state.with { mut s => s.most } }
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 { state.with { mut s => reel_open(mut s, spec) } }
+    fn poll(budget_ms: u64) {}
+    fn read(id: u64, frames: u64) -> freemix.live_source.Block { state.with { mut s => reel_block(mut s, id, frames) } }
+    fn pause(id: u64) {}
+    fn resume(id: u64) {}
+    fn seek(id: u64, clip: u64, at_ms: u64) {}
+    fn reconfigure(id: u64, spec: freemix.live_source.SourceSpec, clip: u64, at_ms: u64) {}
+    fn set_speed(id: u64, basis_points: u32, mute: bool) {}
+    fn set_repeat(id: u64, repeat: bool) {}
+    fn restart(id: u64) {}
+    fn status(id: u64) -> freemix.live_source.SourceStatus {
+        let gone = state.with { mut s => s.gone }
+        freemix.live_source.SourceStatus {
+            id, state: if gone { .Failed { error: .Replaced } } else { .Paused }, parked: !gone, paused: false, generation: 1, clip: 0, position_ms: 0,
+            duration_ms: .None, growth: .None, buffered_frames: 0, buffered_samples: 0, dropped: 0, underruns: 0,
+            reconnects: 0, last_error: .None, message_bytes: 0,
+        }
+    }
+    fn reserve_stinger_bytes(bytes: u64) { state.with { mut s => s.reserved = bytes; s.most = std.num.max(s.most, bytes) } }
+    fn list() -> Vec<u64> { state.with { mut s => s.readers.map { r => r.id } } }
+    fn close(id: u64) { state.with { mut s => s.readers.retain { r => r.id != id } } }
+}
+
+priv struct ReelRig { live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, hands: Vec<StingerHand> = [] }
+
+priv fn reel_input(n: u64) -> freemix.types.InputId { aid(101 + n) }
+
+/// `count` movies in as many slots, admitted by the roster like any other, cut at 20 + slot.
+priv fn reel_rig(count: u64) -> ReelRig needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes,
+    freemix.live_source.ScreenFeeds, std.sys.Fs, std.test.Asserts } fails { BootError, MediaError, std.sys.IoError, freemix.codec.ProbeError, freemix.engine.EngineLoadError } {
+    let p = default_demo_project()?
+    p.settings.frame_rate = freemix.types.FPS_30
+    p.settings.video.rate = p.settings.frame_rate
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    for i in 0..2 {
+        p.inputs[i].kind = .Simulated { video: .Solid { red: 0, green: 0, blue: if i == 0 { 0 } else { 200 }, alpha: 255 }, audio: .Silence
+            video_format: freemix.model.SimulatedVideoFormat {} }
+    }
+    std.sys.Fs.make_dir_all("show/assets")?
+    for n in 0..count {
+        let row = p.inputs[2].clone()
+        row.id = reel_input(n)
+        row.name = "Sting ${n}"
+        row.kind = .Media { asset_uri: "asset://s${n}.mov", playback: freemix.model.MediaPlaybackSettings {} }
+        p.inputs.push(move row)
+        let strip = p.input_audio_strips[2].clone()
+        strip.input = reel_input(n)
+        p.input_audio_strips.push(move strip)
+        std.sys.Fs.write_atomic("show/assets/s${n}.mov", b"sample")?
+    }
+    p.secondary_mixes = [freemix.model.SecondaryMixConfig { number: 12, name: "Upper",
+        program: .Input { input: p.inputs[0].id }, preview: .Some(.Input { input: p.inputs[1].id }) }]
+    let show = freemix.engine.from_project(p)?
+    show.switcher.stinger_on_next_tick = true
+    let live = test_roster(p)?
+    let info = freemix.codec.parse_probe("{\"format\":{\"format_name\":\"mov\",\"duration\":\"2\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"avg_frame_rate\":\"30/1\",\"disposition\":{\"default\":1,\"attached_pic\":0}}]}", 4)?
+    show.input_generation += 1
+    for _ in 0..40u64 {
+        admit_edits(mut live, mut show, p)
+        if live.feeds.len() == count { break }
+        if InputQueue.idle() { continue }
+        let job = pending_request()?
+        let name = job.ticket.input.value - 101
+        let path = "show/assets/s${name}.mov"
+        let binding = MovieBinding { path: path.clone(), root: "show", uri: "asset://s${name}.mov", canvas: job.canvas, original: .Some(std.sys.Fs.lstat(path)?) }
+        assert InputQueue.finish(InputResult { ticket: job.ticket, result: .Ok(.Movie { binding, info: info.clone() }) })
+    }
+    assert live.feeds.len() == count
+    for n in 0..count {
+        show.switcher.stingers[n].descriptor = .Some(freemix.switcher.StingerDescriptor { media_input: reel_input(n)
+            cut_point_frames: 20 + n.to_u32(), audio_policy: .StingerOnly, preload: true, missing_media_fallback: .KeepProgram })
+    }
+    ReelRig { live: move live, show: move show, project: move p }
+}
+
+/// One frame of the daemon, without the parts that Stingers do not touch, then `turns` of the worker.
+priv fn reel_tick(mut r: ReelRig, turns: u64) needs { StingerPasses, freemix.live_source.Sources, std.sys.Fs } {
+    let _ = seq_tick(mut r.show)
+    reconcile_stingers(mut r.live, r.show)
+    roll_stingers(mut r.live.stingers, mut r.live.video, r.show)
+    let steps: Vec<MediaStep> = []
+    stinger_changes(r.live, r.show, r.project, mut steps)
+    seq_arm(mut r.show, steps)
+    pump_stingers(mut r.live.stingers, mut r.live.video, r.live.feeds)
+    for _ in 0..turns { stinger_turn(mut r.hands) }
+}
+
+priv fn reel_settle(mut r: ReelRig, count: u64) -> bool needs { StingerPasses, freemix.live_source.Sources, std.sys.Fs } {
+    for _ in 0..60 * count {
+        reel_tick(mut r, 1)
+        let ready = 0u64
+        for slot in r.show.switcher.stingers { if slot.preload_state == .Ready { ready += 1 } }
+        if ready == count { return true }
+    }
+    false
+}
+
+priv fn reel_fire(mut r: ReelRig, mix: u8, slot: u8) needs { std.test.Asserts } {
+    r.show = with_input(r.show, .ApplyMixEffect { targets: [mix], effect: .Stinger { slot, duration_frames: 60 } })
+}
+
+/// What a take at `ordinal` shows: ordinal, file version and input of the picture.
+priv fn reel_shown(r: ReelRig, slot: u64, ordinal: u64) -> (u64, u8, u8) {
+    for clip in freemix.live_video.stinger_tags(r.live.video, reel_input(slot), ordinal) { return clip }
+    (999, 0, 0)
+}
+
+priv fn reel_late(r: ReelRig, slot: u64) -> u64 {
+    for load in r.live.stingers.loads { if load.input == reel_input(slot) { return load.report.late } }
+    999
+}
+
+test "stinger paging: eight 1080p clips of two seconds load within the bound and play every picture once" {
+    provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+        let r = reel_rig(8)?
+        assert reel_settle(mut r, 8)
+        let pool = r.live.stingers
+        // Eight pictures and the sound of each clip. A parked pass has none.
+        let sound = 2u64 * 48_000 * 8
+        assert pool.bytes == 8 * (8 * PAGED_BYTES + sound)
+        assert pool.bytes <= freemix.live_video.STINGER_PICTURE_LIMIT
+        assert pool.roll.count == 8 && pool.roll.bytes == 0 && ReelBench.passes() == 8
+        for load in pool.loads { assert load.report.frames == PAGED_FRAMES && load.report.state == "ready" && load.head == 8 }
+        for slot in 0..8u64 {
+            let before = r.show.switcher.mixes[0].program
+            reel_fire(mut r, 1, slot.to_u8() + 1)
+            for n in 0..60u64 {
+                reel_tick(mut r, 1)
+                let .Some(run) = r.show.switcher.mixes[0].transition else { assert false; return }
+                assert run.elapsed_frames.to_u64() == n
+                assert reel_shown(r, slot, n) == (n, 1u8, slot.to_u8())
+                // The cut falls on its frame.
+                assert (r.show.switcher.mixes[0].program == before) == (n < 20 + slot)
+            }
+            reel_tick(mut r, 1)
+            assert r.show.switcher.mixes[0].transition.is_none() && reel_late(r, slot) == 0
+        }
+        // One take on air at a time adds its ring and queue.
+        assert ReelBench.most() == 8 * (8 * PAGED_BYTES + sound) + 9 * PAGED_BYTES
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == 0 && r.live.stingers.roll.bytes == 0 && r.live.stingers.roll.count == 0
+    } }
+}
+
+test "stinger paging: a retake, another slot and another mix each play their own pass from the first picture" {
+    provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+        let r = reel_rig(2)?
+        assert reel_settle(mut r, 2)
+        let tickets: Vec<u64> = []
+        for take in 0..3u64 {
+            // Straight after the last frame of the take before, with no frame between.
+            reel_fire(mut r, 1, 1)
+            for n in 0..60u64 {
+                if take == 1 && n == 10 { reel_fire(mut r, 12, 2) }
+                if take == 2 && n == 13 { reel_fire(mut r, 12, 1) }
+                reel_tick(mut r, 1)
+                assert reel_shown(r, 0, n) == (n, 1u8, 0u8)
+                if take == 1 && n >= 10 { assert reel_shown(r, 1, n - 10) == (n - 10, 1u8, 1u8) }
+                if take == 2 && n >= 13 { assert reel_shown(r, 0, n - 13) == (n - 13, 1u8, 0u8) }
+                for run in r.live.stingers.loads[0].runs {
+                    if run.ticket is .Some(ticket) && !tickets.contains(ticket) { tickets.push(ticket) }
+                }
+            }
+            if take < 2 { for _ in 0..(if take == 1 { 10u64 } else { 0u64 }) { reel_tick(mut r, 1) } }
+            // The run ends on the frame of the next take.
+            let _ = seq_tick(mut r.show)
+        }
+        assert tickets.len() == 4 && reel_late(r, 0) == 0 && reel_late(r, 1) == 0
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } }
+}
+
+test "stinger paging: a late decoder holds the last picture, keeps the cut and the end, and skips to the due picture" {
+    provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+        let r = reel_rig(1)?
+        assert reel_settle(mut r, 1)
+        // Eight pictures are in memory. The decoder makes those and four more, and stops until frame 30.
+        ReelBench.credit(12)
+        let before = r.show.switcher.mixes[0].program
+        reel_fire(mut r, 1, 1)
+        for n in 0..60u64 {
+            if n == 30 { ReelBench.credit(std.u64.MAX) }
+            reel_tick(mut r, if n >= 30 { 8 } else { 1 })
+            let .Some(run) = r.show.switcher.mixes[0].transition else { assert false; return }
+            // Not one frame is waited for.
+            assert run.elapsed_frames.to_u64() == n && (r.show.switcher.mixes[0].program == before) == (n < 20)
+            let (shown, _, _) = reel_shown(r, 0, n)
+            if n < 12 { assert shown == n } else if n <= 30 { assert shown <= n && shown >= 7 } else if n > 40 { assert shown == n }
+            assert shown <= n
+        }
+        let late = reel_late(r, 0)
+        assert late >= 19 && late <= 40
+        reel_tick(mut r, 1)
+        assert r.show.switcher.mixes[0].transition.is_none()
+        assert describe_media(r.live).stinger_buffers[0].late == late
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } }
+}
+
+test "stinger paging: an aborted take leaves nothing and a replaced file is refused, never mixed in" {
+    provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+        let r = reel_rig(1)?
+        assert reel_settle(mut r, 1)
+        reel_fire(mut r, 1, 1)
+        for _ in 0..25 { reel_tick(mut r, 1) }
+        assert reel_shown(r, 0, 24) == (24u64, 1u8, 0u8)
+        r.show.switcher.mixes[0].transition = .None
+        reel_tick(mut r, 1)
+        // Only what stays in memory is left, and one pass that waits.
+        assert reel_shown(r, 0, 24).0 == 7 && r.live.stingers.roll.count == 1
+        reel_tick(mut r, 2)
+        assert ReelBench.passes() == 1
+        // The file goes during a take. The pass on air has it open in real life; here it fails too.
+        reel_fire(mut r, 1, 1)
+        for n in 0..60u64 {
+            if n == 15 { ReelBench.replace(true) }
+            reel_tick(mut r, 1)
+            let (shown, version, _) = reel_shown(r, 0, n)
+            assert version == 1 && shown <= n
+        }
+        for _ in 0..3 { reel_tick(mut r, 1) }
+        let report = describe_media(r.live).stinger_buffers[0].clone()
+        assert report.state == "failed" && report.fault == .Some("SourceError.Replaced") && report.bytes == 0 && report.rolling == 0 && report.late > 0
+        assert r.show.switcher.stingers[0].preload_state == .Missing && r.live.stingers.bytes == 0 && r.live.stingers.roll.count == 0
+        // The slot says so before the next take, which follows its fallback.
+        let program = r.show.switcher.mixes[0].program
+        r.show = with_input(r.show, .ApplyMixEffect { targets: [1], effect: .Stinger { slot: 1, duration_frames: 60 } })
+        assert r.show.switcher.mixes[0].transition.is_none() && r.show.switcher.mixes[0].program == program
+        // Asked for again with the file whole, all of it is the new version.
+        ReelBench.replace(false)
+        let generation = report.generation
+        retry_stinger(mut r.live.stingers, 101)
+        assert reel_settle(mut r, 1) && r.live.stingers.loads[0].report.generation > generation
+        reel_fire(mut r, 1, 1)
+        for n in 0..60u64 {
+            reel_tick(mut r, 1)
+            assert reel_shown(r, 0, n) == (n, 3u8, 0u8)
+        }
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        reel_tick(mut r, 1)
+    } }
+}
+
+test "stinger paging: a T-bar that runs back starts a new pass and shows no picture from beyond its place" {
+    provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+        let r = reel_rig(1)?
+        assert reel_settle(mut r, 1)
+        let from = r.show.switcher.mixes[0].program
+        let .Some(to) = r.show.switcher.mixes[0].preview else { assert false; return }
+        let bar = freemix.switcher.TBarState { kind: .Stinger { slot: 1 }, from, to, interval_start: 0, position: 0, clip_frames: 60 }
+        for at in [0u64, 10, 40, 40, 12, 12, 12, 59, 59, 2, 30, 30, 30] {
+            bar.position = (at * 10_000 / 60 + 1).to_u16()
+            r.show.switcher.mixes[0].t_bar = .Some(bar)
+            reel_tick(mut r, 80)
+            assert reel_shown(r, 0, at).0 <= at
+            // The turns above follow the render, so a jump holds for one frame.
+            reel_tick(mut r, 80)
+            reel_tick(mut r, 80)
+            for _ in 0..20 { reel_tick(mut r, 8) }
+            assert reel_shown(r, 0, at) == (at, 1u8, 0u8)
+        }
+        assert r.live.stingers.roll.count <= 2
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } }
+}
+
+test "stinger paging: pictures drawn from a pass keep their alpha over both sides of the cut" {
+    provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+        let r = reel_rig(1)?
+        assert reel_settle(mut r, 1)
+        reel_fire(mut r, 1, 1)
+        for n in 0..60u64 {
+            reel_tick(mut r, 1)
+            if n != 3 && n != 19 && n != 20 && n != 21 && n != 59 { continue }
+            let project = freemix.control.project_from_show(r.project, r.show)
+            let out = freemix.live_video.render(mut r.live.video, r.show, project, r.live.frames, .Program, 1920, 1080)?
+            let blue = if n < 20 { 0u64 } else { 200u64 }
+            assert out.data[0] == seq_part(n, 128) && out.data[1] == seq_part(1, 128)
+            assert out.data[2] == seq_part(blue, 127) && out.data[3] == 255
+            // Clear pixels of the clip leave the bus alone.
+            assert out.data[4] == 0 && out.data[6].to_u64() == blue
+        }
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } }
+}
+
+test "stinger paging: a ring keeps its bound, drops what is over and refuses a cancelled ticket" {
+    provide { StingerPasses.Live } {
+        let spec = freemix.live_source.SourceSpec { input: .Clips { clips: [freemix.live_source.Clip { path: "a" }], repeat: false } }
+        let small = freemix.types.RawVideo { format: freemix.sim.sim_video_format(1, 1, freemix.types.FPS_30), pts_ns: 0, duration_ns: 1, data: [1u8, 2, 3, 4] }
+        for ticket in [1u64, 2] { assert StingerPasses.order(StingerOrder { ticket, spec: spec.clone(), skip: 6 }) }
+        assert StingerPasses.orders().len() == 2 && StingerPasses.orders().is_empty()
+        assert StingerPasses.room(1) == .Some(0) && !StingerPasses.put(1, StingerPicture { ordinal: 6, frame: small.clone() })
+        StingerPasses.start(1, 4)
+        for n in 6..12u64 { assert StingerPasses.put(1, StingerPicture { ordinal: n, frame: small.clone() }) == (n < 10) }
+        assert StingerPasses.room(1) == .Some(0) && StingerPasses.take(1, 5).is_none()
+        let .Some(next) = StingerPasses.take(1, 8) else { assert false; return }
+        assert next.ordinal == 8 && StingerPasses.room(1) == .Some(3)
+        // Behind the take, a newer picture replaces the older one instead of waiting for a place.
+        StingerPasses.start(1, 2)
+        assert StingerPasses.take(1, 20).is_some()
+        for n in 10..18u64 { assert StingerPasses.room(1) == .Some(2) && StingerPasses.put(1, StingerPicture { ordinal: n, frame: small.clone() }) }
+        let .Some(newest) = StingerPasses.take(1, 20) else { assert false; return }
+        assert newest.ordinal == 17
+        // One overdue picture and two ahead of it: the room and what is accepted agree.
+        for n in 20..24u64 {
+            let room = StingerPasses.room(1) ?? 0
+            assert StingerPasses.put(1, StingerPicture { ordinal: n, frame: small.clone() }) == (room > 0) && (room > 0) == (n < 23)
+        }
+        StingerPasses.finish(1, .None)
+        assert !StingerPasses.state(1).ended && StingerPasses.take(1, 99).is_some() && StingerPasses.state(1).ended
+        StingerPasses.start(2, 4)
+        StingerPasses.cancel(2)
+        assert StingerPasses.room(2).is_none() && !StingerPasses.put(2, StingerPicture { ordinal: 6, frame: small.clone() })
+        assert StingerPasses.take(2, 99).is_none()
+        StingerPasses.close()
+        assert !StingerPasses.open() && !StingerPasses.order(StingerOrder { ticket: 3, spec, skip: 6 })
+    }
+}
+
+/// Turns of the worker until the pass is parked, or over: a loaded machine only takes longer.
+priv fn reel_until(mut hands: Vec<StingerHand>, ticket: u64, over: bool) -> bool needs { StingerPasses, freemix.live_source.Sources } {
+    for _ in 0..6000 {
+        let state = StingerPasses.state(ticket)
+        if over && state.ended || !over && state.ready { return true }
+        stinger_turn(mut hands)
+        freemix.live_source.Sources.poll(5)
+    }
+    false
+}
+
+test "stinger paging: real FFmpeg parks without a decoder, then brings every picture on its ordinal at 29.97 with alpha" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, StingerPasses.Live } {
+            let tmp = std.test.TempDir.with_prefix("fmpaging")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let path = "${std.test.TempDir.path(tmp)}/key.mkv"
+            let made = try av_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "color=c=black:s=320x180:r=30000/1001,format=gbrap,geq=r=4*N:g=0:b=0:a=128", "-frames:v", "40", "-c:v", "ffv1", "-pix_fmt", "bgra", path.clone()], 4096)
+            if !(made is .Ok(file) && file.status == .Code(0)) {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let whole = freemix.live_source.SourceSpec {
+                input: .Clips { clips: [freemix.live_source.Clip { path }], repeat: false }
+                video: .Some(freemix.live_source.Canvas { width: 320, height: 180, rate: freemix.types.FrameRate { num: 30_000, den: 1001 } })
+            }
+            let hands: Vec<StingerHand> = []
+            for ticket in [1u64, 2] {
+                assert StingerPasses.order(StingerOrder { ticket, spec: stinger_pass_spec(whole), skip: 8 })
+                assert reel_until(mut hands, ticket, false)
+                // Probed, not decoding, for as long as nobody starts it.
+                for _ in 0..50 { stinger_turn(mut hands) }
+                let parked = freemix.live_source.Sources.status(hands[0].handle)?
+                assert parked.parked && parked.buffered_frames == 0 && StingerPasses.state(ticket).fault.is_none()
+                StingerPasses.start(ticket, 4)
+                for n in 8..40u64 {
+                    let got: Option<StingerPicture> = .None
+                    for _ in 0..6000 {
+                        got = StingerPasses.take(ticket, n)
+                        if got.is_some() { break }
+                        stinger_turn(mut hands)
+                        freemix.live_source.Sources.poll(5)
+                    }
+                    let .Some(picture) = got else { assert false; return }
+                    let data = picture.frame.data.view_of()
+                    assert picture.ordinal == n && data[0].to_u64() == 4 * n && data[1] == 0 && data[3] == 128
+                }
+                assert reel_until(mut hands, ticket, true)
+                assert hands.is_empty() && freemix.live_source.Sources.list().is_empty()
+            }
+        }
+    } }
+}

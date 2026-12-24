@@ -9,10 +9,15 @@ priv struct StingerPictures {
     bytes: u64
     /// The picture of each ordinal. Empty when every ordinal has its own.
     order: Vec<u32> = []
+    /// Pictures of the whole clip when `frames` has only the first of them, else 0. See stinger_pages.blood.
+    total: u64 = 0
+    /// The last `places.len()` of `frames` came from decoder passes.
+    places: Vec<StingerPlace> = []
 }
 
 /// The picture at `ordinal`; the last one stays after the end.
 priv fn clip_index(clip: StingerPictures, ordinal: u32) -> u64 {
+    if clip.total != 0 { return paged_index(clip, ordinal.to_u64()) }
     if clip.order.is_empty() { return std.num.min(ordinal.to_u64(), clip.frames.len() - 1) }
     clip.order[std.num.min(ordinal.to_u64(), clip.order.len() - 1)].to_u64()
 }
@@ -23,7 +28,9 @@ priv fn plays_clip(row: freemix.engine.ShowInput) -> bool {
     row.source is .Media { .. } || (row.source is .Bars && freemix.engine.is_timed_images(row))
 }
 
-pub const STINGER_PICTURE_LIMIT: u64 = 512 * 1024 * 1024
+/// Decoded pictures and sound of all clips in memory: eight paged 1080p clips at any rate (stinger_roll.blood),
+/// or fewer that are kept whole.
+pub const STINGER_PICTURE_LIMIT: u64 = 800 * 1024 * 1024
 
 pub fn Cache.drop_stinger(mut cache: Cache, input: freemix.types.InputId) {
     for i in 0..cache.stingers.len() {

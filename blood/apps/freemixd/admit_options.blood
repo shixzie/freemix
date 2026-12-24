@@ -1,0 +1,55 @@
+namespace freemixd_main
+
+// `--admissions FILE` lets the station's own Admin admit sources while the
+// daemon runs. The file belongs to the station, not to a project: a project
+// that somebody else made can name a source but never brings its approval.
+
+pub const ADMISSION_HELP: str = "  --admissions FILE              let the local Admin admit cameras, screens, network sources and files while\n                                the show runs, and keep them in this file (an absolute path outside every\n                                project; made if missing; requires --native-media, --control-listen and an\n                                Admin token)\n  --admission-folder DIR         files may be admitted only from inside this absolute folder (repeat up to 8)\n"
+
+priv const MAX_ADMISSION_FOLDERS: u64 = 8
+
+@derive(Eq)
+pub struct AdmissionLaunch {
+    file: Option<str> = .None
+    folders: Vec<str> = []
+}
+
+priv fn admission_option_error(message: str) -> freemix.daemon_arguments.ArgError { freemix.daemon_arguments.ArgError { message: message.clone() } }
+
+/// Takes both options out of `args`. Errors never repeat a value.
+pub fn take_admission_options(args: Vec<str>) -> (Vec<str>, AdmissionLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let out = AdmissionLaunch {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        if name != "--admissions" && name != "--admission-folder" { rest.push(raw); continue }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") { value = args[at].clone(); at += 1 }
+        if name == "--admissions" {
+            if out.file.is_some() { fail admission_option_error("duplicate option `--admissions`") }
+            if !valid_data_feeds_path(value) { fail admission_option_error("--admissions needs an absolute file path outside any .freemix project") }
+            out.file = .Some(value)
+            continue
+        }
+        if !freemix.protocol.valid_import_path(value) { fail admission_option_error("--admission-folder needs an absolute folder, and not the whole disk") }
+        if out.folders.len() >= MAX_ADMISSION_FOLDERS || out.folders.contains(value) { fail admission_option_error("--admission-folder accepts ${MAX_ADMISSION_FOLDERS} different folders") }
+        out.folders.push(value)
+    }
+    if out.file.is_none() && !out.folders.is_empty() { fail admission_option_error("--admission-folder requires --admissions") }
+    (rest, out)
+}
+
+pub fn check_admission_launch(launch: AdmissionLaunch, options: DaemonRuntimeOptions) fails { freemix.daemon_arguments.ArgError } {
+    if launch.file.is_none() { return }
+    if options.native.is_none() || options.keys.admin.is_none() {
+        fail admission_option_error("--admissions requires --native-media, --control-listen and an Admin token")
+    }
+    for other in [options.data_feeds.clone(), options.social_file.clone(), options.alert_file.clone(), options.input_triggers.clone(), options.surface_file.clone(), options.relay_file.clone()] {
+        if other == launch.file { fail admission_option_error("--admissions needs a separate file") }
+    }
+}

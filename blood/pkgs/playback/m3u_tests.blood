@@ -69,6 +69,7 @@ test "m3u escaping round trips punctuation control and edge spaces" {
     assert text.starts_with("#EXTM3U\n")
     let back = parse_m3u(text)?
     assert back.len() == 1
+    assert !text.contains(M3U_ESCAPED)
     assert back[0].path == "clips/a,b\\c.mp4"
     assert back[0].title == Option.Some("T, Title \\")
     assert back[0].duration_seconds == Option.Some(-1)

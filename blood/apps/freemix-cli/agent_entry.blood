@@ -8,18 +8,22 @@ Agents:
   freemix-cli agent call METHOD [JSON|-] --control 127.0.0.1:PORT
   freemix-cli code --control 127.0.0.1:PORT [--eval PROGRAM]
   freemix-cli mcp --control 127.0.0.1:PORT
+  freemix-cli agent key
   freemix-cli agent help
   Search is offline. Code reads stdin to EOF without --eval; call reads stdin with -.
   mcp uses newline-delimited JSON-RPC over stdin/stdout, with tools, resources and prompts. Never pass credentials in argv.
   Supply FREEMIX_CONTROL_TOKEN in the environment. Default: inspect only.
+  agent key prints the agent key of that access token. Give an agent this key and never the token:
+  it has the same rights, but the show then records everything it does as done by an agent.
   Options: --timeout-ms 50..10000 (per call), --project ID, --grant NAME[,NAME...].
   Grant names: graphics-read, switch, edit, media, audio, plugins, clocks, automation,
   record, stream, replay, history, station, pairing. Every write grant needs --project.
   script:ID lets the session run and stop that one script, which it may not replace then.
+  --keymap /FILE lets it read this console's keys, and change them with the automation grant.
 "#
 
 @derive(Copy, Eq, Show)
-priv enum AgentMode { Help, Search, Call, Execute, Mcp }
+priv enum AgentMode { Help, Key, Search, Call, Execute, Mcp }
 
 priv struct AgentLaunch {
     mode: AgentMode
@@ -63,6 +67,7 @@ priv fn agent_grants(mut access: AgentAccess, value: str) fails { AgentError } {
 priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
     if !is_agent_command(args) { fail agent_usage() }
     if args.len() == 2 && (args[1] is "help" | "--help" | "-h") { return AgentLaunch { mode: .Help } }
+    if args.len() == 2 && args[0] == "agent" && args[1] == "key" { return AgentLaunch { mode: .Key } }
     let mode: AgentMode = match args[0] {
         "mcp" => .Mcp,
         "code" => .Execute,
@@ -106,6 +111,10 @@ priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
             "--project" => {
                 if value.len() > 128 || value.starts_with("--") || !agent_identifier(value) { fail agent_usage() }
                 launch.access.project = value.clone()
+            },
+            "--keymap" => {
+                if value.len() > 1_024 || !value.starts_with("/") || value.contains("/../") { fail agent_usage() }
+                launch.access.keymap = value.clone()
             },
             "--grant" => agent_grants(mut launch.access, value)?,
             "--eval" if mode == .Execute => launch.text = .Some(value.clone()),
@@ -181,7 +190,7 @@ priv fn agent_run(launch: AgentLaunch) -> u8 needs { AgentTools, std.sys.Stdio }
     }
 }
 
-priv fn agent_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+priv fn agent_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let launch = agent_launch(args) catch {
         e => {
             std.sys.Stdio.eprintln(std.json.encode(e))
@@ -189,10 +198,23 @@ priv fn agent_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sy
         }
     }
     if launch.mode == .Help { return agent_print("${AGENT_HELP}\n${agent_code_help()}") }
+    if launch.mode == .Key {
+        let token = remote_token() catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return e.code
+            }
+        }
+        return agent_print(freemix.protocol.agent_key(token))
+    }
     let specs = agent_catalogue()
-    provide { NativeAgentMethods(launch.access, specs) } {
-        if launch.mode == .Mcp { agent_serve(launch.access, specs) }
-        else { provide { LocalAgentTools(launch.access, specs) } { agent_run(launch) } }
+    provide { HeldAgentLinks } {
+        let code = provide { NativeAgentMethods(launch.access, specs) } {
+            if launch.mode == .Mcp { agent_serve(launch.access, specs) }
+            else { provide { LocalAgentTools(launch.access, specs) } { agent_run(launch) } }
+        }
+        agent_hang_up()
+        code
     }
 }
 

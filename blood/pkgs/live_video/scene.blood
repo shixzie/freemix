@@ -204,7 +204,7 @@ priv fn prepared_pixels(
 priv fn graded_layer(
     mut cache: Cache, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId,
     move f: freemix.types.RawVideo, now: Option<Canvas> = .None,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     for item in show.grading.layers {
         if item.target.scene == id && item.target.layer == layer {
             let owner = id.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value

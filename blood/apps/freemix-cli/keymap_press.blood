@@ -1,0 +1,114 @@
+namespace freemix_cli_main
+
+// `keymap FILE press KEYS...`: gives keys to the bindings of a console and to
+// a running daemon exactly as Studio does, through the same session, without a
+// window. Keys go in as fast as they come; the session keeps their order.
+
+priv const KEYMAP_PRESS_MS: u64 = 5_000
+
+@derive(Eq, Show)
+pub struct KeymapPressCli {
+    pub file: str
+    pub control: str
+    pub keys: Vec<freemix.automation.Chord>
+    pub page: Option<str> = .None
+    pub selected: Option<u64> = .None
+    pub pointed: Option<u64> = .None
+}
+
+priv fn is_keymap_press(args: [str]) -> bool { args.len() >= 3 && args[0] == KEYMAP_WORD && args[2] == "press" }
+
+pub fn parse_keymap_press(args: [str]) -> KeymapPressCli fails { CliUsageError } {
+    let out = KeymapPressCli { file: args[1].clone(), control: "", keys: [] }
+    let i: u64 = 3
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "--control" && i < args.len() && out.control.is_empty() {
+            let _ = remote_address(args[i])?
+            out.control = args[i].clone()
+            i += 1
+        }
+        else if word.starts_with("page=") {
+            let page = word[5..].clone()
+            if !freemix.automation.KEYMAP_PAGES.to_vec().contains(page) { fail keymap_usage(keymap_field(.Page)) }
+            out.page = .Some(page)
+        }
+        else if word.starts_with("selected=") { out.selected = .Some(remote_number(word[9..], "selected", 1, MAX_ID)?) }
+        else if word.starts_with("pointed=") { out.pointed = .Some(remote_number(word[8..], "pointed", 1, MAX_ID)?) }
+        else if freemix.automation.keymap_chord(word) is .Some(keys) && out.keys.len() < 16 { out.keys.push(keys) }
+        else { fail keymap_usage(keymap_field(.Keys)) }
+    }
+    if out.control.is_empty() || out.keys.is_empty() { fail keymap_usage("press needs --control 127.0.0.1:PORT and 1 to 16 keys") }
+    out
+}
+
+/// What the presses ask for, in order. A press that no binding takes is told.
+priv fn keymap_pressed(map: freemix.automation.Keymap, call: KeymapPressCli) -> Vec<(str, Option<freemix.automation.KeymapAction>)> {
+    let hand = freemix.automation.KeymapHand {}
+    let out: Vec<(str, Option<freemix.automation.KeymapAction>)> = []
+    let now: u64 = 0
+    for chord in call.keys {
+        let action: Option<freemix.automation.KeymapAction> = .None
+        for stroke in chord.strokes {
+            now += 10
+            let press = freemix.automation.KeymapPress { stroke: freemix.automation.keymap_on(stroke, .Mac), tile: call.pointed }
+            if hand.press(map, press, call.page, .Free, .Mac, now) is .Run(i) { action = .Some(map.bindings[i].action.clone()) }
+        }
+        hand.calm()
+        out.push((freemix.automation.keymap_chord_text(chord), action))
+    }
+    out
+}
+
+pub fn run_keymap_press(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    let call = parse_keymap_press(args.view_of()) catch { e => return CliOutcome.failure(2, "error: ${e.message}\nrun `freemix-cli help` for usage") }
+    let map = match keymap_load(call.file) { .Ok(map) => map, .Err(why) => return CliOutcome.failure(1, "error: ${why}") }
+    let token = remote_token() catch { e => return CliOutcome.failure(e.code, "error: ${e.message}") }
+    let target = freemix.studio_admin.AdminTarget.session(call.control, token) catch { e => return CliOutcome.failure(2, "error: ${e.message}") }
+    let id = std.Uuid.v4() catch { _ => return CliOutcome.failure(1, "error: no session ID available") }
+    let asked = keymap_pressed(map, call)
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = freemix.studio_admin.OutputSession.new(id.text())
+        defer s.close()
+        keymap_send(mut s, target, call, asked)
+    }
+}
+
+priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.studio_admin.AdminTarget, call: KeymapPressCli, asked: Vec<(str, Option<freemix.automation.KeymapAction>)>) -> CliOutcome
+    needs { freemix.client.ClientTransport, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let levels = false
+    for row in asked { if row.1 is .Some(action) && freemix.automation.keymap_needs_levels(action) { levels = true } }
+    if levels { s.show_mixer(true) }
+    let start = remote_now()
+    let end = start + KEYMAP_PRESS_MS
+    let given = false
+    let out = ""
+    let failed = 0u64
+    let note = ""
+    loop {
+        let now = remote_now()
+        s.step(target, now)
+        let view = s.view()
+        if !given && view.online && !view.busy && (!levels || s.keymap_show(call.selected, call.pointed, now).levels.is_some()) {
+            for row in asked {
+                let .Some(action) = row.1.clone() else {
+                    out.push("${row.0}\tnothing\n")
+                    failed += 1
+                    continue
+                }
+                out.push("${row.0}\t${freemix.automation.keymap_action_text(action)}\n")
+                let _ = s.act(.Keymap(freemix.studio_admin.KeymapAsk { action, selected: call.selected, pointed: call.pointed }), now)
+            }
+            given = true
+        } else if given && !view.busy {
+            let refused = s.change_progress().refused
+            let level = s.keymap_show(call.selected, call.pointed, now)
+            out.push("program=${view.program} preview=${view.preview} black=${level.black} refused=${refused}\n")
+            if refused > 0 || failed > 0 { note = view.note.clone() }
+            return CliOutcome { exit_code: if refused > 0 || failed > 0 { 1u8 } else { 0u8 }, stdout: out, stderr: if note.is_empty() { "" } else { "error: ${note}" } }
+        }
+        if now >= end { return CliOutcome { exit_code: 1u8, stdout: out, stderr: "error: ${if view.online { "the show did not answer in time" } else { view.link.clone() }}" } }
+        std.tasks.sleep(std.time.millis(4)) catch { _ => return CliOutcome.failure(1, "error: interrupted") }
+    }
+}

@@ -1,0 +1,137 @@
+namespace freemix.protocol
+
+// Who acted: a person, an agent or the station's own automation. It follows
+// from the key that opened the session and from the entry point that a command
+// came through, and from nothing that a client writes in a message.
+//
+// An agent signs in with an agent key. Each access token has one, and it
+// cannot be turned back into the token. So a holder of only the agent key is
+// always seen as an agent. Whoever holds the access token itself can do what
+// a person with that token can, and nothing on a wire could tell them apart.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Actor {
+    /// Signed in with an access token or a paired device.
+    Person
+    /// Signed in with an agent key.
+    Agent
+    /// Nobody at a desk: another program, a panel or something saved.
+    Automation(Adapter)
+}
+
+/// What a command came through when no person or agent sent it. Set where the
+/// command enters the daemon. Numbers are those of the show.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Adapter {
+    Vmix
+    Osc
+    /// A control surface on MIDI or the network.
+    Surface
+    /// A script by its number.
+    Script(u64)
+    /// The timed start of a playlist entry.
+    Schedule
+    /// A playlist that went on to its next entry.
+    Playlist
+    /// A cue list that went on by itself.
+    Cue(u64)
+    /// A rule that watches an input.
+    Trigger(u64)
+    /// A data feed, by the title it fills.
+    Feed(u64)
+    /// A media list or replay that came to its end.
+    Playout
+    /// An option of the daemon's start.
+    Launch
+}
+
+pub fn Adapter.token(adapter: Adapter) -> str {
+    match adapter {
+        .Vmix => "vmix", .Osc => "osc", .Surface => "surface", .Script(id) => "script:${id}", .Schedule => "schedule", .Playlist => "playlist",
+        .Cue(id) => "cue:${id}", .Trigger(id) => "trigger:${id}", .Feed(id) => "feed:${id}", .Playout => "playout", .Launch => "launch",
+    }
+}
+
+/// As events and logs name it: `person`, `agent` or `automation:vmix`.
+pub fn Actor.token(actor: Actor) -> str {
+    match actor { .Person => "person", .Agent => "agent", .Automation(adapter) => "automation:${adapter.token()}" }
+}
+
+pub fn Actor.from_token(text: str) -> Option<Actor> {
+    let plain: [Actor] = [.Person, .Agent, .Automation(.Vmix), .Automation(.Osc), .Automation(.Surface), .Automation(.Schedule),
+        .Automation(.Playlist), .Automation(.Playout), .Automation(.Launch)]
+    for one in plain { if one.token() == text { return .Some(one) } }
+    let words = text.split(":")
+    if words.len() != 3 { return .None }
+    let number: Option<u64> = try std.num.parse_u64(words[2])
+    let .Some(id) = number else { return .None }
+    let numbered: [Actor] = [.Automation(.Script(id)), .Automation(.Cue(id)), .Automation(.Trigger(id)), .Automation(.Feed(id))]
+    for one in numbered { if one.token() == text { return .Some(one) } }
+    .None
+}
+
+/// The authenticator gives an agent the principal of its access token plus
+/// this. Paired devices have bit 52, the daemon's own principals are small,
+/// and JSON holds all of them exactly.
+priv const AGENT_PRINCIPAL_BIT: u64 = 0x8_0000_0000_0000
+
+/// Only an authenticator may call this.
+pub fn agent_principal(owner: u64) -> u64 { owner | AGENT_PRINCIPAL_BIT }
+
+pub fn principal_actor(principal: u64) -> Actor { if principal >> 51 == 1 { .Agent } else { .Person } }
+
+/// The principal of the access token behind an agent, or `principal` itself.
+/// For rights only: receipts of the two stay apart.
+pub fn principal_owner(principal: u64) -> u64 {
+    if principal_actor(principal) is .Agent { principal ^ AGENT_PRINCIPAL_BIT } else { principal }
+}
+
+/// How the journal, the receipts and their retry keys name a principal:
+/// `peer-1`, `agent-1` or `automation:vmix-1`. A key that a client chose is
+/// only ever a digest after it.
+pub fn principal_scope(principal: u64, via: Option<Adapter> = .None) -> str {
+    if via is .Some(adapter) { return "${Actor.Automation(adapter).token()}-${principal}" }
+    match principal_actor(principal) {
+        .Agent => "agent-${principal_owner(principal)}",
+        _ => "peer-${principal}",
+    }
+}
+
+/// Who is behind a retry key of the journal or of a receipt. `None` for what
+/// anything else. Only for keys that the daemon wrote.
+pub fn journal_actor(key: str) -> Option<Actor> {
+    for word in key.split(" ") {
+        if word.starts_with("automation:") {
+            let end = word.find("-") catch { _ => continue }
+            if Actor.from_token(word[0..end].clone()) is .Some(actor) { return .Some(actor) }
+        }
+        for actor in [Actor.Person, Actor.Agent] {
+            let head = if actor is .Person { "peer-" } else { "agent-" }
+            if !word.starts_with(head) { continue }
+            let rest = word[head.len()..]
+            let dash = rest.find("-") catch { _ => continue }
+            let digest = rest[dash + 1..]
+            let number: Option<u64> = try std.num.parse_u64(rest[0..dash])
+            if number.is_some() && digest.len() == 64 && std.enc.is_lower_hex(digest) { return .Some(actor) }
+        }
+    }
+    .None
+}
+
+priv const AGENT_KEY_HEAD: str = "fmagent1_"
+
+/// `digest` is the SHA-256 of the access token in small hexadecimal digits,
+/// which is all that the daemon keeps of it.
+pub fn agent_key_from_digest(digest: str) -> str {
+    "${AGENT_KEY_HEAD}${std.enc.hex_32(std.crypto.sha256("freemix agent key 1\n${digest}"))}"
+}
+
+/// The agent key of an access token. An agent key stays as it is.
+pub fn agent_key(token: str) -> str {
+    if is_agent_key(token) { return token.clone() }
+    agent_key_from_digest(std.enc.hex_32(std.crypto.sha256(token)))
+}
+
+pub fn is_agent_key(token: str) -> bool {
+    token.len() == AGENT_KEY_HEAD.len() + 64 && token.starts_with(AGENT_KEY_HEAD) && std.enc.is_lower_hex(token[AGENT_KEY_HEAD.len()..])
+}

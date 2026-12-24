@@ -81,6 +81,7 @@ priv struct RtcBoard {
     address: Option<freemix.network.WebrtcHostAddress> = .None
     /// Other ways to the same socket.
     more: Vec<freemix.network.WebrtcHostAddress> = []
+    reach: RtcReach = RtcReach {}
     rows: Vec<RtcRow> = []
 }
 
@@ -91,6 +92,8 @@ pub shareable service GuestRtc default GuestRtc.Off {
     fn offer(key: str, offer: str) -> str fails { freemix.guest.LobbyRefusal }
     /// `cut_sound` and `cut_picture`: the guest stopped sharing since the last time.
     fn view(key: str, cut_sound: bool, cut_picture: bool) -> RtcView fails { freemix.guest.LobbyRefusal }
+    /// The servers a guest's browser may use to get here, with an account of its own.
+    fn helpers(key: str) -> Vec<RtcHelper> fails { freemix.guest.LobbyRefusal }
     /// The guest stopped sharing the screen.
     fn cut_share(key: str) fails { freemix.guest.LobbyRefusal }
 
@@ -99,6 +102,7 @@ pub shareable service GuestRtc default GuestRtc.Off {
     /// Where browsers reach the socket, or `None` once it is closed.
     fn listening(at: Option<freemix.network.WebrtcHostAddress>)
     fn reached(more: Vec<freemix.network.WebrtcHostAddress>)
+    fn helped(move by: RtcReach)
     fn arrivals() -> Vec<RtcSeat>
     fn tell(key: str, connected: bool, ended: bool)
 }
@@ -106,9 +110,11 @@ pub shareable service GuestRtc default GuestRtc.Off {
 pub layer GuestRtc.Off: GuestRtc {
     fn offer(_key: str, _offer: str) -> str fails { freemix.guest.LobbyRefusal } { fail freemix.guest.LobbyRefusal.Unavailable }
     fn view(_key: str, _cut_sound: bool, _cut_picture: bool) -> RtcView fails { freemix.guest.LobbyRefusal } { fail freemix.guest.LobbyRefusal.Unavailable }
+    fn helpers(_key: str) -> Vec<RtcHelper> fails { freemix.guest.LobbyRefusal } { fail freemix.guest.LobbyRefusal.Unavailable }
     fn cut_share(_key: str) fails { freemix.guest.LobbyRefusal } { fail freemix.guest.LobbyRefusal.Unavailable }
     fn listening(_at: Option<freemix.network.WebrtcHostAddress>) {}
     fn reached(_more: Vec<freemix.network.WebrtcHostAddress>) {}
+    fn helped(move by: RtcReach) {}
     fn arrivals() -> Vec<RtcSeat> { [] }
     fn tell(_key: str, _connected: bool, _ended: bool) {}
 }
@@ -134,6 +140,8 @@ priv fn rtc_place(state: std.sync.Mutex<RtcBoard>) -> Option<freemix.network.Web
 priv fn rtc_move(state: std.sync.Mutex<RtcBoard>, at: Option<freemix.network.WebrtcHostAddress>) { state.with { mut s => s.address = at.clone() } }
 priv fn rtc_more(state: std.sync.Mutex<RtcBoard>) -> Vec<freemix.network.WebrtcHostAddress> { state.with { s => s.more.clone() } }
 priv fn rtc_extend(state: std.sync.Mutex<RtcBoard>, more: Vec<freemix.network.WebrtcHostAddress>) { state.with { mut s => s.more = more.clone() } }
+priv fn rtc_help(state: std.sync.Mutex<RtcBoard>, move by: RtcReach) { state.with { mut s => s.reach = by.again() } }
+priv fn rtc_helpers(state: std.sync.Mutex<RtcBoard>, unix_s: u64) -> Vec<RtcHelper> { state.with { s => s.reach.helpers(unix_s) } }
 priv fn rtc_release(move ch: std.sync.Channel<RtcSeat>) { std.sync.Channel.release(move ch) }
 
 priv fn rtc_tell(mut s: RtcBoard, digest: str, connected: bool, ended: bool) {
@@ -207,6 +215,12 @@ pub layer GuestRtc.Live: GuestRtc needs { freemix.guest.MediaLinks, freemix.gues
         RtcView { media: freemix.guest.GuestLobby.media(row.guest, row.generation)?, connected: row.connected, ended: row.ended }
     }
 
+    fn helpers(key: str) -> Vec<RtcHelper> fails { freemix.guest.LobbyRefusal } {
+        // A guest who left has no key.
+        if !freemix.guest.MediaLinks.known(key) { fail freemix.guest.LobbyRefusal.StaleMedia }
+        rtc_helpers(state, std.sys.Clock.wall().ns.to_u64() / 1_000_000_000)
+    }
+
     fn cut_share(key: str) fails { freemix.guest.LobbyRefusal } {
         if !freemix.guest.MediaLinks.known(key) { fail freemix.guest.LobbyRefusal.StaleMedia }
         let digest = rtc_digest(key)
@@ -216,6 +230,7 @@ pub layer GuestRtc.Live: GuestRtc needs { freemix.guest.MediaLinks, freemix.gues
 
     fn listening(at: Option<freemix.network.WebrtcHostAddress>) { rtc_move(state, at) }
     fn reached(more: Vec<freemix.network.WebrtcHostAddress>) { rtc_extend(state, more) }
+    fn helped(move by: RtcReach) { rtc_help(state, move by) }
 
     fn arrivals() -> Vec<RtcSeat> {
         let out: Vec<RtcSeat> = []
@@ -444,6 +459,7 @@ pub fn rtc_listen_address(text: str) -> Option<std.sys.SocketAddr> {
 pub fn guest_rtc_serve(move fd: std.os.Fd, at: freemix.network.WebrtcHostAddress, move reach: RtcReach, ending: std.sync.Atomic<bool>)
     needs { GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let room = RtcRoom.new()
+    GuestRtc.helped(reach.again())
     let ways = RtcWays.new(move reach)
     let known: Vec<freemix.network.WebrtcHostAddress> = []
     GuestRtc.listening(.Some(at.clone()))

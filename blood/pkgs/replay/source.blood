@@ -105,6 +105,8 @@ pub struct SourceTimeline {
     pub tracks: Vec<CameraTrack>,
     pub discontinuities: Vec<TimelineDiscontinuity>,
     pub observation_limit: u64,
+    /// Files of recording sessions, whose frames are found by their time.
+    pub recordings: Vec<RecordingRef> = [],
 }
 
 pub fn SourceTimeline.new(catalog: SourceCatalog, observation_limit: u64) -> SourceTimeline {
@@ -223,6 +225,7 @@ pub fn SourceTimeline.resolve(
     camera_id: CameraId,
     at_ns: i64,
 ) -> SourceObservation fails { ReplayError } {
+    if camera_id.is_recorded() { return recorded_at(timeline, camera_id, at_ns) ?? fail ReplayError.ObservationUnavailable(camera_id) }
     let index = match find_track_index(timeline, camera_id) {
         Option.Some(i) => i,
         Option.None => fail ReplayError.UnknownCamera(camera_id),
@@ -238,6 +241,7 @@ pub fn SourceTimeline.frames_in(
     camera_id: CameraId,
     range: TimelineRange,
 ) -> FrameSpan fails { ReplayError } {
+    if camera_id.is_recorded() { return recorded_frames(timeline, camera_id, range) ?? fail ReplayError.NoFramesInRange(camera_id) }
     let index = match find_track_index(timeline, camera_id) {
         Option.Some(i) => i,
         Option.None => fail ReplayError.UnknownCamera(camera_id),

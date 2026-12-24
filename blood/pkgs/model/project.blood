@@ -218,6 +218,8 @@ pub struct Project {
     /// Resolved time zone rules, so a project shows the same time anywhere.
     @std.Json(omit_empty: true) pub production_clock_zones: Vec<ProductionClockZone> = []
     @std.Json(omit_empty: true) pub production_clock_runs: Vec<ProductionClockRun> = []
+    /// Timecode that the show's time of day goes by. See `house_timecode.blood`.
+    @std.Json(omit_empty: true) pub house_timecode: Option<HouseTimecode> = .None
     pub previews: Vec<TitleDocument> = []
     pub input_video_delays: Vec<InputVideoDelay> = []
     pub crawls: Vec<TitleDocument> = []

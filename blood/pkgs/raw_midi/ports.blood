@@ -17,6 +17,8 @@ priv const RAW_O_NOCTTY: i32 = 0x100
 pub enum RawEvent {
     /// One whole channel message from the input connected with `tag`.
     Short { tag: u64, count: u64, first: u8, second: u8, third: u8 }
+    /// A MIDI timecode full-frame message. The rate is in the hours' upper bits.
+    Place { tag: u64, hours: u8, minutes: u8, seconds: u8, frames: u8 }
     /// The device behind this endpoint went away, or fell so far behind that
     /// the kernel dropped some of its input.
     Changed { id: u32 }
@@ -83,7 +85,7 @@ pub fn RawPorts.connect(mut p: RawPorts, id: u32, tag: u64) -> bool needs { std.
     let .Some(path) = p.path(id, true) else { return false }
     let wheel = id >= HID_FIRST_ID
     let .Some(fd) = raw_open(path, true, !wheel) else { return false }
-    p.inputs.push(RawInput { id, fd, tag, parser: freemix.automation.MidiParser.default_parser(), shuttle: if wheel { .Some(HidShuttle {}) } else { .None } })
+    p.inputs.push(RawInput { id, fd, tag, parser: raw_parser(), shuttle: if wheel { .Some(HidShuttle {}) } else { .None } })
     true
 }
 
@@ -100,8 +102,14 @@ pub fn RawPorts.end_output(mut p: RawPorts, id: u32) needs { std.os.Libc } {
     p.outputs.retain { row => row.id != id }
 }
 
-/// Feeds one read to the parser. System exclusive, clock and other system
-/// messages end here: nothing above uses them.
+/// Keeps no more of system exclusive data than a full-frame message has.
+priv fn raw_parser() -> freemix.automation.MidiParser {
+    let policy: freemix.automation.SysExPolicy = .Capture { max_bytes: freemix.automation.MIDI_FULL_FRAME_BYTES }
+    freemix.automation.MidiParser.new(policy) catch { _ => freemix.automation.MidiParser.default_parser() }
+}
+
+/// Feeds one read to the parser. Clock and other system messages end here,
+/// except timecode: nothing above uses them.
 priv fn raw_feed(mut input: RawInput, bytes: [u8], mut queue: Vec<RawEvent>) -> u64 {
     if input.shuttle.is_some() {
         let state = input.shuttle.take() ?? HidShuttle {}
@@ -112,12 +120,19 @@ priv fn raw_feed(mut input: RawInput, bytes: [u8], mut queue: Vec<RawEvent>) -> 
     let garbage: u64 = 0
     for item in input.parser.feed(bytes) {
         let .Ok(message) = item else {
-            garbage += 1
+            // Longer exclusive data is another maker's business and no fault.
+            if !(item is .Err(.SysExOverflow { .. })) { garbage += 1 }
+            continue
+        }
+        if message is .SysEx { payload } {
+            if freemix.automation.midi_full_frame(payload.view_of()) is .Some(t) {
+                queue.push(.Place { tag: input.tag, hours: t[0], minutes: t[1], seconds: t[2], frames: t[3] })
+            }
             continue
         }
         let .Ok(raw) = (try message.encode()) else { continue }
         let count = raw.len()
-        if count < 2 || count > 3 || raw[0] >= 0xF0 { continue }
+        if count < 2 || count > 3 || (raw[0] >= 0xF0 && raw[0] != 0xF1) { continue }
         queue.push(.Short { tag: input.tag, count, first: raw[0], second: raw[1], third: if count == 3 { raw[2] } else { 0 } })
     }
     garbage

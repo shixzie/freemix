@@ -82,6 +82,7 @@ test "timed starts: editors save them with undo, the start is journaled and ever
         assert core.revision() == revision + 1 && pt_air(core) == (10, 0)
         let batch = core.batches[core.batches.len() - 1].clone()
         batch.validate()?
+        assert batch.actor == .Some("automation:schedule")
         let seen = false
         for event in batch.events {
             if event.event_type != "playlist_changed" { continue }

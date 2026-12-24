@@ -63,6 +63,28 @@ pub struct RecordedRange {
     pub session: str
     pub in_timecode: str
     pub out_timecode: str
+    /// For inputs whose own packets were stored: the operator's word on when their pictures are.
+    @std.Json(omit_empty: true) pub delays: Vec<DirectDelay> = []
+}
+
+/// A direct recording's pictures come this much later than those of the session's cameras; negative if earlier.
+/// It holds for one session, because every new connection waits for another moment.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DirectDelay {
+    pub input: WireInputId
+    pub ms: i32
+}
+
+pub const MAX_DIRECT_DELAY_MS: i32 = 10_000
+
+/// `ID=MS`
+pub fn direct_delay_word(text: str) -> Option<DirectDelay> {
+    let at = std.text.find(text, "=") ?? return .None
+    let input = std.num.parse_u64(text[0..at]) catch { _ => return .None }
+    let ms = std.num.parse_i64(text[at + 1..]) catch { _ => return .None }
+    let most = MAX_DIRECT_DELAY_MS.to_i64()
+    if input == 0 || ms > most || ms < -most { return .None }
+    .Some(DirectDelay { input: WireInputId { value: input }, ms: ms.to_i32() })
 }
 
 priv fn timecode_shaped(t: str) -> bool {
@@ -79,6 +101,12 @@ pub fn RecordedRange.is_valid(r: RecordedRange) -> bool {
     if r.session.is_empty() || r.session.len() > 64 || !timecode_shaped(r.in_timecode) || !timecode_shaped(r.out_timecode) { return false }
     for b in std.bytes.of_str(r.session) {
         if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-') { return false }
+    }
+    if r.delays.len() > MAX_REPLAY_RECORD_SOURCES { return false }
+    for i in 0..r.delays.len() {
+        let d = r.delays[i]
+        if d.input.value == 0 || d.ms > MAX_DIRECT_DELAY_MS || d.ms < -MAX_DIRECT_DELAY_MS { return false }
+        for k in 0..i { if r.delays[k].input == d.input { return false } }
     }
     r.in_timecode != r.out_timecode
 }

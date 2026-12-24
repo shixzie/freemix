@@ -203,6 +203,7 @@ test "input config validation and batch import planning" {
     assert !validate_asset_uri("asset://clips/../a.mp4".clone(), 1024)
     assert !validate_asset_uri("file:///a.mp4".clone(), 1024)
     assert is_media_file_name("a/b/c.MP4".clone())
+    assert is_media_file_name("a/b/Old.FLV".clone()) && is_video_file_name("a/b/Old.FLV".clone())
     assert !is_media_file_name("a/b/c.txt".clone())
     assert media_input_name("dir/My Clip.mp4".clone()) == "My Clip"
     assert unique_input_name("Cam".clone(), ["Cam".clone(), "Cam 2".clone()]) == "Cam 3"

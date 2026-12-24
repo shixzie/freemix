@@ -1,0 +1,27 @@
+namespace freemix.server
+
+pub struct HeldLine {
+    pub session: u64
+    pub line: str
+}
+
+/// A host may keep a client's line back while something in it is checked. The line then goes the ordinary
+/// way, as if it had just come: rights, rate, deadline, revision and receipts are judged at that time.
+pub service LineGate default LineGate.Open {
+    /// True if the host keeps the line. False: it is submitted now, and `submitted` follows.
+    fn hold(session: SessionInfo, line: str, now_ms: u64) -> bool
+    /// A line whose check has ended. It is submitted now, and `submitted` follows.
+    fn released() -> Option<HeldLine>
+    fn submitted()
+}
+
+pub layer LineGate.Open: LineGate {
+    fn hold(session: SessionInfo, line: str, now_ms: u64) -> bool { false }
+    fn released() -> Option<HeldLine> { .None }
+    fn submitted() {}
+}
+
+priv fn held_report(session: SessionInfo) -> SubmitReport {
+    SubmitReport { session_id: session.id, outcome: .Handled, state: session.state, authority_invoked: false,
+        queued_messages: session.queued_messages }
+}

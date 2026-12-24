@@ -1,0 +1,35 @@
+namespace freemix.server
+
+/// Sources admitted while the daemon runs. Native sessions only: operators
+/// and graphics editors read the list, an Admin changes it.
+priv fn dispatch_admission(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.AdmissionRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.web || !(caller.role is .Admin | .Operator | .Graphics) || (request.action.changes() && caller.role != .Admin) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "admitting a source needs an Admin", now_ms)
+    }
+    let .Some(answer) = ProductionHost.admissions(caller, request, now_ms) else {
+        return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
+    }
+    match answer {
+        .Ok(message) => {
+            if message.request_id != id || core.sessions[index].server != .Some(message.server.clone()) ||
+                enqueue_server_message_at(mut core, index, .Admission(message), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid admission answer", now_ms)
+            }
+        },
+        .Err(result) => {
+            if !result_answers(result, id) {
+                return media_refusal(mut core, index, session, id, "internal", "invalid admission refusal", now_ms)
+            }
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}

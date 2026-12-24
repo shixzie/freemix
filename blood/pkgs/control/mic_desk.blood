@@ -150,9 +150,9 @@ pub fn apply_mic_launch(mut core: ControlCore, config: Option<freemix.model.MicA
     let show = freemix.engine.authority_show_view(core.engine)
     if show.mic_automix == config { return true }
     let revision = core.revision()
-    let key = "mic launch ${freemix.persistence.sha256_text(core.server.log_id)} ${revision}"
+    let key = automation_key(.Launch, "mic-${freemix.persistence.sha256_text(core.server.log_id)}-${revision}")
     let now = core.now_ms
-    let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision), origin: .MicLaunch }
+    let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision), origin: .MicLaunch, actor: .Some(.Automation(.Launch)) }
     let plan = ControlCommandPlan { commands: [.SetMicAutomix { config: config.clone() }] }
     submit_plan(mut core, intent, plan, now)? is .Accepted { .. }
 }

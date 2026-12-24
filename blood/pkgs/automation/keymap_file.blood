@@ -1,0 +1,199 @@
+namespace freemix.automation
+
+// The keymap as a text file, for saving, sharing and editing by hand:
+//
+//   {"kind": "freemix-keymap", "version": 1, "bindings": [
+//     {"keys": "1", "do": "preview 1"},
+//     {"keys": "G 2", "do": "fade 30 name:Cam 2", "name": "Go to Cam 2"},
+//     {"keys": "MouseLeft", "on": "tile", "do": "take pointed"},
+//     {"keys": "WheelUp", "page": "mixer", "do": "level +1 master"},
+//     {"keys": "Primary+Alt+F9", "page": "system", "do": "cut"}]}
+//
+// `keys` are up to four strokes. `page` is a page of Studio, `system`, or left
+// out for everywhere. The rest is optional: `name`, `repeats` and `off`. What
+// is written is read back to the same keymap.
+
+pub const KEYMAP_KIND: str = "freemix-keymap"
+pub const KEYMAP_MAX_FILE_BYTES: u64 = 131_072
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct KeymapFileRow {
+    keys: str
+    @std.Json(rename: "do") does: str
+    @std.Json(omit_empty: true) page: str = ""
+    @std.Json(omit_empty: true) on: str = ""
+    @std.Json(omit_empty: true) name: str = ""
+    @std.Json(omit_empty: true) repeats: Option<bool> = .None
+    @std.Json(omit_empty: true) off: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct KeymapFile { kind: str, version: u64, bindings: Vec<KeymapFileRow> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum KeymapField { Keys, Action, Page, Region, Name }
+
+/// Rows are numbered from 1. No message repeats anything from the file.
+@derive(Copy, Eq, Show)
+pub enum KeymapFileError { TooLarge, Invalid, Kind, Version, TooMany, Row { row: u64, field: KeymapField } }
+
+pub fn KeymapFileError.message(e: KeymapFileError) -> str {
+    match e {
+        .TooLarge => "the keymap file is too large"
+        .Invalid => "the keymap file is not valid"
+        .Kind => "this is not a keymap file"
+        .Version => "the keymap file has a version this program does not know"
+        .TooMany => "the keymap file has too many bindings"
+        .Row { row, field } => "keymap binding ${row}: ${match field {
+            .Keys => "the keys are not valid", .Action => "the action is not valid", .Page => "there is no such page",
+            .Region => "on must be tile or left out", .Name => "the name is not valid",
+        }}"
+    }
+}
+
+pub fn keymap_scope(word: str) -> Option<KeymapScope> {
+    if word.is_empty() { return .Some(.Everywhere) }
+    if word == "system" { return .Some(.System) }
+    if KEYMAP_PAGES.any({ page => page == word }) { .Some(.Page(word.clone())) } else { .None }
+}
+
+pub fn keymap_scope_word(s: KeymapScope) -> str { match s { .Everywhere => "", .System => "system", .Page(name) => name.clone() } }
+
+/// One binding from its words, as the file and the command line have them.
+pub fn keymap_binding(keys: str, does: str, page: str, on: str, name: str) -> Result<KeymapBinding, KeymapField> {
+    let .Some(chord) = keymap_chord(keys) else { return .Err(.Keys) }
+    let .Some(action) = keymap_action(does) else { return .Err(.Action) }
+    let .Some(scope) = keymap_scope(page) else { return .Err(.Page) }
+    let spot: KeymapRegion = match on { "" => .Anywhere, "tile" => .Tile, _ => return .Err(.Region) }
+    if !name.is_empty() && !surface_name(name, KEYMAP_MAX_NAME_BYTES) { return .Err(.Name) }
+    .Ok(KeymapBinding { chord, scope, spot, action, name: name.clone() })
+}
+
+/// Reads any text without trusting it. Conflicts are not its business: see
+/// `keymap_issues`.
+pub fn Keymap.read(text: str) -> Keymap fails { KeymapFileError } {
+    if text.len() > KEYMAP_MAX_FILE_BYTES { fail KeymapFileError.TooLarge }
+    let tree = std.json.decode<std.json.Value>(text) catch { _ => fail KeymapFileError.Invalid }
+    if surface_repeats_name(tree) { fail KeymapFileError.Invalid }
+    let file = std.json.decode<KeymapFile>(text) catch { _ => fail KeymapFileError.Invalid }
+    if file.kind != KEYMAP_KIND { fail KeymapFileError.Kind }
+    if file.version != 1 { fail KeymapFileError.Version }
+    if file.bindings.len() > KEYMAP_MAX_BINDINGS { fail KeymapFileError.TooMany }
+    let map = Keymap {}
+    for i in 0..file.bindings.len() {
+        let r = file.bindings[i]
+        match keymap_binding(r.keys, r.does, r.page, r.on, r.name) {
+            .Ok(b) => {
+                b.repeats = r.repeats ?? false
+                b.enabled = !(r.off ?? false)
+                map.bindings.push(b)
+            }
+            .Err(field) => fail KeymapFileError.Row { row: i + 1, field }
+        }
+    }
+    map
+}
+
+// Only what is set is written.
+priv fn keymap_flag(on: bool) -> Option<bool> { if on { .Some(true) } else { .None } }
+
+pub fn Keymap.text(map: Keymap) -> str {
+    let file = KeymapFile { kind: KEYMAP_KIND.clone(), version: 1, bindings: map.bindings.map { b => KeymapFileRow {
+        keys: keymap_chord_text(b.chord), does: keymap_action_text(b.action), page: keymap_scope_word(b.scope),
+        on: if b.spot == .Tile { "tile" } else { "" }, name: b.name.clone(), repeats: keymap_flag(b.repeats), off: keymap_flag(!b.enabled),
+    } } }
+    let plain = std.json.encode(file)
+    let pretty = std.json.format_pretty(plain) catch { _ => plain.clone() }
+    if pretty.len() < KEYMAP_MAX_FILE_BYTES { "${pretty}\n" } else { plain }
+}
+
+/// Adds the bindings of another keymap. One with the same keys in the same
+/// place is replaced, and counted.
+pub fn Keymap.merge(mut map: Keymap, other: Keymap, on: KeymapPlatform) -> Result<u64, KeymapFileError> {
+    let kept = map.bindings.filter { a => !(other.bindings.any { b => keymap_same_place(a, b, on) }) }
+    if kept.len() + other.bindings.len() > KEYMAP_MAX_BINDINGS { return .Err(.TooMany) }
+    let replaced = map.bindings.len() - kept.len()
+    for b in other.bindings { kept.push(b.clone()) }
+    map.bindings = move kept
+    .Ok(replaced)
+}
+
+priv fn keymap_same_place(a: KeymapBinding, b: KeymapBinding, on: KeymapPlatform) -> bool {
+    a.scope == b.scope && a.spot == b.spot && keymap_chord_on(a.chord, on) == keymap_chord_on(b.chord, on)
+}
+
+// --------------------------------------------------------------- templates
+
+/// Ready-made keymaps, by the switcher whose habits they serve.
+pub const KEYMAP_TEMPLATES: [str; 3] = ["freemix", "vmix", "atem"]
+
+// The third column is the page, `tile` for a multiview tile, or empty.
+priv fn keymap_rows(rows: [(str, str, str)]) -> Keymap {
+    let map = Keymap {}
+    for r in rows {
+        let tile = r.2 == "tile"
+        if keymap_binding(r.0, r.1, if tile { "" } else { r.2 }, if tile { "tile" } else { "" }, "") is .Ok(b) {
+            b.repeats = b.action is .Level { .. }
+            map.bindings.push(b)
+        }
+    }
+    map
+}
+
+// `keys` in order, each for the next input from the first.
+priv fn keymap_run(mut map: Keymap, keys: str, before: str, verb: str) {
+    let n: u64 = 1
+    for key in std.text.split(keys, " ") {
+        if keymap_binding("${before}${key}", "${verb} ${n}", "", "", "") is .Ok(b) { map.bindings.push(b) }
+        n += 1
+    }
+}
+
+/// `vmix` does what vMix's own Default Keyboard template does, by its published
+/// list of functions. That list has no key names, so the rows of keys are a
+/// reading of it. `atem` has the keys that the ATEM manual gives for its
+/// software control panel.
+pub fn keymap_template(name: str, frames_per_second: u32) -> Option<Keymap> {
+    let second = std.num.max(1u32, std.num.min(240u32, frames_per_second))
+    let numbers = "1 2 3 4 5 6 7 8 9 0"
+    match name {
+        "freemix" => {
+            let map = keymap_rows([
+                ("Space", "cut", ""), ("Enter", "auto ${std.num.max(1u32, second / 2)}", ""), ("B", "black ${second}", ""),
+                ("Left", "preview previous", ""), ("Right", "preview next", ""),
+                ("MouseLeft", "preview pointed", "tile"), ("Shift+MouseLeft", "take pointed", "tile"), ("Alt+MouseLeft", "overlay 1 pointed", "tile"),
+                ("WheelUp", "level +1 input pointed", "tile"), ("WheelDown", "level -1 input pointed", "tile"), ("MouseMiddle", "mute input pointed", "tile"),
+                ("Shift+Up", "level +1 master", ""), ("Shift+Down", "level -1 master", ""), ("I", "replay mark-in", ""), ("O", "replay mark-out", ""),
+            ])
+            keymap_run(mut map, numbers, "", "preview")
+            keymap_run(mut map, "1 2 3 4 5 6 7 8 9", "Shift+", "take")
+            for n in 1..=4u64 { if keymap_binding("V ${n}", "overlay ${n} preview", "", "", "") is .Ok(b) { map.bindings.push(b) } }
+            .Some(map)
+        }
+        "vmix" => {
+            let map = keymap_rows([
+                ("F1", "auto ${second}", ""), ("F2", "auto ${second * 2}", ""), ("F3", "auto ${second * 3}", ""), ("F4", "auto ${second * 4}", ""),
+                ("Space", "cut", ""), ("Enter", "auto ${std.num.max(1u32, second / 2)}", ""),
+                ("Left", "preview previous", ""), ("Right", "preview next", ""), ("PageUp", "preview previous", ""), ("PageDown", "preview next", ""),
+            ])
+            keymap_run(mut map, numbers, "", "preview")
+            keymap_run(mut map, "Q W E R T Y U I O", "", "take")
+            keymap_run(mut map, "A S D F G H J", "", "fade ${second}")
+            .Some(map)
+        }
+        "atem" => {
+            let map = keymap_rows([("Space", "cut", ""), ("Enter", "auto ${second}", "")])
+            keymap_run(mut map, numbers, "", "preview")
+            keymap_run(mut map, numbers, "Ctrl+", "take")
+            let n: u64 = 11
+            for key in std.text.split(numbers, " ") {
+                if keymap_binding("Shift+${key}", "preview ${n}", "", "", "") is .Ok(b) { map.bindings.push(b) }
+                n += 1
+            }
+            .Some(map)
+        }
+        _ => .None
+    }
+}

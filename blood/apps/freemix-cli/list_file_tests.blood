@@ -1,0 +1,22 @@
+namespace freemix_cli_main
+
+test "playlist files: the words, the options and what is refused" {
+    assert parse_list_words(["export", "4"])? == .Export { input: 4 }
+    assert parse_list_words(["import", "4", "a.m3u", "at=3", "folder=clips/night"])? == .Import { input: 4, path: "a.m3u", folder: "clips/night", index: .Some(2), text: "" }
+    for bad in ["", "export", "export 0", "import 4", "import 4 a at=0", "import 4 a at=1 at=2", "import 4 a b"] {
+        assert (try parse_list_words(bad.split(" "))).is_err()
+    }
+    assert (try parse_remote(["127.0.0.1:9", "list", "export", "4", "--key", "a"].to_vec())).is_err()
+    let call = parse_remote(["127.0.0.1:9", "list", "import", "4", "a.m3u", "--expect", "7"].to_vec())?
+    assert remote_role(call.action) == .Graphics && call.expect_revision == .Some(7)
+}
+
+test "playlist files: a Windows-1252 list becomes text, and a file that is none is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("w.m3u", [0x43, 0x61, 0x66, 0xe9, 0x2e, 0x6d, 0x70, 0x34, 0x0d, 0x0a])?
+        let call = parse_remote(["127.0.0.1:9", "list", "import", "4", "w.m3u"].to_vec())?
+        let loaded = load_playlist_file(call)?
+        assert loaded.action is .ListFile { call: .Import { text, .. } } && text.contains("Café.mp4")
+        assert (try load_playlist_file(parse_remote(["127.0.0.1:9", "list", "import", "4", "none.m3u"].to_vec())?)) is .Err(e) && e.code == 2
+    }
+}

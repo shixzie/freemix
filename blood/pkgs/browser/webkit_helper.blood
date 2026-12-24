@@ -382,10 +382,10 @@ priv fn webkit_ready(mut h: WebkitHelper, clear: bool, now_ms: u64) {
 }
 
 /// `p` is empty when the engine had nothing new.
-priv fn take_picture(mut h: WebkitHelper, p: [u8], now_ns: u64, straight: bool = false) fails { WebkitExit } {
+priv fn take_picture(mut h: WebkitHelper, p: [u8], now_ns: u64, painted_new: bool = false) fails { WebkitExit } {
     let taken = h.shot.take()
     if h.stage == .PageTest {
-        let (painted, clear) = if p.is_empty() { (false, false) } else { judge_test(p, if straight { 2 } else { 0 }) }
+        let (painted, clear) = if p.is_empty() { (false, false) } else { judge_test(p, if painted_new { 2 } else { 0 }) }
         if painted {
             webkit_ready(mut h, clear, now_ns / NS_PER_MS)
             return
@@ -400,11 +400,11 @@ priv fn take_picture(mut h: WebkitHelper, p: [u8], now_ns: u64, straight: bool =
     if p.is_empty() { return }
     if taken != .Some(h.generation) || !h.visible || p.len() != setup.width * setup.height * 4 { return }
     // The host keeps the last picture, so an unchanged one is not sent.
-    if !straight && h.last.len() == p.len() && std.bytes.cmp(h.last, p) == .Equal { return }
+    if !painted_new && h.last.len() == p.len() && std.bytes.cmp(h.last, p) == .Equal { return }
     h.sequence += 1
     let duration = setup.rate_den * 1_000_000_000 / setup.rate_num
-    webkit_frame(mut h.outbox, h.generation, p, h.sequence, now_ns - h.begun_ns, std.num.max<u64>(duration, 1), if straight { 0 } else { 3 })
-    if !straight { h.last = p.to_vec() }
+    webkit_frame(mut h.outbox, h.generation, p, h.sequence, now_ns - h.begun_ns, std.num.max<u64>(duration, 1), if painted_new { 0 } else { 3 })
+    if !painted_new { h.last = p.to_vec() }
 }
 
 priv fn take_action(mut h: WebkitHelper, ticket: u64, url: str, main: bool, opens: bool, now_ms: u64)

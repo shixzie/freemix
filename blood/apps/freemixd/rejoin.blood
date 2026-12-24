@@ -370,7 +370,8 @@ priv fn rejoin_end_sessions() needs { freemix.server.SessionServer } {
     while id > 0 && left > 0 {
         if freemix.server.SessionServer.session_info(id) is .Some(info) {
             left -= 1
-            if info.principal_id == OPERATOR_PRINCIPAL_ID || info.principal_id == VIEWER_PRINCIPAL_ID || info.principal_id == ADMIN_PRINCIPAL_ID {
+            let owner = freemix.protocol.principal_owner(info.principal_id)
+            if owner == OPERATOR_PRINCIPAL_ID || owner == VIEWER_PRINCIPAL_ID || owner == ADMIN_PRINCIPAL_ID {
                 let _ = freemix.server.SessionServer.disconnect(id, .Revoked)
             }
         }

@@ -1,0 +1,194 @@
+namespace freemix.wasm
+
+priv fn wat_run(text: str, name: str, args: Vec<u64>) -> str {
+    match (try wat_load(text, WasmLimits {})) {
+        .Err(why) => why.describe(),
+        .Ok(made) => {
+            let p = made.1
+            let .Some(f) = p.export_func(name) else { return "no ${name}" }
+            let m = match spec_start(p) { .Ok(m) => m.clone(), .Err(why) => return why }
+            if (try m.begin(p, f, args)).is_err() { return "bad call" }
+            let out = spec_finish(mut m, p)
+            if out is .Trapped(why) { return why.describe() }
+            "${m.result(0)}"
+        },
+    }
+}
+
+priv fn wat_why(text: str) -> str { match (try wat_load(text, WasmLimits {})) { .Err(e) => e.describe(), .Ok(_) => "accepted" } }
+
+test "wat: folded and flat instructions, names and numbers give the same module" {
+    let folded = r#"(module
+ (func $fac (export "fac") (param $n i64) (result i64)
+  (if (result i64) (i64.eqz (local.get $n))
+   (then (i64.const 1))
+   (else (i64.mul (local.get $n) (call $fac (i64.sub (local.get $n) (i64.const 1))))))))"#
+    let flat = r#"(module (type (func (param i64) (result i64)))
+ (export "fac" (func 0))
+ (func (type 0)
+  local.get 0 i64.eqz
+  if $x (result i64) i64.const 1 else $x local.get 0 local.get 0 i64.const 1 i64.sub call 0 i64.mul end $x))"#
+    let a = wat_load(folded, WasmLimits {})?
+    let b = wat_load(flat, WasmLimits {})?
+    assert a.0 == b.0 && wat_run(folded, "fac", [20]) == "2432902008176640000"
+}
+
+test "wat: loops, labels, tables, memory, segments and globals work by name" {
+    let text = r#"(module
+ (type $op (func (param i32 i32) (result i32)))
+ (memory (export "memory") 1)
+ (data $greet (i32.const 8) "Hi \u{e9}\n" "\00\ff")
+ (global $sum (mut i32) (i32.const 0))
+ (table funcref (elem $add $mul))
+ (func $add (type $op) (i32.add (local.get 0) (local.get 1)))
+ (func $mul (type $op) (param $a i32) (param $b i32) (result i32) (i32.mul (local.get $a) (local.get $b)))
+ (func (export "run") (param $n i32) (result i32) (local $i i32)
+  (block $done
+   (loop $again
+    (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+    (global.set $sum (call_indirect (type $op) (global.get $sum) (local.get $i) (i32.const 0)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $again)))
+  (i32.add (global.get $sum) (i32.load8_u offset=11 (i32.const 0)))))"#
+    assert wat_run(text, "run", [10]) == "240"
+}
+
+test "wat: an error says where it is and what belongs there" {
+    let rows: Vec<(str, str)> = [
+        ("(module\n  (func (export \"run\")\n    (i32.cnst 1)))", "line 3, column 6: there is no instruction i32.cnst"),
+        ("(module (func (get_local 0)))", "line 1, column 16: get_local is now written local.get"),
+        (r#"(module (func (local.get $x)))"#, r#"line 1, column 26: no local is named $x"#),
+        (r#"(module (func (call $f)))"#, r#"line 1, column 21: no function is named $f"#),
+        (r#"(module (func (br $out)))"#, r#"line 1, column 19: no open block is named $out"#),
+        ("(module (func (i32.const)))", "line 1, column 25: expected an integer, found )"),
+        ("(module (func (i32.const 5000000000)))", "line 1, column 26: 5000000000 is out of range for i32"),
+        ("(module\n (func (result i32)\n  (i32.add (i32.const 1) (i64.const 2))))", "line 3, column 4: type mismatch"),
+        (r#"(module (func (param i32) (local $a i33)))"#, "line 1, column 37: expected a type: i32, i64, f32 or f64, found i33"),
+        ("(module (func", "line 1, column 9: this ( is never closed"),
+        ("(module (func)))", "line 1, column 16: this ) closes nothing"),
+        (r#"(module (func $a) (func $a))"#, r#"line 1, column 25: there are two functions named $a"#),
+        ("(module (func) (import \"m\" \"f\" (func)))", "line 1, column 16: every import must stand before the first function, table, memory and global of the module"),
+        ("(module (func (if (i32.const 1) (nop))))", "line 1, column 38: expected (then ...) in this if"),
+        ("(module (func block nop))", "line 1, column 24: expected end for the block of line 1, found )"),
+        ("(module (func (v128.const i32x4 0 0 0 0)))", "line 1, column 16: SIMD is not supported"),
+        ("(module (func (drop (i32.const 1) 2)))", "line 1, column 35: expected an operand in parentheses, or ), found 2"),
+        ("(module (data \"\\q\"))", "line 1, column 16: an escape is \\n, \\t, \\r, \\\", \\', \\\\, \\u{...} or \\ and two hexadecimal digits"),
+        ("(module) é", "line 1, column 10: this character has no meaning here"), ("", "line 1, column 1: expected (module ...), found an empty text"),
+        ("(module (memory 1) (func (i32.store (i32.const 0))))", "line 1, column 27: type mismatch"),
+    ]
+    for row in rows { assert "${row.0}: ${wat_why(row.0)}" == "${row.0}: ${row.1}" }
+}
+
+test "wat: floats are the nearest ones, in decimal and in hexadecimal, and print back as they were" {
+    let rows: Vec<(str, u64, u64)> = [
+        ("0x1p-149", 1, 0x36a0_0000_0000_0000), ("0x1.fffffep127", 0x7f7f_ffff, 0x47ef_ffff_e000_0000), ("0x1.000001p0", 0x3f80_0000, 0x3ff0_0000_1000_0000),
+        ("0x1.00000100000000001p0", 0x3f80_0001, 0x3ff0_0000_1000_0000), ("0x1.000003p0", 0x3f80_0002, 0x3ff0_0000_3000_0000), ("-0x0p0", 0x8000_0000, 1u64 << 63),
+        ("0x0.8p-149", 0, 0x3690_0000_0000_0000), ("0x0.80001p-149", 1, 0x3690_0002_0000_0000), ("1_0.2_5e+1", 0x42cd_0000, 0x4059_a000_0000_0000),
+        ("1.", 0x3f80_0000, 0x3ff0_0000_0000_0000), ("0.1", 0x3dcc_cccd, 0x3fb9_9999_9999_999a), ("-inf", 0xff80_0000, 0xfff0_0000_0000_0000),
+        ("nan:0x7", 0x7f80_0007, 0x7ff0_0000_0000_0007), ("-nan", 0xffc0_0000, 0xfff8_0000_0000_0000),
+    ]
+    for row in rows { assert wat_float(row.0, false) == .Good(row.1) && wat_float(row.0, true) == .Good(row.2) }
+    for bad in ["", "+", ".5", "1e", "0x", "0x1p", "1__0", "_1", "1_", "1._5", "nan:", "nan:canonical", "infinity", "1e5.0", "0x1e+5z", "NaN"] { assert wat_float(bad, true) == .NotOne }
+    for far in ["0x1p1024", "1e309", "-0x1.fffffffffffff8p1023", "nan:0x0", "nan:0x10000000000000"] { assert wat_float(far, true) == .OutOfRange }
+    assert wat_float("0x1.ffffffp127", false) == .OutOfRange && wat_float("0x1.fffffefffp127", false) == .Good(0x7f7f_ffff)
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..20_000 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        assert wat_float(wat_float_text(x, true), true) == .Good(x)
+        assert wat_float(wat_float_text(x >> 32, false), false) == .Good(x >> 32)
+    }
+}
+
+test "wat: damaged, deep and huge texts are refused or read, and take work by their length only" {
+    let good = r#"(module (import "m" "f" (func $f (param i32))) (memory 1) (data (i32.const 1) "a\41") (func (export "r") (local $x i64) (block $b (call $f (i32.const 0x1f)) (br $b)) (; c ;) nop))"#
+    assert (try wat_load(good, WasmLimits {})).is_ok()
+    let bytes: [u8] = good
+    let x: u64 = 7
+    for i in 0..bytes.len() {
+        let cut: Option<str> = try std.bytes.to_str(bytes[0..i])
+        if cut is .Some(text) { assert (try wat_load(text, WasmLimits {})).is_err() }
+        for _ in 0..20 {
+            x = (x * 1664525 + 1013904223) & 0xffff_ffff
+            x = x ^ (x >> 7)
+            let other = bytes.to_vec()
+            other[i] = (0x20 + (x >> 8) % 95).to_u8()
+            let text: Option<str> = try std.bytes.to_str(other)
+            if text is .Some(t) { if (try wat_load(t, WasmLimits {})) is .Err(e) { assert e.line == 1 && e.column <= good.len() + 1 } }
+        }
+    }
+    let deep = "${std.text.repeat("(block ", 9_000)}${std.text.repeat(")", 9_000)}"
+    let flat = "${std.text.repeat("block ", 20_000)}"
+    for row in [("(module (func ${deep}))", "too many nested blocks"), (std.text.repeat("(", 20_000), "more than 10000 parentheses"),
+        ("(module (func ${flat}))", "expected end"), (std.text.repeat(" ", MAX_WAT_BYTES + 1), "longer than"),
+        ("(module (func ${std.text.repeat("i32.const 1 drop ", 200_000)}))", "accepted"), ("(module (func ${std.text.repeat("nop ", 1_048_000)}))", "accepted"),
+        ("(module ${std.text.repeat("(type (func))", 5_000)})", "too many types")] {
+        let why = wat_why(row.0)
+        assert "${row.1}: ${why}".contains(": ${row.1}") || why.contains(row.1)
+    }
+    assert wat_why("(module (memory 1) (data (i32.const 0) \"${std.text.repeat("\\00", 1_000_000)}\"))") == "accepted"
+}
+
+/// Prints and reads every module of a file: how many there are, how many of
+/// them came back to the byte, and what went wrong.
+priv fn wat_round(packed: str, mut all: u64, mut same: u64) -> str {
+    for line in spec_text(packed).split("\n") {
+        if !line.starts_with("M ") { continue }
+        let words = line.split(" ")
+        let bytes = spec_bytes(words[2])
+        let first: Result<WasmProgram, WasmError> = try wasm_load(bytes, spec_limits())
+        let .Ok(program) = first else { continue }
+        all += 1
+        let text = wasm_to_wat(bytes, spec_limits()) catch { why => return "print: ${why.describe()}" }
+        let back = wat_load(text, spec_limits()) catch { why => return "read: ${why.describe()} in ${text[0..std.num.min(text.len(), 3_000)]}" }
+        if back.1 != program { return "another module from ${text[0..std.num.min(text.len(), 3_000)]}" }
+        if back.0 == bytes { same += 1 }
+    }
+    ""
+}
+
+test "wat: every module of the official suite is the same module after printing and reading" {
+    let all: u64 = 0
+    let same: u64 = 0
+    for packed in [SPEC_GLOBALS, SPEC_CALL_INDIRECT, SPEC_SELECT, SPEC_BR_TABLE, SPEC_FUNC_PTRS, SPEC_IMPORTS, SPEC_I32, SPEC_I64, SPEC_F32, SPEC_F64, SPEC_F32_CMP, SPEC_F64_CMP, SPEC_F32_BITWISE, SPEC_F64_BITWISE, SPEC_CONVERSIONS, SPEC_FLOAT_EXPRS, SPEC_FLOAT_MISC, SPEC_FLOAT_LITERALS, SPEC_FLOAT_MEMORY, SPEC_INT_EXPRS, SPEC_INT_LITERALS, SPEC_BR, SPEC_BR_IF, SPEC_BLOCK, SPEC_LOOP, SPEC_IF, SPEC_CALL, SPEC_RETURN, SPEC_LOCAL_GET, SPEC_LOCAL_SET, SPEC_LOCAL_TEE, SPEC_GLOBAL, SPEC_MEMORY, SPEC_MEMORY_GROW, SPEC_MEMORY_SIZE, SPEC_MEMORY_TRAP, SPEC_MEMORY_REDUNDANCY, SPEC_MEMORY_COPY, SPEC_MEMORY_FILL, SPEC_ADDRESS, SPEC_ALIGN, SPEC_LOAD, SPEC_STORE, SPEC_ENDIANNESS, SPEC_STACK, SPEC_UNREACHABLE, SPEC_UNREACHED_VALID, SPEC_UNREACHED_INVALID, SPEC_TRAPS, SPEC_BINARY, SPEC_BINARY_LEB128, SPEC_CUSTOM, SPEC_START, SPEC_FUNC, SPEC_TYPE, SPEC_UNWIND, SPEC_FAC, SPEC_FORWARD, SPEC_LABELS, SPEC_SWITCH, SPEC_LEFT_TO_RIGHT, SPEC_NOP, SPEC_CONST, SPEC_DATA, SPEC_ELEM, SPEC_EXPORTS, SPEC_NAMES, SPEC_TOKEN, SPEC_SKIP_STACK_GUARD_PAGE, SPEC_UTF8_CUSTOM_SECTION_ID, SPEC_UTF8_IMPORT_FIELD, SPEC_UTF8_IMPORT_MODULE, SPEC_BULK, SPEC_MEMORY_INIT, SPEC_TABLE_INIT, SPEC_TABLE_COPY] {
+        let why = wat_round(packed, mut all, mut same)
+        assert why == ""
+    }
+    // The others hold custom sections, longer numbers than needed or a longer
+    // form of a segment, none of which a text can say.
+    assert "${all} modules, ${same} the same to the byte" == "1024 modules, 975 the same to the byte"
+}
+
+test "wat: how much work a text takes follows from its length, whatever it repeats" {
+    // Each of these made a search through all blocks or types for every word.
+    let named = std.text.repeat("(block %b", 900)
+    let other = std.text.repeat("(block %c", 100)
+    let signatures = ""
+    for i in 0..3_000u64 {
+        signatures.push("(func (param")
+        for bit in 0..12u64 {
+            let set = ((i >> bit) & 1) == 1
+            signatures.push(if set { " i32" } else { " i64" })
+        }
+        signatures.push("))")
+    }
+    let texts: Vec<str> = [
+        "(module (func (block %a ${named}${other}${std.text.repeat("(br %a)", 100_000)}${std.text.repeat(")", 1_001)}))",
+        "(module (func ${std.text.repeat("block %x end %x ", 60_000)}))", "(module (func (block %x ${std.text.repeat("(block %x br %x)", 60_000)})))",
+        "(module ${signatures}${signatures})", "(module ${std.text.repeat("(func (param i32 i64) (result f32) unreachable)", 10_000)})",
+    ]
+    for row in texts {
+        let text = row.replace("%", "$")
+        let .Ok(made) = (try wat_build(text)) else {
+            assert wat_why(text) == ""
+            return
+        }
+        let tokens = wat_tokens(text)?.len()
+        assert made.steps > 0 && made.steps <= tokens && made.marks.len() <= tokens * 2 && made.bytes.len() <= text.len() + 64
+    }
+    // The innermost block of a name is meant, and the outer one again after it.
+    let nested = wat_load("(module (func (block %x (block %y (block %x (br %x)) (br %x) (br %y)))))".replace("%", "$"), WasmLimits {})?
+    let plain = wat_load("(module (func (block (block (block (br 0)) (br 1) (br 0)))))", WasmLimits {})?
+    assert nested.0 == plain.0
+}

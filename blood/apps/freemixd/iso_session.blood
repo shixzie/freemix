@@ -40,6 +40,8 @@ priv struct SessionDesk {
     saved_ms: u64 = 0
     /// Manifest writes that failed in every directory.
     failures: u64 = 0
+    /// The session of an earlier launch whose recordings the next one goes on with.
+    before: Option<str> = .None
 }
 
 priv fn records_file(d: Destination) -> bool { d.recorder && d.spec.target is .File { .. } }
@@ -58,6 +60,17 @@ priv fn begin_session(mut live: MediaState, show: freemix.engine.ShowState) need
             let (pid, nonce) = std.sys.Fs.temp_seed("freemix-session")
             let id = "${freemix.record.session_stamp(ms)}-${pid}-${nonce}"
             live.session.log = freemix.record.SessionLog.begin(id, show.current_frame, ms, zone, show.frame_rate.num, show.frame_rate.den)
+            if live.session.log is .Some(log) && live.timecode.setup is .Some(setup) && setup.recording &&
+                timecode_at(live.timecode, show.current_frame, show.frame_rate) is .Some(number) {
+                // It counts on from here: a file has no jumps of the timecode.
+                let moved = log.clone()
+                moved.start_at(number)
+                live.session.log = .Some(move moved)
+            }
+            if live.session.log.take() is .Some(log) {
+                log.continues = live.session.before.take()
+                live.session.log = .Some(move log)
+            }
             live.session.slots = []
             live.session.finalized = []
             for d in live.destinations { live.session.finalized.push(d.status.finalized) }
@@ -158,7 +171,7 @@ priv fn note_recorders(mut desk: SessionDesk, mut log: freemix.record.SessionLog
         if d.status.accepted <= desk.accepted[i] { continue }
         if session_slot(desk, origin) is .None && d.spec.target is .File { path, wav, .. } {
             let spec = d.spec.clone()
-            spec.target = file_target(path, wav is .Some(_), d.status.generation) catch { _ => continue }
+            spec.target = file_target(path, wav is .Some(_), d.used + d.status.generation) catch { _ => continue }
             let role: freemix.record.SessionRole = if d.status.output is .Some(output) {
                 .Output { recorder: d.status.id, output }
             } else { .Program { recorder: d.status.id } }

@@ -12,7 +12,7 @@ pub struct ChangeProgress {
 pub fn OutputSession.change_progress(s: OutputSession) -> ChangeProgress {
     let bar = s.bar.target.is_some() || s.bar.finish.is_some() || s.bar.sent.is_some()
     ChangeProgress {
-        pending: s.sent.is_some() || s.queued.is_some() || bar,
+        pending: s.sent.is_some() || s.queued.is_some() || keymap_busy(s.keys) || bar,
         lost: s.lost_changes, refused: s.refused_changes,
     }
 }

@@ -111,14 +111,18 @@ pub fn PtzCameraState.token(s: PtzCameraState) -> str {
     }
 }
 
-/// After a lost answer, read the status instead of sending again. Only a stop
-/// may be repeated, and it ignores the revision and the deadline.
+/// After a lost answer, send the same request with its `retry_key` again, or
+/// read the status. A stop may always be repeated: it needs no key and ignores
+/// the revision and the deadline.
 @derive(Eq, Show, std.Json)
 pub struct PtzControlRequest {
     pub request_id: str
     pub expected_revision: Option<u64>
     pub deadline_ms: Option<u64>
     pub command: PtzCommand
+    /// Names this change, so that one sent twice is made once and gets the
+    /// first answer again. The daemon forgets it when it stops.
+    @std.Json(omit_empty: true) pub retry_key: Option<str> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -192,6 +196,7 @@ pub fn PtzCommand.validate(cmd: PtzCommand) fails { WireError } {
 
 pub fn PtzControlRequest.validate(req: PtzControlRequest) fails { WireError } {
     validate_request_id(req.request_id)?
+    validate_retry_key(req.retry_key)?
     req.command.validate()?
 }
 

@@ -22,7 +22,8 @@ priv fn input_source(source: freemix.protocol.WireInputSource) -> freemix.model.
         .PreviewFeed => .MixFeed { feed: .Preview },
         // `catalogue_plan` takes scenes first. No saved source stands for one,
         // so anyone else gets an empty document, which the engine refuses.
-        .Scene { .. } => .Document {},
+        // An admission is resolved by `inputs_plan`, in the same way.
+        .Scene { .. } | .Admitted { .. } => .Document {},
     }
 }
 
@@ -68,6 +69,7 @@ priv fn catalogue_plan(operation: freemix.protocol.InputCommand) -> Result<Contr
                 uri: item.uri.clone(), name: item.name.clone() }
         } } },
         .Remove { inputs } => .Catalogue { edit: .Remove { inputs: wire_inputs(inputs)? } },
+        .Batch { items } => return batch_plan(items),
     }
     .Ok(ControlCommandPlan { commands: [move command] })
 }
@@ -107,7 +109,7 @@ priv fn import_issue(issue: freemix.engine.ImportIssue) -> str {
 /// particular, a successful edit must still permit a complete reconnect.
 pub fn catalogue_admission(before: freemix.model.Project, after: freemix.model.Project, show: freemix.engine.ShowState,
     server: freemix.protocol.ServerIdentity, revision: u64,
-    events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>)
+    events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>, actor: Option<freemix.protocol.Actor> = .None)
     -> Result<freemix.protocol.DurableEventBatch, ControlRefusal> {
     for row in before.inputs {
         if !show.has_input(row.id) && after.input_is_referenced(row.id) {
@@ -122,7 +124,7 @@ pub fn catalogue_admission(before: freemix.model.Project, after: freemix.model.P
         return .Err(ControlRefusal.invalid("inputs", "invalid_catalogue",
             "this change would leave the project with invalid inputs or references"))
     }
-    let batch = durable_batch_from_engine(server, revision, show, events, "{}")
+    let batch = durable_batch_from_engine(server, revision, show, events, "{}", actor)
     let snapshot = snapshot_from_show(show, revision, server.engine_identity())
     // Reserve the longest possible volatile reason. Losing every provider
     // must not make the catalogue impossible to send to a reconnecting peer.

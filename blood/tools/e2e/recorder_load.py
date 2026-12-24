@@ -1,5 +1,5 @@
 """The runs behind recorder_load.sh. Linux only."""
-import array, concurrent.futures as pool, glob, itertools, json, math, os, re, signal, socket
+import threading, array, concurrent.futures as pool, glob, itertools, json, math, os, re, signal, socket
 import subprocess, sys, time, urllib.request
 
 DAEMON, WORK, RUNS, CASES = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
@@ -9,10 +9,22 @@ number = itertools.count(1)
 TOKEN = "operator-" * 5
 
 
+# Below the kernel's own range (from 32768), so no outgoing connection takes one between
+# this look and the daemon's bind, and never the same one twice.
+PORTS_LOCK = threading.Lock()
+PORTS = iter(range(20000 + os.getpid() % 6000, 32000))
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    with PORTS_LOCK:
+        for port in PORTS:
+            with socket.socket() as s:
+                try:
+                    s.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    continue
+    raise RuntimeError("no free port")
 
 
 def media(port):

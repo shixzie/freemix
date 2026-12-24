@@ -18,7 +18,7 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 45] = [
+priv const MCP_ERROR_CODES: [(str, str); 47] = [
     ("outcome_unknown", "The change may or may not have been made. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
@@ -46,8 +46,10 @@ priv const MCP_ERROR_CODES: [(str, str); 45] = [
     ("resource_exhausted", "The daemon cannot take more work now."),
     ("timeout", "A read was not answered in time."),
     ("unavailable", "The daemon, or the part of it that was asked, cannot be reached."),
+    ("session_limit", "The daemon has as many control sessions as it allows, or got too many new ones at once. Nothing was sent. The call already waited 30 seconds: wait again and repeat it, and use one mcp or code run for many calls instead of one agent call for each."),
     ("connection_failed", "The control session failed before a change was sent."),
     ("credential", "The launching process has no access token. The operator must set it."),
+    ("token_refused", "The daemon knows no agent key for the token of the launching process. A paired browser's token has none."),
     ("endpoint", "The launch option --control is not usable."),
     ("refused", "The daemon refused for another reason."),
     ("unsupported_protocol_version", "This freemix-cli and the daemon do not speak the same protocol version."),
@@ -75,6 +77,7 @@ A failed tool result has `isError: true` and this object, as structured content 
 - `retryable`: true if the same request may be sent again unchanged.
 - `path`: the method that failed, if there is one.
 - `currentRevision`: the show's revision, if the daemon gave it.
+- `reason`: the daemon's stable word for why it refused, if it gave one, such as `marks_missing` or `media_missing`. For replay, `message` then says what is wrong.
 - `completed`: receipts of changes accepted before the failure. They stand. Do not send them again.
 
 A request that breaks the MCP protocol gets a JSON-RPC error instead, and no tool runs.
@@ -94,8 +97,10 @@ project, the daemon or the access token. Only the operator can start it again wi
 - `--grant script:ID` allows running and stopping that one script, and not replacing it.
 - The access token must also allow the role that a method needs. If not, the error is `permission_denied`.
 - A method without its grant fails with `grant_required`, and nothing is sent.
-- Every change needs `project`, `log` and `revision` from a read, and a fresh `retryKey`. The same key with
-  the same arguments returns the first receipt. The same key with other arguments is a `conflict`.
+- Every change needs a fresh `retryKey`. The same key with the same arguments returns the first receipt.
+  The same key with other arguments is a `conflict`.
+- A change also needs `project` and `log` from a read, and `revision` if it changes the project. A change
+  outside the project names what it is based on in its own fields. The method's schema lists all of them.
 
 "#
 
@@ -176,7 +181,7 @@ priv fn mcp_domain_page(s: McpSession, name: str) -> Option<str> {
         if mcp_domain(spec) != name || !agent_enabled(s.access, spec) { continue }
         methods.push(AgentListing {
             method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
-            enabled: true, write: spec.write, inputSchema: agent_method_schema(spec),
+            enabled: true, write: spec.write, annotations: agent_annotations(spec), inputSchema: agent_method_schema(spec), returns: agent_returns(spec),
         })
     }
     if methods.is_empty() { return .None }
@@ -205,9 +210,51 @@ priv fn mcp_grants_text(s: McpSession) -> str {
     move out
 }
 
+/// Reasons of replay refusals, one or several to a row, and what helps.
+priv const MCP_REPLAY_REASONS: [(str, str); 36] = [
+    ("marks_missing", "Set the in and the out mark first."),
+    ("marks_reversed", "The out mark must be after the in mark. Set it again."),
+    ("nothing_recorded", "Not enough is recorded yet. Ask for fewer seconds, or wait."),
+    ("media_missing", "No camera has all of that time; the message says what is missing. Choose another range, or name other inputs."),
+    ("media_gone", "The recording is no longer there. It cannot come back."),
+    ("no_replay_inputs", "No input is recorded for replay. The operator chooses the inputs. Ranges of ISO recordings still work with replay.captureRecorded."),
+    ("input_not_recorded", "This input is not recorded. Name one that is."),
+    ("not_recorded_yet", "The recorder has not reached the out timecode. Try again shortly."),
+    ("timecode_invalid", "Check both timecodes against the session's frame rate and the longest event."),
+    ("unknown_session", "Read the session ID from its manifest or edit list."),
+    ("session_unusable", "The session does not say when it began, so replay cannot use it."),
+    ("no_recordings", "The session has no recordings that replay may use."),
+    ("direct_delay_needed", "Give this input's delay in direct_delays."),
+    ("direct_uncertain", "The direct recording's place in time is too uncertain. Use an ISO recording."),
+    ("unknown_event / unknown_reel / unknown_clip / unknown_list / unknown_bin / unknown_angle / unknown_export / unknown_music", "There is no such object. List them again."),
+    ("event_on_deck", "A deck shows the event. Cue something else first."),
+    ("event_in_reel", "A reel uses the event. Take it out of the reel first."),
+    ("nothing_cued", "Cue an event on the deck first."),
+    ("playlist_end", "There is no further event in that direction."),
+    ("not_a_deck", "The input is not one of the replay decks."),
+    ("reel_changed", "The reel changed since it was read. Read it again."),
+    ("reel_exists", "The reel ID is used. Read reels.list for a free one."),
+    ("reel_invalid / trims_leave_nothing / dissolve_too_long / clip_place / last_clip", "The clips do not make a reel; the message says which rule."),
+    ("name_taken", "The name is used. Choose another."),
+    ("no_match", "No event matches the filter."),
+    ("nothing_to_undo / nothing_to_redo", "There is no such change."),
+    ("library_changed", "Something newer changed the same thing, so the undo does not fit."),
+    ("limit_reached", "There are too many already. Delete some first."),
+    ("no_music_directory", "The daemon runs without a music directory. Only the operator can give one."),
+    ("export_path", "The path is not a new file directly in the export directory."),
+    ("export_exists / export_active / export_ended / export_not_saved", "The job number or state does not allow this. Read the exports again."),
+    ("storage_full / export_storage_full", "The disk is nearly full. The operator must make room."),
+    ("store_failed / not_saved_yet", "The daemon could not write its replay files. The operator must check the disk."),
+    ("replay_busy", "Another replay change is in work. Try again shortly."),
+    ("replay_off / replay_settings", "Replay is not running, or its settings do not allow this. The operator must change them."),
+    ("needs_editor / invalid_value / ids_exhausted / replay_rule", "The message says which rule was broken."),
+]
+
 priv fn mcp_errors_text() -> str {
     let out = MCP_ERRORS_HEAD.clone()
     for row in MCP_ERROR_CODES { out.push("| `${row.0}` | ${row.1} |\n") }
+    out.push("\n# Reasons of replay refusals\n\n| Reason | What to do |\n| --- | --- |\n")
+    for row in MCP_REPLAY_REASONS { out.push("| `${std.text.replace(row.0, " / ", "`, `")}` | ${row.1} |\n") }
     move out
 }
 

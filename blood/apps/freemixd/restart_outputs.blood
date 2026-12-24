@@ -1,0 +1,179 @@
+namespace freemixd_main
+
+// The same command must be able to start a show again after it was killed,
+// however far it had got. Its recordings are never touched: each one goes on
+// with the next free number of the names it already uses for its segments and
+// takes (`show.mp4`, `show-002.mp4`). An HLS stream goes on in its own
+// directory, where its viewers are.
+
+pub const RESTART_HELP: str = "  --strict-new-paths            refuse to start if a recording or HLS directory already exists;\n                                otherwise recordings go on as NAME-002, NAME-003 and so on, and\n                                HLS goes on in its directory after a discontinuity\n"
+
+priv fn take_restart_option(args: Vec<str>) -> (Vec<str>, bool) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let strict = false
+    for arg in args {
+        if arg != "--strict-new-paths" { rest.push(arg.clone()); continue }
+        if strict { fail freemix.daemon_arguments.ArgError { message: "--strict-new-paths was given twice" } }
+        strict = true
+    }
+    (rest, strict)
+}
+
+/// The rules for an output's place that hold at every launch: nobody else has it, and its parent exists.
+/// `strict` also wants it to be new.
+priv fn check_place(path: str, mut used: Vec<str>, id: u64, strict: bool) needs { std.sys.Fs } fails { MediaError } {
+    if strict { return check_new_path(path, mut used, id)? }
+    if used.contains(path) { fail destination_error(id, "two destinations share an output path") }
+    let folder = std.sys.Fs.stat(freemix.persistence.path_parent(path)) catch { _ => fail destination_error(id, "output directory is missing") }
+    if folder.kind != .Dir { fail destination_error(id, "output parent is not a directory") }
+    used.push(path.clone())
+}
+
+/// How many numbers of the recording `path` earlier launches have used up. A directory that cannot be read is
+/// no reason to refuse the show: the recorder creates its file exclusively and would say so.
+priv fn numbers_used(path: str, fallback: Option<str>, strict: bool) -> u64 needs { std.sys.Fs } {
+    if strict { return 0 }
+    let others: Vec<str> = []
+    if fallback is .Some(dir) { others.push(dir.clone()) }
+    let most = 0u64
+    // One directory that is gone must not hide the other's files.
+    if (try freemix.live_sink.recorded_number(path, [])) is .Ok(n) { most = n }
+    for dir in others {
+        let there = std.path.join(dir, freemix.persistence.path_leaf(path))
+        if (try freemix.live_sink.recorded_number(there, [])) is .Ok(n) { most = std.num.max<u64>(most, n) }
+    }
+    most
+}
+
+priv fn target_numbers_used(spec: freemix.live_sink.SinkSpec, strict: bool) -> u64 needs { std.sys.Fs } {
+    let .File { path, .. } = spec.target else { return 0 }
+    let fallback: Option<str> = if spec.recording is .Some(plan) { plan.fallback.clone() } else { .None }
+    numbers_used(path, fallback, strict)
+}
+
+/// Where an HLS output's takes go. The first take of a launch goes on in `base`, unless that holds something
+/// that no HLS output made. Later takes have directories of their own, as ever.
+@derive(Copy, Eq, Show)
+priv struct HlsPlace {
+    /// The first take uses the directory as it is named.
+    first: bool = true
+    /// The first take finds it there already.
+    again: bool = false
+    /// The stream there was ended deliberately.
+    ended: bool = false
+    /// The highest number that earlier launches have used.
+    used: u64 = 0
+}
+
+priv fn hls_place(base: str, strict: bool) -> HlsPlace needs { std.sys.Fs } {
+    if strict { return HlsPlace {} }
+    let used = freemix.live_sink.hls_take_number(base) catch { _ => 0 }
+    if (try std.sys.Fs.lstat(base)) is .Err(e) && e.kind == .NotFound { return HlsPlace { used } }
+    if freemix.live_sink.hls_directory_ours(base) {
+        let ended = freemix.live_sink.hls_ended(base) || (freemix.live_sink.hls_ended("${base}/0") && freemix.live_sink.hls_ended("${base}/1"))
+        return HlsPlace { again: true, ended, used }
+    }
+    HlsPlace { first: false, used: std.num.max<u64>(used, 1) }
+}
+
+priv fn hls_number(p: HlsPlace, take: u64) -> u64 {
+    if p.first && take <= 1 { return 1 }
+    if p.first { std.num.max<u64>(p.used, 1) + take - 1 } else { p.used + take }
+}
+
+/// The encoders of a killed show have this long to end what they were writing (`PROC_ORPHAN_MS`), and until then
+/// the directory is theirs.
+priv const HLS_LEFT_MS: u64 = freemix.process.PROC_ORPHAN_MS + 300
+
+/// The time of the first call.
+priv fn first_tick(mut since: Option<u64>, now_ms: u64) -> u64 {
+    let first = since ?? now_ms
+    since = .Some(first)
+    first
+}
+
+/// Whether the first take cannot start yet, because its directory has not been made ready.
+priv fn hls_waits(d: Destination) -> bool { d.hls.again && d.status.generation == 0 && d.resume.is_none() }
+
+/// Makes the directories of an earlier launch ready to go on in, as soon as nothing writes there any more.
+/// Ladders do this for themselves when they open.
+priv fn resume_streams(mut live: MediaState, now_ms: u64) needs { std.sys.Fs } {
+    let settled = now_ms.saturating_sub(first_tick(mut live.hls_since, now_ms)) >= HLS_LEFT_MS
+    for d in mut live.destinations {
+        if !hls_waits(d) || !d.status.desired || !(settled || d.hls.ended) { continue }
+        let .Some(dir) = d.hls_base.clone() else { continue }
+        match (try freemix.live_sink.resume_hls([dir])) {
+            .Ok(r) => {
+                d.resume = .Some(r)
+                d.status.continues = .Some(r.next)
+            },
+            // A directory of its own is better than none.
+            .Err(_) => d.hls = HlsPlace { first: false, used: std.num.max<u64>(d.hls.used, 1) },
+        }
+    }
+    if settled && !live.key_fill.again.is_empty() {
+        let dirs = live.key_fill.again.clone()
+        live.key_fill.again = []
+        match (try freemix.live_sink.resume_hls(dirs)) {
+            .Ok(r) => live.key_fill.resume = .Some(r),
+            .Err(_) => live.key_fill.fault = .Some("storage"),
+        }
+    }
+}
+
+priv fn say_continued(kind: str, id: u64, first: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FREEMIXD_OUTPUT_CONTINUES\tv=1\tkind=${kind}\tid=${id}\tfirst=${first}")
+}
+
+/// For the launch log: which outputs go on from an earlier launch, and the number of their first new file or
+/// segment. It prints no path.
+priv fn report_continued(live: MediaState) needs { std.sys.Stdio } {
+    for d in live.destinations { if d.status.continues is .Some(n) { say_continued(d.status.kind, d.status.id, n) } }
+    if live.iso.used > 0 { for plan in live.iso.plans { say_continued("iso", plan.source.input.value, live.iso.used + 1) } }
+    if live.key_fill.used > 0 { say_continued("key_fill", 0, live.key_fill.used + 1) }
+    // How far a stream has got is read when it starts. This is the number of its directory.
+    for d in live.destinations { if d.hls.again || !d.hls.first { say_continued("hls", d.status.id, hls_number(d.hls, 1)) } }
+    for r in live.renditions.runs { if r.place.again || !r.place.first { say_continued("ladder", r.plan.target, hls_number(r.place, 1)) } }
+}
+
+/// Files of the recordings that this launch goes on with.
+priv fn continued_paths(live: MediaState) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let specs: Vec<freemix.live_sink.SinkSpec> = []
+    for d in live.destinations { if d.recorder && d.used > 0 { specs.push(d.spec.clone()) } }
+    if live.iso.used > 0 { for plan in live.iso.plans { specs.push(plan.spec.clone()) } }
+    for spec in specs {
+        let .File { path, .. } = spec.target else { continue }
+        let others: Vec<str> = []
+        if spec.recording is .Some(plan) && plan.fallback is .Some(dir) { others.push(dir.clone()) }
+        out.push((path.clone(), move others))
+    }
+    out
+}
+
+/// The newest session with a file of those recordings, so that the next manifest can name it.
+priv fn session_before(paths: Vec<(str, Vec<str>)>) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<(u64, str)> = .None
+    for (path, others) in paths {
+        let dirs = [freemix.persistence.path_parent(path)].to_vec()
+        for o in others { dirs.push(o.clone()) }
+        for dir in dirs {
+            let ids = freemix.record.list_sessions(dir)
+            // Their names begin with their time.
+            let from = ids.len().saturating_sub(16)
+            for id in ids[from..] {
+                let .Loaded { manifest: m } = freemix.record.load_session(dir, id) else { continue }
+                let begun = m.start_unix_ms ?? 0
+                if best is .Some((then, _)) && then >= begun { continue }
+                for f in m.files {
+                    let leaf = freemix.persistence.path_leaf(f.file)
+                    if freemix.live_sink.recording_has(path, leaf) {
+                        best = .Some((begun, id.clone()))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if best is .Some((_, id)) { .Some(id.clone()) } else { .None }
+}

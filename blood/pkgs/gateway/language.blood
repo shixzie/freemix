@@ -28,7 +28,7 @@ pub fn language_wanted(req: http.Request) -> Option<http.Response> needs { freem
 
 /// The pages of `LocalizedBrowser` that a person opens.
 priv fn spoken_page(path: str) -> bool {
-    page(path, false) || path == "/" || path == "/pair" || path == "/titles" || path == "/replay" || mixer_path(path) || tally_path_input(path) is .Some(_)
+    page(path, false) || path == "/" || path == "/pair" || path == "/titles" || path == "/replay" || path == ROOM || mixer_path(path) || tally_path_input(path) is .Some(_)
 }
 
 /// The page in one of the built-in languages.
@@ -71,6 +71,7 @@ pub layer LocalizedBrowser: http.App needs {
     freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews
 } {
     let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
+    let room: std.sync.Mutex<RoomDesk> = room_desk()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -82,6 +83,6 @@ pub layer LocalizedBrowser: http.App needs {
         if !paired_path(path) { return http.App.handle(mut req) }
         if spoken_page(path) && language_wanted(req) is .Some(first) { return first }
         let tag = freemix.catalog.Catalogs.resolve(page_wanted(req)) ?? "en"
-        protect(localized(serve(req, path, store, true), tag, "web"), freemix.web_access.WebAccess.enabled(), path)
+        protect(localized(serve(req, path, store, room, true), tag, "web"), freemix.web_access.WebAccess.enabled(), path)
     }
 }

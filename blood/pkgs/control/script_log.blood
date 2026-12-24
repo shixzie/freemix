@@ -86,11 +86,13 @@ pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants,
     }
 }
 
-/// The role of the session and whether an agent sent the command. The journal
-/// has the command itself under the same id. Agents mark their own commands,
-/// so this tells what happened, and is no proof against a forger.
-priv fn script_log_asker(caller: freemix.ingress.CallerContext, id: str) -> str {
-    if id.starts_with("agent-") { "by an agent as ${caller.role.token()}" } else { "by ${caller.role.token()}" }
+/// The role of the session, and who had it if that was no person.
+priv fn script_log_asker(caller: freemix.ingress.CallerContext) -> str {
+    match caller.actor() {
+        .Person => "by ${caller.role.token()}",
+        .Agent => "by an agent as ${caller.role.token()}",
+        .Automation(adapter) => "by automation:${adapter.token()} as ${caller.role.token()}",
+    }
 }
 
 priv fn ScriptLog.close(mut log: ScriptLog, run: u64) {

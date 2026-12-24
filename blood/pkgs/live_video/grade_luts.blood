@@ -102,11 +102,12 @@ priv fn GradeLuts.compiled(mut g: GradeLuts, grade: freemix.color.Grade) -> u64 
 
 /// Straight RGBA8. A LUT that is not loaded leaves its step out, so a missing
 /// file costs a show its look and not its picture.
-fn GradeLuts.grade_rgba8(mut g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade, mut pixels: [u8])
-    fails { VideoError } {
+fn GradeLuts.grade_rgba8(mut g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade, mut f: freemix.types.RawVideo)
+    needs { Bands } fails { VideoError } {
     let at = g.compiled(grade)?
-    if g.place(grading, grade) is .Some(n) { g.grades[at].made.apply_rgba8(g.luts[n].table, mut pixels) }
-    else { g.grades[at].made.apply_rgba8(g.empty, mut pixels) }
+    let line = f.format.dims.width * 4
+    if g.place(grading, grade) is .Some(n) { let _ = Bands.codes(mut f.data, line, .DeepGrade { by: g.grades[at].made, lut: g.luts[n].table }) }
+    else { let _ = Bands.codes(mut f.data, line, .DeepGrade { by: g.grades[at].made, lut: g.empty }) }
 }
 
 fn GradeLuts.grade_working(mut g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade,

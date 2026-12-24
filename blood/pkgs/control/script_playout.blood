@@ -30,7 +30,7 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Fram
         let .Some(step) = begin_script_step(mut core, mut grants, work[i], i) else { continue }
         let intent = Submission {
             id: step.id.clone(), idempotency_key: step.id.clone(), expected_revision: .Some(step.revision),
-            origin: .ScriptClock(step.audit.clone()),
+            origin: .ScriptClock(step.audit.clone()), actor: .Some(.Automation(.Script(step.part.script))),
         }
         let now = core.now_ms
         let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> =
@@ -94,7 +94,7 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
     let outcome = match part.next { .Done => "done", .Wait { .. } => "wait", .Fault { .. } => "fault" }
     let denied = if part.denied is .Some(needed) { ",\"denied\":\"${needed.word()}\"" } else { "" }
     .Some(ScriptStep {
-        id: "script-clock-${revision}-${frame}-${part.run}", revision,
+        id: automation_key(.Script(part.script), "${revision}-${frame}-${part.run}"), revision,
         plan: ControlCommandPlan { commands: [.RunScriptActions { run: part.run, actions: part.actions.clone(), frame }] },
         audit: "{\"script_clock\":${part.run},\"script\":${part.script},\"frame\":${frame},\"actions\":${part.actions.len()},\"outcome\":\"${outcome}\"${denied}}",
         part, before,

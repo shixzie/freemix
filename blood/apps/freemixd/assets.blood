@@ -95,6 +95,14 @@ priv fn asset_bytes(root: str, uri: str, id: freemix.types.InputId, limit: u64) 
     move bytes
 }
 
+/// Has a child read what the input is made of. Only this input goes without it if that ends badly.
+priv fn vet_asset(id: freemix.types.InputId, kind: VetKind, bytes: std.bytes.Bytes) needs { Vetting } fails { MediaError } {
+    if Vetting.check(kind, bytes.view_of()) is .Some(fault) {
+        fail MediaError { message: "input ${id.value}: ${fault.message()}",
+            offline: .Some(if fault.passes_later() { .ToolUnavailable } else { .DecodeFailed }) }
+    }
+}
+
 priv fn picture_limits() -> freemix.video.StillDecodeLimits {
     let limits = freemix.video.StillDecodeLimits.default()
     limits.max_width = 8192
@@ -107,9 +115,10 @@ priv fn picture_limits() -> freemix.video.StillDecodeLimits {
 priv fn read_still(
     root: str, config: freemix.model.ImageInputConfig, id: freemix.types.InputId,
     format: freemix.types.VideoFormat,
-) -> (freemix.types.RawVideo, AssetStamp) needs { std.sys.Fs } fails { MediaError } {
+) -> (freemix.types.RawVideo, AssetStamp) needs { std.sys.Fs, Vetting } fails { MediaError } {
     let limits = picture_limits()
     let (bytes, stamp) = stamped_asset(root, config.asset_uri, id, limits.max_encoded_bytes)?
+    vet_asset(id, .Picture, bytes)?
     let decoded = freemix.video.decode_still_for_output(bytes.view_of(), limits, format.dims, config.fit) catch {
         _ => fail input_error(id, "could not decode still image")
     }
@@ -153,8 +162,9 @@ priv fn title_asset_bytes(mut assets: AssetSet, root: str, uri: str, id: freemix
 priv fn open_title_file(
     mut assets: AssetSet, root: str, id: freemix.types.InputId, spec: freemix.model.TitleInput,
     instance: u64,
-) -> (freemix.engine.ShowTitle, Vec<FontAsset>) needs { std.sys.Fs } fails { MediaError } {
+) -> (freemix.engine.ShowTitle, Vec<FontAsset>) needs { std.sys.Fs, Vetting } fails { MediaError } {
     let bytes = title_asset_bytes(mut assets, root, spec.template_uri, id, 4_194_304)?
+    vet_asset(id, .Template, bytes)?
     let text = bytes.to_str() catch { _ => fail input_error(id, "title template must be UTF-8") }
     let .Some(document) = decode_title_document(text) else { fail input_error(id, "invalid title template document") }
     let runtime = freemix.titles.TitleRuntime.load(document.template, freemix.titles.TitleId.new(instance)) catch {
@@ -177,7 +187,7 @@ priv fn open_title_file(
 priv fn load_title(
     mut assets: AssetSet, root: str, id: freemix.types.InputId, spec: freemix.model.TitleInput,
     instance: u64,
-) -> freemix.engine.ShowTitle needs { std.sys.Fs } fails { MediaError } {
+) -> freemix.engine.ShowTitle needs { std.sys.Fs, Vetting } fails { MediaError } {
     let (title, faces) = if spec.design is .Some(design) {
         assets.design = .Some(design.clone())
         open_title_design(id, instance, design, spec)?
@@ -188,6 +198,7 @@ priv fn load_title(
     for value in title.runtime.scene.fields.values {
         if value is .Image(uri) && !uri.is_empty() && !freemix.persistence.is_live_asset(uri) && !assets.pictures.contains(uri) {
             let data = title_asset_bytes(mut assets, root, uri, id, limits.max_encoded_bytes)?
+            vet_asset(id, .Picture, data)?
             let image = freemix.video.decode_still(data.view_of(), limits) catch {
                 _ => fail input_error(id, "invalid title image")
             }
@@ -210,6 +221,7 @@ priv fn load_title(
         }
         if existing { continue }
         let data = title_asset_bytes(mut assets, root, face.asset_uri, id, 16 * 1024 * 1024)?
+        vet_asset(id, .Font, data)?
         assets.decoded.add_font(face.family, face.weight, std.bytes.Bytes.into_vec(move data)) catch {
             _ => fail input_error(id, "unsupported title typeface")
         }

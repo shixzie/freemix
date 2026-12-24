@@ -120,12 +120,12 @@ priv fn agent_relay_specs(mut out: Vec<AgentSpec>) {
     let code = agent_param("code", .Text { bytes: freemix.protocol.RELAY_CODE_BYTES },
         "The whole code, eight groups of eight digits. Ask the operator to read it from the node itself; the list alone proves nothing.")
     out.push(agent_spec("relay.nodes", "Capture nodes that may send pictures to this studio, with codes, sources and whether they are online; nodes that wait; revoked codes.", .Admin, "pairing", false))
-    out.push(agent_spec("relay.approve", "Pair a node that waits, or change what a paired one may send. Do it only after the operator compared the code on the node with the one in relay.nodes.", .Admin, "pairing", false, [
+    out.push(agent_run_spec("relay.approve", "Pair a node that waits, or change what a paired one may send. Do it only after the operator compared the code on the node with the one in relay.nodes.", .Admin, "pairing", [
         node.clone(), code.clone(), agent_param("camera", .Flag, "It may send cameras and microphones."), agent_param("screen", .Flag, "It may send screens and windows."),
         agent_param("application_audio", .Flag, "It may send an application's sound.", true),
         agent_param("replace", .Flag, "Give the name of another node to this one, ending the other's pairing.", true),
     ].to_vec()))
-    out.push(agent_spec("relay.revoke", "End a pairing at once. Its pictures leave the show.", .Admin, "pairing", false, [node, code].to_vec()))
+    out.push(agent_run_spec("relay.revoke", "End a pairing at once. Its pictures leave the show.", .Admin, "pairing", [node, code].to_vec()))
 }
 
 priv fn agent_relay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {

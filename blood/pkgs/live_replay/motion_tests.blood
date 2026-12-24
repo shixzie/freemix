@@ -83,3 +83,37 @@ test "replay surface: motion needs a replay role and a deck of this show, and le
         }
     }
 }
+
+test "replay surface: orders of a deck need a replay role and leave no receipt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let config = session_config("/orders")
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("/orders.freemix"), session_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let session = ReplaySession.attach(mut core, config)?
+            feed(mut w, 0, 60)
+            let .Event(event) = act_on(mut w, .SaveLast { seconds: 5, name: "goal", angles: [] })? else { assert false; return }
+            assert did(mut w, .Cue { deck: .A, event })
+            let journal = core.journal_sequence
+            let (deck, camera) = (freemix.protocol.WireInputId { value: 11 }, freemix.protocol.WireInputId { value: 1 })
+            for order in [freemix.server.ReplayDeckOrder.MarkIn { input: deck }, .Shuttle { input: deck, permille: -1_000 }, .ClearMarks] {
+                for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio] { assert session.order_deck(core, session_caller(role), order) == .Refused }
+            }
+            assert session.order_deck(core, session_caller(.Replay), .MarkIn { input: camera }) == .Refused
+            assert ReplayDesk.health().queued_actions == 0
+            for (order, marked, moving) in [(freemix.server.ReplayDeckOrder.MarkIn { input: deck }, true, false),
+                (.Shuttle { input: deck, permille: -1_000 }, true, true), (.ClearMarks, false, true)] {
+                let .Started(ticket) = session.order_deck(core, session_caller(.Replay), order) else { assert false; return }
+                assert deck_order_result(ticket) == .Pending
+                consume_queue(mut w)
+                assert deck_order_result(ticket) == .Applied && deck_order_result(ticket) == .Refused
+                report_view(mut w, 1, true)
+                let brief = session.brief(core.show(), false)
+                assert brief.mark_in == marked && brief.decks[0].moving == moving
+            }
+            assert core.journal_sequence == journal && core.revision() == 0
+        }
+    }
+}

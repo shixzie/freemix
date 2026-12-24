@@ -62,7 +62,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { DspRunErro
             0u8
         },
         .Version => {
-            let wrote = write_stdout_all(std.bytes.of_str("freemix-dsp-host ${VERSION}\n"))?
+            let wrote = write_stdout_all(std.bytes.of_str(freemix.install.version_answer("freemix-dsp-host", [("dsp-wire", "${DSP_WIRE_VERSION}")])))?
             let _ = wrote
             0u8
         },

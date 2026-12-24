@@ -3,18 +3,6 @@ namespace freemix.live_replay
 // Guarded reel edits. Only the worker calls this, between taking the action from its queue and
 // changing the reel, so no other action can come in between. Nothing here reads a file.
 
-priv fn check_reel_room(reels: Vec<freemix.replay.NamedReel>, id: freemix.replay.ReelId, clips: u64) fails { LiveReplayError } {
-    let count: u64 = 1
-    let total = clips
-    for r in reels {
-        if r.id == id { continue }
-        count += 1
-        total += r.timeline.clips.len()
-    }
-    if count > REPLAY_CLIENT_REELS { refuse("there are already ${REPLAY_CLIENT_REELS} reels")? }
-    if total > REPLAY_CLIENT_CLIPS { refuse("all reels together hold at most ${REPLAY_CLIENT_CLIPS} clips")? }
-}
-
 /// The reel to store for an edit made from `base`, or a refusal when `base` is not what `reels`
 /// holds now. The reel is compared as a status shows it.
 priv fn edited_reel(
@@ -25,16 +13,15 @@ priv fn edited_reel(
     for r in reels { if r.id == id { found = .Some(r.clone()) } }
     let next = timeline.clone()
     match base {
-        .New => if found.is_some() { refuse("reel ${id.value} already exists; read the reels again")? },
+        .New => if found.is_some() { refuse("reel_exists", "reel ${id.value} already exists; read the reels again")? },
         .Read { fingerprint } => {
-            let .Some(now) = found else { fail LiveReplayError.Refused { detail: "reel ${id.value} no longer exists; read the reels again" } }
+            let .Some(now) = found else { fail LiveReplayError.Refused { code: "unknown_reel", detail: "reel ${id.value} no longer exists; read the reels again" } }
             // A reel that no status can show cannot have been read either.
             let same = if reel_spec(rate, now) is .Some(spec) { spec.fingerprint() == fingerprint } else { false }
-            if !same { refuse("reel ${id.value} was changed; read it again")? }
+            if !same { refuse("reel_changed", "reel ${id.value} was changed; read it again")? }
             next = keep_unseen(now.timeline, next, rate)?
         }
     }
-    check_reel_room(reels, id, next.clips.len())?
     freemix.replay.NamedReel { id, name: name.clone(), timeline: move next }
 }
 
@@ -67,7 +54,7 @@ priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.Ree
     -> freemix.replay.ReelTimeline fails { LiveReplayError } {
     let next = edited.clone()
     if old.fade_in_frames != 0 || old.fade_out_frames != 0 {
-        if old.frame_rate != edited.frame_rate { refuse("the reel's fades were made for another frame rate; edit it in FreeMix")? }
+        if old.frame_rate != edited.frame_rate { refuse("needs_editor", "the reel's fades were made for another frame rate; edit it in FreeMix")? }
         next.fade_in_frames = old.fade_in_frames
         next.fade_out_frames = old.fade_out_frames
     }
@@ -104,11 +91,11 @@ priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.Ree
         let sound = old.clips[before[0]].program_audio
         for b in before {
             if old.clips[b].program_audio != sound {
-                refuse("clips of event ${clip.event_id.value} have different sound settings; edit them in FreeMix")?
+                refuse("needs_editor", "clips of event ${clip.event_id.value} have different sound settings; edit them in FreeMix")?
             }
         }
         if sound != clip.program_audio && after.len() > before.len() {
-            refuse("it is unclear which clip of event ${clip.event_id.value} has its sound off; edit them in FreeMix")?
+            refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has its sound off; edit them in FreeMix")?
         }
         let single = before.len() == 1 && after.len() == 1
         for a in after {
@@ -163,6 +150,6 @@ priv fn repeated_trims(
         for row in now { if row == now[place] { count += 1 } }
         if count > alike { unclear = true }
     }
-    if unclear { refuse("it is unclear which clip of event ${clip.event_id.value} has a trim finer than a frame; edit them in FreeMix")? }
+    if unclear { refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has a trim finer than a frame; edit them in FreeMix")? }
     trims
 }

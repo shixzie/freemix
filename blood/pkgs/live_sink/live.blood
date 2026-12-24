@@ -57,6 +57,8 @@ priv struct Sink {
     log: str = ""
     preset: Option<str>
     hidden: Vec<str>
+    /// The playlist that a deliberate stop has to end.
+    playlist: Option<str> = .None
     outputs: Vec<Output>
     writer: Option<RecordWriter> = .None
     progress_read: u64 = 0
@@ -135,7 +137,7 @@ priv fn reserve_file(path: str, mut made: Vec<Output>) needs { std.sys.Fs } fail
 }
 
 /// Creates the outputs exclusively, so FFmpeg only ever overwrites a file this sink made.
-priv fn reserve(target: SinkTarget, mut made: Vec<Output>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn reserve(target: SinkTarget, mut made: Vec<Output>, again: bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
     match target {
         .File { path, wav, .. } => {
             reserve_file(path, mut made)?
@@ -146,6 +148,7 @@ priv fn reserve(target: SinkTarget, mut made: Vec<Output>) needs { std.sys.Fs } 
             made.push(Output { path: dir.clone(), is_dir: true })
         }
         .Hls { dir, .. } => {
+            if again && (try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind == .Dir { return }
             std.sys.Fs.create_dir_mode(dir, 493)?
             made.push(Output { path: dir.clone(), is_dir: true })
         }
@@ -197,7 +200,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
         backup = w.backup
         writer = .Some(move w)
         try start_ffmpeg(config, spec, preset)
-    } else { match (try reserve(spec.target, mut made)) {
+    } else { match (try reserve(spec.target, mut made, spec.resume.is_some())) {
         .Ok(_) => if working_dir(spec.target) is .Some(root) {
             match (try std.sys.Fs.lstat(root)) {
                 .Ok(st) if st.kind == .Dir && st.file_id() is .Some(_) => {
@@ -224,6 +227,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
                 queue_frames: spec.queue_frames, channels: sink_audio_channels(spec.tracks), stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, writer: move writer, storage_backup: backup,
+                playlist: if spec.target is .Hls { dir: place, .. } { .Some("${place}/${HLS_LIST}") } else { .None },
             })
             SinkHandle { id, directory_id }
         }
@@ -466,6 +470,7 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit)
     s.log = clean_log(freemix.process.Processes.stderr(s.proc)?, s.hidden.view_of())
     freemix.process.Processes.release(s.proc)?
     s.ended = true
+    if s.closing && exit == (.Code { code: 0 }) && s.playlist is .Some(list) { end_playlist(list) }
     if s.failure is .None {
         if !s.closing || exit != (.Code { code: 0 }) {
             s.failure = .Some(.Exited { exit })

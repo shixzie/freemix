@@ -1,0 +1,148 @@
+namespace freemix.api
+
+// Functions of `vmix_execute` around outputs that are screens or SRT, and the
+// clips that start and stop with the picture.
+
+/// The editor and the operator among the roles of this connection. Each part
+/// of a function goes out as the one that may, and the authority checks it.
+fn VmixJob.both(job: VmixJob) -> (freemix.ingress.CallerContext, freemix.ingress.CallerContext) fails { ApiError } {
+    let editor: Option<freemix.ingress.CallerContext> = .None
+    let operator: Option<freemix.ingress.CallerContext> = .None
+    for who in [Option.Some(job.caller), job.call.also] {
+        let .Some(caller) = who else { continue }
+        if caller.web { continue }
+        if editor is .None && caller.role.allows_edit() { editor = .Some(caller) }
+        if operator is .None && caller.role.allows_transition() { operator = .Some(caller) }
+    }
+    match (editor, operator) {
+        (.Some(first), .Some(second)) => (first, second),
+        _ => fail vmix_denied("not authorized: this needs a connection that may both edit and operate"),
+    }
+}
+
+// ---- Screens and SRT ----------------------------------------------------------------
+
+/// Turns the display outputs off, or on again as they were. Which screen is
+/// which, only the project knows, so one that was never set up stays off.
+priv fn vmix_fullscreen(mut job: VmixJob, mut presets: VmixPresets, want: VmixWant) needs { freemix.ingress.Authority, freemix.server.ProductionHost }
+    fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to set display outputs") }
+    let displays = freemix.server.ProductionHost.show_facts().displays
+    let on = !displays.is_empty()
+    let next = want.after(on)
+    if next == on { return }
+    if next {
+        if presets.displays.is_empty() { fail vmix_unavailable("no display output is set up") }
+        for row in presets.displays { job.send(.SetDisplayOutput { slot: row.slot, config: row.config.clone() })? }
+        presets.displays = []
+        return
+    }
+    for row in displays { job.send(.ClearDisplayOutput { slot: row.slot })? }
+    presets.displays = displays.clone()
+}
+
+priv fn vmix_fullscreen_source(mut job: VmixJob, slot: u8) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to set display outputs") }
+    let source: freemix.protocol.DisplayOutputSource = match vmix_ascii_lower(vmix_trim(job.value()?)) {
+        "output" => .Program, "preview" => .Preview, "multiview" => .Multiview(1),
+        "input" | "mix" | "replay" => fail vmix_unavailable("a display shows Output, Preview or MultiView; give an input or mix to an output with SetOutput2"),
+        _ => fail vmix_bad("a display shows Output, Preview or MultiView"),
+    }
+    for row in freemix.server.ProductionHost.show_facts().displays {
+        if row.slot.number() != slot.to_u64() { continue }
+        if row.config.source == source { return }
+        let config = row.config.clone()
+        config.source = source
+        return job.send(.SetDisplayOutput { slot: row.slot, config })?
+    }
+    fail vmix_unavailable("display output ${slot} is not set up")
+}
+
+/// Value counts the SRT destinations from 0. Without it, the first.
+priv fn vmix_srt(mut job: VmixJob, want: VmixWant) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    let targets = freemix.server.ProductionHost.show_facts().srt
+    let wanted = job.text("Value") ?? ""
+    let index = if wanted.is_empty() { 0u64 } else { vmix_whole(wanted, 0, 255)? }
+    if index >= targets.len() { fail vmix_unavailable("there is no SRT destination ${index}") }
+    let running = job.snapshot.streams.any { row => row.target == targets[index] && row.desired_running }
+    vmix_outputs(mut job, want, [.Stream { target: targets[index] }], running)?
+}
+
+// ---- Clips that go with the picture ----------------------------------------------------
+
+/// A trigger rule of the input does this, and it stays with the project. Rules
+/// run shortcuts, so there is one for each of the three, for every input.
+/// A rule acts only once an operator has armed it. That is done here too,
+/// unless the input has other rules that an operator has not armed.
+priv fn vmix_auto(mut job: VmixJob, what: VmixAuto, on: bool) needs { freemix.ingress.Authority, freemix.server.ProductionHost } fails { ApiError } {
+    let (editor, operator) = job.both()?
+    let input = job.input()?
+    if !(job.snapshot.inputs.any { row => row.input == input && row.movie }) { fail vmix_unavailable("the input plays no media") }
+    let (name, event, operation): (str, freemix.protocol.TriggerEditEvent, freemix.protocol.WireCueMediaOperation) = match what {
+        .Play => ("vMix auto play", .TransitionIn, .Play), .Pause => ("vMix auto pause", .TransitionOut, .Pause),
+        .Restart => ("vMix auto restart", .TransitionIn, .Restart),
+    }
+    let shortcut: Option<u64> = .None
+    for row in job.snapshot.shortcuts { if row.name == name && row.enabled && row.needs_selection { shortcut = .Some(row.id) } }
+    let sheet = vmix_rules(job, editor, input)?
+    let ours: Option<freemix.protocol.TriggerEditRow> = .None
+    let waiting = false
+    let others = false
+    for row in sheet.rows {
+        if shortcut == .Some(row.rule.shortcut) && row.rule.event == event { ours = .Some(row.clone()) } else if row.rule.enabled {
+            others = true
+            if row.state != .Armed { waiting = true }
+        }
+    }
+    if on && ours is .Some(row) && row.state == .Armed { return }
+    if !on && ours is .None { return }
+    if on && waiting { fail vmix_unavailable("the input has trigger rules that no operator has armed") }
+    job.caller = editor
+    if ours is .None {
+        if shortcut is .None {
+            let free: u64 = 1
+            for row in job.snapshot.shortcuts { free = std.num.max(free, row.id + 1) }
+            job.send(.Shortcut { operation: .Create { shortcut: free, spec: freemix.protocol.ShortcutSpec { name: name.clone(), enabled: true, key: .None, osc: .None,
+                action: .Actions([.Media { input: .Selected, operation }]) } } })?
+            shortcut = .Some(free)
+        }
+        if sheet.next_rule == 0 { fail vmix_unavailable("the project has no room for another trigger rule") }
+        let rule = freemix.protocol.TriggerEditRule { rule: sheet.next_rule, event, shortcut: shortcut ?? 0 }
+        // A clip goes to its start before it plays.
+        let index: Option<u32> = if what is .Restart { .Some(0) } else { .None }
+        job.send(.TriggerEdit { operation: freemix.protocol.TriggerEditCommand { input: input.value, generation: sheet.generation,
+            fingerprint: sheet.fingerprint, operation: .Add { rule, index } } })?
+    } else if ours is .Some(row) && !on {
+        job.send(.TriggerEdit { operation: freemix.protocol.TriggerEditCommand { input: input.value, generation: sheet.generation,
+            fingerprint: sheet.fingerprint, operation: .Remove { rule: row.rule.rule } } })?
+    }
+    // An edit has disarmed the others, which go on as they were.
+    if !on && (!others || waiting) { return }
+    job.caller = operator
+    vmix_arm(job, input)?
+}
+
+priv fn vmix_rules(job: VmixJob, caller: freemix.ingress.CallerContext, input: freemix.protocol.WireInputId) -> freemix.protocol.TriggerEditSheet
+    needs { freemix.server.ProductionHost } fails { ApiError } {
+    let request = freemix.protocol.TriggerEditRequest { request_id: VMIX_READ.clone(), action: .Input { input: input.value } }
+    let .Some(page) = freemix.server.ProductionHost.trigger_edit(caller, request) else { fail vmix_unavailable("the trigger rules cannot be read") }
+    let .Sheet { sheet } = page.reply else { fail vmix_unavailable("the trigger rules cannot be read") }
+    sheet.clone()
+}
+
+/// Arms the rules of an input as they are now.
+priv fn vmix_arm(job: VmixJob, input: freemix.protocol.WireInputId) needs { freemix.server.ProductionHost } fails { ApiError } {
+    let read = freemix.protocol.TriggerEditRequest { request_id: VMIX_READ.clone(), action: .Input { input: input.value } }
+    let .Some(page) = freemix.server.ProductionHost.trigger_edit(job.caller, read) else { fail vmix_unavailable("the rule is saved, but not armed") }
+    let .Sheet { sheet } = page.reply else { fail vmix_unavailable("the rule is saved, but not armed") }
+    let request = freemix.protocol.TriggerEditRequest { request_id: VMIX_READ.clone(), action: .Arm { input: input.value, generation: sheet.generation,
+        fingerprint: sheet.fingerprint, revision: page.revision, server: page.server.clone() } }
+    match freemix.server.ProductionHost.trigger_edit(job.caller, request) {
+        .Some(answer) => match answer.reply {
+            .Sheet { .. } => {},
+            .Refused { issue } => fail vmix_unavailable("the rule is saved, but not armed: ${issue}"),
+            _ => fail vmix_unavailable("the rule is saved, but not armed"),
+        },
+        .None => fail vmix_unavailable("the rule is saved, but not armed"),
+    }
+}

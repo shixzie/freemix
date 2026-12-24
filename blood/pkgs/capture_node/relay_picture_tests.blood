@@ -169,7 +169,7 @@ test "relay pictures: a link slower than the camera lowers quality, then drops p
             quality[phase] = p.node.status().quality ?? 0
         }
         assert shown[0] >= 88 && worst[0] <= 40 && quality[0] >= 88
-        assert shown[1] >= 15 && worst[1] <= 150 && quality[1] < 70
+        assert shown[1] >= 75 && worst[1] <= 150 && quality[1] + 8 <= quality[0]
         assert shown[2] >= 80 && worst[2] <= 60 && quality[2] > quality[1]
         assert queued <= 2 && p.now_ms == start + 12_000
         let .Some(r) = p.desk.report(4) else { assert false; return }
@@ -282,4 +282,45 @@ test "relay pictures: random bytes never trap the decoder" (seed: u64, mut t: st
     for _ in 0..t.uint_span(1, 12) { bytes[t.uint_span(0, bytes.len() - 1)] = t.uint_span(0, 255).to_u8() }
     let done = RelayDecode.run_here(RelayDecode { input: 1, stream: 1, format: f, pts_ns: 0, captured_ns: 0, data: bytes })
     if done.frame is .Some(frame) { assert frame.data.len() == 4_096 }
+}
+
+test "relay pictures: a link that needs 360 ms for each picture stays in use and is not overfilled" {
+    // 4 Mbit/s, 180 KB a picture, 10 ms for the way there and back; two may fly.
+    let p = RelayPace.new(100, freemix.types.FPS_30, 0)
+    let flying: Vec<(u64, u64)> = []
+    let free: u64 = 0
+    let sent: u64 = 0
+    let landed: u64 = 0
+    let worst: u64 = 0
+    let fresh = false
+    for ms in 1..23_000u64 {
+        let now = ms * 1_000_000
+        while !flying.is_empty() && flying[0].1 <= ms {
+            let (sequence, at) = flying.remove(0)?
+            p.confirmed(sequence)
+            if at > 3_000 { landed += 1 }
+        }
+        if ms % 33 == 0 {
+            if fresh && flying.len() >= 2 { p.crowded = true }
+            fresh = true
+        }
+        p.look(now)
+        if fresh && flying.len() < 2 && p.open(now) {
+            fresh = false
+            sent += 1
+            p.sent(sent, 180_000, now)
+            free = std.num.max<u64>(free, ms) + 360
+            flying.push((sent, free + 10))
+            if ms > 3_000 { worst = std.num.max<u64>(worst, free + 10 - ms) }
+        }
+    }
+    // Twenty seconds; the link could carry 55 pictures.
+    assert landed >= 42
+    assert worst <= 600
+    // A link that carries nothing at all is still given up on.
+    for ms in 23_000..33_000u64 {
+        p.crowded = true
+        p.look(ms * 1_000_000)
+    }
+    assert p.rate == RELAY_LEAST_BPS
 }

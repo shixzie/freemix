@@ -1,9 +1,13 @@
 namespace freemix.playback
 
 test "hostile: a backslash before a character of two, three or four bytes keeps the character" {
-    let entries = parse_m3u("#EXTM3U\n#EXTINF:3,\\é\\日\\😀\\\nC:\\États.mp4\n")?
+    let entries = parse_m3u("#EXTM3U\n${M3U_ESCAPED}\n#EXTINF:3,\\é\\日\\😀\\\nC:\\États.mp4\n")?
     assert entries.len() == 1
     assert unescape_m3u_text("C:\\États.mp4") == "C:États.mp4"
     assert unescape_m3u_text("\\é\\日\\😀\\") == "é日😀\\"
     assert unescape_m3u_text("\\xé\\x4é\\q") == "xéx4éq"
+}
+
+test "hostile: a character that lies across the fifth byte of a path is no trap" {
+    for path in ["abcdé.mp4", "abc日.mp4", "ab😀.mp4", "file", "é"] { assert parse_m3u("${path}\n")?[0].path == path }
 }

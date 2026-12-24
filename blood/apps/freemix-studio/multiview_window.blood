@@ -91,7 +91,7 @@ priv struct WallBoard {
     priv leave_until: u64 = 0
 }
 
-priv enum WallJob { Act(freemix.studio_admin.OutputAction), Watch(Vec<freemix.studio_admin.WallTarget>) }
+priv enum WallJob { Act(freemix.studio_admin.OutputAction), Watch(Vec<freemix.studio_admin.WallTarget>), Mixer(bool) }
 
 // `done` counts the commands handled before `view` was made.
 priv struct WallNews { priv view: freemix.studio_admin.OutputView, priv done: u64 }
@@ -668,6 +668,19 @@ priv fn wall_click(b: WallBoard, event: Ref) -> Option<freemix.studio_admin.Outp
     .None
 }
 
+/// The input under the pointer, on a picture that is on screen now.
+priv fn wall_tile(b: WallBoard, event: Ref) -> Option<u64> needs { OutputKit } {
+    if !(OutputKit.kind(event) is EVENT_LEFT | EVENT_RIGHT | EVENT_OTHER | EVENT_WHEEL) { return .None }
+    let .Some(owner) = OutputKit.owner(event) else { return .None }
+    if owner.raw != b.win.raw { return .None }
+    for i in 0..2 {
+        if b.panes[i].at == 0 { continue }
+        let .Some(grid) = b.panes[i].grid.clone() else { continue }
+        if pixel_at(i, OutputKit.point(event)) is .Some((x, y)) { return tile_input(grid, x, y) }
+    }
+    .None
+}
+
 priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit, StudioWords } {
     let out = BoardInput {}
     let tags: Vec<i64> = []
@@ -870,6 +883,7 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
                     acts += 1
                 }
                 .Ok(.Watch(targets)) => s.watch(targets),
+                .Ok(.Mixer(on)) => s.show_mixer(on),
                 .Err(.Closed) => return,
                 .Err(.Empty) => (),
             }
@@ -896,11 +910,14 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
 
 // Returns why the live view was incomplete, or empty text.
 priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.Channel<WallJob>,
-    views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>) -> str needs { OutputKit, StudioWords, std.sys.Clock } {
+    views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>, mut keys: KeysPage, key_jobs: std.sync.Channel<KeysJob>, key_replies: std.sync.Channel<KeysReply>)
+    -> str needs { OutputKit, StudioWords, KeyKit, std.sys.Clock } {
     let view = freemix.studio_admin.OutputView {}
     let mode = given("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
     let asked: Vec<freemix.studio_admin.WallTarget> = []
+    let wheel = WheelRest {}
+    let mixing = false
     loop {
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
@@ -910,6 +927,12 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
             let until = OutputKit.until(OutputKit.date_class(), wait)
             let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
             wait = 0.0
+            // The keys of this console come before a click's own meaning.
+            let asks: Vec<freemix.studio_admin.KeymapAsk> = []
+            if !offscreen && keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks) {
+                for ask in asks { input.actions.push(.Keymap(ask.clone())) }
+                continue
+            }
             if wall_click(b, event) is .Some(action) { input.actions.push(action) }
             OutputKit.send(app, event)
         }
@@ -936,6 +959,8 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
             view = next.view.clone()
             b.done = next.done
         }
+        keys_pull(mut keys, key_jobs, key_replies)
+        if keys_want_levels(keys) != mixing && jobs.try_send(.Mixer(!mixing)) is .Ok(_) { mixing = !mixing }
         while shots.try_recv() is .Ok(shot) { show_shot(mut b, shot, now) }
         paint_wall(mut b, view, now)
         OutputKit.update(app)
@@ -966,7 +991,7 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
 pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>)
-    needs { OutputKit, StudioWords, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+    needs { OutputKit, StudioWords, KeyKit, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
@@ -992,19 +1017,29 @@ pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option
         let jobs = std.sync.Channel.new<WallJob>(4)
         let views = std.sync.Channel.new<WallNews>(2)
         let shots = std.sync.Channel.new<WallShot>(2)
+        let key_jobs = std.sync.Channel.new<KeysJob>(1)
+        let key_replies = std.sync.Channel.new<KeysReply>(4)
+        // The same keys as in the Outputs window, which is where they are edited.
+        let keys = KeysPage {}
+        let keys_path = studio_keys_file(.None, std.sys.Env.vars(), std.os.macos())
         let saved = true
         let problem = scope {
             let work = fork { wall_worker(target, nonce.text(), jobs, views, shots) }
-            let why = drive_wall(mut b, app, offscreen, jobs, views, shots)
+            let bindings = fork { if !offscreen { keys_worker(keys_path.clone(), key_jobs, key_replies) } }
+            let why = drive_wall(mut b, app, offscreen, jobs, views, shots, mut keys, key_jobs, key_replies)
             if picture is .Some(path) { saved = capture_window(b.win, path) }
             OutputKit.close(b.win)
             jobs.close()
+            key_jobs.close()
             work.join_ok()
+            bindings.join_ok()
             why
         }
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move views)
         std.sync.Channel.release(move shots)
+        std.sync.Channel.release(move key_jobs)
+        std.sync.Channel.release(move key_replies)
         if !saved { fail OutputsError.SnapshotFailed }
         if problem.len() > 0 { fail OutputsError.NotLive(problem) }
     } else {

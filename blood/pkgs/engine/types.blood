@@ -694,6 +694,7 @@ pub enum EngineCommand {
     SetAuxBus { aux: u8, change: AuxBusChange }
     /// A named intercom channel, or a key to one.
     Intercom { edit: IntercomEdit }
+    Monitor { edit: MonitorEdit }
     /// What the multichannel playback device carries.
     SetAudioPatch { patch: Option<freemix.model.AudioPatch> }
     /// All microphone groups; `None` clears them. A padlocked, undoable
@@ -830,6 +831,7 @@ pub enum EngineEvent {
     /// A channel or a key of it, by number.
     IntercomChanged { channel: u8 }
     AudioPatchChanged
+    MonitorChanged
     InputPluginsChanged { input: freemix.types.InputId }
     /// `edit` is absent only for a whole-layer replacement.
     SceneLayerChanged {
@@ -959,6 +961,8 @@ pub struct ShowState {
     pub intercom: Vec<freemix.model.IntercomChannel> = []
     /// Strips that talk now. Never saved: after a restart every key is up.
     pub intercom_keys: Vec<IntercomKey> = []
+    /// The operator's headphones, never saved. See `monitor.blood`.
+    pub monitor: MonitorDesk = MonitorDesk {}
     pub audio_patch: Option<freemix.model.AudioPatch> = .None
     pub scenes: Vec<freemix.model.Scene>
     pub scene_flatten: Vec<freemix.model.SceneFlattenEntry>
@@ -991,6 +995,8 @@ pub struct ShowState {
     pub clock_sources: ShowClockSources = ShowClockSources {}
     /// The timed start that is due. Never saved.
     pub timed_watch: TimedWatch = TimedWatch {}
+    /// Timecode as the time of day. Only its setup is saved.
+    pub house: HouseClock = HouseClock {}
     /// See `cue_next_movies`. Never saved.
     pub movies_cued: Vec<CuedMovie> = []
     pub recording_desired: Vec<bool>

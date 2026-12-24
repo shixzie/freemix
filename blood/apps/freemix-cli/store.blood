@@ -292,6 +292,7 @@ pub fn apply_engine_command(
                             next.production_clock_setups = freemix.engine.saved_production_clock_setups(staged_show)
                             next.production_clock_zones = freemix.engine.saved_production_clock_zones(staged_show)
                             next.production_clock_runs = freemix.engine.saved_production_clock_runs(staged_show)
+                            next.house_timecode = staged_show.house.setup.clone()
                             move next
                         }
                         .SetPlaylist { .. } | .SetPlaylistTimes { .. } | .PlaylistControl { .. } => {

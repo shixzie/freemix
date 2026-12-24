@@ -1,0 +1,56 @@
+namespace freemix.compositor
+
+// Eight packed RGBA8 pixels at a time, a channel in each `i32` lane. Every
+// quotient here is the exact integer quotient of pixel.blood and effects.blood.
+
+@inline @budget(max_heap_allocs: 0)
+priv fn px_all(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+
+/// Eight pixels by channel.
+@derive(Copy)
+priv struct Px8 { r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>, a: simd<i32, 8> }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn px_split(v: simd<i32, 8>) -> Px8 {
+    let byte = px_all(255)
+    Px8 { r: v & byte, g: (v >> px_all(8)) & byte, b: (v >> px_all(16)) & byte, a: (v >> px_all(24)) & byte }
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_join(p: Px8) -> simd<i32, 8> { p.r | (p.g << px_all(8)) | (p.b << px_all(16)) | (p.a << px_all(24)) }
+
+/// `(x * y + 127) / 255` for bytes: `t / 255 == (t + 1 + (t >> 8)) >> 8` below 65535.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_times(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> { px_by_255(x * y + px_all(127)) }
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_by_255(t: simd<i32, 8>) -> simd<i32, 8> { (t + px_all(1) + (t >> px_all(8))) >> px_all(8) }
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_lerp(from: simd<i32, 8>, to: simd<i32, 8>, amount: simd<i32, 8>) -> simd<i32, 8> {
+    px_by_255(from * (px_all(255) - amount) + to * amount + px_all(127))
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn px_byte(v: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.min(std.simd.i32x8.max(v, px_all(0)), px_all(255)) }
+
+/// Division of numbers from 0 on by a constant, in `f32`. Quotients lie
+/// `1 / by` apart and a tenth of that is added, so the result is exact while
+/// the rounding error stays below it: quotient * by < 800_000.
+@derive(Copy)
+priv struct PxDivide { per: f32, up: f32 }
+
+priv fn px_divide(by: i32) -> PxDivide { PxDivide { per: 1.0f32 / by.to_f32(), up: 0.1f32 / by.to_f32() } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn px_over(v: simd<i32, 8>, d: PxDivide) -> simd<i32, 8> {
+    (v.to_f32() * std.simd.f32x8.splat(d.per) + std.simd.f32x8.splat(d.up)).to_i32()
+}
+
+/// `effect_round_div`: to nearest, halves away from zero.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_round(v: simd<i32, 8>, half: i32, d: PxDivide) -> simd<i32, 8> {
+    let zero = px_all(0)
+    let q = px_over(std.simd.i32x8.max(v, zero - v) + px_all(half), d)
+    std.simd.i32x8.select(v < zero, zero - q, q)
+}

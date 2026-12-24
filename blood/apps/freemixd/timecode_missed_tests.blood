@@ -1,0 +1,70 @@
+namespace freemixd_main
+
+/// Labels for the frames of a show whose source runs at `permille` of its
+/// speed, or backwards. Frame `missing` of the timecode is silence.
+priv fn tx_labels(permille: u64, missing: Option<u64>, back: bool, given: Option<u8>) -> Vec<Option<i64>> fails { std.NotFound } {
+    let show = td_show(freemix.types.FPS_25)
+    let setup = td_setup(show)?
+    setup.channel = 1
+    setup.rate = given
+    show.house.setup = .Some(setup)
+    let encoder = freemix.timecode_ltc.LtcEncoder.new(48_000, 0.1)
+    let sound: Vec<f32> = []
+    let length = 1920 * 1000 / permille
+    for i in 0..80u64 {
+        let one: Vec<f32> = []
+        encoder.render(freemix.timecode_ltc.LtcLabel { timecode: freemix.timecode_ltc.ltc_label(90_000 + i, 25, false) }, 25, 0, 1, length, mut one)
+        for x in one { sound.push(if missing == Option.Some(i) { 0.0 } else { x }) }
+    }
+    if back {
+        let turned: Vec<f32> = []
+        for i in 0..sound.len() { turned.push(sound[sound.len() - 1 - i]) }
+        sound = move turned
+    }
+    let desk = TimecodeDesk {}
+    let out: Vec<Option<i64>> = []
+    for i in 0..sound.len() / 1920 {
+        let block = freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: sound.view_of()[i * 1920..(i + 1) * 1920].to_vec(), channels: 1 }
+        timecode_tick(mut desk, show, [block], 1920)
+        let s = desk.sample ?? fail std.NotFound {}
+        // Never lost and never a jump: the time runs on over the hole.
+        if i > 8 { assert s.jumps == 0 }
+        if i > 8 { assert s.phase == .Locked }
+        out.push(s.label_us)
+        show.current_frame += 1
+    }
+    out
+}
+
+test "timecode desk: one missed frame never moves the house time or a timed start, at 80, 100 and 125 percent and backwards" {
+    for back in [false, true] {
+        for permille in [800u64, 1000, 1250] {
+            let whole = tx_labels(permille, .None, back, .Some(25))?
+            for missing in [20u64, 33, 47] {
+                let holed = tx_labels(permille, .Some(missing), back, .Some(25))?
+                assert holed.len() == whole.len()
+                for i in 9..whole.len() {
+                    let (a, b) = (whole[i] ?? fail std.NotFound {}, holed[i] ?? fail std.NotFound {})
+                    // Less than a twentieth of a frame, so a start is due on the same frame.
+                    assert std.num.max(a - b, b - a) < 2_000
+                    assert std.i64.div_floor(a + 2_000, 1_000_000) == std.i64.div_floor(b + 2_000, 1_000_000)
+                    if i > 9 { assert (b > (holed[i - 1] ?? 0)) != back }
+                }
+            }
+        }
+    }
+}
+
+test "timecode desk: without a stated rate a tape at another speed is exact from its first whole second" {
+    for permille in [800u64, 1000, 1250] {
+        let given = tx_labels(permille, .None, false, .Some(25))?
+        let found = tx_labels(permille, .None, false, .None)?
+        for i in 9..given.len() {
+            let (a, b) = (given[i] ?? fail std.NotFound {}, found[i] ?? fail std.NotFound {})
+            // Before it, 80 percent of 25 looks like 24 and 125 percent like 30: the
+            // labels are right, but the part of a second is up to a fifth of one off.
+            let far = std.num.max(a - b, b - a)
+            assert far < (if i > 34 || permille == 1000 { 100 } else { 200_000 })
+        }
+    }
+}

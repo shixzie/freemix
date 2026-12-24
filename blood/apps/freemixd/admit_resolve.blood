@@ -1,0 +1,150 @@
+namespace freemixd_main
+
+// What one admission opens, worked out away from the show's clock. Every kind
+// goes through the check that its launch option uses.
+
+priv const MAX_ADMITTED_FILES: u64 = 256
+
+@derive(Copy, Eq, Show)
+priv enum AdmissionFault { Address, Login, Omt, Camera, Sound, Screen, MacScreen, NoFolder, Outside, Missing, NoMedia, TooMany, Store }
+
+priv fn admission_fault_text(f: AdmissionFault) -> str {
+    match f {
+        .Address => "this address cannot be opened as a plain network source"
+        .Login => "the login is not known here, or its file is missing, open to others, or for another address"
+        .Omt => "an OMT source needs the numeric address and port of one machine"
+        .Camera => "invalid camera selector or format"
+        .Sound => "invalid sound device"
+        .Screen => "this display or window was not found, or more than one fits"
+        .MacScreen => "on a Mac a screen is granted when the daemon starts"
+        .NoFolder => "files need a folder that the daemon was started with: --admission-folder"
+        .Outside => "this path is outside the folders that the daemon was started with"
+        .Missing => "this path was not found or cannot be read"
+        .NoMedia => "no media file was found there"
+        .TooMany => "the folder holds more than 256 media files"
+        .Store => "the admission could not be written to the station's file"
+    }
+}
+
+/// The parts of an admission that the show and its media side need.
+priv struct AdmissionFound {
+    kind: Option<freemix.model.InputKind> = .None
+    omt: Option<OmtInputGrant> = .None
+    screen: Option<freemix.devices.ScreenTarget> = .None
+    secret: Option<NetworkSecret> = .None
+    files: Vec<ImportFile> = []
+}
+
+/// An OMT source is saved as a TCP address with this path, so that no other
+/// reader takes it for a plain stream.
+priv fn omt_admission_url(address: str) -> str { "tcp://${address}/omt" }
+
+/// The input that an admission makes. None for a login and for files.
+priv fn admission_kind(source: freemix.protocol.AdmissionSource) -> Option<freemix.model.InputKind> {
+    match source {
+        .Network { endpoint, login, listener, retries } => .Some(.NetworkStream { config: freemix.model.NetworkStreamConfig {
+            url: endpoint.clone(), mode: if listener { .Listener } else { .Caller }, reconnect_attempts: retries,
+            credential: if login.is_empty() { .None } else { .Some(login.clone()) },
+        } })
+        .Omt { address } => .Some(.NetworkStream { config: freemix.model.NetworkStreamConfig { url: omt_admission_url(address) } })
+        .Camera { key, width, height, rate_num, rate_den, microphone } => .Some(.Device { stable_key: key.clone(), capture: freemix.model.CaptureConfig {
+            width: width.to_u64(), height: height.to_u64(), frame_rate: freemix.types.FrameRate { num: rate_num.to_u64(), den: rate_den.to_u64() },
+            audio_device: if microphone.is_empty() { .None } else { .Some(microphone.clone()) },
+        } })
+        .Sound { key } => .Some(.SystemAudio { config: freemix.model.SystemAudioConfig { device: key.clone() } })
+        .Screen { screen, window, fps, cursor, audio } => .Some(.ScreenCapture { config: freemix.model.ScreenCaptureConfig {
+            screen: screen.to_u64(), window: window.clone(), fps, cursor, audio,
+        } })
+        .Login { .. } | .Files { .. } => .None
+    }
+}
+
+/// `folder` itself or anything below it.
+priv fn path_within(path: str, folder: str) -> bool { path == folder || path.starts_with("${folder}/") }
+
+priv fn admitted_files(path: str, folders: Vec<str>) -> Vec<ImportFile> needs { std.sys.Fs } fails { AdmissionFault } {
+    if folders.is_empty() { fail AdmissionFault.NoFolder }
+    let real = std.sys.Fs.resolve(path) catch { _ => fail AdmissionFault.Missing }
+    let inside = false
+    for folder in folders {
+        // Links are followed first, on both sides.
+        if (try std.sys.Fs.resolve(folder)) is .Ok(root) && path_within(real, root) { inside = true }
+    }
+    if !inside { fail AdmissionFault.Outside }
+    let stat = std.sys.Fs.lstat(real) catch { _ => fail AdmissionFault.Missing }
+    let paths: Vec<str> = []
+    if stat.kind == .Dir {
+        let names = std.sys.Fs.list(real) catch { _ => fail AdmissionFault.Missing }
+        for entry in names { if !entry.name.starts_with(".") && freemix.model.is_media_file_name(entry.name) { paths.push("${real}/${entry.name}") } }
+        if paths.len() > MAX_ADMITTED_FILES { fail AdmissionFault.TooMany }
+        paths.sort()
+    } else { paths.push(real) }
+    let out: Vec<ImportFile> = []
+    for one in paths {
+        // A link, an empty or a foreign file in a folder is only left out.
+        if (try freemix.persistence.grant_import(one, MAX_IMPORT_BYTES)) is .Ok(grant) { out.push(ImportFile { path: one.clone(), grant }) }
+    }
+    if out.is_empty() { fail AdmissionFault.NoMedia }
+    out
+}
+
+priv fn admission_network(kind: freemix.model.InputKind) -> freemix.model.NetworkStreamConfig fails { AdmissionFault } {
+    let .NetworkStream { config } = kind else { fail AdmissionFault.Address }
+    let spec: freemix.model.InputSourceSpec = .Network { config: config.clone() }
+    spec.validate() catch { _ => fail AdmissionFault.Address }
+    config.clone()
+}
+
+/// What `grant_screen` picks at launch on Linux, by the same words.
+priv fn admitted_screen(config: freemix.model.ScreenCaptureConfig) -> freemix.devices.ScreenTarget
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { freemix.devices.DeviceError } {
+    if config.window.starts_with("pipewire:") { return .Display(freemix.devices.linux_display(0, config.window)?) }
+    if config.window.trim().is_empty() { return .Display(freemix.devices.linux_display(config.screen, "")?) }
+    .Window(pick_screen_window(freemix.devices.screen_windows()?, config.window)?)
+}
+
+/// May read files and run the platform's listing tools: for a worker, or
+/// before the show starts.
+priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, folders: Vec<str>, secrets: Vec<NetworkSecret>, bundle: str, mac: bool) -> AdmissionFound
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { AdmissionFault } {
+    let found = AdmissionFound { kind: admission_kind(source) }
+    let id = freemix.types.InputId { value: 1 }
+    match source {
+        .Network { listener, .. } => {
+            let .Some(kind) = found.kind else { fail AdmissionFault.Address }
+            let net = admission_network(kind)?
+            if (listener && !net.url.starts_with("srt://")) || net.url.ends_with("/omt") && net.url.starts_with("tcp://") { fail AdmissionFault.Address }
+            let _ = network_access(secrets.view_of(), id, net) catch { _ => fail AdmissionFault.Login }
+        }
+        .Login { file } => {
+            if !freemix.model.credential_name_is_valid(name) { fail AdmissionFault.Login }
+            found.secret = .Some(load_network_secret(NetworkSecretFile { name: name.clone(), path: file.clone() }, bundle) catch { _ => fail AdmissionFault.Login })
+        }
+        .Omt { address } => {
+            // The words of `--omt-input`; a name would need its discovery server.
+            if address.contains("@") { fail AdmissionFault.Omt }
+            found.omt = .Some(omt_input_grant("1=${address}") catch { _ => fail AdmissionFault.Omt })
+            let .Some(kind) = found.kind else { fail AdmissionFault.Omt }
+            let _ = admission_network(kind) catch { _ => fail AdmissionFault.Omt }
+        }
+        .Camera { .. } => {
+            let .Some(.Device { stable_key, capture }) = found.kind else { fail AdmissionFault.Camera }
+            // Nodes of the capture relay and device ports have their own launch grants.
+            if is_relay_key(stable_key) || (try freemix.io.capture_validate_stable_key(stable_key)).is_err() || (try capture.validate()).is_err() { fail AdmissionFault.Camera }
+        }
+        .Sound { .. } => {
+            let .Some(.SystemAudio { config }) = found.kind else { fail AdmissionFault.Sound }
+            config.validate() catch { _ => fail AdmissionFault.Sound }
+        }
+        .Screen { .. } => {
+            let .Some(.ScreenCapture { config }) = found.kind else { fail AdmissionFault.Screen }
+            if (try config.validate()).is_err() { fail AdmissionFault.Screen }
+            // ScreenCaptureKit answers only the main loop, and nothing else may
+            // look at a Mac's screens: it would ask for a permission on air.
+            if mac { fail AdmissionFault.MacScreen }
+            found.screen = .Some(admitted_screen(config) catch { _ => fail AdmissionFault.Screen })
+        }
+        .Files { path } => found.files = admitted_files(path, folders)?
+    }
+    found
+}

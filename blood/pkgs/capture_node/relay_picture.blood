@@ -29,6 +29,8 @@ priv const RELAY_BEST: u8 = 92
 priv const RELAY_LEAST_BPS: u64 = 1_000_000
 priv const RELAY_FIRST_BPS: u64 = 50_000_000
 priv const RELAY_PACE_NS: u64 = 200_000_000
+/// Without any arrival for this long, a full link counts as carrying nothing.
+priv const RELAY_STUCK_NS: u64 = 1_000_000_000
 
 /// VMX takes even widths and at least 16 pixels each way. The picture is
 /// padded to that and cropped again. None if it cannot take the picture.
@@ -239,6 +241,11 @@ pub struct RelayPace {
     /// A new picture came while the link was still full.
     crowded: bool = false
     calm: u64 = 0
+    /// Something arrived since the last call of `look`.
+    arrived: bool = false
+    /// The last picture sent before the rate was cut. Until it arrives the link
+    /// is full of what the old rate sent, which says nothing about the new one.
+    settling: Option<u64> = .None
 }
 
 pub fn RelayPace.new(mbits: u64, rate: freemix.types.FrameRate, now_ns: u64) -> RelayPace {
@@ -268,17 +275,27 @@ pub fn RelayPace.sent(mut p: RelayPace, sequence: u64, bytes: u64, now_ns: u64) 
 pub fn RelayPace.confirmed(mut p: RelayPace, sequence: u64) {
     for f in p.flown { if f.sequence <= sequence { p.landed += f.bytes } }
     p.flown.retain { f => f.sequence > sequence }
+    p.arrived = true
+    if p.settling is .Some(last) { if sequence >= last { p.settling = .None } }
 }
 
-/// Five times a second.
+/// Five times a second. On a full link it waits for the next arrival, so that
+/// whole pictures are measured over the time they took, however slow it is.
 pub fn RelayPace.look(mut p: RelayPace, now_ns: u64) {
     let passed = now_ns.saturating_sub(p.looked_ns)
-    if passed < RELAY_PACE_NS { return }
+    let arrived = p.arrived
+    p.arrived = false
+    if passed < RELAY_PACE_NS || (p.crowded && !arrived && passed < RELAY_STUCK_NS) { return }
     let carried = p.landed * 8_000_000 / (passed / 1_000)
-    if p.crowded {
+    if p.crowded && carried > 0 && p.settling.is_some() {
+        // Already cut for this.
+        p.calm = 0
+    } else if p.crowded {
         // Below what the link carries, so that what waits in it drains.
         p.rate = std.num.min<u64>(p.rate * 7 / 8, if carried > 0 { carried * 7 / 8 } else { p.rate / 2 })
         p.calm = 0
+        p.settling = .None
+        for f in p.flown { p.settling = .Some(f.sequence) }
     } else {
         p.calm += 1
         // Room that is not used proves nothing.

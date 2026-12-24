@@ -1,0 +1,101 @@
+namespace freemix_cli_main
+
+priv const KDT_FILE: str = "/home/op/keymap.json"
+
+priv fn kdt_run(args: Vec<str>) -> CliOutcome needs { std.sys.Fs } {
+    let all: Vec<str> = ["keymap", KDT_FILE]
+    for word in args { all.push(word.clone()) }
+    run_cli(all)
+}
+
+test "keymap: the command line sets, lists, refuses a conflict and removes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/op")?
+        assert kdt_run(["list"].to_vec()).stdout == "keys=0\n"
+        assert kdt_run(["set", "Primary+K", "take 3", "name=Host"].to_vec()).stdout == "keys=1\nPrimary+K\ttake 3\tname=Host\n"
+        assert kdt_run(["set", "G 2", "preview 2", "page=inputs"].to_vec()).exit_code == 0u8
+        let clash = kdt_run(["set", "G", "cut", "page=inputs"].to_vec())
+        assert clash.exit_code != 0u8 && clash.stderr.contains("not changed")
+        // The same keys on another page, and the same keys once more.
+        assert kdt_run(["set", "G 2", "cut", "page=mixer"].to_vec()).stdout.starts_with("keys=3\n")
+        assert kdt_run(["set", "Meta+K", "cut"].to_vec()).stdout.contains("Meta+K\tcut\n")
+        assert kdt_run(["remove", "Primary+K"].to_vec()).stdout.starts_with("keys=2\n") && kdt_run(["remove", "Primary+K"].to_vec()).exit_code != 0u8
+        std.sys.Fs.remove_tree(KDT_FILE)?
+        let set = kdt_run(["template", "vmix", "fps=25"].to_vec())
+        assert set.exit_code == 0u8 && !set.stdout.contains("conflict")
+        // Out to a new file only, and back in.
+        assert kdt_run(["export", "/home/op/out.json"].to_vec()).exit_code == 0u8 && kdt_run(["export", "/home/op/out.json"].to_vec()).exit_code != 0u8
+        let whole = kdt_run(["list"].to_vec()).stdout
+        std.sys.Fs.remove_tree(KDT_FILE)?
+        assert kdt_run(["import", "/home/op/out.json"].to_vec()).stdout == whole
+        std.sys.Fs.write_atomic(KDT_FILE, "{\"kind\":")?
+        assert kdt_run(["set", "F9", "cut"].to_vec()).exit_code != 0u8 && std.sys.Fs.read(KDT_FILE)?.to_str()? == "{\"kind\":"
+    }
+    for bad in [["keymap"].to_vec(), ["keymap", "k", "set", "F9"].to_vec(), ["keymap", "k", "set", "F9", "explode"].to_vec(), ["keymap", "k", "set", "Hyper+F9", "cut"].to_vec(), ["keymap", "k", "list", "page=mixer"].to_vec(),
+        ["keymap", "k", "template", "tricaster"].to_vec(), ["keymap", "k", "set", "F9", "cut", "page=moon"].to_vec(), ["keymap", "k", "list", "on=amiga"].to_vec()] { assert (try parse_cli(bad.clone())).is_err() }
+}
+
+priv fn kdt_agent(file: str, path: str, args: str) -> Result<std.json.Value, AgentError> needs { std.sys.Fs } fails { AgentError } {
+    let value = asw_json(args)?
+    try agent_keys_file(file, path, value)
+}
+
+priv fn kdt_edit(version: str, keys: str, does: str) -> str { "{\"retryKey\":\"${freemix.persistence.sha256_text("${version}${keys}${does}")}\",\"version\":\"${version}\",\"keys\":\"${keys}\",\"does\":\"${does}\"}" }
+
+test "keymap: an agent lists, sets and removes keys only in the file of its launch" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/op")?
+        assert kdt_agent("", "keys.list", "{}")? is .Err(e) && e.message.contains("--keymap")
+        let .Ok(first) = kdt_agent(KDT_FILE, "keys.list", "{}")? else { assert false; return }
+        let version = agent_text(first, "version")?
+        let .Ok(next) = kdt_agent(KDT_FILE, "keys.set", kdt_edit(version, "Primary+K", "take 3"))? else { assert false; return }
+        let .Ok(seen) = kdt_agent(KDT_FILE, "keys.list", "{}")? else { assert false; return }
+        assert seen.get("keys")?.len() == 1 && agent_text(seen.get("keys")?.at(0)?, "does")? == "take 3"
+        assert agent_text(seen, "version")? == agent_text(next, "version")?
+        // Sent twice, it is made once and answered alike.
+        assert kdt_agent(KDT_FILE, "keys.set", kdt_edit(version, "Primary+K", "take 3"))? is .Ok(again) && again == next
+        assert kdt_agent(KDT_FILE, "keys.set", kdt_edit(version, "Primary+K", "take 3").replace("take 3", "take 4"))? is .Err(e) && e.code == "conflict"
+        // An edit from an older reading changes nothing.
+        assert kdt_agent(KDT_FILE, "keys.set", kdt_edit(version, "F9", "cut"))? is .Err(e) && e.code == "revision_conflict"
+        let now = agent_text(next, "version")?
+        assert kdt_agent(KDT_FILE, "keys.set", kdt_edit(now, "Primary+K 2", "cut"))? is .Err(e) && e.code == "conflict"
+        assert kdt_agent(KDT_FILE, "keys.set", kdt_edit(now, "F9", "explode"))? is .Err(e) && e.code == "invalid_argument"
+        let .Ok(last) = kdt_agent(KDT_FILE, "keys.remove", "{\"retryKey\":\"r\",\"version\":\"${now}\",\"keys\":\"Primary+K\"}")? else { assert false; return }
+        let .Ok(empty) = kdt_agent(KDT_FILE, "keys.list", "{}")? else { assert false; return }
+        assert empty.get("keys")?.len() == 0 && agent_text(empty, "version")? == agent_text(last, "version")?
+    }
+    // Reading needs no grant, changing does, and only the launch names a file.
+    let specs = agent_catalogue()
+    let reader = AgentAccess { keymap: KDT_FILE }
+    assert (try agent_resolve(specs, reader, "keys.list", [])).is_ok() && (try agent_resolve(specs, reader, "keys.set", ["version", "keys", "does"])).is_err()
+    let launch = agent_launch(["mcp", "--control", AGT_LOCAL, "--keymap", KDT_FILE].to_vec())?
+    assert launch.access.keymap == KDT_FILE
+    for bad in ["keymap.json", "/a/../b"] { assert (try agent_launch(["mcp", "--control", AGT_LOCAL, "--keymap", bad.clone()].to_vec())).is_err() }
+}
+
+test "keymap: an agent's test says what a key would do and sends nothing" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let good = agt_ok(agt_call("keys.test", "{\"does\":\"take 3\"}")?)?
+        assert good.encode().contains("\"sends\":true")
+        let not = agt_ok(agt_call("keys.test", "{\"does\":\"take selected\"}")?)?
+        assert not.encode().contains("\"sends\":false")
+        assert DtDaemon.commands().is_empty()
+        let _ = agt_err(agt_call("keys.test", "{\"does\":\"explode\"}")?, "invalid_argument")?
+    }
+}
+
+test "keymap: press turns keys into the actions of the page they are pressed on" {
+    let page = ["keymap", "k.json", "press", "--control", "127.0.0.1:9", "page=mixer", "Space", "G 2", "G 3", "selected=4"].to_vec()
+    let call = parse_keymap_press(page.view_of())?
+    assert call.page == .Some("mixer") && call.keys.len() == 3 && call.selected == .Some(4)
+    let map = freemix.automation.Keymap {}
+    for row in [("Space", "cut", ""), ("Space", "take 3", "mixer"), ("G 2", "preview 2", "")] {
+        let .Ok(b) = freemix.automation.keymap_binding(row.0, row.1, row.2, "", "") else { assert false; return }
+        map.bindings.push(b)
+    }
+    let does = keymap_pressed(map, call).map { row => if row.1 is .Some(a) { freemix.automation.keymap_action_text(a) } else { "nothing" } }
+    assert does == ["take 3", "preview 2", "nothing"].to_vec()
+    for bad in [["keymap", "k", "press"].to_vec(), ["keymap", "k", "press", "F9"].to_vec(), ["keymap", "k", "press", "--control", "10.0.0.1:9", "F9"].to_vec(), ["keymap", "k", "press", "--control", "127.0.0.1:9", "Hyper+1"].to_vec()] {
+        assert (try parse_keymap_press(bad.view_of())).is_err()
+    }
+}

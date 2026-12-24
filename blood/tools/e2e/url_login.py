@@ -62,8 +62,8 @@ RTSP = [("login", R, login, ["--tcp"], None), ("no login", R, {}, ["--tcp"], "De
     ("rtsps login", RS, {**login, **loose}, ["--tcp"], None), ("rtsps login without consent", RS, login, ["--tcp"], "InvalidSpec")]
 REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
     ("rtmps token, unknown authority", MS, query, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
-    ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "any"),
-    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "any")]
+    ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "Unreachable"),
+    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "Unreachable")]
 good = total = 0
 
 

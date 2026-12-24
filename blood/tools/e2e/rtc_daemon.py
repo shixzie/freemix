@@ -54,7 +54,7 @@ def show(held):
     time.sleep(5)
     speaks_bo = speaks_bo, now()
     back = ana.look()
-    check("Ana sees Program, with Bo in it", back["shown"] and (reds(back["left"]), reds(back["right"])) == GREEN_PURPLE, "%s %s" % (back.get("left"), back.get("right")))
+    check("Ana sees Program, with Bo in it", back["shown"] and (reds(back["left"]), reds(back["right"])) == GREEN_PURPLE, "%s %s" % (back.get("left"), back.get("right")) if back["shown"] and sum(back["left"]) else json.dumps(back)[:700])
 
     bo.share("mic", False)
     ana.share("mic")
@@ -88,7 +88,9 @@ def show(held):
 
     studio.cli("guest", "remove", ana.id)
     on_program(studio, 1, "a removed guest fires CallDisconnected", 14)
-    gone = ana.look()
+    # The page asks four times a second.
+    gone, told = wait("the removed guest's page ends the call", 3, lambda: (lambda x: x if x["state"] in ("closed", "none") else None)(ana.look()), 0.05)
+    print("  info the page of the removed guest had ended after %.1f s" % told, flush=True)
     check("the removed guest is told and sends nothing", gone["state"] in ("closed", "none") and studio.person(ana.id) is None, "%s | %s" % (gone["status"], gone["note"]))
     studio.cli("record", "stop", "--wait")
     time.sleep(1)
@@ -140,6 +142,8 @@ def screen(held):
     print("browser %s" % browser.version, flush=True)
     ana = Guest(studio, browser, "Ana")
     slides = Page(browser, ana.context, 1280, 720, False)
+    # A tab is captured in its window's size, not in an emulated one.
+    slides.call("Emulation.clearDeviceMetricsOverride")
     slides.call("Page.setDocumentContent", {"frameId": slides.call("Page.getFrameTree")["frameTree"]["frame"]["id"], "html": SLIDES})
     ana.page.call("Page.bringToFront")
     ana.enter(5)
@@ -158,7 +162,7 @@ def screen(held):
 
     def seen(name, number, seconds=3):
         """Input `number` on Program for some seconds."""
-        studio.cli("cut", number)
+        studio.take(number)
         time.sleep(1.5)
         since = now()
         time.sleep(seconds)
@@ -178,13 +182,20 @@ def screen(held):
     time.sleep(2)
     seen("screen again", 7)
     seen("left behind", 6)
-    studio.cli("cut", 7)
+    studio.take(7)
     time.sleep(1.5)
     ana.page.press("#screenshare")
     stopped = now()
+    if os.environ.get("FM_RTC_STALL"):
+        import signal
+        studio.child.send_signal(signal.SIGSTOP)
+        threading.Timer(float(os.environ["FM_RTC_STALL"]), studio.child.send_signal, (signal.SIGCONT,)).start()
     time.sleep(1.5)
     spans.append(("stopped by the guest", now(), now() + 3))
     time.sleep(3)
+    if "camera" not in ana.look()["note"]:
+        print("  info %s\n  info %s\n  info %s" % (json.dumps(ana.look())[:900], json.dumps(studio.person(ana.id))[:900],
+              ana.page.run("Math.round(performance.now())+' '+(document.getElementById('camshare').getAttribute('aria-pressed'))+' '+__asked.slice(-3).map(a=>a.join(' ')).join(' | ')+' senders '+__peers.at(-1).getSenders().map(s=>s.track&&s.track.kind+' '+s.track.readyState+' '+s.track.muted+' '+s.track.enabled).join()")), flush=True)
     check("the page says so", "screen" not in ana.look()["note"] and "camera" in ana.look()["note"], ana.look()["note"])
     ana.grant("mic,camera,chat,screen=5")
     time.sleep(1)
@@ -206,9 +217,87 @@ def screen(held):
     check("an input without a guest shows neither", empty not in (slide, face))
     for name, since, until in spans:
         share, colours = take.colours(since, until)
+        frame = int((since + until) / 2 + take.early) * take.rate
+        print("  info %s: %s" % (name, " | ".join(" ".join(reds(take.pixel(frame, x, y)) for x in range(2, 64, 6)) for y in (3, 9, 18, 27, 33))), flush=True)
         want = {"screen": slide, "screen again": slide, "over the camera": slide, "camera": face, "camera is back": face}.get(name, empty)
         check("on Program: " + name, colours == want and share > 0.95, "%s %.2f" % (colours, share))
     return "one screen on three inputs"
+
+
+def firefox(held):
+    """Another engine: Firefox against Chromium, on one Program."""
+    (eyes, mouth), _ = devices()
+    # Firefox leaves the loopback device out of ICE, so this studio listens on the machine's address.
+    here = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    print("  info addresses: %s" % here, flush=True)
+    studio = Studio("firefox", [5, 6], [], rtc=next(a for a in here if "." in a and not a.startswith("127.")))
+    held.append(studio.stop)
+    studio.cli("guest", "open", role="ADMIN")
+    fox = FirefoxGuests(studio.ca)
+    held.append(fox.close)
+    chrome = Chromium("ana", studio.ca, eyes, mouth)
+    held.append(chrome.close)
+    print("browsers %s and %s" % (fox.version, chrome.version), flush=True)
+    foxy, ana = Guest(studio, fox, "Foxy"), Guest(studio, chrome, "Ana")
+    foxy.enter(5)
+    ana.enter(6)
+    for guest in (foxy, ana):
+        try:
+            got, took = wait(guest.name + " is over WebRTC", 20, lambda: (lambda x: x if x["state"] == "connected" and x.get("in_video", {}).get("frames") else None)(guest.look()), 0.2)
+        except Failed as why:
+            raise Failed("%s\nOWN %s\n%s" % (why, guest.page.run("__peers.map(p=>(p.localDescription||{sdp:'none'}).sdp.split('\\n').filter(l=>/candidate/.test(l)).join()+' '+p.iceGatheringState).join(' | ')"), guest.told()))
+        print("  info %s after %.1f s: %s" % (guest.name, took, got.get("pair")), flush=True)
+    studio.take(5)
+    asked = time.monotonic()
+    studio.cli("record", "start", "--wait")
+    began = time.monotonic()
+    now = lambda: time.monotonic() - began
+    time.sleep(1)
+    a = foxy.look()
+    time.sleep(6)
+    b, first = foxy.look(), now()
+    print("  info Firefox: %s" % json.dumps({k: b[k] for k in b if k.startswith(("in_", "out_"))}), flush=True)
+    check("Firefox plays the return feed", b["in_video"]["frames"] - a["in_video"]["frames"] > 30 and b["shown"], "%d pictures in 6 s" % (b["in_video"]["frames"] - a["in_video"]["frames"]))
+    seen = ana.look()
+    check("Chromium sees Firefox's camera as Program", seen["shown"], "%s %s" % (seen.get("left"), seen.get("right")))
+    foxy.share("mic", False)
+    time.sleep(0.6)
+    muted = now()
+    time.sleep(4)
+    muted = muted, now()
+    foxy.share("cam", False)
+    time.sleep(1.5)
+    dark = now()
+    time.sleep(3)
+    dark = dark, now()
+    foxy.share("cam")
+    foxy.share("mic")
+    time.sleep(2)
+    again = now()
+    time.sleep(3)
+    again = again, now()
+    studio.take(6)
+    time.sleep(2)
+    c = foxy.look()
+    check("Firefox sees Chromium's camera", (reds(c["left"]), reds(c["right"])) == RED_BLUE, "%s %s" % (c["left"], c["right"]))
+    studio.cli("guest", "remove", foxy.id)
+    wait("Firefox is told of the removal", 10, lambda: foxy.page.run("__peers.at(-1).connectionState") == "closed", 0.1)
+    studio.cli("record", "stop", "--wait")
+    time.sleep(1)
+    held.remove(studio.stop)
+    studio.stop()
+    take = Take(studio.record, early=began - asked)
+    # Its test picture is one colour that drifts, a little in each picture.
+    rate = lambda span: len({bytes(take.pixel(f, 32, 18)) for f in range(int((span[0] + take.early) * take.rate), int((span[1] + take.early) * take.rate))}) / (span[1] - span[0])
+    check("Firefox's camera moves on Program", rate((1, first)) > 4, "%.1f new colours a second" % rate((1, first)))
+    check("Firefox's voice is on Program", take.tone(1, 5, FOX_TONE) > 0.02, "%.3f" % take.tone(1, 5, FOX_TONE))
+    # Ana speaks meanwhile, and the edges of her tone reach every frequency a little: compare with neighbours.
+    loud, floor = take.tone(*muted, FOX_TONE), max(take.tone(*muted, FOX_TONE + off) for off in (-90, -60, 60, 90))
+    print("  info by second while muted: %s, neighbours %.4f" % (["%.4f" % take.tone(muted[0] + k, muted[0] + k + 1, FOX_TONE) for k in range(3)], floor), flush=True)
+    check("mute", loud < max(0.004, 2 * floor) and loud < 0.02, "%.4f" % loud)
+    check("camera off", rate(dark) < 1, "%.1f new colours a second" % rate(dark))
+    check("and both again", rate(again) > 4 and take.tone(*again, FOX_TONE) > 0.02, "%.1f, %.3f" % (rate(again), take.tone(*again, FOX_TONE)))
+    return "Firefox and Chromium in one show"
 
 
 def crowd(held):
@@ -239,6 +328,8 @@ def crowd(held):
         one.enter(number)
         wait("over WebRTC", 10, lambda: one.look()["state"] == "connected", 0.2)
         guests.append(one)
+        time.sleep(1.5)
+        print("  info return pictures so far: %s" % [g.look().get("in_video", {}).get("frames") for g in guests], flush=True)
         if n + 1 in (1, 2, 4, 8):
             time.sleep(3)
             now = cost()
@@ -248,6 +339,8 @@ def crowd(held):
     time.sleep(20)
     b, seconds = [g.look() for g in guests], time.monotonic() - start
     check("every guest is connected and in the show", len(studio.people()) == count and all(x["state"] == "connected" for x in b), count)
+    for guest, x in zip(guests, b):
+        check("%s has a return picture" % guest.name, "in_video" in x and x["in_video"]["frames"] > 0, json.dumps({k: v for k, v in x.items() if k != "status"})[:600] if "in_video" not in x else "")
     back = [(y["in_video"]["frames"] - x["in_video"]["frames"]) / seconds for x, y in zip(a, b)]
     sent = [(y["out_video"]["frames"] - x["out_video"]["frames"]) / seconds for x, y in zip(a, b)]
     lost = sum(y["in_" + k]["lost"] - x["in_" + k]["lost"] for x, y in zip(a, b) for k in ("audio", "video"))
@@ -268,7 +361,7 @@ if __name__ == "__main__":
     held, name = [], sys.argv[1]
     code = 1
     try:
-        line = {"show": show, "screen": screen, "crowd": crowd}[name](held)
+        line = {"show": show, "screen": screen, "firefox": firefox, "crowd": crowd}[name](held)
         code = 0
     except Failed as why:
         print("FAIL %s: %s" % (name, why), flush=True)

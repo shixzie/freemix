@@ -35,6 +35,25 @@ priv struct AgentSpec {
     grant: str
     write: bool
     params: Vec<AgentParam>
+    bind: AgentBind = .Show
+}
+
+/// What a change must name besides itself, so that it cannot reach anything
+/// that the agent has not read.
+@derive(Copy, Eq, Show)
+priv enum AgentBind {
+    /// Project, log and exact revision.
+    Show
+    /// Project and log: what it changes is not in the project. Its own fields
+    /// name the state that the change is based on.
+    Run
+    /// Only the project of the launch. It ends at this console's own file.
+    Console
+}
+
+/// A change of something outside the project.
+priv fn agent_run_spec(path: str, about: str, role: freemix.protocol.Role, grant: str, params: Vec<AgentParam> = []) -> AgentSpec {
+    AgentSpec { bind: .Run, ..agent_spec(path, about, role, grant, true, params) }
 }
 
 /// The dispatcher supplies the show identity, revision and retry key for writes.
@@ -50,6 +69,8 @@ priv enum AgentPlan {
     Change(freemix.protocol.CommandPayload)
     /// A live browser or drawing order, or a save bound to a browser input.
     Page(AgentPage)
+    /// Ends at this console's own file.
+    Console
 }
 
 /// A read response before the dispatcher attaches identity and revision.

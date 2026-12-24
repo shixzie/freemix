@@ -1,0 +1,209 @@
+/// All calls with their sound: the user agent and one line for each call that was answered.
+/// Pure, like both of them; `SipDesk.Live` gives it the clock and the sockets.
+namespace freemix.sip
+
+/// Events kept for whoever asks later.
+priv const MAX_LOG: u64 = 128
+
+pub struct SipSetup {
+    pub agent: SipConfig
+    /// A caller who should be sending and does not for this long is gone.
+    pub silence_ms: u64 = 30_000
+}
+
+pub enum SipArrival {
+    Signal { flow: SipFlow, bytes: Vec<u8> }
+    /// On the port of the call in `place`.
+    Sound { place: u64, rtcp: bool, from: std.sys.SocketAddr, bytes: Vec<u8> }
+}
+
+pub enum SipOut {
+    Signal { flow: SipFlow, bytes: Vec<u8> }
+    Sound { place: u64, rtcp: bool, to: std.sys.SocketAddr, bytes: Vec<u8> }
+}
+
+@derive(Eq, Show)
+pub struct SipLogRow {
+    pub number: u64
+    pub at_ms: u64
+    pub event: SipEvent
+}
+
+@derive(Eq, Show)
+pub struct SipCallReport {
+    pub call: SipCallView
+    /// What the caller dialled to get here.
+    pub dialled: str
+    pub sound: Option<SipLineStats>
+}
+
+@derive(Eq, Show)
+pub struct SipStatus {
+    pub on: bool = false
+    pub registration: SipRegistration = .None
+    pub calls: Vec<SipCallReport> = []
+    /// Those after the number that was asked for, and the last number there is.
+    pub events: Vec<SipLogRow> = []
+    pub last: u64 = 0
+    /// Datagrams from addresses that are not allowed, and those that were not SIP.
+    pub refused: u64 = 0
+    pub malformed: u64 = 0
+    pub remembered: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum SipCommand {
+    Answer { id: u64 }
+    /// Refuses, cancels or ends, whichever it takes.
+    HangUp { id: u64 }
+    Hold { id: u64, on: bool }
+    Dial { target: str }
+    Press { id: u64, digits: str }
+}
+
+priv struct SipLeg {
+    id: u64
+    place: u64
+    held: bool = false
+    /// Many phones send nothing while they hold us: only the agent's OPTIONS tells whether they are there.
+    quiet: bool = false
+    line: SipLine
+}
+
+pub struct SipSwitch {
+    priv agent: SipAgent
+    priv silence_ms: u64
+    priv seed: Vec<u8>
+    priv legs: Vec<SipLeg> = []
+    priv log: Vec<SipLogRow> = []
+    priv last: u64 = 0
+    priv outs: Vec<SipOut> = []
+}
+
+pub fn SipSwitch.new(move setup: SipSetup, seed: [u8]) -> SipSwitch {
+    let silence_ms = setup.silence_ms
+    SipSwitch { agent: SipAgent.new(move setup.agent, seed), silence_ms, seed: seed.to_vec() }
+}
+
+priv fn note(mut s: SipSwitch, now_ms: u64, event: SipEvent) {
+    s.last += 1
+    s.log.push(SipLogRow { number: s.last, at_ms: now_ms, event: event.clone() })
+    if s.log.len() > MAX_LOG { s.log.drop_front(s.log.len() - MAX_LOG) }
+}
+
+priv fn leg_of(s: SipSwitch, id: u64) -> Option<u64> {
+    for i in 0..s.legs.len() { if s.legs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Brings the lines in step with the calls and gathers what is to be sent.
+priv fn settle(mut s: SipSwitch, now_ms: u64) {
+    let calls = s.agent.calls()
+    let i: u64 = 0
+    while i < s.legs.len() {
+        let id = s.legs[i].id
+        if (calls.any { c => c.id == id }) {
+            i += 1
+            continue
+        }
+        if s.legs[i].line.goodbye() is .Some(d) { s.outs.push(.Sound { place: s.legs[i].place, rtcp: true, to: d.to, bytes: d.bytes.clone() }) }
+        let _ = s.legs.try_remove(i)
+    }
+    for c in calls {
+        if !(c.state is .Answered | .Talking) { continue }
+        let .Some(media) = c.media else { continue }
+        match leg_of(s, c.id) {
+            .Some(i) => {
+                s.legs[i].held = c.our_hold
+                s.legs[i].quiet = c.their_hold
+                if s.legs[i].line.media() != media { s.legs[i].line.change(media, now_ms) }
+            }
+            .None => {
+                let raw = s.seed.clone()
+                for k in 0..8 { raw.push((c.id >> (8 * k) & 255).to_u8()) }
+                let random = std.crypto.sha256(raw.view_of())
+                let line = SipLine.new(media, s.agent.source(c.id) ?? media.at, random[..], now_ms)
+                s.legs.push(SipLeg { id: c.id, place: c.place, held: c.our_hold, quiet: c.their_hold, line: move line })
+            }
+        }
+    }
+    for i in 0..s.legs.len() { for digit in s.legs[i].line.take_digits() { note(mut s, now_ms, .Digit { id: s.legs[i].id, digit: digit.clone() }) } }
+    for event in s.agent.take_events() { note(mut s, now_ms, event) }
+    for send in s.agent.take_sends() { s.outs.push(.Signal { flow: send.flow, bytes: send.bytes.clone() }) }
+}
+
+pub fn SipSwitch.receive(mut s: SipSwitch, now_ms: u64, arrival: SipArrival) {
+    match arrival {
+        .Signal { flow, bytes } => {
+            s.agent.receive(now_ms, flow, bytes.view_of())
+            settle(mut s, now_ms)
+        }
+        .Sound { place, rtcp, from, bytes } => for i in 0..s.legs.len() {
+            if s.legs[i].place != place { continue }
+            if rtcp { s.legs[i].line.report(now_ms, from, bytes.view_of()) } else { s.legs[i].line.packet(now_ms, from, bytes.view_of()) }
+        },
+    }
+}
+
+pub fn SipSwitch.tick(mut s: SipSwitch, now_ms: u64) {
+    for i in 0..s.legs.len() {
+        if !s.legs[i].quiet && s.legs[i].line.silent_ms(now_ms) > s.silence_ms { s.agent.lose(now_ms, s.legs[i].id) }
+        for d in s.legs[i].line.sends(now_ms) { s.outs.push(.Sound { place: s.legs[i].place, rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) }
+    }
+    s.agent.tick(now_ms)
+    settle(mut s, now_ms)
+}
+
+pub fn SipSwitch.take_outs(mut s: SipSwitch) -> Vec<SipOut> { std.mem.replace(mut s.outs, []) }
+
+/// The number of the call it was about.
+pub fn SipSwitch.run(mut s: SipSwitch, now_ms: u64, command: SipCommand) -> u64 fails { SipRefusal } {
+    let id: u64 = match command {
+        .Answer { id } => {
+            s.agent.answer(now_ms, id)?
+            id
+        }
+        .HangUp { id } => {
+            s.agent.hang_up(now_ms, id)?
+            id
+        }
+        .Hold { id, on } => {
+            s.agent.hold(now_ms, id, on)?
+            id
+        }
+        .Dial { target } => s.agent.dial(now_ms, target)?,
+        .Press { id, digits } => {
+            let .Some(i) = leg_of(s, id) else { fail if (s.agent.calls().any { c => c.id == id }) { SipRefusal.NotNow } else { SipRefusal.NoCall } }
+            s.legs[i].line.press(digits)
+            id
+        }
+    }
+    settle(mut s, now_ms)
+    id
+}
+
+/// The caller at 48 kHz mono, or silence while we hold the call. Empty without such a call.
+pub fn SipSwitch.hear(mut s: SipSwitch, id: u64, frames: u64) -> Vec<f32> {
+    let .Some(i) = leg_of(s, id) else { return [] }
+    let out = s.legs[i].line.hear(frames)
+    if s.legs[i].held { Vec.filled(out.len(), 0.0f32) } else { out }
+}
+
+/// What the caller hears next: interleaved stereo at 48 kHz.
+pub fn SipSwitch.speak(mut s: SipSwitch, id: u64, stereo: [f32]) { if leg_of(s, id) is .Some(i) { s.legs[i].line.speak(stereo) } }
+
+pub fn SipSwitch.status(s: SipSwitch, after: u64) -> SipStatus {
+    let (_, remembered) = s.agent.sizes()
+    let out = SipStatus { on: true, registration: s.agent.registration(), last: s.last, refused: s.agent.refused, malformed: s.agent.malformed, remembered }
+    for call in s.agent.calls() {
+        let sound: Option<SipLineStats> = match leg_of(s, call.id) { .Some(i) => .Some(s.legs[i].line.stats()), .None => .None }
+        out.calls.push(SipCallReport { dialled: s.agent.dialled(call.id), call: call.clone(), sound })
+    }
+    for row in s.log { if row.number > after { out.events.push(row.clone()) } }
+    out
+}
+
+pub fn SipSwitch.close(mut s: SipSwitch, now_ms: u64) {
+    s.agent.close(now_ms)
+    settle(mut s, now_ms)
+}

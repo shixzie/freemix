@@ -76,6 +76,11 @@ pub struct KeyFillReport {
 
 priv struct KeyFillDesk {
     plan: Option<KeyFillPlan> = .None
+    /// File numbers that earlier launches used up, of either name.
+    used: u64 = 0
+    /// Its HLS directories, while they are still to be made ready to go on in.
+    again: Vec<str> = []
+    resume: Option<freemix.live_sink.HlsResume> = .None
     /// A take waits for its source, its retry time and the previous take.
     requested: bool = false
     /// Shutdown has begun.
@@ -123,7 +128,7 @@ priv fn kf_take_spec(spec: freemix.live_sink.SinkSpec, take: u64) -> freemix.liv
 
 priv fn start_key_fill(mut desk: KeyFillDesk, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
     needs { freemix.live_sink.Sinks } {
-    if !desk.requested || desk.closed || desk.latched || desk.sink is .Some(_) || now_ms < desk.retry_ms { return }
+    if !desk.requested || desk.closed || desk.latched || desk.sink is .Some(_) || now_ms < desk.retry_ms || !desk.again.is_empty() { return }
     let .Some(plan) = desk.plan else { return }
     let .Some(generation) = kf_bound(show, p, plan.source, plan.source_held) else {
         desk.waiting = true
@@ -134,8 +139,12 @@ priv fn start_key_fill(mut desk: KeyFillDesk, show: freemix.engine.ShowState, p:
     desk.stopping = false
     desk.generation = generation
     desk.frame = .None
-    let fill = kf_take_spec(plan.fill, desk.take)
-    let key = kf_take_spec(plan.key, desk.take)
+    let fill = kf_take_spec(plan.fill, desk.used + desk.take)
+    let key = kf_take_spec(plan.key, desk.used + desk.take)
+    if desk.take == 1 {
+        fill.resume = desk.resume
+        key.resume = desk.resume
+    }
     match (try freemix.live_sink.KeyFillSink.start(fill, key, generation)) {
         .Ok(sink) => desk.sink = .Some(move sink),
         // The plan has already passed every rule this could refuse.

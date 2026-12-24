@@ -39,6 +39,11 @@ priv fn intercom_key_open(show: ShowState, key: IntercomKey) -> bool {
     show.inputs.any { row => row.id == key.input && row.generation == key.generation && !row.lifecycle.closed }
 }
 
+/// Whether a key may open this input's voice now.
+pub fn intercom_may_talk(show: ShowState, input: freemix.types.InputId) -> bool {
+    if show.input_index(input) is .Some(at) { !show.inputs[at].lifecycle.closed && !hears_feed(show, input) } else { false }
+}
+
 /// The strips that talk on a channel now, in the order they were pressed.
 pub fn intercom_talkers(show: ShowState, number: u8) -> Vec<IntercomKey> {
     let out: Vec<IntercomKey> = []

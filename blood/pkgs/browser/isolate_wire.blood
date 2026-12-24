@@ -197,6 +197,14 @@ pub fn browser_record(kind: u32, generation: u64, body: [u8]) -> Vec<u8> {
 priv fn straight_rgba(mut p: [u8], bgra: bool, premultiplied: bool, opaque: bool) {
     let i: u64 = 0
     while i + 4 <= p.len() {
+        // Most of a page is solid or empty: two such pixels at a time need no work.
+        if !bgra && i + 8 <= p.len() {
+            let two = std.bytes.load_u64_le(p, i)
+            if two & 0xFF00_0000_FF00_0000 == 0xFF00_0000_FF00_0000 || (two == 0 && !opaque) {
+                i += 8
+                continue
+            }
+        }
         if bgra {
             let b = p[i]
             p[i] = p[i + 2]

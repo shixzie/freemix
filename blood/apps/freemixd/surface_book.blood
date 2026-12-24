@@ -288,8 +288,7 @@ pub fn found_surface_file(path: str, bundle: str) needs { std.sys.Fs } fails { S
 }
 
 /// Runs the show with the book of its control surface file, if it has one.
-priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    SocialDesk,
+priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs { Vetting, SocialDesk, Admissions,
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,

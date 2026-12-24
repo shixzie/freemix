@@ -160,6 +160,17 @@ pub fn MidiMessage.encode(m: MidiMessage) -> Vec<u8> fails { MidiError } {
     out
 }
 
+/// The body of a MIDI timecode full-frame message is this long: `7F`, the
+/// device, `01 01`, then hours with the rate, minutes, seconds and frames.
+pub const MIDI_FULL_FRAME_BYTES: u64 = 8
+
+/// Hours with the rate, minutes, seconds and frames of a full-frame message.
+pub fn midi_full_frame(body: [u8]) -> Option<[u8; 4]> {
+    if body.len != MIDI_FULL_FRAME_BYTES || body[0] != 0x7F || body[2] != 1 || body[3] != 1 { return .None }
+    for i in 0..body.len { if body[i] > 0x7F { return .None } }
+    .Some([body[4], body[5], body[6], body[7]])
+}
+
 /// How the parser treats System Exclusive bodies.
 @derive(Copy, Eq, Show)
 pub enum SysExPolicy {

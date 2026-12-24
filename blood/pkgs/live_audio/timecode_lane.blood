@@ -1,0 +1,14 @@
+namespace freemix.live_audio
+
+/// Replaces one side of an aux bus in the finished tick, such as with
+/// timecode. No fade, gain or sound of the bus is left on that side.
+pub fn LiveAudio.put_aux(mut a: LiveAudio, bus: u64, side: u64, samples: [f32]) {
+    if bus == 0 || bus > 7 || side > 1 { return }
+    let base = bus * a.length
+    let frames = std.num.min(a.length / 2, samples.len)
+    for f in 0..frames { a.mixes[0].samples[base + 2 * f + side] = samples[f] }
+    for d in mut a.destinations {
+        if d.mix != 0 || d.bus != bus || d.lane.is_some() || !d.using_fade { continue }
+        for f in 0..frames { d.faded[2 * f + side] = samples[f] }
+    }
+}

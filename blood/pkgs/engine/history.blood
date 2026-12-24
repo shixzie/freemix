@@ -78,6 +78,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         .EditMediaList { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .OverlayQueue { .. } => .ProjectEdit,
         .SetAudioPatch { .. } => .ProjectEdit,
+        .Monitor { .. } => .LiveOperation,
         .Intercom { edit } => if edit is .Key { .. } { .LiveOperation } else { .ProjectEdit },
         .OverlayDesk { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .SetShowName { .. } | .ReplaceProject { .. } | .SetAuxBus { change: .Name { .. }, .. } => .ProjectEdit,
@@ -121,6 +122,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .SetLogicalOutputSource { source, .. } => freemix.switcher.config_source_uses_input(source, input),
         .SetReplaySettings { settings } => settings.sources.contains(input),
         .EditProductionClock { edit: .Put { clock, .. } } => clock.kind is .MediaRemaining { input: id } && id == .Some(input),
+        .EditProductionClock { edit: .Timecode { setup: .Some(row) } } => row.input == .Some(input),
         .Grade { target, .. } => match target {
             .Input(id) => id == input,
             _ => false,

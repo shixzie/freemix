@@ -100,7 +100,7 @@ test "playlist clock: a journal failure holds Program, retries at the scheduled 
         let retry = tick_control(mut core, 6, 198)
         assert retry.show.current_program() == .Some(project.inputs[2].id)
         assert retry.show.playlist.state == .Playing { entry: 10, take: 1, cycle: 0, started_frame: 5 }
-        assert core.receipt_exists("playlist-clock-1-6-retry-1") && !core.receipt_exists("playlist-clock-1-5")
+        assert core.receipt_exists("automation:playlist-1-6-retry-1") && !core.receipt_exists("automation:playlist-1-5")
         assert core.journal_sequence == 2 && core.revision() == 2
         assert pc_accepted_revision(control_submit_at(mut core, op, start, 200)?) == 1
         let at = tick_control(mut core, 15, 495)
@@ -115,7 +115,7 @@ test "playlist clock: a journal failure holds Program, retries at the scheduled 
         assert done.show.playlist.state == .Finished { last: .Some(42) }
         assert restored.revision() == 4 && restored.journal_sequence == 4
         let durable = recover_control_core(config, root)?
-        assert durable.show().playlist == done.show.playlist && durable.receipt_exists("playlist-clock-3-23")
+        assert durable.show().playlist == done.show.playlist && durable.receipt_exists("automation:playlist-3-23")
     }
 }
 

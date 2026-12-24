@@ -4,6 +4,9 @@ Package {
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.catalog" }
+        Dep { name: "freemix.protocol" }
+        // The control room runs on Studio's own reducer.
+        Dep { name: "freemix.ui" }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

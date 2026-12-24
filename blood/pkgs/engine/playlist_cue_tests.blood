@@ -84,3 +84,26 @@ test "timed starts: a movie that is seen elsewhere, or that an operator moves, i
     }
     assert went
 }
+
+test "timed starts: a host hears which movies come next while somebody still sees them" {
+    let show = pn_show()
+    // Stopped: the first movie, whatever it shows now.
+    show = r_ok(show, .MediaControl { input: input5(), operation: .Seek { frame: 40 } })
+    assert movies_ahead(show) == [MovieAhead { input: input5(), frame: 0 }]
+    assert pn_slot(show, input5()).playback.position().value == 40
+    let events: Vec<EngineEvent> = []
+    assert apply_playlist_control(mut show, .Start, show.current_frame, mut events) is .Ok(())
+    assert movies_ahead(show).is_empty() && !joined_late(show, input5())
+    // The same movie again, by repeat and by the next entry.
+    for by_entry in [false, true] {
+        let again = show.clone()
+        if by_entry { for i in 0..4 { again.playlist.entries[i].input = input5() } } else { again.playlist.loop_mode = .One }
+        for _ in 0..30 { ts_tick(mut again, 0) }
+        assert movies_ahead(again).is_empty()
+        for _ in 0..25 { ts_tick(mut again, 0) }
+        assert movies_ahead(again) == [MovieAhead { input: input5(), frame: 0 }] && again.movies_cued.is_empty()
+    }
+    // Any other next movie waits itself, and needs no second reader.
+    for _ in 0..55 { ts_tick(mut show, 0) }
+    assert movie_waits(show, input6()) == .Some(0) && movies_ahead(show).is_empty()
+}

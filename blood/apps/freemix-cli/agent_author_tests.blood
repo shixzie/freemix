@@ -89,6 +89,7 @@ priv fn aut_calls() -> Vec<(str, str)> {
         ("audioRoutes.key", "{'channel':2,'input':'4','generation':'0','down':true,'holdMs':1500}"),
         ("audioRoutes.setPatch", "{'channels':8,'routes':[{'bus':'program','side':'left','channel':6,'gainMillidb':0}]}"),
         ("audioRoutes.clearPatch", "{}"),
+        ("audioRoutes.monitor", "{'cue':'4'}"),
     ]
 }
 
@@ -382,12 +383,11 @@ test "agent author: a rack that was read can be written back whole" {
 
 test "agent author: a rack must be complete, known and in range" {
     let text = aut_rack_text(aut_rack())
-    // A member too many is counted before it is named.
     let rows: Vec<(str, str, str)> = [
         ("\"bypass\":true", "\"bypass\":1", "invalid_argument"),
         ("\"bypass\":true,", "", "missing_field"),
         ("\"bypass\":true", "\"extra\":true", "unknown_field"),
-        ("\"bypass\":true", "\"bypass\":true,\"extra\":1", "invalid_argument"),
+        ("\"bypass\":true", "\"bypass\":true,\"extra\":1", "unknown_field"),
         ("\"delayUs\":20000", "\"delayUs\":500001", "invalid_argument"),
         ("\"ratioMilli\":4000", "\"ratioMilli\":999", "invalid_argument"),
         ("\"makeupMillidb\":6000", "\"extra\":6000", "unknown_field"),

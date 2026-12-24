@@ -115,12 +115,12 @@ class Office:
         doc = self.open("private:factory/simpress"); libs = doc.BasicLibraries
         if not libs.hasByName("Standard"): libs.createLibrary("Standard")
         libs.getByName("Standard").insertByName("Evil", 'Sub Run\n Open "%s" For Output As #1\n Print #1, "x"\n Close #1\nEnd Sub\n' % mark)
-        doc.Events.replaceByName("OnLoad", uno.Any("[]com.sun.star.beans.PropertyValue", self.props(EventType="Script", Script="vnd.sun.star.script:Standard.Evil.Run?language=Basic&location=document")))
+        uno.invoke(doc.Events, "replaceByName", ("OnLoad", uno.Any("[]com.sun.star.beans.PropertyValue", self.props(EventType="Script", Script="vnd.sun.star.script:Standard.Evil.Run?language=Basic&location=document"))))
         doc.storeToURL("file://" + to, self.props(FilterName="impress8")); doc.close(True)
 
     def runs_macro(self, path, mark):
-        """Whether an office that allows macros runs it: otherwise the deck proves nothing."""
-        doc = self.open(path, MacroExecutionMode=4)
+        """Whether an office that allows macros runs it: otherwise the deck proves nothing. A hidden document has no such event."""
+        doc = self.desk.loadComponentFromURL("file://" + path, "_blank", 0, self.props(MacroExecutionMode=4))
         for _ in range(50):
             if os.path.exists(mark): break
             time.sleep(0.1)

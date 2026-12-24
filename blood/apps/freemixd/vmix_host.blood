@@ -1,0 +1,23 @@
+namespace freemixd_main
+
+// What only the vMix listeners ask of the show. Call these with the authority
+// lock held.
+
+priv fn vmix_show_facts(core: freemix.control.ControlCore) -> freemix.server.ShowFacts {
+    let project = core.project_template
+    let out = freemix.server.ShowFacts { displays: freemix.control.editor_display_bindings(project.display_outputs) }
+    for t in project.stream_targets { if t.protocol == .Srt { out.srt.push(freemix.protocol.WireStreamTargetId { value: t.id }) } }
+    let level = project.audio_monitor_output
+    let gain: i64 = level.gain
+    out.headphones = .Some(if level.muted { freemix.protocol.MIN_MIXER_GAIN_MILLIDB } else { gain.to_i32() })
+    if core.bundle_root is .Some(root) { out.project = .Some(std.path.file_name(root) ?? "") }
+    out
+}
+
+priv fn vmix_deck_order(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    order: freemix.server.ReplayDeckOrder) -> Option<freemix.server.ReplayDeckStart> needs { freemix.live_replay.ReplayDesk } {
+    media.with { live =>
+        let .Some(session) = live.replay else { return Option<freemix.server.ReplayDeckStart>.None }
+        .Some(session.order_deck(core, caller, order))
+    }
+}

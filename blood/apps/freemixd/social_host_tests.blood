@@ -253,3 +253,25 @@ test "social live: a poll reads once, reports only a code and stops after closin
         assert !social_poll_once(launch) && SocialDesk.closed()
     }
 }
+
+test "catalogs: the social page is whole in Spanish and right to left, and names stay" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let device = social_device("g")
+    let tokens = [freemix.api.TokenBinding { token: device.clone(), caller: social_caller(.Graphics) }].to_vec()
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens), freemix.catalog.Catalogs.BuiltIn } {
+        provide { SocialRoutes(true) } { provide { PageLanguages } { provide { http.Exchange.FromApp } {
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [social_incoming("m1", "One", 1)] }, 0)
+            let server = http.TestServer.new()?
+            let ask = "__Host-freemix-device=${device}"
+            for row in [("en", "ltr", "Approve"), ("es", "ltr", "Aprobar"), ("ar-XB", "rtl", "Approve")] {
+                let html = server.call(http.TestReq.get("/social?lang=${row.0}").header("Host", "studio.local").header("Cookie", ask)).body_text()?
+                assert html.contains("lang='${row.0}' dir='${row.1}'") && html.contains(row.2) && !freemix.catalog.catalog_marked(html)
+                assert html.contains("<bdi>") && html.contains("/social?lang=${row.0}")
+                if row.0 == "es" { for word in ["Approve", "Waiting", "Reject", "Refresh"] { assert !html.contains(word) } }
+            }
+            let sent = server.call(http.TestReq.get("/social").header("Host", "studio.local").header("Accept-Language", "es"))
+            assert sent.status == 303 && sent.header("Location") == .Some("/social?lang=es")
+        } } }
+    }
+}

@@ -59,15 +59,18 @@ priv fn dispatch_health_alert(mut core: ServerCore, index: u64, session: u64,
     if caller.web || !caller.role.allows_transition() {
         return media_refusal(mut core, index, session, id, "permission_denied", "health alert control denied", now_ms)
     }
+    let change = desk_change(caller, request.retry_key, "alert:${request.rule.token()}:${std.json.encode(request.action)}")
+    if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(answer) = ProductionHost.health_alert(caller, request, now_ms) else {
         return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
     }
     match answer {
         .Ok(status) => {
             if status.request_id != .Some(id.clone()) || core.sessions[index].server != .Some(status.server.clone()) ||
-                enqueue_server_message_at(mut core, index, .HealthStatus(status), now_ms) is .InvalidMessage {
+                enqueue_server_message_at(mut core, index, .HealthStatus(status.clone()), now_ms) is .InvalidMessage {
                 return media_refusal(mut core, index, session, id, "internal", "invalid health answer", now_ms)
             }
+            desk_made(mut core, index, change, .Page(.HealthStatus(status.clone())))
         },
         .Err(result) => {
             if !result_answers(result, id) {

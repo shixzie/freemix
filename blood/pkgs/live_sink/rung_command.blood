@@ -18,8 +18,10 @@ pub struct SinkRung {
     pub parts: SinkParts = .Both
     /// How many frames the ladder had been given before this encoder's first.
     pub first_frame: u64 = 0
-    /// The number of the segment that begins with that frame.
+    /// The number of the segment that begins with that frame, counted from the ladder's first.
     pub first_segment: u64 = 0
+    /// The number that the ladder's first segment has.
+    pub base: u64 = 0
 }
 
 /// The first frame at or after the start of segment `n`: where it is cut.
@@ -79,14 +81,14 @@ priv fn rung_args(spec: SinkSpec, r: SinkRung) -> Vec<str> fails { SinkError } {
         ])
     }
     if r.parts != .Picture { add(mut args, ["-map", "1:a:0", "-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2"]) }
-    let flags = if window == 0 { "independent_segments+temp_file" } else { "independent_segments+temp_file+delete_segments" }
+    let flags = if window == 0 { "independent_segments+omit_endlist+temp_file" } else { "independent_segments+omit_endlist+temp_file+delete_segments" }
     // A cut needs a keyframe, and a rung with a picture has one per segment.
     // Asking for a little less than that interval keeps rounding from ever
     // joining two segments. Sound alone can be cut anywhere, so it is exact.
     let least = if r.parts == .Sound { "${seconds}" } else { rung_time(seconds * 1_000_000 - 500_000) }
     add(mut args, [
-        "-output_ts_offset", "1", "-f", "hls", "-hls_time", least, "-hls_list_size", "${window}", "-hls_flags", flags,
-        "-start_number", "${r.first_segment}",
+        "-output_ts_offset", "1", "-f", "hls", "-hls_time", least, "-hls_list_size", "${window}", "-hls_flags", resumed_flags(flags, spec.resume),
+        "-start_number", if spec.resume is .Some(again) { "${resumed_start(again)}" } else { "${r.base + r.first_segment}" },
     ])
     if window == 0 { add(mut args, ["-hls_playlist_type", "event"]) }
     add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", "index.m3u8"])

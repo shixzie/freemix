@@ -186,13 +186,18 @@ fn swf_record(kind: u64, body: [u8], mut r: ArchivedReport) {
     }
 }
 
+const FLV_ADVICE: str = "This is a video, not a title. Add the file to the show as a video input."
+const FLV_LOCKED_ADVICE: str = "Not imported. Encrypted records cannot be played."
+// Where pictures are coded out of order the sound may stand first, which FFmpeg cannot seek past.
+const FLV_H264_ADVICE: str = "This is a video, not a title. Add the file to the show as a video input. If it does not start, copy it into an MP4 file without coding it again."
+
 pub fn inspect_flv(data: [u8]) -> ArchivedReport fails { ArchivedError } {
     if !arch_starts(data, "FLV") { fail arch_no("this is not an FLV file") }
     if data.len() < 9 { fail arch_bad("the FLV header ends early") }
     let r = ArchivedReport.new(.Flv)
     r.version = data[3].to_u64()
     if r.version != 1 { fail arch_no("this FLV version") }
-    r.advice = "Not imported. Convert it to MP4 with a trusted tool in an isolated place, then add that file as a video."
+    r.advice = FLV_ADVICE
     let start = arch_be(data, 5, 4)
     if start < 9 || start > data.len() { fail arch_bad("the FLV header gives an impossible length") }
     let at = start
@@ -231,6 +236,7 @@ pub fn inspect_flv(data: [u8]) -> ArchivedReport fails { ArchivedError } {
         }
         if locked {
             r.find(.Blocked, "", "encrypted records")
+            r.advice = FLV_LOCKED_ADVICE
             continue
         }
         match kind {
@@ -238,7 +244,10 @@ pub fn inspect_flv(data: [u8]) -> ArchivedReport fails { ArchivedError } {
             9 => if body.len() > 0 {
                 // Frame type 5 is a command to the player, not a picture.
                 if (body[0] >> 4) == 5 { r.find(.Blocked, "", "commands to the player") }
-                else { r.count("${flv_video(body[0])} video records") }
+                else {
+                    r.count("${flv_video(body[0])} video records")
+                    if (body[0] & 0x0f) == 7 && r.advice == FLV_ADVICE { r.advice = FLV_H264_ADVICE }
+                }
             }
             18 => flv_script(body, mut r)
             _ => r.find(.Omitted, "", "records of an unknown kind")

@@ -44,6 +44,8 @@ priv struct LobbyMember {
     code: [u8; 32]
     claim: [u8; 32]
     claimed_at_ms: u64
+    /// Came without an invitation.
+    walked_in: bool = false
     expires_at_ms: u64
     /// Counts connections; 0 before the first.
     epoch: u64 = 0
@@ -343,18 +345,41 @@ priv fn lobby_claim(mut s: LobbyCore, code: str, pin: Option<str>, name: str, ke
             fail LobbyRefusal.BadPin
         }
     }
+    let invite = s.offers[at].id
+    let id = lobby_seat(mut s, invite, label, digest, claim, token, false, now)?
+    let _ = s.offers.try_remove(at)
+    id
+}
+
+/// Somebody without an invitation, for a gateway whose operator lets strangers ring. They only wait,
+/// and take at most half of the waiting room, so that invited guests still get in.
+priv fn lobby_walk_in(mut s: LobbyCore, name: str, key: str, token: str, now: u64) -> GuestId fails { LobbyRefusal } {
+    if !s.open { fail LobbyRefusal.Closed }
+    if !lobby_claim_key(key) { fail LobbyRefusal.Malformed }
+    let label = validate_display_name(name) catch { e => fail LobbyRefusal.Domain(e) }
+    if !lobby_plain(label, false) { fail LobbyRefusal.Domain(.DisplayNameControlChar) }
+    let strangers: u64 = 0
+    for m in s.members { if m.walked_in && s.manager.lobby.contains(m.id.value) { strangers += 1 } }
+    if strangers >= MAX_LOBBY_WALK_INS || s.manager.lobby.len() >= MAX_LOBBY_WAITING { fail LobbyRefusal.Full }
+    let invite = InvitationId { value: lobby_number(mut s) }
+    s.manager.create_invitation(invite, now.saturating_add(MIN_LOBBY_INVITE_MS), .None, now) catch { e => fail LobbyRefusal.Domain(e) }
+    // No code has this digest, so nobody can ask for the seat again with one.
+    let none: [u8; 32] = [0; 32]
+    lobby_seat(mut s, invite, label, none, std.crypto.sha256(key), token, true, now)?
+}
+
+priv fn lobby_seat(mut s: LobbyCore, invite: InvitationId, label: str, code: [u8; 32], claim: [u8; 32], token: str, walked_in: bool,
+    now: u64) -> GuestId fails { LobbyRefusal } {
     let waiting = s.manager.lobby.len()
     if waiting >= MAX_LOBBY_WAITING { fail LobbyRefusal.Full }
     let chat_limit = GuestRateLimiter.new(10_000, 5) catch { e => fail LobbyRefusal.Domain(e) }
     let ticket_limit = GuestRateLimiter.new(10_000, 4) catch { e => fail LobbyRefusal.Domain(e) }
     let id = GuestId { value: lobby_number(mut s) }
-    let invite = s.offers[at].id
     let identity = GuestIdentity.new(id, label) catch { e => fail LobbyRefusal.Domain(e) }
     let unknown = LobbyPreflight { camera: .Unknown, microphone: .Unknown, speaker: .Unknown, signal: LatencyEchoHealth.default() }
     s.manager.enter_lobby(invite, identity, unknown, now) catch { e => fail LobbyRefusal.Domain(e) }
-    let _ = s.offers.try_remove(at)
     s.members.push(LobbyMember {
-        id, invite, digest: std.crypto.sha256(token), code: digest, claim, claimed_at_ms: now,
+        id, invite, digest: std.crypto.sha256(token), code, claim, walked_in, claimed_at_ms: now,
         expires_at_ms: now.saturating_add(MAX_LOBBY_SEAT_MS), seen_ms: now, until_ms: now.saturating_add(LOBBY_RECONNECT_MS),
         allows: LobbyAllows {}, chat_limit, ticket_limit,
     })

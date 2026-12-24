@@ -34,8 +34,8 @@ test "virtual alias: one block feeds independent faders, mutes and aux sends" {
     show.inputs[row_of(show, 31)].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
     let _ = a.render(show, [constant(1, 0.25)])?
     let quiet = 0.25 * freemix.audio.db_to_linear(-6000)
-    // The fader glides over one block; the mute is a cut.
-    assert a.master()[0] < 0.25 && a.master()[0] > quiet && peak_of(a, 1) == 0.0
+    // The fader and the mute take one block.
+    assert a.master()[0] < 0.75 && a.master()[0] > quiet && peak_of(a, 1) > 0.0 && peak_of(a, 1) < 0.25
     let _ = a.render(show, [constant(1, 0.25)])?
     assert near(a.master()[0], quiet) && peak_of(a, 1) == 0.0 && near(peak_of(a, 30), quiet)
     assert a.aux(1) is .Some(aux) && near(aux[0], 0.25)

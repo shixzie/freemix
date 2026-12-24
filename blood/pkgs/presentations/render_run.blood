@@ -26,7 +26,8 @@ priv const RENDER_LOOK_NS: u64 = 500_000_000
 priv const MAX_SCRATCH_ENTRIES: u64 = 20_000
 
 priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
-    let .Ok(st) = (try std.sys.Fs.stat(path)) else { return false }
+    // Distributions install `soffice` as a link.
+    let .Ok(st) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return false }
     st.kind == .File && (st.mode & 0o111) != 0
 }
 

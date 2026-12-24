@@ -72,7 +72,7 @@ function card(kind,word,name,href){
   const c=document.createElement(href?'a':'section'),b=document.createElement('b');
   c.className='tally '+kind;b.textContent=word;c.append(b);
   if(href){c.href=href;c.setAttribute('aria-describedby','g_tally.follow');}
-  if(name){const s=document.createElement('span');s.textContent=name;s.dir='auto';c.append(s);}
+  if(name){const s=document.createElement('span');const n=document.createElement('bdi'),at=name.indexOf(' \u00b7 ')+3;s.textContent=at>2?name.slice(0,at):name;if(at>2){n.textContent=name.slice(at);s.append(n);}c.append(s);}
   return c;
 }
 function say(state,text){

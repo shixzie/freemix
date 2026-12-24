@@ -1540,6 +1540,9 @@ pub struct DurableEventBatch {
     /// The edit status after the whole batch. Not every event has its own, so
     /// without this a reader cannot tell whether a change can be undone.
     @std.Json(omit_empty: true) pub edit_history: Option<EditHistoryStatus> = .None
+    /// Who is behind it, as the server knows from the session or the entry
+    /// point: `person`, `agent` or `automation:` and what (`Actor.token`).
+    @std.Json(omit_empty: true) pub actor: Option<str> = .None
 }
 
 /// An event that has its own copy of the edit status must agree with the batch.
@@ -1568,6 +1571,7 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
         }
     }
     if batch.edit_history is .Some(history) { validate_edit_history(history, batch.cursor.revision)? }
+    if batch.actor is .Some(word) && Actor.from_token(word).is_none() { fail WireError.InvalidField { field: "actor", value: "unknown actor" } }
     for i in 0..batch.events.len() {
         if batch.events[i].sequence.to_u64() != i {
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
@@ -1710,6 +1714,12 @@ pub struct ErrorMessage {
     pub current_revision: Option<u64>,
     pub error: StructuredError,
 }
+
+/// Asks an open session for the show as it is now. The answer is what follows a
+/// handshake: a `Snapshot`, and the `PlaylistState` that it announces. A client
+/// that keeps no copy of its own need not open a session for every look.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotRequest { pub request_id: str }
 
 @derive(Eq, Show, std.Json)
 pub struct DiagnosticsRequest {
@@ -1932,6 +1942,7 @@ pub enum ClientMessage {
     DrawOrderRequest(DrawOrderRequest)
     StatisticsRequest(StatisticsRequest)
     SurfaceDeskRequest(SurfaceDeskRequest)
+    AdmissionRequest(AdmissionRequest)
     RelayDeskRequest(RelayDeskRequest)
     GuestLobby(GuestLobbyRequest)
     Talkback(TalkbackRequest)
@@ -1956,6 +1967,7 @@ pub enum ClientMessage {
     PtzPresetsRequest(PtzPresetsRequest)
     PtzDeskRequest(PtzDeskRequest)
     PtzControlRequest(PtzControlRequest)
+    SnapshotRequest(SnapshotRequest)
 }
 
 /// Server-to-client messages.
@@ -2002,6 +2014,7 @@ pub enum ServerMessage {
     DrawBoards(DrawBoardsMessage)
     Statistics(StatisticsMessage)
     SurfaceDesk(SurfaceDeskMessage)
+    Admission(AdmissionMessage)
     RelayDesk(RelayDeskMessage)
     GuestLobby(GuestLobbyMessage)
     Talkback(TalkbackMessage)

@@ -1,0 +1,393 @@
+namespace freemix_studio_main
+
+// The Intercom & Output Patch page: the named talk channels, who talks and who
+// hears, and which bus goes to which channel of the playback device. What a
+// control means and why it is off is decided here, without AppKit and without
+// a connection. The session is in `intercom_page_link.blood`.
+
+priv const IR_FIRST: i64 = 3801
+priv const IR_REFRESH: i64 = 3801
+priv const IR_TALK: i64 = 3802
+priv const IR_LATCH: i64 = 3803
+priv const IR_END: i64 = 3804
+priv const IR_SAVE: i64 = 3805
+priv const IR_REVERT: i64 = 3806
+priv const IR_REMOVE: i64 = 3807
+priv const IR_HEAR: i64 = 3808
+priv const IR_MUTE: i64 = 3809
+priv const IR_UNHEAR: i64 = 3810
+priv const IR_WIDTH: i64 = 3811
+priv const IR_CLEAR: i64 = 3812
+priv const IR_ROUTE: i64 = 3813
+priv const IR_UNROUTE: i64 = 3814
+priv const IR_LAST: i64 = 3899
+
+/// What the page knows of its session. `current` is false until the first
+/// answer, and after an order until the next one.
+priv struct IrData {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    current: bool = false
+    locked: bool = false
+    channels: Vec<freemix.protocol.IntercomChannel> = []
+    talkers: Vec<freemix.protocol.IntercomTalker> = []
+    /// The inputs that may talk, with the generation that a key names.
+    microphones: Vec<freemix.protocol.IntercomMicrophone> = []
+    patch: Option<freemix.protocol.AudioPatch> = .None
+}
+
+/// `seen` is what the order was made from. If the project has something else
+/// by now, nothing is sent.
+@derive(Eq)
+priv enum IrWish {
+    Put { channel: freemix.protocol.IntercomChannel, seen: Option<freemix.protocol.IntercomChannel> }
+    Remove { number: u8, seen: Option<freemix.protocol.IntercomChannel> }
+    Patch { patch: Option<freemix.protocol.AudioPatch>, seen: Option<freemix.protocol.AudioPatch> }
+    /// Live: it names no revision.
+    Key { channel: u8, input: u64, generation: u64, down: bool, hold_ms: Option<u32> }
+}
+
+priv enum IrOutcome {
+    Done
+    Refused { why: freemix.ui.GuideText }
+    /// It never left this computer.
+    Unsent
+    /// It may or may not have been done.
+    Unknown
+}
+
+priv struct IrOrder { token: u64, wish: IrWish }
+
+/// The settings of one channel as they are typed. Its hearers are not in here:
+/// their buttons act at once.
+@derive(Eq)
+priv struct IrForm {
+    name: str = ""
+    /// 0 is silence, 1 is Program, 2 through 8 are the aux buses.
+    feed: u8 = 0
+    feed_gain: str = "0"
+    talk_gain: str = "0"
+    dim: bool = true
+    page: bool = false
+    /// 0 for none.
+    output: u64 = 0
+    listener: u64 = 0
+}
+
+priv struct IrState {
+    channel: u8 = 1
+    form: IrForm = IrForm {}
+    /// The channel's settings when the form was filled.
+    base: IrForm = IrForm {}
+    talker: u64 = 0
+    hearer: u64 = 0
+    /// Channels of the playback device, and what the project said last.
+    width: u32 = 2
+    width_seen: u32 = 0
+    bus: u8 = 0
+    side: freemix.protocol.AudioRouteSide = .Left
+    /// Counts from 0. People see it from 1.
+    to: u32 = 0
+    gain: str = "0"
+    inputs: Vec<(u64, str)> = []
+    outputs: Vec<(u64, str)> = []
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    token: u64 = 0
+    out: Option<IrOrder> = .None
+    epoch: u64 = 0
+}
+
+// ---- Values --------------------------------------------------------------
+
+priv fn ir_text(en: str, es: str) -> freemix.ui.GuideText { freemix.ui.guide_text(en, es) }
+
+priv fn ir_none() -> freemix.ui.GuideText { freemix.ui.guide_text("", "") }
+
+/// Thousandths of a dB from `-6`, `-6.5` or `+3,25`.
+priv fn ir_gain(text: str) -> Option<i32> {
+    let t = text.trim().clone()
+    let at: u64 = 0
+    let minus = t.starts_with("-")
+    if minus || t.starts_with("+") { at = 1 }
+    let whole: i64 = 0
+    let digits: u64 = 0
+    let part: i64 = 0
+    let places: u64 = 0
+    let point = false
+    while at < t.len() {
+        let c = t.byte(at)
+        at += 1
+        if (c == '.' || c == ',') && !point {
+            point = true
+            continue
+        }
+        if c < '0' || c > '9' { return .None }
+        let digit = (c - '0').to_i64()
+        if point {
+            if places == 3 { return .None }
+            part = part * 10 + digit
+            places += 1
+        } else {
+            if whole > 1_000 { return .None }
+            whole = whole * 10 + digit
+        }
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    while places < 3 {
+        part *= 10
+        places += 1
+    }
+    let gain = whole * 1_000 + part
+    if minus { gain = -gain }
+    if gain < -96_000 || gain > 12_000 { return .None }
+    .Some(gain.to_i32())
+}
+
+priv fn ir_gain_text(gain: i32) -> str {
+    let all = if gain < 0 { -(gain.to_i64()) } else { gain.to_i64() }
+    let part = "${1_000 + all % 1_000}"
+    let end = part.len()
+    while end > 1 && part.byte(end - 1) == '0' { end -= 1 }
+    let sign = if gain < 0 { "-" } else { "" }
+    if end == 1 { "${sign}${all / 1_000}" } else { "${sign}${all / 1_000}.${part[1..end]}" }
+}
+
+priv fn ir_feed(row: u8) -> freemix.protocol.IntercomFeed {
+    if row == 0 { .Silent } else if row == 1 { .Master } else { .Aux { number: row - 1 } }
+}
+
+priv fn ir_feed_row(feed: freemix.protocol.IntercomFeed) -> u8 {
+    match feed { .Silent => 0, .Master => 1, .Aux { number } => number + 1 }
+}
+
+priv fn ir_channel(d: IrData, number: u8) -> Option<freemix.protocol.IntercomChannel> {
+    for c in d.channels { if c.number == number { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn ir_form(channel: Option<freemix.protocol.IntercomChannel>) -> IrForm {
+    let .Some(c) = channel else { return IrForm {} }
+    IrForm { name: c.name.clone(), feed: ir_feed_row(c.feed), feed_gain: ir_gain_text(c.feed_gain_millidb), talk_gain: ir_gain_text(c.talk_gain_millidb), dim: c.dim, page: c.page,
+        output: if c.output is .Some(id) { id.value } else { 0 }, listener: if c.listener is .Some(id) { id.value } else { 0 } }
+}
+
+priv fn ir_microphone(d: IrData, input: u64) -> Option<u64> {
+    for m in d.microphones { if m.input.value == input { return .Some(m.generation) } }
+    .None
+}
+
+priv fn ir_talks(s: IrState, d: IrData) -> bool { d.talkers.any({ t => t.channel == s.channel && t.input.value == s.talker }) }
+
+priv fn ir_hearer(s: IrState, d: IrData) -> Option<bool> {
+    let .Some(c) = ir_channel(d, s.channel) else { return .None }
+    for m in c.members { if m.input.value == s.hearer { return .Some(m.muted) } }
+    .None
+}
+
+/// Where the chosen bus, side and device channel are in the patch.
+priv fn ir_route(s: IrState, d: IrData) -> Option<u64> {
+    let .Some(p) = d.patch else { return .None }
+    for i in 0..p.routes.len() { if p.routes[i].bus == s.bus && p.routes[i].side == s.side && p.routes[i].channel == s.to { return .Some(i) } }
+    .None
+}
+
+/// Somebody else changed the settings that are being typed over.
+priv fn ir_clash(s: IrState, d: IrData) -> bool { ir_form(ir_channel(d, s.channel)) != s.base }
+
+// ---- Following the session -----------------------------------------------
+
+priv fn ir_choose(mut s: IrState, d: IrData, number: u8) {
+    if s.channel == number { return }
+    s.channel = number
+    ir_fill(mut s, d)
+    s.note = ir_none()
+}
+
+priv fn ir_fill(mut s: IrState, d: IrData) {
+    s.base = ir_form(ir_channel(d, s.channel))
+    s.form = s.base.clone()
+}
+
+priv fn ir_uncertain(mut s: IrState) {
+    s.out = .None
+    s.note = ir_text("The change may have been done. Check it on this page.", "Puede que el cambio se haya hecho. Compruébalo en esta página.")
+}
+
+/// Follows what the session brought. Call after every change and once a pass.
+priv fn ir_sync(mut s: IrState, d: IrData) {
+    if s.epoch != d.epoch {
+        s.epoch = d.epoch
+        if s.out.is_some() { ir_uncertain(mut s) }
+    }
+    if !d.current || s.out.is_some() { return }
+    // What is typed stays, unless it is what the project has now.
+    let now = ir_form(ir_channel(d, s.channel))
+    if now != s.base && (s.form == s.base || s.form == now) { ir_fill(mut s, d) }
+    let width: u32 = if d.patch is .Some(p) { p.channels } else { 0 }
+    if width != s.width_seen {
+        s.width_seen = width
+        if width > 0 { s.width = width }
+    }
+    if s.to >= s.width { s.to = 0 }
+}
+
+// ---- Presses -------------------------------------------------------------
+
+/// Why nothing can be read, or empty text.
+priv fn ir_blocked(d: IrData) -> freemix.ui.GuideText {
+    if !d.online { return if d.problem.en.is_empty() { ir_text("Not connected to the server yet.", "Todavía sin conexión con el servidor.") } else { d.problem.clone() } }
+    if !(d.role is .Some(r) && freemix.protocol.audio_routes_allowed(r, false)) { return ir_text("Needs an audio, operator or administrator key.", "Requiere una clave de audio, de operador o de administrador.") }
+    if !d.problem.en.is_empty() { return d.problem.clone() }
+    ir_none()
+}
+
+/// Why a control is off, or empty text while it may be pressed.
+priv fn ir_off(s: IrState, d: IrData, tag: i64) -> freemix.ui.GuideText {
+    if tag == IR_REFRESH { return ir_none() }
+    if tag == IR_REVERT { return if s.form == s.base && !ir_clash(s, d) { ir_text("Nothing here is unsaved.", "Aquí no hay nada sin guardar.") } else { ir_none() } }
+    let why = ir_blocked(d)
+    if !why.en.is_empty() { return why }
+    if s.out.is_some() || !d.current { return ir_text("Waiting for the last change.", "Esperando el último cambio.") }
+    let there = ir_channel(d, s.channel).is_some()
+    let unsaved = ir_text("Save this channel first.", "Guarda antes este canal.")
+    if tag == IR_TALK || tag == IR_LATCH || tag == IR_END {
+        if !there { return unsaved }
+        if tag == IR_END { return if ir_talks(s, d) { ir_none() } else { ir_text("This input does not talk here.", "Esta entrada no habla aquí.") } }
+        return if ir_microphone(d, s.talker).is_some() { ir_none() } else { ir_text("Choose who talks. A closed input or a Program feed cannot.", "Elige quién habla. Una entrada cerrada o una señal de Programa no puede.") }
+    }
+    // Everything below is saved with the project.
+    if d.locked { return ir_text("The project's padlock is closed.", "El candado del proyecto está cerrado.") }
+    match tag {
+        IR_SAVE => {
+            if s.form == s.base && there { return ir_text("Nothing here is unsaved.", "Aquí no hay nada sin guardar.") }
+            if ir_clash(s, d) { return ir_text("Somebody changed this channel first. Revert to see it.", "Alguien cambió antes este canal. Revierte para verlo.") }
+            if ir_gain(s.form.feed_gain).is_none() || ir_gain(s.form.talk_gain).is_none() { return ir_text("Type gains from -96 to 12 dB.", "Escribe ganancias de -96 a 12 dB.") }
+            let .Some(channel) = ir_made(s, d) else { return unsaved }
+            if (try channel.validate()).is_err() { return ir_text("Type a name of up to ${freemix.protocol.MAX_MIXER_LABEL_BYTES} bytes.", "Escribe un nombre de hasta ${freemix.protocol.MAX_MIXER_LABEL_BYTES} bytes.") }
+        }
+        IR_REMOVE => if !there { return unsaved },
+        IR_HEAR => {
+            let .Some(c) = ir_channel(d, s.channel) else { return unsaved }
+            if s.hearer == 0 { return ir_text("Choose a guest first.", "Elige antes un invitado.") }
+            if ir_hearer(s, d).is_some() { return ir_text("This guest hears the channel already.", "Este invitado ya oye el canal.") }
+            if c.members.len() >= freemix.protocol.MAX_AUDIO_ROUTE_MEMBERS { return ir_text("The channel has no room for another guest.", "El canal no admite otro invitado.") }
+        }
+        IR_MUTE | IR_UNHEAR => {
+            if !there { return unsaved }
+            if ir_hearer(s, d).is_none() { return ir_text("This guest does not hear the channel.", "Este invitado no oye el canal.") }
+        }
+        IR_WIDTH => {
+            let .Some(p) = d.patch else { return ir_none() }
+            if p.channels == s.width { return ir_text("The patch has this many channels already.", "El conexionado ya tiene esos canales.") }
+            if p.routes.any({ r => r.channel >= s.width }) { return ir_text("Remove the routes above channel ${s.width} first.", "Quita antes las rutas por encima del canal ${s.width}.") }
+        }
+        IR_CLEAR => if d.patch.is_none() { return ir_text("There is no output patch.", "No hay conexionado de salida.") },
+        IR_ROUTE => {
+            let .Some(p) = d.patch else { return ir_text("Set the device's channels first.", "Fija antes los canales del dispositivo.") }
+            if ir_gain(s.gain).is_none() { return ir_text("Type gains from -96 to 12 dB.", "Escribe ganancias de -96 a 12 dB.") }
+            if s.to >= p.channels { return ir_text("The patch has only ${p.channels} channels.", "El conexionado solo tiene ${p.channels} canales.") }
+            if ir_route(s, d) is .Some(at) {
+                if ir_gain(s.gain) == .Some(p.routes[at].gain_millidb) { return ir_text("This route is there already.", "Esta ruta ya existe.") }
+            } else if p.routes.len() >= freemix.protocol.MAX_AUDIO_ROUTE_PATCHES { return ir_text("The patch has no room for another route.", "El conexionado no admite otra ruta.") }
+        }
+        IR_UNROUTE => if ir_route(s, d).is_none() { return ir_text("There is no such route.", "No existe esa ruta.") },
+        _ => {}
+    }
+    ir_none()
+}
+
+/// The channel as the form has it, with the hearers of the project.
+priv fn ir_made(s: IrState, d: IrData) -> Option<freemix.protocol.IntercomChannel> {
+    let .Some(feed_gain_millidb) = ir_gain(s.form.feed_gain) else { return .None }
+    let .Some(talk_gain_millidb) = ir_gain(s.form.talk_gain) else { return .None }
+    let members: Vec<freemix.protocol.IntercomMember> = if ir_channel(d, s.channel) is .Some(c) { c.members.clone() } else { [] }
+    .Some(freemix.protocol.IntercomChannel { number: s.channel, name: s.form.name.trim().clone(), feed: ir_feed(s.form.feed), feed_gain_millidb, talk_gain_millidb, dim: s.form.dim, members,
+        listener: if s.form.listener == 0 { .None } else { .Some(freemix.protocol.WireInputId { value: s.form.listener }) },
+        output: if s.form.output == 0 { .None } else { .Some(freemix.protocol.WireOutputId { value: s.form.output }) }, page: s.form.page })
+}
+
+/// What a control that is on asks for.
+priv fn ir_wish(s: IrState, d: IrData, tag: i64) -> Option<IrWish> {
+    let seen = ir_channel(d, s.channel)
+    if tag == IR_TALK || tag == IR_LATCH || tag == IR_END {
+        return .Some(.Key { channel: s.channel, input: s.talker, generation: ir_microphone(d, s.talker) ?? 0, down: tag != IR_END,
+            hold_ms: if tag == IR_TALK { .Some(freemix.protocol.MAX_AUDIO_ROUTE_HOLD_MS) } else { .None } })
+    }
+    if tag == IR_SAVE {
+        let .Some(channel) = ir_made(s, d) else { return .None }
+        return .Some(.Put { channel, seen })
+    }
+    if tag == IR_REMOVE { return .Some(.Remove { number: s.channel, seen }) }
+    if tag == IR_HEAR || tag == IR_MUTE || tag == IR_UNHEAR {
+        let .Some(channel) = seen.clone() else { return .None }
+        let members: Vec<freemix.protocol.IntercomMember> = []
+        for m in channel.members {
+            if m.input.value != s.hearer { members.push(m) } else if tag == IR_MUTE { members.push(freemix.protocol.IntercomMember { input: m.input, muted: !m.muted }) }
+        }
+        if tag == IR_HEAR { members.push(freemix.protocol.IntercomMember { input: freemix.protocol.WireInputId { value: s.hearer }, muted: false }) }
+        channel.members = members
+        return .Some(.Put { channel, seen })
+    }
+    if tag == IR_CLEAR { return .Some(.Patch { patch: .None, seen: d.patch.clone() }) }
+    let patch = d.patch.clone() ?? freemix.protocol.AudioPatch { channels: s.width, routes: [] }
+    let at = ir_route(s, d)
+    match tag {
+        IR_WIDTH => patch.channels = s.width,
+        IR_ROUTE => {
+            let route = freemix.protocol.AudioPatchRoute { bus: s.bus, side: s.side, channel: s.to, gain_millidb: ir_gain(s.gain) ?? 0 }
+            if at is .Some(i) { patch.routes[i] = route } else { patch.routes.push(route) }
+        }
+        IR_UNROUTE => {
+            let kept: Vec<freemix.protocol.AudioPatchRoute> = []
+            for i in 0..patch.routes.len() { if at != .Some(i) { kept.push(patch.routes[i]) } }
+            patch.routes = kept
+        }
+        _ => return .None,
+    }
+    .Some(.Patch { patch: .Some(patch), seen: d.patch.clone() })
+}
+
+/// One press. `Some`: send this once.
+priv fn ir_press(mut s: IrState, d: IrData, tag: i64) -> Option<IrOrder> {
+    let why = ir_off(s, d, tag)
+    if !why.en.is_empty() {
+        s.note = why
+        return .None
+    }
+    if tag == IR_REVERT {
+        ir_fill(mut s, d)
+        s.note = ir_none()
+        return .None
+    }
+    let .Some(wish) = ir_wish(s, d, tag) else { return .None }
+    // As the project will have it, so that its answer is not taken for another's change.
+    if tag == IR_SAVE && wish is .Put { channel, .. } { s.form = ir_form(.Some(channel.clone())) }
+    s.token += 1
+    s.out = .Some(IrOrder { token: s.token, wish: wish.clone() })
+    s.note = ir_text("Sent. Waiting for the server.", "Enviado. Esperando al servidor.")
+    .Some(IrOrder { token: s.token, wish })
+}
+
+priv fn ir_answer(mut s: IrState, token: u64, outcome: IrOutcome) {
+    let .Some(order) = s.out.take() else { return }
+    if order.token != token {
+        s.out = .Some(order)
+        return
+    }
+    match outcome {
+        .Done => {
+            s.note = match order.wish {
+                .Key { down: false, .. } => ir_text("The key is up.", "La tecla está suelta."),
+                .Key { hold_ms: .Some(_), .. } => ir_text("Talking for 4 seconds. Press again to go on.", "Habla durante 4 segundos. Pulsa otra vez para seguir."),
+                .Key { .. } => ir_text("Talking until you press End.", "Habla hasta que pulses Terminar."),
+                _ => ir_text("Saved. Undo brings the old one back.", "Guardado. Deshacer recupera lo anterior."),
+            }
+        }
+        .Refused { why } => s.note = why.clone(),
+        .Unsent => s.note = ir_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
+        .Unknown => ir_uncertain(mut s),
+    }
+}

@@ -21,8 +21,9 @@ priv struct Undeleted {
 
 /// Replay media on disk with the catalog, events and exports that refer to it.
 ///
-/// `state` and `timeline` are what `freemix.replay` works on. Change events, lists and reels
-/// through it and then call `save`; segments and observations belong to this store.
+/// `state` and `timeline` are what `freemix.replay` works on. Change events, bins and reels through
+/// it, tell it with `ReplayState.remember`, and then call `save_library`; anything else but segments
+/// and observations, which belong to this store, needs `save`.
 pub struct ReplayStore {
     config: ReplayStoreConfig
     pub state: freemix.replay.ReplayState
@@ -39,6 +40,10 @@ pub struct ReplayStore {
     unsynced: u64
     /// Sidecars of sessions as they were last written. See `sheets.blood`.
     sheets: Vec<SheetNote> = []
+    sheets_due: bool = false
+    sheet_work: Option<SheetWork> = .None
+    /// The file of events, bins and reels.
+    library: freemix.replay.LibraryLog
 }
 
 priv fn media_dir(c: ReplayStoreConfig) -> str { "${c.dir}/media" }
@@ -353,25 +358,55 @@ pub fn ReplayStore.finish_camera(mut s: ReplayStore, camera: freemix.replay.Came
     }
 }
 
-/// Durably publishes `state` and flushes the media it refers to.
-pub fn ReplayStore.save(s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+/// Durably adds the changes of events, bins and reels to the library, and flushes the media that new
+/// events refer to. Takes as long in a large library as in an empty one.
+pub fn ReplayStore.save_library(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
     for m in s.media {
         if !m.open { continue }
         if (try write_blocks(media_path(s.config, media_name(m)), 0, [], true)) is .Err(e) { fail io_error("flush segment", e) }
     }
     if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(media_dir(s.config)))) is .Err(e) { fail io_error("flush directory", e) }
-    try { freemix.replay.save_replay_state(state_path(s.config), s.state)? } catch {
+    if (try s.library.save(mut s.state)) is .Err(e) { fail io_error("save library", e) }
+}
+
+/// Durably publishes all of `state` and flushes the media it refers to.
+pub fn ReplayStore.save(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+    s.save_library()?
+    save_document(s, s.library)?
+}
+
+priv fn save_document(s: ReplayStore, library: freemix.replay.LibraryLog) needs { std.sys.Fs } fails { ReplayIoError } {
+    let mark = freemix.replay.LibraryMark { generation: library.generation, line: library.lines - 1 }
+    try { freemix.replay.save_replay_document(state_path(s.config), s.state, mark)? } catch {
         std.sys.IoError { kind, path } => fail ReplayIoError.Io { operation: "save state", path, kind }
         _ => fail ReplayIoError.State { detail: invalid_part(s.state) }
     }
 }
 
+/// Writes the library anew when most of its file is about what is no longer there. It stalls the
+/// caller for as long as reading the library at a start does, so not while something plays.
+pub fn ReplayStore.tidy_library(mut s: ReplayStore, spare: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+    let live = s.state.events.events.len() + s.state.reels.len()
+    if s.library.stale(s.state) <= spare + live / 2 { return }
+    s.save()?
+    let next = match (try freemix.replay.LibraryLog.create(s.config.dir, s.library.generation + 1, s.state)) {
+        .Ok(l) => l,
+        .Err(e) => fail io_error("rewrite library", e),
+    }
+    if (try save_document(s, next)) is .Err(e) {
+        // The document may name either file now, so neither goes. The next start keeps the right one.
+        fail e
+    }
+    let old = freemix.replay.library_path(s.config.dir, s.library.generation)
+    s.library = move next
+    let _ = try std.sys.Fs.remove(old)
+}
+
 /// Names what `save_replay_state` refused.
 priv fn invalid_part(state: freemix.replay.ReplayState) -> str {
-    if (try freemix.replay.EventDatabase.validate(state.events)) is .Err(e) { return "events: ${e}" }
     if (try freemix.replay.HighlightReel.validate(state.playlist)) is .Err(e) { return "playlist: ${e}" }
     if (try freemix.replay.RecordExportQueue.validate(state.exports)) is .Err(e) { return "exports: ${e}" }
-    "a reel, controller, protection or segment is not valid"
+    "a controller, recording or segment is not valid"
 }
 
 /// Captures an event, protects its media and saves. If only the save failed the event exists;
@@ -381,19 +416,20 @@ pub fn ReplayStore.capture_event(mut s: ReplayStore, event: freemix.replay.Repla
     let captured = try {
         freemix.replay.EventDatabase.capture_event(mut s.state.events, event, mut s.state.catalog, s.timeline)?
     } catch { error => fail ReplayIoError.Replay { error } }
-    s.save()?
+    freemix.replay.ReplayState.note_captured(mut s.state, event, [])
+    s.save_library()?
     captured
 }
 
 /// Removes an event and saves. Media that nothing else protects becomes evictable.
 pub fn ReplayStore.remove_event(mut s: ReplayStore, id: freemix.replay.EventId) needs { std.sys.Fs } fails { ReplayIoError } {
-    let before = freemix.replay.LibraryBefore.of(s.state)
+    let before = freemix.replay.LibraryBefore.of(s.state, [id], [], [])
     try { let _ = freemix.replay.EventDatabase.remove_event(mut s.state.events, id, mut s.state.catalog)? } catch {
         error => fail ReplayIoError.Replay { error }
     }
     freemix.replay.ReplayState.remember(mut s.state, before)
     s.release_recordings()
-    s.save()?
+    s.save_library()?
 }
 
 /// Queues an export of `reel` to a new file at the absolute `output_path` and saves. Media still

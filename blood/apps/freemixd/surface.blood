@@ -172,6 +172,7 @@ priv fn surface_submit(order: freemix.automation.SurfaceOrder, id: str, expected
     }
     let caller = freemix.ingress.CallerContext {
         principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: if order.operator { .Operator } else { .Audio },
+        via: .Some(.Surface),
     }
     match (try freemix.ingress.Authority.submit(caller, command)) {
         .Ok(.Accepted { revision, .. }) => .Some(revision)

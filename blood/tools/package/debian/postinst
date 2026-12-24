@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if ! getent passwd freemix >/dev/null; then
+        useradd --system --user-group --home-dir /var/lib/freemix --no-create-home --shell /usr/sbin/nologin --comment "FreeMix daemon" freemix
+    fi
+    if [ ! -d /var/lib/freemix ]; then install -d -o freemix -g freemix -m 700 /var/lib/freemix; fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # A running show is never interrupted by an upgrade.
+        if [ -n "$2" ] && systemctl -q is-active freemix.service; then echo "freemix: the running daemon is still release $2; restart it when no show is on: systemctl restart freemix"; fi
+    fi
+    if [ -z "$2" ]; then echo "freemix: check with 'freemix-cli doctor', then start with 'systemctl enable --now freemix'"; fi
+fi

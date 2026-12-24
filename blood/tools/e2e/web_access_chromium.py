@@ -43,7 +43,7 @@ def run(browser, held):
     # A refused sign-in is a page as well.
     door.sign_in_wrong(probe.url + "/operator?lang=en")
     look(door, "refused sign-in")
-    paths = ["/operator", "/titles", "/titles?input=%d" % probe.title, "/mixer", "/mixer/buses", "/inputs", "/status", "/whoami", "/tally", "/tally/1", "/tally/2", "/tally/1?plain=1", "/replay"]
+    paths = ["/room", "/operator", "/titles", "/titles?input=%d" % probe.title, "/mixer", "/mixer/buses", "/inputs", "/status", "/whoami", "/tally", "/tally/1", "/tally/2", "/tally/1?plain=1", "/replay"]
     for role in ("viewer", "graphics", "operator"):
         page = browser.page(browser.context(), *((390, 844) if role != "operator" else (1280, 900)), role != "operator")
         probe.enter(page, probe.url + "/whoami?lang=en", role)
@@ -52,6 +52,8 @@ def run(browser, held):
                 page.open(probe.url + path + ("&" if "?" in path else "?") + "live=0&lang=" + lang)
                 if path.startswith("/tally") and "plain" not in path:
                     wait("a light", 5, lambda: page.run("document.getElementById('tally').dataset.link==='live'"))
+                if path == "/room":
+                    wait("the control room", 10, lambda: page.run("!!document.querySelector('#room[data-link=live]')"))
                 look(page, "%s %s %s" % (role, path, lang))
     for one, where in sorted(bad.items()):
         print("  axe  %s\n       on %d pages: %s" % (one, len(where), ", ".join(where[:4])))

@@ -145,6 +145,8 @@ priv fn lobby_answer(mut p: Producer, asked: Asked) -> Reply
             freemix.guest.MediaLinks.close(key)
             reply_json("\"Done\"")
         }
+        // On one machine nobody needs a STUN or TURN server.
+        "/v1/guest/media/rtc/servers" => reply_json("{\"servers\":[]}"),
         "/v1/guest/media/rtc" => {
             let wire: Option<OfferWire> = (try std.json.decode<OfferWire>(asked.body)).ok()
             let .Some(w) = wire else { fail bad }

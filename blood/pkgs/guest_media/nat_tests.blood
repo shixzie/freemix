@@ -1,0 +1,44 @@
+namespace freemix.guest_media
+
+// Real sockets against a scripted server on loopback. `tools/e2e/rtc_nat.sh` has coturn.
+
+priv fn nt_at(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+
+test "turn: guests get an account only from a shared secret, never the studio's own" {
+    let reach = RtcReach { stun: .Some(nt_at(3478)), turn: .Some(RtcTurnServer { at: nt_at(3479), tcp: true, account: .Fixed { username: "studio", password: "hidden" } }) }
+    let own = reach.helpers(1_000)
+    assert own.len() == 1 && own[0].urls == ["stun:127.0.0.1:3478"] && own[0].credential is .None
+    reach.turn = .Some(RtcTurnServer { at: nt_at(3479), tcp: false, account: .Shared { secret: "north" } })
+    let shared = reach.again().helpers(1_000)
+    assert shared.len() == 2 && shared[1].urls == ["turn:127.0.0.1:3479?transport=udp", "turn:127.0.0.1:3479?transport=tcp"]
+    assert shared[1].username == .Some("44800:guest") && !(shared[1].credential ?? "north").contains("north")
+    assert rtc_turn_address("tcp:192.0.2.1:3478") is .Some((_, true)) && rtc_turn_address("udp:192.0.2.1:3478") is .Some((_, false))
+    assert rtc_turn_address("192.0.2.1:3478") is .Some((_, false)) && rtc_turn_address("tls:192.0.2.1:3478") is .None && rtc_turn_address("tcp:0.0.0.0:1") is .None
+}
+
+test "turn: the outside address a STUN server reports is offered beside the forwarded ones" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live } {
+        let server = std.sys.bind_udp(nt_at(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let mine = std.sys.bind_udp(nt_at(0))?
+        defer std.sys.Net.close_quiet(move mine)
+        std.sys.Net.set_nonblocking(mine, true)?
+        let forwarded = freemix.network.WebrtcHostAddress { address: "203.0.113.7", port: 5004 }
+        let to = nt_at(std.sys.Net.local_port(server)?)
+        let ways = RtcWays.new(RtcReach { publics: [forwarded.clone()], stun: .Some(to) })
+        assert ways.addresses() == [forwarded.clone()]
+        let _ = ways.step(mine, 0)
+        let raw = std.bytes.Bytes.with_capacity(2048)
+        let _ = std.sys.Net.recv_from(server, mut raw, 2048)?
+        let ask = freemix.network.StunMessage.decode(raw.view_of())?
+        let b = freemix.network.StunBuilder.new(.Success, freemix.network.STUN_METHOD_BINDING, ask.transaction)
+        b.mapped_address(freemix.network.RtcAddress.v4(198, 51, 100, 4, 40_000))?
+        let answer = b.finish()
+        // From the server only; somebody else's datagram is passed on.
+        assert ways.receive(5, freemix.network.RtcAddress.v4(192, 0, 2, 9, 1), answer.view_of()) is .Some(_)
+        assert ways.addresses().len() == 1
+        assert ways.receive(5, rtc_address(to), answer.view_of()) is .None
+        assert ways.addresses() == [forwarded, freemix.network.WebrtcHostAddress { address: "198.51.100.4", port: 40_000 }]
+        ways.close(mine, 6)
+    }
+}

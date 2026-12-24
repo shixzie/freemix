@@ -33,6 +33,7 @@ priv layer ProbeReplay: freemix.server.ReplayHost {
 
     fn completed(now_ms: u64) -> Vec<freemix.server.ReplayReply> { [] }
 
+    fn page(_request_id: str, _ask: freemix.server.ReplayAsk) -> Option<freemix.protocol.ServerMessage> { .None }
     fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
         let camera = freemix.protocol.WireInputId { value: 1 }
         .Some(.ReplayStatus(freemix.protocol.ReplayStatusMessage {

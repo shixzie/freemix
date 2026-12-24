@@ -1,0 +1,25 @@
+namespace freemix.guest
+
+test "guest lobby: strangers only wait, and never fill the room for invited guests" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        assert (try GuestLobby.walk_in("Eve", LT_KEY)) is .Err(.Closed)
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        assert (try GuestLobby.walk_in("Eve", "short")) is .Err(.Malformed)
+        let first = GuestLobby.walk_in("Eve", LT_KEY)?
+        for _ in 1..MAX_LOBBY_WALK_INS { let _ = GuestLobby.walk_in("Eve", LT_KEY)? }
+        assert (try GuestLobby.walk_in("Eve", LT_KEY)) is .Err(.Full)
+        // The other half is for those with an invitation.
+        for _ in MAX_LOBBY_WALK_INS..MAX_LOBBY_WAITING { let _ = lt_join(lobby, "Ana")? }
+
+        // A stranger is a guest like others from here on: nothing before the producer says so.
+        let link = GuestLobby.connect(first.token)?
+        GuestLobby.report(link, lt_report(true, false))?
+        assert (try GuestLobby.ticket(link)).is_err()
+        assert lt_do(lobby, .Admit { guest: first.guest, allows: LobbyAllows { audio: true } }) is .None
+        let media = GuestLobby.redeem(GuestLobby.ticket(link)?.token)?
+        assert media.audio_in && !media.video_in
+        // Their place in the waiting room is free again.
+        let _ = GuestLobby.walk_in("Eve", LT_KEY)?
+        assert (try GuestLobby.walk_in("Eve", LT_KEY)) is .Err(.Full)
+    } }
+}

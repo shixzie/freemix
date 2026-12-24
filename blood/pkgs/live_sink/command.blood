@@ -74,10 +74,11 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             if wav { add_wav(mut args, "${dir}/audio.wav", spec.tracks.is_some()) }
         }
         .Hls { seconds, window, .. } => {
-            let flags = if window == 0 { "independent_segments+temp_file" } else {
-                "independent_segments+temp_file+delete_segments"
+            let flags = if window == 0 { "independent_segments+omit_endlist+temp_file" } else {
+                "independent_segments+omit_endlist+temp_file+delete_segments"
             }
-            add(mut args, ["-f", "hls", "-hls_time", "${seconds}", "-hls_list_size", "${window}", "-hls_flags", flags])
+            add(mut args, ["-f", "hls", "-hls_time", "${seconds}", "-hls_list_size", "${window}", "-hls_flags", resumed_flags(flags, spec.resume)])
+            if spec.resume is .Some(r) { add(mut args, ["-start_number", "${resumed_start(r)}"]) }
             if window == 0 { add(mut args, ["-hls_playlist_type", "event"]) }
             add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", "index.m3u8"])
         }

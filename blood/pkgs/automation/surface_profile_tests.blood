@@ -126,12 +126,40 @@ test "surface profiles: pad grids light Program red and Preview green, and pads 
         for turn in 0..5u64 { for m in screens.feedback(pf_view(0), turn) { all.push(m.bytes.clone()) } }
         let on_air: Vec<u8> = [0x90, one, red]
         let preview: Vec<u8> = [0x90, two, green]
-        assert all.len() == 64 && all.contains(on_air) && all.contains(preview)
+        // A Launchpad hears of its mode first.
+        let modes: u64 = if profile is .Launchpad { 2 } else { 0 }
+        assert all.len() == 64 + modes && all.contains(on_air) && all.contains(preview)
         let changed = pf_view(0)
         changed.on_air = [freemix.types.InputId { value: 2 }]
         changed.preview = .None
         assert screens.feedback(changed, 9).len() == 2
     }
+}
+
+test "surface profiles: a Launchpad goes into programmer mode at each connection and back to Live mode at the end" {
+    let plan = pf_use(.Launchpad, 2)?.plan()?
+    let screens = SurfaceScreens.new(plan)
+    let x: Vec<u8> = [0xF0u8, 0x00, 0x20, 0x29, 0x02, 0x0C, 0x0E, 0x01, 0xF7]
+    let mini: Vec<u8> = [0xF0u8, 0x00, 0x20, 0x29, 0x02, 0x0D, 0x0E, 0x01, 0xF7]
+    // Nothing is said to a device that is not there.
+    assert screens.feedback(pf_view(0), 1).is_empty() && screens.dark().is_empty()
+    for turn in 1..3u64 {
+        screens.connection(0, .Some(turn))
+        let first = screens.feedback(pf_view(0), turn * 10)
+        assert first.len() == 4 && first[0].bytes == x && first[1].bytes == mini && first[0].generation == turn
+        assert screens.feedback(pf_view(0), turn * 10 + 1).is_empty()
+    }
+    // A message that did not go out is said again.
+    screens.unsent(0)
+    assert screens.feedback(pf_view(0), 40)[0].bytes == x
+    let last = screens.dark()
+    assert last.len() == 4 && last[0].bytes == [0x90u8, 81, 0] && last[2].bytes[5] == 0x0C && last[2].bytes[7] == 0 && last[3].bytes[5] == 0x0D
+    // The file keeps it, an older file means no Launchpad, and only MIDI has one.
+    assert SurfaceDocument.read(pf_use(.Launchpad, 2)?.text())?.plan()?.layout.devices[0].launchpad
+    let changed = pf_use(.Launchpad, 2)?
+    changed.device("desk", "Desk", "operator")?
+    assert changed.plan()?.layout.devices[0].launchpad && changed.plan()?.layout.devices[0].operator
+    assert !pf_use(.ApcMini, 2)?.plan()?.layout.devices[0].launchpad
 }
 
 test "surface profiles: a DJ jog transcript turns the deck both ways" {

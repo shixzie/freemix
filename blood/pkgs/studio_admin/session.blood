@@ -47,6 +47,10 @@ pub enum OutputAction {
     /// `revision` is the one of the list the operator saw. Stop ignores it.
     Cue { operation: freemix.protocol.CueDeskCommand, revision: u64, token: u64 }
     Shortcut { operation: freemix.protocol.ShortcutCommand, revision: u64 }
+    /// A key of this console, looked up in the show when its turn comes.
+    Keymap(KeymapAsk)
+    /// One order of such a key. `guarded`: only for the show as it is now.
+    Live { order: freemix.automation.KeymapOrder, guarded: bool }
     Undo
     Redo
 }
@@ -116,6 +120,7 @@ pub struct OutputSession {
     pub editors: EditorSession
     wall: WallFeed = WallFeed {}
     screens: ScreenFeed = ScreenFeed {}
+    keys: KeymapDesk = KeymapDesk {}
 }
 
 /// `nonce` must be unique per process: the daemon answers a repeated
@@ -315,7 +320,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         recorders, streams, run_refusal: run, edit_refusal: edit,
         undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },
         redo_refusal: if history.redo.expected_edit is .Some(_) { .None } else { .Some(history.redo.reason.clone()) },
-        busy: s.queued.is_some() || (s.sent is .Some(sent) && !sent.quiet),
+        busy: s.queued.is_some() || keymap_busy(s.keys) || (s.sent is .Some(sent) && !sent.quiet),
         bar: BarView { grab: s.bar.grab, active: s.bar.hold.is_some(), lost: s.bar.lost, unchanged_since: .Some(s.own_from) },
         note: s.note.clone(), tone: s.tone,
     }
@@ -349,6 +354,7 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
     }
     s.sent = .None
     s.meters = .None
+    keymap_reset(mut s)
     disconnect_editors(mut s)
     s.bar.lose()
     s.own_next = 0
@@ -451,6 +457,7 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
             s.resync = true
         }
     }
+    drive_keymap(mut s, now_ms)
     drive_bar(mut s, now_ms)
     ask_picture(mut s, now_ms)
     ask_editors(mut s, now_ms)
@@ -750,6 +757,8 @@ priv fn label_of(action: OutputAction) -> str {
         .Shortcut { operation, .. } => "${match operation {
             .Create { .. } => "Add", .Update { .. } => "Save", .Remove { .. } => "Remove", .Invoke { .. } => "Fire",
         }} shortcut ${operation.shortcut()}",
+        .Keymap(ask) => freemix.automation.keymap_action_text(ask.action),
+        .Live { order, .. } => live_label(order),
         .Undo => "Undo",
         .Redo => "Redo",
     }
@@ -773,6 +782,7 @@ priv fn act_tagged(mut s: OutputSession, action: OutputAction, tag: Option<Edito
 
 priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<EditorTag>, now_ms: u64) -> bool
     needs { freemix.client.ClientTransport } {
+    if action is .Keymap(ask) { return ask_keymap(mut s, ask, now_ms) }
     let label = label_of(action)
     // An accepted command's revision follows in a moment. Commands that carry
     // their own guard wait for it, so a drag is not broken off.
@@ -843,6 +853,15 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
             return false
         }
     }
+    if action is .Live { order, .. } && live_message(order).is_none() {
+        match live_command(s, order) {
+            .Ok(payload) => { editing = .Some(payload) }
+            .Err(why) => {
+                say(mut s, .Warn, "${label}: not sent, ${why}")
+                return false
+            }
+        }
+    }
     let copying = action is .Inputs { operation, .. } && operation.requests_import()
     if copying && s.role != "admin" {
         say(mut s, .Warn, "Host files require a local Admin session and a launch grant.")
@@ -864,6 +883,10 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
             }
             guarded = true
             .ConfigureLiveLan(settings.clone())
+        }
+        .Live { order, guarded: strict } => {
+            guarded = strict
+            live_message(order) ?? .Tick { now_ms }
         }
         .Undo => .History(.Undo),
         .Redo => .History(.Redo),
@@ -889,7 +912,7 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
         }
         // Built below from `editing`.
         .Scene { .. } | .Title { .. } | .Mixer { .. } | .Cue { .. } => .Tick { now_ms },
-        .Grid { .. } | .Point { .. } => return false,
+        .Grid { .. } | .Point { .. } | .Keymap(_) => return false,
     }
     let step = if editing is .Some(payload) {
         // The reducer has no message for these. Titles guard their own fields.

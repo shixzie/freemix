@@ -1,0 +1,99 @@
+namespace freemix_cli_main
+
+// `remote ... list`: playlist files of other programs into a media list and
+// back (IN-006). The file is read here, in whatever encoding it has; the
+// daemon gets text, and takes only files that are in the project already.
+
+@derive(Eq, Show)
+pub enum ListFileCall {
+    Export { input: u64 }
+    /// The text is read before anything connects.
+    Import { input: u64, path: str, folder: str, index: Option<u32>, text: str }
+}
+
+pub const LIST_FILE_USAGE: str = "list export INPUT | list import INPUT FILE [folder=FOLDER] [at=POSITION]"
+
+/// `words` begin after `list`.
+pub fn parse_list_words(words: [str]) -> ListFileCall fails { CliUsageError } {
+    if words.len() == 2 && words[0] == "export" { return .Export { input: remote_number(words[1], "the input", 1, std.u64.MAX)? } }
+    if words.len() < 3 || words[0] != "import" { fail remote_usage(LIST_FILE_USAGE) }
+    let folder: Option<str> = .None
+    let index: Option<u32> = .None
+    for word in words[3..] {
+        if folder.is_none() && surface_value(word, "folder") is .Some(name) { folder = .Some(name); continue }
+        if index.is_none() && surface_value(word, "at") is .Some(text) {
+            index = .Some(remote_number(text, "the position", 1, freemix.protocol.MAX_MEDIA_LIST_ITEMS)?.to_u32() - 1)
+            continue
+        }
+        fail remote_usage(LIST_FILE_USAGE)
+    }
+    .Import { input: remote_number(words[1], "the input", 1, std.u64.MAX)?, path: words[2].clone(), folder: folder ?? "", index, text: "" }
+}
+
+priv fn parse_list_file(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    if o.repeat.is_some() { fail remote_usage("these commands take no --repeat") }
+    let call = parse_list_words(o.words[1..])?
+    if call is .Export { .. } && (o.expected.is_some() || o.key.is_some()) { fail remote_usage("--key and --expect belong to a change") }
+    RemoteInvocation { endpoint: endpoint.clone(), action: .ListFile { call }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected, retry_key: o.key }
+}
+
+priv fn load_playlist_file(call: RemoteInvocation) -> RemoteInvocation needs { std.sys.Fs } fails { CliFailure } {
+    let .ListFile { call: .Import { input, path, folder, index, .. } } = call.action else { return call.clone() }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.engine.MAX_LIST_M3U_BYTES) catch {
+        _ => fail CliFailure { code: 2, message: "cannot read the playlist; it must be a regular file of at most 32 KiB" }
+    }
+    let text = freemix.playback.decode_m3u(bytes.view_of()) catch { _ => fail CliFailure { code: 2, message: "the playlist is not text" } }
+    // Latin letters of one byte take two here.
+    if text.is_empty() || text.len() > freemix.engine.MAX_LIST_M3U_BYTES { fail CliFailure { code: 2, message: "the playlist is empty or too long" } }
+    let out = call.clone()
+    out.action = .ListFile { call: .Import { input, path: path.clone(), folder: folder.clone(), index, text } }
+    out
+}
+
+priv fn list_file_ask(fd: std.os.Fd, mut w: RemoteWire, input: u64, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.ListEditRequest(freemix.protocol.ListEditRequest { request_id: id.clone(), part: .M3u { input } })) catch {
+        _ => fail CliFailure.domain("invalid list query")
+    }
+    w.only_read = true
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.ListEdit(page)) && page.request_id == id {
+            if w.server != .Some(page.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            if page.reply is .M3u { input: got, text } && got == input { return text.clone() }
+            fail CliFailure.domain("input ${input} is not a media list")
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, message, .. }) && got == id {
+            fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+priv fn list_file_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: ListFileCall, snapshot: freemix.protocol.SnapshotMessage, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    match action {
+        .Export { input } => {
+            let text = list_file_ask(fd, mut w, input, until)?
+            if call.json { "{\"input\":${input},\"m3u\":${std.json.encode(text)}}\n" } else { text }
+        }
+        .Import { input, folder, index, text, .. } => {
+            let edit = freemix.protocol.ListEditCommand { input, operation: .ImportM3u { text: text.clone(), folder: folder.clone(), index } }
+            let revision = remote_submit(fd, mut w, .ListEdit { operation: edit }, .Some(call.expect_revision ?? snapshot.revision), until, call.retry_key)?
+            if call.json { "{\"command\":\"media_list_import\",\"input\":${input},\"revision\":${revision}}\n" }
+                else { "media_list_import accepted revision=${revision} input=${input}\n" }
+        }
+    }
+}
+
+priv fn list_file_help() -> str {
+    let out: str = "\nPlaylist files (M3U) and media lists, after freemix-cli remote <127.0.0.1:PORT>, with a Graphics token:\n"
+    out.push("  ${LIST_FILE_USAGE}\n")
+    out.push("  import adds what the playlist names to a media list, all of it or nothing. The files must be in the project already.\n")
+    out.push("  folder= is where the playlist's own folder is among the project's assets; without it, the top.\n")
+    out.push("  Lists of Windows programs are read as they are: UTF-8, UTF-16 or Windows-1252, with backslashes. export prints UTF-8 text.\n")
+    out
+}

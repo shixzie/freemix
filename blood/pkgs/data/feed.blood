@@ -138,7 +138,7 @@ fn json_to_table(value: DataValue) -> DataTable fails { DataError } {
         .Object(fields) => {
             let keys = sorted_keys(fields.clone())
             let row: Vec<DataValue> = []
-            for key in keys { 
+            for key in keys {
                 match fields.get_cloned_str(key.clone()) {
                     .Some(v) => row.push(v)
                     .None => row.push(.Null)

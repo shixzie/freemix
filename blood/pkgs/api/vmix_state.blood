@@ -155,7 +155,12 @@ pub fn vmix_state(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
             if detail { vmix_add_items(caller, mut state.inputs[at]) }
         }
     }
-    if detail { vmix_add_details(mut state, desks) }
+    if detail {
+        vmix_add_details(mut state, desks)
+        let facts = freemix.server.ProductionHost.show_facts()
+        state.headphones_millidb = facts.headphones
+        state.project = facts.project.clone()
+    }
     state
 }
 
@@ -190,7 +195,7 @@ priv fn vmix_add_audio(mut state: VmixCompatState, desks: VmixDesks, live: VmixL
 
 priv fn vmix_add_replay(mut state: VmixCompatState) needs { freemix.server.ReplayHost } {
     let .Some(.ReplayStatus(status)) = freemix.server.ReplayHost.status(VMIX_READ, false) else { return }
-    state.replay_recording = status.live_frame is .Some(_)
+    state.replay_recording = status.live_frame is .Some(_) && !status.settings.sources.is_empty()
     for player in status.players {
         let deck = VmixReplayDeck {
             live: player.live, playing: player.playing, events: status.events.len(), camera: 0,

@@ -113,6 +113,9 @@ pub struct SourceSpec {
     /// Needs `audio` unless Stereo.
     pub audio_channels: AudioChannels = .Stereo
     pub paused: bool = false
+    /// While a clip source has not started and is paused, probe it and look at the file now and then, but run
+    /// no decoder: a waiting one holds hundreds of megabytes. `resume` starts it at once.
+    pub parked: bool = false
     /// False ends playback after each clip, whatever `repeat` says; `seek` starts another.
     pub auto_next: bool = true
     /// Needs exactly one clip without repeat.
@@ -211,6 +214,8 @@ pub struct SourceStatus {
     pub channels: Option<u64> = .None
     /// See `tls_unchecked`. The operator should know.
     pub tls_unchecked: bool = false
+    /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
+    pub parked: bool = false
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither
@@ -220,7 +225,7 @@ pub service Sources {
     /// Validates and registers a source. `poll` does the work.
     fn open(spec: SourceSpec) -> u64 fails { SourceError }
     /// Moves decoded data from every source for at most about `budget_ms`; zero makes one
-    /// nonblocking pass. Returns early once every buffer is full. A pipe holds far less than one
+    /// nonblocking pass that takes part of a picture from each. Returns early once every buffer is full. A pipe holds far less than one
     /// frame, so video needs a nonzero budget or many calls per tick.
     fn poll(budget_ms: u64)
     /// Takes one tick: the next video frame, if requested, with exactly `frames` sample

@@ -86,6 +86,9 @@ priv struct PatRig {
     taken: bool = false
     talking: bool = false
     listening: bool = false
+    /// Channels talked on, and those of the show.
+    channels: Vec<u8> = []
+    show: Vec<u8> = [2, 3]
     /// Answer exchanges as if too many came.
     crowded: bool = false
     exchanges: u64 = 0
@@ -108,7 +111,7 @@ priv fn pat_status(r: PatRig) -> freemix.protocol.TalkDeskStatus {
     }
     freemix.protocol.TalkDeskStatus {
         run: 7, held: r.taken || r.lease.is_some(), lease: r.lease, expires_in_ms: if r.lease.is_some() { 2_000 } else { 0 }, key: 1,
-        lines: [line].to_vec(), inputs: [],
+        lines: [line].to_vec(), inputs: [], channels: r.channels.clone(),
     }
 }
 
@@ -123,9 +126,14 @@ priv fn pat_reply(mut r: PatRig, action: freemix.protocol.TalkbackAction) -> fre
             r.lease = .None
             r.talking = false
             r.listening = false
+            r.channels.clear()
         },
         .Talk { guest, on, .. } => if guest == r.guest { r.talking = on } else { return .Refused(.Stale) },
-        .TalkChannel { .. } => {},
+        .TalkChannel { channel, on, .. } => {
+            if on && !r.show.contains(channel) { return .Refused(.Stale) }
+            r.channels.retain { n => n != channel }
+            if on { r.channels.push(channel) }
+        },
         .Listen { guest, on, .. } => if guest == r.guest { r.listening = on } else { return .Refused(.Stale) },
         .Bind { .. } => r.bound += 1,
         .Levels { .. } => {},
@@ -135,7 +143,7 @@ priv fn pat_reply(mut r: PatRig, action: freemix.protocol.TalkbackAction) -> fre
             r.heard += sound.pcm.frames()
             let back = freemix.protocol.TalkSound.none(0)
             if r.listening { back.pcm = freemix.protocol.TalkPcm.from_samples(Vec.filled(960, 0.25f32)) }
-            return .Sound(freemix.protocol.TalkSoundReply { lease, expires_in_ms: 2_000, key: 1, talking: r.talking, dropped: .None, sound: back })
+            return .Sound(freemix.protocol.TalkSoundReply { lease, expires_in_ms: 2_000, key: 1, talking: r.talking || !r.channels.is_empty(), dropped: .None, sound: back })
         },
     }
     .Status(pat_status(r))
@@ -387,5 +395,69 @@ test "producer audio: only a loopback address gets the credential" {
         producer_job(mut s, .Wish(ProducerWish { shown: true }), 1_000)
         producer_step(mut s, DeckTarget { endpoint: "192.168.1.5:9100", token: "local-secret" }, 1_000)
         assert s.stopped && !freemix.client.ClientTransport.is_connected() && !s.problem.contains("local-secret")
+    }
+}
+
+test "intercom: the operator's microphone reaches a channel only while its key is down" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_rig()
+        pat_run(mut r, 10)?
+        // Without a microphone there is nothing to talk with.
+        producer_talk_channel(mut r.port, 3, true)
+        assert r.port.wish.channels.is_empty() && !r.port.note.is_empty()
+        producer_arm(mut r.port, .Some("coreaudio:mic"))
+        pat_run(mut r, 20)?
+        assert r.heard == 0 && r.channels.is_empty() && r.port.frame.level == 5
+        producer_talk_channel(mut r.port, 3, true)
+        pat_run(mut r, 10)?
+        assert r.channels == [3u8] && r.heard > 0 && r.port.frame.live && !r.talking
+        // A second channel, then a guest beside them.
+        producer_talk_channel(mut r.port, 2, true)
+        producer_talk(mut r.port, 2, true)
+        pat_run(mut r, 15)?
+        assert r.channels == [3u8, 2] && r.talking && r.port.frame.live
+        producer_talk(mut r.port, 2, false)
+        producer_talk_channel(mut r.port, 2, false)
+        producer_talk_channel(mut r.port, 3, false)
+        // Nothing is sent from the moment a key goes up, not only from the answer.
+        let before = r.heard
+        pat_run(mut r, 15)?
+        assert r.heard == before && r.channels.is_empty() && !r.talking && !r.port.frame.live
+    }
+}
+
+test "intercom: focus, the page, a hang and a broken connection end the talk on a channel for good" {
+    for way in 0..4u64 {
+        provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+            let r = pat_rig()
+            pat_run(mut r, 10)?
+            producer_arm(mut r.port, .Some("coreaudio:mic"))
+            pat_run(mut r, 10)?
+            producer_talk_channel(mut r.port, 3, true)
+            pat_run(mut r, 10)?
+            assert r.channels == [3u8] && r.heard > 0
+            match way {
+                0 => r.focused = false,
+                1 => r.shown = false,
+                2 => {
+                    for _ in 0..PRODUCER_PULSE_MS / 20 + 3 {
+                        r.now += 20
+                        pat_serve(mut r)?
+                    }
+                }
+                _ => {
+                    freemix.client.ClientTransport.close()
+                    r.lease = .None
+                    r.channels.clear()
+                }
+            }
+            let before = r.heard
+            pat_run(mut r, 5)?
+            assert r.heard == before && !r.port.frame.live && r.port.wish.channels.is_empty()
+            r.focused = true
+            r.shown = true
+            pat_run(mut r, 100)?
+            assert r.heard == before && r.channels.is_empty()
+        }
     }
 }

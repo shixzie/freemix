@@ -125,3 +125,47 @@ test "deep speed: a kept buffer goes to one picture at a time, and only at its o
         }
     }
 }
+
+test "deep speed: a wall draws its titles once and not on every tick" {
+    provide { Bands.Inline, Raster.Cpu } {
+        let (show, project) = db_show(192, 108, false, false)?
+        let sources = [db_clip(2, .Rgba8, 192, 108, FULL_709), db_clip(4, .Rgba8, 192, 108, FULL_709)]
+        let cache = Cache.new()
+        let first = multiview_on(mut cache, show, project, sources, 1, .Multiview, 192, 108, .None, .None)?
+        let made = cache.titles.renders
+        assert made > 0
+        let second = multiview_on(mut cache, show, project, sources, 1, .Multiview, 192, 108, .None, .None)?
+        assert cache.titles.renders == made && first.frame == second.frame
+    }
+}
+
+test "deep speed: a graded BT.709 clip that skips the way to light has the codes of the one that goes there and back" {
+    provide { Bands.Inline } {
+        let (show, project) = db_show(96, 54, false, true)?
+        let id = freemix.types.InputId { value: show.grading.inputs[0].input.value }
+        let flat = FloatOptions { pixel: .P010, color: DEEP_SDR, dither: false }
+        let changed = false
+        for pixel in [freemix.types.PixelFormat.Ayuv64, .Rgba64] {
+            for color in [freemix.types.BT709_LIMITED, FULL_709, DEEP_HLG] {
+                let clip = db_clip(id.value, pixel, 96, 54, color)
+                for (w, h) in [(96u64, 54u64), (37, 80)] {
+                    let cache = Cache.new()
+                    let c = begin(mut cache, show, project, w, h)?
+                    let run = float_run(flat)
+                    let fast = float_write(c, flat, float_clip_graded(mut cache, run, c, show, id, clip.frame)?)?
+                    let plain = float_decode(run, clip.frame, .None, w, h, false)?
+                    if float_write(c, flat, plain)?.data != fast.data { changed = true }
+                    let slow = float_write(c, flat, float_input_grade(mut cache, run, show, id, move plain)?)?
+                    let other: u64 = 0
+                    for i in 0..slow.data.len() / 2 {
+                        let off = (ds_code(fast.data, .P010, i) - ds_code(slow.data, .P010, i)).abs()
+                        assert off <= 1
+                        if off != 0 { other += 1 }
+                    }
+                    assert other <= slow.data.len() / 2 / 200 + 1
+                }
+            }
+        }
+        assert changed
+    }
+}

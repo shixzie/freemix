@@ -5,11 +5,8 @@ pub const REPLAY_MAX_REPLIES: u64 = 256
 pub const REPLAY_MAX_JOG: i64 = 600
 /// Most entries a deck's playlist holds.
 pub const REPLAY_MAX_PLAYLIST: u64 = 16
-/// What one protocol status can list. Actions made for clients are refused beyond these.
-pub const REPLAY_CLIENT_EVENTS: u64 = 64
-pub const REPLAY_CLIENT_REELS: u64 = 8
+/// Exports that one protocol status can list. Clients are refused more.
 pub const REPLAY_CLIENT_EXPORTS: u64 = 8
-pub const REPLAY_CLIENT_CLIPS: u64 = 256
 
 @derive(Eq, Show)
 pub struct LiveReplayConfig {
@@ -113,7 +110,7 @@ pub enum ReplayAction {
     /// Marks the newest time all running cameras have, whatever the decks show.
     MarkLive { out: bool }
     /// `SaveMarked` for every camera that has all of it, which then clears the marks. Without a name
-    /// the event is called `Event N`. Refused at `REPLAY_CLIENT_EVENTS` events.
+    /// the event is called `Event N`.
     CaptureMarks { name: Option<str> }
     /// The same for the last seconds, called `Last N s`.
     CaptureLast { seconds: u64 }
@@ -129,7 +126,7 @@ pub enum ReplayAction {
     PlaylistFromList { deck: freemix.replay.ReplayChannelId, list: freemix.replay.ListId }
     /// Cues the next or previous playlist entry that still exists, playing if the deck was.
     StepPlaylist { deck: freemix.replay.ReplayChannelId, forward: bool }
-    /// `ProtectReel` within `REPLAY_CLIENT_REELS` and `REPLAY_CLIENT_CLIPS`.
+    /// `ProtectReel` for a reel that clients describe, without music.
     SetReel { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline }
     /// `SetReel` only while the reel is still what `base` says. The worker compares and changes it in
     /// one step, and keeps what a client cannot see of the reel.
@@ -213,7 +210,8 @@ pub enum LiveReplayError {
     /// This desk already has or had a worker.
     AlreadyRun
     /// The action is not possible now. Nothing changed.
-    Refused { detail: str }
+    /// `code` is a stable word for programs, `detail` a sentence for whoever asked.
+    Refused { code: str, detail: str }
     ReelInUse { reel: freemix.replay.ReelId }
     BadPath { detail: str }
     /// The action took effect in memory, but saving failed. Saving is retried until it works.
@@ -352,6 +350,19 @@ pub struct ReplayLibrary {
     pub incomplete: Vec<freemix.replay.EventId> = []
     /// Files that events refer to. Not for clients, because it names paths.
     pub recordings: Vec<freemix.replay.RecordingRef> = []
+    /// The events that the listed reels use, in the order of their IDs.
+    pub used: Vec<freemix.replay.ReplayEvent> = []
+    /// How much there is, listed or not.
+    pub event_total: u64 = 0
+    pub bin_total: u64 = 0
+    pub reel_total: u64 = 0
+    /// The highest ID of a reel.
+    pub newest_reel: u64 = 0
+    /// In a page, the last event or bin that was looked at when others follow.
+    pub next_event: Option<u64> = .None
+    /// In a page, how many events are in each listed bin.
+    pub bin_events: Vec<u64> = []
+    pub next_bin: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -379,7 +390,31 @@ priv fn bad_live_config(detail: str) fails { LiveReplayError } {
     fail LiveReplayError.InvalidConfig { detail: detail.clone() }
 }
 
-priv fn refuse(detail: str) fails { LiveReplayError } { fail LiveReplayError.Refused { detail: detail.clone() } }
+priv fn refuse(code: str, detail: str) fails { LiveReplayError } { fail LiveReplayError.Refused { code: code.clone(), detail: detail.clone() } }
+
+/// What the desk's own rules refuse, in words that say what to do.
+priv fn replay_refusal(e: freemix.replay.ReplayError) -> LiveReplayError {
+    let (code, detail) = match e {
+        .MarkIncomplete => ("marks_missing", "mark in and out first"),
+        .InvalidRange => ("marks_reversed", "the out mark must be after the in mark"),
+        .InvalidLastN => ("nothing_recorded", "less than that is recorded; capture fewer seconds or wait"),
+        .InvalidPlaybackRate(_) | .InvalidSpeed(_) => ("invalid_value", "this speed is not possible"),
+        .UnknownEvent(id) => ("unknown_event", "there is no event ${id.value}"),
+        .UnknownReel(id) => ("unknown_reel", "there is no reel ${id.value}"),
+        .UnknownList(id) => ("unknown_list", "there is no event list ${id.value}"),
+        .AngleNotInEvent { event, camera } => ("unknown_angle", "event ${event.value} has no angle ${camera.input()}"),
+        .PreferredAngleUnavailable(camera) => ("unknown_angle", "the event has no angle ${camera.input()}"),
+        .UnknownCamera(camera) => ("input_not_recorded", "input ${camera.input()} is not recorded for replay"),
+        .CoverageGap { camera, .. } | .NoFramesInRange(camera) => ("media_missing", "input ${camera.input()} was not recorded all of that time"),
+        .SegmentUnavailable { camera, .. } | .ObservationUnavailable(camera) => ("media_missing", "input ${camera.input()} has no pictures there"),
+        .EmptyName | .NameTooLong => ("invalid_value", "the name must be 1 to 64 bytes"),
+        .TooManyLists | .TooManyTags | .TooManyReelItems => ("limit_reached", "there are too many of them; delete some first"),
+        _ => ("replay_rule", "${e}"),
+    }
+    .Refused { code, detail }
+}
+
+priv fn refuse_replay(e: freemix.replay.ReplayError) fails { LiveReplayError } { fail replay_refusal(e) }
 
 /// True for `path` itself and anything below it.
 priv fn is_within(path: str, dir: str) -> bool { path == dir || path.starts_with("${dir}/") }

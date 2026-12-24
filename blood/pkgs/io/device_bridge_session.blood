@@ -105,6 +105,25 @@ pub fn BridgeHost.offer(mut h: BridgeHost, move m: BridgeMedia) -> BridgeOffer f
     .Queued
 }
 
+/// Whether the adapter announced that it takes sound without a picture.
+pub fn BridgeHost.takes_sound(h: BridgeHost) -> bool { if h.caps is .Some(c) { c.sound_alone } else { false } }
+
+/// The sound of a frame whose picture is dropped. Never sent to an adapter that did not announce it. It passes the picture limit, because it is small and
+/// a device's own queue holds pictures; at most `BRIDGE_MAX_QUEUE` of them wait for the pipe.
+pub fn BridgeHost.offer_sound(mut h: BridgeHost, frame: u64, move sound: Vec<f32>) -> BridgeOffer fails { BridgeFault } {
+    if h.direction != .Output || h.phase != .Running || h.config.channels == 0 || h.config.timecode { fail BridgeFault.Order }
+    if h.last is .Some(old) && frame <= old { fail BridgeFault.Frame }
+    if !h.takes_sound() || h.outbox.chunks.len() >= BRIDGE_MAX_QUEUE * 2 {
+        h.last = .Some(frame)
+        return .Dropped
+    }
+    let bytes = bridge_encode_media(h.config, BridgeMedia { frame, picture: [], sound: move sound }, true)?
+    bridge_put(mut h.outbox, h.session, .Sound, move bytes)
+    h.last = .Some(frame)
+    h.newest = .Some(frame)
+    .Queued
+}
+
 /// Asks the device to go dark. What the pipe already carries is still sent.
 pub fn BridgeHost.stop(mut h: BridgeHost) {
     if h.phase is .Stopping | .Ended { return }
@@ -175,7 +194,7 @@ pub fn BridgeHost.receive(mut h: BridgeHost, move r: BridgeRecord) -> BridgeHost
             h.waiting.clear()
             .Stopped
         },
-        .Hello | .Open | .Stop => fail BridgeFault.Order,
+        .Hello | .Open | .Stop | .Sound => fail BridgeFault.Order,
     }
 }
 
@@ -187,7 +206,8 @@ pub enum BridgePeerEvent {
     Hello { direction: BridgeDirection, key: str }
     /// Open the hardware with exactly this, then `opened` or `refuse`.
     Open(BridgeConfig)
-    /// Schedule for output, then `report` its completion.
+    /// Schedule for output, then `report` its completion. Without a picture (virtual cameras only)
+    /// the last one stays and the sound goes on.
     Media(BridgeMedia)
     /// Stop driving the connector, then `stopped`.
     Stop
@@ -237,10 +257,11 @@ pub fn BridgePeer.receive(mut p: BridgePeer, move r: BridgeRecord) -> BridgePeer
             p.config = .Some(config)
             .Open(config)
         },
-        .Media => {
+        .Media | .Sound => {
             if p.phase != .Running || p.direction != .Output { fail BridgeFault.Order }
             let .Some(config) = p.config else { fail BridgeFault.Order }
-            let m = bridge_decode_media(config, move r.payload)?
+            if r.header.kind == .Sound && !(if p.caps is .Some(c) { c.sound_alone } else { false }) { fail BridgeFault.Order }
+            let m = bridge_decode_media(config, move r.payload, r.header.kind == .Sound)?
             if p.last is .Some(old) && m.frame <= old { fail BridgeFault.Frame }
             if config.timecode && m.timecode.is_none() { fail BridgeFault.Timecode }
             p.last = .Some(m.frame)

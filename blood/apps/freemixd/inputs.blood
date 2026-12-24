@@ -45,6 +45,7 @@ priv struct Feed {
     queue: PictureDelay = PictureDelay {}
     list: Option<ListReader> = .None
     movie: Option<MovieBinding> = .None
+    ahead: MovieAheadState = MovieAheadState {}
     loops: u64 = 0
     sound: FeedSound = FeedSound {}
 }
@@ -61,7 +62,7 @@ priv fn native_canvas(p: freemix.model.Project) -> freemix.live_source.Canvas fa
     freemix.live_source.Canvas { width: d.width, height: d.height, rate }
 }
 
-priv fn validate_grants(config: freemix.daemon_arguments.DaemonConfig, p: freemix.model.Project)
+priv fn validate_grants(config: freemix.daemon_arguments.DaemonConfig, p: freemix.model.Project, admits: bool = false)
     fails { MediaError } {
     for number in config.capture_inputs {
         let id = freemix.types.InputId { value: number }
@@ -76,6 +77,8 @@ priv fn validate_grants(config: freemix.daemon_arguments.DaemonConfig, p: freemi
         let .Some(row) = p.input(id) else { fail input_error(id, "unknown network grant") }
         if !(row.kind is .NetworkStream { .. }) { fail input_error(id, "network grant does not match this input") }
     }
+    // A station that admits sources starts without them, and each waits dark.
+    if admits { return }
     for row in p.inputs {
         let id = row.id
         if (p.input_lifecycle.any { e => e.input == id && e.lifecycle.closed }) { continue }
@@ -311,7 +314,7 @@ priv fn open_network(
         retries: net.reconnect_attempts.to_u64(), retry_delay_ms: net.reconnect_delay_ms.to_u64(),
         stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
     }
-    spec.access = network_access(live.roster.secrets, id, net)?
+    spec.access = network_access(roster_secrets(live.roster).view_of(), id, net)?
     spec.srt_listener = listens
     let _ = open_feed(mut live, id, "network", spec, net.loss_slate)?
     if freemix.live_source.tls_unchecked(net.url) { live.feeds[live.feeds.len() - 1].status.notice = .Some("tls_unchecked") }
@@ -323,7 +326,7 @@ priv fn open_network(
 priv fn prepare_inputs(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig,
-) needs { freemix.live_source.Sources, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
+) needs { Vetting, freemix.live_source.Sources, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
     freemix.devices.Displays, freemix.live_source.FileBirths, std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { MediaError } {
     let canvas = native_canvas(p)?
@@ -347,6 +350,12 @@ priv fn prepare_inputs(
         }
         if show.inputs[index].lifecycle.closed { clear_picture(mut live.frames, id.value); continue }
         let ticket = input_ticket(show.inputs[index])
+        if live.roster.admitted.set.on && runs_on_grant(row.kind) && !source_granted(live.roster, row) {
+            live.roster.owners.push(ticket)
+            live.roster.admitted.barred.push(ticket)
+            live.inactive_inputs.push(offline_status(id, "source", .Unsupported))
+            continue
+        }
         // Startup only creates reel ownership. No decode job can be queued
         // until the foreground driver and its worker are mounted together.
         let inspect = provide { TimedImageQueue.Off } {

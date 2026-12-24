@@ -1,0 +1,4 @@
+/// `freemix.install`: which release this is, and where its programs and data lie.
+Package {
+    name: "freemix.install"
+}

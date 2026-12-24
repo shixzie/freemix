@@ -11,7 +11,7 @@ pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext
     let invalid = simple_rejected(cmd.id, "invalid_command", "expected a guarded media import",
         revision, false, .Some(.InvalidCommand))
     let .Inputs { operation } = cmd.payload else { return .Err(invalid) }
-    if !(operation is .Import { .. } | .Replace { source: .Media { .. }, .. }) || operation.requests_import() ||
+    if !(operation is .Import { .. } | .Batch { .. } | .Replace { source: .Media { .. }, .. }) || operation.requests_import() ||
         (try cmd.validate()).is_err() { return .Err(invalid) }
     if caller.web || caller.role != .Admin || authorize_submit(caller, cmd.payload).is_err() {
         return .Err(forbidden_result(cmd.id, revision, "host media imports require local Admin"))
@@ -21,7 +21,7 @@ pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext
         return .Err(command_result_from_receipt(receipt))
     }
     if cmd.expected_revision.is_none() { return .Err(invalid) }
-    let plan = match catalogue_plan(operation) {
+    let plan = match inputs_plan(core, operation) {
         .Ok(value) => value,
         .Err(refusal) => return .Err(refused_result(cmd.id, refusal, revision)),
     }
@@ -44,6 +44,11 @@ pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext
     if catalogue_admission(core.project_template, project, draft, core.server, acceptance.revision.value,
         prepared.events()) is .Err(refusal) { return .Err(refused_result(cmd.id, refusal, revision)) }
     if operation is .Replace { .. } { return .Ok([0]) }
+    if operation is .Batch { items } {
+        let all: Vec<u64> = []
+        for i in 0..items.len() { all.push(i) }
+        return .Ok(move all)
+    }
     let .Import { items } = operation else { return .Err(invalid) }
     for evt in prepared.events() {
         if evt.payload is .CatalogueChanged { operation: .Import, refused, .. } {
@@ -60,3 +65,18 @@ pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext
 /// A failed append may have committed the project even though the authority
 /// could not publish a receipt. Keep its staged media for recovery.
 pub fn ControlCore.append_uncertain(core: ControlCore) -> bool { core.uncertain_checkpoint.is_some() }
+
+/// An import whose record may be on the disk. Desks recognise the first two
+/// words of the message; only the same key may be sent again.
+pub fn import_outcome_unknown(id: str, revision: u64) -> freemix.protocol.CommandResult {
+    .Rejected { id: id.clone(), code: "outcome_unknown", message: "outcome unknown: the import may have been saved; retry with the same key",
+        fields: [], current_revision: revision, retryable: true, reason: .None }
+}
+
+/// The same import again, while its first record is still in doubt.
+pub fn import_in_doubt(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> Option<freemix.protocol.CommandResult> {
+    let .Some(key) = core.uncertain_key else { return .None }
+    if peer_command(caller, cmd).idempotency_key != key { return .None }
+    .Some(import_outcome_unknown(cmd.id, core.revision()))
+}

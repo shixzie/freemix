@@ -1,0 +1,248 @@
+namespace freemix_sip_probe
+
+// A telephone without anybody at it: it answers after a while, says a tone, records what it hears,
+// does what `--at` and the lines of the `--commands` file tell it, and prints one JSON line for everything that happens.
+
+priv const USAGE: str = "usage: freemix-sip-probe --listen IP:PORT [--tcp] [--media-port N] [--calls N] [--allow CIDR]... [--codec pcmu|pcma] [--user NAME]\n  [--registrar IP:PORT --domain NAME --login NAME [--expires S]] (password in FM_SIP_PASSWORD) [--registrar-tcp]\n  [--answer MS] [--tone HZ] [--record DIR] [--silence MS] [--report MS] --seconds S\n  [--commands FILE] [--at MS 'dial TARGET'|hold|resume|hangup|answer|'press DIGITS']...\n"
+/// A minute of one call, no more.
+priv const MOST_SAMPLES: u64 = 48_000 * 60
+
+priv struct Task { at_ms: u64, what: str }
+
+priv struct Options {
+    listen: Option<std.sys.SocketAddr> = .None
+    tcp: bool = false
+    media_port: u64 = 0
+    calls: u64 = 8
+    allow: Vec<freemix.sip.SipNet> = []
+    codec: Option<freemix.network.PhoneCodec> = .None
+    user: str = "studio"
+    registrar: Option<std.sys.SocketAddr> = .None
+    registrar_tcp: bool = false
+    domain: str = ""
+    login: str = ""
+    expires_s: u64 = 300
+    answer_ms: Option<u64> = .None
+    tone: u64 = 440
+    record: str = ""
+    commands: str = ""
+    silence_ms: u64 = 30_000
+    report_ms: u64 = 0
+    seconds: u64 = 10
+    tasks: Vec<Task> = []
+}
+
+priv struct Take { id: u64, samples: Vec<f32> = [], phase: f32 = 0.0, seen_ms: u64, answered: bool = false, digits: str = "" }
+
+priv fn number(text: str) -> Option<u64> { (try std.num.parse_u64(text)).ok() }
+
+priv fn read_options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--tcp" { o.tcp = true; continue }
+        if name == "--registrar-tcp" { o.registrar_tcp = true; continue }
+        if i >= args.len() { return .None }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--listen" => { o.listen = .Some(freemix.sip.sip_listen_address(value)?) }
+            "--media-port" => { o.media_port = number(value)? }
+            "--calls" => { o.calls = number(value)? }
+            "--allow" => o.allow.push(freemix.sip.SipNet.parse(value)?),
+            "--codec" => { o.codec = .Some(if value == "pcma" { .Pcma } else { .Pcmu }) }
+            "--user" => { o.user = value }
+            "--registrar" => { o.registrar = .Some(freemix.sip.sip_listen_address(value)?) }
+            "--domain" => { o.domain = value }
+            "--login" => { o.login = value }
+            "--expires" => { o.expires_s = number(value)? }
+            "--answer" => { o.answer_ms = .Some(number(value)?) }
+            "--tone" => { o.tone = number(value)? }
+            "--record" => { o.record = value }
+            "--commands" => { o.commands = value }
+            "--silence" => { o.silence_ms = number(value)? }
+            "--report" => { o.report_ms = number(value)? }
+            "--seconds" => { o.seconds = number(value)? }
+            "--at" => {
+                if i >= args.len() { return .None }
+                o.tasks.push(Task { at_ms: number(value)?, what: args[i].clone() })
+                i += 1
+            }
+            _ => return .None,
+        }
+    }
+    if o.listen is .None || o.calls == 0 || o.calls > freemix.sip.SIP_MOST_CALLS { return .None }
+    .Some(move o)
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n")) }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Signed 16 bits, mono, 48 kHz, without a header.
+priv fn keep(dir: str, t: Take) needs { std.sys.Fs } {
+    if dir.is_empty() || t.samples.is_empty() { return }
+    let out: Vec<u8> = Vec.with_capacity(t.samples.len() * 2)
+    for s in t.samples {
+        let v = (std.num.clamp(s, -1.0, 1.0) * 32_767.0).to_i32()
+        let bits = if v < 0 { (v + 65_536).to_u32() } else { v.to_u32() }
+        out.push((bits & 255).to_u8())
+        out.push((bits >> 8 & 255).to_u8())
+    }
+    let _ = try std.sys.Fs.write_atomic("${dir}/call-${t.id}.s16", out.view_of())
+}
+
+priv fn show_event(e: freemix.sip.SipEvent) -> str {
+    match e {
+        .Incoming { id } => "\"event\":\"incoming\",\"call\":${id}",
+        .Ringing { id } => "\"event\":\"ringing\",\"call\":${id}",
+        .Talking { id } => "\"event\":\"talking\",\"call\":${id}",
+        .TheirHold { id, on } => "\"event\":\"their_hold\",\"call\":${id},\"on\":${on}",
+        .Digit { id, digit } => "\"event\":\"digit\",\"call\":${id},\"digit\":\"${digit}\"",
+        .Ended { id, why } => "\"event\":\"ended\",\"call\":${id},\"why\":\"${std.text.show(why)}\"",
+        .Registered { expires_s } => "\"event\":\"registered\",\"expires\":${expires_s}",
+        .RegisterFailed { status } => "\"event\":\"register_failed\",\"status\":${status}",
+    }
+}
+
+priv fn show_call(c: freemix.sip.SipCallReport) -> str {
+    let out = "\"call\":${c.call.id},\"state\":\"${std.text.show(c.call.state)}\",\"codec\":\"${if c.call.media is .Some(m) { std.text.show(m.codec) } else { "" }}\""
+    if c.sound is .Some(s) {
+        out = "${out},\"received\":${s.received},\"sent\":${s.sent},\"lost\":${s.lost},\"jitter_ms\":${s.jitter_ms},\"their_loss\":${s.their_loss},\"foreign\":${s.foreign},\"concealed\":${s.play.concealed},\"stalled\":${s.play.stalled},\"late\":${s.play.late},\"jumps\":${s.play.jumps},\"early\":${s.play.early},\"played\":${s.play.played}"
+    }
+    out
+}
+
+priv fn act(what: str, newest: u64) needs { freemix.sip.SipDesk, std.sys.Stdio } {
+    let command: freemix.sip.SipCommand = if what.starts_with("dial ") { .Dial { target: what[5..].clone() } }
+        else if what.starts_with("press ") { .Press { id: newest, digits: what[6..].clone() } }
+        else if what == "hold" { .Hold { id: newest, on: true } }
+        else if what == "resume" { .Hold { id: newest, on: false } }
+        else if what == "answer" { .Answer { id: newest } }
+        else { .HangUp { id: newest } }
+    match (try freemix.sip.SipDesk.run(command)) {
+        .Ok(id) => print_line("{\"did\":\"${what}\",\"call\":${id}}"),
+        .Err(why) => print_line("{\"refused\":\"${what}\",\"why\":\"${std.text.show(why)}\"}"),
+    }
+}
+
+priv fn talk(o: Options) needs { freemix.sip.SipDesk, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let began = now_ms()
+    let takes: Vec<Take> = []
+    let seen: u64 = 0
+    let newest: u64 = 0
+    let done: u64 = 0
+    let ticks: u64 = 0
+    let report = began + o.report_ms
+    let ended: u64 = 0
+    let obeyed: u64 = 0
+    let look = began
+    while now_ms() < began + o.seconds * 1000 {
+        freemix.sip.SipDesk.step()
+        let now = now_ms()
+        while done < o.tasks.len() && now >= began + o.tasks[done].at_ms {
+            act(o.tasks[done].what, newest)
+            done += 1
+        }
+        if !o.commands.is_empty() && now >= look {
+            look = now + 50
+            let lines = ((try std.sys.Fs.read_text(o.commands)).ok() ?? "").split("\n")
+            // The last piece is empty, or a line still being written.
+            while obeyed + 1 < lines.len() {
+                act(lines[obeyed], newest)
+                obeyed += 1
+            }
+        }
+        let status = freemix.sip.SipDesk.status(seen)
+        for row in status.events {
+            seen = row.number
+            if row.event is .Ended { id, .. } {
+                ended += 1
+                for t in takes { if t.id == id { keep(o.record, t) } }
+                takes.retain { t => t.id != id }
+            }
+            // After the recording is there.
+            print_line("{\"ms\":${row.at_ms - std.num.min(began, row.at_ms)},${show_event(row.event)}}")
+        }
+        for c in status.calls {
+            if !(takes.any { t => t.id == c.call.id }) {
+                takes.push(Take { id: c.call.id, seen_ms: now })
+                newest = std.num.max(newest, c.call.id)
+            }
+            for i in 0..takes.len() {
+                if takes[i].id != c.call.id || takes[i].answered || c.call.state != .Ringing { continue }
+                if o.answer_ms is .Some(wait) && now >= takes[i].seen_ms + wait {
+                    takes[i].answered = true
+                    let _ = try freemix.sip.SipDesk.run(.Answer { id: c.call.id })
+                }
+            }
+        }
+        // Sound in pieces of 10 ms, as many as the clock says.
+        let due = (now - began) / 10
+        if due > ticks + 50 { ticks = due }
+        while ticks < due {
+            ticks += 1
+            for i in 0..takes.len() {
+                let stereo: Vec<f32> = Vec.with_capacity(960)
+                for _ in 0..480u64 {
+                    let v = std.f32.sin(takes[i].phase) * 0.25
+                    takes[i].phase += 2.0 * std.f32.PI * o.tone.to_f32() / 48_000.0
+                    if takes[i].phase > 2.0 * std.f32.PI { takes[i].phase -= 2.0 * std.f32.PI }
+                    stereo.push(v)
+                    stereo.push(v)
+                }
+                freemix.sip.SipDesk.speak(takes[i].id, stereo)
+                let heard = freemix.sip.SipDesk.hear(takes[i].id, 480)
+                if !o.record.is_empty() && takes[i].samples.len() < MOST_SAMPLES { for v in heard { takes[i].samples.push(v) } }
+            }
+        }
+        if o.report_ms > 0 && now >= report {
+            report = now + o.report_ms
+            for c in status.calls { print_line("{\"ms\":${now - began},${show_call(c)}}") }
+            print_line("{\"ms\":${now - began},\"live\":${status.calls.len()},\"remembered\":${status.remembered},\"ended\":${ended},\"refused\":${status.refused},\"malformed\":${status.malformed}}")
+        }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    for c in freemix.sip.SipDesk.status(seen).calls { print_line("{\"last\":true,${show_call(c)}}") }
+    for t in takes { keep(o.record, t) }
+    freemix.sip.SipDesk.close()
+    // A moment for the answers to the last BYE and the last REGISTER.
+    for _ in 0..40u64 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        freemix.sip.SipDesk.step()
+    }
+    let last = freemix.sip.SipDesk.status(seen)
+    for row in last.events { print_line("{\"ms\":${row.at_ms - began},${show_event(row.event)}}") }
+    print_line("{\"registration\":\"${std.text.show(last.registration)}\",\"refused\":${last.refused},\"malformed\":${last.malformed}}")
+}
+
+priv fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let .Some(at) = o.listen else { return 2 }
+    let media = if o.media_port == 0 { at.port() + 2 } else { o.media_port.to_u16() }
+    let sockets = freemix.sip.SipSockets.open(at, o.tcp, media, o.calls) catch { e => {
+        std.sys.Stdio.eprintln("probe: ${std.text.show(e)}")
+        return 1
+    } }
+    let seed = std.sys.Random.bytes(32) catch { _ => return 1 }
+    let config = freemix.sip.SipConfig { user: o.user.clone(), at, allow: if o.allow.is_empty() { freemix.sip.sip_loopback() } else { o.allow.clone() }, codecs: [.Pcmu, .Pcma], max_calls: o.calls, media_port: media }
+    if o.codec is .Some(c) { config.codecs = [c] }
+    if o.registrar is .Some(there) {
+        let secret = std.sys.Env.var_non_empty("FM_SIP_PASSWORD") ?? ""
+        config.registrar = .Some(freemix.sip.SipRegistrar { domain: o.domain.clone(), flow: freemix.sip.SipFlow { tcp: o.registrar_tcp, at: there }, user: o.user.clone(), login: o.login.clone(),
+            secret: freemix.sip.SipSecret.new(secret), expires_s: o.expires_s })
+    }
+    let setup = freemix.sip.SipSetup { agent: move config, silence_ms: o.silence_ms }
+    print_line("{\"listening\":\"${at}\",\"media\":${media}}")
+    provide { freemix.sip.SipPeer.System } { provide { freemix.sip.SipWire.Live(sockets) } { provide { freemix.sip.SipDesk.Live(move setup, seed) } { talk(o) } } }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some(options) = read_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { std.os.Libc } { run(options) }
+}

@@ -13,6 +13,8 @@ pub const LOBBY_PIN_DIGITS: u64 = 6
 
 pub const MAX_LOBBY_INVITES: u64 = 16
 pub const MAX_LOBBY_WAITING: u64 = 8
+/// Of those, how many may have come without an invitation.
+pub const MAX_LOBBY_WALK_INS: u64 = 4
 pub const MIN_LOBBY_INVITE_MS: u64 = 60_000
 pub const MAX_LOBBY_INVITE_MS: u64 = 86_400_000
 /// Wrong PINs before an invitation is locked for good.

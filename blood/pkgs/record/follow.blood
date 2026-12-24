@@ -17,6 +17,43 @@ pub struct MovieFollower {
     pub fragments: u64 = 0
     /// Sample entry of the picture track, such as `avc1` or `hvc1`.
     pub codec: str = ""
+    /// How long after the movie's start its first picture comes, in milliseconds. Sound may begin before it.
+    pub lead_ms: u64 = 0
+}
+
+/// When a track begins in the movie, by the empty edit in front of it.
+priv fn follow_track_start(moov: [u8], trak: BoxHeader, clock: u64) -> u64 fails { RecError } {
+    for edts in scan_children(moov, trak.offset + trak.header_size, trak.offset + trak.size)? {
+        if edts.kind != "edts" { continue }
+        for elst in scan_children(moov, edts.offset + edts.header_size, edts.offset + edts.size)? {
+            let at = elst.offset + elst.header_size
+            if elst.kind != "elst" || at + 8 > elst.offset + elst.size { continue }
+            let wide = moov[at] == 1
+            if std.bytes.load_u32_be(moov, at + 4) == 0 || at + 8 + (if wide { 20 } else { 12 }) > elst.offset + elst.size { continue }
+            let (length, empty) = if wide { (std.bytes.load_u64_be(moov, at + 8), std.bytes.load_u64_be(moov, at + 16) == std.u64.MAX) }
+                else { (std.bytes.load_u32_be(moov, at + 8).to_u64(), std.bytes.load_u32_be(moov, at + 12) == 0xffff_ffff) }
+            if empty && length <= clock * 3600 { return length * 1000 / clock }
+        }
+    }
+    0
+}
+
+priv fn follow_lead(moov: [u8], header: BoxHeader, tracks: Vec<Fmp4TrackInfo>) -> u64 fails { RecError } {
+    let clock = 0u64
+    let first: Option<u64> = .None
+    let picture = 0u64
+    let n = 0u64
+    for child in scan_children(moov, header.offset + header.header_size, header.offset + header.size)? {
+        let at = child.offset + child.header_size
+        if child.kind == "mvhd" && child.size >= 32 { clock = std.bytes.load_u32_be(moov, at + (if moov[at] == 1 { 20 } else { 12 })).to_u64() }
+        if child.kind != "trak" { continue }
+        if clock == 0 || n >= tracks.len() { return 0 }
+        let start = follow_track_start(moov, child, clock)?
+        if tracks[n].handler == "vide" { picture = start }
+        first = .Some(std.num.min<u64>(first ?? start, start))
+        n += 1
+    }
+    picture - std.num.min<u64>(picture, first ?? 0)
 }
 
 priv fn follow_read(fd: std.os.Fd, at: u64, len: u64, mut out: std.bytes.Bytes) -> bool
@@ -67,6 +104,7 @@ priv fn follow_open(mut f: MovieFollower, fd: std.os.Fd) -> bool needs { std.sys
             if kind == "moov" {
                 f.tracks = parse_moov_tracks(raw.view_of(), header)?
                 f.codec = follow_codec(raw.view_of())
+                f.lead_ms = follow_lead(raw.view_of(), header, f.tracks)?
             } else {
                 let count = 0u64
                 for run in parse_moof(raw.view_of(), header)?.tracks {

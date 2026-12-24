@@ -1,0 +1,62 @@
+namespace freemix.install
+
+// Where FreeMix finds its own programs and data. One rule for every executable:
+//
+//   1. what the operator named with an option for exactly this;
+//   2. the folder of the running executable, wherever the installation lies;
+//   3. an environment variable with an absolute path.
+//
+// Never the current directory, and never PATH: either could hold a program of
+// the same name that is not part of this installation. Programs that are not
+// FreeMix's own, such as ffmpeg, still come from PATH.
+//
+//   PREFIX/bin/freemixd             the programs, side by side
+//   PREFIX/share/freemix/locale     data on Linux
+//   APP/Contents/MacOS/freemixd     the same on macOS
+//   APP/Contents/Resources/locale
+
+/// The folder of the running executable, with every link followed.
+pub fn own_dir() -> Option<str> needs { std.sys.Process } {
+    let path = std.sys.Process.self_path() catch { _ => return .None }
+    dir_of(path)
+}
+
+/// The folder part of an absolute path. A program that was replaced while it
+/// runs, as an upgrade does, is told by Linux as `PATH (deleted)`: same folder.
+pub fn dir_of(path: str) -> Option<str> {
+    if !path.starts_with("/") { return .None }
+    let slash = std.text.rfind(path, "/") ?? 0
+    if slash == 0 { return .Some("/") }
+    .Some(path[0..slash].clone())
+}
+
+/// Whether a bare name is one of FreeMix's own programs.
+pub fn is_own(name: str) -> bool {
+    if name.contains("/") { return false }
+    name == "freemixd" || (name.starts_with("freemix-") && name.len() > 8)
+}
+
+pub fn beside(dir: str, name: str) -> str { if dir == "/" { "/${name}" } else { "${dir}/${name}" } }
+
+/// What to start for `program`: FreeMix's own programs lie beside `own`. Any
+/// other name, and every path, stays as it is.
+pub fn program_path(own: Option<str>, program: str) -> str {
+    if own is .Some(dir) && is_own(program) { return beside(dir, program) }
+    program.clone()
+}
+
+/// Where data of this name can lie, best first. The last is a build folder.
+pub fn data_places(own: str, name: str) -> Vec<str> {
+    let above = dir_of(own) ?? "/"
+    [beside(above, "share/freemix/${name}"), beside(above, "Resources/${name}"), beside(own, name)].to_vec()
+}
+
+/// The folder or file `name` of the installation's data, by the rule above.
+pub fn data_place(name: str, option: Option<str>, variable: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if option.is_some() { return option.clone() }
+    if own_dir() is .Some(own) {
+        for place in data_places(own, name) { if std.sys.Fs.exists(place) ?? false { return .Some(place.clone()) } }
+    }
+    if variable is .Some(path) && path.starts_with("/") { return .Some(path.clone()) }
+    .None
+}

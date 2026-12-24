@@ -1,0 +1,25 @@
+namespace freemix.live_source
+
+// Flash video through the ordinary file input, with the judge of `containers_tests`.
+
+test "flv input: Sorenson and screen video play, seek, trim, loop and restart on the exact frame" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        judge_all([
+            // Sorenson is what Flash 6 wrote, screen video is lossless; FLV counts in whole milliseconds.
+            golden("sorenson.flv", "flv pcm_s16le flv", "-c:v flv -q:v 2 -g 12 -c:a pcm_s16le -ar 44100", CODED)
+            golden("sorenson-mp3.flv", "flv libmp3lame flv", "-c:v flv -q:v 2 -g 12 -c:a libmp3lame -ar 44100 -b:a 192k", CODED + 1105)
+            golden("screen.flv", "flashsv pcm_s16le flv", "-c:v flashsv -g 12 -c:a pcm_s16le -ar 44100", CODED)
+        ])?
+    } } }
+}
+
+test "flv input: H.264 plays, seeks, trims, loops and restarts on the exact frame" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        judge_all([
+            golden("plain.flv", "libx264 aac flv", "-c:v libx264 -g 50 -bf 0 -c:a aac -b:a 192k", CODED)
+            // Pictures out of order put the sound before the first of them.
+            golden("aac.flv", "libx264 aac flv", "-c:v libx264 -g 50 -bf 2 -c:a aac -b:a 192k", CODED)
+            golden("mp3.flv", "libx264 libmp3lame flv", "-c:v libx264 -g 50 -bf 2 -c:a libmp3lame -ar 44100 -b:a 192k", CODED + 1105)
+        ])?
+    } } }
+}

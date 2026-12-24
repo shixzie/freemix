@@ -36,7 +36,7 @@ test "native: capture and network grants cover only matching rows and all must p
 }
 
 test "native: bundle-only stills and title fields use real asset pixels and verify their hash" {
-    provide { std.sys.MemFs } {
+    provide { Vetting.Off, std.sys.MemFs } {
         let root = "title.freemix"
         let id = freemix.types.InputId { value: 1 }
         let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [123, 45, 67, 255] })?

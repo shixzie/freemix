@@ -44,12 +44,18 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Two different ports that were free a moment ago.
+# Two different ports that were free a moment ago. They lie below the range from
+# which the kernel takes the ports of outgoing connections, so none of those can
+# take one before the daemon does.
 pick_ports() {
     set -- $(python3 -c '
-import socket
-held = [socket.socket() for _ in range(2)]
-for s in held: s.bind(("127.0.0.1", 0))
+import random, socket
+held = []
+while len(held) < 2:
+    s = socket.socket()
+    try: s.bind(("127.0.0.1", random.randrange(20000, 30000)))
+    except OSError: continue
+    held.append(s)
 print(*[s.getsockname()[1] for s in held])')
     HTTP_PORT=$1
     CONTROL_PORT=$2

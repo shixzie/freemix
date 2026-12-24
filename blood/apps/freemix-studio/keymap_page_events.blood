@@ -1,0 +1,121 @@
+namespace freemix_studio_main
+
+// AppKit's keys, buttons and wheel as strokes of a keymap, without AppKit.
+// `keymap_page_kit.blood` reads the facts.
+
+priv const WHEEL_POINTS: f64 = 30.0
+
+/// Punctuation by its place on the keyboard, as in every layout's own legend.
+priv fn keys_code_mark(code: u16) -> str {
+    match code {
+        27 => "Minus", 24 => "Equals", 43 => "Comma", 47 => "Period", 44 => "Slash", 41 => "Semicolon", 39 => "Quote", 33 => "BracketLeft",
+        30 => "BracketRight", 42 => "Backslash", 50 => "Backquote", _ => "",
+    }
+}
+
+/// The stroke of a key-down. None for a key without a name, such as a dead key.
+priv fn keys_from_key(k: KeyFacts) -> Option<freemix.automation.KeymapPress> {
+    let name = key_code_name(k.code)
+    if name.is_empty() {
+        let b: u8 = if k.plain.is_empty() { 0 } else { k.plain.byte(0) }
+        let letter = k.plain.len() == 1 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z'))
+        name = if letter { key_spelling(k.plain) } else if b >= 128 { key_code_letter(k.code) } else { keys_code_mark(k.code) }
+    }
+    let .Some(key) = freemix.automation.keymap_key(name) else { return .None }
+    .Some(freemix.automation.KeymapPress { stroke: freemix.automation.KeyStroke { key, modifiers: keys_modifiers(k.flags) }, repeated: k.repeated })
+}
+
+/// `button` counts from 0, as AppKit does.
+priv fn keys_from_button(button: i64, flags: u64) -> Option<freemix.automation.KeymapPress> {
+    let key: str = match button { 0 => "MouseLeft", 1 => "MouseRight", 2 => "MouseMiddle", 3 => "MouseBack", 4 => "MouseForward", _ => return .None }
+    .Some(freemix.automation.KeymapPress { stroke: freemix.automation.KeyStroke { key, modifiers: keys_modifiers(flags) } })
+}
+
+/// What is left of a turn that made no whole notch.
+@derive(Copy, Eq, Show)
+priv struct WheelRest { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// The notches of one scroll event. A trackpad reports points, a wheel lines.
+/// Shift turns a wheel sideways on a Mac; it is taken back, so that Shift can
+/// be a modifier here as well.
+priv fn keys_from_wheel(mut rest: WheelRest, dx: f64, dy: f64, precise: bool, flags: u64) -> Vec<freemix.automation.KeymapPress> {
+    let out: Vec<freemix.automation.KeymapPress> = []
+    let x = dx
+    let y = dy
+    if (flags & 0x20000) != 0 && y == 0.0 && !precise {
+        y = x
+        x = 0.0
+    }
+    let size = if precise { WHEEL_POINTS } else { 1.0 }
+    // A turn the other way starts anew.
+    if rest.y * y < 0.0 { rest.y = 0.0 }
+    if rest.x * x < 0.0 { rest.x = 0.0 }
+    rest.y += y
+    rest.x += x
+    for _ in 0..4 {
+        let key: str = if rest.y >= size { "WheelUp" } else if rest.y <= -size { "WheelDown" } else if rest.x >= size { "WheelLeft" } else if rest.x <= -size { "WheelRight" } else { break }
+        match key { "WheelUp" => rest.y -= size, "WheelDown" => rest.y += size, "WheelLeft" => rest.x -= size, _ => rest.x += size }
+        out.push(freemix.automation.KeymapPress { stroke: freemix.automation.KeyStroke { key, modifiers: keys_modifiers(flags) } })
+    }
+    // Faster than four notches in one event says no more than four.
+    if out.len() == 4 { rest = WheelRest {} }
+    out
+}
+
+priv fn keys_focus(f: KeyFocus) -> freemix.automation.KeymapFocus { match f { .Free => .Free, .Control => .Control, .Text => .Typing } }
+
+/// The input drawn at a point of the picture, as `cell_point` places them.
+priv fn tile_input(d: freemix.protocol.WireMultiviewDefinition, x: u16, y: u16) -> Option<u64> {
+    if d.confidence_display == .Inline && d.confidence is .SingleInput(only) { return .Some(only.value) }
+    let w = freemix.studio_admin.PICTURE_W.to_u64()
+    let h = freemix.studio_admin.PICTURE_H.to_u64()
+    if d.columns == 0 || d.rows == 0 || x.to_u64() >= w || y.to_u64() >= h { return .None }
+    let cell = y.to_u64() * d.rows.to_u64() / h * d.columns.to_u64() + x.to_u64() * d.columns.to_u64() / w
+    if cell >= d.sources.len() { return .None }
+    if d.sources[cell] is .Input(id) { .Some(id.value) } else { .None }
+}
+
+/// Every menu key of the Outputs window.
+priv fn keys_studio_menus() -> Vec<MenuRow> {
+    let rows = guide_menus()
+    for i in 0..WINDOW_PAGES.len() {
+        let (key, flags) = page_key(i)
+        rows.push(menu_row(page_titles()[i], TAG_PAGE + i.to_i64(), key, flags))
+    }
+    rows
+}
+
+/// The scope of a page for the keys of this console.
+priv fn keys_scope(page: WindowPage) -> Option<str> { if page == .Shortcuts || page == .ConsoleKeys { .Some("keymap") } else { native_scope(page) } }
+
+// ---------------------------------------------------------- system-wide keys
+
+/// One system-wide key as the system takes it.
+@derive(Eq, Show)
+priv struct KeysSystemKey { code: u32, modifiers: u32, stroke: freemix.automation.KeyStroke }
+
+/// The place of a key on the keyboard. None for a button or the wheel.
+priv fn keys_code(key: str) -> Option<u32> {
+    for code in 0..128u16 {
+        if key_code_name(code) == key || key_code_letter(code) == key || keys_code_mark(code) == key { return .Some(code.to_u32()) }
+    }
+    .None
+}
+
+/// The keys to ask the system for, each once.
+priv fn keys_system_wanted(map: freemix.automation.Keymap, on: freemix.automation.KeymapPlatform) -> Vec<KeysSystemKey> {
+    let out: Vec<KeysSystemKey> = []
+    for b in map.bindings {
+        if !b.enabled || b.scope != .System || b.chord.strokes.len() != 1 { continue }
+        let stroke = freemix.automation.keymap_on(b.chord.strokes[0], on)
+        let .Some(code) = keys_code(stroke.key) else { continue }
+        let mods: u32 = 0
+        if stroke.modifiers.has(freemix.automation.MOD_META) { mods |= 0x100 }
+        if stroke.modifiers.has(freemix.automation.MOD_SHIFT) { mods |= 0x200 }
+        if stroke.modifiers.has(freemix.automation.MOD_ALT) { mods |= 0x800 }
+        if stroke.modifiers.has(freemix.automation.MOD_CONTROL) { mods |= 0x1000 }
+        let row = KeysSystemKey { code, modifiers: mods, stroke }
+        if !out.any({ old => old == row }) { out.push(row) }
+    }
+    out
+}

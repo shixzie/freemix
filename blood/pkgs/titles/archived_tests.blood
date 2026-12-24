@@ -212,6 +212,7 @@ test "archived import: FLV outlines are read and cut files are noted" {
     let r = inspect_archived(out)?
     assert r.format == .Flv && r.width == 640 && r.height == 360 && r.duration_ms == 100 && !r.blocked()
     assert r.contents.contains(ArchivedCount { what: "H.264 video records", count: 1 }) && r.contents.contains(ArchivedCount { what: "AAC audio records", count: 1 })
+    assert r.advice.contains("as a video input") && r.advice.contains("MP4")
     assert has_finding(inspect_archived(out[0..out.len() - 1])?, .Omitted, "middle of a record")
     // Cutting anywhere is either refused or noted, and never traps.
     for i in 0..out.len() { let _ = arch_code(out[0..i]) }
@@ -221,6 +222,7 @@ test "archived import: FLV outlines are read and cut files are noted" {
     flv_tag(mut out, 0x29, 0, [0u8])
     let active = inspect_archived(out)?
     for word in ["player code", "commands", "encrypted"] { assert has_finding(active, .Blocked, word) }
+    assert !active.advice.contains("video input")
     out[out.len() - 1] = 0
     assert arch_code(out) == 1
 }
@@ -232,4 +234,14 @@ test "archived import: findings are bounded and names are cleaned" {
     assert r.findings.len() == MAX_ARCHIVED_FINDINGS && r.more_findings == 3
     let t = xaml_canvas("<TextBlock Name=\"A&#10;B\" Text=\"x\"/><TextBlock Name=\"AB\" Text=\"y\"/>")?
     assert t.template.elements[0].name == "AB" && t.template.elements[1].name == "AB 2"
+}
+
+test "flv input: the report offers old Flash video as a video input" {
+    for (codec, name) in [(2u8, "Sorenson"), (4u8, "VP6"), (5u8, "VP6")] {
+        let out: Vec<u8> = [70u8, 76, 86, 1, 1, 0, 0, 0, 9, 0, 0, 0, 0]
+        flv_tag(mut out, 9, 0, [0x10 | codec, 1])
+        let r = inspect_archived(out)?
+        assert !r.importable && !r.blocked() && r.contents.any { c => c.what.contains(name) }
+        assert r.advice.ends_with("as a video input.")
+    }
 }

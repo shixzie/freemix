@@ -66,9 +66,9 @@ test "reel timing is exact at 29.97 with dissolve slow motion and fades" {
     assert reel.clips[0].frame_count == 30
     assert reel.clips[1].frame_count == 60 && reel.clips[1].output_start == 26
     assert reel.total_frames == 86
-    // floor(29 * 1001e9 / 30000) and half of floor for the slow clip.
-    assert CompiledClip.source_time(reel.clips[0], 29, reel.frame_rate) == 967_633_333
-    assert CompiledClip.source_time(reel.clips[1], 1, reel.frame_rate) == 2_016_683_333
+    // floor(29 * 1001e9 / 30000) and half of floor for the slow clip, both just inside the frame.
+    assert CompiledClip.source_time(reel.clips[0], 29, reel.frame_rate) == 967_633_337
+    assert CompiledClip.source_time(reel.clips[1], 1, reel.frame_rate) == 2_016_683_337
     let mix = CompiledReel.layers_at(reel, 27)?
     assert mix.len() == 2
     assert mix[0].camera_id.value == 1 && mix[0].local_frame == 27
@@ -96,7 +96,7 @@ test "reverse clips and wide division stay exact" {
     let compiled = ReelTimeline.compile(reel, state.events)?
     let frame = CompiledReel.resolve_frame(compiled, 0, pr_timeline()?, state.catalog)?
     assert frame.layers[0].observation.source_frame == 9
-    assert frame.layers[0].offset_nanos == 99_999_999
+    assert frame.layers[0].offset_nanos == 99_999_995
     let q = wide128_div_floor_u64(Wide128 { hi: 5, lo: 7 }, wide128_from_u64(10))
     assert q == Option.Some(9_223_372_036_854_775_808)
     assert wide128_div_floor_u64(Wide128 { hi: 5, lo: 0 }, Wide128 { hi: 2, lo: 0 }) == Option.Some(2)
@@ -117,8 +117,32 @@ test "reel duration property covers the source and never overshoots a frame" (se
         }
         assert frames > 0
         assert CompiledClip.source_time(clip, frames, rate).to_u64() >= duration
-        assert CompiledClip.source_time(clip, frames - 1, rate).to_u64() < duration
+        assert CompiledClip.source_time(clip, frames - 1, rate).to_u64() < duration.saturating_add(FRAME_ROUNDING_NS)
     }
+}
+
+/// Start of frame n at 30 fps, rounded down as marks, trims and recordings have it.
+priv fn pr_at(n: u64) -> i64 { (n * 1_000_000_000 / 30).to_i64() }
+
+test "reel timing: a clip shows every recorded frame once, wherever it starts and whatever is trimmed" {
+    let rate = ReelFrameRate.new(30, 1)?
+    for first in 0u64..7 { for count in [1u64, 2, 49, 50, 51] { for trim in 0u64..3 {
+        let source = TimelineRange { start_ns: pr_at(first) + pr_at(trim), end_ns: pr_at(first + trim + count + trim) - pr_at(trim) }
+        let clip = CompiledClip {
+            id: ev_highlight_id(1), event_id: ev_event_id(1), angle: ev_cam(1), source, speed: REEL_SPEED_REAL_TIME, reverse: false
+            output_start: 0, frame_count: count, transition_in_frames: 0, program_audio: false,
+        }
+        assert reel_output_frames((source.end_ns - source.start_ns).to_u64(), rate, clip.speed) == .Some(count)
+        for k in 0..count {
+            let n = first + trim + k
+            let shown = CompiledClip.source_time(clip, k, rate)
+            assert shown >= pr_at(n) && shown < pr_at(n + 1)
+            clip.reverse = true
+            let back = CompiledClip.source_time(clip, count - 1 - k, rate)
+            clip.reverse = false
+            assert back >= pr_at(n) && back < pr_at(n + 1)
+        }
+    } } }
 }
 
 test "event search edits lists and retiming keep protection consistent" {
@@ -333,7 +357,7 @@ test "replay state survives restart and refuses damage" {
         let refused = try { save_replay_state(path, dangling)?; false } catch { ReplayError.UnknownProtection(_) => true, _ => false }
         assert refused
 
-        std.sys.Fs.write_atomic("/show/future.json", b"{\"version\":2}")?
+        std.sys.Fs.write_atomic("/show/future.json", b"{\"version\":3}")?
         let future = try { let _ = load_replay_state("/show/future.json")?; false } catch { ReplayError.UnsupportedDocumentVersion { .. } => true, _ => false }
         assert future
         let text = std.sys.Fs.read_text(path)?

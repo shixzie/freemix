@@ -38,6 +38,7 @@ impl std.Json for ClientMessage {
             .DrawOrderRequest(m) => server_json("DrawOrderRequest", m, mut out, mut at),
             .StatisticsRequest(m) => server_json("StatisticsRequest", m, mut out, mut at),
             .SurfaceDeskRequest(m) => server_json("SurfaceDeskRequest", m, mut out, mut at),
+            .AdmissionRequest(m) => server_json("AdmissionRequest", m, mut out, mut at),
             .RelayDeskRequest(m) => server_json("RelayDeskRequest", m, mut out, mut at),
             .GuestLobby(m) => server_json("GuestLobby", m, mut out, mut at),
             .Talkback(m) => server_json("Talkback", m, mut out, mut at),
@@ -62,6 +63,7 @@ impl std.Json for ClientMessage {
             .PtzPresetsRequest(m) => server_json("PtzPresetsRequest", m, mut out, mut at),
             .PtzDeskRequest(m) => server_json("PtzDeskRequest", m, mut out, mut at),
             .PtzControlRequest(m) => server_json("PtzControlRequest", m, mut out, mut at),
+            .SnapshotRequest(m) => server_json("SnapshotRequest", m, mut out, mut at),
         }
     }
 
@@ -110,6 +112,7 @@ impl std.Json for ClientMessage {
             "DrawOrderRequest" => .DrawOrderRequest(server_item<DrawOrderRequest>(bytes, mut at, inner)?),
             "StatisticsRequest" => .StatisticsRequest(server_item<StatisticsRequest>(bytes, mut at, inner)?),
             "SurfaceDeskRequest" => .SurfaceDeskRequest(server_item<SurfaceDeskRequest>(bytes, mut at, inner)?),
+            "AdmissionRequest" => .AdmissionRequest(server_item<AdmissionRequest>(bytes, mut at, inner)?),
             "RelayDeskRequest" => .RelayDeskRequest(server_item<RelayDeskRequest>(bytes, mut at, inner)?),
             "GuestLobby" => .GuestLobby(server_item<GuestLobbyRequest>(bytes, mut at, inner)?),
             "Talkback" => .Talkback(server_item<TalkbackRequest>(bytes, mut at, inner)?),
@@ -134,6 +137,7 @@ impl std.Json for ClientMessage {
             "PtzPresetsRequest" => .PtzPresetsRequest(server_item<PtzPresetsRequest>(bytes, mut at, inner)?),
             "PtzDeskRequest" => .PtzDeskRequest(server_item<PtzDeskRequest>(bytes, mut at, inner)?),
             "PtzControlRequest" => .PtzControlRequest(server_item<PtzControlRequest>(bytes, mut at, inner)?),
+            "SnapshotRequest" => .SnapshotRequest(server_item<SnapshotRequest>(bytes, mut at, inner)?),
             _ => fail std.json.Bad { at, field: .None, expected: "client message tag", found: .Str },
         }
         server_delimiter(bytes, mut at, '}')?

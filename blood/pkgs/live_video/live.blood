@@ -164,10 +164,9 @@ pub fn render(
     provide { Raster.Cpu, Bands.Inline } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }
 
-// Check the canvas and show time, then reset the per-render cache limits.
-priv fn begin(
-    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, width: u64, height: u64,
-) -> Canvas fails { VideoError } {
+// Check the canvas and show time. A wall asks for this alone: `begin` at its
+// size would drop the titles that its cells keep at theirs.
+priv fn canvas_now(show: freemix.engine.ShowState, project: freemix.model.Project, width: u64, height: u64) -> Canvas fails { VideoError } {
     let design = project.settings.video.dims
     if !valid_size(width, height) || design.width == 0 || design.height == 0 ||
         design.width > 16384 || design.height > 16384 {
@@ -179,7 +178,14 @@ priv fn begin(
         frame == 0xffff_ffff_ffff_ffffu64 || frame + 1 > (9_223_372_035u64 * rate.num) / rate.den {
         fail VideoError.InvalidTime
     }
-    let c = Canvas { width, height, design, rate, frame, tick: frame }
+    Canvas { width, height, design, rate, frame, tick: frame }
+}
+
+// `canvas_now`, then reset the per-render cache limits.
+priv fn begin(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, width: u64, height: u64,
+) -> Canvas fails { VideoError } {
+    let c = canvas_now(show, project, width, height)?
     cache.diagnostics.clear()
     cache.shape_warnings.clear()
     // Bound recursive scene expansion, including acyclic graphs with shared
@@ -242,7 +248,7 @@ priv fn stamp(c: Canvas, mut out: freemix.types.RawVideo) {
 
 priv fn program_graded(
     mut cache: Cache, show: freemix.engine.ShowState, move out: freemix.types.RawVideo,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     let .Some(g) = show.grading.program else { return move out }
     graded(mut cache, show.grading, GRADE_PROGRAM, 0, resolve_grade(show.grading, g)?, move out)?
 }
@@ -257,16 +263,17 @@ priv const GRADE_LAYER: u8 = 2
 /// the frame untouched and compiles nothing.
 priv fn graded(
     mut cache: Cache, grading: freemix.model.ProjectGrading, scope: u8, owner: u64, grade: freemix.color.Grade, move f: freemix.types.RawVideo,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     let spec = freemix.render.GradeSpec.new(grade, 0)
     if spec.is_identity() { return move f }
     if spec.grade.depth.is_some() {
-        cache.luts.grade_rgba8(grading, spec.grade, mut f.data)?
+        cache.luts.grade_rgba8(grading, spec.grade, mut f)?
         return move f
     }
     let key = freemix.render.grade_cache_key(scope, owner, spec)
     let compiled = cache.grades.get_or_compile(key, spec) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
-    compiled.apply_rgba8_in_place(mut f.data)
+    let line = f.format.dims.width * 4
+    if !compiled.is_identity() { let _ = Bands.codes(mut f.data, line, .Grade { by: compiled }) }
     move f
 }
 
@@ -455,7 +462,7 @@ priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleSc
 }
 
 priv fn grade_source(mut cache: Cache, show: freemix.engine.ShowState, id: freemix.types.InputId,
-    move raw: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
+    move raw: freemix.types.RawVideo) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     for item in show.grading.inputs {
         if item.input == id {
             return graded(mut cache, show.grading, GRADE_INPUT, id.value, resolve_grade(show.grading, item.source)?, move raw)?

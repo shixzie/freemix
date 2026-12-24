@@ -20,12 +20,25 @@ TYPED = ("Typed by hand", "9")
 TWIN, RESTARTED, OPERATOR = 100, 200, 300
 
 
-def free_ports(n):
-    held = [socket.socket() for _ in range(n)]
-    for s in held: s.bind(("127.0.0.1", 0))
-    out = [s.getsockname()[1] for s in held]
-    for s in held: s.close()
-    return out
+def free_ports(count):
+    """Below the range outgoing connections use: the daemon may bind only after it has drawn its decks."""
+    held = []
+    while len(held) < count:
+        one = socket.socket()
+        try: one.bind(("127.0.0.1", 20000 + secrets.randbelow(12000))); held.append(one)
+        except OSError: one.close()
+    ports = [one.getsockname()[1] for one in held]
+    for one in held: one.close()
+    return ports
+
+
+def new_show(path):
+    """A project of 1280x720 at 25 frames, which software can draw and encode in time."""
+    subprocess.run([BIN + "/freemix-cli", "new", path], check=True, stdout=subprocess.DEVNULL)
+    with open(path + "/project.json") as f: whole = json.load(f)
+    rate = {"num": 25, "den": 1}; saved = whole["project"]["settings"]
+    saved["frame_rate"] = rate; saved["video"].update(dims={"width": 1280, "height": 720}, rate=rate)
+    with open(path + "/project.json", "w") as f: json.dump(whole, f)
 
 
 class Daemon:
@@ -44,7 +57,9 @@ class Daemon:
             env.update({"FREEMIXD_FEED_" + k: v for k, v in p.SECRETS.items()})
         os.makedirs(env["HOME"], exist_ok=True)
         env.update(extra)
-        self.child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=env)
+        self.child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=env,
+            # Four cores. With 16 or more, x264 holds back so many pictures that a recorder can fall behind.
+            preexec_fn=lambda: os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[-4:]))
         p.daemons.append(self)
         end = time.monotonic() + wait
         while True:
@@ -166,10 +181,10 @@ def judge(p, record, holds, pairs, what):
         box = ink(shots[typed])
         if box is None: p.fail("title %d is not on Program" % typed)
         mean, loud = differ(shots[fed], shots[typed], box); worst = max(worst, (mean, loud))
-        if mean > 1.5 or loud > 0.004: p.fail("title %d is not its twin %d: mean %.2f, %.2f%% loud, in %r" % (fed, typed, mean, 100 * loud, box))
+        if mean > 0.4 or loud > 0.002: p.fail("title %d is not its twin %d: mean %.2f, %.2f%% loud, in %r" % (fed, typed, mean, 100 * loud, box))
         for _, other in pairs:
             if other != typed: nearest = min(nearest, differ(shots[fed], shots[other], box)[0])
-    if len(pairs) > 1 and nearest < 2 * max(worst[0], 0.5): p.fail("the judge cannot tell titles apart (%.2f against %.2f)" % (nearest, worst[0]))
+    if len(pairs) > 1 and nearest < 2 * max(worst[0], 0.2): p.fail("the judge cannot tell titles apart (%.2f against %.2f)" % (nearest, worst[0]))
     p.passed("%s: %d titles filled by feeds match the ones typed by hand, on Program in FFmpeg's recording (mean difference at most %.2f of 255 with %.2f%% of pixels off by over 40; any other title differs by at least %.2f)" % (what, len(pairs), worst[0], 100 * worst[1], nearest))
 
 
@@ -191,6 +206,7 @@ def run(p):
 def show(p):
     bundle = p.RUN + "/show.freemix"
     Daemon.count = 0
+    new_show(bundle)
     d = Daemon(p, bundle)
     typed = {}
     for number, _, _, first, later in MAPPED:

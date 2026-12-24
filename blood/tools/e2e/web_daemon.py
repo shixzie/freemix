@@ -5,16 +5,17 @@ control link (freemix-web-probe --admin; Studio itself runs only on macOS), free
 A stall is a stopped process, a crash is SIGKILL.
 """
 import http.client, json, os, re, secrets, signal, ssl, subprocess, threading, time
-from web_cdp import BIN, WORK, Failed, free_port
+from web_cdp import BIN, MORE, WORK, Failed, free_port
 
 NAME = "mixer.local"        # what the certificate and the browser call this machine
 
 
 class Daemon:
     kind, title, inputs = "daemon", 5, 5
+    more_env = {}
 
-    def __init__(self, name="daemon", tls=False):
-        self.name, self.tls = name, tls
+    def __init__(self, name="daemon", tls=False, media=("--sim",)):
+        self.name, self.tls, self.media = name, tls, list(media)
         self.port, self.control = free_port(), free_port()
         self.state = os.path.join(WORK, name + ".state")
         self.bundle = os.path.join(WORK, name + ".freemix")
@@ -31,12 +32,13 @@ class Daemon:
 
     def start(self):
         self.log = open(os.path.join(WORK, self.name + ".err"), "ab")
-        args = [os.path.join(BIN, "freemixd"), "serve", self.bundle, "--sim", "--web-listen", "127.0.0.1:%d" % self.port,
+        args = [os.path.join(BIN, "freemixd"), "serve", self.bundle, *self.media, "--web-listen", "127.0.0.1:%d" % self.port,
                 "--control-listen", "127.0.0.1:%d" % self.control, "--web-state-dir", self.state]
+        args += MORE
         if self.tls:
             args += ["--web-tls", "--web-host", NAME, "--web-host", "127.0.0.1"]
         self.child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, env=self.env(
-            FREEMIX_OPERATOR_TOKEN=self.keys["operator"], FREEMIX_VIEWER_TOKEN=self.keys["viewer"], FREEMIX_ADMIN_TOKEN=self.keys["admin"]))
+            FREEMIX_OPERATOR_TOKEN=self.keys["operator"], FREEMIX_VIEWER_TOKEN=self.keys["viewer"], FREEMIX_ADMIN_TOKEN=self.keys["admin"], **self.more_env))
         end = time.monotonic() + 60
         while True:
             try:
@@ -132,6 +134,9 @@ class Daemon:
         good, more = True, {}
         if words[0] in ("cut", "preview"):
             number = int(words[1])
+            if words[0] == "cut" and self.status()["realized_program"] == number:
+                # Another cut would swap it out again.
+                return {"ok": True, "at_us": time.time_ns() // 1000}
             if words[0] == "cut":
                 self.switch("preview", {"input": number})
             at, _ = self.switch("cut") if words[0] == "cut" else self.switch("preview", {"input": number})

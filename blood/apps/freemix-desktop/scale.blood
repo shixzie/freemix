@@ -1,0 +1,106 @@
+namespace freemix_desktop
+
+// Desktop pictures are opaque and full of pixels, so they are scaled in whole
+// numbers, first along the rows and then down the columns. Placement and
+// borders are those of `freemix.video.fit_rgba8`, which also handles alpha
+// but is far too slow for video.
+//
+// A pixel travels as one number, `r | g << 21 | b << 42`: a weight of 12 bits
+// then multiplies all three colours at once, and their sums cannot meet.
+
+priv const WEIGHT: u64 = 4096
+priv const HALVES: u64 = 2048 + 2048 * 0x20_0000 + 2048 * 0x400_0000_0000
+priv const COLOURS: u64 = 255 + 255 * 0x20_0000 + 255 * 0x400_0000_0000
+
+/// Which source pixels make one target pixel, and how much of each. All
+/// weights of a pixel add up to `WEIGHT`.
+priv struct Axis {
+    taps: u64
+    starts: Vec<u64> = []
+    weights: Vec<u64> = []
+}
+
+/// Between two pixels when enlarging, the average of the covered ones when reducing.
+priv fn scale_axis(source: u64, target: u64) -> Axis {
+    let a = Axis { taps: if source <= target { 2 } else { (source + target - 1) / target + 1 } }
+    for i in 0..target {
+        if source <= target {
+            let at = std.num.min<u64>(((2 * i + 1) * source).saturating_sub(target), (source - 1) * 2 * target)
+            let part = at % (2 * target) * WEIGHT / (2 * target)
+            a.starts.push(at / (2 * target))
+            a.weights.push(WEIGHT - part)
+            a.weights.push(part)
+        } else {
+            let first = i * source / target
+            let left = WEIGHT
+            a.starts.push(first)
+            for k in 0..a.taps {
+                let from = std.num.max<u64>(i * source, (first + k) * target)
+                let to = std.num.min<u64>((i + 1) * source, (first + k + 1) * target)
+                let next = std.num.min<u64>((i + 1) * source, (first + k + 2) * target)
+                let w = if to <= from { 0 } else if next <= to { left } else { (to - from) * WEIGHT / source }
+                left -= w
+                a.weights.push(w)
+            }
+        }
+    }
+    a
+}
+
+/// Opaque RGBA of `out_width` x `out_height` from a part of a picture whose red, green and blue
+/// are at `order`. The caller has checked that the part lies inside of `bytes`.
+priv fn scale_opaque(bytes: [u8], stride: u64, order: (u64, u64, u64), x: u64, y: u64, width: u64, height: u64,
+    out_width: u64, out_height: u64) -> Option<Vec<u8>> {
+    let view = freemix.video.output_scaling_viewport(.Fit, width, height, out_width, out_height)?
+    if view.x < 0 || view.y < 0 || view.x.to_u64() + view.width > out_width || view.y.to_u64() + view.height > out_height { return .None }
+    let across = scale_axis(width, view.width)
+    let down = scale_axis(height, view.height)
+    let (r, g, b) = order
+    let out: Vec<u8> = Vec.zeroed_u8(out_width * out_height * 4)
+    let rows: Vec<Vec<u64>> = []
+    let held: Vec<u64> = []
+    for _ in 0..down.taps {
+        rows.push(Vec.filled(view.width, 0u64))
+        held.push(height)
+    }
+    let line: Vec<u64> = Vec.filled(width + across.taps, 0u64)
+    let sums: Vec<u64> = Vec.filled(view.width, 0u64)
+    for oy in 0..view.height {
+        for i in 0..view.width { sums[i] = HALVES }
+        for k in 0..down.taps {
+            let weight = down.weights[oy * down.taps + k]
+            if weight == 0 { continue }
+            let row = down.starts[oy] + k
+            let slot = row % down.taps
+            if held[slot] != row {
+                held[slot] = row
+                let from = (y + row) * stride + x * 4
+                for i in 0..width {
+                    line[i] = bytes[from + r].to_u64() + bytes[from + g].to_u64() * 0x20_0000 + bytes[from + b].to_u64() * 0x400_0000_0000
+                    from += 4
+                }
+                let at = 0u64
+                for i in 0..view.width {
+                    let start = across.starts[i]
+                    let sum = HALVES
+                    for t in 0..across.taps {
+                        sum += line[start + t] * across.weights[at]
+                        at += 1
+                    }
+                    rows[slot][i] = (sum >> 12) & COLOURS
+                }
+            }
+            for i in 0..view.width { sums[i] += rows[slot][i] * weight }
+        }
+        let to = ((view.y.to_u64() + oy) * out_width + view.x.to_u64()) * 4
+        for i in 0..view.width {
+            let v = sums[i] >> 12
+            out[to] = (v & 255).to_u8()
+            out[to + 1] = ((v >> 21) & 255).to_u8()
+            out[to + 2] = ((v >> 42) & 255).to_u8()
+            out[to + 3] = 255
+            to += 4
+        }
+    }
+    .Some(out)
+}

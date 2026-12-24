@@ -1,0 +1,164 @@
+namespace freemix.studio_admin
+
+// Over the scripted transport: no socket, clock or tasks.
+
+priv fn ks_ask(text: str, pointed: Option<u64> = .None) -> OutputAction fails { AdminError } {
+    let .Some(action) = freemix.automation.keymap_action(text) else { fail AdminError { message: "bad action" } }
+    .Keymap(KeymapAsk { action, pointed })
+}
+
+// Takes the daemon's side: accepts the command and moves the show.
+priv fn ks_done(mut s: OutputSession, id: str, revision: u64, program: u64, preview: u64, now: u64) needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    answer(.Accepted { id: id.clone(), revision, scheduled_frame: .None })?
+    inject(batch(revision, ks_switch(program, preview)))?
+    s.step(target()?, now)
+}
+
+priv fn ks_switch(program: u64, preview: u64) -> freemix.protocol.EventPayload {
+    .DesiredSwitcher { program: freemix.protocol.WireInputId { value: program }, preview: freemix.protocol.WireInputId { value: preview },
+        manual_transition: .Inactive, overlays: freemix.protocol.OverlayStatus.empty_channels(),
+        fade_to_black: freemix.protocol.FadeToBlackState { target_active: false, position: freemix.protocol.FadeToBlackPosition.live() } }
+}
+
+priv fn ks_none() -> bool needs { freemix.client.ClientTransport } { freemix.client.ClientTransport.outbound_take().is_none() }
+
+// Four inputs; 1 on Program, 2 on Preview.
+priv fn ks_start(role: freemix.protocol.Role) -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let .Snapshot(data) = es_snapshot(5) else { fail AdminError { message: "no snapshot" } }
+    data.inputs = [es_input(1), es_input(2), es_input(3), es_input(4)]
+    let s = OutputSession.new("run1")
+    s.scrub = false
+    s.step(target()?, 1)
+    inject(hello(role, 5))?
+    inject(.Snapshot(data))?
+    s.step(target()?, 2)
+    while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    s
+}
+
+test "keymap: keys pressed faster than the daemon answers run in order on the show of their turn" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.act(ks_ask("preview 3")?, 10) && s.act(ks_ask("cut")?, 11) && s.act(ks_ask("preview next")?, 12) && s.view().busy
+        let first = last_command()?
+        assert first.payload == .SelectPreview { input: freemix.protocol.WireInputId { value: 3 } } && ks_none()
+        ks_done(mut s, first.id, 6, 1, 3, 20)?
+        let cut = last_command()?
+        assert cut.payload == .Cut && ks_none()
+        ks_done(mut s, cut.id, 7, 3, 1, 30)?
+        // After the cut, input 1 is on Preview, so the next one is 2.
+        let next = last_command()?
+        assert next.payload == .SelectPreview { input: freemix.protocol.WireInputId { value: 2 } }
+        ks_done(mut s, next.id, 8, 3, 2, 40)?
+        assert ks_none() && s.settled() && !s.view().busy
+    }
+}
+
+test "keymap: a take follows its preview only if nobody came between" {
+    for stolen in [false, true] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(.Operator)?
+            assert s.act(ks_ask("fade 12 pointed", .Some(4))?, 10)
+            let first = last_command()?
+            assert first.payload == .SelectPreview { input: freemix.protocol.WireInputId { value: 4 } }
+            if !stolen {
+                ks_done(mut s, first.id, 6, 1, 4, 20)?
+                let fade = last_command()?
+                assert fade.payload == .Fade { duration_frames: 12 } && fade.expected_revision == .Some(6)
+                continue
+            }
+            answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+            inject(batch(6, ks_switch(1, 4)))?
+            inject(batch(7, ks_switch(1, 3)))?
+            s.step(target()?, 20)
+            assert ks_none() && !s.view().busy && s.view().note == "Take: not sent, somebody else changed Preview"
+        }
+    }
+    // A refused preview is not followed by a cut of whatever is there.
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.act(ks_ask("take 4")?, 10)
+        let first = last_command()?
+        answer(.Rejected { id: first.id, code: "unavailable", message: "no", fields: [], current_revision: 5, retryable: false, reason: .None })?
+        s.step(target()?, 20)
+        while freemix.client.ClientTransport.outbound_take() is .Some(line) { assert !line.contains("Cut") && !line.contains("cut") }
+        assert !s.view().busy
+    }
+    // Already on Preview: one command does it.
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.act(ks_ask("take 2")?, 10)
+        assert last_command()?.payload == .Cut && ks_none()
+    }
+}
+
+test "keymap: what a key cannot do is said and nothing is sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Viewer)?
+        for text in ["cut", "take 3", "preview 3", "black 5", "overlay 1 3", "play 3", "replay mark-in"] {
+            let _ = s.act(ks_ask(text)?, 10)
+            assert ks_none() && !s.view().busy && s.view().tone == .Warn && s.view().note.contains("not sent")
+        }
+        s = ks_start(.Operator)?
+        for text in ["take 1", "preview 9", "take selected", "take pointed", "level +1 master", "overlay-off 2"] {
+            let _ = s.act(ks_ask(text)?, 10)
+            assert ks_none() && s.view().note.contains(text) && s.view().tone == .Warn
+        }
+    }
+}
+
+test "keymap: a key that waited too long, or for a lost connection, does nothing later" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert s.act(ks_ask("preview 3")?, 10) && s.act(ks_ask("cut")?, 11)
+        let first = last_command()?
+        ks_done(mut s, first.id, 6, 1, 3, 1_600)?
+        assert ks_none() && s.view().note.contains("wait too long")
+        assert s.act(ks_ask("preview 4")?, 1_700) && s.act(ks_ask("cut")?, 1_701)
+        let _ = last_command()?
+        freemix.client.ClientTransport.close()
+        s.step(target()?, 1_710)
+        s.step(target()?, 1_720)
+        assert !keymap_busy(s.keys)
+    }
+}
+
+test "mouse bindings: turns of the wheel add up on the newest level" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Audio)?
+        assert ms_open(mut s, 100)?
+        assert s.act(ks_ask("level -1 input 1")?, 1_000)
+        let first = last_command()?
+        let .Mixer { operation: .Strip { change: .Gain { gain_millidb: before }, .. } } = first.payload else { assert false; return }
+        // Three more notches before the answer become one command.
+        for i in 0..3u64 { assert s.act(ks_ask("level -1 input 1")?, 1_001 + i) }
+        assert ks_none() && s.keys.waiting.len() == 1
+        answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 1_010)
+        assert last_command()?.payload is .Mixer { operation: .Strip { change: .Gain { gain_millidb }, .. } } && gain_millidb == before - 3_000
+        // Back and forth cancels out.
+        assert s.act(ks_ask("level +2 input 1")?, 1_011) && s.act(ks_ask("level -2 input 1")?, 1_012) && !keymap_busy(s.keys)
+    }
+}
+
+test "keymap: shortcuts of the show, overlays, black and media reach their own commands" {
+    let cases = [("black 5", "SetFadeToBlack"), ("overlay 2 3", "SetOverlay"), ("play 3", "Media"), ("replay last.10", "Replay"), ("auto 9", "Fade")]
+    for c in cases {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(.Operator)?
+            assert s.act(ks_ask(c.0)?, 10)
+            let sent = last_command()?
+            let fits = match sent.payload {
+                .SetFadeToBlack { active, duration_frames } => c.1 == "SetFadeToBlack" && active && duration_frames == 5
+                .SetOverlay { channel, source, active, .. } => c.1 == "SetOverlay" && channel.number == 2 && active && source is .Some(id) && id.value == 3
+                .Media { input, operation } => c.1 == "Media" && input.value == 3 && operation == .Play
+                .Replay { operation } => c.1 == "Replay" && operation == .CaptureLast { seconds: 10 }
+                .Fade { duration_frames } => c.1 == "Fade" && duration_frames == 9
+                _ => false
+            }
+            assert fits
+        }
+    }
+}

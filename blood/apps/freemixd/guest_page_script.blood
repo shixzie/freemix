@@ -301,6 +301,8 @@ function test(){
   wave.onended=()=>{context.close();tone=null;$('heard').hidden=false;};
   wave.start();
   wave.stop(context.currentTime+0.8);
+  // A sound device that is still waking up can leave this one standing. Then the next press tries again.
+  setTimeout(()=>{if(tone===context){context.close();tone=null;}},4000);
 }
 
 function stopAll(){
@@ -339,10 +341,20 @@ async function measure(){
   return out;
 }
 
+let reporting=false,stale=false;
+/// One at a time. Side by side, an older one could arrive last, and a camera
+/// that was just switched on would stay off until the next.
 async function report(){
-  if(!token||!epoch)return;
-  const more=await measure();
-  act({Report:{report:{camera:cam.health,microphone:mic.health,speaker:heard?'Ready':'Unknown',audio_on:mic.share,video_on:cam.share,...more}}});
+  stale=true;
+  if(reporting)return;
+  reporting=true;
+  try{
+    while(stale&&token&&epoch){
+      stale=false;
+      const more=await measure();
+      await act({Report:{report:{camera:cam.health,microphone:mic.health,speaker:heard?'Ready':'Unknown',audio_on:mic.share,video_on:cam.share,...more}}});
+    }
+  }finally{reporting=false;}
 }
 
 // ---- Media ----

@@ -50,6 +50,7 @@ priv struct DeckOptions {
     speed: Option<freemix.protocol.ReplaySpeed> = .None
     job: Option<u64> = .None
     inputs: Option<Vec<freemix.protocol.WireInputId>> = .None
+    delays: Vec<freemix.protocol.DirectDelay> = []
 }
 
 priv fn deck_misplaced(option: str) -> CliUsageError { remote_usage("${option} does not apply to this command") }
@@ -185,7 +186,7 @@ priv fn deck_clip_edit(words: Vec<str>) -> RemoteReelEdit fails { CliUsageError 
 priv fn deck_recorded(words: Vec<str>, options: DeckOptions) -> freemix.protocol.ReplayOperation fails { CliUsageError } {
     let range = freemix.protocol.RecordedRange {
         session: require_arg(words, 0, "session ID")?, in_timecode: require_arg(words, 1, "in timecode")?
-        out_timecode: require_arg(words, 2, "out timecode")?
+        out_timecode: require_arg(words, 2, "out timecode")?, delays: options.delays.clone()
     }
     if !range.is_valid() { fail remote_usage("capture-recorded takes a session ID and two different timecodes, HH:MM:SS:FF") }
     if options.name is .Some(name) { let _ = deck_event_name(name)? }
@@ -450,6 +451,11 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
                 if o.inputs is .Some(_) { fail remote_usage("use --inputs once") }
                 o.inputs = .Some(deck_sources(remote_value(args, at - 1, word)?)?)
             }
+            "--direct-delay" => {
+                let .Some(d) = freemix.protocol.direct_delay_word(remote_value(args, at - 1, word)?) else { fail remote_usage("--direct-delay needs INPUT=MS, -10000 to 10000") }
+                if (o.delays.any { x => x.input == d.input }) { fail remote_usage("use --direct-delay once for each input") }
+                o.delays.push(d)
+            }
             "--name" => o.name = .Some(remote_value(args, at - 1, word)?),
             "--angle" => o.angle = .Some(remote_number(remote_value(args, at - 1, word)?, word, 1, MAX_ID)?),
             "--speed" => o.speed = .Some(deck_speed(remote_value(args, at - 1, word)?)?),
@@ -464,6 +470,7 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
     if o.seconds is .Some(_) && !o.wait { fail remote_usage("--seconds needs --wait") }
     if o.name is .Some(_) && !(replay && (verb == "capture" || verb == "capture-recorded")) { fail deck_misplaced("--name") }
     if o.inputs is .Some(_) && !(replay && verb == "capture-recorded") { fail deck_misplaced("--inputs") }
+    if !o.delays.is_empty() && !(replay && verb == "capture-recorded") { fail deck_misplaced("--direct-delay") }
     if o.angle is .Some(_) && !(replay && verb == "cue") { fail deck_misplaced("--angle") }
     if o.speed is .Some(_) && !(replay && verb == "play") { fail deck_misplaced("--speed") }
     if o.job is .Some(_) && !export { fail deck_misplaced("--job") }
@@ -482,7 +489,7 @@ priv fn remote_deck_help() -> str {
     out.push("  R replay status\n")
     out.push("  R replay set [--sources ID,ID...|--disarm] [--retention 10-3600] [--transition cut|fade:FRAMES] [--auto-return FRAMES|off]\n")
     out.push("  R replay mark-in | mark-out | capture [--name NAME] | capture-last 5|10|20\n")
-    out.push("  R replay capture-recorded <SESSION> <IN> <OUT> [--inputs ID,ID...] [--name NAME]\n")
+    out.push("  R replay capture-recorded <SESSION> <IN> <OUT> [--inputs ID,ID...] [--name NAME] [--direct-delay ID=MS...]\n")
     out.push("  R replay rename <EVENT> <NAME> | delete <EVENT>\n")
     out.push("  R replay find [FILTER...]\n")
     out.push("  R replay tag <EVENT,...> +TAG|-TAG... | main-angle <EVENT> <INPUT>\n")
@@ -514,6 +521,8 @@ priv fn remote_deck_help() -> str {
     out.push("  INPUT is a Replay input; ANGLE is a recorded input.\n")
     out.push("  capture-recorded makes an event from the ISO files of a recording session, also while they\n")
     out.push("  are written. IN and OUT are session timecodes; every input at that time is an angle.\n")
+    out.push("  --direct-delay adds an input stored with --record-direct: its pictures come MS later than those\n")
+    out.push("  of the cameras (negative: earlier). Compare both once in each session. Such an angle is approximate.\n")
     out.push("  A clip's id stays when others move. at:N counts from 0.\n")
     out.push("  replay set keeps what is not named and applies only if the show did not change meanwhile.\n")
     out.push("  --sources picks what is recorded, among the inputs the daemon was started to allow. --disarm\n")

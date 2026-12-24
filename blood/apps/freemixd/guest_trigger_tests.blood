@@ -75,7 +75,7 @@ test "guest triggers: Program follows real guests who connect, speak in turn and
             ] }).is_ok()
             assert live.guests.is_some()
             // `DetachedWorkers` without its `GuestStudio.Off`.
-            provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, LutQueue.Off, DeckQueue.Off, StatisticsDesk.Off, SurfaceBook.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.playback.LiveClips.Off,
+            provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, LutQueue.Off, Vetting.Off, DeckQueue.Off, Admissions.Off, StatisticsDesk.Off, SurfaceBook.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.playback.LiveClips.Off,
                 DiscFeeds.Off, SocialDesk.Off, TelestratorDesk.Off, freemix.live_replay.ReplayDesk.Off, GuestStudio.Live, GuestMixDriver, DaemonControlLayer(core, move live) } {
                 let frame: u64 = 0
                 assert gtd_run(mut frame, [], [], 3)? == 0 && gtd_program() == 1

@@ -5,7 +5,10 @@ namespace freemix.protocol
 
 pub const MAX_REPLAY_TAGS: u64 = 8
 pub const MAX_REPLAY_TAG_BYTES: u64 = 32
+/// Most bins that one status or page lists.
 pub const MAX_REPLAY_BINS: u64 = 32
+/// Most bins that one event or reel is in.
+pub const MAX_REPLAY_PLACES: u64 = 32
 pub const MAX_REPLAY_RATING: u8 = 5
 /// Longest music fade.
 pub const MAX_REEL_FADE_MS: u32 = 60_000
@@ -40,6 +43,8 @@ pub fn replay_bin_name_is_valid(name: str) -> bool { replay_event_name_is_valid(
 pub struct ReplayBin {
     pub id: u32
     pub name: str
+    /// How many events are in it, in a page.
+    @std.Json(omit_empty: true) pub events: Option<u64> = .None
 }
 
 /// An angle whose place in time is only known to within some frames.

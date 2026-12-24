@@ -199,6 +199,10 @@ pub struct VmixCompatState {
     pub buses: Vec<VmixBusLevel> = [],
     /// Replay decks in order, and whether replay records.
     pub replay_recording: bool = false,
+    /// The level that the project gives headphones to start with.
+    pub headphones_millidb: Option<i32> = .None,
+    /// The folder of the project, by its name alone.
+    pub project: Option<str> = .None,
     pub decks: Vec<VmixReplayDeck> = [],
     /// Only for the part of the document in FreeMix's own namespace.
     pub show_name: str = "",

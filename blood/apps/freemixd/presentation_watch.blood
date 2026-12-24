@@ -110,7 +110,8 @@ priv fn deck_changed(mut look: DeckLook) -> Option<freemix.presentations.DeckGra
 
 /// Draws a version and lets the foreground judge it. False when nobody listens any more.
 priv fn offer_deck(root: str, launch: DeckLaunch, grant: freemix.presentations.DeckGrant) -> bool
-    needs { DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume } {
+    needs { DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume, Vetting } {
+    if vet_grant(grant) is .Some(why) { return DeckQueue.offer(DeckFresh { input: launch.input, staged: .Err(why) }) }
     let budget = freemix.persistence.ImportBudget { available: freemix.live_sink.Volume.available(root) ?? 0, reserve: IMPORT_RESERVE_BYTES }
     let settings = freemix.presentations.PlayoutSettings { hold_frames: launch.hold_frames, include_hidden: launch.hidden }
     let made = provide { DeckStop } {
@@ -130,7 +131,7 @@ priv fn offer_deck(root: str, launch: DeckLaunch, grant: freemix.presentations.D
 /// Until the queue closes. The first look repeats the launch's own, to catch a file that changed
 /// while the daemon started; its pictures are already there.
 priv fn deck_worker(root: str, decks: Vec<DeckLaunch>)
-    needs { DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume } {
+    needs { Vetting, DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume } {
     let looks: Vec<DeckLook> = decks.map { launch => DeckLook { launch: launch.clone() } }
     while DeckQueue.rest(DECK_LOOK_MS) {
         for look in mut looks {

@@ -1,0 +1,199 @@
+namespace freemix.capture_node
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+test "hostile: 400 damaged relay handshakes end before any plain byte, and a sound one still passes" {
+    let m = HzMeter { state: 0x5eed_0501 }
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Studio(seal_studio(dir)) } {
+            for round in 0..401u64 {
+                let node = seal_dialed(7, code)?
+                let studio = relay_seal_accepted(2, 0) catch { e => { relay_wire_end(move node); fail e } }
+                let broken = false
+                for turn in 0..8u64 {
+                    let turned = provide { RelaySeal.Node(seal_key(7), code) } { try relay_wire_turn(mut node) }
+                    if turned.is_err() { break }
+                    let bytes = node.tx.view_range(node.sent, node.tx.len()).to_vec()
+                    node.tx.clear()
+                    node.sent = 0
+                    let hit = round < 400 && !broken && turn == round % 2 && !bytes.is_empty()
+                    if hit { broken = true }
+                    studio.rx.push_bytes(if hit { hz_bend(mut m, bytes.view_of()).view_of() } else { bytes.view_of() })
+                    hz_begin(mut m)
+                    let answered = try relay_wire_turn(mut studio)
+                    hz_end(mut m, answered.is_ok(), 4 * 1024 * 1024)
+                    if answered.is_err() { break }
+                    let _ = seal_carry(mut studio, mut node)
+                }
+                if round == 400 { assert studio.step == .Sealed }
+                relay_wire_end(move node)
+                relay_wire_end(move studio)
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "hostile: 6000 damaged TLS first flights are refused or wait, whatever the pieces" {
+    // The web port takes its TLS records with the same library.
+    let m = HzMeter { state: 0x5eed_0503 }
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        provide { RelaySeal.Studio(seal_studio(dir)) } {
+            let node = seal_dialed(7, code)?
+            let _ = provide { RelaySeal.Node(seal_key(7), code) } { try relay_wire_turn(mut node) }
+            let hello = node.tx.view_of().to_vec()
+            relay_wire_end(move node)
+            assert hello.len() > 100
+            hello.push_bytes([20u8, 3, 3, 0, 1, 1, 23, 3, 3, 0, 40])
+            hello.push_bytes([7u8; 40])
+            for _ in 0..6_000 {
+                let bytes = hz_bend(mut m, hello.view_of())
+                let studio = relay_seal_accepted(2, 0)?
+                let at: u64 = 0
+                let ok = true
+                hz_begin(mut m)
+                while at < bytes.len() && ok {
+                    let end = std.num.min<u64>(at + 1 + hz_next(mut m, 400), bytes.len())
+                    studio.rx.push_bytes(bytes[at..end])
+                    at = end
+                    ok = (try relay_wire_turn(mut studio)).is_ok()
+                }
+                hz_end(mut m, ok, 2 * 1024 * 1024)
+                assert studio.step != .Sealed
+                relay_wire_end(move studio)
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+    hz_done(m, 50, 5_990)
+}
+
+test "hostile: 20000 damaged messages between a capture node and the studio are read or refused" {
+    let m = HzMeter { state: 0x5eed_0502 }
+    let words: [str] = ["", "0", "-1", "1e999", "18446744073709551616", "null", "[]", "{}", "[[[[[[", "\"\"", "é", "\\ud800", "}"]
+    let hello = std.json.encode(RelayToStudio.Closed { stream: 7, reason: .Permission })
+    for round in 0..20_000u64 {
+        let ok = false
+        if round % 2 == 0 {
+            let text = hz_text(mut m, hello, words)
+            hz_begin(mut m)
+            ok = (try std.json.decode<RelayToStudio>(text)).is_ok()
+        } else {
+            let b = hz_bend(mut m, relay_encode_header(RelayHeader { kind: .Picture, length: 1_024, stream: 7 }).view_of())
+            hz_begin(mut m)
+            ok = (try relay_decode_header(b.view_of())).is_ok()
+        }
+        hz_end(mut m, ok, 256 * 1024)
+    }
+    hz_done(m, 500, 20_000)
+}

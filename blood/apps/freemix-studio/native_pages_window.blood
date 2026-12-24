@@ -118,13 +118,16 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     out.push(("Capture Nodes", relay_page_menu()))
     out.push(("Statistics & Alerts", station_menu()))
     out.push(("Scripts", scripts_page_menu()))
+    out.push(("Console Keys", keys_page_menu()))
+    out.push(("Intercom & Output Patch", intercom_page_menu()))
     out
 }
 
 /// Offers an event to the page on screen before AppKit and before shortcuts.
 /// True: it was used.
 priv fn native_event(mut p: NativePanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, win: Ref, app: Ref, event: Ref) -> bool
-    needs { OutputKit, freemix.desktop.AppKit } {
+    needs { OutputKit, freemix.desktop.AppKit, KeyKit } {
+    if page == .Intercom { return ir_own_event(mut n, win, event) }
     if page == .Designer { return designer_event(mut p.designer, mut n.designer, win, app, event) }
     if page == .Keyframes { return keyframes_event(mut p.media.keys, mut n.keys.state, win, app, event) }
     if page == .Browser { return browser_desk_event(mut n.browser, win, app, event) }

@@ -66,3 +66,59 @@ test "headphone driver: the listener survives a mixer rebuild and a changed devi
         assert close_headphones(mut live) && close_headphones(mut live) && SpeakerRoom.live() == 0
     }
 }
+
+test "headphone driver: a Linux sink is named, opened as left and right, and never as numbered channels" {
+    let options = opt_serve(iso_args(["--native-media", "--headphone-output", "pulse:desk.ears", "--headphone-player=/opt/private/pacat"]))?
+    assert options.headphones.device == .Some("pulse:desk.ears") && !describe_runtime_options(options).contains("desk.ears")
+    for bad in ["pulse:", "pulse:7", "pulse:default", "pulse:@DEFAULT_SINK@", "pulse:a b"] {
+        let grant = HeadphoneGrant {}
+        assert (try headphone_option(mut grant, "--headphone-output", bad)).is_err()
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let o = speaker_output()?
+        o.sink = .Some("desk.ears")
+        pump_headphones(mut o, true, 0)
+        let args = SpeakerRoom.launch(1)
+        assert args.contains("--device=desk.ears") && args.contains("--channel-map=front-left,front-right") && args.contains("--stream-name=Headphones")
+        assert args.contains("--channels=2") && args.contains("--property=node.dont-fallback=true")
+        assert stop_headphones(mut o)
+    }
+}
+
+test "headphone driver: the operator's live controls go over the launch and the project, and no mix changes" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let project = default_demo_project()?
+        let show = freemix.engine.from_project(project)?
+        let live = new_media()
+        install_headphones(mut live, project, HeadphoneGrant { device: .Some(HEADSET), dim: .Some(true) }, speaker_output()?)?
+        let other = new_media()
+        let input = show.inputs[1].id
+        for i in 1..=60 {
+            show.current_frame = i
+            if i == 2 { show.monitor = freemix.engine.MonitorDesk { source: .Some(.Aux { bus: 2 }), gain_millidb: .Some(-6_000), dimmed: .Some(false), after_fader: true,
+                cues: [freemix.engine.MonitorCue { input, generation: show.inputs[1].generation }] } }
+            sync_headphones(mut live, project, show.frame_rate)
+            follow_monitor(mut live, show)
+            let block = freemix.live_audio.SourceBlock { input, samples: stereo_level(0.5, -0.25) }
+            advance_media(mut live, show, project, [block.clone()])
+            advance_media(mut other, show, project, [block])
+            assert live.meters.program_peak_left == other.meters.program_peak_left && live.meters.program_peak_right == other.meters.program_peak_right
+            if i == 1 { assert live.listeners[0].controls().dimmed && !live.listeners[0].cueing() }
+        }
+        let c = live.listeners[0].controls()
+        assert c.source == .Aux { bus: 2 } && c.tap == .Afl && c.gain_millidb == -6_000 && !c.dimmed && live.listeners[0].is_cued(input)
+        // A native reader is told how the device does, and never which one it is.
+        let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Audio, web: false }
+        let .Ok(page) = freemix.control.audio_routes_reply(show, freemix.protocol.ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" }, 5, caller,
+            freemix.protocol.AudioRoutesRequest { request_id: "m1" }) else { assert false; return }
+        assert page.monitor is .Some(silent) && silent.device.is_none()
+        tell_headphones(live, mut page)
+        assert page.monitor is .Some(desk) && desk.device == .Some("off") && !std.json.encode(page).contains("Headset")
+        page.validate()?
+        // A cue that the engine no longer has, or whose input was replaced, ends.
+        show.inputs[1].generation += 1
+        follow_monitor(mut live, show)
+        assert !live.listeners[0].is_cued(input)
+        assert close_headphones(mut live)
+    }
+}

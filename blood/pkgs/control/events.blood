@@ -97,6 +97,7 @@ pub fn engine_event_to_payload(
         | .BusDspChanged { .. }
         | .IntercomChanged { .. }
         | .AudioPatchChanged
+        | .MonitorChanged
         | .InputTriggersChanged { .. }
         | .DrawBoardChanged { .. }
         | .OverlayQueueChanged { .. }
@@ -180,7 +181,7 @@ pub fn engine_event_to_payload_in(
         .IntercomChanged { channel } => .Some(.AudioRoutesChanged {
             change: freemix.protocol.AudioRouteChange { channel: .Some(channel) }, history: edit_history_from_show(show, revision),
         }),
-        .AudioPatchChanged => .Some(.AudioRoutesChanged {
+        .AudioPatchChanged | .MonitorChanged => .Some(.AudioRoutesChanged {
             change: freemix.protocol.AudioRouteChange { channel: .None }, history: edit_history_from_show(show, revision),
         }),
         .DrawBoardChanged { input } => .Some(.DrawDeskChanged {
@@ -317,7 +318,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .InputPluginsChanged { .. } => "plugin_desk_changed",
         .InputDspChanged { .. } | .BusDspChanged { .. } => "dsp_changed",
-        .IntercomChanged { .. } | .AudioPatchChanged => "audio_routes_changed",
+        .IntercomChanged { .. } | .AudioPatchChanged | .MonitorChanged => "audio_routes_changed",
         .InputTriggersChanged { .. } => "trigger_edit_changed",
         .DrawBoardChanged { .. } => "draw_desk_changed",
         .OverlayQueueChanged { .. } => "overlay_queue_changed",
@@ -468,7 +469,9 @@ pub fn durable_batch_from_engine(
     show: freemix.engine.ShowState,
     events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>,
     summary_payload: str,
+    actor: Option<freemix.protocol.Actor> = .None,
 ) -> freemix.protocol.DurableEventBatch {
+    let named: Option<str> = if actor is .Some(who) { .Some(who.token()) } else { .None }
     let durable = durable_events_from_engine(show, events)
     if durable.len() == 0 {
         let synthesized: Vec<freemix.protocol.DurableEvent> = [freemix.protocol.DurableEvent {
@@ -480,12 +483,14 @@ pub fn durable_batch_from_engine(
             cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision }
             events: synthesized
             edit_history: .Some(edit_history_from_show(show, revision))
+            actor: named
         }
     }
     let batch = freemix.protocol.DurableEventBatch {
         cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision }
         events: durable
         edit_history: .Some(edit_history_from_show(show, revision))
+        actor: named
     }
     fit_editor_batch(mut batch)
     move batch

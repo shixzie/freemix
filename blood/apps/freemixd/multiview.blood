@@ -53,7 +53,7 @@ priv fn display_wall(
 ) needs { PictureRenderer, freemix.presenter.Presenter } {
     let i = wall_index(mut live.walls, wall, false)
     live.video.swap_rasters(mut live.walls[i].rasters)
-    let rendered = try PictureRenderer.multiview(mut live.video, show, p, live.frames, wall, live.clock, live.levels)
+    let rendered = try PictureRenderer.multiview(mut live.video, show, p, mut live.frames, wall, live.clock, live.levels)
     live.video.swap_rasters(mut live.walls[i].rasters)
     live.walls[i].available = rendered.is_ok()
     live.walls[i].missing_cells = if rendered is .Ok(pic) { pic.failures.len() } else { 0 }
@@ -133,7 +133,7 @@ priv fn wall_request(
             .Ok(payload) => {
                 let key = freemix.persistence.sha256_text("${core.server.log_id}:${caller.principal_id}:${caller.session_id}:${request.request_id}:${std.json.encode(payload)}")
                 let cmd = freemix.protocol.CommandMessage {
-                    protocol: request.protocol, id: "mv-${key}", idempotency_key: "mv-${key}",
+                    protocol: request.protocol, id: "mv-${key}", idempotency_key: caller.scoped_key("mv-${key}"),
                     expected_revision: .Some(core.revision()), deadline_ms: .None, payload: payload.clone(),
                 }
                 let now = core.now_ms

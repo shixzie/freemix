@@ -19,14 +19,15 @@ priv fn entries_ahead(show: ShowState, frame: u64, lead: u64) -> Vec<u64> {
         times.index_of(start.start) is .Some(row) && playlist_first(p, times.starts[row].entry) is .Ok(i) { out.push(i) }
     match p.state {
         .Armed { start_frame, from } if start_frame > frame && start_frame <= frame + lead => if playlist_first(p, from) is .Ok(i) { out.push(i) },
-        .Playing { entry, .. } if p.loop_mode != .One => {
+        .Playing { entry, .. } => {
             let .Ok(at) = enabled_index(p, entry) else { return out }
             let left = if p.due_frame() is .Some(due) { due.saturating_sub(frame) } else {
                 let .Some(m) = show.media_index(p.entries[at].input) else { return out }
                 movie_frames_left(show.media[m].playback) ?? return out
             }
             if left > lead { return out }
-            if enabled_after(p, at + 1) is .Some(i) { out.push(i) }
+            if p.loop_mode == .One { out.push(at) }
+            else if enabled_after(p, at + 1) is .Some(i) { out.push(i) }
             else if p.loop_mode == .All && playlist_first(p, .None) is .Ok(i) { out.push(i) }
         },
         _ => (),
@@ -75,6 +76,38 @@ priv fn cue_next_movies(mut show: ShowState, frame: u64) {
         show.movies_cued = move kept
         show.media[m] = move slot
     }
+}
+
+/// A movie, and the place in it from which the playlist takes it next.
+@derive(Copy, Eq, Show)
+pub struct MovieAhead { pub input: freemix.types.InputId, pub frame: u64 }
+
+/// The movies that cannot be put on their first frame before their take,
+/// because an operator or a viewer sees where they stand: one on air that
+/// comes again, and the first one of a playlist that somebody may start at
+/// any moment. A host can keep a second reader ready for them.
+pub fn movies_ahead(show: ShowState) -> Vec<MovieAhead> {
+    let out: Vec<MovieAhead> = []
+    let p = show.playlist
+    if p.entries.is_empty() || show.frame_rate.den == 0 { return out }
+    let next = entries_ahead(show, show.current_frame, PLAYLIST_CUE_SECONDS * show.frame_rate.num / show.frame_rate.den)
+    if p.state is .Stopped | .Finished && playlist_first(p, .None) is .Ok(i) { next.push(i) }
+    for i in next {
+        let input = p.entries[i].input
+        if !p.entries[i].follow_media || movie_waits(show, input).is_some() || (out.any { row => row.input == input }) { continue }
+        let (.Some(m), .Some(k)) = (show.media_index(input), show.input_index(input)) else { continue }
+        if show.inputs[k].lifecycle.paused || show.inputs[k].lifecycle.closed { continue }
+        let .Some(frame) = movie_first_frame(show, show.media[m], show.inputs[k]) else { continue }
+        out.push(MovieAhead { input, frame })
+    }
+    out
+}
+
+/// Whether the movie on air was joined in its middle, because its time had
+/// come before the show ran. Its schedule goes on while its reader opens.
+pub fn joined_late(show: ShowState, input: freemix.types.InputId) -> bool {
+    let .Playing { take, .. } = show.playlist.state else { return false }
+    show.playlist.joined_frames(take) > 0 && show.playlist.followed_movie() == .Some(input)
 }
 
 /// The first frame that `input`'s reader was put on and still waits at.

@@ -1,0 +1,217 @@
+namespace freemixd_main
+
+// Linear timecode in and out of the show's sound (see freemix.timecode_ltc),
+// and MIDI timecode in and out of a device (see timecode_midi.blood).
+//
+//   this frame's blocks --> decoder --> label at the next frame --> engine
+//   the show's own count, in step with that --> encoder --> one side of an aux bus
+//
+// It reads the source before its fader, so the strip can be muted, and should
+// be. All of it runs under the media lock.
+
+priv const TIMECODE_RATE: u64 = 48_000
+
+/// The label of one show frame, as a frame number at the show's rate.
+@derive(Copy, Eq, Show)
+priv struct TimecodeCount { number: u64, frame: u64 }
+
+/// When a show frame was due, in the reactor's milliseconds. Frames come late
+/// by differing amounts and never early, so the earliest ones count.
+@derive(Copy, Show)
+priv struct TimecodeGrid { frame: u64, due: f64, rate: freemix.types.FrameRate }
+
+priv fn timecode_frame_ms(rate: freemix.types.FrameRate) -> f64 { 1000.0 * rate.den.to_f64() / rate.num.to_f64() }
+
+priv fn timecode_grid(before: Option<TimecodeGrid>, frame: u64, rate: freemix.types.FrameRate, now_ms: u64) -> TimecodeGrid {
+    let now = now_ms.to_f64()
+    if before is .Some(g) && g.rate == rate && frame >= g.frame {
+        let due = g.due + timecode_frame_ms(rate) * (frame - g.frame).to_f64()
+        let late = now - due
+        if late < 0.0 { return TimecodeGrid { frame, due: now, rate } }
+        // Slowly later too, for a clock that drifts.
+        if late < 500.0 { return TimecodeGrid { frame, due: due + late * 0.002, rate } }
+    }
+    TimecodeGrid { frame, due: now, rate }
+}
+
+priv struct TimecodeDesk {
+    setup: Option<freemix.model.HouseTimecode> = .None
+    decoder: Option<freemix.timecode_ltc.LtcDecoder> = .None
+    follower: Option<freemix.timecode_ltc.LtcFollower> = .None
+    encoder: Option<freemix.timecode_ltc.LtcEncoder> = .None
+    count: Option<TimecodeCount> = .None
+    mtc: Option<freemix.timecode_ltc.MtcFollower> = .None
+    sender: freemix.timecode_ltc.MtcSender = freemix.timecode_ltc.MtcSender.new()
+    grid: Option<TimecodeGrid> = .None
+    /// The MIDI device is plugged in.
+    midi_here: bool = false
+    sample: Option<freemix.engine.HouseSample> = .None
+    sound: Vec<f32> = []
+}
+
+/// The number at the show's rate of the frame that has this label. At a
+/// drop-frame rate a label that it skips becomes the next one it has.
+priv fn timecode_number_of(t: freemix.types.Timecode, count: u64, part: f64, rate: freemix.types.FrameRate) -> Option<u64> {
+    let nominal = rate.fps_nominal()
+    if nominal == 0 || nominal > 240 || count == 0 { return .None }
+    let frames = ((t.frames.to_f64() + part) * nominal.to_f64() / count.to_f64() + 0.001).to_u64()
+    let label = freemix.types.Timecode { frames: std.num.min(frames, nominal - 1).to_u8(), drop_frame: rate.is_drop_frame(), ..t }
+    if label.drop_frame && label.minutes % 10 != 0 && label.seconds == 0 {
+        label.frames = std.num.max<u8>(label.frames, if nominal == 60 { 4 } else { 2 })
+    }
+    try { .Some(label.to_frames(rate)?) } catch { _ => .None }
+}
+
+/// The time of day in the zone, as a number at the show's rate.
+priv fn timecode_from_clock(rules: freemix.clock.ZoneRules, utc_ms: i64, rate: freemix.types.FrameRate) -> u64 {
+    let ahead = rules.at(std.i64.div_floor(utc_ms, 1000)).utc_offset_seconds.to_i64() * 1000
+    let local = std.i64.rem_floor(utc_ms + ahead, 86_400_000).to_u64()
+    freemix.record.timecode_at_time(local * 1_000_000, rate.num, rate.den)
+}
+
+/// The show's timecode at a frame. Without a selection there is none.
+priv fn timecode_at(desk: TimecodeDesk, frame: u64, rate: freemix.types.FrameRate) -> Option<u64> {
+    let day = freemix.record.timecode_day(rate.num, rate.den)
+    if desk.count is .Some(c) && day > 0 { .Some((c.number + frame.saturating_sub(c.frame)) % day) } else { .None }
+}
+
+/// A new setup starts from nothing, unless only its uses changed.
+priv fn timecode_follow_setup(mut desk: TimecodeDesk, show: freemix.engine.ShowState) {
+    if desk.setup == show.house.setup { return }
+    let same = desk.setup is .Some(old) && show.house.setup is .Some(new) && old.input == new.input && old.midi == new.midi && old.channel == new.channel &&
+        old.rate == new.rate && old.hold_ms == new.hold_ms && old.zone == new.zone
+    desk.setup = show.house.setup.clone()
+    let .Some(setup) = desk.setup.clone() else {
+        desk = TimecodeDesk { grid: desk.grid, midi_here: desk.midi_here }
+        return
+    }
+    if !same {
+        desk.count = .None
+        desk.decoder = .None
+        desk.follower = .None
+        desk.mtc = if setup.midi is .Some(way) && way.reads() { .Some(freemix.timecode_ltc.MtcFollower.new(setup.hold_ms.to_u64())) } else { .None }
+        if setup.input.is_some() {
+            let rate: Option<u64> = .None
+            if setup.rate is .Some(n) { rate = .Some(n.to_u64()) }
+            desk.decoder = .Some(freemix.timecode_ltc.LtcDecoder.new(TIMECODE_RATE))
+            desk.follower = .Some(freemix.timecode_ltc.LtcFollower.new(TIMECODE_RATE, rate, setup.hold_ms.to_u64()))
+        }
+    }
+    if setup.output is .Some(o) {
+        let level = std.f64.pow(10.0, o.level_millidb.to_f64() / 20_000.0).to_f32()
+        if desk.encoder.is_none() { desk.encoder = .Some(freemix.timecode_ltc.LtcEncoder.new(TIMECODE_RATE, level)) }
+        if desk.encoder.take() is .Some(e) {
+            e.set_level(level)
+            desk.encoder = .Some(move e)
+        }
+    } else { desk.encoder = .None }
+}
+
+/// The count of the show at a place of the source. Where the source changes its
+/// label just about when the show does, the count that runs already goes on.
+priv fn timecode_settle(mut desk: TimecodeDesk, place: freemix.timecode_ltc.LtcPlace, frame: u64, rate: freemix.types.FrameRate) {
+    let .Some(number) = timecode_number_of(place.timecode, place.count, place.part, rate) else { return }
+    let day = freemix.record.timecode_day(rate.num, rate.den)
+    if place.part > 0.02 && place.part < 0.98 && day > 0 && timecode_at(desk, frame, rate) is .Some(runs) {
+        let step = std.num.max(rate.fps_nominal() / place.count, 1).to_f64()
+        // How far into this frame of the show the source is.
+        let into = place.part * step - std.f64.floor(place.part * step + 0.001)
+        if into < 0.25 && runs == (number + day - 1) % day { return }
+        if into > 0.75 && runs == (number + 1) % day { return }
+    }
+    desk.count = .Some(TimecodeCount { number, frame })
+}
+
+priv fn timecode_phase(state: freemix.timecode_ltc.LtcState) -> freemix.engine.HousePhase {
+    match state { .Waiting => .Waiting, .Locked => .Locked, .Holding => .Holding, .Lost => .Lost }
+}
+
+priv fn timecode_name(mut sample: freemix.engine.HouseSample, place: freemix.timecode_ltc.LtcPlace) {
+    sample.label_us = .Some(place.day_us())
+    sample.timecode = .Some(place.timecode)
+    sample.rate = place.count.to_u8()
+    sample.speed_permille = place.speed_permille
+}
+
+/// Once a frame, with the sound of this frame before any fader.
+priv fn timecode_tick(mut desk: TimecodeDesk, show: freemix.engine.ShowState, blocks: [freemix.live_audio.SourceBlock], samples: u64, now_ms: u64 = 0) {
+    let grid = timecode_grid(desk.grid, show.current_frame, show.frame_rate, now_ms)
+    desk.grid = .Some(grid)
+    timecode_follow_setup(mut desk, show)
+    let .Some(setup) = desk.setup.clone() else { return }
+    let frame = show.current_frame
+    let rate = show.frame_rate
+    let sample = freemix.engine.HouseSample { phase: .Waiting, frame: frame.saturating_add(1) }
+    if desk.decoder.take() is .Some(decoder) && desk.follower.take() is .Some(follower) {
+        let heard = false
+        let missing = false
+        let rows: Vec<freemix.timecode_ltc.LtcRead> = []
+        for block in blocks {
+            if setup.input != Option.Some(block.input) || heard { continue }
+            if setup.channel.to_u64() > block.channels { missing = true; continue }
+            heard = true
+            decoder.push(block.samples, block.channels, setup.channel.to_u64() - 1, mut rows)
+        }
+        if !heard {
+            // The time goes on while the source sends nothing.
+            let quiet: Vec<f32> = []
+            for _ in 0..samples { quiet.push(0.0) }
+            decoder.push(quiet, 1, 0, mut rows)
+        }
+        for row in rows { follower.take(row) }
+        let end = decoder.position().to_f64()
+        // This frame began where its block began.
+        if follower.place(end - samples.to_f64()) is .Some(p) { timecode_settle(mut desk, p, frame, rate) }
+        sample.phase = if missing { .NoChannel } else { timecode_phase(follower.state(end)) }
+        sample.jumps = follower.jumps
+        if follower.place(end) is .Some(p) { timecode_name(mut sample, p) }
+        desk.decoder = .Some(move decoder)
+        desk.follower = .Some(move follower)
+    }
+    if desk.mtc.take() is .Some(f) {
+        let next = grid.due + timecode_frame_ms(rate)
+        if f.place(grid.due) is .Some(p) { timecode_settle(mut desk, p, frame, rate) }
+        sample.phase = timecode_phase(f.state(next))
+        // Without the device there is nothing to wait for.
+        if !desk.midi_here && sample.phase is .Waiting | .Lost { sample.phase = .NoChannel }
+        sample.jumps = f.jumps
+        if f.place(next) is .Some(p) { timecode_name(mut sample, p) }
+        desk.mtc = .Some(move f)
+    }
+    if desk.count.is_none() && show.utc_ms is .Some(utc) { desk.count = .Some(TimecodeCount { number: timecode_from_clock(setup.zone, utc, rate), frame }) }
+    desk.sound.clear()
+    if desk.encoder.take() is .Some(encoder) {
+        // Rates up to 30 have a frame of timecode to a picture, 50 and 60 one to two.
+        let nominal = rate.fps_nominal()
+        let parts: u64 = if nominal <= 30 { 1 } else if nominal <= 60 { 2 } else { 4 }
+        let count = nominal / parts
+        if nominal % parts == 0 && freemix.timecode_ltc.ltc_count_fits(count) && timecode_at(desk, frame, rate) is .Some(number) {
+            let label = freemix.timecode_ltc.ltc_label(number / parts, count, rate.is_drop_frame())
+            encoder.render(freemix.timecode_ltc.LtcLabel { timecode: label }, count, number % parts, parts, samples, mut desk.sound)
+            sample.sent = .Some(label)
+        }
+        desk.encoder = .Some(move encoder)
+    }
+    if sample.sent.is_none() && desk.midi_here && setup.midi is .Some(way) && way.sends() && timecode_at(desk, frame, rate) is .Some(number) {
+        let nominal = rate.fps_nominal()
+        let parts: u64 = if nominal <= 30 { 1 } else if nominal <= 60 { 2 } else { 4 }
+        let count = nominal / parts
+        if nominal % parts == 0 && freemix.timecode_ltc.ltc_count_fits(count) { sample.sent = .Some(freemix.timecode_ltc.ltc_label(number / parts, count, rate.is_drop_frame())) }
+    }
+    desk.sample = .Some(sample)
+}
+
+/// After the mixer's render: nothing else is on that side of the bus.
+priv fn timecode_stamp(desk: TimecodeDesk, mut mixer: freemix.live_audio.LiveAudio) {
+    if desk.sound.is_empty() || !(desk.setup is .Some(setup) && setup.output.is_some()) { return }
+    if desk.setup is .Some(setup) && setup.output is .Some(o) {
+        mixer.put_aux(o.bus.to_u64(), if o.side is .Left { 0 } else { 1 }, desk.sound)
+    }
+}
+
+/// After the sound of a frame was read: what the next frame goes by.
+priv fn observe_timecode(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore) {
+    let sample = media.with { live => live.timecode.sample }
+    if sample.is_none() && freemix.engine.authority_show_view(core.engine).house.sample.is_none() { return }
+    core.engine.runtime_update { mut show => freemix.engine.observe_house_timecode(mut show, sample) }
+}

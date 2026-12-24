@@ -1,0 +1,102 @@
+namespace freemix.live_video
+
+// A long Stinger clip keeps only its first pictures here. The rest comes from decoder passes, one picture
+// per pass at a time. A picture is found by its ordinal alone: every pass of one clip decodes the same file
+// from the start, so an ordinal shows the same picture whichever pass brought it. When the wanted one has
+// not come, the newest earlier one is HELD. The switcher owns the time and the cut, so neither ever waits.
+
+/// Where one paged picture belongs. Its picture follows the resident ones in `StingerPictures.frames`.
+@derive(Copy)
+priv struct StingerPlace {
+    pass: u64
+    ordinal: u64
+}
+
+/// The picture to show at `ordinal` of a clip of which only `head` pictures stay.
+priv fn paged_index(clip: StingerPictures, ordinal: u64) -> u64 {
+    let wanted = std.num.min(ordinal, clip.total - 1)
+    let head = clip.frames.len() - clip.places.len()
+    if wanted < head { return wanted }
+    let best = head - 1
+    let newest = head - 1
+    for i in 0..clip.places.len() {
+        let at = clip.places[i].ordinal
+        if at <= wanted && at > newest {
+            newest = at
+            best = head + i
+        }
+    }
+    best
+}
+
+/// As `install_stinger`, for a clip of `total` pictures of which `head` are the first ones.
+pub fn Cache.install_stinger_paged(mut cache: Cache, input: freemix.types.InputId,
+    move head: Vec<freemix.types.RawVideo>, total: u64) -> bool {
+    if total <= head.len() || total > 3600 { return false }
+    if !store_stinger(mut cache, input, move head, []) { return false }
+    for clip in mut cache.stingers { if clip.input == input { clip.total = total } }
+    true
+}
+
+/// Shows `frame` as ordinal `ordinal`, in place of the last picture of the same pass.
+pub fn Cache.page_stinger(mut cache: Cache, input: freemix.types.InputId, pass: u64, ordinal: u64,
+    move frame: freemix.types.RawVideo) -> bool {
+    for clip in mut cache.stingers {
+        if clip.input != input { continue }
+        let head = clip.frames.len() - clip.places.len()
+        if clip.total == 0 || ordinal < head || ordinal >= clip.total ||
+            frame.format != clip.frames[0].format || frame.data.len() != clip.frames[0].data.len() { return false }
+        for i in 0..clip.places.len() {
+            if clip.places[i].pass != pass { continue }
+            clip.places[i].ordinal = ordinal
+            clip.frames[head + i] = move frame
+            return true
+        }
+        clip.places.push(StingerPlace { pass, ordinal })
+        clip.frames.push(move frame)
+        return true
+    }
+    false
+}
+
+/// Forgets what a pass brought. Unknown passes are fine.
+pub fn Cache.forget_stinger_pass(mut cache: Cache, input: freemix.types.InputId, pass: u64) {
+    for clip in mut cache.stingers {
+        if clip.input != input { continue }
+        let head = clip.frames.len() - clip.places.len()
+        for i in 0..clip.places.len() {
+            if clip.places[i].pass != pass { continue }
+            let _ = clip.places.try_remove(i)
+            let _ = clip.frames.try_remove(head + i)
+            return
+        }
+        return
+    }
+}
+
+/// The ordinal that a render at `ordinal` shows now. None without a clip.
+pub fn Cache.stinger_ordinal(cache: Cache, input: freemix.types.InputId, ordinal: u64) -> Option<u64> {
+    for clip in cache.stingers {
+        if clip.input != input { continue }
+        if clip.total == 0 {
+            let count = if clip.order.is_empty() { clip.frames.len() } else { clip.order.len() }
+            return .Some(std.num.min(ordinal, count - 1))
+        }
+        let head = clip.frames.len() - clip.places.len()
+        let index = paged_index(clip, ordinal)
+        return .Some(if index < head { index } else { clip.places[index - head].ordinal })
+    }
+    .None
+}
+
+/// The first three codes of the picture a render at `ordinal` reads. For tests of hosts, which cannot see
+/// the stored pictures.
+pub fn stinger_tags(cache: Cache, input: freemix.types.InputId, ordinal: u64) -> Vec<(u64, u8, u8)> {
+    for clip in cache.stingers {
+        if clip.input != input { continue }
+        let index = clip_index(clip, ordinal.to_u32())
+        let data = clip.frames[index].data.view_of()
+        return [(data[0].to_u64(), data[1], data[2])]
+    }
+    []
+}

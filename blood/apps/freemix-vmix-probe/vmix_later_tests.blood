@@ -1,0 +1,186 @@
+namespace freemix_vmix_probe
+
+// Functions that go on after their answer, and those with a part for an editor
+// and a part for an operator.
+
+/// Runs `test_body` steps at `now` as the listener does between its requests.
+priv fn vp_until(mut presets: freemix.api.VmixPresets, from: u64, to: u64) needs { freemix.api.VmixHost } {
+    let now = from
+    while now <= to {
+        freemix.api.vmix_tick(mut presets, now)
+        now += 5
+    }
+}
+
+priv fn vp_gain(input: u64) -> i32 needs { freemix.ingress.Editors } {
+    let request = freemix.protocol.MixerDeskRequest { request_id: "probe", query: .Strips { offset: 0 } }
+    if freemix.ingress.Editors.mixer_desk(vp_caller(3, .Operator), request) is .Some(page) {
+        if page.reply is .Strips { strips, .. } { for row in strips { if row.input == vp_wire(input) { return row.gain_millidb } } }
+    }
+    1
+}
+
+test "vmix compat: a fade moves the fader over its time and leaves it to another hand" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let operator = vp_caller(3, .Operator)
+        assert vp_gain(1) == 0
+        assert vp_as(operator, "Function=SetVolumeFade&Input=1&Value=50,1000", "fade", mut presets) is .None
+        vp_until(mut presets, 1_000, 1_500)
+        // The last step was after 480 ms, which is 48 % of the way from 100 to 50.
+        let middle = vp_gain(1)
+        assert middle > freemix.api.vmix_level_to_millidb(75.5) && middle < freemix.api.vmix_level_to_millidb(76.5)
+        vp_until(mut presets, 1_505, 2_100)
+        assert vp_gain(1) == freemix.api.vmix_level_to_millidb(50.0) && presets.timed.is_empty()
+        // Someone sets the volume during a fade, and it stays there.
+        assert vp_as(operator, "Function=SetVolumeFade&Input=1&Value=0,1000", "again", mut presets) is .None
+        vp_until(mut presets, 1_000, 1_200)
+        assert vp_as(operator, "Function=SetVolume&Input=1&Value=80", "hand", mut presets) is .None
+        vp_until(mut presets, 1_205, 2_100)
+        assert vp_gain(1) == freemix.api.vmix_level_to_millidb(80.0) && presets.timed.is_empty()
+        // A newer fade of the same fader takes the place of the older one.
+        for (i, to) in [(0u64, 10u64), (1, 20)] { assert vp_as(operator, "Function=SetMasterVolumeFade&Value=${to},1000", "master-${i}", mut presets) is .None }
+        assert presets.timed.len() == 1
+        for wrong in ["50", "50,-1", "101,10", "50,10,10", "x,10"] {
+            assert vp_as(operator, "Function=SetVolumeFade&Input=1&Value=${wrong}", "wrong-${wrong}", mut presets) is .Some(_)
+        }
+        assert vp_as(vp_caller(2, .Graphics), "Function=SetVolumeFade&Input=1&Value=1,10", "grant", mut presets) == .Some("permission_denied: not authorized to change audio")
+    } } }
+}
+
+priv fn vp_layers() -> Vec<freemix.api.VmixInputLayer> needs { freemix.api.VmixHost } fails { freemix.ingress.AuthorityError } {
+    let desks = freemix.api.VmixDesks {}
+    let state = freemix.api.vmix_state(vp_caller(2, .Admin), freemix.ingress.Authority.snapshot()?, mut desks, freemix.api.VmixLive {},
+        freemix.api.VmixPresets.new(), true)
+    state.inputs[LAYERS - 1].layers.clone()
+}
+
+test "vmix compat: two layers take each other's place, and one undo step holds each layer's way" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let editor = vp_caller(2, .Graphics)
+        for (i, call) in [(0u64, "SetLayer2Zoom&Input=7&Value=0.5"), (1, "SetLayer2PanX&Input=7&Value=0.5"), (2, "SetLayer2CropX1&Input=7&Value=0.5")] {
+            assert "${vp_as(editor, "Function=${call}", "set-${i}", mut presets)}" == "Option.None"
+        }
+        for (i, query) in [(0u64, "SwapLayerAnimated&Input=7&Value=1,2,1000"), (1, "SwapLayerAnimated&Input=7&Value=4,1,300"), (2, "SetLayerAnimated&Input=7&Value=1,2,300")] {
+            let before = vp_layers()?
+            let (one, two) = if i == 1 { (3u64, 0u64) } else { (0u64, 1u64) }
+            assert "${vp_as(editor, "Function=${query}", "swap-${i}", mut presets)}" == "Option.None"
+            // The other layers of the input wait until these have arrived.
+            if presets.timed.is_empty() {
+                assert i == 2 && before[0].input == vp_wire(2)
+                continue
+            }
+            assert vp_as(editor, "Function=SwapLayerAnimated&Input=7&Value=3,4,10", "busy-${i}", mut presets) == .Some("the layers of the input are still moving")
+            vp_until(mut presets, 1_000, 1_150)
+            let half = vp_layers()?
+            assert half[one].position != before[one].position || before[one].position == before[two].position
+            vp_until(mut presets, 1_155, 2_100)
+            let after = vp_layers()?
+            assert presets.timed.is_empty()
+            // The places stay, and the inputs have changed them.
+            assert (after[one].input, after[two].input) == (before[two].input, before[one].input)
+            assert (after[one].position, after[two].position) == (before[one].position, before[two].position)
+            assert (after[one].crop, after[two].crop) == (before[one].crop, before[two].crop)
+            for k in 0..10 { if k != one && k != two { assert after[k] == before[k] } }
+        }
+        assert vp_as(editor, "Function=SwapLayerAnimated&Input=7&Value=1,11,10", "none", mut presets) == .Some("the input has no layer 11")
+    } } }
+}
+
+test "vmix compat: a clip plays by itself once its rule is saved by an editor and armed by an operator" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let (editor, operator) = (vp_caller(2, .Graphics), vp_caller(3, .Operator))
+        let revision = freemix.ingress.Authority.snapshot()?.revision
+        for (who, name) in [(editor, "editor"), (operator, "operator")] {
+            let .Some(why) = vp_as(who, "Function=AutoPlayOn&Input=3", "alone-${name}", mut presets) else { assert false }
+            assert why.contains("not authorized")
+        }
+        assert freemix.ingress.Authority.snapshot()?.revision == revision
+        let ask = freemix.protocol.TriggerEditRequest { request_id: "probe", action: .Input { input: CLIP } }
+        for (i, name, rules) in [(0u64, "AutoPlayOn", 1u64), (1, "AutoPlayOn", 1), (2, "AutoRestartOn", 2), (3, "AutoPauseOn", 3), (4, "AutoPlayOff", 2), (5, "AutoPlayOff", 2)] {
+            assert "${vp_also(operator, .Some(editor), "Function=${name}&Input=3", "auto-${i}", mut presets)}" == "Option.None"
+            let .Some(page) = freemix.server.ProductionHost.trigger_edit(operator, ask) else { assert false }
+            let .Sheet { sheet } = page.reply else { assert false }
+            assert sheet.rows.len() == rules && !(sheet.rows.any { row => row.state != .Armed })
+            // The clip goes to its start before it plays.
+            if i == 2 { assert freemix.ingress.Authority.snapshot()?.shortcuts.any { row => row.id == sheet.rows[0].rule.shortcut && row.name == "vMix auto restart" } }
+        }
+        // Rules that an operator took back are not armed on the way.
+        let _ = freemix.server.ProductionHost.trigger_edit(operator, freemix.protocol.TriggerEditRequest { request_id: "probe", action: .Disarm { input: CLIP } })
+        assert vp_also(operator, .Some(editor), "Function=AutoPlayOn&Input=3", "held", mut presets) == .Some("the input has trigger rules that no operator has armed")
+        assert vp_also(operator, .Some(editor), "Function=AutoPlayOn&Input=1", "camera", mut presets) == .Some("the input plays no media")
+    } } }
+}
+
+test "vmix compat: recordings of a live delay and events into the future end by themselves" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        // Each look at the delay finds a second more in it.
+        assert vp_asked("VideoDelayStartRecording&Input=1", mut presets) == ""
+        assert vp_asked("VideoDelayStartRecording&Input=1", mut presets) == ""
+        assert vp_asked("VideoDelayStopRecording&Input=1", mut presets) == "${freemix.protocol.LiveDelayOrder.Save { first: 430, end: 460 }}"
+        assert vp_asked("VideoDelayStopRecording&Input=1", mut presets) == "" && presets.delays.is_empty()
+        assert vp_asked("VideoDelayStartStopRecording&Input=1&Duration=2000", mut presets) == ""
+        let count = Gear.orders().len()
+        vp_until(mut presets, 1_000, 2_995)
+        assert Gear.orders().len() == count
+        vp_until(mut presets, 3_000, 3_010)
+        assert Gear.orders().len() == count + 1 && presets.delays.is_empty() && presets.timed.is_empty()
+
+        assert vp_asked("ReplayMarkInOutLiveFuture&Value=4", mut presets) == "${freemix.protocol.ReplayOperation.MarkIn}"
+        assert vp_asked("ReplayMarkInOutLiveFuture&Value=4", mut presets) == "a replay event is being marked already"
+        vp_until(mut presets, 1_000, 4_990)
+        assert Gear.orders().len() == count + 2
+        vp_until(mut presets, 4_995, 5_100)
+        let orders = Gear.orders()
+        assert orders.len() == count + 4 && presets.timed.is_empty()
+        assert orders[count + 2] == "${freemix.protocol.ReplayOperation.MarkOut}"
+        assert orders[count + 3] == "${freemix.protocol.ReplayOperation.CaptureMarks { name: .None }}"
+    } } }
+}
+
+test "vmix compat: event lists, speeds of events and backward play" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let a = vp_wire(DECK)
+        // List 3 is the second bin of the library, and starts empty.
+        assert vp_asked("ReplaySelectEvents3", mut presets) == "" && presets.replay_lists == [2, 0]
+        assert vp_asked("ReplayPlayLastEvent", mut presets) == "there is no replay event"
+        assert vp_asked("ReplaySelectEvents1", mut presets) == ""
+        assert vp_asked("ReplaySelectFirstEvent", mut presets) == ""
+        assert vp_asked("ReplayCopySelectedEvent&Value=2", mut presets) ==
+            "${freemix.protocol.ReplayOperation.Library { change: .Place { bin: 102, from: .None, events: [1], reels: [] } }}"
+        assert vp_asked("ReplaySelectEvents3", mut presets) == ""
+        assert vp_asked("ReplayPlayLastEvent", mut presets) == "${vp_cue(a, 1)}; ${vp_play(a)}"
+        assert vp_asked("ReplayMoveLastEvent&Value=4", mut presets) ==
+            "${freemix.protocol.ReplayOperation.Library { change: .Place { bin: 104, from: .Some(102), events: [1], reels: [] } }}"
+        assert vp_asked("ReplayMoveLastEvent&Value=20", mut presets) == "there is no replay event"
+        assert vp_asked("ReplaySelectEvents1", mut presets) == ""
+        assert vp_asked("ReplayMoveLastEvent&Value=20", mut presets) == "Value is a whole number from 0 to 19"
+
+        // Everything that is selected is meant, until another event is picked.
+        assert vp_asked("ReplaySelectAllEvents", mut presets) == ""
+        assert vp_asked("ReplaySetSelectedEventText&Value=Goal", mut presets) ==
+            "${freemix.protocol.ReplayOperation.RenameEvent { event: 1, name: "Goal" }}; ${freemix.protocol.ReplayOperation.RenameEvent { event: 2, name: "Goal" }}"
+        assert vp_asked("ReplaySelectLastEvent", mut presets) == ""
+        assert vp_asked("ReplayUpdateSelectedSpeedFromValue&Value=0.5", mut presets) == ""
+        let slow = "${freemix.protocol.ReplayOperation.Play { input: a, speed: .Half }}"
+        assert vp_asked("ReplayPlaySelectedEvent", mut presets) == "${vp_cue(a, 2)}; ${slow}"
+        // The next event has no speed of its own and is not slowed by this one.
+        assert vp_asked("ReplayPlayEvent&Value=1", mut presets) == "${vp_cue(a, 1)}; ${vp_play(a)}"
+        assert vp_asked("ReplayUpdateSelectedSpeedDefault", mut presets) == "" && presets.replay_speeds.is_empty()
+
+        assert vp_asked("ReplayRecorded", mut presets) == "${freemix.protocol.ReplayOperation.Live { input: a, live: false }}"
+        assert vp_asked("ReplaySetDirectionBackward", mut presets) == "${freemix.server.ReplayDeckOrder.Shuttle { input: a, permille: -1_000 }}"
+        assert vp_asked("ReplayFastForward&Value=8", mut presets) == "${freemix.server.ReplayDeckOrder.Shuttle { input: a, permille: 8_000 }}"
+        assert vp_asked("ReplayFastBackward&Value=17", mut presets) == "a replay channel shuttles at 16 times the full speed at most"
+        assert vp_asked("ReplayPause", mut presets) == "${freemix.protocol.ReplayOperation.Pause { input: a }}"
+        assert vp_asked("ReplayPlay", mut presets) == "${freemix.server.ReplayDeckOrder.Shuttle { input: a, permille: -1_000 }}"
+        freemix.api.vmix_tick(mut presets, 2_000)
+        assert presets.tickets.is_empty()
+        let .Some(why) = vp_as(vp_caller(3, .Operator), "Function=ReplayStopRecording", "stop", mut presets) else { assert false }
+        assert why == "permission_denied: not authorized to change what replay records"
+    } } }
+}

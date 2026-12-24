@@ -57,10 +57,10 @@ priv fn cue_angle(
     mut w: Worker, deck: freemix.replay.ReplayChannelId, id: freemix.replay.EventId, angle: Option<freemix.replay.CameraId>,
 ) -> ReplayDone needs { ReplayFeed } fails { LiveReplayError } {
     let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, id) else {
-        fail LiveReplayError.Refused { detail: "there is no event ${id.value}" }
+        fail LiveReplayError.Refused { code: "unknown_event", detail: "there is no event ${id.value}" }
     }
     if angle is .Some(a) {
-        if !event.has_angle(a) { refuse("event ${id.value} has no angle ${a.value}")? }
+        if !event.has_angle(a) { refuse("unknown_angle", "event ${id.value} has no angle ${a.value}")? }
     }
     for d in deck_targets(w, deck) {
         let c = freemix.replay.ReplayDecks.channel(w.decks, d)
@@ -103,10 +103,10 @@ priv fn show_live(mut w: Worker, deck: freemix.replay.ReplayChannelId, live: boo
     needs { ReplayFeed } fails { LiveReplayError } {
     if !live {
         leave_live(mut w, deck)
-        if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .None { refuse("the deck has no event to return to")? }
+        if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .None { refuse("nothing_cued", "the deck has no event to return to")? }
         return .Done
     }
-    if w.recording.is_empty() { refuse("no input is recorded for replay")? }
+    if w.recording.is_empty() { refuse("no_replay_inputs", "no input is recorded for replay")? }
     for d in deck_targets(w, deck) {
         let c = freemix.replay.ReplayDecks.channel(w.decks, d)
         let p = deck_player(w, d)
@@ -153,8 +153,8 @@ priv fn link_from(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { R
 
 priv fn set_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem>) -> ReplayDone
     fails { LiveReplayError } {
-    if items.len() > REPLAY_MAX_PLAYLIST { refuse("a playlist holds at most ${REPLAY_MAX_PLAYLIST} entries")? }
-    for x in items { if !is_replay_speed(x.permille) { refuse("playlist speed must be 25, 50, 75 or 100 percent")? } }
+    if items.len() > REPLAY_MAX_PLAYLIST { refuse("limit_reached", "a playlist holds at most ${REPLAY_MAX_PLAYLIST} entries")? }
+    for x in items { if !is_replay_speed(x.permille) { refuse("invalid_value", "playlist speed must be 25, 50, 75 or 100 percent")? } }
     let p = deck_player(w, deck)
     p.playlist = items.clone()
     p.playlist_index = .None
@@ -167,7 +167,7 @@ priv fn playlist_from_list(mut w: Worker, deck: freemix.replay.ReplayChannelId, 
     fails { LiveReplayError } {
     let entries = match (try freemix.replay.EventDatabase.list_playback(w.store.state.events, list)) {
         .Ok(x) => x,
-        .Err(_) => fail LiveReplayError.Refused { detail: "there is no event list ${list.value}" },
+        .Err(_) => fail LiveReplayError.Refused { code: "unknown_list", detail: "there is no event list ${list.value}" },
     }
     let items: Vec<ReplayPlaylistItem> = []
     for e in entries {
@@ -226,7 +226,7 @@ priv fn cue_entry(mut w: Worker, deck: freemix.replay.ReplayChannelId, index: u6
 priv fn step_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, forward: bool) -> ReplayDone
     needs { ReplayFeed } fails { LiveReplayError } {
     let .Some(index) = next_entry(w, deck, forward) else {
-        fail LiveReplayError.Refused { detail: "the playlist has no other event in that direction" }
+        fail LiveReplayError.Refused { code: "playlist_end", detail: "the playlist has no other event in that direction" }
     }
     cue_entry(mut w, deck, index, plays_on(freemix.replay.ReplayDecks.channel(w.decks, deck)))
     reset_output(mut w, deck)

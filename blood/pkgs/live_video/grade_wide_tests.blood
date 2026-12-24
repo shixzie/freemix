@@ -1,0 +1,104 @@
+namespace freemix.live_video
+
+// 8-bit grades shared over the task pool (SW-019): the bytes of one thread, and
+// what a frame of an animated grade costs.
+
+/// Layer 1 with every step of a grade, keyed on exposure, gain, power and mix.
+priv fn gwt_show(deep: bool) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.saturation = 1_200_000
+    let curves = freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 4000,3000 10000,10000") }
+    let hues = freemix.color.GradeHueCurves { hue_saturation: freemix.color.grade_hue_curve("300,400 2100,-300") }
+    let depth = freemix.color.GradeDepth { wheels: .Some(wheels), curves: .Some(curves), hues: .Some(hues), lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: 1_000 }) }
+    let (show, project) = gkl_show(freemix.model.GradeValues { saturation_milli: 1_100, depth: if deep { .Some(depth) } else { .None } })
+    show.inputs[1].source = .Device { stable_key: "synthetic" }
+    show.scenes[0].animation.tracks = [gkl_track("grade_exposure", [(0, -300, .Some(.SineInOut)), (600, 700, .None)])]
+    if deep {
+        show.scenes[0].animation.tracks.push(gkl_track("grade_gain", [(0, 900_000, .None), (600, 1_300_000, .None)]))
+        show.scenes[0].animation.tracks.push(gkl_track("grade_power", [(0, 800_000, .None), (600, 1_200_000, .None)]))
+        show.scenes[0].animation.tracks.push(gkl_track("grade_lut_mix", [(0, 200, .None), (600, 1_000, .None)]))
+    }
+    show.grading.program = .Some(.Inline { values: freemix.model.GradeValues { contrast_milli: 1_100 } })
+    (show, project)
+}
+
+priv fn gwt_cache() -> Cache fails { VideoError } {
+    let cache = Cache.new()
+    let table = glt_table() catch { _ => fail VideoError.InvalidGrade }
+    let _ = cache.luts.install(GLT_FILE, move table)
+    move cache
+}
+
+test "grade rows: a show graded by every worker has the bytes of one thread" {
+    provide { std.tasks.PoolTasks } {
+        for deep in [false, true] {
+            for (w, h) in [(64u64, 32u64), (322, 181), (1, 1)] {
+                let (show, project) = gwt_show(deep)
+                let sources = [noise_frame(2, w, h, false)].to_vec()
+                let scene: Bus = .Scene(freemix.types.SceneId { value: 1 })
+                let (one, all) = (gwt_cache()?, gwt_cache()?)
+                let last: Vec<u8> = []
+                for frame in [0u64, 100, 300] {
+                    show.current_frame = frame
+                    let a = provide { Raster.Cpu, Bands.Inline } { render_on(mut one, show, project, sources, scene, w, h)? }
+                    let b = provide { Raster.Cpu, Bands.Pooled } { render_on(mut all, show, project, sources, scene, w, h)? }
+                    assert a.data == b.data && (w == 1 || a.data != last)
+                    let c = provide { Raster.Cpu, Bands.Inline } { render_on(mut one, show, project, sources, .Program, w, h)? }
+                    let d = provide { Raster.Cpu, Bands.Pooled } { render_on(mut all, show, project, sources, .Program, w, h)? }
+                    assert c.data == d.data
+                    last = a.data.clone()
+                }
+            }
+        }
+    }
+}
+
+priv fn gwt_row(name: str, move times: Vec<u64>) -> str {
+    times.sort()
+    "${name} | ${times[0] / 1_000} | ${times[times.len() / 2] / 1_000} | ${times[times.len() - 1] / 1_000}\n"
+}
+
+/// One graded layer over a 1080p clip, 8 bits and light, still and keyed.
+priv fn gwt_time(who: str) -> str needs { Raster, Bands } fails { VideoError } {
+    let scene: Bus = .Scene(freemix.types.SceneId { value: 1 })
+    let sources = [noise_frame(2, 1920, 1080, true)].to_vec()
+    let out = ""
+    for (kind, deep) in [("basic values", false), ("every step", true)] {
+        let (keyed, project) = gwt_show(deep)
+        let still = keyed.clone()
+        still.scenes[0].animation.tracks = []
+        let bare = still.clone()
+        bare.grading.layers = []
+        for (name, start) in [("no grade", bare), ("still grade", still), ("keyed grade", keyed)] {
+            let show = start.clone()
+            let cache = gwt_cache()?
+            let codes: Vec<u64> = []
+            let light: Vec<u64> = []
+            // The first turns fill the caches.
+            for turn in 0..33 {
+                show.current_frame += 1
+                let a = std.perf.now_ns()
+                let _ = render_on(mut cache, show, project, sources, scene, 1920, 1080)?.data.len().black_box()
+                let b = std.perf.now_ns()
+                let _ = render_float_on(mut cache, show, project, sources, scene, 1920, 1080, live_float())?.data.len().black_box()
+                if turn >= 3 {
+                    codes.push(b - a)
+                    light.push(std.perf.now_ns() - b)
+                }
+            }
+            out.push(gwt_row("${who} | ${kind}, ${name} | 8 bits", move codes))
+            out.push(gwt_row("${who} | ${kind}, ${name} | light", move light))
+        }
+    }
+    move out
+}
+
+test "grade rows: times a frame of a keyed grade, when asked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(path) = std.sys.Env.var_non_empty("FM_GRADE_BENCH") else { return }
+        let text = "1080p frame of a scene | grade | path | best us | median us | worst us\n"
+        text.push(provide { Raster.Cpu, Bands.Inline } { gwt_time("one thread")? })
+        text.push(provide { Raster.Cpu, Bands.Pooled } { gwt_time("pooled")? })
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}

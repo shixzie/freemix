@@ -70,7 +70,7 @@ priv fn surface_with_replay(view: freemix.automation.SurfaceView, replay: Option
 }
 
 priv fn surface_deck_caller(operator: bool) -> freemix.ingress.CallerContext {
-    freemix.ingress.CallerContext { principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: if operator { .Operator } else { .Replay } }
+    freemix.ingress.CallerContext { principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: if operator { .Operator } else { .Replay }, via: .Some(.Surface) }
 }
 
 priv fn surface_deck_command(id: str, expected: Option<u64>, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandMessage {

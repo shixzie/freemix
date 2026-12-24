@@ -37,7 +37,22 @@ priv struct AuPatch { channels: u32, routes: Vec<AuPatchRoute> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct AuRoutes { locked: bool, intercom: Vec<AuIntercom>, patch: Option<AuPatch> }
+priv struct AuMonitor {
+    source: Option<str>
+    gain_millidb: Option<i32>
+    dim: Option<bool>
+    mute: Option<bool>
+    tap: str
+    cued: Vec<str>
+    /// How the headphone device does, and why it waits.
+    device: Option<str>
+    fault: Option<str>
+}
+
+/// What `monitor` leaves out is as the daemon was launched or the project says.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuRoutes { locked: bool, intercom: Vec<AuIntercom>, patch: Option<AuPatch>, monitor: Option<AuMonitor> }
 
 priv fn au_route_gain(name: str, about: str) -> AgentParam { agent_param(name, .Int { low: -96_000, high: 12_000 }, about) }
 
@@ -79,6 +94,37 @@ priv fn au_route_specs(mut out: Vec<AgentSpec>) {
         [agent_param("channels", .Int { low: 1, high: freemix.protocol.MAX_AUDIO_ROUTE_DEVICE_CHANNELS.to_i64() }, "Exact channel count of the device."),
             agent_param("routes", .Array { limit: freemix.protocol.MAX_AUDIO_ROUTE_PATCHES }, "Objects with bus, side, channel and gainMillidb.")]))
     out.push(agent_spec("audioRoutes.clearPatch", "Removes the patch, so the device is silent. A project edit.", .Audio, GX_EDIT, true, []))
+    out.push(agent_spec("audioRoutes.monitor", "Changes what the operator hears in the daemon's headphones, live: never a mix, never saved. Give exactly one of the values.",
+        .Audio, "audio", true, [agent_param("source", .Choice(au_monitor_sources()), "Bus to hear while nothing is cued.", true),
+            agent_param("mix", .Int { low: 1, high: 16 }, "Mix to hear while nothing is cued.", true), agent_param("output", .Id, "Output to hear while nothing is cued.", true),
+            agent_param("gainMillidb", .Int { low: -96_000, high: 12_000 }, "Level in thousandths of a dB.", true), agent_param("dim", .Flag, "True lowers the level by 20 dB.", true),
+            agent_param("mute", .Flag, "True is silence.", true), agent_param("tap", .Choice(["pfl", "afl"]), "Hear cues before or after the fader.", true),
+            agent_param("cue", .Id, "Input to hear instead of the source.", true), agent_param("uncue", .Id, "Input to cue no longer.", true),
+            agent_param("clearCues", .Flag, "True ends every cue.", true)]))
+}
+
+priv fn au_monitor_sources() -> Vec<str> { ["program", "master", "aux1", "aux2", "aux3", "aux4", "aux5", "aux6", "aux7"] }
+
+priv fn au_monitor_edit(args: std.json.Value) -> freemix.protocol.MonitorEdit fails { AgentError } {
+    let edits: Vec<freemix.protocol.MonitorEdit> = []
+    if agent_has(args, "source") {
+        let word = agent_text(args, "source")?
+        edits.push(.Source { source: match word { "program" => .Program, "master" => .Master, _ => .Aux { number: au_aux_number(word) } } })
+    }
+    if agent_has(args, "mix") { edits.push(.Source { source: .Mix { number: au_u32(args, "mix")?.to_u8() } }) }
+    if agent_has(args, "output") { edits.push(.Source { source: .Output { output: freemix.protocol.WireOutputId { value: agent_id(args, "output")? } } }) }
+    if agent_has(args, "gainMillidb") { edits.push(.Level { gain_millidb: au_i32(args, "gainMillidb")? }) }
+    if agent_has(args, "dim") { edits.push(.Dim { on: agent_bool(args, "dim")? }) }
+    if agent_has(args, "mute") { edits.push(.Mute { on: agent_bool(args, "mute")? }) }
+    if agent_has(args, "tap") { edits.push(.AfterFader { on: agent_text(args, "tap")? == "afl" }) }
+    if agent_has(args, "cue") { edits.push(.Cue { input: freemix.protocol.WireInputId { value: agent_id(args, "cue")? }, on: true }) }
+    if agent_has(args, "uncue") { edits.push(.Cue { input: freemix.protocol.WireInputId { value: agent_id(args, "uncue")? }, on: false }) }
+    if agent_has(args, "clearCues") {
+        if !agent_bool(args, "clearCues")? { fail agent_bad("clearCues") }
+        edits.push(.ClearCues)
+    }
+    if edits.len() != 1 { fail agent_bad("source") }
+    edits[0]
 }
 
 /// Every object of an array, checked against `params`.
@@ -136,6 +182,7 @@ priv fn au_route_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fai
             }
             .SetPatch { patch: .Some(freemix.protocol.AudioPatch { channels: au_u32(args, "channels")?, routes: move routes }) }
         },
+        "audioRoutes.monitor" => .Monitor { edit: au_monitor_edit(args)? },
         "audioRoutes.clearPatch" => .SetPatch { patch: .None },
         _ => fail agent_unsupported(),
     }
@@ -167,5 +214,16 @@ priv fn au_routes_data(m: freemix.protocol.AudioRoutesMessage) -> std.json.Value
             channel: r.channel, gain_millidb: r.gain_millidb,
         } } })
     }
-    agent_value(AuRoutes { locked: m.locked, intercom: move intercom, patch: move patch })?
+    let monitor: Option<AuMonitor> = .None
+    if m.monitor is .Some(desk) {
+        monitor = .Some(AuMonitor {
+            source: match desk.source {
+                .None => .None, .Some(.Program) => .Some("program"), .Some(.Master) => .Some("master"), .Some(.Aux { number }) => .Some("aux${number}"),
+                .Some(.Mix { number }) => .Some("mix${number}"), .Some(.Output { output }) => .Some("output${output.value}"),
+            },
+            gain_millidb: desk.gain_millidb, dim: desk.dimmed, mute: desk.muted, tap: if desk.after_fader { "afl" } else { "pfl" },
+            cued: desk.cues.map { id => "${id.value}" }, device: desk.device.clone(), fault: desk.fault.clone(),
+        })
+    }
+    agent_value(AuRoutes { locked: m.locked, intercom: move intercom, patch: move patch, monitor: move monitor })?
 }

@@ -227,12 +227,12 @@ priv fn omt_send_deep(mut desk: OmtDesk, mut live: MediaState, show: freemix.eng
     let options = freemix.live_video.FloatOptions { pixel: .Rgba32F, map_hdr_sources: true }
     for route in routes {
         let drawn: Option<freemix.types.RawVideo> = match route {
-            .Bus(bus) => try PictureRenderer.light(mut live.video, show, p, live.frames, .Bus(bus), options, true),
+            .Bus(bus) => try PictureRenderer.light(mut live.video, show, p, mut live.frames, .Bus(bus), options, true),
             .Output(id) => {
                 let i = output_cache(mut live.output_caches, id)
                 live.video.swap_rasters(mut live.output_caches[i].rasters)
                 let made: Option<freemix.types.RawVideo> =
-                    try PictureRenderer.light(mut live.video, show, p, live.frames, .Output(id), options, true)
+                    try PictureRenderer.light(mut live.video, show, p, mut live.frames, .Output(id), options, true)
                 live.video.swap_rasters(mut live.output_caches[i].rasters)
                 move made
             }

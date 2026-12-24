@@ -10,7 +10,6 @@ namespace freemix.replay
 /// the same input, because their clocks and their coverage differ.
 pub const RECORDED_CAMERA_BASE: u64 = 1_099_511_627_776
 pub const RECORDINGS_ROOT: StorageRootId = StorageRootId { value: 2 }
-pub const MAX_RECORDINGS: u64 = 4_096
 /// Longest event that refers to recordings, in frames.
 pub const MAX_RECORDED_EVENT_FRAMES: u64 = 36_000
 /// A recording whose place in time is less certain than this is of no use as an angle.
@@ -64,6 +63,8 @@ pub struct RecordingRef {
     @std.Json(omit_empty: true) pub skip: Option<u64> = .None
     /// The file has the sender's clock, not the session's. Its pictures may be this many frames early or late.
     @std.Json(omit_empty: true) pub loose: Option<u32> = .None
+    /// Milliseconds of sound in the file before its first picture, which is frame 0.
+    @std.Json(omit_empty: true) pub lead_ms: Option<u64> = .None
 }
 
 priv fn recording_ns(num: u64, den: u64, frames: u64) -> u64 {
@@ -131,7 +132,7 @@ pub fn RecordingRef.validate(r: RecordingRef) fails { ReplayError } {
     if r.width == 0 || r.height == 0 || r.width > 8192 || r.height > 8192 { fail bad }
     if r.fps_den == 0 || r.fps_den > 1001 || r.fps_num < r.fps_den || r.fps_num > r.fps_den * MAX_REEL_FPS { fail bad }
     if r.zero_ns < 0 || r.zero_ns > 3_000_000_000_000_000_000 { fail bad }
-    if r.start >= r.end || r.end > 4_294_967_295 || (r.skip ?? 0) > 4_294_967_295 || (r.loose ?? 0) > MAX_LOOSE_FRAMES { fail bad }
+    if r.start >= r.end || r.end > 4_294_967_295 || (r.skip ?? 0) > 4_294_967_295 || (r.loose ?? 0) > MAX_LOOSE_FRAMES || (r.lead_ms ?? 0) > 3_600_000 { fail bad }
     let last = r.start
     for g in r.gaps {
         // A file begins and ends with a frame that it has.
@@ -176,7 +177,6 @@ pub fn ReplayState.put_recording(mut state: ReplayState, r: RecordingRef) fails 
             return
         }
     }
-    if state.recordings.len() >= MAX_RECORDINGS { fail ReplayError.TooManySegments }
     state.recordings.push(r.clone())
 }
 
@@ -206,7 +206,6 @@ pub fn ReplayState.release_recordings(mut state: ReplayState) -> u64 {
 }
 
 priv fn validate_recordings(state: ReplayState) fails { ReplayError } {
-    if state.recordings.len() > MAX_RECORDINGS { fail ReplayError.TooManySegments }
     let seen = Set.new<u64>()
     for r in state.recordings {
         r.validate()?
@@ -220,56 +219,56 @@ priv fn validate_recordings(state: ReplayState) fails { ReplayError } {
     }
 }
 
-/// Times that events and unfinished exports show of one camera.
-priv fn recorded_ranges(state: ReplayState, camera: CameraId) -> Vec<TimelineRange> {
-    let out: Vec<TimelineRange> = []
-    for e in state.events.events { if ReplayEvent.has_angle(e, camera) { out.push(e.timeline) } }
-    for j in state.exports.jobs {
-        if j.state.is_terminal() { continue }
-        for c in j.reel.clips { if c.angle == camera { out.push(c.source) } }
+/// Lets the timeline find frames in every recording whose file is there. Nothing is listed frame by
+/// frame, so this costs the same however many events show them.
+pub fn ReplayState.observe_recordings(state: ReplayState, mut timeline: SourceTimeline) {
+    timeline.recordings = Vec.new()
+    for r in state.recordings {
+        if RollingSegmentCatalog.segment(state.catalog, r.segment) is .Some(_) { timeline.recordings.push(r.clone()) }
     }
-    out.sort()
-    move out
 }
 
-/// Describes every frame that is referred to in the timeline, again from the
-/// start, because an earlier part of a recording may be added after a later one.
-pub fn ReplayState.observe_recordings(state: ReplayState, mut timeline: SourceTimeline) fails { ReplayError } {
-    let cameras: Vec<CameraId> = []
-    for t in timeline.tracks { if t.camera_id.is_recorded() { cameras.push(t.camera_id) } }
-    for r in state.recordings {
-        let .Some(camera) = recorded_camera(r.input) else { continue }
-        if cameras.contains(camera) { continue }
-        cameras.push(camera)
-        timeline.tracks.push(CameraTrack { camera_id: camera, epoch: 0, observations: [] })
+priv fn recorded_observation(r: RecordingRef, offset: u64) -> SourceObservation {
+    let at_ns = r.time_at(offset)
+    SourceObservation { synchronized_at_ns: at_ns, source_sequence: at_ns.to_u64(), source_frame: offset, discontinuity_epoch: 0 }
+}
+
+/// The picture on screen at `at_ns`, which may be older than a gap there or the end of a file.
+priv fn recorded_at(timeline: SourceTimeline, camera: CameraId, at_ns: i64) -> Option<SourceObservation> {
+    let found: Option<u64> = .None
+    let newest: i64 = std.i64.MIN
+    for i in 0..timeline.recordings.len() {
+        let start = timeline.recordings[i].time_at(timeline.recordings[i].start)
+        if recorded_camera(timeline.recordings[i].input) != .Some(camera) || start > at_ns || start < newest { continue }
+        found = .Some(i)
+        newest = start
     }
-    for camera in cameras {
-        for t in mut timeline.tracks { if t.camera_id == camera { t.observations = [] } }
-        let files: Vec<(i64, u64)> = []
-        for i in 0..state.recordings.len() {
-            let r = state.recordings[i]
-            if recorded_camera(r.input) == .Some(camera) && RollingSegmentCatalog.segment(state.catalog, r.segment).is_some() {
-                files.push((r.range().start_ns, i))
-            }
-        }
-        files.sort()
-        let wanted = recorded_ranges(state, camera)
-        let last: Option<i64> = .None
-        for (_, i) in files {
-            let r = state.recordings[i]
-            for range in wanted {
-                let from = std.num.max<u64>(r.offset_at(range.start_ns), r.start)
-                let to = std.num.min<u64>(r.offset_at(range.end_ns - 1) + 1, r.end)
-                // The picture on screen at the in point may be older than a gap there.
-                while from > r.start && r.frame_of(from).is_none() { from -= 1 }
-                for offset in from..std.num.max<u64>(from, to) {
-                    if r.frame_of(offset).is_none() { continue }
-                    let at_ns = r.time_at(offset)
-                    if last is .Some(before) && at_ns <= before { continue }
-                    let _ = SourceTimeline.observe(mut timeline, camera, at_ns, at_ns.to_u64(), offset)?
-                    last = .Some(at_ns)
-                }
-            }
-        }
+    let i = found ?? return .None
+    let r = timeline.recordings[i].clone()
+    let offset = min_u64(r.offset_at(at_ns), r.end - 1)
+    while offset > r.start && r.frame_of(offset).is_none() { offset -= 1 }
+    .Some(recorded_observation(r, offset))
+}
+
+/// The frames of recordings whose time lies inside `range`.
+priv fn recorded_frames(timeline: SourceTimeline, camera: CameraId, range: TimelineRange) -> Option<FrameSpan> {
+    let out: Option<FrameSpan> = .None
+    for r in timeline.recordings {
+        if recorded_camera(r.input) != .Some(camera) || !r.range().overlaps(range) { continue }
+        let from = max_u64(r.offset_at(range.start_ns), r.start)
+        if r.time_at(from) < range.start_ns { from += 1 }
+        let to = min_u64(r.offset_at(range.end_ns - 1) + 1, r.end)
+        while from < to && r.frame_of(from).is_none() { from += 1 }
+        while to > from && r.frame_of(to - 1).is_none() { to -= 1 }
+        if from >= to { continue }
+        let count = (r.frame_of(to - 1) ?? 0) + 1 - (r.frame_of(from) ?? 0)
+        let first = recorded_observation(r, from)
+        let last = recorded_observation(r, to - 1)
+        let span = out ?? FrameSpan { camera_id: camera, first, last, frame_count: 0, discontinuities: 0 }
+        if first.synchronized_at_ns < span.first.synchronized_at_ns { span.first = first }
+        if last.synchronized_at_ns > span.last.synchronized_at_ns { span.last = last }
+        span.frame_count += count
+        out = .Some(span)
     }
+    out
 }

@@ -1,0 +1,47 @@
+namespace freemix_cli_main
+
+// Agent methods for the show's timecode source. `clocks.list` reads it.
+
+priv fn agent_timecode_specs(mut out: Vec<AgentSpec>) {
+    out.push(agent_spec("clocks.setTimecode", "Let timed playlist starts, wall clocks and the timecode of new recordings go by SMPTE linear timecode (LTC) in an input's sound, or send the show's own timecode as sound on one side of an aux bus, or both. It replaces every setting. While the source is lost the time goes on by the server's clock from where it was, and timecode.alarm in clocks.list is true. A start that is due by the new time happens at once.",
+        .Graphics, "edit", true, [
+        agent_param("input", .Id, "The input whose sound carries the timecode. It must be playing; mute its strip. Without it, only the output is used.", true),
+        agent_param("channel", .Int { low: 1, high: 16 }, "Channel of that input, from 1. Default 1.", true),
+        agent_param("zone", .Text { bytes: freemix.protocol.MAX_CLOCK_ZONE_BYTES }, "The zone whose time of day the labels show, such as Europe/Madrid, UTC or UTC+05:30."),
+        agent_param("rate", .Choice(["24", "25", "30"]), "Frames a second on the label; 30 also for 29.97. Found out without it.", true),
+        agent_param("hold_ms", .Int { low: 0, high: freemix.protocol.MAX_CLOCK_TIMECODE_HOLD_MS.to_i64() }, "How long a dropout is bridged before the source counts as lost. Default 2000.", true),
+        agent_param("starts", .Flag, "Timed playlist starts go by it. Default true.", true),
+        agent_param("clocks", .Flag, "Clocks that show or count to a time of day go by it. Default true.", true),
+        agent_param("recording", .Flag, "New recordings take their timecode from it. Default true.", true),
+        agent_param("output_bus", .Choice(["a", "b", "c", "d", "e", "f", "g"]), "Aux bus that gets the show's timecode as sound. Whatever else is on that side of the bus is replaced.", true),
+        agent_param("output_side", .Choice(["left", "right"]), "Side of the aux bus. Default left.", true),
+        agent_param("midi", .Choice(["in", "out", "both"]), "MIDI timecode of the device that the daemon was started with (--timecode-midi): in is the source instead of input, out sends the show's timecode there.", true),
+        agent_param("output_level_db", .Int { low: -60, high: 0 }, "Peak level in dBFS. Default -18.", true),
+    ]))
+    out.push(agent_spec("clocks.clearTimecode", "Go by the server's clock again and send no timecode. The time of day can jump back to it at once.", .Graphics, "edit", true, []))
+}
+
+priv fn agent_timecode_source(args: std.json.Value) -> freemix.protocol.ClockDeskTimecode fails { AgentError } {
+    let t = freemix.protocol.ClockDeskTimecode { zone: agent_text(args, "zone")?, input: agent_optional_input(args, "input")? }
+    if agent_has(args, "channel") { t.channel = agent_ranged(args, "channel", 1, 16)?.to_u8() }
+    if agent_has(args, "rate") {
+        t.rate = match agent_text(args, "rate")? { "24" => .Some(24u8), "25" => .Some(25u8), "30" => .Some(30u8), _ => fail agent_bad("rate") }
+    }
+    if agent_has(args, "hold_ms") { t.hold_ms = agent_ranged(args, "hold_ms", 0, freemix.protocol.MAX_CLOCK_TIMECODE_HOLD_MS.to_i64())?.to_u32() }
+    if agent_has(args, "starts") { t.starts = agent_bool(args, "starts")? }
+    if agent_has(args, "clocks") { t.clocks = agent_bool(args, "clocks")? }
+    if agent_has(args, "recording") { t.recording = agent_bool(args, "recording")? }
+    if agent_has(args, "midi") {
+        t.midi = match agent_text(args, "midi")? { "in" => .Some(.In), "out" => .Some(.Out), "both" => .Some(.Both), _ => fail agent_bad("midi") }
+    }
+    if agent_has(args, "output_bus") {
+        let bus = match agent_text(args, "output_bus")? { "a" => 1u8, "b" => 2u8, "c" => 3u8, "d" => 4u8, "e" => 5u8, "f" => 6u8, "g" => 7u8, _ => fail agent_bad("output_bus") }
+        let o = freemix.protocol.ClockDeskTimecodeOutput { bus, side: .Left }
+        if agent_has(args, "output_side") {
+            o.side = match agent_text(args, "output_side")? { "left" => .Left, "right" => .Right, _ => fail agent_bad("output_side") }
+        }
+        if agent_has(args, "output_level_db") { o.level_millidb = agent_ranged(args, "output_level_db", -60, 0)? * 1000 }
+        t.output = .Some(o)
+    } else if agent_has(args, "output_side") || agent_has(args, "output_level_db") { fail agent_bad("output_bus") }
+    t
+}

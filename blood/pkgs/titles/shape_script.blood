@@ -316,6 +316,9 @@ fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64, old_ke
     plan.read_places(data, face, tags, old_kern)
     let (language, which) = face.language(data, tags)
     if language == 0 { return plan }
+    // Glyphs that a place on the axes swaps for others come before all else.
+    let varied = plan.mixed(data, face, language, [("rvrn", MASK_ALL, false)])
+    if varied.len() > 0 { plan.first.push(move varied) }
     let required = be16(data, language + 2)
     if required != 65_535 {
         let stage: Vec<PlanLookup> = []

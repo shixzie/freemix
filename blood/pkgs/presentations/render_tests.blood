@@ -50,7 +50,9 @@ test "presentation input: programs are found by absolute path only, and are told
         assert drawn_page(name) == page
     }
     let settings = office_settings()
-    for word in ["DisableMacrosExecution", "DisableActiveContent", "BlockUntrustedRefererLinks", "ooInetProxyType"] { assert settings.contains(word) }
+    for word in ["DisableMacrosExecution", "BlockUntrustedRefererLinks", "ooInetProxyType"] { assert settings.contains(word) }
+    // It would take the charts out of the slides.
+    assert !settings.contains("DisableActiveContent")
     let words = walled_args(.Namespace { program: "/usr/bin/unshare", user: true }, "/usr/bin/soffice", ["a b", "$$(id)"])
     assert words[0] == "-c" && words[words.len() - 1] == "$$(id)" && words.contains("-n")
 }
@@ -195,4 +197,32 @@ test "presentation input: a PDF has as many pages as were drawn, and the next st
             }
         }
     } }
+}
+
+test "presentation input: a program that is installed as a link is found, and a dangling link is not" {
+    provide { RenderRig } {
+        let tmp = std.test.TempDir.with_prefix("fm-draw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let real = fake_program(dir, "office.bin", "exit 0")?
+        std.sys.Fs.symlink(real, "${dir}/soffice")?
+        std.sys.Fs.symlink("${dir}/gone", "${dir}/mutool")?
+        assert is_program("${dir}/soffice") && !is_program("${dir}/mutool") && !is_program(dir)
+    }
+}
+
+test "presentation input: CDATA in a deck is the title and the notes a person reads" {
+    let wrapped: str = "Q3 <![CDATA[<b> & é]]><![CDATA[]]>!"
+    let slides = pictures(1)
+    slides[0].tree = std.text.replace(title_shape("WRAPPED"), "WRAPPED", wrapped)
+    assert pptx_deck(slides)?.pages[0].title == "Q3 <b> & é!"
+    assert pptx_body_text("<p:notes><p:sp><p:ph type=\"body\"/><a:p><a:t>${wrapped}</a:t></a:p></p:sp></p:notes>")? == "Q3 <b> & é!"
+    let note: str = "<presentation:notes><draw:frame><draw:text-box><text:p>${wrapped}</text:p></draw:text-box></draw:frame></presentation:notes>"
+    let content = "<office:document-content><office:body><draw:page draw:master-page-name=\"M\"><draw:frame presentation:class=\"title\"><draw:text-box><text:p>${wrapped}</text:p></draw:text-box></draw:frame>${note}</draw:page></office:body></office:document-content>"
+    let styles = "<office:document-styles><style:page-layout style:name=\"PM\"><style:page-layout-properties fo:page-width=\"28cm\" fo:page-height=\"21cm\"/></style:page-layout><style:master-page style:name=\"M\" style:page-layout-name=\"PM\"/></office:document-styles>"
+    let bytes = zip_of([("content.xml", std.bytes.of_str(content)), ("styles.xml", std.bytes.of_str(styles))])
+    let page = read_deck_pages(.Odp, bytes.view_of(), 10, 10_000_000)?.pages[0].clone()
+    assert page.title == "Q3 <b> & é!" && page.notes == "Q3 <b> & é!"
+    slides[0].tree = std.text.replace(title_shape("OPEN"), "OPEN", "<![CDATA[never closed")
+    assert (try pptx_deck(slides)).is_err()
 }

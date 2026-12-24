@@ -57,6 +57,7 @@ priv fn ob_desk_reason(text: str) -> freemix.ui.GuideText {
         "the queue of this channel is not open" => ob_reading(),
         "the queue has no such place" => ob_text("The queue has no such place.", "La cola no tiene ese lugar."),
         "a padlock holds the settings of this channel" => ob_padlocked(),
+        "the project padlock holds the queue" => ob_reason("project_locked"),
         "the channel already shows this input" => ob_reason("already_on_air"),
         "the channel is off; take the input instead" => ob_text("This channel is off. Take the input instead.", "Este canal está apagado. Saca la entrada al aire."),
         "this overlay channel is already off" => ob_text("This channel is already off.", "Este canal ya está apagado."),

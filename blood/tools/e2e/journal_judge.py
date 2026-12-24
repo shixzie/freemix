@@ -170,7 +170,8 @@ def failing(where, root, base, seed, ran):
     if not errors:
         note(disk_never_failed=1)
     for l in errors:
-        if "navailable" not in l:
+        # "Unknown" is right only while the authority itself is in doubt.
+        if "navailable" not in l and not ("OutcomeUnknown" in l and "uncertain=true" in l):
             anomaly(where, "untyped error %s" % l)
     note(rounds=1, torn_tail=shape(root)["torn"], errors=len(errors), fenced="uncertain=true" in "".join(errors))
     judge(where, ran, root, base, seed)

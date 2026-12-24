@@ -92,3 +92,9 @@ test "remote production: the short remote-VERB forms are the same commands" {
         assert parse_remote(line)? == remote_parsed("127.0.0.1:9 ${row.1}")?
     }
 }
+
+test "presentation input: an agent's page answer is not taken for an old one" {
+    // It has no show revision, so it keeps the one of the session.
+    assert agent_without_revision("pages.get") && agent_without_revision("replay.status")
+    assert !agent_without_revision("pages.turn") && !agent_without_revision("graphics.titles")
+}

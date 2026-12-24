@@ -51,6 +51,9 @@ pub service ProductionHost default ProductionHost.Unavailable {
         -> Option<Result<freemix.protocol.StatisticsMessage, freemix.protocol.CommandResult>>
     fn surface_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.SurfaceDeskRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.SurfaceDeskMessage, freemix.protocol.CommandResult>>
+    /// `None` when this daemon opens no sources.
+    fn admissions(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.AdmissionRequest, _now_ms: u64)
+        -> Option<Result<freemix.protocol.AdmissionMessage, freemix.protocol.CommandResult>> { .None }
     /// `None` when this daemon has no sealed capture relay.
     fn relay_desk(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.RelayDeskRequest)
         -> Option<Result<freemix.protocol.RelayDeskMessage, freemix.protocol.CommandResult>> { .None }
@@ -80,6 +83,9 @@ pub service ProductionHost default ProductionHost.Unavailable {
     /// The vMix type name of every input, such as `Video` or `GT`.
     fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)>
     fn playlist_running() -> bool
+    /// What the project says and no snapshot does. Only for code of this
+    /// process: it names displays, which clients without the grant never see.
+    fn show_facts() -> ShowFacts { ShowFacts {} }
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {
@@ -201,6 +207,8 @@ priv fn dispatch_scripts(mut core: ServerCore, index: u64, session: u64,
     if !freemix.protocol.script_desk_allows(caller.role, caller.web) {
         return media_refusal(mut core, index, session, id, "permission_denied", "script desk denied", now_ms)
     }
+    let change: Option<DeskChange> = if request.module is .Some(piece) { desk_change(caller, request.retry_key, "module:${std.json.encode(piece)}") } else { .None }
+    if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(page) = ProductionHost.script_desk(caller, request) else {
         return media_refusal(mut core, index, session, id, "unavailable", "no script service", now_ms)
     }
@@ -214,9 +222,11 @@ priv fn dispatch_scripts(mut core: ServerCore, index: u64, session: u64,
     }
     if !matches || page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||
         !page.safe_for(caller.role, caller.web) ||
-        enqueue_server_message_at(mut core, index, .ScriptDesk(page), now_ms) is .InvalidMessage {
+        enqueue_server_message_at(mut core, index, .ScriptDesk(page.clone()), now_ms) is .InvalidMessage {
         return media_refusal(mut core, index, session, id, "internal", "invalid script answer", now_ms)
     }
+    // A piece that was not taken is answered with what is wrong with it.
+    if page.reply is .Module { module } && module.problem.is_none() { desk_made(mut core, index, change, .Page(.ScriptDesk(page.clone()))) }
     dispatch_report(core, session, .Handled, true)
 }
 
@@ -234,14 +244,17 @@ priv fn dispatch_feeds(mut core: ServerCore, index: u64, session: u64,
         (request.ask is .Change { .. } && (caller.web || !caller.role.allows_edit())) {
         return media_refusal(mut core, index, session, id, "permission_denied", "data feed access denied", now_ms)
     }
+    let change: Option<DeskChange> = if request.ask is .Change { order } { desk_change(caller, request.retry_key, "feed:${std.json.encode(order)}") } else { .None }
+    if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(page) = ProductionHost.feed_desk(caller, request) else {
         return media_refusal(mut core, index, session, id, "unavailable", "no data feed service", now_ms)
     }
     if !page.answers(request) || core.sessions[index].server != .Some(page.server.clone()) ||
         !page.safe_for(caller.role, caller.web) ||
-        enqueue_server_message_at(mut core, index, .FeedDesk(page), now_ms) is .InvalidMessage {
+        enqueue_server_message_at(mut core, index, .FeedDesk(page.clone()), now_ms) is .InvalidMessage {
         return media_refusal(mut core, index, session, id, "internal", "invalid data feed answer", now_ms)
     }
+    if page.reply is .Taken { .. } { desk_made(mut core, index, change, .Page(.FeedDesk(page.clone()))) }
     dispatch_report(core, session, .Handled, true)
 }
 

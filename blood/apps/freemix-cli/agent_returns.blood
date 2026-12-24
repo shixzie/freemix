@@ -1,0 +1,65 @@
+namespace freemix_cli_main
+
+// The fields of each read's answer, besides method, engine, project, log, epoch
+// and revision, which every answer has. `[]` marks a list. The conformance
+// script compares these with what the real daemon sends.
+
+/// "" where it is not stated.
+priv fn agent_returns(spec: AgentSpec) -> str {
+    if spec.write { return "accepted, command, retryKey" }
+    match spec.path {
+        "show.get" => "name, frame, fpsNumerator, fpsDenominator, program, preview, desiredProgram, desiredPreview, transitionFrame, transitionFrames, manual, blackTarget, blackLevel, inputCount, mixes[], locked, undoDepth, redoDepth, nextUndo, nextRedo",
+        "inputs.list" => "items[], total, next",
+        "inputs.get" => "id, name, category, color, movie, live, preview, locked, paused, closed, offline, preparing, frozen, freeze, freezeReason, reload",
+        "mixes.list" => "items[], stingers[]",
+        "overlays.list" | "multiview.get" => "items[]",
+        "playlist.get" => "frame, loopMode, state, entry, items[], total, next, starts[], nextStart",
+        "outputs.get" => "recorders[], streams[]",
+        "cues.list" => "frame, lists[]",
+        "cues.get" => "frame, status, offset, next_offset, cues[]",
+        "clocks.list" => "frame, offset, total, next_offset, clocks[], timecode",
+        "feeds.mappings" => "run, start, total, next_start, mappings[]",
+        "feeds.sources" | "data.sources" => "run, start, total, next_start, sources[]",
+        "scripts.list" => "frame, scripts[]",
+        "scripts.log" => "frame, lines[], more, next_after",
+        "iso.status" => "run, take, pending, closing, state, first_frame, skipped, lanes[]",
+        "titles.list" | "titles.takeable" => "offset, total, next, titles[]",
+        "titles.get" => "title, name, titleRevision, offset, total, next, fields[]",
+        "scenes.list" => "offset, total, next, scenes[]",
+        "scenes.layers" => "scene, width, height, flatten, offset, total, next, layers[]",
+        "animation.tracks" => "owner, id, width, height, inMs, outMs, staggerMs, offset, total, next, tracks[]",
+        "animation.targets" => "owner, id, offset, total, next, targets[]",
+        "sets.list" | "sets.live" => "offset, total, next, sets[]",
+        "sets.layers" => "scene, offset, total, next, layers[]",
+        "sets.presets" => "scene, offset, total, next, presets[]",
+        "sets.cameras" => "scene, camera, offset, total, next, cameras[]",
+        "mixer.get" => "offset, total, next_offset, soloed, strips[], master, aux[]",
+        "mixer.buses" => "offset, total, next_offset, buses[], master, aux[]",
+        "mixer.patch" => "input, mapped, channels, routes[]",
+        "mic.get" => "fingerprint, groups[], live",
+        "plugins.get" => "offset, total, next_offset, inputs[]",
+        "grades.targets" | "grades.layers" => "scene, offset, total, next, targets[]",
+        "grades.library" => "offset, total, next, grades[]",
+        "grades.luts" => "offset, total, next, luts[]",
+        "overlayDesk.channels" => "offset, total, next, channels[]",
+        "overlayDesk.queue" => "channel, offset, total, next, queue[]",
+        "overlayDesk.sources" => "offset, total, next, inputs[]",
+        "overlayDesk.outputs" => "offset, total, next, outputs[]",
+        "dsp.get" => "input, name, generation, fingerprint, locked, switchedLive, rack",
+        "cuesheets.get" => "list, name, unavailable, busyList, offset, total, next, cues[]",
+        "medialists.list" | "medialists.live" => "offset, total, next, lists[]",
+        "triggers.list" => "inputs[]",
+        "triggers.get" => "input, generation, fingerprint, locked, nextRule, rules[]",
+        "designs.get" => "title, name, width, height, background, fonts[], elements, fields, groups",
+        "designs.elements" | "designs.fields" | "designs.groups" => "title, part, offset, next, rows[]",
+        "browser.list" => "run, pages[]",
+        "alerts.list" => "alerts[], notifications[], webhook",
+        "alerts.rules" => "saved, version, rules[]",
+        "telestrator.list" => "run, boards[]",
+        "control.status" => "controller, since_utc_ms, stop_after_seconds",
+        "shortcuts.list" => "items[], total",
+        "ptz.list" => "run, closing, cameras[]",
+        "delays.list" => "run, items[]",
+        _ => "",
+    }
+}

@@ -10,8 +10,8 @@ namespace freemixd_main
 // The routes run on the server's own thread, as everything here does. They
 // copy bounded buffers and never decode or encode a picture.
 
-priv const GUEST_MEDIA_PATHS: [str; 6] = ["/v1/guest/media/open", "/v1/guest/media/sound", "/v1/guest/media/picture", "/v1/guest/media/close",
-    "/v1/guest/media/rtc", "/v1/guest/media/rtc/state"]
+priv const GUEST_MEDIA_PATHS: [str; 7] = ["/v1/guest/media/open", "/v1/guest/media/sound", "/v1/guest/media/picture", "/v1/guest/media/close",
+    "/v1/guest/media/rtc", "/v1/guest/media/rtc/servers", "/v1/guest/media/rtc/state"]
 priv const GUEST_MEDIA_KEY: str = "X-FreeMix-Media"
 priv const GUEST_AUDIO_PATH: str = "/guest/audio.js"
 
@@ -82,7 +82,7 @@ priv fn guest_media_exchange(req: http.Request, sound: bool) -> Vec<u8>
 }
 
 priv fn guest_media_route(path: str, req: http.Request) -> http.Response needs { freemix.guest.MediaLinks, freemix.guest_media.GuestRtc } {
-    if path == GUEST_RTC_PATH || path == GUEST_RTC_STATE_PATH { return guest_rtc_route(path, req) }
+    if path.starts_with(GUEST_RTC_PATH) { return guest_rtc_route(path, req) }
     if path == "/v1/guest/media/open" || path == "/v1/guest/media/close" {
         if guest_blocked(req) is .Some(answer) { return answer }
         if path == "/v1/guest/media/close" {

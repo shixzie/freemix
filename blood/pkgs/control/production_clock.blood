@@ -148,6 +148,7 @@ pub fn clock_desk_plan(command: freemix.protocol.ClockDeskCommand, show: freemix
             .Ok(.Edit { edit: .Remove { clock } })
         },
         .RefreshZones { zones } => refresh_zones_plan(zones, show, answers),
+        .Timecode { source } => .Ok(.Edit { edit: house_timecode_edit(source, show, answers)? }),
     }
 }
 
@@ -187,6 +188,7 @@ pub fn clock_desk_response(request: freemix.protocol.ClockDeskRequest, show: fre
     .Ok(freemix.protocol.ClockDeskResponse {
         protocol: request.protocol, request_id: request.request_id.clone(), current_revision: revision,
         frame: show.current_frame, offset: request.offset, total: rows.len(), clocks: move page, zone_changes: zone_changes(show, zones_now),
+        timecode: house_timecode_status(show),
     })
 }
 

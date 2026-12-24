@@ -121,8 +121,9 @@ priv fn chromium_spec(plan: ChromiumPlan, engine: str, proxy_port: u16, cores: s
         "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=${home}", "XDG_CONFIG_HOME=${home}", "XDG_CACHE_HOME=${home}",
         "XDG_RUNTIME_DIR=${home}", "DBUS_SESSION_BUS_ADDRESS=disabled:",
     ]
-    // Chromium puts a socket there, whose path must stay short.
-    if home.len() < 64 { env.push("TMPDIR=${home}") }
+    // Chromium puts a socket there, 46 bytes further down, and a socket's path
+    // ends at 107. With a longer one it does not start.
+    if home.len() <= 60 { env.push("TMPDIR=${home}") }
     if sound is .Some(config) {
         env.push("ALSA_CONFIG_PATH=${config}")
         env.push("PULSE_SERVER=unix:/nonexistent")

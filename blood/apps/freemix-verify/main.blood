@@ -36,6 +36,9 @@ priv fn check(root: str, mode: str) -> str needs { std.sys.Fs } fails { Invalid 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     let mode = args.get_cloned(0) ?? "check"
+    if mode == "--version" {
+        return freemix.install.tell_version("freemix-verify", [])
+    }
     if mode == "studio-bundle" { return studio_bundle(args[1..]) }
     if mode == "catalogs" { return finish(try catalogs(args[1..])) }
     if (mode == "run" && (args.len() < 4 || args.len() > 19)) ||

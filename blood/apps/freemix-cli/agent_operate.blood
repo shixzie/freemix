@@ -26,7 +26,7 @@ priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     let input = agent_param("input", .Id, "Input ID from inputs.list.")
     let fresh = agent_param("input", .Id, "Unused ID for the new input.")
     let name = agent_param("name", .Text { bytes: 128 }, "Display name.")
-    out.push(agent_spec("inputs.add", "Adds an input that shows a color, color bars, the replay output or the previous program or preview picture. Files, cameras and network sources are added by an operator.",
+    out.push(agent_spec("inputs.add", "Adds an input that shows a color, color bars, the replay output or the previous program or preview picture. Files, cameras and network sources come with inputs.addSource and inputs.batch.",
         .Graphics, "edit", true, [fresh.clone(), name.clone(), agent_param("source", .Choice(["color", "bars", "replay", "program", "preview"]), "What it shows."),
             agent_param("color", .Int { low: 0, high: 16_777_215 }, "Red, green and blue as one number, 0xRRGGBB. Only for color, default black.", true),
             agent_param("toneHz", .Int { low: 1, high: 20_000 }, "Test tone in Hz. Only for color and bars; silent without it.", true)]))

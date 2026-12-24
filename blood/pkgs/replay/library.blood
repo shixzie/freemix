@@ -2,12 +2,12 @@ namespace freemix.replay
 
 // How operators organise a store: marks and bins of events and reels, the
 // music under a reel, and one bounded undo history for all of it. Everything
-// here is part of the saved document.
+// here is kept in the library's log. See `library_log.blood`.
 
 /// Changes that can be taken back, also after a restart.
-pub const LIBRARY_HISTORY: u64 = 32
-/// The oldest changes go first when all of them together take more than this as JSON.
-pub const LIBRARY_HISTORY_BYTES: u64 = 512 * 1024
+pub const LIBRARY_HISTORY: u64 = 100
+/// The oldest changes go first when all of them together take more than about this.
+pub const LIBRARY_HISTORY_BYTES: u64 = 8 * 1024 * 1024
 pub const MAX_RATING: u64 = 5
 pub const MAX_CUE_MS: u64 = 7_200_000
 pub const MAX_CUE_FADE_MS: u64 = 60_000
@@ -67,17 +67,23 @@ pub fn MusicCue.is_valid(c: MusicCue) -> bool {
 @derive(Eq, Show, std.Json)
 pub struct EventStep {
     pub id: EventId
-    /// Where it stands among the events.
-    pub place: u64
+    /// Only in older documents. Events are kept in the order of their IDs.
+    @std.Json(omit_empty: true) pub place: Option<u64> = .None
     pub before: Option<ReplayEvent>
     pub after: Option<ReplayEvent>
 }
+
+/// An event or reel that a deleted bin held, and the bin's place among its bins.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BinMember { pub id: u64, pub place: u64 }
 
 @derive(Eq, Show, std.Json)
 pub struct BinStep {
     pub id: FolderId
     pub before: Option<EventFolder>
     pub after: Option<EventFolder>
+    @std.Json(omit_empty: true) pub events: Vec<BinMember> = []
+    @std.Json(omit_empty: true) pub reels: Vec<BinMember> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -113,52 +119,127 @@ pub struct LibraryHistory {
     pub undone: Vec<LibraryStep> = []
 }
 
-/// What one change can touch, as it was before.
+/// Events, bins and reels that changed, by ID, so that a copy of the library can follow it.
+@derive(Eq, Show)
+pub struct LibraryTouched {
+    pub events: Vec<EventId> = []
+    pub bins: Vec<FolderId> = []
+    pub reels: Vec<ReelId> = []
+}
+
+pub fn ReplayState.take_touched(mut s: ReplayState) -> LibraryTouched {
+    let out = s.touched.clone()
+    s.touched = LibraryTouched {}
+    out
+}
+
+/// Notes a captured event, which is in the database already.
+pub fn ReplayState.note_captured(mut s: ReplayState, event: ReplayEvent, recordings: Vec<RecordingRef>) {
+    s.touched.events.push(event.id)
+    s.unsaved.push(LibraryRecord { entry: .Event { event: event.clone() }, recordings: recordings.clone() })
+}
+
+priv fn note_touched(mut s: ReplayState, x: LibraryStep) {
+    for e in x.events { s.touched.events.push(e.id) }
+    for b in x.bins {
+        s.touched.bins.push(b.id)
+        for m in b.events { s.touched.events.push(EventId { value: m.id }) }
+        for m in b.reels { s.touched.reels.push(ReelId { value: m.id }) }
+    }
+    for r in x.reels { s.touched.reels.push(r.id) }
+}
+
+/// What one change may touch, as it was before. Naming it keeps a change as cheap in a large library
+/// as in a small one.
 pub struct LibraryBefore {
-    events: EventDatabase
-    reels: Vec<NamedReel>
-    recordings: Vec<RecordingRef>
+    events: Vec<(EventId, Option<ReplayEvent>)> = []
+    bins: Vec<(FolderId, Option<EventFolder>)> = []
+    reels: Vec<(ReelId, Option<NamedReel>)> = []
+    lists: Option<(Vec<EventList>, Vec<ListOverrideEntry>)> = .None
 }
 
-pub fn LibraryBefore.of(s: ReplayState) -> LibraryBefore {
-    LibraryBefore { events: s.events.clone(), reels: s.reels.clone(), recordings: s.recordings.clone() }
+pub fn LibraryBefore.of(s: ReplayState, events: Vec<EventId>, reels: Vec<ReelId>, bins: Vec<FolderId>) -> LibraryBefore {
+    let out = LibraryBefore {}
+    for id in events {
+        out.events.push((id, EventDatabase.event(s.events, id)))
+        if out.lists is .None && (s.events.lists.any { l => l.events.contains(id) }) {
+            out.lists = .Some((s.events.lists.clone(), s.events.overrides.clone()))
+        }
+    }
+    for id in reels { out.reels.push((id, ReplayState.reel(s, id))) }
+    for id in bins { out.bins.push((id, EventDatabase.folder(s.events, id))) }
+    move out
 }
 
-priv fn event_place(db: EventDatabase, id: EventId) -> u64 { find_event_index(db, id) ?? db.events.len() }
+/// A bin that the change has just made.
+pub fn LibraryBefore.add_bin(mut before: LibraryBefore, id: FolderId) { before.bins.push((id, .None)) }
+
+/// Puts back what a refused change had altered already.
+pub fn LibraryBefore.restore(before: LibraryBefore, mut s: ReplayState) {
+    for (id, old) in before.events { set_event(mut s.events, id, old) }
+    for (id, old) in before.bins { set_bin(mut s.events, id, old) }
+    for (id, old) in before.reels { set_reel(mut s, id, old) }
+    if before.lists is .Some((lists, overrides)) {
+        s.events.lists = lists.clone()
+        s.events.overrides = overrides.clone()
+    }
+}
+
+/// Puts an event in the place of its ID, or takes it away. Nothing is checked: this is for copies of a library.
+pub fn set_event(mut db: EventDatabase, id: EventId, to: Option<ReplayEvent>) {
+    if to is .Some(e) { place_event(mut db, e) } else if find_event_index(db, id) is .Some(i) { let _ = db.events.try_remove(i) }
+}
+
+pub fn set_bin(mut db: EventDatabase, id: FolderId, to: Option<EventFolder>) {
+    let .Some(bin) = to else { return db.folders.retain { f => f.id != id } }
+    for f in mut db.folders {
+        if f.id == id {
+            f = bin.clone()
+            return
+        }
+    }
+    db.folders.push(bin.clone())
+}
+
+priv fn set_reel(mut s: ReplayState, id: ReelId, to: Option<NamedReel>) {
+    let .Some(reel) = to else { return s.reels.retain { r => r.id != id } }
+    for r in mut s.reels {
+        if r.id == id {
+            r = reel.clone()
+            return
+        }
+    }
+    s.reels.push(reel.clone())
+}
 
 priv fn library_step(before: LibraryBefore, s: ReplayState) -> LibraryStep {
     let out = LibraryStep {}
-    for e in before.events.events {
-        let now = EventDatabase.event(s.events, e.id)
-        if now is .Some(x) && x == e { continue }
-        out.events.push(EventStep { id: e.id, place: event_place(before.events, e.id), before: .Some(e.clone()), after: now.clone() })
+    for (id, old) in before.events {
+        let now = EventDatabase.event(s.events, id)
+        if now == old { continue }
+        out.events.push(EventStep { id, before: old.clone(), after: now.clone() })
         if now is .Some(_) { continue }
-        for r in before.recordings {
+        let .Some(e) = old else { continue }
+        for r in s.recordings {
             if recorded_camera(r.input) is .Some(camera) && e.has_angle(camera) && r.range().overlaps(e.timeline) &&
                 !(out.recordings.any { x => x.segment == r.segment }) { out.recordings.push(r.clone()) }
         }
     }
-    for f in before.events.folders {
-        let now = EventDatabase.folder(s.events, f.id)
-        let same = if now is .Some(x) { x == f } else { false }
-        if !same { out.bins.push(BinStep { id: f.id, before: .Some(f.clone()), after: now.clone() }) }
+    for (id, old) in before.bins {
+        let now = EventDatabase.folder(s.events, id)
+        if now != old { out.bins.push(BinStep { id, before: old.clone(), after: now }) }
     }
-    for f in s.events.folders {
-        if EventDatabase.folder(before.events, f.id) is .None { out.bins.push(BinStep { id: f.id, before: .None, after: .Some(f.clone()) }) }
+    for (id, old) in before.reels {
+        let now = ReplayState.reel(s, id)
+        if now != old { out.reels.push(ReelStep { id, before: old.clone(), after: now }) }
     }
-    for r in before.reels {
-        let now = ReplayState.reel(s, r.id)
-        let same = if now is .Some(x) { x == r } else { false }
-        if !same { out.reels.push(ReelStep { id: r.id, before: .Some(r.clone()), after: now.clone() }) }
-    }
-    for r in s.reels {
-        if !(before.reels.any { x => x.id == r.id }) { out.reels.push(ReelStep { id: r.id, before: .None, after: .Some(r.clone()) }) }
-    }
-    if before.events.lists != s.events.lists || before.events.overrides != s.events.overrides {
-        out.lists = .Some(ListStep {
-            before: before.events.lists.clone(), before_overrides: before.events.overrides.clone()
-            after: s.events.lists.clone(), after_overrides: s.events.overrides.clone()
-        })
+    if before.lists is .Some((lists, overrides)) {
+        if lists != s.events.lists || overrides != s.events.overrides {
+            out.lists = .Some(ListStep {
+                before: lists.clone(), before_overrides: overrides.clone()
+                after: s.events.lists.clone(), after_overrides: s.events.overrides.clone()
+            })
+        }
     }
     move out
 }
@@ -167,23 +248,62 @@ priv fn LibraryStep.is_empty(x: LibraryStep) -> bool {
     x.events.is_empty() && x.bins.is_empty() && x.reels.is_empty() && x.lists is .None
 }
 
-/// Notes a change, before the document is saved. A deleted event keeps its media until its step goes.
-pub fn ReplayState.remember(mut s: ReplayState, before: LibraryBefore) {
-    let step = library_step(before, s)
-    if step.is_empty() { return }
-    s.history.undone = []
-    s.history.done.push(move step)
-    ReplayState.trim_history(mut s)
+priv fn event_weight(e: Option<ReplayEvent>) -> u64 {
+    let .Some(x) = e else { return 0 }
+    let out = 200 + x.name.len() + x.note.len() + (x.angles.len() + x.folders.len()) * 16
+    for t in x.tags { out += 8 + t.len() }
+    out
 }
 
-/// Keeps the history within its limits. Media that only a dropped step held is released.
-pub fn ReplayState.trim_history(mut s: ReplayState) {
-    while s.history.done.len() > LIBRARY_HISTORY { let _ = s.history.done.try_remove(0) }
-    while !(s.history.done.is_empty() && s.history.undone.is_empty()) {
-        if std.json.encode<LibraryHistory>(s.history).len() <= LIBRARY_HISTORY_BYTES { break }
-        if s.history.done.try_remove(0) is .None { let _ = s.history.undone.try_remove(0) }
+priv fn reel_weight(r: Option<NamedReel>) -> u64 { if r is .Some(x) { 200 + x.timeline.clips.len() * 200 } else { 0 } }
+
+/// About how much memory a step takes. Found without writing it out.
+priv fn LibraryStep.weight(x: LibraryStep) -> u64 {
+    let out = 100 + x.recordings.len() * 600
+    for e in x.events { out += event_weight(e.before) + event_weight(e.after) }
+    for b in x.bins { out += 200 + (b.events.len() + b.reels.len()) * 16 }
+    for r in x.reels { out += reel_weight(r.before) + reel_weight(r.after) }
+    if x.lists is .Some(l) {
+        for list in l.before { out += 100 + list.events.len() * 8 }
+        for list in l.after { out += 100 + list.events.len() * 8 }
+        out += (l.before_overrides.len() + l.after_overrides.len()) * 80
     }
-    ReplayState.hold_deleted(mut s)
+    out
+}
+
+priv fn LibraryStep.deletes_event(x: LibraryStep) -> bool { x.events.any { e => e.after is .None } }
+
+/// Notes a change, before it is saved. A deleted event keeps its media until its step goes.
+pub fn ReplayState.remember(mut s: ReplayState, before: LibraryBefore) { ReplayState.remember_step(mut s, library_step(before, s)) }
+
+priv fn ReplayState.remember_step(mut s: ReplayState, move step: LibraryStep) {
+    if step.is_empty() { return }
+    let holds = step.deletes_event()
+    note_touched(mut s, step)
+    s.unsaved.push(LibraryRecord { entry: .Step { step: step.clone() } })
+    s.history.undone = []
+    s.history.done.push(move step)
+    if ReplayState.trim_history(mut s) || holds { ReplayState.hold_deleted(mut s) }
+}
+
+/// Keeps the history within its limits. True if a dropped step held media.
+priv fn ReplayState.trim_history(mut s: ReplayState) -> bool {
+    let total: u64 = 0
+    for x in s.history.done { total += x.weight() }
+    for x in s.history.undone { total += x.weight() }
+    let (done, undone, held) = (0u64, 0u64, false)
+    while s.history.done.len() > LIBRARY_HISTORY || total > LIBRARY_HISTORY_BYTES {
+        if s.history.done.try_remove(0) is .Some(x) {
+            done += 1
+            total -= x.weight()
+            if x.deletes_event() { held = true }
+        } else if s.history.undone.try_remove(0) is .Some(x) {
+            undone += 1
+            total -= x.weight()
+        } else { break }
+    }
+    if done + undone > 0 { s.unsaved.push(LibraryRecord { entry: .Drop { done, undone } }) }
+    held
 }
 
 /// Events that are deleted now and can come back.
@@ -227,6 +347,7 @@ pub fn ReplayState.free_deleted(mut s: ReplayState) -> bool {
     }
     let .Some(last) = at else { return false }
     for _ in 0..=last { let _ = s.history.done.try_remove(0) }
+    s.unsaved.push(LibraryRecord { entry: .Drop { done: last + 1, undone: 0 } })
     ReplayState.hold_deleted(mut s)
     true
 }
@@ -248,64 +369,120 @@ pub enum StepRefusal {
     Invalid
 }
 
+/// True if everything that the step touches is what one side of it left.
+pub fn LibraryStep.fits(x: LibraryStep, s: ReplayState, forward: bool) -> bool {
+    for e in x.events { if EventDatabase.event(s.events, e.id) != (if forward { e.before.clone() } else { e.after.clone() }) { return false } }
+    for b in x.bins {
+        if EventDatabase.folder(s.events, b.id) != (if forward { b.before.clone() } else { b.after.clone() }) { return false }
+        for m in b.events {
+            let .Some(i) = find_event_index(s.events, EventId { value: m.id }) else { return false }
+            if s.events.events[i].folders.contains(b.id) != forward { return false }
+        }
+        for m in b.reels {
+            let .Some(r) = ReplayState.reel(s, ReelId { value: m.id }) else { return false }
+            if r.folders.contains(b.id) != forward { return false }
+        }
+    }
+    for r in x.reels { if ReplayState.reel(s, r.id) != (if forward { r.before.clone() } else { r.after.clone() }) { return false } }
+    if x.lists is .Some(l) {
+        let (lists, overrides) = if forward { (l.before.clone(), l.before_overrides.clone()) } else { (l.after.clone(), l.after_overrides.clone()) }
+        if s.events.lists != lists || s.events.overrides != overrides { return false }
+    }
+    true
+}
+
+priv fn put_member(folders: Vec<FolderId>, bin: FolderId, place: u64, inside: bool) -> Vec<FolderId> {
+    let out: Vec<FolderId> = []
+    for f in folders { if f != bin { out.push(f) } }
+    if !inside { return out }
+    let all: Vec<FolderId> = []
+    for i in 0..=out.len() {
+        if i == min_u64(place, out.len()) { all.push(bin) }
+        if i < out.len() { all.push(out[i]) }
+    }
+    all
+}
+
+/// Makes everything what the other side of a fitting step left. Media and protection are the caller's.
+pub fn LibraryStep.put(x: LibraryStep, mut s: ReplayState, forward: bool) {
+    for b in x.bins {
+        let to = if forward { b.after.clone() } else { b.before.clone() }
+        set_bin(mut s.events, b.id, to)
+        for m in b.events {
+            if find_event_index(s.events, EventId { value: m.id }) is .Some(i) {
+                s.events.events[i].folders = put_member(s.events.events[i].folders, b.id, m.place, to.is_some())
+            }
+        }
+        for m in b.reels { for r in mut s.reels { if r.id.value == m.id { r.folders = put_member(r.folders, b.id, m.place, to.is_some()) } } }
+    }
+    for e in x.events { set_event(mut s.events, e.id, if forward { e.after.clone() } else { e.before.clone() }) }
+    for r in x.reels { set_reel(mut s, r.id, if forward { r.after.clone() } else { r.before.clone() }) }
+    if x.lists is .Some(l) {
+        s.events.lists = if forward { l.after.clone() } else { l.before.clone() }
+        s.events.overrides = if forward { l.after_overrides.clone() } else { l.before_overrides.clone() }
+    }
+}
+
+/// Bins exist and reels can be built, for all that the step touched.
+priv fn LibraryStep.is_sound(x: LibraryStep, s: ReplayState) -> bool {
+    for e in x.events {
+        if EventDatabase.event(s.events, e.id) is .Some(now) && (try check_event(s.events, now)).is_err() { return false }
+    }
+    for r in s.reels {
+        let touched = x.reels.any { t => t.id == r.id }
+        if !touched && !(r.timeline.clips.any { c => x.events.any { e => e.id == c.event_id } }) { continue }
+        for f in r.folders { if EventDatabase.folder(s.events, f) is .None { return false } }
+        let named: Option<()> = try check_named_reel(r)
+        if named is .None || (try ReelTimeline.compile(r.timeline, s.events)).is_err() { return false }
+    }
+    true
+}
+
+/// Moves the newest step from one end of the history to the other.
+pub fn LibraryHistory.turn(mut h: LibraryHistory, forward: bool) {
+    if forward {
+        if h.undone.try_pop() is .Some(x) { h.done.push(move x) }
+    } else if h.done.try_pop() is .Some(x) { h.undone.push(move x) }
+}
+
 /// Applies a step to events, bins, reels and lists, or changes nothing. The caller has entered the
-/// step's recordings already, checked limits, and saves afterwards.
+/// step's recordings already, and saves afterwards.
 pub fn ReplayState.apply_step(mut s: ReplayState, forward: bool) fails { StepRefusal } {
     let step = ReplayState.next_step(s, forward) ?? fail StepRefusal.Invalid
-    let next = s.clone()
+    if !step.fits(s, forward) { fail StepRefusal.Changed }
     for e in step.events {
-        let (from, to) = if forward { (e.before.clone(), e.after.clone()) } else { (e.after.clone(), e.before.clone()) }
-        if EventDatabase.event(next.events, e.id) != from { fail StepRefusal.Changed }
-        let at = find_event_index(next.events, e.id)
-        if at is .Some(i) { let _ = next.events.events.try_remove(i) }
-        let .Some(event) = to else { continue }
+        let .Some(event) = (if forward { e.after.clone() } else { e.before.clone() }) else { continue }
         for angle in event.angles {
-            if RollingSegmentCatalog.coverage(next.catalog, angle, event.timeline).gaps.len() > 0 { fail StepRefusal.NoMedia(e.id) }
-        }
-        let rest = std.mem.take(mut next.events.events)
-        let place = std.num.min<u64>(at ?? e.place, rest.len())
-        for i in 0..=rest.len() {
-            if i == place { next.events.events.push(event.clone()) }
-            if i < rest.len() { next.events.events.push(rest[i].clone()) }
+            if RollingSegmentCatalog.coverage(s.catalog, angle, event.timeline).gaps.len() > 0 { fail StepRefusal.NoMedia(e.id) }
         }
     }
-    for b in step.bins {
-        let (from, to) = if forward { (b.before.clone(), b.after.clone()) } else { (b.after.clone(), b.before.clone()) }
-        if EventDatabase.folder(next.events, b.id) != from { fail StepRefusal.Changed }
-        if from is .Some(_) && to is .Some(folder) {
-            for f in mut next.events.folders { if f.id == b.id { f = folder.clone() } }
-        } else if to is .Some(folder) { next.events.folders.push(folder.clone()) } else { next.events.folders.retain { f => f.id != b.id } }
+    step.put(mut s, forward)
+    if !step.is_sound(s) {
+        step.put(mut s, !forward)
+        fail StepRefusal.Invalid
     }
-    for r in step.reels {
-        let (from, to) = if forward { (r.before.clone(), r.after.clone()) } else { (r.after.clone(), r.before.clone()) }
-        if ReplayState.reel(next, r.id) != from { fail StepRefusal.Changed }
-        if to is .Some(reel) {
-            let put: Option<()> = try ReplayState.put_reel(mut next, reel)
-            if put is .None { fail StepRefusal.Invalid }
-        } else { next.reels.retain { x => x.id != r.id } }
-    }
-    if step.lists is .Some(l) {
-        let (from, from_marks, to, to_marks) = if forward { (l.before.clone(), l.before_overrides.clone(), l.after.clone(), l.after_overrides.clone()) }
-            else { (l.after.clone(), l.after_overrides.clone(), l.before.clone(), l.before_overrides.clone()) }
-        if next.events.lists != from || next.events.overrides != from_marks { fail StepRefusal.Changed }
-        next.events.lists = to.clone()
-        next.events.overrides = to_marks.clone()
-    }
-    for reel in next.reels {
-        if (try ReelTimeline.compile(reel.timeline, next.events)).is_err() { fail StepRefusal.Invalid }
-    }
-    if forward {
-        if next.history.undone.try_pop() is .Some(x) { next.history.done.push(move x) }
-    } else if next.history.done.try_pop() is .Some(x) { next.history.undone.push(move x) }
+    s.history.turn(forward)
+    note_touched(mut s, step)
     // Restored events are protected again; `hold_deleted` drops those that are gone now.
-    for e in next.events.events {
-        if !(step.events.any { x => x.id == e.id }) { continue }
-        for angle in e.angles { let _ = RollingSegmentCatalog.protect_range(mut next.catalog, angle, e.timeline, ProtectionRef.Event(e.id)) }
+    for x in step.events {
+        let .Some(e) = EventDatabase.event(s.events, x.id) else { continue }
+        for angle in e.angles { let _ = RollingSegmentCatalog.protect_range(mut s.catalog, angle, e.timeline, ProtectionRef.Event(e.id)) }
     }
-    ReplayState.hold_deleted(mut next)
-    let valid: Option<()> = try ReplayState.validate(next)
-    if valid is .None { fail StepRefusal.Invalid }
-    s = move next
+    if !step.events.is_empty() { ReplayState.hold_deleted(mut s) }
+    let recordings: Vec<RecordingRef> = []
+    for r in step.recordings { if ReplayState.recording(s, r.segment) is .Some(now) { recordings.push(now) } }
+    s.unsaved.push(LibraryRecord { entry: if forward { .Redo } else { .Undo }, recordings })
+}
+
+/// Deletes a bin. What it held stays, and undo puts all of it back.
+pub fn ReplayState.delete_bin(mut s: ReplayState, id: FolderId) fails { ReplayError } {
+    let before = EventDatabase.folder(s.events, id) ?? fail ReplayError.UnknownFolder(id)
+    let gone = BinStep { id, before: .Some(before), after: .None }
+    for e in s.events.events { for i in 0..e.folders.len() { if e.folders[i] == id { gone.events.push(BinMember { id: e.id.value, place: i }) } } }
+    for r in s.reels { for i in 0..r.folders.len() { if r.folders[i] == id { gone.reels.push(BinMember { id: r.id.value, place: i }) } } }
+    let step = LibraryStep { bins: [gone] }
+    step.put(mut s, true)
+    ReplayState.remember_step(mut s, move step)
 }
 
 /// Adds a bin and answers its ID, which no bin had before.

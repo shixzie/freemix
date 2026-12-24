@@ -31,6 +31,8 @@ priv struct MixerSeat {
     muted: bool
     soloed: bool
     follow: bool
+    /// Aux A to G of a strip.
+    sends: Vec<freemix.protocol.MixerSendState> = []
 }
 
 /// The fixed faders and part of one list, as of one project revision.
@@ -198,7 +200,7 @@ priv fn mixer_ask(caller: freemix.ingress.CallerContext, query: freemix.protocol
             for s in strips {
                 page.rows.push(MixerSeat {
                     target: .Strip(s.input.value), name: s.name.clone(), label: s.label.clone(), group: s.group,
-                    gain: s.gain_millidb, muted: s.muted, soloed: s.soloed, follow: s.follow_video,
+                    gain: s.gain_millidb, muted: s.muted, soloed: s.soloed, follow: s.follow_video, sends: s.sends.clone(),
                 })
             }
         }

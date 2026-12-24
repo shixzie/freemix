@@ -241,7 +241,10 @@ test "key fill: preparing resolves places in memory, refuses existing files and 
         let missing = try prepare_key_fill([], [], p, kf_config(p), lost, "/")
         assert missing is .Err(e) && !e.message.contains("nowhere")
         std.sys.Fs.write_atomic("/air/key.mp4", b"old")?
-        let exists = try prepare_key_fill([], [], p, kf_config(p), kf_files(p), "/")
+        let again = prepare_key_fill([], [], p, kf_config(p), kf_files(p), "/")?
+        // Fill and key keep one number, though only the key was there.
+        assert again.used == 1
+        let exists = try prepare_key_fill([], [], p, kf_config(p), kf_files(p), "/", true)
         assert exists is .Err(e) && !e.message.contains("air")
         assert std.sys.Fs.read_text("/air/key.mp4")? == "old"
     }

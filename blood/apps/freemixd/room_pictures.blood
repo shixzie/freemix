@@ -1,0 +1,293 @@
+namespace freemixd_main
+
+// The multiview of the web control room (RC-007): Preview and Program side by
+// side, then the first sixteen inputs in rows of four, as one small JPEG.
+//
+//   GET /api/monitor/room[?after=<sequence>]
+//
+// There is one picture for all viewers and none while nobody asks. The show's
+// thread draws the small cells between two frames, a few inputs in turn, and a
+// worker encodes them.
+
+priv const ROOM_PATH: str = "/api/monitor/room"
+/// Shortest time between two pictures: five in a second.
+priv const ROOM_EVERY_MS: u64 = 200
+/// Inputs drawn anew for one picture. The others keep their last cell.
+priv const ROOM_TURN: u64 = 8
+priv const ROOM_JPEG_QUALITY: u32 = 70
+/// A picture from when somebody last watched is not shown to the next one.
+priv const ROOM_OLD_MS: u64 = 1_000
+/// A drawing nobody finished in this time is given up.
+priv const ROOM_STUCK_MS: u64 = 5_000
+
+/// Cells of the picture, ready to encode.
+pub struct RoomSheet {
+    pub frame: u64
+    /// The input of each cell, in order.
+    pub inputs: Vec<u64>
+    pub picture: image.Image
+}
+
+pub struct RoomShot { pub sequence: u64, pub frame: u64, pub inputs: str, pub jpeg: Vec<u8>, pub at_ms: u64 = 0 }
+
+/// The last cells, kept with the show.
+priv struct RoomCells {
+    inputs: Vec<u64> = []
+    height: u64 = 0
+    pixels: Vec<u8> = []
+    turn: u64 = 0
+}
+
+priv struct RoomShelf {
+    shot: Option<RoomShot> = .None
+    sequence: u64 = 0
+    /// Since when a drawing is under way.
+    begun_ms: Option<u64> = .None
+    last_ms: Option<u64> = .None
+    closed: bool = false
+}
+
+pub shareable service RoomPictures default RoomPictures.Off {
+    fn enabled() -> bool
+    /// True once for each picture that is due; the caller then offers one or gives up.
+    fn due(now_ms: u64) -> bool
+    fn offer(move sheet: RoomSheet) -> bool
+    fn give_up()
+    /// Blocks. None once closed.
+    fn next() -> Option<RoomSheet>
+    fn finish(frame: u64, inputs: str, jpeg: Option<Vec<u8>>)
+    /// The newest picture, unless it is number `after` or an old one.
+    fn look(after: u64, now_ms: u64) -> Option<RoomShot>
+    fn close()
+}
+
+pub layer RoomPictures.Off: RoomPictures {
+    fn enabled() -> bool { false }
+    fn due(now_ms: u64) -> bool { false }
+    fn offer(move sheet: RoomSheet) -> bool { false }
+    fn give_up() {}
+    fn next() -> Option<RoomSheet> { .None }
+    fn finish(frame: u64, inputs: str, jpeg: Option<Vec<u8>>) {}
+    fn look(after: u64, now_ms: u64) -> Option<RoomShot> { .None }
+    fn close() {}
+}
+
+priv fn room_shelf() -> std.sync.Mutex<RoomShelf> { std.sync.Mutex.new(RoomShelf {}) }
+priv fn room_jobs() -> std.sync.Channel<RoomSheet> { std.sync.Channel.new<RoomSheet>(1) }
+priv fn release_room_jobs(move ch: std.sync.Channel<RoomSheet>) { std.sync.Channel.release(move ch) }
+
+priv fn room_due(mut s: RoomShelf, now_ms: u64) -> bool {
+    if s.closed { return false }
+    if s.begun_ms is .Some(at) && now_ms < at.saturating_add(ROOM_STUCK_MS) { return false }
+    if s.last_ms is .Some(at) && now_ms < at.saturating_add(ROOM_EVERY_MS) { return false }
+    s.begun_ms = .Some(now_ms)
+    s.last_ms = .Some(now_ms)
+    true
+}
+
+pub layer RoomPictures.Live: RoomPictures {
+    let shelf: std.sync.Mutex<RoomShelf> = room_shelf()
+    let jobs: std.sync.Channel<RoomSheet> = room_jobs()
+    defer release_room_jobs(move jobs)
+
+    fn enabled() -> bool { true }
+    fn due(now_ms: u64) -> bool { shelf.with { mut s => room_due(mut s, now_ms) } }
+    fn offer(move sheet: RoomSheet) -> bool { jobs.try_send(move sheet).is_ok() }
+    fn give_up() { shelf.with { mut s => { s.begun_ms = .None } } }
+    fn next() -> Option<RoomSheet> {
+        let .Some(sheet) = (try jobs.recv()).ok() else { return .None }
+        let closed = shelf.with { s => s.closed }
+        if closed { return .None }
+        .Some(move sheet)
+    }
+    fn finish(frame: u64, inputs: str, jpeg: Option<Vec<u8>>) {
+        shelf.with { mut s =>
+            s.begun_ms = .None
+            if jpeg is .Some(bytes) {
+                s.sequence += 1
+                s.shot = .Some(RoomShot { sequence: s.sequence, frame, inputs: inputs.clone(), jpeg: bytes.clone(), at_ms: s.last_ms ?? 0 })
+            }
+        }
+    }
+    fn look(after: u64, now_ms: u64) -> Option<RoomShot> {
+        shelf.with { s =>
+            let found: Option<RoomShot> = .None
+            if s.shot is .Some(shot) && shot.sequence != after && now_ms < shot.at_ms.saturating_add(ROOM_OLD_MS) { found = .Some(shot.clone()) }
+            found
+        }
+    }
+    fn close() {
+        shelf.with { mut s => { s.closed = true } }
+        std.sync.Channel.close(jobs)
+    }
+}
+
+/// Puts a picture into the middle of a cell, on black.
+priv fn room_place(mut cells: RoomCells, frame: freemix.types.RawVideo, left: u64, top: u64, width: u64, height: u64) {
+    let d = frame.format.dims
+    let row = freemix.gateway.ROOM_SHEET_WIDTH * 4
+    for y in 0..height { for x in 0..width * 4 { cells.pixels[(top + y) * row + left * 4 + x] = if x % 4 == 3 { 255u8 } else { 0u8 } } }
+    if frame.format.pixel != .Rgba8 || d.width > width || d.height > height || frame.data.len() != d.width * d.height * 4 { return }
+    let x0 = left + (width - d.width) / 2
+    let y0 = top + (height - d.height) / 2
+    for y in 0..d.height {
+        for x in 0..d.width {
+            let from = (y * d.width + x) * 4
+            let to = (y0 + y) * row + (x0 + x) * 4
+            let a = frame.data[from + 3].to_u32()
+            for c in 0..3u64 { cells.pixels[to + c] = if a == 255 { frame.data[from + c] } else { (frame.data[from + c].to_u32() * a / 255).to_u8() } }
+        }
+    }
+}
+
+/// The largest size with the canvas's shape inside a cell.
+priv fn room_fit(canvas: freemix.types.VideoDimensions, width: u64, height: u64) -> (u64, u64) {
+    if canvas.width == 0 || canvas.height == 0 { return (width, height) }
+    if canvas.width * height >= canvas.height * width { (width, std.num.max<u64>(canvas.height * width / canvas.width, 1)) }
+    else { (std.num.max<u64>(canvas.width * height / canvas.height, 1), height) }
+}
+
+priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> RoomSheet {
+    let inputs: Vec<u64> = []
+    for row in show.inputs {
+        if inputs.len() == freemix.gateway.ROOM_TILES { break }
+        inputs.push(row.id.value)
+    }
+    let big = freemix.gateway.ROOM_BIG_HEIGHT
+    let small = freemix.gateway.ROOM_TILE_HEIGHT
+    let width = freemix.gateway.ROOM_SHEET_WIDTH
+    let height = big + (inputs.len() + 3) / 4 * small
+    let fresh = live.room.inputs != inputs || live.room.height != height
+    if fresh {
+        live.room = RoomCells { inputs: inputs.clone(), height, pixels: Vec.filled(width * height * 4, 0u8) }
+        for i in 0..width * height { live.room.pixels[i * 4 + 3] = 255 }
+    }
+    let canvas = project.settings.video.dims
+    let (bw, bh) = room_fit(canvas, width / 2, big)
+    for (bus, left) in [(freemix.live_video.Bus.Preview, 0u64), (.Program, width / 2)] {
+        if (try freemix.live_video.render(mut live.room_big, show, project, live.frames.view_of(), bus, bw, bh)) is .Ok(frame) {
+            room_place(mut live.room, frame, left, 0, width / 2, big)
+        }
+    }
+    let (sw, sh) = room_fit(canvas, width / 4, small)
+    let count = if fresh { inputs.len() } else { std.num.min(inputs.len(), ROOM_TURN) }
+    for n in 0..count {
+        let i = (live.room.turn + n) % inputs.len()
+        let cell = freemix.live_video.Bus.Input(freemix.types.InputId { value: inputs[i] })
+        if (try freemix.live_video.render(mut live.room_small, show, project, live.frames.view_of(), cell, sw, sh)) is .Ok(frame) {
+            room_place(mut live.room, frame, i % 4 * (width / 4), big + i / 4 * small, width / 4, small)
+        }
+    }
+    if !inputs.is_empty() { live.room.turn = (live.room.turn + count) % inputs.len() }
+    RoomSheet { frame: show.current_frame, inputs, picture: image.Image { w: width.to_u32(), h: height.to_u32(), pixels: live.room.pixels.clone() } }
+}
+
+priv fn read_room(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore) -> RoomSheet {
+    media.with { mut live => room_draw(mut live, freemix.engine.authority_show_view(core.engine), core.project_template) }
+}
+
+/// Encodes one picture. False once the queue is closed.
+priv fn room_step() -> bool needs { RoomPictures } {
+    let .Some(sheet) = RoomPictures.next() else { return false }
+    let names = std.text.join(sheet.inputs.map { id => "${id}" }, ",")
+    RoomPictures.finish(sheet.frame, names, (try image.jpeg_encode_420(sheet.picture, ROOM_JPEG_QUALITY)).ok())
+    true
+}
+
+/// Runs until `RoomPictures.close`, which waits for at most one picture.
+priv fn room_worker() needs { RoomPictures } { while room_step() {} }
+
+/// Answers `ROOM_PATH`, whose caller was checked.
+priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, RoomPictures, std.sys.Clock } {
+    if !RoomPictures.enabled() { return http.Response.status(404) }
+    let now = std.sys.Clock.now() / 1_000_000
+    if RoomPictures.due(now) {
+        let sheet = DaemonMaintenance.room_sheet()
+        if !RoomPictures.offer(move sheet) { RoomPictures.give_up() }
+    }
+    let .Some(shot) = RoomPictures.look(std.num.parse_u64(freemix.api.form_field(query, "after") ?? "") ?? 0, now) else { return http.Response.no_content() }
+    let (sequence, frame, inputs) = ("${shot.sequence}", "${shot.frame}", shot.inputs.clone())
+    http.Response.bytes(200, move shot.jpeg).with_content_type("image/jpeg").with_header("X-FreeMix-Sequence", sequence)
+        .with_header("X-FreeMix-Frame", frame).with_header("X-FreeMix-Room", inputs)
+}
+
+// --------------------------- cameras and statistics ---------------------------
+//
+//   GET  /api/monitor/room/desk
+//   POST /api/monitor/room/desk?input=&slot=&run=&generation=&epoch=   recalls a preset
+//
+// The same reads and the same command as a session of Studio, with its checks.
+
+priv const ROOM_DESK_PATH: str = "/api/monitor/room/desk"
+
+@derive(std.Json)
+pub struct RoomDeskCamera {
+    pub input: u64
+    pub state: str
+    pub run: u64
+    pub generation: u64
+    pub epoch: u64
+    pub presets: u64
+    pub recalling: Option<u64>
+}
+
+@derive(std.Json)
+pub struct RoomDeskPage {
+    pub cameras: Vec<RoomDeskCamera> = []
+    pub rows: Vec<freemix.protocol.StatisticsRow> = []
+    /// The code of a refused recall.
+    pub refused: str = ""
+}
+
+/// Diagnostics are for native sessions: their rows name volumes, threads and
+/// interfaces of the machine. A browser gets the figures without any name.
+priv fn room_figures(rows: Vec<freemix.protocol.StatisticsRow>) -> Vec<freemix.protocol.StatisticsRow> {
+    let out: Vec<freemix.protocol.StatisticsRow> = []
+    for row in rows { if row.subject.is_empty() { out.push(row.clone()) } }
+    out
+}
+
+priv fn room_desk_page(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage
+    needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk, StatisticsDesk } {
+    let page = RoomDeskPage {}
+    if recall is .Some(command) {
+        let request = freemix.protocol.PtzControlRequest { request_id: "web-ptz", expected_revision: .None, deadline_ms: .None, command }
+        if (try freemix.protocol.PtzCommand.validate(command)).is_err() { page.refused = "invalid_command" }
+        else if ptz_control_show(core, caller, request, now_ms) is .Rejected { code, .. } { page.refused = code.clone() }
+        return page
+    }
+    if ptz_read_show(core, caller, freemix.protocol.PtzDeskRequest { request_id: "web-ptz" }, now_ms) is .Ok(status) {
+        for c in status.cameras {
+            page.cameras.push(RoomDeskCamera { input: c.input.value, state: c.state.token(), run: status.run, generation: c.generation, epoch: c.epoch,
+                presets: c.presets.to_u64(), recalling: c.recalling.map { move slot => slot.to_u64() } })
+        }
+    }
+    if caller.role is .Operator | .Admin && StatisticsDesk.page() is .Some(numbers) { page.rows = room_figures(numbers.rows) }
+    page
+}
+
+priv fn room_number(query: str, name: str) -> Option<u64> { try std.num.parse_u64(freemix.api.form_field(query, name) ?? "") }
+
+/// None for a query that names no camera's preset.
+priv fn room_recall(query: str) -> Option<freemix.protocol.PtzCommand> {
+    let slot = room_number(query, "slot")?
+    if slot > 65_535 { return .None }
+    let target = freemix.protocol.PtzTarget {
+        input: freemix.protocol.WireInputId { value: room_number(query, "input")? }, run: room_number(query, "run")?,
+        generation: room_number(query, "generation")?, epoch: room_number(query, "epoch")?,
+    }
+    .Some(.Recall { target, slot: slot.to_u16() })
+}
+
+/// Answers `ROOM_DESK_PATH`.
+priv fn room_desk_answer(mut req: http.Request) -> http.Response needs { DaemonMaintenance, freemix.api.TokenAuthenticator, std.sys.Clock } {
+    if req.method() != .Get && req.method() != .Post { return http.Response.wrong_method("GET, POST") }
+    let .Some(token) = req.bearer() else { return http.Response.status(401) }
+    let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
+    let recall: Option<freemix.protocol.PtzCommand> = .None
+    if req.method() == .Post {
+        recall = room_recall(std.bytes.to_str(req.query()) ?? "")
+        if recall is .None { return http.Response.status(400) }
+    }
+    http.Response.json(200, DaemonMaintenance.room_desk(caller, recall, std.sys.Clock.now() / 1_000_000)).with_header("Cache-Control", "private, no-store")
+}

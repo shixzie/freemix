@@ -6,7 +6,7 @@ priv fn fg_left(a: LiveAudio) -> Vec<f32> {
     out
 }
 
-test "fader ride: every way out of the mixer glides, a mute cuts, and a new strip starts at its level" {
+test "fader ride: every way out of the mixer glides, a fader moved behind a mute is not heard, and a new strip starts at its level" {
     let show = left_show()
     show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
     let a = LiveAudio.new(freemix.model.Project {}, show)?
@@ -34,12 +34,65 @@ test "fader ride: every way out of the mixer glides, a mute cuts, and a new stri
     show.inputs[0].strip.gain_millidb = 0
     let _ = a.render(show, [constant(1, 1.0)])?
     assert near(fg_left(a)[0], 0.25) && near(fg_left(a)[3], 1.0)
-    // A mute cuts, and what moved behind it is not heard as a glide.
+    // What moved behind a mute is not heard as a glide: only the mute's end is.
     show.inputs[0].strip.muted = true
-    let _ = a.render(show, [constant(1, 1.0)])?
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 1.0)])? }
     assert fg_left(a)[0] == 0.0
     show.inputs[0].strip.gain_millidb = -6_000
     show.inputs[0].strip.muted = false
     let _ = a.render(show, [constant(1, 1.0)])?
-    assert near(fg_left(a)[0], half)
+    for i in 0..4 { assert std.f32.abs(fg_left(a)[i] - half * (i + 1).to_f32() / 4.0) < 0.0001 }
+}
+
+/// Whether a way out goes from `from` to `to` over the next block in even
+/// steps, stays there, and nothing jumps.
+priv fn fg_even(mut a: LiveAudio, show: freemix.engine.ShowState, bus: u64, from: f32, to: f32) -> bool fails { RenderError } {
+    for round in 0..2 {
+        let _ = a.render(show, [constant(1, 1.0)])?
+        for i in 0..4 {
+            let now = if bus == 0 { a.master()[2*i] } else if a.aux(bus) is .Some(x) { x[2*i] } else { return false }
+            let want = if round == 0 { from + (to - from) * (i + 1).to_f32() / 4.0 } else { to }
+            if std.f32.abs(now - want) > 0.0001 { return false }
+        }
+    }
+    true
+}
+
+test "mute ride: strip, group sends, Master and aux go silent and come back over one block in even steps" {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    show.inputs[0].strip.aux_sends[1] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    // A mixer that starts does not fade in.
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert near(fg_left(a)[0], 1.0) && a.aux(2) is .Some(x) && near(x[0], 1.0)
+    for muted in [true, false] {
+        let (from, to) = if muted { (1.0f32, 0.0f32) } else { (0.0f32, 1.0f32) }
+        show.inputs[0].strip.muted = muted
+        let other = a.clone()
+        assert fg_even(mut a, show, 0, from, to)? && fg_even(mut other, show, 2, from, to)?
+    }
+    for muted in [true, false] {
+        let (from, to) = if muted { (1.0f32, 0.0f32) } else { (0.0f32, 1.0f32) }
+        show.master_muted = muted
+        show.aux_buses[0].muted = muted
+        let other = a.clone()
+        assert fg_even(mut a, show, 0, from, to)? && fg_even(mut other, show, 1, from, to)?
+    }
+}
+
+test "send ride: an aux send that moves, opens or closes goes there over one block, before and after the fader" {
+    for pre in [false, true] {
+        let show = left_show()
+        show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: pre }
+        let a = LiveAudio.new(freemix.model.Project {}, show)?
+        let _ = a.render(show, [constant(1, 1.0)])?
+        let half = freemix.audio.db_to_linear(-6_000)
+        show.inputs[0].strip.aux_sends[0].level_millidb = -6_000
+        assert fg_even(mut a, show, 1, 1.0, half)?
+        show.inputs[0].strip.aux_sends[0].enabled = false
+        assert fg_even(mut a, show, 1, half, 0.0)?
+        show.inputs[0].strip.aux_sends[0].enabled = true
+        assert fg_even(mut a, show, 1, 0.0, half)? && near(fg_left(a)[0], 1.0)
+    }
 }

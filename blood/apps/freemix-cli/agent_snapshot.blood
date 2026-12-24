@@ -251,6 +251,7 @@ priv fn agent_snapshot_data(path: str, args: std.json.Value, s: freemix.protocol
         "overlays.list" => agent_value(agent_overlay_list(s))?,
         "mixes.list" => agent_value(agent_mix_list(s))?,
         "shortcuts.list" => agent_value(agent_shortcuts(s))?,
+        "keys.test" => agent_keys_test(args, s)?,
         "playlist.get" => agent_value(agent_playlist_page(playlist, args)?)?,
         _ => fail agent_unsupported(),
     }

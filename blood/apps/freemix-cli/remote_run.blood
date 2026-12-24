@@ -122,8 +122,11 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .VirtualDesk { action, .. } => action.role(),
         .Browser { action, .. } => action.role(),
         .Surface { .. } => .Operator,
+        .Source { call } => call.role(),
+        .ListFile { .. } => .Graphics,
         .Statistics { action } => action.role(),
         .Relay { .. } => .Admin,
+        .Routes { .. } => .Audio,
         .Record { .. } | .Stream { .. } | .Group { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
@@ -164,6 +167,8 @@ priv fn remote_other_role(action: RemoteAction) -> Option<freemix.protocol.Role>
         .Desk { action: .Patch(.Show(_)), .. } => .Some(.Graphics),
         // Whoever edits the virtual sets or moves their cameras may list them.
         .VirtualDesk { action: .List, .. } => .Some(.Operator),
+        // Whoever edits inputs may see which sources there are.
+        .Source { call: .List } => .Some(.Graphics),
         _ => .None,
     }
 }
@@ -175,6 +180,13 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
 } fails { CliFailure } {
     let role = remote_role(call.action)
     let other = remote_other_role(call.action)
+    // Only an Admin's list has the addresses.
+    if call.action is .Source { call: .List } {
+        match (try remote_session_as(call, .Admin)) {
+            .Ok(text) => return text,
+            .Err(error) => if !error.role_denied { fail error.clone() },
+        }
+    }
     match (try remote_session_as(call, role)) {
         .Ok(text) => return text,
         .Err(error) => if !error.role_denied || other.is_none() { fail error.clone() },
@@ -242,8 +254,11 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
         .VirtualDesk { action, repeat } => virtual_desk_session(fd, mut w, call, action, repeat, until)?,
         .Browser { action, repeat } => browser_session(fd, mut w, call, action, repeat, until)?,
         .Surface { call: action } => surface_session(fd, mut w, call, action, until)?,
+        .Source { call: action } => source_session(fd, mut w, call, action, snapshot, until)?,
+        .ListFile { call: action } => list_file_session(fd, mut w, call, action, snapshot, until)?,
         .Statistics { action } => statistics_session(fd, mut w, call, action, until)?,
         .Relay { action } => relay_session(fd, mut w, call, action, until)?,
+        .Routes { call: action } => routes_session(fd, mut w, call, action, until)?,
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReplayFind { filter } => deck_status(fd, mut w, snapshot, false, call.json, until, .Some(filter.clone()))?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,

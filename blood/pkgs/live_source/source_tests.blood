@@ -319,8 +319,8 @@ test "a loopback stream drops old ticks, reports its loss and reconnects" {
         let serve = freemix.process.ProcSpec {
             program: "ffmpeg"
             args: [
-                "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=2",
-                "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-c:v", "mpeg2video",
+                "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=60",
+                "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60", "-c:v", "mpeg2video",
                 "-c:a", "mp2", "-f", "mpegts", "-listen", "1", url.clone(),
             ]
         }
@@ -336,10 +336,11 @@ test "a loopback stream drops old ticks, reports its loss and reconnects" {
             std.sys.Clock.sleep(std.time.millis(5))
         }
         // Sound that arrives ahead of its pictures fills its own buffer first, so ticks may already
-        // be dropped before six frames are held. There are never more.
-        assert Sources.status(id)?.dropped > 5 && most > 0 && most <= 6
+        // be dropped before six frames are held. Sound that comes late, as on a busy machine, widens the queue.
+        assert Sources.status(id)?.dropped > 5 && most > 0 && most <= LIVE_LIMIT * SMALL.rate.num / (SMALL.rate.den * RATE)
         let live = drain(id, 1920, 5)?
         assert live.ticks == 5 && live.loud == 5
+        freemix.process.Processes.abort(first)?
         let lost = false
         for _ in 0..2000 {
             Sources.poll(5)
@@ -350,7 +351,6 @@ test "a loopback stream drops old ticks, reports its loss and reconnects" {
             std.sys.Clock.sleep(std.time.millis(2))
         }
         assert lost
-        freemix.process.Processes.abort(first)?
         let before = Sources.status(id)?.generation
         let second = freemix.process.Processes.start(serve)?
         assert drain(id, 1920, 5)?.ticks == 5

@@ -115,11 +115,13 @@ priv fn Camera.close(mut c: Camera) needs { freemix.devices.PipewireSys } {
 }
 
 priv fn Camera.media(mut c: Camera, move m: freemix.io.BridgeMedia) {
-    if c.newest.is_some() { c.dropped += 1 }
     let sound: Vec<f32> = []
     std.mem.swap(mut sound, mut m.sound)
     c.sound.add(sound)
     c.completed = .Some(m.frame)
+    // Sound of a frame whose picture did not fit through the pipe.
+    if m.picture.is_empty() { return }
+    if c.newest.is_some() { c.dropped += 1 }
     let picture: Vec<u8> = []
     std.mem.swap(mut picture, mut m.picture)
     // Without a consumer the camera still shows it: nobody looks.
@@ -277,7 +279,7 @@ priv fn read_bridge(mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) ->
         match (peer.receive(move record) catch { _ => fail Ending.Broken }) {
             .Hello { key, .. } => {
                 for slot in 1..freemix.io.VIRTUAL_DEVICES + 1 { if freemix.io.virtual_key(slot) == .Some(key.clone()) { c.slot = slot } }
-                let .Some(caps) = freemix.io.virtual_caps(c.slot, "FreeMix PipeWire 1", virtual_modes(), true) else {
+                let .Some(caps) = freemix.io.virtual_caps(c.slot, "FreeMix PipeWire 1", virtual_modes(), true, true) else {
                     peer.refuse(.Identity)
                     return true
                 }

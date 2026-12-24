@@ -7,6 +7,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.io" }
         Dep { name: "freemix.video" }
         Dep { name: "freemix.devices", allow_ffi: true }

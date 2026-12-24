@@ -1,0 +1,27 @@
+namespace freemixd_main
+
+// Guests who call by SIP (IN-029), off unless `--guest-sip` names one address.
+// `freemix.guest_media.guest_phone_serve` does the work; this mounts it.
+
+priv const GUEST_SIP_OPTION: str = "--guest-sip"
+priv const GUEST_SIP_HELP: str = "  --guest-sip IP:PORT           also take guests who call by SIP over UDP at this address of this\n                                computer, with sound only (G.711): they dial sip:INVITATION@IP:PORT and\n                                it rings until you admit them. Nothing in a call is encrypted. Sound uses\n                                the ports from PORT+2 to PORT+16. Requires --guest-voice\n"
+
+priv fn guest_sip_good(text: str) -> bool { freemix.guest_media.rtc_listen_address(text) is .Some(_) && guest_rtc_place(text).port <= 65_000 }
+
+/// The socket, before the daemon is up, so that a wrong address stops it. -1 without the option.
+priv fn open_guest_sip(launch: GuestLaunch) -> i32 needs { std.sys.Net } fails { WebError } {
+    let .Some(text) = launch.sip else { return -1 }
+    let .Some(at) = freemix.guest_media.rtc_listen_address(text) else { fail WebError { message: "invalid ${GUEST_SIP_OPTION}" } }
+    let fd = std.sys.bind_udp(at) catch { _ => fail WebError { message: "could not bind ${GUEST_SIP_OPTION} ${text}" } }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail WebError { message: "could not set up ${GUEST_SIP_OPTION}" }
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn guest_sip_worker(raw: i32, launch: GuestLaunch, ending: std.sync.Atomic<bool>)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    freemix.guest_media.guest_phone_serve(move fd, guest_rtc_place(launch.sip ?? ""), ending)
+}
