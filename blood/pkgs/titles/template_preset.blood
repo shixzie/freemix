@@ -1,0 +1,180 @@
+namespace freemix.titles
+
+// Ready designs to start from. Each is laid out for the canvas it is asked
+// for, animated, grouped, and made of plain elements that can all be edited.
+// None names a file of its own: a logo appears only when its asset is given.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitlePreset { Blank, LowerThird, Headline, NewsTicker, ScoreBug, Countdown }
+
+pub const TITLE_PRESETS: [TitlePreset; 6] = [
+    TitlePreset.Blank, TitlePreset.LowerThird, TitlePreset.Headline,
+    TitlePreset.NewsTicker, TitlePreset.ScoreBug, TitlePreset.Countdown,
+]
+
+/// Smallest canvas side a preset can be laid out on.
+pub const MIN_PRESET_SIDE: u32 = 64
+
+pub fn TitlePreset.label(preset: TitlePreset) -> str {
+    match preset {
+        .Blank => "Blank",
+        .LowerThird => "Lower third",
+        .Headline => "Headline",
+        .NewsTicker => "News ticker",
+        .ScoreBug => "Score bug",
+        .Countdown => "Countdown",
+    }
+}
+
+priv const PRESET_INK: Color = Color { r: 16, g: 22, b: 34, a: 235 }
+priv const PRESET_ACCENT: Color = Color { r: 0, g: 132, b: 255, a: 255 }
+priv const PRESET_SOFT: Color = Color { r: 200, g: 210, b: 224, a: 255 }
+
+/// Lays a design out in thousandths of the canvas.
+priv struct PresetPen {
+    design: TitleDesign
+    width: u64
+    height: u64
+}
+
+priv fn PresetPen.box(pen: PresetPen, x: u64, y: u64, w: u64, h: u64) -> Bounds {
+    Bounds.new((pen.width * x / 1000).to_i32(), (pen.height * y / 1000).to_i32(),
+        std.num.max(pen.width * w / 1000, 1).to_u32(), std.num.max(pen.height * h / 1000, 1).to_u32())
+}
+
+/// Text that fits its box: `size` is thousandths of the canvas height.
+priv fn PresetPen.type_style(pen: PresetPen, size: u64, weight: FontWeight, color: Color, side: HorizontalAlignment) -> TextStyle {
+    let px = std.num.min(std.num.max(pen.height * size / 1000, 7), MAX_FONT_SIZE_PX.to_u64()).to_u32()
+    TextStyle {
+        size_px: px, weight, color, alignment: Alignment { horizontal: side, vertical: .Center },
+        auto_fit_min_px: std.num.max(px / 2, 1), max_lines: 1, ..TextStyle.default()
+    }
+}
+
+priv fn PresetPen.field(mut pen: PresetPen, name: str, value: FieldValue) -> FieldId {
+    let id = pen.design.next_field()
+    pen.design.template.fields.push(FieldDefinition.new(id, name, value))
+    id
+}
+
+/// Later elements lie on top.
+priv fn PresetPen.put(mut pen: PresetPen, element: Element) -> ElementId {
+    let id = pen.design.next_element()
+    let placed = element.clone()
+    placed.id = id
+    placed.z_index = (id.value * 10).to_i32()
+    pen.design.template.elements.push(placed)
+    id
+}
+
+priv fn PresetPen.panel(mut pen: PresetPen, name: str, bounds: Bounds, color: Color, accent: Option<FieldId>) -> ElementId {
+    let element = Element.new_shape(ElementId.new(1), name, bounds, ShapeStyle.rect(color))
+    element.color_field = accent
+    pen.put(element)
+}
+
+priv fn PresetPen.text(mut pen: PresetPen, name: str, bounds: Bounds, field: FieldId, style: TextStyle) -> ElementId {
+    pen.put(Element.new_text(ElementId.new(1), name, bounds, field, style))
+}
+
+priv fn PresetPen.group(mut pen: PresetPen, name: str) {
+    let id = pen.design.next_group()
+    pen.design.groups.push(DesignGroup.new(id, name, pen.design.template.elements.map { e => e.id }))
+}
+
+/// Everything comes in together: from `dx`, `dy` pixels away and from clear.
+priv fn PresetPen.enter(mut pen: PresetPen, dx: i64, dy: i64) {
+    let animation = TitleAnimation.empty().with_durations(400, 300)
+    for element in pen.design.template.elements {
+        animation.push_track(AnimationTrack.fade(element.id, 0, 255, 400, .CubicOut))
+        if dx != 0 { animation.push_track(AnimationTrack.slide_x(element.id, dx, 0, 400, .CubicOut)) }
+        if dy != 0 { animation.push_track(AnimationTrack.slide_y(element.id, dy, 0, 400, .CubicOut)) }
+    }
+    pen.design.template.animation = animation
+}
+
+/// The design for a `width` by `height` canvas. `logo` is an `asset://` key
+/// the project already has; presets without a place for one refuse it.
+pub fn TitlePreset.design(preset: TitlePreset, id: TemplateId, name: str, width: u32, height: u32,
+    logo: Option<str> = .None) -> TitleDesign fails { DesignError } {
+    if width < MIN_PRESET_SIDE || height < MIN_PRESET_SIDE { fail DesignError.BadSize }
+    if logo.is_some() && !(preset is .LowerThird) { fail DesignError.NoPictureSlot }
+    let pen = PresetPen {
+        design: TitleDesign.new(TitleTemplate.new(id, name, width, height, COLOR_TRANSPARENT)),
+        width: width.to_u64(), height: height.to_u64(),
+    }
+    match preset {
+        .Blank => {},
+        .LowerThird => {
+            let who = pen.field("Name", .Text("Name Surname"))
+            let role = pen.field("Role", .Text("Role or place"))
+            let accent = pen.field("Accent", .Color(PRESET_ACCENT))
+            let left: u64 = if logo.is_some() { 160 } else { 75 }
+            let _ = pen.panel("Panel", pen.box(50, 760, 500, 150), PRESET_INK, .None)
+            let _ = pen.panel("Accent bar", pen.box(50, 760, 8, 150), PRESET_ACCENT, .Some(accent))
+            let _ = pen.text("Name", pen.box(left, 770, 535 - left, 80), who, pen.type_style(56, .Bold, COLOR_WHITE, .Start))
+            let _ = pen.text("Role", pen.box(left, 850, 535 - left, 50), role, pen.type_style(32, .Regular, PRESET_SOFT, .Start))
+            if logo is .Some(uri) {
+                let slot = pen.field("Logo", .Image(uri.clone()))
+                let _ = pen.put(Element.new_image(ElementId.new(1), "Logo", pen.box(70, 775, 80, 120), slot, PRESET_SOFT))
+            }
+            pen.group("Lower third")
+            pen.enter(-(pen.width / 20).to_i64(), 0)
+        },
+        .Headline => {
+            let head = pen.field("Headline", .Text("Headline"))
+            let sub = pen.field("Subline", .Text("Subline"))
+            let accent = pen.field("Accent", .Color(PRESET_ACCENT))
+            let _ = pen.panel("Panel", pen.box(100, 330, 800, 340), PRESET_INK, .None)
+            let _ = pen.panel("Rule", pen.box(400, 540, 200, 8), PRESET_ACCENT, .Some(accent))
+            let _ = pen.text("Headline", pen.box(120, 370, 760, 150), head, pen.type_style(110, .Bold, COLOR_WHITE, .Center))
+            let _ = pen.text("Subline", pen.box(120, 565, 760, 80), sub, pen.type_style(48, .Regular, PRESET_SOFT, .Center))
+            pen.group("Headline")
+            pen.enter(0, (pen.height / 20).to_i64())
+        },
+        .NewsTicker => {
+            let tag = pen.field("Tag", .Text("NEWS"))
+            let news = pen.field("News", .Text("First story  -  Second story"))
+            let accent = pen.field("Accent", .Color(PRESET_ACCENT))
+            let _ = pen.panel("Band", pen.box(0, 920, 1000, 80), PRESET_INK, .None)
+            let spec = TickerSpec { field: news, direction: .Left, pixels_per_second: std.num.max(width / 16, 1), gap_px: std.num.min(width, MAX_TICKER_GAP_PX) / 8, starts_at_ms: 0 }
+            let _ = pen.put(Element.new_ticker(ElementId.new(1), "Stories", pen.box(140, 925, 860, 70), spec,
+                pen.type_style(40, .Medium, COLOR_WHITE, .Start)))
+            let _ = pen.panel("Tag panel", pen.box(0, 920, 130, 80), PRESET_ACCENT, .Some(accent))
+            let _ = pen.text("Tag", pen.box(5, 925, 120, 70), tag, pen.type_style(40, .Bold, COLOR_WHITE, .Center))
+            pen.group("Ticker")
+            pen.enter(0, (pen.height / 12).to_i64())
+        },
+        .ScoreBug => {
+            let home = pen.field("Home", .Text("HOME"))
+            let home_score = pen.field("Home score", .Number(0))
+            let away = pen.field("Away", .Text("AWAY"))
+            let away_score = pen.field("Away score", .Number(0))
+            let home_color = pen.field("Home color", .Color(PRESET_ACCENT))
+            let away_color = pen.field("Away color", .Color(Color.rgb(220, 60, 50)))
+            let _ = pen.panel("Panel", pen.box(40, 50, 220, 140), PRESET_INK, .None)
+            let rows: Vec<(str, u64, FieldId, FieldId, FieldId)> = [
+                ("Home", 50, home, home_score, home_color), ("Away", 120, away, away_score, away_color),
+            ]
+            for row in rows {
+                let _ = pen.panel("${row.0} bar", pen.box(40, row.1, 8, 70), PRESET_ACCENT, .Some(row.4))
+                let _ = pen.text(row.0, pen.box(55, row.1 + 5, 130, 60), row.2, pen.type_style(44, .Bold, COLOR_WHITE, .Start))
+                let _ = pen.text("${row.0} score", pen.box(190, row.1 + 5, 60, 60), row.3, pen.type_style(48, .Bold, COLOR_WHITE, .End))
+            }
+            pen.group("Score")
+            pen.enter(0, 0)
+        },
+        .Countdown => {
+            let label = pen.field("Label", .Text("Starting soon"))
+            let _ = pen.panel("Panel", pen.box(300, 330, 400, 340), PRESET_INK, .None)
+            let _ = pen.text("Label", pen.box(320, 350, 360, 90), label, pen.type_style(50, .Medium, PRESET_SOFT, .Center))
+            let spec = ClockSpec { direction: .CountDown, start_value_ms: 300_000, starts_at_ms: 0, format: .MinutesSeconds }
+            let _ = pen.put(Element.new_clock(ElementId.new(1), "Clock", pen.box(320, 450, 360, 190), spec,
+                pen.type_style(150, .Bold, COLOR_WHITE, .Center)))
+            pen.group("Countdown")
+            pen.enter(0, 0)
+        },
+    }
+    pen.design.check()?
+    move pen.design
+}

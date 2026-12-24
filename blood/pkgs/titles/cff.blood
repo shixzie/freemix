@@ -15,12 +15,19 @@ struct CffIndex {
 @derive(Copy)
 struct CffPrivate {
     subrs: CffIndex
+    /// Which list of variation regions a CFF2 `blend` counts by, unless the
+    /// charstring names another.
+    variation: u64
     /// Maps charstring units to the font units of `head`.
     matrix: GlyphMatrix
 }
 
-/// Version 1 CFF outlines, name-keyed or CID-keyed.
+/// CFF outlines: version 1, name-keyed or CID-keyed, or version 2.
 struct CffFont {
+    /// Charstrings follow the rules of CFF2.
+    second: bool
+    /// The ItemVariationStore of a variable CFF2 face, or 0.
+    store: u64
     charstrings: CffIndex
     globals: CffIndex
     /// One entry, or one for each font dictionary of a CID-keyed face.
@@ -52,17 +59,20 @@ fn be_sized(data: [u8], at: u64, size: u64) -> u64 {
 
 fn CffIndex.empty() -> CffIndex { CffIndex { count: 0, size: 1, offsets: 0, base: 0, end: 0 } }
 
-/// Reads the INDEX at `at`, which must finish by `limit`.
-fn cff_index(data: [u8], at: u64, limit: u64, what: str) -> CffIndex fails { TitleAssetError } {
-    if at + 2 > limit { fail bad_cff(what) }
-    let count = be16(data, at)
-    if count == 0 { return CffIndex { end: at + 2, ..CffIndex.empty() } }
-    let size = be8(data, at + 2)
-    if size < 1 || size > 4 || at + 3 + (count + 1) * size > limit { fail bad_cff(what) }
-    let base = at + 2 + (count + 1) * size
-    let last = be_sized(data, at + 3 + count * size, size)
-    if be_sized(data, at + 3, size) != 1 || last < 1 || base + last > limit { fail bad_cff(what) }
-    CffIndex { count, size, offsets: at + 3, base, end: base + last }
+/// Reads the INDEX at `at`, which must finish by `limit`. CFF2 counts its
+/// entries with four bytes instead of two.
+fn cff_index(data: [u8], at: u64, limit: u64, what: str, second: bool) -> CffIndex fails { TitleAssetError } {
+    let head: u64 = if second { 4 } else { 2 }
+    if at + head > limit { fail bad_cff(what) }
+    let count = be_sized(data, at, head)
+    if count == 0 { return CffIndex { end: at + head, ..CffIndex.empty() } }
+    let size = be8(data, at + head)
+    let offsets = at + head + 1
+    if size < 1 || size > 4 || offsets + (count + 1) * size > limit { fail bad_cff(what) }
+    let base = offsets + (count + 1) * size - 1
+    let last = be_sized(data, offsets + count * size, size)
+    if be_sized(data, offsets, size) != 1 || last < 1 || base + last > limit { fail bad_cff(what) }
+    CffIndex { count, size, offsets, base, end: base + last }
 }
 
 /// Bounds of entry `i`, or `None` when it is absent or its offsets are damaged.
@@ -125,13 +135,32 @@ fn cff_real(data: [u8], at: u64, end: u64) -> Option<(f64, u64)> {
 }
 
 fn cff_dict(data: [u8], from: u64, end: u64, what: str) -> Vec<CffEntry> fails { TitleAssetError } {
+    cff_dict_of(data, from, end, what, false, 0)?
+}
+
+/// Reads a DICT of either version. In CFF2 it may choose a list of variation
+/// regions from `store` and blend its operands.
+fn cff_dict_of(
+    data: [u8], from: u64, end: u64, what: str, second: bool, store: u64,
+) -> Vec<CffEntry> fails { TitleAssetError } {
     let out: Vec<CffEntry> = []
     let operands: Vec<f64> = []
+    let limit = if second { MAX_CFF2_OPERANDS } else { MAX_CFF_OPERANDS }
+    let variation: u64 = 0
     let at = from
     while at < end {
         let b = be8(data, at)
         at += 1
-        if b <= 21 {
+        if second && b == 23 {
+            if !drop_deltas(data, store, variation, mut operands) { fail bad_cff(what) }
+            continue
+        }
+        if b <= 21 || (second && b <= 24) {
+            if b == 22 {
+                if operands.len() != 1 { fail bad_cff(what) }
+                let .Some(chosen) = variation_list(data, store, operands[0]) else { fail bad_cff("vsindex") }
+                variation = chosen
+            }
             let operator = b
             if b == 12 {
                 operator = 1_200 + be8(data, at)
@@ -161,7 +190,7 @@ fn cff_dict(data: [u8], from: u64, end: u64, what: str) -> Vec<CffEntry> fails {
         } else {
             fail bad_cff(what)
         }
-        if operands.len() >= MAX_CFF_OPERANDS { fail bad_cff(what) }
+        if operands.len() >= limit { fail bad_cff(what) }
         operands.push(value)
     }
     if at > end || !operands.is_empty() { fail bad_cff(what) }
@@ -226,16 +255,55 @@ fn unit_matrix(matrix: Option<GlyphMatrix>, units: f64) -> GlyphMatrix fails { T
     if drift < 0.001 { UNIT_MATRIX } else { scaled }
 }
 
-/// Local subroutines named by a Top or Font DICT's Private entry.
-fn private_subrs(data: [u8], dict: [CffEntry], start: u64, length: u64) -> CffIndex fails { TitleAssetError } {
-    let .Some(private) = dict_values(dict, 18, 2, "Private DICT")? else { return CffIndex.empty() }
+/// The local subroutines and region list that a Top or Font DICT's Private
+/// entry leads to.
+fn private_data(
+    data: [u8], dict: [CffEntry], start: u64, length: u64, matrix: GlyphMatrix, second: bool, store: u64,
+) -> CffPrivate fails { TitleAssetError } {
+    let out = CffPrivate { subrs: CffIndex.empty(), variation: 0, matrix }
+    let .Some(private) = dict_values(dict, 18, 2, "Private DICT")? else { return out }
     let size = table_offset(private[0], length, "Private DICT")?
     let offset = table_offset(private[1], length, "Private DICT")?
     if offset + size > length { fail bad_cff("Private DICT") }
-    let entries = cff_dict(data, start + offset, start + offset + size, "Private DICT")?
-    let .Some(subrs) = dict_values(entries, 19, 1, "Private DICT")? else { return CffIndex.empty() }
+    let entries = cff_dict_of(data, start + offset, start + offset + size, "Private DICT", second, store)?
+    if second && dict_values(entries, 22, 1, "Private DICT")? is .Some(chosen) { out.variation = chosen[0].to_u64() }
+    let .Some(subrs) = dict_values(entries, 19, 1, "Private DICT")? else { return out }
     let relative = table_offset(subrs[0], length - offset, "local subroutines")?
-    cff_index(data, start + offset + relative, start + length, "local subroutines")?
+    out.subrs = cff_index(data, start + offset + relative, start + length, "local subroutines", second)?
+    out
+}
+
+/// The private data of every font dictionary in an FDArray.
+fn font_dicts(
+    data: [u8], start: u64, length: u64, at: u64, outer: Option<GlyphMatrix>, em: f64, second: bool, store: u64,
+) -> Vec<CffPrivate> fails { TitleAssetError } {
+    let array = cff_index(data, at, start + length, "FDArray", second)?
+    if array.count == 0 || array.count > MAX_CFF_DICTS { fail bad_cff("FDArray") }
+    let privates: Vec<CffPrivate> = []
+    for i in 0..array.count {
+        let .Some(entry) = array.entry(data, i) else { fail bad_cff("FDArray") }
+        let dict = cff_dict_of(data, entry.0, entry.1, "Font DICT", second, 0)?
+        let inner = font_matrix(dict)?
+        let matrix = match outer {
+            .Some(o) => match inner {
+                .Some(m) => Option<GlyphMatrix>.Some(o.after(m))
+                .None => Option<GlyphMatrix>.Some(o)
+            }
+            .None => inner
+        }
+        privates.push(private_data(data, dict, start, length, unit_matrix(matrix, em)?, second, store)?)
+    }
+    privates
+}
+
+/// Checks the FDSelect table at `select`. Only CFF2 has format 4.
+fn check_select(data: [u8], select: u64, end: u64, glyphs: u64, second: bool) fails { TitleAssetError } {
+    let format = be8(data, select)
+    let size = if format == 0 { 1 + glyphs }
+        else if format == 3 { 5 + be16(data, select + 1) * 3 }
+        else if format == 4 && second { 9 + be32(data, select + 1) * 6 }
+        else { fail TitleAssetError.FontUnsupported { reason: "FDSelect format" } }
+    if select + size > end { fail bad_cff("FDSelect") }
 }
 
 /// Parses the `CFF ` table at `start`. `units` is the em size from `head`.
@@ -245,10 +313,10 @@ fn CffFont.parse(data: [u8], start: u64, length: u64, units: u64, glyphs: u64) -
     if be8(data, start) != 1 { fail TitleAssetError.FontUnsupported { reason: "CFF version" } }
     let header = be8(data, start + 2)
     if header < 4 { fail bad_cff("header") }
-    let names = cff_index(data, start + header, end, "Name INDEX")?
-    let tops = cff_index(data, names.end, end, "Top DICT INDEX")?
-    let strings = cff_index(data, tops.end, end, "String INDEX")?
-    let globals = cff_index(data, strings.end, end, "global subroutines")?
+    let names = cff_index(data, start + header, end, "Name INDEX", false)?
+    let tops = cff_index(data, names.end, end, "Top DICT INDEX", false)?
+    let strings = cff_index(data, tops.end, end, "String INDEX", false)?
+    let globals = cff_index(data, strings.end, end, "global subroutines", false)?
     if tops.count != 1 { fail bad_cff("Top DICT INDEX") }
     let .Some(span) = tops.entry(data, 0) else { fail bad_cff("Top DICT INDEX") }
     let top = cff_dict(data, span.0, span.1, "Top DICT")?
@@ -256,60 +324,46 @@ fn CffFont.parse(data: [u8], start: u64, length: u64, units: u64, glyphs: u64) -
         if kind[0] != 2.0 { fail TitleAssetError.FontUnsupported { reason: "Type 1 charstrings" } }
     }
     let .Some(charstrings_at) = dict_values(top, 17, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
-    let charstrings = cff_index(data, start + table_offset(charstrings_at[0], length, "CharStrings")?, end, "CharStrings")?
+    let charstrings = cff_index(data, start + table_offset(charstrings_at[0], length, "CharStrings")?, end, "CharStrings", false)?
     if charstrings.count < glyphs { fail bad_cff("CharStrings") }
     let outer = font_matrix(top)?
     let em = units.to_f64()
     if dict_values(top, 1_230, 3, "Top DICT")? is .None {
-        let subrs = private_subrs(data, top, start, length)?
-        return CffFont {
-            charstrings, globals, privates: [CffPrivate { subrs, matrix: unit_matrix(outer, em)? }].to_vec(), select: 0, end,
-        }
+        let private = private_data(data, top, start, length, unit_matrix(outer, em)?, false, 0)?
+        return CffFont { second: false, store: 0, charstrings, globals, privates: [private].to_vec(), select: 0, end }
     }
     let .Some(array_at) = dict_values(top, 1_236, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
     let .Some(select_at) = dict_values(top, 1_237, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
-    let array = cff_index(data, start + table_offset(array_at[0], length, "FDArray")?, end, "FDArray")?
-    if array.count == 0 || array.count > MAX_CFF_DICTS { fail bad_cff("FDArray") }
+    let array = start + table_offset(array_at[0], length, "FDArray")?
     let select = start + table_offset(select_at[0], length, "FDSelect")?
-    let format = be8(data, select)
-    let select_size = if format == 0 { 1 + glyphs } else if format == 3 { 5 + be16(data, select + 1) * 3 } else {
-        fail TitleAssetError.FontUnsupported { reason: "FDSelect format" }
-    }
-    if select + select_size > end { fail bad_cff("FDSelect") }
-    let privates: Vec<CffPrivate> = []
-    for i in 0..array.count {
-        let .Some(entry) = array.entry(data, i) else { fail bad_cff("FDArray") }
-        let dict = cff_dict(data, entry.0, entry.1, "Font DICT")?
-        let inner = font_matrix(dict)?
-        let matrix = match outer {
-            .Some(o) => match inner {
-                .Some(m) => Option<GlyphMatrix>.Some(o.after(m))
-                .None => Option<GlyphMatrix>.Some(o)
-            }
-            .None => inner
-        }
-        privates.push(CffPrivate { subrs: private_subrs(data, dict, start, length)?, matrix: unit_matrix(matrix, em)? })
-    }
-    CffFont { charstrings, globals, privates, select, end }
+    let privates = font_dicts(data, start, length, array, outer, em, false, 0)?
+    check_select(data, select, end, glyphs, false)?
+    CffFont { second: false, store: 0, charstrings, globals, privates, select, end }
 }
 
-/// The private data `glyph` uses.
+/// The private data `glyph` uses. A glyph that FDSelect leaves out has none.
 fn CffFont.private_of(cff: CffFont, data: [u8], glyph: u64) -> Option<CffPrivate> {
     let which: u64 = 0
     if cff.select != 0 {
-        if be8(data, cff.select) == 0 {
+        let format = be8(data, cff.select)
+        if format == 0 {
             which = be8(data, cff.select + 1 + glyph)
         } else {
-            let count = be16(data, cff.select + 1)
+            // Format 4 is format 3 with wider numbers.
+            let wide = format == 4
+            let number: u64 = if wide { 4 } else { 2 }
+            let row: u64 = if wide { 6 } else { 3 }
+            let count = be_sized(data, cff.select + 1, number)
+            let rows = cff.select + 1 + number
             let lo: u64 = 0
             let hi = count
             // The last range that starts at or before the glyph.
             while lo < hi {
                 let mid = (lo + hi) / 2
-                if be16(data, cff.select + 3 + mid * 3) <= glyph { lo = mid + 1 } else { hi = mid }
+                if be_sized(data, rows + mid * row, number) <= glyph { lo = mid + 1 } else { hi = mid }
             }
-            if lo == 0 || glyph >= be16(data, cff.select + 3 + count * 3) { return .None }
-            which = be8(data, cff.select + 5 + (lo - 1) * 3)
+            if lo == 0 || glyph >= be_sized(data, rows + count * row, number) { return .None }
+            which = be_sized(data, rows + (lo - 1) * row + number, row - number)
         }
     }
     if which < cff.privates.len() { .Some(cff.privates[which]) } else { .None }
@@ -355,6 +409,9 @@ struct Type2 {
     stems: u64
     /// The optional leading width has been dealt with.
     width_read: bool
+    /// The list of variation regions in use, and whether it may still change.
+    variation: u64
+    varied: bool
 }
 
 fn Type2.close(mut p: Type2) {
@@ -625,20 +682,31 @@ fn CffFont.outline(cff: CffFont, data: [u8], glyph: u64, m: GlyphMatrix) -> Opti
     let zero = GlyphPoint { x: 0.0, y: 0.0, on: true }
     let p = Type2 {
         matrix: m.after(private.matrix), edges: [], stack: [], storage: Vec.filled(32, 0.0), x: 0.0, y: 0.0,
-        start: zero, pen: zero, open: false, segments: 0, stems: 0, width_read: false,
+        start: zero, pen: zero, open: false, segments: 0, stems: 0,
+        // CFF2 keeps every width in `hmtx`.
+        width_read: cff.second, variation: private.variation, varied: false,
     }
+    let limit = if cff.second { MAX_CFF2_OPERANDS } else { MAX_CFF_OPERANDS }
     let at = span.0
     let end = span.1
     let callers: Vec<(u64, u64)> = []
     let steps: u64 = 0
-    while at < end {
+    while at < end || (cff.second && !callers.is_empty()) {
         steps += 1
         if steps > MAX_CHARSTRING_STEPS { return .None }
+        if at >= end {
+            // A CFF2 subroutine returns where its bytes end.
+            let back = callers[callers.len() - 1]
+            callers.truncate(callers.len() - 1)
+            at = back.0
+            end = back.1
+            continue
+        }
         let b = be8(data, at)
         at += 1
         if b == 28 || b >= 32 {
             let size: u64 = if b == 28 { 2 } else if b < 247 { 0 } else if b < 255 { 1 } else { 4 }
-            if at + size > end || p.stack.len() >= MAX_CFF_OPERANDS { return .None }
+            if at + size > end || p.stack.len() >= limit { return .None }
             p.stack.push(
                 if b == 28 { be16s(data, at).to_f64() }
                 else if b < 247 { b.to_f64() - 139.0 }
@@ -647,6 +715,15 @@ fn CffFont.outline(cff: CffFont, data: [u8], glyph: u64, m: GlyphMatrix) -> Opti
             )
             at += size
             continue
+        }
+        if cff.second {
+            if b == 15 || b == 16 {
+                if !p.vary(data, cff.store, b == 16) { return .None }
+                continue
+            }
+            // CFF2 has no `endchar`, `return`, or arithmetic, and no odd stems.
+            let stems = b == 1 || b == 3 || (b >= 18 && b <= 20) || b == 23
+            if b == 11 || b == 14 || (b == 12 && be8(data, at) < 34) || (stems && p.stack.len() % 2 == 1) { return .None }
         }
         match b {
             1 | 3 | 18 | 23 => p.take_stems()
@@ -703,8 +780,11 @@ fn CffFont.outline(cff: CffFont, data: [u8], glyph: u64, m: GlyphMatrix) -> Opti
             _ => if !p.draw(b) { return .None }
         }
     }
-    // Every charstring ends with endchar, and every subroutine with return.
-    .None
+    // Version 1 ends a charstring with endchar and a subroutine with return.
+    // Version 2 just ends, with every operand used.
+    if !cff.second || !p.stack.is_empty() { return .None }
+    p.close()
+    .Some(p.edges.clone())
 }
 
 /// Left and right ink edges in font units.

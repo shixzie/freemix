@@ -1,0 +1,89 @@
+namespace freemix.titles
+
+priv fn sbd_fields(rows: [(str, FieldValue)]) -> TitleFieldSet {
+    let out = TitleFieldSet { definitions: [], values: [], field_revisions: [], revision: 0 }
+    for i in 0..rows.len() {
+        out.definitions.push(FieldDefinition.new(FieldId.new(i + 1), rows[i].0, rows[i].1))
+        out.values.push(rows[i].1.clone())
+        out.field_revisions.push(0)
+    }
+    out
+}
+
+priv fn sbd_board() -> TitleFieldSet {
+    sbd_fields([("Period", .Text("Q2")), ("Home Score", .Number(10)), ("away_score", .Text("7")), ("Home Team", .Text("Hawks")),
+        ("Visitante", .Text("Bears")), ("Home colour", .Color(COLOR_WHITE)), ("Clock", .Text("")), ("Home code", .Text("HAW"))])
+}
+
+priv fn sbd_why(fields: TitleFieldSet, preset: ScoreboardPreset, actions: [ScoreboardAction]) -> Option<ScoreboardDeskError> {
+    match (try scoreboard_desk_edit(fields, preset, actions)) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+test "scoreboard desk: field names in either language find their part, whatever their spelling" {
+    for row in [("HOME_SCORE", ScoreboardPart.HomeScore), ("Score home", .HomeScore), ("Puntos visitante", .AwayScore), ("Team 2 score", .AwayScore),
+        ("Local", .HomeName), ("Guest team", .AwayName), ("Período", .Period), ("Game clock", .Clock), ("Siglas local", .HomeShort)] {
+        assert scoreboard_part(row.0) == .Some(row.1)
+    }
+    for name in ["Guest speaker", "Home logo", "Headline", "", "Score", "字"] { assert scoreboard_part(name).is_none() }
+    assert is_scoreboard_title(sbd_board())
+    let twice = sbd_board()
+    twice.definitions[3].name = "Points Home"
+    assert !is_scoreboard_title(twice)
+    assert sbd_why(twice, .Basketball, [.AdjustScore { side: .Home, delta: 1 }]) == .Some(.Doubled { part: .HomeScore })
+}
+
+test "scoreboard desk: one press changes only its own field and keeps the field's type and wording" {
+    let fields = sbd_board()
+    let home = scoreboard_desk_edit(fields, .Basketball, [.AdjustScore { side: .Home, delta: 3 }])?
+    assert home.updates == [FieldUpdate.new(FieldId.new(2), .Number(13))].to_vec() && !home.limited
+    let away = scoreboard_desk_edit(fields, .Basketball, [.AdjustScore { side: .Away, delta: -1 }])?
+    assert away.updates == [FieldUpdate.new(FieldId.new(3), .Text("6"))].to_vec()
+    assert scoreboard_desk_edit(fields, .Basketball, [.NextPeriod])?.updates == [FieldUpdate.new(FieldId.new(1), .Text("Q3"))].to_vec()
+    // A whole form is one edit in field order.
+    let form = scoreboard_desk_edit(fields, .Basketball, [.SetAbbreviation { side: .Home, abbreviation: "OWL" }, .SetTeamName { side: .Home, name: "Owls" },
+        .SetScore { side: .Away, score: 21 }, .SetPeriod { period: 4 }])?
+    assert form.updates.map { u => u.field.value } == [1u64, 3, 4, 8].to_vec()
+    // The real field set takes it at the revision it was read at, once.
+    let revision = fields.update(0, form.updates)?
+    assert scoreboard_desk_text(fields, .HomeName) == .Some("Owls") && fields.revision == 1
+    assert (try fields.update(0, form.updates)).is_err()
+    let _ = revision
+}
+
+test "scoreboard desk: the sport's limits hold, and an unreadable field takes only a new value" {
+    let fields = sbd_board()
+    let zero = scoreboard_desk_edit(fields, .Basketball, [.AdjustScore { side: .Away, delta: -50 }])?
+    assert zero.limited && zero.updates[0].value == .Text("0")
+    fields.values[0] = .Text("Q4")
+    assert sbd_why(fields, .Basketball, [.NextPeriod]) == .Some(.Unchanged { limit: true })
+    assert sbd_why(fields, .Soccer, [.NextPeriod]) == .Some(.Rules { why: .PeriodOutOfRange { period: 4, maximum: 2 } })
+    assert sbd_why(fields, .Soccer, [.SetScore { side: .Home, score: 100 }]) == .Some(.Rules { why: .ScoreOutOfRange { side: .Home, score: 100, maximum: 99 } })
+    fields.values[0] = .Text("OT")
+    fields.values[2] = .Text("seven")
+    assert sbd_why(fields, .Basketball, [.NextPeriod]) == .Some(.Unreadable { part: .Period })
+    assert sbd_why(fields, .Basketball, [.AdjustScore { side: .Away, delta: 1 }]) == .Some(.Unreadable { part: .AwayScore })
+    let mended = scoreboard_desk_edit(fields, .IceHockey, [.ResetScores, .SetPeriod { period: 1 }])?
+    assert mended.updates.map { u => u.value.clone() } == [FieldValue.Text("P1"), .Number(0), .Text("0")].to_vec()
+    assert sbd_why(fields, .Basketball, [.StartClock]) == .Some(.ClockElsewhere)
+    assert sbd_why(fields, .Basketball, [.SetAbbreviation { side: .Away, abbreviation: "B" }]) == .Some(.Missing { part: .AwayShort })
+}
+
+test "scoreboard desk: a long run of mixed steps matches plain counting" {
+    let fields = sbd_board()
+    let count: i64 = 10
+    // Steps from -30 to 30 in a fixed mixed order, past both limits.
+    let roll: i64 = 7
+    for i in 0..200 {
+        roll = (roll * 37 + 11) % 1_009
+        let delta = if i < 40 { roll % 31 } else if i < 80 { 0 - roll % 31 } else { roll % 61 - 30 }
+        count = std.num.clamp(count + delta, 0, 199)
+        match (try scoreboard_desk_edit(fields, .Basketball, [.AdjustScore { side: .Home, delta }])) {
+            .Ok(edit) => {
+                let base = fields.revision
+                let _ = fields.update(base, edit.updates)?
+            }
+            .Err(why) => assert why is .Unchanged { .. },
+        }
+        assert fields.values[1] == .Number(count)
+    }
+}

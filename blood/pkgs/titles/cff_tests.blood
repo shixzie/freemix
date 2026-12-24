@@ -461,7 +461,7 @@ test "cff outline: unsupported and damaged tables are refused by name" {
     let good = cff_of(glyphs, [], [], [])
     let wrap = one_glyph(square_code())
     assert refusal(wrap) == ""
-    assert refusal(otto(good, 0x43464632, [400, 600], map_of([65]), [])) == "unsupported CFF2 outlines"
+    assert refusal(otto(good, 0x43464632, [400, 600], map_of([65]), [])) == "unsupported CFF2 version"
     assert refusal(otto(good, 0x58585858, [400, 600], map_of([65]), [])) == "malformed missing CFF table"
     let second = good.clone()
     second[0] = 2u8

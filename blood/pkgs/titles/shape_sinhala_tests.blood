@@ -1,0 +1,159 @@
+namespace freemix.titles
+
+// Sinhala syllables, with the faces of `layout_tests` and rules of `shape_tests`.
+
+const S_KA: u64 = 1
+const S_YA: u64 = 2
+const S_RA: u64 = 3
+const S_VA: u64 = 4
+const S_LAKUNA: u64 = 5
+const S_AA: u64 = 6
+const S_U: u64 = 7
+const S_E: u64 = 8
+const S_EE: u64 = 9
+const S_AI: u64 = 10
+const S_O: u64 = 11
+const S_OO: u64 = 12
+const S_AU: u64 = 13
+const S_AU_LENGTH: u64 = 14
+const S_JOINER: u64 = 15
+
+/// ka, ya, ra, va, al-lakuna, the signs aa, u, e, ee, ai, o, oo, au and the
+/// length mark of au, and the joiner.
+priv fn sinhala_letters() -> Vec<u32> {
+    [
+        0xD9Au32, 0xDBA, 0xDBB, 0xDC0, 0xDCA, 0xDCF, 0xDD4, 0xDD9, 0xDDA, 0xDDB, 0xDDC, 0xDDD, 0xDDE, 0xDDF, 0x200D,
+    ].to_vec()
+}
+
+/// Rules as Sinhala faces write them, naming the joiner: 16 is ka joined to va,
+/// 17 ka touching ka, 18 the repaya, 19 the rakaransaya, and 20 the yansaya.
+priv fn sinhala_rules() -> Vec<(str, u64, u64, Vec<u8>)> {
+    let out: Vec<(str, u64, u64, Vec<u8>)> = []
+    out.push(("akhn", 4u64, 0u64, join_rule([S_KA, S_LAKUNA, S_JOINER, S_VA], 16)))
+    out.push(("akhn", 4u64, 0u64, join_rule([S_KA, S_JOINER, S_LAKUNA, S_KA], 17)))
+    out.push(("rphf", 4u64, 0u64, join_rule([S_RA, S_LAKUNA, S_JOINER], 18)))
+    out.push(("vatu", 4u64, 0u64, join_rule([S_LAKUNA, S_JOINER, S_RA], 19)))
+    out.push(("vatu", 4u64, 0u64, join_rule([S_LAKUNA, S_JOINER, S_YA], 20)))
+    out
+}
+
+priv fn sinhala_face(more: [(str, u64, u64, Vec<u8>)]) -> TitleAssets fails { TitleAssetError } {
+    let rules = sinhala_rules()
+    for rule in more { rules.push(rule.clone()) }
+    rule_face(sinhala_letters(), 10, [rules_of("sinh", rules)].to_vec())?
+}
+
+test "sinhala: al-lakuna, conjuncts, touching letters, rakaransaya, and yansaya" {
+    let assets = sinhala_face([])?
+    let cases: Vec<(str, Vec<u64>)> = []
+    // A bare al-lakuna shows, and joins nothing without a joiner.
+    cases.push(("\u{d9a}\u{dca}", [S_KA, S_LAKUNA].to_vec()))
+    cases.push(("\u{d9a}\u{dca}\u{dbb}", [S_KA, S_LAKUNA, S_RA].to_vec()))
+    cases.push(("\u{d9a}\u{dca}\u{200d}\u{dbb}", [S_KA, 19].to_vec()))
+    cases.push(("\u{d9a}\u{dca}\u{200d}\u{dba}", [S_KA, 20].to_vec()))
+    // Vowel signs go before the letter or after what hangs from it.
+    cases.push(("\u{d9a}\u{dca}\u{200d}\u{dbb}\u{dd9}", [S_E, S_KA, 19].to_vec()))
+    cases.push(("\u{d9a}\u{dca}\u{200d}\u{dba}\u{dcf}", [S_KA, 20, S_AA].to_vec()))
+    cases.push(("\u{d9a}\u{dca}\u{200d}\u{dbb}\u{dca}\u{200d}\u{dba}\u{dd9}", [S_E, S_KA, 19, 20].to_vec()))
+    // The side of the joiner tells a conjunct from letters that touch.
+    cases.push(("\u{d9a}\u{dca}\u{200d}\u{dc0}", [16u64].to_vec()))
+    cases.push(("\u{d9a}\u{dca}\u{200d}\u{dc0}\u{dd9}", [S_E, 16].to_vec()))
+    cases.push(("\u{d9a}\u{200d}\u{dca}\u{d9a}", [17u64].to_vec()))
+    cases.push(("\u{d9a}\u{200d}\u{dca}\u{d9a}\u{ddb}", [S_AI, 17].to_vec()))
+    cases.push(("\u{d9a}\u{200d}\u{dca}\u{dc0}", [S_KA, S_LAKUNA, S_VA].to_vec()))
+    // Where the face has no conjunct, the vowel stays by its own letter.
+    cases.push(("\u{dc0}\u{dca}\u{200d}\u{d9a}\u{dd9}", [S_VA, S_LAKUNA, S_E, S_KA].to_vec()))
+    // A non-joiner shows the al-lakuna and ends the syllable.
+    cases.push(("\u{d9a}\u{dca}\u{200c}\u{dc0}\u{dd9}", [S_KA, S_LAKUNA, S_E, S_VA].to_vec()))
+    cases.push(("\u{d9a}\u{dca}\u{200c}\u{dbb}", [S_KA, S_LAKUNA, S_RA].to_vec()))
+    // A joiner with nothing to join is never drawn.
+    cases.push(("\u{d9a}\u{dca}\u{200d}", [S_KA, S_LAKUNA].to_vec()))
+    for item in cases {
+        assert shaped_glyphs(assets, item.0) == item.1
+        assert issues_of(assets, item.0).is_empty()
+    }
+    // A conjunct moves and wraps as one; the letter after it is another.
+    let whole = shape_text(assets, [0u64], "\u{d9a}\u{dca}\u{200d}\u{dbb}\u{dd9}\u{d9a}", "")
+    assert whole.glyphs.len() == 4 && !whole.glyphs[0].joined && whole.glyphs[1].joined && whole.glyphs[2].joined
+    assert !whole.glyphs[3].joined
+}
+
+test "sinhala: a repaya sits over its letter and yansaya, before the vowel signs" {
+    let assets = sinhala_face([])?
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}\u{200d}\u{d9a}") == [S_KA, 18].to_vec()
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}\u{200d}\u{d9a}\u{dcf}") == [S_KA, 18, S_AA].to_vec()
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}\u{200d}\u{d9a}\u{dd9}") == [S_E, S_KA, 18].to_vec()
+    // On ya too, which takes the yansaya only from a second al-lakuna.
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}\u{200d}\u{dba}\u{dca}\u{200d}\u{dba}") == [S_YA, 20, 18].to_vec()
+    assert shaped_glyphs(assets, "\u{dbb}\u{200d}\u{dca}\u{200d}\u{dba}") == [S_RA, 20].to_vec()
+    // Over a conjunct, with and without a sign after it.
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}\u{200d}\u{d9a}\u{dca}\u{200d}\u{dc0}") == [16u64, 18].to_vec()
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}\u{200d}\u{d9a}\u{dca}\u{200d}\u{dc0}\u{dcf}") == [16u64, 18, S_AA].to_vec()
+    // Without the joiner, or without a letter to sit on, ra stays.
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}\u{d9a}") == [S_RA, S_LAKUNA, S_KA].to_vec()
+    assert shaped_glyphs(assets, "\u{dbb}\u{dca}") == [S_RA, S_LAKUNA].to_vec()
+    // Bengali shares the step that finds a letter which merged into a conjunct.
+    let bengali = rule_face([0x995u32, 0x9B0, 0x9B7, 0x9CD], 2, [rules_of("bng2", [
+        ("akhn", 4u64, 0u64, join_rule([1, 4, 3], 5)), ("rphf", 4u64, 0u64, join_rule([2, 4], 6)),
+    ])].to_vec())?
+    assert shaped_glyphs(bengali, "\u{9b0}\u{9cd}\u{995}\u{9cd}\u{9b7}") == [5u64, 6].to_vec()
+}
+
+test "sinhala: vowel signs on both sides split into the parts the face draws" {
+    // By their letters where the face says nothing else.
+    let plain = sinhala_face([])?
+    // By the face's own right halves: 21 to 24, for ee, o, oo, and au.
+    let halves = swap_rule([(S_EE, 21), (S_O, 22), (S_OO, 23), (S_AU, 24)])
+    let turned = sinhala_face([("pstf", 1u64, 0u64, halves)])?
+    let signs: Vec<(str, str, Vec<u64>, u64)> = []
+    signs.push(("\u{dda}", "\u{dd9}\u{dca}", [S_LAKUNA].to_vec(), 21))
+    signs.push(("\u{ddc}", "\u{dd9}\u{dcf}", [S_AA].to_vec(), 22))
+    signs.push(("\u{ddd}", "\u{dd9}\u{dcf}\u{dca}", [S_AA, S_LAKUNA].to_vec(), 23))
+    signs.push(("\u{dde}", "\u{dd9}\u{ddf}", [S_AU_LENGTH].to_vec(), 24))
+    for sign in signs {
+        // The sign and its parts typed apart are the same text.
+        for typed in [sign.0.clone(), sign.1.clone()] {
+            let expected: Vec<u64> = [S_E, S_KA].to_vec()
+            for glyph in sign.2 { expected.push(glyph) }
+            assert shaped_glyphs(plain, "\u{d9a}${typed}") == expected
+            assert shaped_glyphs(turned, "\u{d9a}${typed}") == [S_E, S_KA, sign.3].to_vec()
+            assert shaped_glyphs(turned, "\u{d9a}\u{dca}\u{200d}\u{dbb}${typed}") == [S_E, S_KA, 19, sign.3].to_vec()
+            assert shaped_glyphs(turned, "\u{dbb}\u{dca}\u{200d}\u{d9a}${typed}") == [S_E, S_KA, 18, sign.3].to_vec()
+            assert issues_of(plain, "\u{d9a}${typed}").is_empty() && issues_of(turned, "\u{d9a}${typed}").is_empty()
+        }
+    }
+    assert shaped_glyphs(plain, "\u{d9a}\u{dd9}") == [S_E, S_KA].to_vec()
+    assert shaped_glyphs(plain, "\u{d9a}\u{ddb}") == [S_AI, S_KA].to_vec()
+    // An al-lakuna that is half a vowel sign joins no letter after it.
+    assert shaped_glyphs(plain, "\u{d9a}\u{dda}\u{200d}\u{dbb}") == [S_E, S_KA, S_LAKUNA, S_RA].to_vec()
+    // Presentation rules see the finished order.
+    let shown = sinhala_face([("blws", 4u64, 0u64, join_rule([S_KA, S_U], 21)), ("abvs", 4u64, 0u64, join_rule([S_KA, S_LAKUNA], 22))])?
+    assert shaped_glyphs(shown, "\u{d9a}\u{dd4}") == [21u64].to_vec() && shaped_glyphs(shown, "\u{d9a}\u{dca}") == [22u64].to_vec()
+}
+
+test "sinhala: a face without the rules or the parts is reported" {
+    let text = "\u{d9a}\u{dd9}"
+    let unshaped = [TextShapeIssue.UnshapedScript { scalar: 0xD9A }].to_vec()
+    let bare = rule_face(sinhala_letters(), 0, [])?
+    assert shaped_glyphs(bare, text) == [S_KA, S_E].to_vec() && issues_of(bare, text) == unshaped
+    let other = rule_face(sinhala_letters(), 0, [rules_of("latn", [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
+    assert shaped_glyphs(other, text) == [S_KA, S_E].to_vec() && issues_of(other, text) == unshaped
+    // Only the whole sign o, not its parts, so nothing can go to the left.
+    let whole = rule_face([0xD9Au32, 0xDDC], 0, [rules_of("sinh", [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
+    assert shaped_glyphs(whole, "\u{d9a}\u{ddc}") == [1u64, 2].to_vec() && issues_of(whole, "\u{d9a}\u{ddc}") == unshaped
+    assert issues_of(whole, "\u{d9a}").is_empty()
+    // Without a glyph for the joiner no rule can name it: the al-lakuna shows.
+    let unnamed = rule_face([0xD9Au32, 0xDBB, 0xDCA], 1, [rules_of("sinh", [("vatu", 4u64, 0u64, join_rule([3, 2], 4))])].to_vec())?
+    assert shaped_glyphs(unnamed, "\u{d9a}\u{dca}\u{200d}\u{dbb}") == [1u64, 3, 2].to_vec()
+}
+
+test "sinhala: long chains of joined letters stay bounded" {
+    let assets = sinhala_face([])?
+    for part in ["\u{d9a}\u{dca}\u{200d}", "\u{d9a}\u{200d}\u{dca}", "\u{dbb}\u{dca}\u{200d}", "\u{200d}\u{ddd}"] {
+        let shaped = shape_text(assets, [0u64], repeated(part, 1_300), "")
+        assert shaped.work < MAX_SHAPE_STEPS && !shaped.glyphs.is_empty()
+        assert !shaped.issues.contains(TextShapeIssue.TooComplex)
+        for g in shaped.glyphs { assert g.glyph != S_JOINER }
+    }
+}

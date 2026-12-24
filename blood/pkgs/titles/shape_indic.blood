@@ -52,19 +52,21 @@ fn group_end(items: [ShapeItem], from: u64) -> u64 {
     end
 }
 
-/// Whether a stage turns two glyphs into one. The trial spends the run's steps.
+/// Whether a stage turns two glyphs into one.
 fn SubstRun.pair_joins(
     mut r: SubstRun, data: [u8], face: LayoutFace, stage: [PlanLookup], first: ShapeItem, second: ShapeItem,
-) -> bool {
-    if stage.is_empty() { return false }
+) -> bool { r.trial(data, face, stage, [first, second]).len() == 1 }
+
+/// What a stage makes of a few glyphs alone. The trial spends the run's steps.
+fn SubstRun.trial(mut r: SubstRun, data: [u8], face: LayoutFace, stage: [PlanLookup], parts: [ShapeItem]) -> Vec<ShapeItem> {
+    if stage.is_empty() { return parts.to_vec() }
     let allowed = std.num.min(r.steps, 4_096)
     let trial = SubstRun { items: [], steps: allowed, room: 0, next_ligature: 1, damaged: false, exhausted: false }
     let mask = MASK_ALL | MASK_REPH | MASK_BELOW | MASK_POST | MASK_PREBASE
-    trial.items.push(ShapeItem { mask, group: 0, joiner: 0, ..first })
-    trial.items.push(ShapeItem { mask, group: 0, joiner: 0, ..second })
+    for part in parts { trial.items.push(ShapeItem { mask, group: 0, joiner: 0, ..part }) }
     trial.apply(data, face, stage)
     let _ = r.spend(allowed - trial.steps)
-    trial.items.len() == 1
+    trial.items.clone()
 }
 
 /// Marks the parts of each syllable and moves its leading vowel to the front,

@@ -1,0 +1,105 @@
+namespace freemix.titles
+
+// Version 2 of the Compact Font Format: outlines that may vary. No title names
+// a place on a face's axes yet, so every glyph is drawn at the default instance,
+// where each variation region counts for nothing and its deltas are dropped.
+
+/// Operands a CFF2 DICT or charstring may hold at once.
+const MAX_CFF2_OPERANDS: u64 = 513
+/// Region numbers all lists of one face may name together. A store has a
+/// two-byte length, so only lists that overlap could name more.
+const MAX_REGION_NUMBERS: u64 = 65_536
+
+/// Checks the VariationStore at `at` and gives its ItemVariationStore.
+fn variation_store(data: [u8], at: u64, end: u64) -> u64 fails { TitleAssetError } {
+    let what = "VariationStore"
+    if at + 2 > end { fail bad_cff(what) }
+    let store = at + 2
+    let limit = store + be16(data, at)
+    if limit > end || store + 8 > limit { fail bad_cff(what) }
+    if be16(data, store) != 1 { fail TitleAssetError.FontUnsupported { reason: "CFF2 VariationStore format" } }
+    let regions = store + be32(data, store + 2)
+    let lists = be16(data, store + 6)
+    if store + 8 + lists * 4 > limit || regions + 4 > limit { fail bad_cff(what) }
+    let known = be16(data, regions + 2)
+    if regions + 4 + be16(data, regions) * known * 6 > limit { fail bad_cff(what) }
+    let named: u64 = 0
+    for i in 0..lists {
+        let list = store + be32(data, store + 8 + i * 4)
+        if list + 6 > limit { fail bad_cff(what) }
+        let count = be16(data, list + 4)
+        named += count
+        if named > MAX_REGION_NUMBERS || list + 6 + count * 2 > limit { fail bad_cff(what) }
+        for k in 0..count {
+            if be16(data, list + 6 + k * 2) >= known { fail bad_cff(what) }
+        }
+    }
+    store
+}
+
+/// A `vsindex` operand as the number of a list the store holds.
+fn variation_list(data: [u8], store: u64, value: f64) -> Option<u64> {
+    if store == 0 || !(value >= 0.0 && value < 65_536.0) || value != std.f64.floor(value) { return .None }
+    let index = value.to_u64()
+    if index < be16(data, store + 6) { .Some(index) } else { .None }
+}
+
+/// Runs `blend` at the default instance: takes the count `n` and the deltas of
+/// `n` values off the stack, and leaves the values. False when it is malformed.
+fn drop_deltas(data: [u8], store: u64, variation: u64, mut stack: Vec<f64>) -> bool {
+    if store == 0 || variation >= be16(data, store + 6) || stack.is_empty() { return false }
+    let regions = be16(data, store + be32(data, store + 8 + variation * 4) + 4)
+    let held = stack.len() - 1
+    let wanted = stack[held]
+    if !(wanted >= 1.0 && wanted <= held.to_f64()) || wanted != std.f64.floor(wanted) { return false }
+    let values = wanted.to_u64()
+    if values * (regions + 1) > held { return false }
+    stack.truncate(held - values * regions)
+    true
+}
+
+/// Runs `vsindex` or `blend`. A charstring may choose its list once, and only
+/// before it blends.
+fn Type2.vary(mut p: Type2, data: [u8], store: u64, blend: bool) -> bool {
+    if blend {
+        p.varied = true
+        return drop_deltas(data, store, p.variation, mut p.stack)
+    }
+    if p.varied || p.stack.len() != 1 { return false }
+    let .Some(chosen) = variation_list(data, store, p.stack[0]) else { return false }
+    p.variation = chosen
+    p.varied = true
+    p.stack.clear()
+    true
+}
+
+/// Parses the `CFF2` table at `start`. `units` is the em size from `head`.
+fn CffFont.parse_second(data: [u8], start: u64, length: u64, units: u64, glyphs: u64) -> CffFont fails { TitleAssetError } {
+    let end = start + length
+    if units < 16 || units > 16_384 { fail TitleAssetError.FontMalformed { reason: "bad units per em" } }
+    if be8(data, start) != 2 { fail TitleAssetError.FontUnsupported { reason: "CFF2 version" } }
+    let header = be8(data, start + 2)
+    let from = start + header
+    let to = from + be16(data, start + 3)
+    if header < 5 || to > end { fail bad_cff("header") }
+    let top = cff_dict_of(data, from, to, "Top DICT", true, 0)?
+    let globals = cff_index(data, to, end, "global subroutines", true)?
+    let .Some(charstrings_at) = dict_values(top, 17, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
+    let charstrings = cff_index(data, start + table_offset(charstrings_at[0], length, "CharStrings")?, end, "CharStrings", true)?
+    if charstrings.count < glyphs { fail bad_cff("CharStrings") }
+    let store: u64 = 0
+    if dict_values(top, 24, 1, "Top DICT")? is .Some(at) {
+        store = variation_store(data, start + table_offset(at[0], length, "VariationStore")?, end)?
+    }
+    let .Some(array_at) = dict_values(top, 1_236, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
+    let array = start + table_offset(array_at[0], length, "FDArray")?
+    let privates = font_dicts(data, start, length, array, font_matrix(top)?, units.to_f64(), true, store)?
+    let select: u64 = 0
+    if dict_values(top, 1_237, 1, "Top DICT")? is .Some(at) {
+        select = start + table_offset(at[0], length, "FDSelect")?
+        check_select(data, select, end, glyphs, true)?
+    } else if privates.len() > 1 {
+        fail bad_cff("FDSelect")
+    }
+    CffFont { second: true, store, charstrings, globals, privates, select, end }
+}

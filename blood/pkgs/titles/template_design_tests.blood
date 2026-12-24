@@ -1,0 +1,176 @@
+namespace freemix.titles
+
+priv fn ta_box(id: u64, x: i32, y: i32, w: u32, h: u32, color: Color) -> Element {
+    Element.new_shape(ElementId.new(id), "Box ${id}", Bounds.new(x, y, w, h), ShapeStyle.rect(color))
+}
+
+/// Two boxes in group 1, which is in group 2, and one box outside.
+priv fn ta_design() -> TitleDesign {
+    let template = TitleTemplate.new(TemplateId.new(1), "Boxes", 100, 60, COLOR_BLACK)
+    template.elements = [ta_box(1, 10, 10, 20, 10, COLOR_RED), ta_box(2, 30, 20, 20, 20, COLOR_GREEN), ta_box(3, 80, 40, 10, 10, COLOR_BLUE)]
+    let design = TitleDesign.new(template)
+    let inner = DesignGroup.new(DesignGroupId.new(1), "Inner", [ElementId.new(1), ElementId.new(2)])
+    inner.parent = .Some(DesignGroupId.new(2))
+    design.groups = [inner, DesignGroup.new(DesignGroupId.new(2), "Outer", [])]
+    design
+}
+
+priv fn ta_group() -> DesignGroupId { DesignGroupId.new(1) }
+
+priv fn ta_bounds(design: TitleDesign, i: u64) -> Bounds { design.template.elements[i].bounds }
+
+priv fn ta_refused(design: TitleDesign, edit: DesignEdit) -> bool {
+    let before = design.clone()
+    let edits: Vec<DesignEdit> = [edit.clone()]
+    (try design.edited(edits)).is_err() && design == before
+}
+
+test "title author: every preset is valid, animated and encodes to itself on any canvas" {
+    let sizes: Vec<(u32, u32)> = [(1920, 1080), (1080, 1920), (64, 64), (8_192, 8_192)]
+    for preset in TITLE_PRESETS {
+        for size in sizes {
+            let design = preset.design(TemplateId.new(9), preset.label(), size.0, size.1)?
+            assert design.issues().is_empty() && design.assets().is_empty()
+            let back = std.json.decode<TitleDesign>(std.json.encode(design))?
+            assert back == design
+            let plain = design.compile()?
+            assert validate_template(plain).is_valid()
+            assert (preset is .Blank) == plain.elements.is_empty()
+            assert (preset is .Blank) == plain.animation.tracks.is_empty()
+        }
+        assert (try preset.design(TemplateId.new(9), "Tiny", 63, 1080)) == .Err(DesignError.BadSize)
+        assert (try preset.design(TemplateId.new(0), "Zero", 1920, 1080)).is_err()
+    }
+}
+
+test "title author: a logo is taken only as a project asset and only where it has a place" {
+    let design = TitlePreset.LowerThird.design(TemplateId.new(1), "Lower", 1920, 1080, .Some("asset://logos/home.png"))?
+    assert design.assets() == ["asset://logos/home.png"].to_vec()
+    assert (try TitlePreset.ScoreBug.design(TemplateId.new(1), "Bug", 1920, 1080, .Some("asset://a.png"))) == .Err(DesignError.NoPictureSlot)
+    for bad in ["", "/etc/passwd", "file:///a.png", "https://example.com/a.png", "asset://../a.png", "asset://a//b", "asset://a%2fb"] {
+        assert !design_asset_ok(bad)
+        assert (try TitlePreset.LowerThird.design(TemplateId.new(1), "Lower", 1920, 1080, .Some(bad.clone()))).is_err()
+    }
+}
+
+test "title author: groups fade and hide their elements when compiled" {
+    let design = ta_design()
+    assert design.compile()? == design.template
+    design.groups[0].opacity = 128
+    design.groups[1].opacity = 128
+    let plain = design.compile()?
+    assert plain.elements[0].opacity == 64 && plain.elements[2].opacity == 255 && plain.elements[0].visible
+    design.groups[1].visible = false
+    let hidden = design.compile()?
+    assert !hidden.elements[0].visible && !hidden.elements[1].visible && hidden.elements[2].visible
+    // The design itself keeps what was authored.
+    assert design.template.elements[0].opacity == 255 && design.template.elements[0].visible
+}
+
+test "title author: moving and fitting a group carries everything inside it" {
+    let design = ta_design()
+    let outer = DesignGroupId.new(2)
+    assert design.group_bounds(outer) == .Some(Bounds.new(10, 10, 40, 30))
+    let moved = design.edited([.MoveGroup { id: outer, dx: -15, dy: 5 }])?
+    assert ta_bounds(moved, 0) == Bounds.new(-5, 15, 20, 10) && ta_bounds(moved, 1) == Bounds.new(15, 25, 20, 20)
+    assert ta_bounds(moved, 2) == ta_bounds(design, 2)
+    let wide = design.edited([.FitGroup { id: outer, bounds: Bounds.new(0, 0, 80, 15) }])?
+    assert ta_bounds(wide, 0) == Bounds.new(0, 0, 40, 5) && ta_bounds(wide, 1) == Bounds.new(40, 5, 40, 10)
+    assert wide.group_bounds(outer) == .Some(Bounds.new(0, 0, 80, 15))
+    assert ta_refused(design, .MoveGroup { id: outer, dx: 2_147_483_647, dy: 0 })
+    assert ta_refused(design, .FitGroup { id: outer, bounds: Bounds.new(0, 0, 0, 5) })
+    assert ta_refused(design, .MoveGroup { id: DesignGroupId.new(9), dx: 1, dy: 1 })
+}
+
+test "title author: element edits keep groups and tracks consistent" {
+    let design = ta_design()
+    design.template.animation = TitleAnimation { in_duration_ms: 100, out_duration_ms: 0, stagger_ms: 0,
+        tracks: [AnimationTrack.fade(ElementId.new(1), 0, 255, 100, .Linear)] }
+    let next = design.edited([.Title { edit: .DuplicateElement { source: ElementId.new(2), new_id: ElementId.new(7) } },
+        .Title { edit: .RemoveElement { id: ElementId.new(1) } }])?
+    assert next.group_of(ElementId.new(7)) == .Some(ta_group()) && next.group_of(ElementId.new(1)).is_none()
+    assert next.template.animation.tracks.is_empty() && next.next_element() == ElementId.new(1)
+    // Taking the group apart hands its elements to the group around it.
+    let flat = next.edited([.RemoveGroup { id: ta_group(), with_contents: false }])?
+    assert flat.groups.len() == 1 && flat.groups[0].elements == [ElementId.new(2), ElementId.new(7)].to_vec()
+    let gone = design.edited([.RemoveGroup { id: DesignGroupId.new(2), with_contents: true }])?
+    assert gone.groups.is_empty() && gone.template.elements.len() == 1 && gone.template.animation.tracks.is_empty()
+    // A put moves members out of the group they were in.
+    let other = design.edited([.PutGroup { group: DesignGroup.new(DesignGroupId.new(5), "Other", [ElementId.new(1)]) }])?
+    assert other.groups[0].elements == [ElementId.new(2)].to_vec() && other.group_of(ElementId.new(1)) == .Some(DesignGroupId.new(5))
+}
+
+test "title author: a batch may pass through invalid steps but not end in one" {
+    let design = ta_design()
+    let field = FieldId.new(4)
+    let text = Element.new_text(ElementId.new(8), "Text", Bounds.new(0, 0, 50, 20), field, TextStyle.default())
+    assert ta_refused(design, .PutElement { element: text.clone() })
+    let next = design.edited([.PutElement { element: text }, .PutField { field: FieldDefinition.new(field, "Name", .Text("A")) }])?
+    assert next.template.elements.len() == 4
+    assert ta_refused(next, .Title { edit: .RemoveField { id: field } })
+    assert ta_refused(next, .PutField { field: FieldDefinition.new(field, "Name", .Color(COLOR_RED)) })
+    assert ta_refused(next, .PutField { field: FieldDefinition.new(field, "Name", .Image("/private/a.png")) })
+    let none: Vec<DesignEdit> = []
+    assert (try design.edited(none)) == .Err(DesignError.NothingToEdit)
+    let many: Vec<DesignEdit> = []
+    for _ in 0..65u64 { many.push(.Rename { name: "A" }) }
+    assert (try design.edited(many)) == .Err(DesignError.TooManyEdits { count: 65 })
+}
+
+test "title author: circles, depth, shared and unknown members and bad names are refused" {
+    let circle = ta_design()
+    circle.groups[1].parent = .Some(ta_group())
+    assert circle.issues().any { i => i is .GroupCycle { .. } }
+    let deep = ta_design()
+    deep.groups = []
+    for i in 1..=9u64 {
+        let group = DesignGroup.new(DesignGroupId.new(i), "Level ${i}", [])
+        if i > 1 { group.parent = .Some(DesignGroupId.new(i - 1)) }
+        deep.groups.push(group)
+    }
+    assert deep.issues() == [DesignIssue.GroupTooDeep { id: DesignGroupId.new(9) }].to_vec()
+    let shared = ta_design()
+    shared.groups[1].elements = [ElementId.new(1), ElementId.new(99)]
+    assert shared.issues().any { i => i is .SharedMember { .. } } && shared.issues().any { i => i is .UnknownMember { .. } }
+    let lost = ta_design()
+    lost.groups[1].parent = .Some(DesignGroupId.new(77))
+    assert lost.issues().any { i => i is .UnknownParent { .. } }
+    let named = ta_design()
+    named.template.elements[0].name = "Line\nbreak"
+    named.groups[0].name = "  "
+    assert named.issues().len() == 2
+    let fonts = ta_design()
+    let font = DesignFont { family: "House", weight: .Bold, asset_uri: "asset://fonts/house.ttf" }
+    fonts.fonts = [font.clone()]
+    assert fonts.issues().is_empty()
+    fonts.fonts.push(font.clone())
+    assert fonts.issues() == [DesignIssue.BadFont { index: 1 }].to_vec()
+}
+
+test "title author: size and track limits hold" {
+    let crowd = ta_design()
+    for i in 4..=257u64 { crowd.template.elements.push(ta_box(i, 0, 0, 1, 1, COLOR_RED)) }
+    assert crowd.issues() == [DesignIssue.TooMany { what: "elements", count: 257, maximum: 256 }].to_vec()
+    let still = ta_design()
+    still.template.animation.tracks = [AnimationTrack { element: ElementId.new(1), property: .Scale, keyframes: [] }]
+    assert still.issues() == [DesignIssue.BadTrack { element: ElementId.new(1) }].to_vec()
+    still.template.animation.tracks[0].keyframes = [Keyframe.linear(5, 1), Keyframe.linear(5, 2)]
+    assert still.issues() == [DesignIssue.BadTrack { element: ElementId.new(1) }].to_vec()
+}
+
+test "title author: a designed title draws its groups with the built-in face" {
+    let design = ta_design()
+    let shown = render_scene_hold(design.compile()?.instantiate(TitleId.new(1))?)?
+    assert rgba_at(shown, 15, 15) == COLOR_RED && rgba_at(shown, 40, 30) == COLOR_GREEN && rgba_at(shown, 85, 45) == COLOR_BLUE
+    let hidden = design.edited([.PutGroup { group: DesignGroup { visible: false, ..design.groups[0].clone() } }])?
+    let frame = render_scene_hold(hidden.compile()?.instantiate(TitleId.new(1))?)?
+    assert rgba_at(frame, 15, 15) == COLOR_BLACK && rgba_at(frame, 85, 45) == COLOR_BLUE
+    let lower = TitlePreset.LowerThird.design(TemplateId.new(1), "Lower", 320, 180)?
+    let scene = lower.compile()?.instantiate(TitleId.new(1))?
+    let one = render_scene_at(scene, 0, .Hold)?
+    // The accent bar, the text on the panel, and nothing above it.
+    assert rgba_at(one, 16, 150) == Color.rgb(0, 132, 255) && count_pixels_equal(one, COLOR_WHITE) > 20
+    assert rgba_at(one, 160, 60) == COLOR_TRANSPARENT
+    assert render_scene_at(scene, 0, .Hold)?.data == one.data
+    assert count_pixels_equal(render_scene_at(scene, 0, .In)?, COLOR_TRANSPARENT) == 320 * 180
+}

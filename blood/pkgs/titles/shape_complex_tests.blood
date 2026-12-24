@@ -87,9 +87,6 @@ test "complex text: Khmer, Myanmar, and Tibetan stacks" {
     assert issues_of(myanmar, "\u{1000}\u{1031}").is_empty()
     let tibetan = rule_face([0xF40u32, 0xF72, 0xF90], 1, [rules_of("tibt", [("blws", 1u64, 0u64, swap_rule([(3, 4)]))])].to_vec())?
     assert shaped_glyphs(tibetan, "\u{f40}\u{f90}") == [1u64, 4].to_vec() && issues_of(tibetan, "\u{f40}\u{f90}").is_empty()
-    let sinhala = rule_face([0xD9Au32, 0xDD9], 0, [rules_of("sinh", [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
-    assert shaped_glyphs(sinhala, "\u{d9a}\u{dd9}") == [1u64, 2].to_vec()
-    assert issues_of(sinhala, "\u{d9a}\u{dd9}") == [TextShapeIssue.UnshapedScript { scalar: 0xD9A }].to_vec()
 }
 
 test "complex text: emoji sequences form one picture, or stay together and say so" {
@@ -148,6 +145,7 @@ priv fn script_sample(script: str) -> Vec<u32> {
         "tel2" => [0xC02u32, 0xC15, 0xC2F, 0xC30, 0xC3E, 0xC3F, 0xC41, 0xC43, 0xC46, 0xC4A, 0xC4D],
         "knd2" => [0xC82u32, 0xC95, 0xCAF, 0xCB0, 0xCBC, 0xCBE, 0xCBF, 0xCC2, 0xCC6, 0xCCA, 0xCCD],
         "mlm2" => [0xD02u32, 0xD15, 0xD2F, 0xD30, 0xD3E, 0xD3F, 0xD41, 0xD46, 0xD4A, 0xD4E, 0xD4D],
+        "sinh" => [0xD82u32, 0xD9A, 0xDBA, 0xDBB, 0xDCA, 0xDCF, 0xDD4, 0xDD9, 0xDDA, 0xDDD, 0x200D],
         "khmr" => [0x1780u32, 0x1799, 0x179A, 0x17A5, 0x17B6, 0x17B7, 0x17BB, 0x17C1, 0x17C4, 0x17C6, 0x17D2],
         _ => [0x1000u32, 0x1004, 0x101B, 0x102D, 0x102F, 0x1031, 0x1036, 0x1037, 0x1039, 0x103A, 0x103C],
     }).to_vec()
@@ -158,12 +156,12 @@ priv fn script_sample(script: str) -> Vec<u32> {
 test "complex text: any order of letters keeps every glyph, and damaged rules never trap" {
     let state: u64 = 23
     let drawn: u64 = 0
-    for script in ["bng2", "gur2", "ory2", "tel2", "knd2", "mlm2", "khmr", "mym2"] {
+    for script in ["bng2", "gur2", "ory2", "tel2", "knd2", "mlm2", "khmr", "mym2", "sinh"] {
         let chars = script_sample(script)
         // Where the sorted samples keep their ra.
         let ra: u64 = if script == "khmr" || script == "mym2" { 3 } else { 4 }
         let still = rule_face(chars, 0, [rules_of(script, [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
-        let virama: u64 = if script == "mym2" { 9 } else if script == "mlm2" { 10 } else { 11 }
+        let virama: u64 = if script == "mym2" { 9 } else if script == "mlm2" { 10 } else if script == "sinh" { 5 } else { 11 }
         let rules = rules_of(script, [
             ("rphf", 4u64, 0u64, join_rule([ra, virama], 12)), ("blwf", 4u64, 0u64, join_rule([virama, 2], 13)),
             ("pstf", 4u64, 0u64, join_rule([virama, 3], 14)), ("pref", 4u64, 0u64, join_rule([virama, ra], 15)),
@@ -218,7 +216,7 @@ test "complex text: any order of letters keeps every glyph, and damaged rules ne
             drawn += 1
         }
     }
-    assert drawn == 480
+    assert drawn == 540
 }
 
 test "complex text: endless syllables and emoji chains stay bounded" {

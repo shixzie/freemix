@@ -1,0 +1,474 @@
+namespace freemix.titles
+
+// The title an operator designs. It is a `TitleTemplate` plus groups, which
+// templates do not have. `compile` folds the groups into plain elements, so
+// everything that plays, draws or saves a template works on a design as is.
+// Pictures are named by `asset://` keys; nothing here opens one.
+
+pub const MAX_DESIGN_ELEMENTS: u64 = 256
+pub const MAX_DESIGN_GROUPS: u64 = 64
+/// Groups inside groups, counting the outermost.
+pub const MAX_DESIGN_GROUP_DEPTH: u64 = 8
+pub const MAX_DESIGN_NAME_BYTES: u64 = 128
+/// Most edits in one step.
+pub const MAX_DESIGN_EDITS: u64 = 64
+pub const MAX_DESIGN_TRACKS: u64 = 256
+pub const MAX_DESIGN_TRACK_KEYS: u64 = 1_024
+pub const MAX_DESIGN_KEYS: u64 = 4_096
+/// Largest design in its encoded form.
+pub const MAX_DESIGN_BYTES: u64 = 256 * 1024
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct DesignGroupId { pub value: u64 }
+
+pub fn DesignGroupId.new(value: u64) -> DesignGroupId { DesignGroupId { value } }
+
+/// Elements that move, hide and fade together. An element is in one group at
+/// most. Its bounds stay canvas coordinates.
+@derive(Eq, Show, std.Json)
+pub struct DesignGroup {
+    pub id: DesignGroupId
+    pub name: str
+    pub parent: Option<DesignGroupId> = .None
+    pub elements: Vec<ElementId> = []
+    pub visible: bool = true
+    pub opacity: u8 = 255
+}
+
+pub fn DesignGroup.new(id: DesignGroupId, name: str, elements: Vec<ElementId>) -> DesignGroup {
+    DesignGroup { id, name: name.clone(), elements: elements.clone() }
+}
+
+/// A font the design brings along, by its asset.
+@derive(Eq, Show, std.Json)
+pub struct DesignFont {
+    pub family: str
+    pub weight: FontWeight
+    pub asset_uri: str
+}
+
+/// Its encoded form is also a title asset file: readers of those take
+/// `template` and `fonts` and skip the groups. Export `compile()`d ones.
+@derive(Eq, Show, std.Json)
+pub struct TitleDesign {
+    pub template: TitleTemplate
+    pub fonts: Vec<DesignFont> = []
+    pub groups: Vec<DesignGroup> = []
+}
+
+@derive(Eq, Show)
+pub enum DesignIssue {
+    Template { error: ValidationError }
+    ZeroId { what: str }
+    BadName { what: str, id: u64 }
+    /// Not an `asset://` key inside the project.
+    BadAsset { field: FieldId }
+    /// A bad family or asset, or two files for one family and weight.
+    BadFont { index: u64 }
+    TooMany { what: str, count: u64, maximum: u64 }
+    TooLarge { bytes: u64 }
+    DuplicateGroup { id: DesignGroupId }
+    UnknownParent { id: DesignGroupId }
+    GroupCycle { id: DesignGroupId }
+    GroupTooDeep { id: DesignGroupId }
+    UnknownMember { group: DesignGroupId, element: ElementId }
+    /// The element is listed twice, in one group or in two.
+    SharedMember { element: ElementId }
+    /// A track without keys, or with two keys at one time.
+    BadTrack { element: ElementId }
+}
+
+@derive(Eq, Show)
+pub enum DesignError {
+    Invalid { issues: Vec<DesignIssue> }
+    Edit { error: EditError }
+    UnknownGroup { id: DesignGroupId }
+    EmptyGroup { id: DesignGroupId }
+    BadSize
+    NoPictureSlot
+    TooManyEdits { count: u64 }
+    NothingToEdit
+}
+
+pub fn TitleDesign.new(template: TitleTemplate) -> TitleDesign {
+    TitleDesign { template: template.clone() }
+}
+
+/// An `asset://` key that names nothing outside the project's assets.
+pub fn design_asset_ok(uri: str) -> bool {
+    let prefix = "asset://"
+    if uri.len() <= prefix.len() || uri.len() > 2_048 || !uri.starts_with(prefix) { return false }
+    let key = uri[prefix.len()..uri.len()].clone()
+    for c in key.chars() {
+        if c < 32 || c == 127 || c == '\\' || c == '?' || c == '#' || c == '%' || c == ':' { return false }
+    }
+    for part in std.text.split(key, "/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn design_name_ok(name: str) -> bool {
+    if name.len() > MAX_DESIGN_NAME_BYTES || name.trim().is_empty() { return false }
+    for c in name.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+pub fn TitleDesign.group_index(design: TitleDesign, id: DesignGroupId) -> Option<u64> {
+    for i in 0..design.groups.len() { if design.groups[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The group that lists the element itself.
+pub fn TitleDesign.group_of(design: TitleDesign, element: ElementId) -> Option<DesignGroupId> {
+    for group in design.groups { if group.elements.contains(element) { return .Some(group.id) } }
+    .None
+}
+
+priv fn check_groups(design: TitleDesign, mut issues: Vec<DesignIssue>) {
+    let seen: Vec<DesignGroupId> = []
+    let members: Vec<ElementId> = []
+    for group in design.groups {
+        if group.id.value == 0 { issues.push(.ZeroId { what: "group" }) }
+        if !design_name_ok(group.name) { issues.push(.BadName { what: "group", id: group.id.value }) }
+        if seen.contains(group.id) { issues.push(.DuplicateGroup { id: group.id }) }
+        seen.push(group.id)
+        for element in group.elements {
+            if members.contains(element) { issues.push(.SharedMember { element }) }
+            members.push(element)
+            if !(design.template.elements.any { e => e.id == element }) {
+                issues.push(.UnknownMember { group: group.id, element })
+            }
+        }
+        // Follow the parents. More steps than groups means a circle.
+        let at = group.parent
+        let steps: u64 = 1
+        while at is .Some(parent) {
+            let .Some(i) = design.group_index(parent) else {
+                issues.push(.UnknownParent { id: group.id })
+                break
+            }
+            steps += 1
+            if parent == group.id || steps > design.groups.len() {
+                issues.push(.GroupCycle { id: group.id })
+                break
+            }
+            at = design.groups[i].parent
+        }
+        if steps > MAX_DESIGN_GROUP_DEPTH { issues.push(.GroupTooDeep { id: group.id }) }
+    }
+}
+
+/// Everything wrong with the design; empty when it can be saved and played.
+/// Counts come first, so an oversized design costs no more than counting.
+pub fn TitleDesign.issues(design: TitleDesign) -> Vec<DesignIssue> {
+    let issues: Vec<DesignIssue> = []
+    let template = design.template
+    let keys: u64 = 0
+    for track in template.animation.tracks { keys += track.keyframes.len() }
+    let members: u64 = 0
+    for group in design.groups { members += group.elements.len() }
+    let counts: Vec<(str, u64, u64)> = [
+        ("elements", template.elements.len(), MAX_DESIGN_ELEMENTS),
+        ("fields", template.fields.len(), MAX_TITLE_FIELDS),
+        ("fonts", design.fonts.len(), MAX_TITLE_FONTS),
+        ("groups", design.groups.len(), MAX_DESIGN_GROUPS),
+        ("group members", members, MAX_DESIGN_ELEMENTS),
+        ("tracks", template.animation.tracks.len(), MAX_DESIGN_TRACKS),
+        ("keys", keys, MAX_DESIGN_KEYS),
+    ]
+    for row in counts {
+        if row.1 > row.2 { issues.push(.TooMany { what: row.0.clone(), count: row.1, maximum: row.2 }) }
+    }
+    if !issues.is_empty() { return issues }
+    for error in validate_template_structure(template) { issues.push(.Template { error: error.clone() }) }
+    if template.id.value == 0 { issues.push(.ZeroId { what: "template" }) }
+    if !design_name_ok(template.name) { issues.push(.BadName { what: "template", id: template.id.value }) }
+    for field in template.fields {
+        if field.id.value == 0 { issues.push(.ZeroId { what: "field" }) }
+        if !design_name_ok(field.name) { issues.push(.BadName { what: "field", id: field.id.value }) }
+        if field.default is .Image(uri) && !design_asset_ok(uri) { issues.push(.BadAsset { field: field.id }) }
+    }
+    for i in 0..design.fonts.len() {
+        let font = design.fonts[i]
+        let good = design_name_ok(font.family) && design_asset_ok(font.asset_uri)
+        for j in 0..i {
+            if design.fonts[j].family == font.family && design.fonts[j].weight == font.weight { good = false }
+        }
+        if !good { issues.push(.BadFont { index: i }) }
+    }
+    for element in template.elements {
+        if element.id.value == 0 { issues.push(.ZeroId { what: "element" }) }
+        if !design_name_ok(element.name) { issues.push(.BadName { what: "element", id: element.id.value }) }
+        if element.kind is .ProductionClock { spec } && !design_name_ok(spec.clock) {
+            issues.push(.BadName { what: "clock", id: element.id.value })
+        }
+    }
+    for track in template.animation.tracks {
+        let good = !track.keyframes.is_empty() && track.keyframes.len() <= MAX_DESIGN_TRACK_KEYS
+        for k in 0..track.keyframes.len() {
+            let key = track.keyframes[k]
+            // Editors carry values in 32 bits.
+            if key.value > 2_147_483_647 || key.value < -2_147_483_648 { good = false }
+            if k > 0 && key.time_ms <= track.keyframes[k - 1].time_ms { good = false }
+        }
+        if !good { issues.push(.BadTrack { element: track.element }) }
+    }
+    check_groups(design, mut issues)
+    if issues.is_empty() {
+        let bytes = std.json.encode(design).len()
+        if bytes > MAX_DESIGN_BYTES { issues.push(.TooLarge { bytes }) }
+    }
+    issues
+}
+
+pub fn TitleDesign.check(design: TitleDesign) fails { DesignError } {
+    let issues = design.issues()
+    if !issues.is_empty() { fail DesignError.Invalid { issues } }
+}
+
+/// Rounds to nearest, so 255 changes nothing.
+priv fn fade(a: u8, b: u8) -> u8 { ((a.to_u64() * b.to_u64() + 127) / 255).to_u8() }
+
+/// The template that plays: each element with its groups' visibility and
+/// opacity applied. Overlapping elements of a faded group show through each
+/// other, because every one of them is faded on its own.
+pub fn TitleDesign.compile(design: TitleDesign) -> TitleTemplate fails { DesignError } {
+    design.check()?
+    let out = design.template.clone()
+    for element in mut out.elements {
+        let at = design.group_of(element.id)
+        while at is .Some(id) {
+            let .Some(i) = design.group_index(id) else { break }
+            element.visible = element.visible && design.groups[i].visible
+            element.opacity = fade(element.opacity, design.groups[i].opacity)
+            at = design.groups[i].parent
+        }
+    }
+    out
+}
+
+/// Every asset key the design itself names, each once: pictures, then fonts.
+/// A title's edited fields may name more.
+pub fn TitleDesign.assets(design: TitleDesign) -> Vec<str> {
+    let out: Vec<str> = []
+    for field in design.template.fields {
+        if field.default is .Image(uri) && !out.contains(uri) { out.push(uri.clone()) }
+    }
+    for font in design.fonts { if !out.contains(font.asset_uri) { out.push(font.asset_uri.clone()) } }
+    out
+}
+
+// ------------------------------- edits -------------------------------
+
+@derive(Eq, Show)
+pub enum DesignEdit {
+    /// Any edit of the plain template. A copied element joins its original's
+    /// group; a removed one leaves its group and takes its tracks along.
+    Title { edit: TitleEdit }
+    Rename { name: str }
+    SetBackground { color: Color }
+    SetFonts { fonts: Vec<DesignFont> }
+    /// Replaces the element of that number or adds it.
+    PutElement { element: Element }
+    PutField { field: FieldDefinition }
+    /// Replaces the group of that number or adds it. Elements it names leave
+    /// the groups they were in.
+    PutGroup { group: DesignGroup }
+    /// Its elements and inner groups go to its parent, or with it.
+    RemoveGroup { id: DesignGroupId, with_contents: bool }
+    MoveGroup { id: DesignGroupId, dx: i32, dy: i32 }
+    /// Stretches everything in the group so that it fills `bounds`. Text
+    /// keeps its size; only its box changes.
+    FitGroup { id: DesignGroupId, bounds: Bounds }
+}
+
+priv fn group_at(design: TitleDesign, id: DesignGroupId) -> u64 fails { DesignError } {
+    let .Some(i) = design.group_index(id) else { fail DesignError.UnknownGroup { id } }
+    i
+}
+
+/// `id` and every group inside it. Bounded even for a circle.
+priv fn group_family(design: TitleDesign, id: DesignGroupId) -> Vec<DesignGroupId> {
+    let out: Vec<DesignGroupId> = [id]
+    let at: u64 = 0
+    while at < out.len() {
+        let parent = out[at]
+        for group in design.groups {
+            if group.parent == .Some(parent) && !out.contains(group.id) { out.push(group.id) }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Every element in the group and in the groups inside it.
+pub fn TitleDesign.group_elements(design: TitleDesign, id: DesignGroupId) -> Vec<ElementId> {
+    let family = group_family(design, id)
+    let out: Vec<ElementId> = []
+    for group in design.groups {
+        if !family.contains(group.id) { continue }
+        for element in group.elements { out.push(element) }
+    }
+    out
+}
+
+/// The smallest box around the group's elements; `None` for an empty group.
+pub fn TitleDesign.group_bounds(design: TitleDesign, id: DesignGroupId) -> Option<Bounds> {
+    let inside = design.group_elements(id)
+    let box: Option<(i64, i64, i64, i64)> = .None
+    for element in design.template.elements {
+        if !inside.contains(element.id) { continue }
+        let b = element.bounds
+        let x = b.x.to_i64()
+        let y = b.y.to_i64()
+        let right = x + b.width.to_i64()
+        let bottom = y + b.height.to_i64()
+        box = match box {
+            .None => .Some((x, y, right, bottom)),
+            .Some(o) => .Some((std.num.min(o.0, x), std.num.min(o.1, y), std.num.max(o.2, right), std.num.max(o.3, bottom))),
+        }
+    }
+    let .Some(o) = box else { return .None }
+    .Some(Bounds.new(o.0.to_i32(), o.1.to_i32(), (o.2 - o.0).to_u32(), (o.3 - o.1).to_u32()))
+}
+
+priv fn within_geometry(b: Bounds) -> bool {
+    let most = MAX_GEOMETRY_EXTENT
+    let x = b.x.to_i64()
+    let y = b.y.to_i64()
+    b.width > 0 && b.height > 0 && b.width.to_i64() <= most && b.height.to_i64() <= most &&
+        x >= -most && x <= most && y >= -most && y <= most
+}
+
+/// `at` measured from `from`, stretched from `old` to `new`. Rounds down for
+/// either sign, so edges that touched still touch.
+priv fn stretch(at: i64, from: i64, old: i64, to: i64, new: i64) -> i64 {
+    let scaled = (at - from) * new
+    let whole = scaled / old
+    to + (if scaled < 0 && whole * old != scaled { whole - 1 } else { whole })
+}
+
+priv fn drop_members(mut design: TitleDesign, elements: Vec<ElementId>) {
+    for i in 0..design.groups.len() {
+        let kept = design.groups[i].elements.filter { e => !elements.contains(e) }
+        design.groups[i].elements = kept
+    }
+}
+
+priv fn apply_title_edit(mut design: TitleDesign, edit: TitleEdit) fails { DesignError } {
+    apply_edit(mut design.template, edit) catch { e => fail DesignError.Edit { error: e } }
+    match edit {
+        .RemoveElement { id } => drop_members(mut design, [id]),
+        .DuplicateElement { source, new_id } => {
+            if design.group_of(source) is .Some(group) {
+                let i = group_at(design, group)?
+                design.groups[i].elements.push(new_id)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn remove_group(mut design: TitleDesign, id: DesignGroupId, with_contents: bool) fails { DesignError } {
+    let at = group_at(design, id)?
+    if with_contents {
+        for element in design.group_elements(id) { apply_title_edit(mut design, .RemoveElement { id: element })? }
+        let family = group_family(design, id)
+        design.groups = design.groups.filter { g => !family.contains(g.id) }
+        return
+    }
+    let gone = design.groups[at].clone()
+    design.groups = design.groups.filter { g => g.id != id }
+    for group in mut design.groups {
+        if group.parent == .Some(id) { group.parent = gone.parent }
+        if gone.parent == .Some(group.id) { for element in gone.elements { group.elements.push(element) } }
+    }
+}
+
+priv fn fit_group(mut design: TitleDesign, id: DesignGroupId, to: Bounds) fails { DesignError } {
+    let _ = group_at(design, id)?
+    let .Some(from) = design.group_bounds(id) else { fail DesignError.EmptyGroup { id } }
+    if !within_geometry(to) { fail DesignError.BadSize }
+    let inside = design.group_elements(id)
+    for element in mut design.template.elements {
+        if !inside.contains(element.id) { continue }
+        let b = element.bounds
+        let x = b.x.to_i64()
+        let y = b.y.to_i64()
+        let left = stretch(x, from.x.to_i64(), from.width.to_i64(), to.x.to_i64(), to.width.to_i64())
+        let top = stretch(y, from.y.to_i64(), from.height.to_i64(), to.y.to_i64(), to.height.to_i64())
+        let right = stretch(x + b.width.to_i64(), from.x.to_i64(), from.width.to_i64(), to.x.to_i64(), to.width.to_i64())
+        let bottom = stretch(y + b.height.to_i64(), from.y.to_i64(), from.height.to_i64(), to.y.to_i64(), to.height.to_i64())
+        // A hairline stays one pixel wide.
+        element.bounds = Bounds.new(left.to_i32(), top.to_i32(), std.num.max(right - left, 1).to_u32(),
+            std.num.max(bottom - top, 1).to_u32())
+    }
+}
+
+priv fn apply_design_edit(mut design: TitleDesign, edit: DesignEdit) fails { DesignError } {
+    match edit {
+        .Title { edit } => apply_title_edit(mut design, edit)?,
+        .Rename { name } => design.template.name = name.clone(),
+        .SetBackground { color } => design.template.background = color,
+        .SetFonts { fonts } => design.fonts = fonts.clone(),
+        .PutElement { element } => {
+            let known = design.template.elements.any { e => e.id == element.id }
+            apply_title_edit(mut design, if known { .UpdateElement { element: element.clone() } } else { .AddElement { element: element.clone() } })?
+        },
+        .PutField { field } => {
+            let known = design.template.fields.any { f => f.id == field.id }
+            apply_title_edit(mut design, if known { .UpdateField { field: field.clone() } } else { .AddField { field: field.clone() } })?
+        },
+        .PutGroup { group } => {
+            drop_members(mut design, group.elements)
+            if design.group_index(group.id) is .Some(i) { design.groups[i] = group.clone() } else { design.groups.push(group.clone()) }
+        },
+        .RemoveGroup { id, with_contents } => remove_group(mut design, id, with_contents)?,
+        .MoveGroup { id, dx, dy } => {
+            let _ = group_at(design, id)?
+            let inside = design.group_elements(id)
+            for element in mut design.template.elements {
+                if !inside.contains(element.id) { continue }
+                let x = element.bounds.x.to_i64() + dx.to_i64()
+                let y = element.bounds.y.to_i64() + dy.to_i64()
+                if x < -MAX_GEOMETRY_EXTENT || x > MAX_GEOMETRY_EXTENT || y < -MAX_GEOMETRY_EXTENT || y > MAX_GEOMETRY_EXTENT {
+                    fail DesignError.BadSize
+                }
+                element.bounds.x = x.to_i32()
+                element.bounds.y = y.to_i32()
+            }
+        },
+        .FitGroup { id, bounds } => fit_group(mut design, id, bounds)?,
+    }
+}
+
+/// The design after all of `edits`, or the first problem. Only the result has
+/// to be valid, so a field and the element that shows it may come in any order.
+pub fn TitleDesign.edited(design: TitleDesign, edits: [DesignEdit]) -> TitleDesign fails { DesignError } {
+    if edits.is_empty() { fail DesignError.NothingToEdit }
+    if edits.len() > MAX_DESIGN_EDITS { fail DesignError.TooManyEdits { count: edits.len() } }
+    let out = design.clone()
+    for edit in edits { apply_design_edit(mut out, edit)? }
+    out.check()?
+    out
+}
+
+/// The lowest unused element, field and group numbers.
+pub fn TitleDesign.next_element(design: TitleDesign) -> ElementId {
+    let id: u64 = 1
+    while (design.template.elements.any { e => e.id.value == id }) { id += 1 }
+    ElementId.new(id)
+}
+
+pub fn TitleDesign.next_field(design: TitleDesign) -> FieldId {
+    let id: u64 = 1
+    while (design.template.fields.any { f => f.id.value == id }) { id += 1 }
+    FieldId.new(id)
+}
+
+pub fn TitleDesign.next_group(design: TitleDesign) -> DesignGroupId {
+    let id: u64 = 1
+    while (design.groups.any { g => g.id.value == id }) { id += 1 }
+    DesignGroupId.new(id)
+}

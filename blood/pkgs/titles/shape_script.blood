@@ -169,9 +169,8 @@ fn is_joining(script: u64) -> bool {
 }
 
 /// Scripts that read wrongly unless a face supplies their shaping rules.
-/// Sinhala also needs reordering that nothing here does.
 fn needs_shaping(script: u64) -> bool {
-    is_joining(script) || syllable_model(script) != MODEL_NONE || script == layout_tag("tibt") || script == layout_tag("sinh")
+    is_joining(script) || syllable_model(script) != MODEL_NONE || script == layout_tag("tibt")
 }
 
 fn ShapePlan.is_empty(plan: ShapePlan) -> bool {
@@ -233,7 +232,12 @@ fn ShapePlan.read_brahmic(mut plan: ShapePlan, data: [u8], face: LayoutFace, lan
         let _ = plan.stage(data, face, language, ["blwf"], MASK_ALL, true, false)
         let _ = plan.stage(data, face, language, ["pstf"], MASK_ALL, true, false)
     }
-    if plan.model == MODEL_INDIC {
+    if plan.script == layout_tag("sinh") {
+        let _ = plan.stage(data, face, language, ["akhn"], MASK_ALL, true, false)
+        plan.reph = plan.probe(data, face, language, "rphf", MASK_REPH)
+        plan.vatu = plan.probe(data, face, language, "vatu", MASK_ALL)
+        plan.post = plan.probe(data, face, language, "pstf", MASK_POST)
+    } else if plan.model == MODEL_INDIC {
         let _ = plan.stage(data, face, language, ["nukt"], MASK_ALL, true, false)
         let _ = plan.stage(data, face, language, ["akhn"], MASK_ALL, true, false)
         plan.reph = plan.probe(data, face, language, "rphf", MASK_REPH)
@@ -302,7 +306,9 @@ fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> Sha
         return plan
     }
     let model = syllable_model(script)
-    if (model == MODEL_KHMER && which < own) || ((model == MODEL_INDIC || model == MODEL_MYANMAR) && which < modern) {
+    // These two only ever had one kind of rules.
+    let single = model == MODEL_KHMER || script == layout_tag("sinh")
+    if (single && which < own) || ((model == MODEL_INDIC || model == MODEL_MYANMAR) && which < modern) {
         plan.model = model
         plan.read_brahmic(data, face, language)
         return plan

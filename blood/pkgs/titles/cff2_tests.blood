@@ -1,0 +1,337 @@
+namespace freemix.titles
+
+// CFF2 faces assembled in memory with the helpers of `cff_tests`.
+
+const TAG_CFF2: u64 = 0x43464632
+const VSINDEX: i64 = OP + 15
+const BLEND: i64 = OP + 16
+
+/// An INDEX whose entries are counted with four bytes.
+priv fn wide_index(items: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put32(mut out, items.len())
+    if items.len() == 0 { return out }
+    let narrow = index_of(items)
+    for byte in narrow.view_of()[2..narrow.len()] { out.push(byte) }
+    out
+}
+
+/// A VariationStore of one axis and two regions, and one list per entry.
+priv fn store_of(lists: [Vec<u64>]) -> Vec<u8> {
+    let regions = 8 + lists.len() * 4
+    let out: Vec<u8> = []
+    put16(mut out, 1)
+    put32(mut out, regions)
+    put16(mut out, lists.len())
+    let at = regions + 4 + 12
+    for list in lists {
+        put32(mut out, at)
+        at += 6 + list.len() * 2
+    }
+    // From -1 by -0.5 to 0, and from 0 to 1 by 1.
+    for word in [1u64, 2, 0xC000, 0xE000, 0, 0, 0x4000, 0x4000] { put16(mut out, word) }
+    for list in lists {
+        for word in [0u64, 0, list.len()] { put16(mut out, word) }
+        for number in list { put16(mut out, number) }
+    }
+    let whole: Vec<u8> = []
+    put16(mut whole, out.len())
+    join([whole, out])
+}
+
+/// The parts of a CFF2 table, with one font dictionary for each entry of
+/// `locals` and `privates`. An empty `store` or `select` is left out.
+struct Second {
+    glyphs: Vec<Vec<u8>>
+    globals: Vec<Vec<u8>>
+    locals: Vec<Vec<Vec<u8>>>
+    privates: Vec<Vec<u8>>
+    store: Vec<u8>
+    select: Vec<u8>
+}
+
+priv fn no_code() -> Vec<Vec<u8>> { [] }
+
+priv fn second_of(glyphs: [Vec<u8>]) -> Second {
+    Second { glyphs: glyphs.to_vec(), globals: [], locals: [no_code()].to_vec(), privates: [code([])].to_vec(), store: [], select: [] }
+}
+
+priv fn Second.table(s: Second) -> Vec<u8> {
+    let globals = wide_index(s.globals)
+    let charstrings = wide_index(s.glyphs)
+    let top_len: u64 = 4 + 5 + (if s.store.is_empty() { 0u64 } else { 4 }) + (if s.select.is_empty() { 0u64 } else { 5 })
+    let charstrings_at = 5 + top_len + globals.len()
+    let store_at = charstrings_at + charstrings.len()
+    let select_at = store_at + s.store.len()
+    let at = select_at + s.select.len()
+    let bodies: Vec<Vec<u8>> = []
+    let dicts: Vec<Vec<u8>> = []
+    for i in 0..s.locals.len() {
+        let size = s.privates[i].len() + 4
+        let body = join([s.privates[i].clone(), code([size.to_i64(), OP + 19]), wide_index(s.locals[i])])
+        dicts.push(code([size.to_i64(), at.to_i64(), OP + 18]))
+        at += body.len()
+        bodies.push(body)
+    }
+    let top = code([charstrings_at.to_i64(), OP + 17, at.to_i64(), OP + 1_236])
+    if !s.store.is_empty() { top = join([top, code([store_at.to_i64(), OP + 24])]) }
+    if !s.select.is_empty() { top = join([top, code([select_at.to_i64(), OP + 1_237])]) }
+    let header: Vec<u8> = [2u8, 0, 5].to_vec()
+    put16(mut header, top.len())
+    join([header, top, globals, charstrings, s.store.clone(), s.select.clone(), join(bodies), wide_index(dicts)])
+}
+
+priv fn second_face(table: Vec<u8>) -> Vec<u8> { otto(table, TAG_CFF2, [400, 600], map_of([65]), []) }
+
+/// Edges of glyph 1 of a face with that charstring and two lists of regions:
+/// list 0 names both regions and list 1 only the second.
+priv fn trace_second(items: [i64]) -> Option<Vec<GlyphEdge>> fails { TitleAssetError } {
+    let parts = second_of([code([]), code(items)])
+    parts.store = store_of([[0u64, 1].to_vec(), [1u64].to_vec()])
+    trace(second_face(parts.table()))?
+}
+
+priv fn square_corners() -> Vec<(i64, i64)> { [(500i64, 0i64), (500, 500), (0, 500), (0, 0)].to_vec() }
+
+test "cff2 outline: lines and curves draw without endchar, like their CFF twin" {
+    let square = [0i64, HMOVE, 500, 500, -500, HLINE]
+    // The contour closes where the charstring ends, and a glyph may be empty.
+    let bytes = second_face(second_of([code([]), code(square)]).table())
+    assert corners(trace(bytes)?) == square_corners()
+    let frame = draw(face_assets(bytes)?, "A")?
+    assert frame.diagnostics.is_empty() && count_pixels_equal(frame.video, COLOR_WHITE) == 100
+    assert frame.video.data == draw(face_assets(one_glyph(square_code()))?, "A")?.video.data
+    assert TitleFont.parse(bytes)?.ink_span(1) == .Some((0, 500))
+    let blank = trace(second_face(second_of([code([]), code([])]).table()))?
+    assert blank is .Some(edges) && edges.is_empty()
+    // Every kind of segment, two contours, hints, and a mask.
+    let mixed = list([
+        0, 20, OP + 18, 0, 20, 30, 20, OP + 19, OP, 0, HMOVE, 100, 0, 100, 100, 100, 200, OP + 8, 100, 100, RLINE,
+        50, 60, RMOVE, 100, 100, 20, 100, 100, 100, 100, OP + 1_234, 30, 40, 50, 60, OP + 31,
+    ])
+    let .Some(found) = trace_second(mixed)? else { assert false; return }
+    mixed.push(END)
+    let .Some(twin) = trace_code(mixed)? else { assert false; return }
+    assert found.len() == twin.len() && found.len() > 20
+    for i in 0..found.len() {
+        assert found[i].x0 == twin[i].x0 && found[i].y0 == twin[i].y0 && found[i].x1 == twin[i].x1 && found[i].y1 == twin[i].y1
+    }
+}
+
+test "cff2 outline: blend leaves the default values and drops one delta per region" {
+    let same: Vec<Vec<i64>> = []
+    // Three values with two deltas each, then the count.
+    same.push(list([0, HMOVE, 500, 500, -500, 10, 20, 30, 40, 50, 60, 3, BLEND, HLINE]))
+    // Values beneath the blended ones stay, and blends follow each other.
+    same.push(list([0, HMOVE, 500, 500, 7, 8, 1, BLEND, -500, 9, 9, 1, BLEND, HLINE]))
+    // A blended value may be blended again.
+    same.push(list([0, HMOVE, 500, 1, 2, 1, BLEND, 3, 4, 1, BLEND, 500, -500, HLINE]))
+    // List 1 has one region, so one delta.
+    same.push(list([1, VSINDEX, 0, 99, 1, BLEND, HMOVE, 500, 500, -500, 10, 20, 30, 3, BLEND, HLINE]))
+    same.push(list([0, VSINDEX, 0, 0, 5, 5, 6, 6, 2, BLEND, RMOVE, 500, 500, -500, HLINE]))
+    for items in same { assert corners(trace_second(items)?) == square_corners() }
+    // The Private DICT chooses the list for its glyphs and may blend as well.
+    let parts = second_of([code([]), code([0, HMOVE, 500, 500, -500, 1, 2, 3, 3, BLEND, HLINE])])
+    parts.store = store_of([[0u64, 1].to_vec(), [1u64].to_vec()])
+    parts.privates = [code([1, OP + 22, -20, 20, 5, 6, 2, OP + 23, OP + 6])].to_vec()
+    assert corners(trace(second_face(parts.table()))?) == square_corners()
+    // 513 operands fit: 170 values, 340 deltas, the count, and two beneath.
+    let full = list([0, HMOVE, 1, 0])
+    for _ in 0..85 { for value in [0i64, 1] { full.push(value) } }
+    for _ in 0..340 { full.push(9) }
+    for item in [170i64, BLEND, RLINE] { full.push(item) }
+    let .Some(edges) = trace_second(full)? else { assert false; return }
+    assert edges[85].x1 == 1.0 && edges[85].y1 == 85.0
+    // One more does not.
+    let over = list([0, HMOVE])
+    for _ in 0..514 { over.push(1) }
+    over.push(HLINE)
+    assert trace_second(over)? is .None
+    over = list([0, HMOVE])
+    for _ in 0..513 { over.push(1) }
+    over.push(HLINE)
+    assert trace_second(over)?.is_some()
+}
+
+test "cff2 outline: local and global subroutines return where they end" {
+    let parts = second_of([code([]), code([-107, CALL, -500, HLINE])])
+    // Local 0 leaves operands for its caller, by way of global 1.
+    parts.locals = [[code([0, HMOVE, -106, CALL_GLOBAL])].to_vec()].to_vec()
+    parts.globals = [code([]), code([500, 500])].to_vec()
+    assert corners(trace(second_face(parts.table()))?) == square_corners()
+    // Ten levels are allowed, and the eleventh is not.
+    for depth in [10u64, 11] {
+        let chain: Vec<Vec<u8>> = []
+        for level in 1..depth { chain.push(code([level.to_i64() - 107, CALL])) }
+        chain.push(code([0, HMOVE, 500, 500, -500, HLINE]))
+        let nested = second_of([code([]), code([-107, CALL])])
+        nested.locals = [move chain].to_vec()
+        assert trace(second_face(nested.table()))?.is_some() == (depth == 10)
+    }
+    // Recursion, and repetition without end, stop at their limits.
+    let looped = second_of([code([]), code([-107, CALL])])
+    looped.locals = [[code([-107, CALL])].to_vec()].to_vec()
+    assert trace(second_face(looped.table()))? is .None
+    let chain: Vec<Vec<u8>> = []
+    for level in 0..9u64 {
+        let body: Vec<i64> = []
+        for _ in 0..40 {
+            if level < 8 {
+                body.push(level.to_i64() - 106)
+                body.push(CALL)
+            }
+        }
+        chain.push(code(body))
+    }
+    let bomb = second_of([code([]), code([-107, CALL])])
+    bomb.locals = [move chain].to_vec()
+    assert trace(second_face(bomb.table()))? is .None
+}
+
+/// Glyphs 1 and 2 call local 0, 100 units wide in one dictionary and 500 in the
+/// other.
+priv fn selected(select: Vec<u8>) -> Vec<u8> {
+    let parts = second_of([code([]), code([-107, CALL]), code([-107, CALL])])
+    parts.locals = [
+        [code([0, HMOVE, 100, 500, -100, HLINE])].to_vec(), [code([0, HMOVE, 500, 500, -500, HLINE])].to_vec(),
+    ].to_vec()
+    parts.privates = [code([]), code([])].to_vec()
+    parts.select = select.clone()
+    otto(parts.table(), TAG_CFF2, [400, 600, 600], map_of([65, 66]), [])
+}
+
+test "cff2 outline: FDSelect formats 0, 3, and 4 choose the dictionary" {
+    let selects: Vec<Vec<u8>> = []
+    selects.push([0u8, 0, 0, 1].to_vec())
+    selects.push([3u8, 0, 2, 0, 0, 0, 0, 2, 1, 0, 3].to_vec())
+    selects.push([4u8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 3].to_vec())
+    for select in selects {
+        let frame = draw(face_assets(selected(select))?, "AB")?
+        assert frame.diagnostics.is_empty() && count_pixels_equal(frame.video, COLOR_WHITE) == 20 + 100
+        assert rgba_at(frame.video, 1, 10) == COLOR_WHITE && rgba_at(frame.video, 2, 10) == COLOR_BLACK
+    }
+    // A dictionary that is not there leaves its glyph out.
+    let stray = draw(face_assets(selected([4u8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 0, 0, 0, 3].to_vec()))?, "AB")?
+    assert stray.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 66 }].to_vec()
+    assert refusal(selected([7u8, 0, 0, 1].to_vec())) == "unsupported FDSelect format"
+    assert refusal(selected([4u8, 255, 255, 255, 255].to_vec())) == "malformed bad CFF FDSelect"
+    assert refusal(selected([])) == "malformed bad CFF FDSelect"
+    // Version 1 has no format 4.
+    let first = otto(cid_cff([4u8, 0, 0, 0, 0, 0, 0, 0, 3].to_vec()), TAG_CFF, [400, 600, 600], map_of([65, 66]), [])
+    assert refusal(first) == "unsupported FDSelect format"
+}
+
+test "cff2 outline: malformed charstrings are reported, never half drawn" {
+    let bad: Vec<Vec<i64>> = []
+    // Operators that CFF2 took out.
+    bad.push(list([0, HMOVE, 500, 500, -500, HLINE, END]))
+    bad.push(list([0, HMOVE, 500, 500, -500, HLINE, RETURN]))
+    bad.push(list([0, HMOVE, 200, 300, OP + 1_210, 500, -500, HLINE]))
+    // A width, operands left over, and an odd stem.
+    bad.push(list([77, 0, HMOVE, 500, 500, -500, HLINE]))
+    bad.push(list([0, HMOVE, 500, 500, -500, HLINE, 1]))
+    bad.push(list([1, 2, 3, OP + 1, 0, HMOVE]))
+    // Lists that are not there, chosen twice, chosen late, or chosen badly.
+    bad.push(list([2, VSINDEX, 0, HMOVE]))
+    bad.push(list([-1, VSINDEX, 0, HMOVE]))
+    bad.push(list([VSINDEX, 0, HMOVE]))
+    bad.push(list([5, 1, VSINDEX, HMOVE]))
+    bad.push(list([1, VSINDEX, 1, VSINDEX, 0, HMOVE]))
+    bad.push(list([0, 1, 1, 1, BLEND, HMOVE, 0, VSINDEX]))
+    // Counts of nothing, of less than nothing, and of more than there is.
+    bad.push(list([BLEND, 0, HMOVE]))
+    bad.push(list([0, BLEND, 0, HMOVE]))
+    bad.push(list([0, 1, 1, -1, BLEND, HMOVE]))
+    bad.push(list([0, 1, 1, BLEND, HMOVE]))
+    bad.push(list([0, 1, 1, 2, BLEND, HMOVE]))
+    bad.push(list([0, 1, 1, 32_767, BLEND, HMOVE]))
+    // Calls to nowhere, and lines before a contour opens.
+    bad.push(list([5, CALL]))
+    bad.push(list([CALL_GLOBAL]))
+    bad.push(list([500, 500, RLINE]))
+    for items in bad { assert trace_second(items)? is .None }
+    // Without a store there is nothing to blend by.
+    assert trace(second_face(second_of([code([]), code([0, 1, 1, 1, BLEND, HMOVE])]).table()))? is .None
+    assert trace(second_face(second_of([code([]), code([0, VSINDEX, 0, HMOVE])]).table()))? is .None
+    // A number cut off by the end of its charstring does not read past it.
+    assert trace(second_face(second_of([code([]), [255u8, 1, 2].to_vec()]).table()))? is .None
+    let frame = draw(face_assets(second_face(second_of([code([]), code([END])]).table()))?, "A")?
+    assert frame.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 65 }].to_vec()
+}
+
+test "cff2 outline: damaged tables are refused by name" {
+    let parts = second_of([code([]), code([0, HMOVE, 500, 500, -500, HLINE])])
+    let good = parts.table()
+    assert refusal(second_face(good)) == ""
+    let first = good.clone()
+    first[0] = 1u8
+    assert refusal(second_face(first)) == "unsupported CFF2 version"
+    let short = good.clone()
+    short[2] = 4u8
+    assert refusal(second_face(short)) == "malformed bad CFF header"
+    // The global INDEX follows 5 + 9 bytes; claim four thousand million entries.
+    let vast = good.clone()
+    for i in 14..18u64 { vast[i] = 255u8 }
+    assert refusal(second_face(vast)) == "malformed bad CFF global subroutines"
+    // The charstring INDEX comes next, and its last offset is moved past the end.
+    let long = good.clone()
+    long[18 + 5 + 4] = 255u8
+    assert refusal(second_face(long)) == "malformed bad CFF CharStrings"
+    assert refusal(otto(good, TAG_CFF2, [400, 600, 600], map_of([65]), [])) == "malformed bad CFF CharStrings"
+    // A Private DICT that chooses a list the store lacks, or has no store.
+    let chosen = second_of([code([]), code([])])
+    chosen.privates = [code([1, OP + 22])].to_vec()
+    assert refusal(second_face(chosen.table())) == "malformed bad CFF vsindex"
+    chosen.store = store_of([[0u64].to_vec()])
+    assert refusal(second_face(chosen.table())) == "malformed bad CFF vsindex"
+    chosen.privates = [code([5, 0, OP + 22])].to_vec()
+    assert refusal(second_face(chosen.table())) == "malformed bad CFF Private DICT"
+    chosen.privates = [code([1, 2, 9, OP + 23, OP + 6])].to_vec()
+    assert refusal(second_face(chosen.table())) == "malformed bad CFF Private DICT"
+    // Stores that name a region they lack, end early, or have another format.
+    let stores: Vec<(Vec<u8>, str)> = []
+    stores.push((store_of([[2u64].to_vec()]), "malformed bad CFF VariationStore"))
+    let cut = store_of([[0u64].to_vec()])
+    cut[1] = 20u8
+    stores.push((cut, "malformed bad CFF VariationStore"))
+    let odd = store_of([[0u64].to_vec()])
+    odd[3] = 2u8
+    stores.push((odd, "unsupported CFF2 VariationStore format"))
+    for item in stores {
+        let varied = second_of([code([]), code([])])
+        varied.store = item.0.clone()
+        assert refusal(second_face(varied.table())) == item.1
+    }
+    // Any truncation of the table is refused or leaves only undrawable glyphs.
+    for length in 0..good.len() {
+        let bytes = second_face(good.view_of()[0..length].to_vec())
+        assert refusal(bytes) != ""
+    }
+}
+
+test "cff2 outline: random damage never traps" {
+    let varied = second_of([code([]), code([1, VSINDEX, 0, 9, 1, BLEND, HMOVE, -107, CALL, 9, 9, RMOVE, 100, 100, 100, 200, 100, OP + 31])])
+    varied.store = store_of([[0u64, 1].to_vec(), [1u64].to_vec()])
+    varied.locals = [[code([500, 500, -500, 1, 2, 3, 3, BLEND, -107, CALL_GLOBAL])].to_vec()].to_vec()
+    varied.globals = [code([HLINE])].to_vec()
+    let plain = second_face(varied.table())
+    assert trace(plain)?.is_some()
+    let keyed = selected([4u8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 3].to_vec())
+    let state: u64 = 7
+    let parsed: u64 = 0
+    for round in 0..800 {
+        let bytes = if round % 2 == 0 { plain.clone() } else { keyed.clone() }
+        // The CFF2 table is the last one, so it ends the file.
+        let from = 12 + 6 * 16 + 54 + 36 + 6
+        for _ in 0..1 + round % 4 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let at = from + state / 256 % (bytes.len() - from)
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[at] = (state / 1_024 % 256).to_u8()
+        }
+        if !refusal(bytes).is_empty() { continue }
+        parsed += 1
+        let _ = draw(face_assets(bytes)?, "AB")?
+    }
+    assert parsed > 100
+}

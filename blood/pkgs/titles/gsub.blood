@@ -268,7 +268,7 @@ fn SubstRun.seek(
 }
 
 /// `seek` for a glyph that fits `value`. An invisible one that does not fit is
-/// looked past.
+/// looked past, except by the rules of a syllable, which must name it.
 fn SubstRun.seek_fit(
     mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, from: u64, first: u64, input: bool, strict: bool,
     mode: u64, table: u64, value: u64,
@@ -276,7 +276,7 @@ fn SubstRun.seek_fit(
     let next = from
     while r.seek(data, face, lookup, next, first, input, strict) is .Some(j) {
         if value_matches(data, mode, table, value, r.items[j].glyph) { return .Some(j) }
-        if !r.items[j].quiet { return .None }
+        if !r.items[j].quiet || (input && lookup.local) { return .None }
         next = j + 1
     }
     .None

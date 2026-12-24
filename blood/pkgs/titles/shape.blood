@@ -620,6 +620,8 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         opens: before == 0 || script_of(before) == 0,
     }
     let model = s.plans[chosen].model
+    // Sinhala writes its joiners into the rules for conjuncts.
+    let named = if model == MODEL_INDIC && script == layout_tag("sinh") { face_glyph(assets, face, 0x200D) } else { 0 }
     let plain_flag = false
     let breaks: Vec<bool> = []
     let previous = before
@@ -636,7 +638,12 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
                 let quiet: u64 = if at + 1 < clusters.len() && clusters[at + 1].follows { face_glyph(assets, face, 0x200D) } else { 0 }
                 if quiet != 0 && last.is_some() {
                     run.items.push(quiet_item(assets.fonts[face].face.layout, assets.fonts[face].face.data, quiet, 0x200D, group, at))
-                } else { joiner = ZWJ_BEFORE }
+                } else {
+                    joiner = ZWJ_BEFORE
+                    if named != 0 && last.is_some() {
+                        run.items.push(quiet_item(assets.fonts[face].face.layout, assets.fonts[face].face.data, named, 0x200D, group, at))
+                    }
+                }
             }
             breaks.push(false)
             at += 1
@@ -653,9 +660,15 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         s.check_script(assets, face, chosen, cluster)
         // Rules start from the plain letter and choose its form themselves.
         if s.plans[chosen].joining && cluster.form != 0 { cluster.form = 0 }
-        let found = if model != MODEL_NONE { resolve_cluster(assets, face, split_signs(model, cluster)) } else { Option<ClusterGlyphs>.None }
-        if found is .None { found = resolve_cluster(assets, face, cluster) }
+        let found: Option<ClusterGlyphs> = .None
+        if model != MODEL_NONE { found = resolve_cluster(assets, face, s.split_cluster(assets, chosen, mut run, cluster)) }
+        let found_whole = found is .None
+        if found_whole { found = resolve_cluster(assets, face, cluster) }
         let .Some(glyphs) = found else { break }
+        // The parts of a sign that the face lacks cannot stand on their own sides.
+        if model != MODEL_NONE && split_signs(model, cluster).marks != cluster.marks && found_whole {
+            s.report(TextShapeIssue.UnshapedScript { scalar: cluster.base })
+        }
         let continues = false
         if last is .Some(k) {
             continues = cluster.follows || (grouped < MAX_SYLLABLE_CLUSTERS && cluster_continues(model, clusters[k], cluster, joiner))
@@ -665,11 +678,15 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
             grouped = 1
         }
         breaks.push(previous != 0 && breaks_between(previous, clusters[at].base))
-        let class = assets.fonts[face].face.layout.class_of(assets.fonts[face].face.data, glyphs.base, false)
         let role = role_in(model, cluster.base)
+        // A virama kept apart by a joiner still belongs to the letter before it.
+        let sits = continues && role == ROLE_VIRAMA && mark_class(cluster.base) != .Some(255)
+        let class = assets.fonts[face].face.layout.class_of(assets.fonts[face].face.data, glyphs.base, sits)
+        // Where the joiner is a glyph of its own, that glyph keeps rules apart.
+        let apart: u8 = if named != 0 && last.is_some() && joiner == ZWJ_BEFORE { 0 } else { joiner }
         run.items.push(ShapeItem {
-            glyph: glyphs.base, ch: cluster.base, group, mark: false, class, mask: MASK_ALL | cluster.join,
-            ligature: 0, part: 0, parts: 1, joiner, role, main: false, source: at,
+            glyph: glyphs.base, ch: cluster.base, group, mark: sits, class, mask: MASK_ALL | cluster.join,
+            ligature: 0, part: 0, parts: 1, joiner: apart, role, main: false, source: at,
         })
         for tag in cluster.tags {
             let quiet = face_glyph(assets, face, tag)
@@ -696,6 +713,19 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
     if run.drop_quiet() || plain_flag { s.report(TextShapeIssue.UnshapedScript { scalar: BLACK_FLAG }) }
     s.push_items(assets, face, clusters, from, run.items, breaks)
     at - from
+}
+
+/// The cluster with its two-sided signs as the parts this face draws.
+fn Shaper.split_cluster(s: Shaper, assets: TitleAssets, chosen: u64, mut run: SubstRun, cluster: TextCluster) -> TextCluster {
+    if s.plans[chosen].script != layout_tag("sinh") { return split_signs(s.plans[chosen].model, cluster) }
+    let face = s.plans[chosen].face
+    let whole: Vec<u32> = []
+    for mark in SINHALA_SPLIT {
+        let glyph = face_glyph(assets, face, mark)
+        if glyph == 0 || !cluster_has_sign(cluster, mark) { continue }
+        if run.turns(assets.fonts[face].face.data, assets.fonts[face].face.layout, s.plans[chosen].post, glyph) { whole.push(mark) }
+    }
+    split_sinhala(cluster, whole)
 }
 
 fn Shaper.shape_run(mut s: Shaper, assets: TitleAssets, face: u64, chosen: u64, mut run: SubstRun) {

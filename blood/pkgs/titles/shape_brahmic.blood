@@ -1,7 +1,7 @@
 namespace freemix.titles
 
-// Syllables of the other scripts that descend from Brahmi: six of India, then
-// Khmer and Myanmar. Every glyph gets a place in its syllable and the glyphs
+// Syllables of the other scripts that descend from Brahmi: six of India,
+// Sinhala, Khmer, and Myanmar. Every glyph gets a place in its syllable and the glyphs
 // are sorted by it, before the face's own rules choose their forms.
 
 const MODEL_NONE: u8 = 0
@@ -26,12 +26,16 @@ const PLACE_SIGN: u8 = 14
 
 const KHMER_RO: u32 = 0x179A
 const MALAYALAM_REPH: u32 = 0xD4E
+const SINHALA_RA: u32 = 0xDBB
+const SINHALA_KOMBUVA: u32 = 0xDD9
+/// Sinhala vowel signs with a kombuva before the letter and more after it.
+const SINHALA_SPLIT: [u32; 4] = [0xDDA, 0xDDC, 0xDDD, 0xDDE]
 
 fn syllable_model(script: u64) -> u8 {
     if is_syllabic(script) { return MODEL_FIRST }
     if script == layout_tag("khmr") { return MODEL_KHMER }
     if script == layout_tag("mymr") { return MODEL_MYANMAR }
-    if modern_tag(script) != 0 { MODEL_INDIC } else { MODEL_NONE }
+    if modern_tag(script) != 0 || script == layout_tag("sinh") { MODEL_INDIC } else { MODEL_NONE }
 }
 
 /// The tag of rules written for the current shaping model. Faces that only
@@ -59,6 +63,7 @@ fn brahmic_part(ch: u32) -> (u8, u8) {
         return if ch == 0x17D2 { (ROLE_VIRAMA, 0u8) } else { other }
     }
     if ch >= 0x1000 && ch <= 0x109F { return (myanmar_role(ch), 0u8) }
+    if ch >= 0xD80 && ch <= 0xDFF { return sinhala_part(ch) }
     let block = ch / 128 * 128
     let at = ch % 128
     let beng = block == 0x980
@@ -88,6 +93,17 @@ fn brahmic_part(ch: u32) -> (u8, u8) {
     (ROLE_VOWEL, place)
 }
 
+/// Sinhala signs follow whatever hangs below or behind their letter.
+fn sinhala_part(ch: u32) -> (u8, u8) {
+    if ch >= 0xD81 && ch <= 0xD83 { return (ROLE_MODIFIER, PLACE_SIGN) }
+    if ch >= 0xD85 && ch <= 0xD96 { return (ROLE_LETTER, 0u8) }
+    if ch >= 0xD9A && ch <= 0xDC6 { return (ROLE_CONSONANT, 0u8) }
+    if ch == 0xDCA { return (ROLE_VIRAMA, 0u8) }
+    if ch == SINHALA_KOMBUVA || ch == 0xDDB { return (ROLE_PRE_VOWEL, PLACE_PRE_VOWEL) }
+    if (ch >= 0xDCF && ch <= 0xDDF) || ch == 0xDF2 || ch == 0xDF3 { return (ROLE_VOWEL, PLACE_AFTER_SUB) }
+    (ROLE_NONE, 0u8)
+}
+
 fn myanmar_role(ch: u32) -> u8 {
     if ch <= 0x1020 || ch == 0x103F || ch == 0x1050 || ch == 0x1051 || (ch >= 0x105A && ch <= 0x105D) || ch == 0x1061
         || ch == 0x1065 || ch == 0x1066 || (ch >= 0x106E && ch <= 0x1070) || (ch >= 0x1075 && ch <= 0x1081) || ch == 0x108E {
@@ -109,12 +125,65 @@ fn cluster_continues(model: u8, before: TextCluster, after: TextCluster, joiner:
     if model == MODEL_FIRST { return syllable_continues(before, after) }
     if script_of(before.base) != script_of(after.base) { return false }
     let next = brahmic_part(after.base).0
+    if script_of(after.base) == layout_tag("sinh") {
+        // Letters join only where a joiner asks for it: after the al-lakuna for
+        // a conjunct, and before it for letters that touch.
+        let role = brahmic_part(before.base).0
+        if role == ROLE_VIRAMA { return before.marks.is_empty() && next == ROLE_CONSONANT }
+        if joiner != ZWJ_BEFORE || role != ROLE_CONSONANT { return false }
+        if next == ROLE_VIRAMA { return before.marks.is_empty() }
+        return next == ROLE_CONSONANT && before.marks.len() == 1 && brahmic_part(before.marks[0]).0 == ROLE_VIRAMA
+    }
     if before.base == MALAYALAM_REPH { return before.marks.is_empty() && next == ROLE_CONSONANT }
     // A joiner before the virama keeps a leading ra from turning into a reph.
     if next == ROLE_VIRAMA { return joiner == ZWJ_BEFORE && brahmic_part(before.base).0 == ROLE_CONSONANT }
     let last = if before.marks.is_empty() { before.base } else { before.marks[before.marks.len() - 1] }
     if brahmic_part(last).0 != ROLE_VIRAMA { return false }
     next == ROLE_CONSONANT || (next == ROLE_LETTER && model == MODEL_KHMER)
+}
+
+/// The cluster's marks with the parts of Sinhala vowel signs typed apart joined
+/// up, as canonical equivalence has them.
+fn whole_sinhala_signs(marks: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for mark in marks {
+        let whole: Option<u32> = if out.is_empty() { .None } else { compose_pair(out[out.len() - 1], mark) }
+        if whole is .Some(sign) { out[out.len() - 1] = sign } else { out.push(mark) }
+    }
+    out
+}
+
+fn cluster_has_sign(cluster: TextCluster, sign: u32) -> bool {
+    if cluster.marks.is_empty() { return false }
+    whole_sinhala_signs(cluster.marks).contains(sign)
+}
+
+/// Splits Sinhala vowel signs. For those in `turned` the face makes what stays
+/// on the right out of the sign itself; the others fall into their letters.
+fn split_sinhala(cluster: TextCluster, turned: [u32]) -> TextCluster {
+    let role = brahmic_part(cluster.base).0
+    let anchored = role == ROLE_CONSONANT || role == ROLE_LETTER
+    let out = cluster.clone()
+    out.marks = []
+    for mark in whole_sinhala_signs(cluster.marks) {
+        if anchored && (turned.any { x => x == mark }) {
+            out.marks.push(SINHALA_KOMBUVA)
+            out.marks.push(mark)
+        } else {
+            for part in split_signs(MODEL_INDIC, TextCluster { marks: [mark].to_vec(), ..cluster.clone() }).marks { out.marks.push(part) }
+        }
+    }
+    out
+}
+
+/// Whether a stage draws a glyph as another one.
+fn SubstRun.turns(mut r: SubstRun, data: [u8], face: LayoutFace, stage: [PlanLookup], glyph: u64) -> bool {
+    let item = ShapeItem {
+        glyph, ch: 0, group: 0, mark: false, class: face.class_of(data, glyph, false), mask: MASK_ALL, ligature: 0, part: 0,
+        parts: 1, joiner: 0, role: ROLE_NONE, main: false,
+    }
+    let made = r.trial(data, face, stage, [item])
+    made.len() == 1 && made[0].glyph != glyph
 }
 
 /// Vowel signs written on more than one side of a letter, as their parts.
@@ -168,14 +237,40 @@ fn SubstRun.sort_places(r: SubstRun, at: u64, end: u64, mut out: Vec<ShapeItem>)
     for x in ranked { out.push(x.1) }
 }
 
+/// Where the first letter after a Sinhala repaya stands, if the syllable opens
+/// with ra, al-lakuna, and a joiner that the face makes into one.
+fn SubstRun.after_repaya(mut r: SubstRun, data: [u8], face: LayoutFace, plan: ShapePlan, at: u64, end: u64) -> Option<u64> {
+    if end - at < 3 || r.items[at].ch != SINHALA_RA || r.items[at + 1].role != ROLE_VIRAMA || r.items[at + 1].joiner != 0 { return .None }
+    let ra = r.items[at]
+    let virama = r.items[at + 1]
+    let next = r.items[at + 2]
+    if !next.quiet {
+        let asked = next.role == ROLE_CONSONANT && next.joiner == ZWJ_BEFORE
+        return if asked && r.pair_joins(data, face, plan.reph, ra, virama) { .Some(at + 2) } else { .None }
+    }
+    if end - at < 4 || r.items[at + 3].role != ROLE_CONSONANT { return .None }
+    if r.trial(data, face, plan.reph, [ra, virama, next]).len() == 1 || r.pair_joins(data, face, plan.reph, ra, virama) { .Some(at + 3) } else { .None }
+}
+
+/// Whether the face makes a rakaransaya or yansaya of the Sinhala consonant at
+/// `i` and the al-lakuna and joiner before it.
+fn SubstRun.hangs_sinhala(mut r: SubstRun, data: [u8], face: LayoutFace, plan: ShapePlan, start: u64, i: u64) -> bool {
+    if i < start + 3 || !r.items[i - 1].quiet || r.items[i - 2].role != ROLE_VIRAMA { return false }
+    let parts = [r.items[i - 2], r.items[i - 1], r.items[i]]
+    r.trial(data, face, plan.vatu, parts).len() == 1 || r.trial(data, face, plan.post, parts).len() == 1
+}
+
 /// Finds the main consonant from the end: the last one that the face does not
 /// hang below or put after another.
 fn SubstRun.open_indic(
     mut r: SubstRun, data: [u8], face: LayoutFace, plan: ShapePlan, at: u64, end: u64, mut out: Vec<ShapeItem>,
 ) {
     let telugu = plan.script == layout_tag("telu")
+    let sinhala = plan.script == layout_tag("sinh")
     let start = at
-    if r.items[at].ch == MALAYALAM_REPH && end - at > 1 {
+    if sinhala {
+        start = r.after_repaya(data, face, plan, at, end) ?? at
+    } else if r.items[at].ch == MALAYALAM_REPH && end - at > 1 {
         start = at + 1
     } else if end - at > 2 && plan.script != layout_tag("mlym") {
         let ra = r.items[at]
@@ -195,6 +290,11 @@ fn SubstRun.open_indic(
         let item = r.items[i]
         if item.role != ROLE_CONSONANT && item.role != ROLE_LETTER { continue }
         main = .Some(i)
+        if sinhala {
+            if !r.hangs_sinhala(data, face, plan, start, i) { break }
+            r.items[i].place = PLACE_BELOW
+            continue
+        }
         if i == start || item.role == ROLE_LETTER || r.items[i - 1].role != ROLE_VIRAMA { break }
         let virama = r.items[i - 1]
         let place: u8 = 0
@@ -370,7 +470,11 @@ fn close_indic(mut v: Vec<ShapeItem>, script: u64) {
     let n = v.len()
     let base: u64 = 0
     while base < n && v[base].place < PLACE_BASE { base += 1 }
-    if base == n { return }
+    if base == n {
+        // The main consonant merged into what stood before it.
+        if n == 0 || v[n - 1].place != PLACE_PRE { return }
+        base = n - 1
+    }
     let malayalam = script == layout_tag("mlym")
     // A ra that was to go first but found no form stays, and is the base.
     let p = base + 1
@@ -395,7 +499,7 @@ fn close_indic(mut v: Vec<ShapeItem>, script: u64) {
             while k > body {
                 k -= 1
                 if v[k].role == ROLE_VIRAMA {
-                    to = k + 1
+                    to = if k + 1 < base && v[k + 1].quiet { k + 2 } else { k + 1 }
                     break
                 }
                 if v[k].role == ROLE_VOWEL || v[k].role == ROLE_PRE_VOWEL { break }
@@ -414,6 +518,9 @@ fn close_indic(mut v: Vec<ShapeItem>, script: u64) {
         if to == base {
             if malayalam || script == layout_tag("orya") {
                 while to + 1 < n && v[to + 1].place <= PLACE_AFTER_MAIN { to += 1 }
+            } else if script == layout_tag("sinh") {
+                // Over the letter and what hangs from it, before its vowel signs.
+                while to + 1 < n && v[to + 1].place <= PLACE_BELOW && v[to + 1].role != ROLE_VIRAMA { to += 1 }
             } else if script == layout_tag("beng") {
                 while to + 1 < n && v[to + 1].place < PLACE_POST { to += 1 }
             } else {

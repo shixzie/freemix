@@ -1,0 +1,235 @@
+namespace freemix.titles
+
+// A scoreboard on a live title (GX-003). The title's own fields hold the
+// score, so whatever is changed here is saved, guarded and drawn like any other
+// field. `Scoreboard` supplies the rules. Time is not a field: a production
+// clock counts it, and a title element with that clock's name draws it.
+
+@derive(Copy, Eq, Show)
+pub enum ScoreboardPart { HomeName, AwayName, HomeShort, AwayShort, HomeScore, AwayScore, Period, Clock }
+
+pub const SCOREBOARD_PARTS: [ScoreboardPart; 8] = [.HomeName, .AwayName, .HomeShort, .AwayShort, .HomeScore, .AwayScore, .Period, .Clock]
+
+@derive(Eq, Show)
+pub enum ScoreboardDeskError {
+    /// No field of the title is named for this part.
+    Missing { part: ScoreboardPart }
+    /// Several are, so none is changed.
+    Doubled { part: ScoreboardPart }
+    /// The field holds something that cannot be counted from.
+    Unreadable { part: ScoreboardPart }
+    /// Every value is there already. `limit`: because the sport allows no more.
+    Unchanged { limit: bool }
+    /// A production clock runs the time.
+    ClockElsewhere
+    Rules { why: ScoreboardError }
+}
+
+/// Fields to set together, in ascending order.
+@derive(Eq, Show)
+pub struct ScoreboardDeskEdit { pub updates: Vec<FieldUpdate>, pub limited: bool }
+
+// ---- Which field is which ------------------------------------------------
+
+// Letters and digits only, in lower case, so `Home_Score` is `home score`.
+priv fn board_key(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { out.push(name[i..i + 1]) }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+// The words left of `key` without a side's name at either end.
+priv fn board_side(key: str, sides: [str]) -> Option<str> {
+    for side in sides {
+        if key.starts_with(side) { return .Some(key[side.len()..key.len()].clone()) }
+        if key.ends_with(side) { return .Some(key[0..key.len() - side.len()].clone()) }
+    }
+    .None
+}
+
+priv fn board_team_part(rest: str, home: bool) -> Option<ScoreboardPart> {
+    match rest {
+        "score" | "points" | "goals" | "puntos" | "marcador" | "goles" => .Some(if home { .HomeScore } else { .AwayScore }),
+        "" | "name" | "team" | "teamname" | "nombre" | "equipo" => .Some(if home { .HomeName } else { .AwayName }),
+        "short" | "shortname" | "abbreviation" | "abbr" | "code" | "siglas" => .Some(if home { .HomeShort } else { .AwayShort }),
+        _ => .None,
+    }
+}
+
+/// The part a field's name stands for, in English or Spanish.
+pub fn scoreboard_part(name: str) -> Option<ScoreboardPart> {
+    let key = board_key(name)
+    match key {
+        // Letters with accents are left out of a key.
+        "period" | "quarter" | "half" | "inning" | "periodo" | "perodo" | "cuarto" => return .Some(.Period),
+        "clock" | "clockname" | "gameclock" | "gameclockname" | "reloj" | "relojdejuego" => return .Some(.Clock),
+        _ => {},
+    }
+    if board_side(key, ["home", "local", "team1", "teama"]) is .Some(rest) { return board_team_part(rest, true) }
+    if board_side(key, ["away", "visitor", "visitante", "guest", "team2", "teamb"]) is .Some(rest) { return board_team_part(rest, false) }
+    .None
+}
+
+priv fn board_type_fits(part: ScoreboardPart, kind: FieldType) -> bool {
+    match part { .HomeScore | .AwayScore | .Period => kind is .Text | .Number, _ => kind is .Text }
+}
+
+/// Where the one field of a part is.
+priv fn board_slot(fields: TitleFieldSet, part: ScoreboardPart) -> u64 fails { ScoreboardDeskError } {
+    let found: Option<u64> = .None
+    for i in 0..fields.definitions.len() {
+        let d = fields.definitions[i]
+        if d.id.value == 0 || scoreboard_part(d.name) != .Some(part) || !board_type_fits(part, d.field_type()) { continue }
+        if found.is_some() { fail ScoreboardDeskError.Doubled { part } }
+        found = .Some(i)
+    }
+    let .Some(at) = found else { fail ScoreboardDeskError.Missing { part } }
+    at
+}
+
+/// The field of a part, if there is exactly one.
+pub fn scoreboard_desk_field(fields: TitleFieldSet, part: ScoreboardPart) -> Option<FieldId> {
+    match (try board_slot(fields, part)) { .Ok(at) => .Some(fields.definitions[at].id), .Err(_) => .None }
+}
+
+/// What a part reads now.
+pub fn scoreboard_desk_text(fields: TitleFieldSet, part: ScoreboardPart) -> Option<str> {
+    let id = scoreboard_desk_field(fields, part)?
+    fields.value_text(id)
+}
+
+/// Whether both scores have a field.
+pub fn is_scoreboard_title(fields: TitleFieldSet) -> bool {
+    scoreboard_desk_field(fields, .HomeScore).is_some() && scoreboard_desk_field(fields, .AwayScore).is_some()
+}
+
+// ---- Values --------------------------------------------------------------
+
+// The text before a number at the end, and that number.
+priv fn board_number(text: str) -> Option<(str, u32)> {
+    let from = text.len()
+    while from > 0 && text.byte(from - 1) >= '0' && text.byte(from - 1) <= '9' { from -= 1 }
+    let digits = text[from..text.len()].clone()
+    if digits.is_empty() || digits.len() > 6 { return .None }
+    let n: u32 = 0
+    for i in 0..digits.len() { n = n * 10 + (digits.byte(i) - '0').to_u32() }
+    .Some((text[0..from].clone(), n))
+}
+
+/// A score as it stands in a field: whole digits, nothing else.
+pub fn scoreboard_desk_score(value: FieldValue) -> Option<u32> {
+    match value {
+        .Number(n) => if n >= 0 && n <= 999_999 { .Some(n.to_u32()) } else { .None },
+        .Text(text) => if board_number(text.trim().clone()) is .Some(found) && found.0.is_empty() { .Some(found.1) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The period of `2`, `Q2` or `Inning 2`.
+pub fn scoreboard_desk_period(value: FieldValue) -> Option<u16> {
+    match value {
+        .Number(n) => if n >= 1 && n <= 999 { .Some(n.to_u16()) } else { .None },
+        .Text(text) => if board_number(text.trim().clone()) is .Some(found) && found.1 >= 1 && found.1 <= 999 { .Some(found.1.to_u16()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The sport a title looks made for, until the operator says otherwise.
+pub fn scoreboard_desk_preset(fields: TitleFieldSet) -> ScoreboardPreset {
+    let text = std.text.ascii_lower_str(scoreboard_desk_text(fields, .Period) ?? "")
+    if text.starts_with("h") { .Soccer } else if text.starts_with("p") { .IceHockey } else { .Basketball }
+}
+
+// ---- Edits ---------------------------------------------------------------
+
+priv fn board_side_part(side: TeamSide, home: ScoreboardPart, away: ScoreboardPart) -> ScoreboardPart {
+    match side { .Home => home, .Away => away }
+}
+
+// The parts an action writes.
+priv fn board_touched(action: ScoreboardAction) -> Vec<ScoreboardPart> fails { ScoreboardDeskError } {
+    match action {
+        .AdjustScore { side, .. } | .SetScore { side, .. } => [board_side_part(side, .HomeScore, .AwayScore)].to_vec(),
+        .ResetScores => [ScoreboardPart.HomeScore, .AwayScore].to_vec(),
+        .SetTeamName { side, .. } => [board_side_part(side, .HomeName, .AwayName)].to_vec(),
+        .SetAbbreviation { side, .. } => [board_side_part(side, .HomeShort, .AwayShort)].to_vec(),
+        .AdjustPeriod { .. } | .SetPeriod { .. } | .NextPeriod => [ScoreboardPart.Period].to_vec(),
+        _ => fail ScoreboardDeskError.ClockElsewhere,
+    }
+}
+
+priv fn board_next(b: Scoreboard, part: ScoreboardPart, old: FieldValue) -> FieldValue {
+    match part {
+        .HomeName => .Text(b.home.name.clone()), .AwayName => .Text(b.away.name.clone()),
+        .HomeShort => .Text(b.home.abbreviation.clone()), .AwayShort => .Text(b.away.abbreviation.clone()),
+        .HomeScore | .AwayScore => {
+            let score = if part is .HomeScore { b.home.score } else { b.away.score }
+            if old is .Number(_) { .Number(score.to_i64()) } else { .Text("${score}") }
+        },
+        .Period => match old {
+            .Number(_) => .Number(b.period.to_i64()),
+            // The title keeps its own way to write a period.
+            .Text(text) => if board_number(text.trim().clone()) is .Some(found) { .Text("${found.0}${b.period}") } else { .Text(b.period_display()) },
+            _ => .Text(b.period_display()),
+        },
+        .Clock => old.clone(),
+    }
+}
+
+/// The field changes that `actions` mean together, or why nothing is changed.
+/// Send them with the field revision of `fields`: the title then refuses them
+/// if one of these fields was changed since.
+pub fn scoreboard_desk_edit(fields: TitleFieldSet, preset: ScoreboardPreset, actions: [ScoreboardAction])
+    -> ScoreboardDeskEdit fails { ScoreboardDeskError } {
+    let board = preset.board(TeamState.new("", ""), TeamState.new("", ""), freemix.types.FPS_30) catch { why => fail ScoreboardDeskError.Rules { why } }
+    let parts: Vec<ScoreboardPart> = []
+    for action in actions {
+        for part in board_touched(action)? {
+            let at = board_slot(fields, part)?
+            // Only a step counts on from what is there. A new value also mends
+            // a field that cannot be read.
+            match action {
+                .AdjustScore { side, .. } => if !parts.contains(part) {
+                    let .Some(score) = scoreboard_desk_score(fields.values[at]) else { fail ScoreboardDeskError.Unreadable { part } }
+                    // Checked here, as another sport may have saved it.
+                    if score > board.rules.max_score {
+                        fail ScoreboardDeskError.Rules { why: .ScoreOutOfRange { side, score, maximum: board.rules.max_score } }
+                    }
+                    if side is .Home { board.home.score = score } else { board.away.score = score }
+                },
+                .AdjustPeriod { .. } | .NextPeriod => if !parts.contains(part) {
+                    let .Some(period) = scoreboard_desk_period(fields.values[at]) else { fail ScoreboardDeskError.Unreadable { part } }
+                    if period > board.rules.max_period {
+                        fail ScoreboardDeskError.Rules { why: .PeriodOutOfRange { period, maximum: board.rules.max_period } }
+                    }
+                    board.period = period
+                },
+                _ => {},
+            }
+            if !parts.contains(part) { parts.push(part) }
+        }
+    }
+    let outcome = board.apply(0, 0, actions) catch { why => fail ScoreboardDeskError.Rules { why } }
+    let limited = !outcome.saturated.is_empty()
+    let updates: Vec<FieldUpdate> = []
+    for part in parts {
+        let at = board_slot(fields, part)?
+        let value = board_next(board, part, fields.values[at])
+        if value != fields.values[at] { updates.push(FieldUpdate.new(fields.definitions[at].id, value)) }
+    }
+    if updates.is_empty() { fail ScoreboardDeskError.Unchanged { limit: limited } }
+    updates.sort_by_key { u => u.field.value }
+    ScoreboardDeskEdit { updates: move updates, limited }
+}
+
+/// Notes in the title which production clock its operators run. The drawn
+/// clock is the one that the title's clock element names.
+pub fn scoreboard_desk_clock(fields: TitleFieldSet, name: str) -> ScoreboardDeskEdit fails { ScoreboardDeskError } {
+    let at = board_slot(fields, .Clock)?
+    let value = FieldValue.Text(name.clone())
+    if value == fields.values[at] { fail ScoreboardDeskError.Unchanged { limit: false } }
+    ScoreboardDeskEdit { updates: [FieldUpdate.new(fields.definitions[at].id, value)], limited: false }
+}

@@ -1,11 +1,11 @@
 namespace freemix.titles
 
 /// A TrueType or OpenType face parsed from caller-supplied bytes: face 0 of a
-/// collection, `glyf` or version 1 `CFF ` outlines, `cmap` formats 4, 6, and 12, and pair kerning and mark
+/// collection, `glyf`, `CFF `, or `CFF2` outlines, `cmap` formats 4, 6, and 12, and pair kerning and mark
 /// anchors from GPOS, or `kern` pairs. It never opens a file or looks
 /// up a system font. Every read is bounds-checked and out-of-range reads give
 /// zero. Damaged `glyf` outlines draw wrongly but never trap; a damaged CFF
-/// glyph is not drawn at all.
+/// glyph is not drawn at all. A variable face is drawn at its default instance.
 pub struct TitleFont {
     data: Vec<u8>
     ascent: i64
@@ -113,12 +113,14 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
     }
     let cff: Option<CffFont> = .None
     if postscript {
-        // `CFF2` holds variable outlines in a different format.
+        let units = be16(bytes, head + 18)
         if font_table(bytes, face, 0x43464620) is .None && font_table(bytes, face, 0x43464632) is .Some(_) {
-            fail TitleAssetError.FontUnsupported { reason: "CFF2 outlines" }
+            let (table, length) = require_table(bytes, face, 0x43464632, "CFF2", 5)?
+            cff = .Some(CffFont.parse_second(bytes, table, length, units, glyph_count)?)
+        } else {
+            let (table, length) = require_table(bytes, face, 0x43464620, "CFF", 4)?
+            cff = .Some(CffFont.parse(bytes, table, length, units, glyph_count)?)
         }
-        let (table, length) = require_table(bytes, face, 0x43464620, "CFF", 4)?
-        cff = .Some(CffFont.parse(bytes, table, length, be16(bytes, head + 18), glyph_count)?)
     }
     // Prefer a full-repertoire Unicode map, then a BMP one, then a symbol map.
     let chosen: u64 = 0
