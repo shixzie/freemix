@@ -166,6 +166,73 @@ Verified smoke commands:
 `freemix-cli` exit codes: 0 ok, 1 domain/I-O error, 2 usage. `freemix-cli demo` refuses an
 existing bundle; `status --json` is `@derive(std.Json)` machine-readable.
 
+## Agents: search, call, Code Mode and MCP
+
+`freemix-cli` is also the agent entry point. All four forms use one method catalogue, so a method has
+the same name, schema, grant and result everywhere.
+
+```sh
+# Offline: what can be called. Shows only what the launch options permit unless --all is given.
+freemix-cli agent search mixer
+freemix-cli agent search --all --limit 20
+
+# One call. `-` reads the JSON arguments from standard input.
+export FREEMIX_CONTROL_TOKEN=...            # never in argv
+freemix-cli agent call show.get '{}' --control 127.0.0.1:19090
+
+# Code Mode: several calls and the logic between them in one confined program.
+freemix-cli code --control 127.0.0.1:19090 --eval \
+  'const s = await fm.show.get({}); const i = await fm.inputs.get({ input: s.program }); return i.name;'
+
+# MCP over stdio: tools freemix_search, freemix_call and freemix_execute.
+freemix-cli mcp --control 127.0.0.1:19090
+```
+
+MCP client entry (the token comes from the client's environment, never from a tool call):
+
+```json
+{ "mcpServers": { "freemix": {
+    "command": "freemix-cli",
+    "args": ["mcp", "--control", "127.0.0.1:19090"],
+    "env": { "FREEMIX_CONTROL_TOKEN": "..." } } } }
+```
+
+- **Read-only by default.** Writes need `--project ID` (the ID from `show.get`) and one `--grant` per
+  area: `switch`, `edit`, `media`, `audio`, `plugins`, `clocks`, `automation`, `record`, `stream`,
+  `replay`, `history`; `graphics-read` adds private graphics reads. There are no wildcards and no role
+  overrides, and nothing an agent sends can change the endpoint, project, token or grants.
+- **Writes are guarded and repeatable.** A mutation names the revision it was planned against and a
+  `retryKey`. The same key with the same arguments returns the first receipt; with other arguments it
+  is a `conflict`. An error says whether it is `retryable` and whether the outcome is `unknown`.
+- **Code Mode** is a small subset of JavaScript interpreted in Blood: `const`/`let`, `if`, `return`,
+  `throw`, `await fm.domain.method({...})`, and array helpers such as `filter`, `map` and `find`. It has
+  no loops, functions, files, network, clock or process access. A program is checked whole before its
+  first call; limits are 16 KiB of source, 16 calls, 64 KiB per argument object and 256 KiB of result.
+  A failed program still returns the receipts of the calls that completed.
+- **MCP** answers `2026-07-28` discovery and `2025-11-25` / `2025-06-18` initialization, and advertises
+  `{"tools":{},"resources":{},"prompts":{}}`. Nothing it lists changes while it runs, so it offers no
+  subscriptions: `resources/subscribe` is an unknown method, and `subscriptions/listen` is acknowledged
+  with an empty set.
+  - *Resources*: `freemix://methods` (index), `freemix://methods/{domain}` (with input schemas),
+    `freemix://code-mode`, `freemix://grants`, `freemix://errors` and `freemix://cancelled`. The method
+    resources hold only what the launch grants allow, like `agent search` without `--all`.
+  - *Prompts*: `inspect-show`, `plan-change`, `recover-unknown` and `write-program`.
+  - *Progress*: a `freemix_execute` request with `_meta.progressToken` gets one `notifications/progress`
+    per completed call. There is no total, because a program may skip calls.
+  - *Cancellation*: requests run one at a time. `notifications/cancelled` drops a request that has not
+    started. A running one stops before its next call; a call already sent is finished and never undone.
+    A cancelled request gets no answer, as the protocol demands. What a started tool call had changed is
+    in `freemix://cancelled` (the latest 16 at most, until the server exits), with one line on standard
+    error. A cancellation is not seen while a single call is in progress, or behind more than 1 MiB of
+    waiting input. On Windows it is seen only if it arrives together with earlier input.
+  - *Errors*: a failed tool sets `isError` and gives the error object as text and as structured content.
+    A request that breaks the protocol gets a JSON-RPC error. Lines and results are limited to 1 MiB,
+    nesting to 64 levels and ids to 256 bytes.
+- `agent-evaluation.md` has ten read-only questions with exact answers for checking an agent.
+
+Evidence so far is in-memory: the catalogue, dispatch, Code Mode and MCP framing are tested against a
+simulated daemon. They have not yet been run as a real process under an MCP client.
+
 ## Build the Wasm web UI
 
 ```sh

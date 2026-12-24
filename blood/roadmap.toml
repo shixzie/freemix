@@ -22,9 +22,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.io#capture negotiation prefers exact then scan size rate and pixel"]
-gap = "Vendor SDK and genlock hardware validation outstanding"
+status = "adapter"
+evidence = ["freemix.io#device bridge: capture keeps each frame with its exact sound and timecode over any split", "freemix.io#device bridge: each feature the connector lacks is refused by name", "freemix.io#device bridge: a host without a common version is told so", "freemixd#device bridge: capture delivers each picture with its own sound through loss and recovery", "freemixd#device ports: a capture feeds its input and aliases through delay, pause, loss and replacement", "freemixd#device bridge: grants are checked against the show and the adapter file before anything starts", "freemix.io#capture negotiation prefers exact then scan size rate and pixel"]
+gap = "The versioned adapter bridge, its limits and the daemon mount are tested with scripted adapters. No Blackmagic, AJA, Magewell or Bluefish444 adapter program exists, and genlock and physical hardware evidence is outstanding."
 capability = "Vendor capture adapters through the FreeMix capture SDK: Blackmagic, AJA, Magewell-class UVC, Bluefish444"
 acceptance = "Adapters implement the versioned FreeMix capture SDK; capability tests cover embedded audio, timecode, genlock status, and supported pixel formats; the portable workspace builds without any vendor SDK"
 [features.contract]
@@ -41,8 +41,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.live_source#clips play with exact counts, bounds, padding, looping, trim, seek and pause", "freemix.live_source#a growing file plays every frame once, waits at its edge, completes and refuses truncation", "freemix.live_source#file speed, stream selection and mute policy drive real sample and picture clocks", "freemixd#native movie: an admin trim replaces the open decoder once and undo restores the old reader"]
-gap = "Growth requires a readable in-progress container. Handle same-size replacement and renewed growth after completion."
+evidence = ["freemix.live_source#clips play with exact counts, bounds, padding, looping, trim, seek and pause", "freemix.live_source#growing clip: a new cue sees later writes to the same file and refuses equally sized replacement", "freemix.live_source#a growing file plays every frame once, waits at its edge, completes and refuses truncation", "freemix.live_source#file speed, stream selection and mute policy drive real sample and picture clocks", "freemixd#native movie: an admin trim replaces the open decoder once and undo restores the old reader", "freemixd#native playlist: a clean decoder end follows the matching take once, after any final measurement, never across a seek or stop"]
+gap = "Drive end triggers beyond the show playlist and verify long growing recordings, unusual containers and frame accuracy on each platform. A same-size replacement is refused and needs a new input."
 capability = "Video files and growing files"
 acceptance = "Seek, pause, resume, loop, trim, speed change, end triggers, audio track selection, and frame-accurate position"
 [features.contract]
@@ -60,7 +60,7 @@ substitution_policy = "equivalent-behavior-allowed"
 [[features]]
 status = "adapter"
 evidence = ["freemix.codec#probe parses realistic ffprobe JSON with attachments and unknown keys", "freemix.host#run_ffprobe parses probe JSON through memory runner and records argv"]
-gap = "Verify the full licensed codec and metadata fixture set across host builds."
+gap = "Local movies decode through the installed FFmpeg and local tests generate MKV files. Rotation, interlace, colour range and transfer metadata are parsed by the probe but not applied by the live reader, and golden files for MXF, MPEG-TS, AVI, ProRes, DNx and HEVC are missing."
 capability = "Common containers/codecs: MP4, MOV, MKV, MXF, MPEG-TS, AVI and licensed H.264/H.265/AAC/ProRes/DNx/MPEG variants"
 acceptance = "Golden files decode with timestamp, color, channel, rotation, and interlace metadata preserved"
 [features.contract]
@@ -77,8 +77,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "adapter"
-evidence = ["freemix.audio#channel mapping supports permutation, fan-out, summing and zeroes unmapped destinations", "freemix.devices#lavfi sine resamples to 960 non silent signed stereo sample frames", "freemix.live_source#file speed, stream selection and mute policy drive real sample and picture clocks"]
-gap = "The live decoder supplies stereo. Preserve multichannel layouts through the device and strip paths."
+evidence = ["freemix.live_source#source channels: torn reads, unequal playlist entries and a loop keep every channel in its slot", "freemix.live_source#source channels: probes read the chosen stream and state only complete layouts", "freemixd#discrete daemon: a movie changes width on air at the next sample, keeps its speed and goes back to stereo", "freemixd#discrete daemon: list items of unequal width preroll and crossfade by channel, also across a map change", "freemixd#discrete daemon: aliases share the widest bus, two channels stay stereo and captures never widen", "freemix.live_audio#channel map: the show's saved maps drive the mixer and an edit repatches it in place", "freemix.control#channel map: saving and reopening a show keeps each strip's map beside its live fader"]
+gap = "Files and network readers deliver up to 16 mapped channels. Local audio-only devices are still acquired as mono or stereo without channel selection, and FLAC, MP3 and AAC file fixtures are missing."
 capability = "Audio files and multichannel audio-only devices"
 acceptance = "WAV/FLAC/MP3/AAC-class playback plus device channel selection and mapping"
 [features.contract]
@@ -112,9 +112,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.playback#frame transport seeks, marks and errors"]
-gap = "Frame navigation only"
+status = "exercised"
+evidence = ["freemix.playback#disc navigation: the disc opens its menu, plays, steps by chapter and comes back", "freemix.playback#disc navigation: menu buttons move, answer a point and carry their instruction", "freemix.playback#disc navigation: subpictures decode, time out and keep the picture's shape", "freemix.playback#disc navigation: packs keep one clock across a gap and only the chosen streams", "freemixd#disc navigation: the menu holds, a button plays the title and only clear packets leave", "freemixd#disc navigation: a disc stands in for its own input, and a repeated request acts once", "freemixd#disc navigation: scrambled video and failing decoders stop for good", "freemixd#disc wire: nothing reaches the disc before every check has passed"]
+gap = "Tests use a synthetic VIDEO_TS folder and scripted decoders. Verify real unencrypted discs. Encrypted discs are refused by design, and some disc register commands and angle features are named as unsupported."
 capability = "DVD/menu input where platform and licensing allow"
 acceptance = "Load title/menu, navigate, select audio/subtitles, and preserve aspect ratio"
 [features.contract]
@@ -131,8 +131,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemixd#native: bundle-only stills and title fields use real asset pixels and verify their hash", "freemix.video#still decode png via image package and raw video conversion", "freemix.video#bars patterns and nominal levels"]
-gap = "Validate orientation and color profiles and measure GPU residency for generated sources."
+evidence = ["freemixd#native: bundle-only stills and title fields use real asset pixels and verify their hash", "freemix.video#photo decode: every PNG orientation in both byte orders, before and after the pixels", "freemix.video#photo decode: every JPEG orientation moves the corners once", "freemix.video#photo decode: TIFF strips are read in order", "freemix.video#png decode preserves straight alpha via image package", "freemix.video#bars patterns and nominal levels"]
+gap = "Apply embedded color profiles, extend TIFF beyond bounded strip files and measure GPU residency for generated sources."
 capability = "Still image and solid color/bars"
 acceptance = "Load common image formats, respect alpha/orientation/color profile, generate colors/bars without per-frame CPU upload"
 [features.contract]
@@ -148,9 +148,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.playback#slideshow hold ken burns crop interpolation", "freemix.playback#slideshow jump edits browser and sync"]
-gap = "Connect the slideshow clock to a bounded image cache and expose folder edits and large-set fallback."
+status = "exercised"
+evidence = ["freemixd#timed images: a slideshow and a sequence load, share the worker and follow the show clock", "freemix.live_source#image acquisition: a bundle folder plays in natural order through its fades", "freemix.live_source#image acquisition: live edits, pause and paging keep the slide on air", "freemix.live_source#image acquisition: the cache stays within its budget while a long show loops", "freemix.live_source#image acquisition: a distant shuffled pass needs no replay and never repeats a slide", "freemix.control#image control: create, replace, undo and recovery keep the saved settings and publish none of them"]
+gap = "Show slide thumbnails and the filename fallback to operators, and measure large folders and full-size photos on production storage."
 capability = "Photo/slideshow input"
 acceptance = "Folder/list, duration, transition, pan/zoom, random/ordered playback, live list edits, optional thumbnail suppression, and filename fallback for very large sets"
 [features.contract]
@@ -166,9 +166,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.playback#image sequence exact clock property", "freemix.switcher#stinger preload, refusal, and phase state machine"]
-gap = "Connect numbered image acquisition and preloading to the live decoder."
+status = "exercised"
+evidence = ["freemixd#sequence stinger: two banks play one keyed clip at their own times, silent, unlooped and without its files", "freemixd#image stinger: clips start at frame zero and leave the input on air where it is", "freemix.live_source#image stinger: a sequence clip has the saved rate, gaps and end, frame for frame", "freemixd#timed images: the native driver prepares, draws and retires a sequence with its aliases", "freemix.live_source#image acquisition: missing numbers are held, skipped or refused, at exact rational rates", "freemixd#native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only at EOF and retire on edit", "freemixd#stinger ownership: a still can use its live picture but a sequence or slideshow needs a separate clip"]
+gap = "Numbered sequences and slideshows arm Stingers through a shared picture pool. Measure decode time and memory at the production canvas size."
 capability = "Image sequence and stinger input"
 acceptance = "Decode alpha sequence/video, configure cut point, preload, and play deterministically"
 [features.contract]
@@ -185,8 +185,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "adapter"
-evidence = ["freemix.devices#read only CoreGraphics active displays", "freemix.devices#xrandr monitors map local display offsets only", "freemix.io#screen sessions cursor modes and capture rate follow the environment"]
-gap = "The daemon accepts a whole display. Add window selection, crop, cursor controls, resize recovery, audio and portal capture."
+evidence = ["freemix.live_source#screen live: pictures wait for a second identity check, then resize reopens the capture", "freemix.live_source#screen live: a closed window is gone, a broken capture retries and a missing codec does not crash", "freemix.live_source#screen live: application sound mixes its own streams and stops with the window", "freemix.live_source#screenkit: a resize reopens and a new owner of the window ends the grant", "freemixd#screen live: the daemon opens only the granted settings and blanks a closed window", "freemixd#screen routing: registered pictures and application audio end at the original grant", "freemixd#screenkit routing: a selector names one window, one application or one display"]
+gap = "Linux X11 and macOS ScreenCaptureKit targets support windows, crop, cursor and sound with scripted systems in tests. Wayland portal and PipeWire capture has only wire codecs, Windows capture is absent, and physical desktop evidence is outstanding."
 capability = "Local display/window/application capture with optional audio"
 acceptance = "Enumerate targets, crop, cursor toggle, and survive resize/target closure (Linux X11 implemented; Windows/macOS compile-checked; Linux Wayland through xdg-desktop-portal and PipeWire loaded at run time (system audio, no application audio); optional system or per-application audio on the input's own strip, Linux PulseAudio tested, Windows WASAPI and macOS ScreenCaptureKit audio compile-checked)"
 [features.contract]
@@ -202,9 +202,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.capture_node#pairing preserves complete engine identity and reconnect backoff resets", "freemix.capture_node#simulation session registers subscribes fans out heartbeats and stops"]
-gap = "Connect the capture node to authenticated remote acquisition, media transfer and tally."
+status = "adapter"
+evidence = ["freemix.capture_node#capture relay: a chosen screen arrives with sound, times, latency and tally", "freemix.capture_node#capture relay: a cut link resumes the same input with its tally", "freemix.capture_node#capture relay: only a protected link and a granted token are served", "freemix.capture_node#capture relay: a node keeps to the engine it was paired with", "freemix-capture-node#relay app: the studio opens a camera and a screen and gets their pictures and sound", "freemixd#relay host: pictures, stereo sound and tally pass, and status names nothing private", "freemixd#relay host: a lost node shows the slate, and a new session starts with nothing old"]
+gap = "Both programs provide no transport security, so the relay runs only over loopback or an operator's own tunnel. Add TLS and compressed pictures for remote machines, a Linux and Windows agent, and physical two-machine evidence."
 capability = "Remote desktop capture agent"
 acceptance = "Pair, choose screen/window, receive A/V, report latency/loss, and provide tally"
 [features.contract]
@@ -220,9 +220,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.browser#cookie jar partitions hosts and enforces limits", "freemix.browser#capture policy and shutdown lifecycle transitions"]
-gap = "Bind the policy to an isolated browser process and deliver interactive alpha video and audio."
+status = "adapter"
+evidence = ["freemix.browser#browser isolate: a granted helper delivers alpha pictures and sound and takes policy verdicts and events", "freemix.browser#browser isolate: activation, failed loads and navigation renew the page inside its grant", "freemix.browser#browser isolate: crashes and hangs restart with backoff, then quarantine and clear the picture", "freemix.browser#webkit component: Ready follows proof of the proxy and of a safe, clear page", "freemix.browser#webkit component: private and internal networks are refused before and after their names resolve", "freemixd#browser host: a bound page reaches the show, takes operator actions and loses its input for good", "freemixd#browser routing: only the helper acquires a page, and its grant ends before another frame"]
+gap = "The daemon mounts isolated pages, but no route or control message reaches its operator actions, so nobody can click, type, zoom or reload a live page. The only helper uses macOS WebKit; Linux has none, cookies do not persist, and a real page on hardware is unverified."
 capability = "Browser input"
 acceptance = "Navigate, interact, zoom, transparent background, custom CSS, browser audio, HTML5 media, cookies/profile isolation, and refresh-on-activate"
 [features.contract]
@@ -274,9 +274,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "adapter"
-evidence = ["freemix.network#rtmp ingest accepts a real ffmpeg publisher", "freemix.network#rtmp chunk header codec roundtrips"]
-gap = "Exercise continued daemon ingest and reconnect. The native Blood link supports local or numeric hosts and plaintext AVC/AAC."
+status = "exercised"
+evidence = ["freemix.network#rtmp ingest accepts a real ffmpeg publisher", "freemix.network#rtmp publisher: the inlet admits one key in any fragmentation and passes its packets on", "freemixd#rtmp publisher: one connection feeds pictures, sound and the recorder until its input is replaced", "freemixd#rtmp publisher: a decoder that ends restarts at a key frame, and not more than once a second", "freemixd#rtmp publisher: launch words and the file approve inputs without repeating secrets", "freemixd#publisher routing: approved keys and sockets are exclusive across the listener manifests", "freemixd#publisher routing: stalled decoders never block a live turn and a failed shutdown is reported"]
+gap = "The listener accepts plaintext AVC and AAC on loopback or a private tunnel. Add RTMPS ingest and verify long sessions and reconnects with physical encoders."
 capability = "RTMP input"
 acceptance = "Receive supported RTMP A/V and reconnect with status"
 [features.contract]
@@ -292,9 +292,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.network#srt session transitions and retries", "freemix.network#srt listener caller selection and offer handling"]
-gap = "Verify caller, listener and rendezvous against an SRT-enabled implementation, including multichannel and encrypted media."
+status = "adapter"
+evidence = ["freemix.network#srt live: only the script holds secrets, quoted for its parser", "freemix.network#srt live: a caller backs off, recovers and gives up", "freemix.network#srt live: a listener waits, reopens and stops when it cannot listen", "freemixd#srt live: secrets reach the child only through its input, and media follows", "freemixd#srt live: a slow show drops the oldest ticks and keeps sound in step", "freemixd#srt live: outputs use the approved mode in the existing encoder supervisor", "freemixd#network routing: SRT sound and picture reach one mixer tick and close reaps the child"]
+gap = "Caller, listener and rendezvous run through FFmpeg, with up to eight received channels, but tests script the FFmpeg child. Prove encrypted media against a real SRT peer in each mode. Link statistics are not read, outputs carry stereo, and rendezvous needs a patched FFmpeg."
 capability = "SRT caller/listener/rendezvous"
 acceptance = "Both input and output modes support caller/listener/rendezvous, passphrases up to 256-bit, stream ID, latency, statistics, reconnect, H.264/HEVC up to UHD when capable, MPEG-TS/AAC-LC, and up to eight audio channels/split stereo pairs"
 [features.contract]
@@ -310,9 +310,9 @@ status = "planned"
 substitution_policy = "exact-authorized-integration-required"
 
 [[features]]
-status = "model"
-evidence = ["freemix.network#omt address xml and discovery registry", "freemix.network#omt metadata commands, tally, quality and sender info"]
-gap = "Connect discovery, tally and source lifecycles to a real OMT peer."
+status = "adapter"
+evidence = ["freemix.network#omt peer: picture with alpha, sound, text and sender name arrive in pieces", "freemix.network#omt peer: tally is combined over receivers and leaves with them", "freemix.network#omt peer: only receivers that ask for previews get the small picture", "freemix.network#omt peer: a slow receiver loses pictures while memory and others stay unharmed", "freemix.network#omt peer: discovery lists sources but only an approval can choose one", "freemixd#omt peer: the live layer carries Program back into an input with sound and tally", "freemixd#omt peer: received pictures, sound and tally follow the show and a lost link", "freemixd#owned omt: received pictures and sound reach the show byte for byte"]
+gap = "FreeMix peers exchange uncompressed pictures only. The VMX codec that ordinary OMT senders use is missing, as are the 16-bit formats, so interoperability with other OMT products is not proven."
 capability = "Open media transport (OMT) send/receive and discovery"
 acceptance = "Discover, connect, low-bandwidth preview, metadata/tally, alpha, and isolated loss recovery"
 [features.contract]
@@ -364,9 +364,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "adapter"
-evidence = ["freemix.virtualset#upright layers and parallel bands equal the projective path exactly", "freemix.virtualset#timeline interrupts moves without a jump and holds", "freemix.virtualset#reflection flips the source and fades"]
-gap = "Mount the compositor as a persisted source, expose camera presets and verify sustained live performance."
+status = "exercised"
+evidence = ["freemix.live_video#virtual set live: a recalled camera moves, is interrupted without a jump and holds", "freemix.live_video#virtual set live: talent uses the layer's key, crop and grade order of a scene", "freemix.live_video#virtual set live: shadow and reflection follow the talent", "freemix.live_video#virtual set live: engine edits, recalls and undo change what scenes and buses show", "freemix.live_video#virtual set live: a reloaded project draws the picture that was saved", "freemix.control#virtual desk: authority saves edits and moves once, announces the scene and recovers at the recalled preset", "freemix-studio#virtual studio: a save sends only the changed rows, once, and settles on the reading after it"]
+gap = "Measure sustained performance with live cameras at the production canvas size. Physical studio evidence is outstanding."
 capability = "Virtual set"
 acceptance = "Camera source, keyed talent, animated/zoomable set layers, reflection/shadow hooks, and presets"
 [features.contract]
@@ -382,9 +382,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.video#delay line fills, delays and preserves order", "freemix.engine#input video delay, freeze and docs bounds"]
-gap = "Complete looping and clip export with a shared audio clock and operator-visible capacity."
+status = "exercised"
+evidence = ["freemix.playback#live delay: the estimate is exact, checked and says what would fit", "freemix.playback#live delay: picture and sound leave together and stay together at a fractional rate", "freemix.playback#live delay: a loop repeats its own frames in step after the window has moved on", "freemixd#live delay: orders freeze, rewind and loop the source they name, and no other", "freemixd#live delay: a clip is saved past existing names while the source is replaced", "freemixd#live delay: the lanes share one memory limit and only readers may have one", "freemixd#live delay: a six-channel movie is delayed where its reader delivers it", "freemixd#delay routing: the authority delivers late answers without repeating a freeze or clip"]
+gap = "The delay is held in memory and needs a launch grant. Verify long delays at the production canvas size and saved clips with physical cameras."
 capability = "Video delay"
 acceptance = "Configurable live delay, loop/freeze, save clip, audio sync, and capacity estimate"
 [features.contract]
@@ -400,9 +400,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "adapter"
-evidence = ["freemix.engine#restored secondary mixes resolve forward references, preserve mode and guard inputs", "freemix.switcher#output-only mixes support direct takes and mode changes", "freemix.live_audio#routes: nested mixes multiply crossfades and fades, and survive a malformed cycle"]
-gap = "Finish secondary overlay and stinger targeting, one-frame downstream timing and live operator controls."
+status = "exercised"
+evidence = ["freemix.control#secondary control: guarded configuration persists while live transport, fades, and keys stay transient", "freemix.live_video#mix frames: sparse chains delay each edge by one frame regardless of reads, order or size", "freemix.switcher#secondary keys: Stinger readiness, cut point, synchronized swap and fallback apply to the entire target set", "freemix.live_audio#routes: nested mixes multiply crossfades and fades, and survive a malformed cycle", "freemix-studio#mix controls: directed and Preview takes use distinct commands, the inspected revision and full input IDs"]
+gap = "Measure fifteen active mixes with keys and Stingers at the production canvas size and verify their audio on output hardware."
 capability = "Secondary Mix input"
 acceptance = "At least 15 addressable preview/program mini-mixes with cut/transitions, output-only mode, downstream routing with defined cycle timing, and Overlay/Stinger targeting to one or several Mixes"
 [features.contract]
@@ -418,9 +418,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.switcher#routing cycle traversal includes transition endpoints"]
-gap = "Mount Program and Preview as delay-bounded inputs with clean routing and explicit feedback rules."
+status = "exercised"
+evidence = ["freemix.live_video#bus input: cold start is black, then every reader sees the previous picture exactly once", "freemix.live_video#bus input: Program showing itself holds its picture, and neither grade nor fade compounds", "freemix.live_video#bus input: Program taps overlays and transitions, Preview its source, and faults recover from black", "freemix.live_video#bus input: tally follows a feed to its sources and forgets one that left a loop"]
+gap = "Let operators create Program and Preview feeds through the input catalogue and verify feedback and clean routing through the running daemon."
 capability = "Program/preview-as-input"
 acceptance = "Safe graph-cycle detection, one-frame feedback behavior defined, and clean routing"
 [features.contract]
@@ -436,9 +436,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.model#input resolution follows aliases and keeps only the requested crop"]
-gap = "Share one live decoder between aliases while applying independent processing, audio and shortcuts."
+status = "exercised"
+evidence = ["freemixd#virtual alias: one reader feeds a held target's running aliases and stops with the last of them", "freemixd#virtual alias: a camera is acquired once and survives a pause or freeze of its own row", "freemix.live_video#virtual alias: crops, masks and effects are checked and drawn before opacity and the alias grade", "freemix.live_audio#virtual alias: one block feeds independent faders, mutes and aux sends", "freemix.live_audio#virtual alias: mix-minus removes the source from every strip, bus and followed mix, whichever row it names"]
+gap = "Let operators create aliases and edit their processing through the input catalogue, and verify shared acquisition with physical devices."
 capability = "Virtual inputs/aliases"
 acceptance = "Reuse a source with independent transform, effects, audio, name, shortcuts, and layer state"
 [features.contract]
@@ -454,9 +454,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.engine#add, rename, reorder and remove input catalogue", "freemix.engine#input lifecycle pause, resume, close, reopen and categories"]
-gap = "Reconcile live source creation, replacement, reopening and batch import without reusing grants."
+status = "exercised"
+evidence = ["freemix.control#input catalogue: private settings survive recovery while replicas receive only public metadata in one revision", "freemix.engine#catalogue: import screens each entry in order and undo and redo touch exactly the accepted IDs", "freemixd#input preparation: a closed network input can reopen only the exact source granted at startup", "freemixd#host import: the foreground commits, recovers and replays once while the worker holds both files", "freemix-studio#inputs board: order moves past the filtered neighbor and keeps every ID"]
+gap = "Admit new capture and network sources without a restart and verify lifecycle edits during a sustained show. Current grants cover only the sources named at launch."
 capability = "Input lifecycle"
 acceptance = "Add, duplicate, reorder, categorize, color-label, rename, pause, close, offline, replace source, and batch import"
 [features.contract]
@@ -472,9 +472,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.automation#trigger engine filters delays cooldown and conditions"]
-gap = "Wire each event family to the authoritative frame clock and test delayed action cancellation."
+status = "adapter"
+evidence = ["freemix.control#input trigger: program and overlay events match in event order and then rule order", "freemix.control#input trigger: a clip reports its marks and its end once, and a seek or stop reports nothing", "freemix.control#input trigger: countdowns cross their marks while they run and not when they are set", "freemix.control#input trigger: the replay deck completes at its end and not when it is stopped", "freemix.control#input trigger: closing, replacing or leaving cancels a delayed action", "freemix.control#trigger edit: a saved rule does nothing until an operator arms it, and then runs as any other", "freemixd#trigger launch: parsed rules run on the daemon tick under the current authority", "freemix-studio#trigger board: arming asks twice, names what was read, and needs an operator and a saved rule"]
+gap = "Transition, overlay, completion, playback, countdown and replay events work. Call Connected and Disconnected, active speaker, while-in-output and self events do not exist, although the guest lobby now has the connection state they need."
 capability = "Per-input triggers"
 acceptance = "Ordered delayed actions on Transition In/Out, Overlay In/Out, Completion, Countdown Completed/Time/Remaining, Playback Time/Remaining, Call Connected/Disconnected, Zoom active-speaker/while-in-output/self, and Replay Events Completed"
 [features.contract]
@@ -508,9 +508,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.guest#guest join validates display names and grants", "freemix.network#webrtc sdp offer answer canonical roundtrip"]
-gap = "Guest admission and SDP only, missing meeting gateway integration"
+status = "adapter"
+evidence = ["freemixd#guest media: voices reach the mix and every guest hears it without their own", "freemixd#guest media: a camera reaches its input and leaves with the permission", "freemixd#guest routing: a picture stays only with permission, and closing takes everything away", "freemix.guest#guest lobby: admission needs a ready connected guest and stops at eight", "freemix.guest#guest lobby: private and group messages reach only their readers and can be withdrawn", "freemixd#rtmp publisher: one connection feeds pictures, sound and the recorder until its input is replaced", "freemixd#srt live: secrets reach the child only through its input, and media follows"]
+gap = "Browser guests, RTMP publishers and SRT sources join without a vendor SDK. Screen sharing, active-speaker detection with its triggers, and the SIP gateway are missing."
 capability = "Open meeting guests"
 acceptance = "A browser guest, RTMP/SRT pull, and SIP gateway join without a vendor SDK and expose camera/share/audio, participant selection, chat, and active-speaker triggers"
 [features.contract]
@@ -526,9 +526,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.plugins#discovery scan reads plugin.ini under root and reports skipped bundles"]
-gap = "Plugin discovery only, no safe archived asset converter"
+status = "exercised"
+evidence = ["freemix.titles#archived import: a static layout becomes editable title parts that draw", "freemix.titles#archived import: active and outside content is listed, never used", "freemix.titles#archived import: SWF outlines are read and active parts blocked", "freemix.titles#archived import: FLV outlines are read and cut files are noted", "freemix.titles#archived import: hostile or broken markup is refused", "freemix-cli#archived import: cli stores a drawable title once per key", "freemix-cli#archived import: cli reports media and refuses it without a change"]
+gap = "Static XAML becomes an editable title through the CLI. SWF and FLV files get a safe report only; their shapes and video are not converted."
 capability = "Archived-format inputs"
 acceptance = "Windows-only plugin may import documented Flash/SWF/FLV and WPF/XAML-era assets; unsupported active content receives a safe conversion report"
 [features.contract]
@@ -581,8 +581,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.engine#stinger configure, preload, fire refusal when unconfigured", "freemix.live_video#stinger media is composited from frame zero over the correct side of the cut", "freemix.live_audio#routes: Stinger audio policy and cut point choose the followed sources"]
-gap = "Exercise alpha media preload, re-cue and missing-media fallback at runtime."
+evidence = ["freemixd#native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only at EOF and retire on edit", "freemixd#daemon Stingers: generated readiness, disabled fallback, frame zero and restart use authoritative slot intent", "freemixd#native Stinger: missing ordinary and routed movies start offline, symlinks still prevent startup", "freemix.live_video#stinger media is composited from frame zero over the correct side of the cut", "freemix.live_audio#routes: Stinger audio policy and cut point choose the followed sources", "freemix.engine#stinger ownership: new marks disarm every slot on the movie's chain and no other, on both mixes"]
+gap = "Arm numbered image sequences and measure eight loaded slots for memory, start latency and audio at the production canvas size."
 capability = "Stingers"
 acceptance = "At least eight configurable stingers with alpha, cut point, audio, preload, and missing-media fallback"
 [features.contract]
@@ -599,8 +599,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.engine#manual T-bar start, move, commit, cancel", "freemix.engine#logical output fade durations stay independent when held or reversed after Main settles", "freemix.live_audio#routes: Fade to Black ramps Program, FollowVideo and legacy feeds after routing", "freemix.live_video#output: independent fade keeps moving after Main reaches black"]
-gap = "Verify physical control response and excluded feeds during interrupted fades."
+evidence = ["freemix.engine#manual T-bar start, move, commit, cancel", "freemix.engine#logical output fade durations stay independent when held or reversed after Main settles", "freemix.studio_admin#continuous bar: random gestures converge on the last position and commit only when asked", "freemix.live_audio#routes: Fade to Black ramps Program, FollowVideo and legacy feeds after routing", "freemix.live_video#output: fade to black follows the mix, spares excluded outputs and settled feeds"]
+gap = "Verify a physical T-bar and excluded feeds on output hardware during interrupted fades."
 capability = "Fade to black and T-bar"
 acceptance = "FTB affects configured outputs; T-bar provides reversible manual transition progress"
 [features.contract]
@@ -634,9 +634,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.engine#scene layer add, update, remove, flatten and activation"]
-gap = "Implement an interactive scene canvas with numeric controls, handles, guides and snapping."
+status = "exercised"
+evidence = ["freemix-studio#studio designer: a drag becomes one gesture of guarded edits", "freemix-studio#studio designer: crop and mask steps are each valid on their own", "freemix-studio#studio designer: layers are added, copied, restacked and removed", "freemix.desktop#scene canvas: moves snap to canvas, layers, guides and grid", "freemix.desktop#scene canvas: a turned layer resizes along its own axes", "freemix.engine#layer designer: every property edit announces the layout and undoes and redoes exactly", "freemix.control#layer wire: every edit reaches the engine and comes back exactly, with undo and redo", "freemix.studio_admin#designer sync: any order of edits, delays and losses ends at the daemon's state"]
+gap = "The designer is mounted in Studio over the control session. Verify gestures by hand in the macOS window against a running daemon."
 capability = "Layer designer"
 acceptance = "Direct manipulation plus numeric pan, zoom, crop, rotation, anchor, opacity, z-order, masks, and safe-area snapping"
 [features.contract]
@@ -671,8 +671,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.compositor#chroma and luma keying zero alpha and spill suppression", "freemix.live_video#refined keys choke, key/fill reads its key input and refuses without a frame", "freemix.live_video#light wrap lends the composed background to edges and keeps later layers above"]
-gap = "Complete automatic key setup and persist garbage mattes."
+evidence = ["freemix.compositor#chroma and luma keying zero alpha and spill suppression", "freemix.live_video#refined keys choke, key/fill reads its key input and refuses without a frame", "freemix.live_video#light wrap lends the composed background to edges and keeps later layers above", "freemix.live_video#layer matte: every raster draws the same cut, inverted cut and scaled feather", "freemix.live_video#layer matte: an accepted auto key removes the backing and keeps the subject", "freemix.control#matte controls: wire edits reach the engine and come back with undo and redo"]
+gap = "Offer the green or blue key estimate and polygon matte editing to operators, then judge both on camera footage."
 capability = "Keying"
 acceptance = "Chroma/blue/green auto key, manual chroma controls, luma key, alpha, premultiplication, and key/fill input"
 [features.contract]
@@ -688,9 +688,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.video#metadata maps matrix and range", "freemix.color#grade reference: stages behave as documented"]
-gap = "Metadata and grade math only, full float pipeline conformance outstanding"
+status = "adapter"
+evidence = ["freemix.video#float pipeline: every 8-bit code of every range writes back unchanged", "freemix.video#float pipeline: 4:4:4 bars keep every code and never blend neighbouring chroma", "freemix.color#float pipeline: decoding reaches published light levels", "freemix.live_video#float pipeline: opaque show pictures pass unchanged through scenes, buses and hidden overlays", "freemix.live_video#float pipeline: the same bars in any stored format make one picture", "freemix.live_video#float pipeline: nested scenes round once, so a faint layer survives being dimmed and lifted", "freemix.live_video#linear live: renderers, output routes and monitor taps share an opt-in blend", "freemixd#render outputs: the launch selects linear video and exactly one complete key and fill grant"]
+gap = "The float renderer is opt-in and runs on the CPU. MultiViews fall back to 8 bits, titles, holds, bus feeds and Stinger clips enter at 8 bits, and live readers and encoders still exchange RGBA8 with FFmpeg."
 capability = "4:4:4 32-bit-class processing parity; canonical float FreeMix pipeline"
 acceptance = "Test patterns demonstrate no unintended range, transfer, alpha, or chroma conversion; floating-point working semantics are a FreeMix quality decision, not attributed to vMix"
 [features.contract]
@@ -707,8 +707,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.color#scopes: histogram bin conservation and statistics", "freemix.render#scope feed emits one report per cadence bucket and typed skips otherwise"]
-gap = "Integrate live scopes, sampler and split comparison into the operator window."
+evidence = ["freemix.color#scopes: histogram bin conservation and statistics", "freemix.desktop#monitor guides: scopes put levels, channels and hues where an operator expects them", "freemix.desktop#monitor guides: the sampler reads the exact decoded pixel", "freemix.desktop#monitor compare: the split shows the reference left and leaves the live side untouched"]
+gap = "Inspect individual inputs as well as Program and Preview, and compare readings with calibrated test signals. Current analysis uses monitor pictures rather than the full raster."
 capability = "Color monitoring"
 acceptance = "RGB/Y waveform, RGB parade, vectorscope, split view, pixel sampler, and input/program selection"
 [features.contract]
@@ -725,8 +725,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.control#multiview: edit two slots under role checks, replay, undo and restore the saved grid", "freemix.live_video#multiview: chosen meters follow measured levels by input, then labels and clock draw", "freemixd#multiview: the authority resolves clicks against committed cells and withdraws cached pictures on edits", "freemix.studio_admin#wall: one picture is outstanding, parts are strict and failures back off"]
-gap = "Support non-ASCII wall labels, visual meter selection and touch-device verification."
+evidence = ["freemix.control#multiview: edit two slots under role checks, replay, undo and restore the saved grid", "freemix.live_video#multiview: chosen meters follow measured levels by input, then labels and clock draw", "freemix.live_video#wall label: project faces spell names the bitmap face cannot", "freemixd#multiview: the authority resolves clicks against committed cells and withdraws cached pictures on edits", "freemix.studio_admin#wall: one picture is outstanding, parts are strict and failures back off"]
+gap = "Add visual meter selection and verify two walls on physical displays and touch devices."
 capability = "Two independent multiviews"
 acceptance = "Each selects Mix, layout/order, Program/Preview/inputs, labels, tally, clocks, chosen audio meters, inputs-only or single-input confidence mode, and click/touch-to-Preview"
 [features.contract]
@@ -743,8 +743,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.control#logical output control projects named outputs, guarded edits, durable undo and restart", "freemix.live_video#output: grids keep cells clean, nest whole outputs, pad and grade once", "freemix.live_audio#routes: Master, Bus and FollowVideo maps carry distinct measured signals", "freemix-cli#local display and logical routes keep project slots, locks, journal revisions and unrelated edits"]
-gap = "Finish independent secondary overlay banks and verify nested output timing across routes."
+evidence = ["freemix.control#logical output control projects named outputs, guarded edits, durable undo and restart", "freemix.live_video#output: grids keep cells clean, nest whole outputs, pad and grade once", "freemix.live_video#output: secondary keys respect channel order, fades, routed inclusion, clean cells and nested tally", "freemix.live_audio#routes: Master, Bus and FollowVideo maps carry distinct measured signals", "freemix-cli#local display and logical routes keep project slots, locks, journal revisions and unrelated edits"]
+gap = "Verify four concurrent routes and nested output timing on real destinations."
 capability = "Four independent logical outputs and clean feeds"
 acceptance = "Outputs 1–4 independently select Program/Preview/input/Mix/MultiView and include chosen overlays/audio maps"
 [features.contract]
@@ -760,9 +760,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.clock#clock: countdown timer stops at target and records exact expiry", "freemix.titles#clock elements render their current formatted text"]
-gap = "Connect each production timer and timezone to the authority, API and Studio."
+status = "adapter"
+evidence = ["freemix.engine#production clock: fractional rates count exactly, also over skipped frames and pauses", "freemix.engine#production clock: a countdown rounds up, expires once and then needs a reset", "freemix.engine#production clock: time of day follows its offset around midnight", "freemix.engine#clock source: a movie's trim, speed and seek set the time left", "freemix.control#clock source: running recorders and connected streams show their time", "freemix.control#production clock: every kind goes to the engine and reads back", "freemix.control#clock authority: only edits are undoable and the project reopens at the preset", "freemix-studio#clock studio: a timer command names the clock, its definition and the revision, one at a time"]
+gap = "Time zones are fixed offsets, so daylight saving changes need an operator, although a tested zone reader exists in freemix.clock. Replay and ISO recording have no timers of their own."
 capability = "Production clocks"
 acceptance = "Time-of-day, count up/down, remaining media time, stream/record/replay timers, timezone, and API exposure"
 [features.contract]
@@ -778,9 +778,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.compositor#safe area presets, routing, outlines and center cross"]
-gap = "Add switchable guides to operator pictures and prove they stay out of unselected feeds."
+status = "exercised"
+evidence = ["freemix.compositor#safe area presets, routing, outlines and center cross", "freemix.desktop#monitor guides: marks shade only outside the crop and stay on the picture", "freemix.desktop#monitor guides: no view change can reach the switcher and no command is a view change"]
+gap = "Bring guides to the multiview and browser monitors, and add explicit routing for feeds that should carry them."
 capability = "Safe areas and aspect guides"
 acceptance = "SMPTE/action/title and custom guides appear only in operator views unless routed explicitly"
 [features.contract]
@@ -796,9 +796,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.compositor#arbitrary rotation and whole turns", "freemix.video#crop extraction validation and clamping"]
-gap = "Run the portrait crop, guide and rotation workflow on a 1080 by 1920 production canvas."
+status = "exercised"
+evidence = ["freemix.live_video#monitor size: the PNG has the canvas shape and a square layer stays square", "freemix.desktop#monitor guides: portrait and wide crops are centered in the real picture", "freemix.engine#layer designer: bounds follow the project canvas instead of a fixed HD frame", "freemix.compositor#arbitrary rotation and whole turns"]
+gap = "Run crop, rotation, recording and output together on a 1080 by 1920 production canvas and add responsive scenes."
 capability = "Vertical and arbitrary canvas production"
 acceptance = "Parity test covers the vMix-style 1080x1920 vertical crop/safe-area/rotation workflow; independent arbitrary canvases and responsive scenes are FreeMix extensions"
 [features.contract]
@@ -815,8 +815,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.video#freeze controller latches, drops and resumes with monotonic pts"]
-gap = "Verify user-triggered lossless snapshots and A/V resumption through a remote session."
+evidence = ["freemix.video#freeze controller latches, drops and resumes with monotonic pts", "freemix.video#freeze controller live pts never regress or bunch", "freemix.live_video#virtual alias: pause and freeze hold either side while the other keeps moving", "freemixd#timed images: pause follows running aliases, and a frozen row keeps its picture", "freemix.render#still export PNG metadata, naming, checksum and JSON roundtrip"]
+gap = "Add freeze and lossless snapshot commands to the control session and verify A/V resumption. Clients can currently see frozen inputs but cannot change them."
 capability = "Snapshot and freeze/live-pause"
 acceptance = "Capture lossless still, freeze at frame boundary, resume without timestamp regression"
 [features.contract]
@@ -887,8 +887,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.titles#text renders real glyph pixels inside its bounds and stays clipped", "freemix.titles#image slot draws supplied pixels with each fit and stays clipped"]
-gap = "Extend shaping, CFF outlines, kerning and fallback for multilingual titles."
+evidence = ["freemix.titles#text renders real glyph pixels inside its bounds and stays clipped", "freemix.titles#title layout: pair kerning from kern and GPOS tables moves real ink", "freemix.titles#title layout: glyphs missing from the styled face come from another on one baseline", "freemix.titles#cff outline: an OpenType square draws like its TrueType twin", "freemix.engine#title desk: every field edit updates the saved title in the same revision and reopens exactly", "freemix.live_video#title preview: a draft is drawn and letterboxed while the show and its caches stay as they were"]
+gap = "Mount the title desk and draft previews over the control session. Extend font support to CFF2 outlines and scripts that need GSUB substitution."
 capability = "Text/image/shape title templates"
 acceptance = "Editable fields, alpha, fonts, alignment, outline/shadow, auto-fit, per-field visibility, and reusable templates"
 [features.contract]
@@ -905,8 +905,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "adapter"
-evidence = ["freemix.live_video#title intro, hold and outro sample phase-local time and reuse unchanged raster", "freemix.titles#editor adds, updates, moves, resizes, reorders, duplicates, and removes elements"]
-gap = "Add a visual editor, group and mask authoring, and measure hardware-accelerated playback."
+evidence = ["freemix.titles#title author: groups fade and hide their elements when compiled", "freemix.titles#title animation evaluates in, hold, and reversed out with stagger", "freemix.titles#ticker scrolls into the viewport and is clipped to its element", "freemix.engine#authoring title: an edit on the air keeps the playhead, and undo and redo keep what was typed", "freemix.live_video#title intro, hold and outro sample phase-local time and reuse unchanged raster", "freemixd#designed title mount: a title created and edited on the air gets its pictures and gives them back", "freemix-studio#template board: the canvas selects, drags and resizes with one command", "freemix-studio#template board: a group moves as one and takes a new selection as its members"]
+gap = "Studio designs animated titles with groups. Title masks do not exist, and titles are rasterized on the CPU, so GPU-rendered playback is missing and unmeasured."
 capability = "Animated title designer"
 acceptance = "Keyframes, easing, groups, masks, tickers, transitions, clocks, and GPU-rendered playback"
 [features.contract]
@@ -941,8 +941,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.data#csv parser handles quotes, embedded newlines, crlf, tsv, bom and errors", "freemix.data#xml parser decodes entities, cdata, comments and rejects malformed input"]
-gap = "Mount polling, push and authenticated provider adapters with explicit source grants."
+evidence = ["freemix.data#csv parser handles quotes, embedded newlines, crlf, tsv, bom and errors", "freemix.data#xml parser decodes entities, cdata, comments and rejects malformed input", "freemix.data#data provider: pushes need the token, a new sequence and a valid payload", "freemixd#data feeds: a file reaches the bound title as one guarded engine command", "freemixd#data feeds: pushes are signed, fresh, single use and bounded", "freemixd#data feeds: the manifest refuses credentials, foreign secrets, images and typos"]
+gap = "Start granted feeds with the daemon, then exercise real HTTPS and push peers. Spreadsheet, chat and database adapters remain."
 capability = "Data sources"
 acceptance = "CSV, JSON, XML/XPath, RSS, text/file, HTTP/HTML tables, spreadsheet/Google Sheets-class adapters, Zoom chat, database adapter, polling/push, row selection, and transforms"
 [features.contract]
@@ -959,8 +959,8 @@ substitution_policy = "exact-authorized-integration-required"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.data#title mapper validates bindings and maps rows with fallbacks and updates"]
-gap = "Preview and publish mappings against a live source with change diagnostics."
+evidence = ["freemix.data#title mapper validates bindings and maps rows with fallbacks and updates", "freemix.data#data provider: a bad field withholds the row and is diagnosed without its value", "freemix.data#data provider: batches are ordered, atomic and guarded by title revision", "freemixd#data feeds: a typed fallback fills the title when its row is missing"]
+gap = "Start feeds with the daemon, show mapping previews and diagnostics to operators, and add image updates to launch files."
 capability = "Data-to-title mapping"
 acceptance = "Bind text, image URI, visibility, color, number/date format, and list row with preview/test state"
 [features.contract]
@@ -976,9 +976,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.webui#title editor drafts, preview arming, and basic gating"]
-gap = "Expose revision-guarded field editing and take controls through the served browser app."
+status = "adapter"
+evidence = ["freemix.gateway#browser title: pages list titles and show only exposed fields in both languages", "freemix.gateway#browser title: an edit sends only changed fields and a conflict keeps the draft", "freemix.gateway#browser title: invalid values, hidden fields and other projects send nothing", "freemix.gateway#browser title: take, live update and off air follow role and show state", "freemix.gateway#browser title: sessions, origins and unsafe authorities are refused", "freemix.control#title desk: edits of other fields apply, and only a stale edit of the same field conflicts", "freemix.control#title desk: to a browser a hidden field does not exist"]
+gap = "Served pages edit exposed fields, take, update and take off air with conflict checks. The browser has no picture of an unsaved draft; that preview reaches native control sessions only."
 capability = "Browser title/editor control"
 acceptance = "Authorized client can edit exposed fields, preview changes, take/update/off-air, and use optimistic concurrency"
 [features.contract]
@@ -1012,9 +1012,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.video#still decode png via image package and raw video conversion"]
-gap = "Still decode only, editable PSD layer import outstanding"
+status = "adapter"
+evidence = ["freemix.titles#psd import: raw and packed layers keep order, place, name, opacity and visibility", "freemix.titles#psd import: groups, masks and clipping are baked and reported", "freemix.titles#psd import: text stays a picture unless editable text is asked for", "freemix.titles#psd import: solid fills become shapes and everything lost is listed", "freemix.titles#psd import: every cut is refused and no changed byte traps", "freemix-cli#psd cli: a real title lands in the bundle and draws after reopening", "freemix-cli#psd cli: the added input is one undoable edit", "freemix-cli#artwork cli: both importers add titles to the same show"]
+gap = "Import runs from the CLI on a closed project. Test files are synthetic, so verify documents saved by Photoshop, and add import from Studio. SVG files are drawn as one picture rather than editable layers."
 capability = "Import pipeline"
 acceptance = "Layered PSD and documented graphic formats map to editable layers where legal/technically possible"
 [features.contract]
@@ -1030,9 +1030,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.video#alpha extraction and metadata luma extraction"]
-gap = "Alpha extraction only, no paired key and fill outputs"
+status = "exercised"
+evidence = ["freemix.live_video#key fill: live alpha becomes the key, and straight or premultiplied fill keeps every colour", "freemix.live_video#key fill: both pictures carry one generation, frame, format and show timestamp", "freemix.live_sink#key fill: both encoders get the same ticks and samples, with sound on the fill alone", "freemix.live_sink#key fill: one slow encoder drops whole pairs and the two stay level", "freemixd#key fill: a live transparent input reaches both encoders as one pair, and loss sends an empty key", "freemixd#key fill: one lost connection reopens both, and a file output fails for good", "freemixd#device bridge: key and fill travel as one frame and need matching planes"]
+gap = "Tests use scripted encoders and a simulated connector. Physical hardware evidence of frame-locked key and fill at a downstream keyer is outstanding."
 capability = "Key/fill graphics output"
 acceptance = "Synchronized key and fill through supported hardware/network outputs"
 [features.contract]
@@ -1048,9 +1048,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.social#moderation transitions follow only the pending to terminal graph", "freemix.social#desk typed title mapping truncates and syncs a title scene"]
-gap = "Connect public platform APIs, rate limits, media grants and the browser moderation queue."
+status = "adapter"
+evidence = ["freemix.social#social live: YouTube chat keeps its page, pause, deletions and end", "freemix.social#social live: Twitch chat joins, answers pings and takes deletions", "freemix.social#social live: Bluesky replies use the server's time and skip missing posts", "freemix.social#social live: Facebook comments without an author stay apart, and its codes are read", "freemix.social#social live: IRC waits for its welcome, reads actions and invents separate ids", "freemixd#social live: only an approved and featured message reaches the title, through one commit each", "freemixd#social live: the page and the API check who asks before they show or change anything", "freemix.social#desk rotation ticks respect dwell and manual on-air pinning"]
+gap = "Five readers and the browser queue are mounted, tested with recorded replies. Profile pictures and message photos are not fetched or mapped to titles, and real accounts on each platform are unverified."
 capability = "Social moderation companion"
 acceptance = "Twitch, YouTube Live chat, Bluesky, IRC, and public Facebook page comments aggregate into a browser approval queue with title mapping, profile media/photos, rotation, and auto-update through each platform's public API"
 [features.contract]
@@ -1066,9 +1066,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.animation#animation: edit operations are atomic and complete", "freemix.live_video#scene keys sample the 30/1 timebase exactly at 29.97, 60 and 25 fps", "freemix.live_video#scale about the anchor, size, opacity and crop tracks reach the pixels"]
-gap = "Add a visual curve editor, retiming, presets and persisted activation clocks. Saved scene tracks currently interpolate linearly from show frame zero."
+status = "adapter"
+evidence = ["freemix.animation#keyframe editor: moving and retiming keep order, proportion and every key", "freemix.animation#keyframe editor: presets fit the layer and leave other keys alone", "freemix.animation#keyframe editor: title curves move as the title renderer does", "freemix-studio#keyframe editor: graph drags values and curve handles", "freemix-studio#keyframe editor: box selection and bar ends retime in proportion", "freemix-studio#keyframe session: it connects for the page, reads the first animation and saves changed tracks once", "freemix.control#animation authority: scene and title saves commit once, announce only their owner and survive recovery", "freemix.live_video#scale about the anchor, size, opacity and crop tracks reach the pixels"]
+gap = "The editor and saves work for scenes and titles. Color keyframes are missing from the editor and the saved tracks, operators cannot save their own In and Out presets, and scene tracks still start at show frame zero."
 capability = "Keyframe animation editor"
 acceptance = "Visual timeline for any title element or scene layer: keyframe position, scale, rotation, opacity, crop, and color; easing presets plus a curve editor; interpolated in-betweens; retiming a clip or whole animation scales its keyframes proportionally; scrubbed live preview; reusable In/Out animation presets"
 [features.contract]
@@ -1085,8 +1085,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.live_audio#pre and post sends, master fader, monitor and mute update without rebuilding", "freemix.live_audio#nested group gain and solo, aux output override ignores project bus mute", "freemix.engine#strip gain, balance, pan, mute, solo, AFV, delay, sends and DSP"]
-gap = "Expose all strip controls in Studio and verify a headphone device."
+evidence = ["freemix.live_audio#pre and post sends, master fader, monitor and mute update without rebuilding", "freemix.live_audio#nested group gain and solo, aux output override ignores project bus mute", "freemix.control#mixer desk: each control sets its own engine value and nothing else", "freemix.control#mixer state: an accepted change recovers from the journal and from a checkpoint", "freemix.protocol#mixer desk: a view reads pages while a fader moves"]
+gap = "Carry the mixer operations over the control session, add the Studio mixer page and verify a headphone device."
 capability = "Per-input mixer strip"
 acceptance = "Gain, fader, mute, follow-video, solo/PFL with a headphone monitor output, pan/balance, delay, meter, bus sends, labels, and groups"
 [features.contract]
@@ -1103,8 +1103,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.live_audio#project sends sum Program paths through full width IDs and live faders without touching aux", "freemix.live_audio#root path gains match a seeded acyclic reference", "freemix.live_audio#mix minus precedes delayed aux return and master plugin", "freemix.live_audio#routes: aux assignment overrides Master only, and mix minus reaches a followed mix"]
-gap = "Complete destination controls and verify device feeds, named buses and independent returns with real output hardware."
+evidence = ["freemix.live_audio#project sends sum Program paths through full width IDs and live faders without touching aux", "freemix.live_audio#root path gains match a seeded acyclic reference", "freemix.live_audio#mix minus precedes delayed aux return and master plugin", "freemix.live_audio#routes: aux assignment overrides Master only, and mix minus reaches a followed mix", "freemix.live_audio#aux desk: a live fader and mute reach only their own bus and its output", "freemix.control#aux desk: names, faders and mutes survive a save, and the rest of the bus is kept"]
+gap = "Carry the bus controls over the control session, complete destination controls and verify device feeds and independent returns with real output hardware."
 capability = "Master plus seven auxiliary buses"
 acceptance = "Independent mixes, mute/fader/processing, named routing, device/network/record destinations, and mix-minus"
 [features.contract]
@@ -1121,8 +1121,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.audio#bridge routes 16 embedded channels to strips and back with group enable and trims"]
-gap = "Carry the full embedded layout through capture, live mixing and muxing."
+evidence = ["freemix.audio#bridge routes 16 embedded channels to strips and back with group enable and trims", "freemix.live_audio#embedded live: one 16-channel block fans out to independently patched pre-fader strips", "freemix.live_audio#embedded live: matrix routes sum, invert and drop, and their order does not matter", "freemix.live_audio#embedded live: unpatched blocks keep stereo, spread mono, downmix stated layouts and else take the first pair", "freemix.live_audio#embedded live: mix-minus removes a guest's channels and keeps the other guests on that device"]
+gap = "Acquire more than two channels, persist channel patches and carry them through the daemon, encoders and recordings. Current acquisition and encoding are stereo."
 capability = "Multichannel audio"
 acceptance = "Preserve channel count/layout, map matrix, stereo pairs/mono, downmix, embedded/de-embedded audio"
 [features.contract]
@@ -1174,9 +1174,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "adapter"
-evidence = ["freemix.audio#dsp host chain one-block latency, plugins, deadline bypass and manual ramp", "freemix.plugin_api#reference processors resolve state, parameters, and sample kernels"]
-gap = "Connect isolated processors, crash quarantine and editor state to the live mixer."
+status = "exercised"
+evidence = ["freemix.plugins#discovery scan reads plugin.ini under root and reports skipped bundles", "freemix.plugins#plugin live: a line keeps its delay and fades around every missing block", "freemix.plugins#plugin live: crashes back off, then quarantine until released", "freemixd#plugin live: a chain runs in order, stays in step, survives crashes and takes edits", "freemixd#plugin live: a preflight never lets an edit silence the mixer", "freemix.control#plugin authority: an edit is published, undone after a reopening, redone and recovered", "freemix-studio#plugin studio: order stops at both ends and the selection follows the moved plugin", "freemix-studio#plugin studio: only operators restart, and only with a second press in time"]
+gap = "Plugins are approved by a launch file and process stereo. The editor shows generic parameters and not a plugin's own window. Test a third-party plugin and long runs under load."
 capability = "FreeMix plugins through the in-tree plugin SDK"
 acceptance = "Scan, validate, order, bypass, save state, compensate latency, expose editor, and quarantine crashes through the versioned FreeMix plugin ABI; no VST3 license or host is required"
 [features.contract]
@@ -1210,9 +1210,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.live_audio#PFL and follow video respond to switcher and strip edits", "freemix.guest#mix minus and talkback never leak program audio"]
-gap = "Activate authorized device, dim and talkback paths and test isolation with a connected guest."
+status = "adapter"
+evidence = ["freemix.live_audio#headphones: desk solos match the mixer's PFL and AFL through delay, DSP, group, fader and pan", "freemix.live_audio#headphones: random listening never changes a sample of Program, aux or outputs", "freemix.live_audio#headphones: fade in, dim and mute are smooth, exact and heard by nobody else", "freemixd#headphone output: another device is only ever sent silence, then the granted one plays", "freemixd#talkback desk: a producer talks to one guest and hears another, off air, until a reconnect", "freemix.live_audio#talkback live: mix-minus is exact through a compressor and talk changes no bus, output or listener", "freemix-studio#producer audio: an armed microphone is heard by nobody until the talk key is down"]
+gap = "Talkback reaches browser guests only; camera intercom routes are missing. Isolation with physical headphones, microphones and a connected guest is outstanding."
 capability = "Monitoring and talkback"
 acceptance = "PFL/solo bus, dim, selectable device, guest/camera talkback routes, and no accidental program injection"
 [features.contract]
@@ -1228,9 +1228,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.automation#feedback level 14-bit motor fader and acknowledge"]
-gap = "Connect coalesced hardware updates to the live ramps and measure audio continuity."
+status = "adapter"
+evidence = ["freemixd#control surface: a ride becomes one mixer revision a frame and the motor follows others", "freemixd#surface midi: a ride through the driver moves the mixer and its motor", "freemixd#surface feedback: an encoder makes one revision a frame and motor and ring follow it", "freemix.automation#control surface: many moves in a frame become one level for each fader", "freemix.automation#control surface: a motor never commands the show, and a refusal moves it back", "freemix.automation#control surface: a touch sensor decides whose move it is", "freemix.automation#feedback level 14-bit motor fader and acknowledge"]
+gap = "CoreMIDI is the only device driver, and Linux surfaces have none. Add a test that measures step-free sound during a ride. Physical motor fader evidence is outstanding."
 capability = "Fader/controller feedback"
 acceptance = "High-rate coalesced control and activator feedback without zipper noise"
 [features.contract]
@@ -1265,8 +1265,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "adapter"
-evidence = ["freemix.host#discovers ALSA playback devices from procfs fixture", "freemix.io#pipewire video and audio format negotiation filters offers"]
-gap = "macOS system audio requires a loopback device. Complete per-app capture and signed virtual device publishing."
+evidence = ["freemix.live_source#screenkit: sound is bounded, follows the picture's proof and is refused where it cannot be", "freemix.live_source#screen live: application sound mixes its own streams and stops with the window", "freemixd#screen routing: registered pictures and application audio end at the original grant", "freemixd#virtual device: four cameras run as four children, each with its own picture and negotiated sound", "freemixd#virtual device: a component without an audio device is refused, or runs without sound if allowed"]
+gap = "Application sound arrives only with a screen or window input, and virtual sound only beside a virtual camera. No signed virtual audio driver or component ships, and Linux has no PipeWire publisher. Physical evidence is outstanding."
 capability = "Application/system audio capture and virtual audio device"
 acceptance = "Capture supported targets; publish program/buses to third-party apps through signed OS drivers where required"
 [features.contract]
@@ -1300,9 +1300,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "adapter"
-evidence = ["freemix.switcher#streams and recorders arm and run independently of switcher takes", "freemixd#native: an occupied rotation path latches only its recorder and leaves existing data intact", "freemixd#native: output routes, stream grant isolation, backoff and secret-free status"]
-gap = "Allow independent encode sizes and codecs; exercise sustained concurrent storage pressure."
+status = "exercised"
+evidence = ["freemixd#recorder format: each slot reports its own format and names what it cannot do", "freemixd#recorder format: one recorder's failure is reported and leaves the other recording", "freemixd#recorder routing: each armed slot gets its own format without exposing a path", "freemix.live_sink#recorder format: two sinks take the same frames and start different encoders", "freemixd#record tracks mount: only the mapped recorder gets wide blocks, through a mixer rebuild and a new take", "freemixd#native: an occupied rotation path latches only its recorder and leaves existing data intact"]
+gap = "Measure two different real encodes under sustained storage pressure at the production canvas size. Physical storage evidence is outstanding."
 capability = "Two independent program recorders"
 acceptance = "Different source, overlays, audio map, codec, resolution, and destination can run concurrently"
 [features.contract]
@@ -1336,9 +1336,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.record#iso roster validates per-input enable flags and canonical manifest"]
-gap = "Realize independent ISO sinks with synchronized timecode, mapped audio and bounded storage."
+status = "adapter"
+evidence = ["freemix.live_sink#iso group: every lane gets each tick with its mapped sound, black or silence", "freemix.live_sink#iso group: overload and a dead encoder end only their own lanes", "freemixd#iso daemon: real frames and blocks reach their own lane, and a replaced input is dropped at once", "freemixd#iso daemon: plans need both grants, room for every encoder and names nothing else can reach", "freemixd#iso daemon: embedded channels and mono microphones map to the granted pair, and overload ends one lane", "freemixd#iso control: operators stop and start takes, and no retry reaches the next one", "freemix.record#iso roster validates per-input enable flags and canonical manifest"]
+gap = "Eight ISO lanes are mounted with operator control. Files carry no timecode: neither shared nor source timecode is written, although the manifest type can describe both. Concurrent recording with real encoders and disks is unproven."
 capability = "MultiCorder/ISO"
 acceptance = "Simultaneously record selected raw camera/input feeds with embedded/mapped audio and shared or source timecode"
 [features.contract]
@@ -1373,8 +1373,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "adapter"
-evidence = ["freemixd#native: output routes, stream grant isolation, backoff and secret-free status", "freemixd#storage: output samples are ordered, sanitized, validated and separate intent from realization", "freemix.studio_admin#roles limit outputs and refusals restore the daemon's state"]
-gap = "Run five real publishers, group start and stop, retries and a recorder concurrently."
+evidence = ["freemixd#native: output routes, stream grant isolation, backoff and secret-free status", "freemixd#native: an occupied rotation path latches only its recorder and leaves existing data intact", "freemixd#shared routes: one drawing serves connectors, OMT, a window and a ladder, and its loss reaches each", "freemix.switcher#streams and recorders arm and run independently of switcher takes", "freemix.api#vMix start stop toggles and network stream additions", "freemix.studio_admin#roles limit outputs and refusals restore the daemon's state"]
+gap = "Destinations start, stop and retry on their own, and vMix commands address all of them. There is no group command in the native protocol or Studio, and no test runs five publishers beside a recorder."
 capability = "Five simultaneous destinations and independent control"
 acceptance = "Start/stop/retry each destination independently or as a group without affecting recording"
 [features.contract]
@@ -1408,9 +1408,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.switcher#logical outputs validate structure, sources, duplicate ids, and cycles", "freemix.audio#bridge routes 16 embedded channels to strips and back with group enable and trims"]
-gap = "Logical routing only, certified physical output devices outstanding"
+status = "adapter"
+evidence = ["freemixd#device bridge: four outputs run in isolation with exact picture, sound and reference", "freemixd#device bridge: a frame the hardware never finishes, a refusal and a crash each restart with a delay", "freemixd#device ports: four outputs show their own sources with sound, key and an empty key after revocation", "freemixd#device ports: grants must match the project before anything opens", "freemixd#device routing: the same connector cannot be opened for both directions and details stay private", "freemix.io#device bridge: an output shows whole frames, holds its queue and drops picture with sound"]
+gap = "Routing, sound, reference state and key/fill run against simulated connectors. No vendor adapter program exists and physical, genlock and certification evidence is outstanding."
 capability = "Four physical external outputs through the FreeMix output SDK"
 acceptance = "Outputs 1–4 route independently to certified adapters implementing the FreeMix output SDK, with embedded audio, reference/genlock, and key/fill where supported"
 [features.contract]
@@ -1426,9 +1426,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.network#omt sender receiver source and sink state machines", "freemix.network#srt packet queue statistics and impairment"]
-gap = "Bind discoverable outputs to live media and test four simultaneous routes, alpha and audio-only sends."
+status = "adapter"
+evidence = ["freemix.network#omt peer: a hub routes four outputs apart and stops a revoked input", "freemixd#omt peer: outputs send only what receivers want and keep their own routes", "freemixd#omt peer: only consented outputs beyond this machine are announced", "freemixd#owned omt: peers on one route get the same pixels at the outputs' own time", "freemixd#network routing: only the approved SRT address and mode reach the destination", "freemixd#srt live: outputs use the approved mode in the existing encoder supervisor"]
+gap = "OMT outputs publish project outputs with alpha, opaque or audio-only modes. Inputs, guests and audio buses cannot be published as sources, pictures are uncompressed because VMX is missing, and SRT outputs are unproven against a real peer."
 capability = "OMT/SRT outputs"
 acceptance = "Four independently routed outputs with discovery, alpha where available, and audio mapping; OMT can also publish every Camera/Call and audio input plus audio-only buses"
 [features.contract]
@@ -1444,9 +1444,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.io#audio output service lists opens writes closes and refuses faults"]
-gap = "Audio sink only, virtual device drivers outstanding"
+status = "adapter"
+evidence = ["freemixd#virtual device: four cameras run as four children, each with its own picture and negotiated sound", "freemixd#virtual device: a crashed child is replaced alone, in a new session, after a delay", "freemixd#virtual device: a component that stops reading loses whole frames, then its child, never the show's time", "freemixd#virtual route: a camera-only show renders once per route and drains every granted component", "freemix.io#virtual device: every fractional frame carries its exact share of an unaligned mixer"]
+gap = "The daemon feeds four separate component processes. No component ships: the signed Windows and macOS drivers and a Linux V4L2 and PipeWire publisher are missing, and physical evidence is outstanding."
 capability = "Four virtual camera outputs and virtual audio"
 acceptance = "Four independently routed virtual video outputs plus audio-device publishing through signed Windows/macOS components and Linux PipeWire/V4L2-compatible paths"
 [features.contract]
@@ -1516,9 +1516,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.replay#multiview layouts validate grid and plan synchronized tiles", "freemix.replay#controller operator actions update target channel marks and decks", "freemix.live_replay#storage forecast measures active camera samples and excludes the disk reserve from remaining time"]
-gap = "Mount synchronized recorded-angle pictures and test dual-controller input and feedback."
+status = "adapter"
+evidence = ["freemix.live_replay#quad monitor: four recorded angles show one moment, a paused deck reads nothing again and a seek does", "freemix.live_replay#quad monitor: live angles wait for the slowest camera but not for one that stopped", "freemix.live_video#quad monitor: angles land in reading order, a missing one stays black and the selected one is framed", "freemixd#quad monitor: a native consumer gets each synchronized picture once, in the size it asked for", "freemixd#quad monitor: status reports the measured disk time left, and without a worker the paths do not exist", "freemix-studio#quad studio: angles are drafted in order and shown only when sent", "freemix.replay#controller bindings drive independent channels"]
+gap = "The synchronized quad view, health and capacity are mounted. The dual-controller model is not connected: control surfaces reach only faders, mutes and shortcuts, never decks, jog or shuttle. Physical controller evidence is outstanding."
 capability = "Replay multiview/quad view and controllers"
 acceptance = "Synchronized high-quality four-angle Quad View, Replay MultiView, live/recorded modes, shortcut/activator surface, dual-controller profiles, and disk capacity/health"
 [features.contract]
@@ -1534,9 +1534,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.playback#playlist player scheduled go and errors", "freemix.engine#tick auto-advances playlist and finishes at loop mode off"]
-gap = "Exercise scheduled playout, pause, restart and manual advance through the live API."
+status = "exercised"
+evidence = ["freemix.control#playlist clock: a journal failure holds Program, retries at the scheduled offset and recovers the intended fade", "freemix.control#playlist clock: relative schedules, paused navigation and remaining time survive checkpoints and restart", "freemix.control#playlist control: editors replace a complete stopped sheet, operators take it and viewers resume changes", "freemixd#native playlist: re-cue an ended movie twice, hold on pause and advance only on delivered end triggers", "freemix-studio#playlist window: edits preserve order and full-width IDs, reject stale drafts, and protect a running show"]
+gap = "Verify long schedules with production media across a daemon restart. Scheduled starts count show frames; time-of-day starts remain."
 capability = "Playlist automation"
 acceptance = "Scheduled/relative start, duration, transition, loop, pause, next, active-state persistence, and API control"
 [features.contract]
@@ -1552,9 +1552,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.network#omt video and audio frames roundtrip", "freemix.record#iso roster validates per-input enable flags and canonical manifest"]
-gap = "Separate packet and ISO contracts, no direct pass-through proof"
+status = "adapter"
+evidence = ["freemixd#direct ingest: a publisher's packets are stored in process until its input is replaced", "freemixd#direct ingest: a lost source continues in a numbered file and a replaced input records nothing", "freemixd#direct worker: only the latest owner crosses over, and every change of owner is seen", "freemixd#rtmp publisher: the worker stores each connection's packets in a file of its own", "freemix.record#direct ingest: packets become fragments with exact decode times, reorder and sync marks", "freemix.live_sink#direct ingest: fragments are committed under managed names in memory and nothing is overwritten"]
+gap = "RTMP and network H.264 and AAC packets are recorded to managed MP4 without re-encoding. OMT sources and the replay store have no such path, and HEVC is refused."
 capability = "Direct network-source recording"
 acceptance = "Record an OMT/compatible compressed source into replay or ISO storage without re-encode when formats are safe and supported"
 [features.contract]
@@ -1588,9 +1588,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.guest#preflight and eight session limit are enforced", "freemix.network#webrtc sdp offer answer canonical roundtrip"]
-gap = "Connect browser signaling, encrypted media, ICE, return paths and lobby policy to the daemon and test eight clients."
+status = "adapter"
+evidence = ["freemix.guest#guest lobby: an invitation is claimed once, expires and can be revoked", "freemix.guest#guest lobby: admission needs a ready connected guest and stops at eight", "freemix.guest#guest lobby: a reconnect keeps the slot, retires the old link and ends after the window", "freemixd#guest lobby: a guest joins, talks, gets a ticket and is removed through wire records", "freemixd#guest media: sound and pictures travel only with this guest's key and from our page", "freemixd#guest media: a return picture is drawn once for all and only for those who may see it", "freemix-studio#guest studio: admission needs a ready guest and sends the prepared switches once"]
+gap = "Guests join over TLS with sound and JPEG pictures posted by the page, up to 1280 pixels wide, and returns of 480 pixels at 8 pictures a second. WebRTC, ICE, adaptive bandwidth, the 1080p return and OMT exposure are missing; the SDP and signaling code is not connected."
 capability = "Up to eight encrypted browser guests"
 acceptance = "Host-a-call/connect-to-call, invite/password, direct/low-latency modes, camera/mic selection, dynamic bandwidth, return up to 1080p/4 Mbps, reconnect, lobby, remove, stats, and automatic OMT exposure"
 [features.contract]
@@ -1606,9 +1606,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.guest#mix minus and talkback never leak program audio", "freemix.audio#mix-minus destination excludes its strip and validates routing"]
-gap = "Connect real guest return streams and measure echo, latency and talkback isolation."
+status = "exercised"
+evidence = ["freemixd#talkback live: two guests hear each other, one hears the producer, and a reconnect starts clean", "freemixd#talkback desk: a producer talks to one guest and hears another, off air, until a reconnect", "freemix.live_audio#talkback live: every source is the bus it names, and what cannot be served is silent", "freemix.live_audio#talkback live: mix-minus is exact through a compressor and talk changes no bus, output or listener", "freemix.live_audio#talkback live: a Program feed brings no guest back to themselves", "freemix.guest#talkback live: a line follows the live grant and returns with its levels after a reconnect", "freemixd#guest media: voices reach the mix and every guest hears it without their own", "freemix.guest#guest lobby: the desk shows reported health and measured lag"]
+gap = "Tests use in-memory browsers. Measure round-trip latency, echo and isolation with physical phones and headsets."
 capability = "Guest audio/return/talkback"
 acceptance = "Full-duplex audio, automatic mix-minus, independently selectable Outputs 1–4 and Master/Headphones/A–G return audio, talkback, mute, gain, latency, and echo status"
 [features.contract]
@@ -1624,9 +1624,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.guest#manager permissions are action and resource scoped", "freemix.guest#chat is bounded private and redactable"]
-gap = "Connect the lobby, chat and device health views to authenticated guest sessions."
+status = "exercised"
+evidence = ["freemix.guest#guest lobby: private and group messages reach only their readers and can be withdrawn", "freemix.guest#guest lobby: chat is rate limited, paged and reports what it dropped", "freemix.guest#guest lobby: the desk shows reported health and measured lag", "freemixd#guest lobby: a guest joins, talks, gets a ticket and is removed through wire records", "freemixd#guest lobby: the control session's role and listener decide before the lobby is asked", "freemix-studio#guest studio: chat goes only to a chosen address and keeps text that was not sent", "freemix-studio#guest studio: only an administrator opens, invites and revokes"]
+gap = "Verify the lobby, chat and device health with real browsers and phones. Chat history ends with the daemon."
 capability = "Guest manager and chat"
 acceptance = "Producer lobby, display names, device health, private/group messages, and permissioned controls"
 [features.contract]
@@ -1642,9 +1642,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.automation#shortcut registry conflicts local precedence and resolve", "freemix.engine#shortcut set, fire, disabled refusal, remove and script action"]
-gap = "Wire customizable global and local shortcuts, conflict reports and import in Studio."
+status = "exercised"
+evidence = ["freemix.control#shortcut control: durable edits replicate, undo, replay and recover without publishing title text", "freemix.control#shortcut control: firing binds the caller's selection and never lends the editor's rights", "freemix-cli#shortcut control: the CLI saves, lists and rehearses shortcuts without printing title text", "freemix-studio#studio keymap: a press fires once with its revision, and only where its scope is shown", "freemix-studio#studio keymap: conflicts, reserved keys and bad values are named before saving", "freemix.preset#shortcuts: import plan refuses clashes, swaps, overflow, and orders safe edits"]
+gap = "Mount the keymap page and key events in Studio, then add mouse bindings, system-wide keys, templates and import or export."
 capability = "Keyboard and mouse shortcuts"
 acceptance = "Global/local scopes, chords, dynamic input/value targets, templates, conflict detection, and import/export"
 [features.contract]
@@ -1678,9 +1678,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.automation#feedback note led dedup attach resync and detach", "freemix.webui#tally board derives realized lights, manual transition sides, and locks"]
-gap = "Publish realized control feedback through authorized physical and network adapters."
+status = "adapter"
+evidence = ["freemixd#control surface: lamps show outputs that run, only at the granted port", "freemixd#surface feedback: closing puts the tally lamps out and leaves the motor alone", "freemixd#control surface: a ride becomes one mixer revision a frame and the motor follows others", "freemix.automation#control surface: lamps follow the realized show and OSC state is repeated", "freemix.session_io#vmix subscriptions: one connection keeps receiving its own topics until it unsubscribes", "freemix.api#vmix subscriptions: tally opens with the current state, merges changes and stops", "freemix.automation#feedback osc payload encoding and dedup"]
+gap = "MIDI lamps and motors, loopback OSC and vMix TCP subscriptions follow the realized show. There is no GPIO or network tally adapter, OSC feedback stays on 127.0.0.1, and physical light evidence is outstanding."
 capability = "Activators/tally feedback"
 acceptance = "Program/preview/overlay/record/stream/audio state drives lights, motor faders, OSC, network, and GPIO adapters"
 [features.contract]
@@ -1697,8 +1697,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.gateway#gateway: session, browser actions, monitors and API isolation", "freemix.gateway#gateway: editor, overlay, outputs and fade through control policy", "freemix.gateway#gateway: pairing link, device cookie, sign-out and revocation", "freemix.studio_admin#pair, redeem, list and revoke over the real control socket"]
-gap = "Complete the browser audio and replay controls, test phone layouts, and obtain independent TLS review before production LAN use."
+evidence = ["freemix.gateway#gateway: session, browser actions, monitors and API isolation", "freemix.gateway#gateway: editor, overlay, outputs and fade through control policy", "freemix.gateway#browser operator: replay actions check forms, CSRF and role before the worker", "freemix.gateway#browser operator: tally follows one camera on Program, in overlays and through sign-in", "freemix.gateway#gateway: pairing link, device cookie, sign-out and revocation", "freemix.studio_admin#pair, redeem, list and revoke over the real control socket"]
+gap = "Add title editing, shortcuts and audio controls to the browser, test phone layouts, and obtain independent TLS review before production LAN use. Audio levels are read-only."
 capability = "Web controller"
 acceptance = "Responsive shortcuts, switcher, tally, title editor, audio subset, replay subset, and role-based layouts"
 [features.contract]
@@ -1714,9 +1714,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "adapter"
-evidence = ["freemixd#daemon: restart separates anonymous HTTP commands and replays explicit retries", "freemix.session_io#bearer before handshake, role ceiling, command fan-out and resume over real loopback", "freemix.web_access#admin TCP pairs over HTTP and revocation ends the device's live session", "freemixd#web: the local CA, origin list and served identity agree; operator files never offer a root"]
-gap = "Finish WebSocket subscriptions and remaining command families. Verify identity renewal, revocation and interoperability under load."
+status = "exercised"
+evidence = ["freemixd#websocket gateway: one server serves pages and a control session alike over HTTP and TLS", "freemix.session_io#websocket session: records, commands, fragments, pings, fan-out, status and resume", "freemix.session_io#websocket session: upgrades check host, handshake, origin and credential before admission", "freemix.session_io#bearer before handshake, role ceiling, command fan-out and resume over real loopback", "freemixd#daemon: restart separates anonymous HTTP commands and replays explicit retries", "freemix.server#handshake rejects a non-current protocol without consulting the authority", "freemix.server#per-session command rate limit rejects retryably without admitting and refills over time", "freemix.web_access#admin TCP pairs over HTTP and revocation ends the device's live session"]
+gap = "WebSocket sessions are mounted on the daemon listener. Test independent WebSocket clients and many sessions under load."
 capability = "HTTP/WebSocket API"
 acceptance = "Version discovery, commands, snapshots, event subscriptions, idempotency, authentication, and rate limits"
 [features.contract]
@@ -1751,8 +1751,8 @@ substitution_policy = "exact-authorized-integration-required"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.automation#macro controller executes steps resolves targets and delays", "freemix.engine#run_script_actions applies host actions with budget and fault stop"]
-gap = "Expose execution logs, retries, cancellation and permission failures through the operator surface."
+evidence = ["freemix.automation#macro controller executes steps resolves targets and delays", "freemix.engine#run_script_actions applies host actions with budget and fault stop", "freemix.engine#cue sheet: a refused action undoes its whole step", "freemix.control#shortcut control: a script shortcut needs the rights of every verb in any branch, and rows follow script edits"]
+gap = "Execute script work in the daemon and record cue timers in the journal. Expose logs, retries and cancellation to operators."
 capability = "Macros and scripts"
 acceptance = "Typed command sequences, conditions, timers, retries, variables, cancellation, permissions, and execution log"
 [features.contract]
@@ -1768,9 +1768,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.script#machine runs variables, conditions, concatenation and records exact host actions", "freemix.engine#script wait suspensions become due on the exact frame"]
-gap = "Verify isolation and declared capabilities across the complete exposed command set."
+status = "adapter"
+evidence = ["freemix.script#machine runs variables, conditions, concatenation and records exact host actions", "freemix.script#instruction fuel halts infinite loops deterministically", "freemix.script#action, variable and string budgets stop runs with typed Budget errors", "freemix.script#fuzz arbitrary UTF-8 strings never trap: only typed failure or valid run", "freemix.control#script playout: parts are saved before they show, wait on the frame clock and end with a restart", "freemix.control#script resume: the caller needs every verb's rights, the ticket must match and a refusal changes nothing", "freemix.control#editor authority: running a script requires rights for verbs even in a branch that will not run"]
+gap = "Scripts run in a bounded interpreter whose only host service is the show's commands, with rights derived from their verbs. Scripts cannot declare a narrower capability list of their own, and there is no Wasm runtime."
 capability = "Sandboxed scripting"
 acceptance = "Wasm component or similarly isolated runtime; no ambient filesystem/network; declared capabilities"
 [features.contract]
@@ -1823,8 +1823,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "adapter"
-evidence = ["freemix.webui#tally board derives realized lights, manual transition sides, and locks", "freemix.gateway#gateway: session, browser actions, monitors and API isolation", "freemixd#daemon: monitors serve the committed bus even between clock ticks and the mixer meters real samples"]
-gap = "Check touch shortcuts, reconnect, full screen and end-to-end latency on physical phones."
+evidence = ["freemix.gateway#browser operator: tally follows one camera on Program, in overlays and through sign-in", "freemix.gateway#gateway: session, browser actions, monitors and API isolation", "freemixd#daemon: monitors serve the committed bus even between clock ticks and the mixer meters real samples", "freemix.webui#tally board derives realized lights, manual transition sides, and locks", "freemix.webui#tally reconnect backoff doubles to the cap and resets after ready", "freemix.webui#tally shortcuts, cut confirmation, full screen, and presentation offline safety"]
+gap = "The served tally page reloads every three seconds and has no full-screen mode or live push. The richer Wasm web client models reconnect, full screen and shortcuts, but no route serves it. Physical phone evidence is outstanding."
 capability = "Tally and web monitor"
 acceptance = "Phone tally, low-latency preview, labels, full-screen mode, reconnect, and role-limited shortcuts"
 [features.contract]
@@ -1858,9 +1858,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.data#date patterns and iso8601 parse and render with offsets and locales", "freemix.ui#appearance scale clamps, parses, steps presets and exposes theme tokens"]
-gap = "Some native hints and gateway pages are bilingual. Extract complete catalogs, test directionality and obtain language review."
+status = "adapter"
+evidence = ["freemix-studio#operator guidance: every action and field has one complete entry in both languages", "freemix-studio#operator guidance: an explanation switches language as a whole", "freemix-studio#studio pages: a language chosen in Help is saved once, over the last preferences", "freemix-studio#operator guidance: labels translate numbers and leave names alone", "freemix.gateway#browser title: pages list titles and show only exposed fields in both languages", "freemix.data#date patterns and iso8601 parse and render with offsets and locales"]
+gap = "Studio, the gateway and the guest page speak English and Spanish. Catalogs live in source code rather than extracted files, no page is laid out from right to left, the CLI is English only, and a language review is outstanding."
 capability = "Localized UI"
 acceptance = "Extracted catalogs, runtime language switch where practical, locale-safe numbers/dates, and RTL-readiness"
 [features.contract]
@@ -1876,9 +1876,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "model"
-evidence = ["freemix.engine#cue list GO fires actions, waits, advance, back, standby, stop and reset", "freemix.automation#cue go waits and auto follow land on exact frames"]
-gap = "Bind cue previews, permission checks and ordered GO execution to operator input buttons."
+status = "exercised"
+evidence = ["freemix.engine#cue sheet: a GO runs to its wait, then the due step finishes it", "freemix.engine#cue sheet: a refused action undoes its whole step", "freemix.engine#cue sheet: timers of an earlier run wait for an operator", "freemix.engine#cue sheet: shortcuts fire saved lists and pass on the console's selection", "freemix.control#cue desk: a GO needs the rights of its waits, follows and fired cues", "freemix.control#cue desk: GO and arm run in the engine on the right frame and selection"]
+gap = "Carry cue status and commands over the control session, save running timers and add previewable GO buttons. A project shortcut can already fire a saved cue."
 capability = "Per-input programmable GO"
 acceptance = "An input button runs a previewable ordered action list such as preview/take, play, overlay, data update, delay, and follow-up"
 [features.contract]
@@ -1894,9 +1894,9 @@ status = "planned"
 substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
-status = "blocked"
-evidence = ["freemix.ui#switching: gate order is connection, view, permission, then in-flight", "freemix.desktop#layout keeps hit targets inside the window at every size with a constant tile count", "freemix.studio_admin#wall: a grid edit is guarded by its base and revision, and roles refuse locally"]
-gap = "Complete a control-by-control inventory of translated hints, shortcut and disabled reasons, and verify keyboard and VoiceOver navigation."
+status = "adapter"
+evidence = ["freemix-studio#operator guidance: every action and field has one complete entry in both languages", "freemix-studio#operator guidance: every menu command is explained and shows its key", "freemix-studio#operator guidance: the session's refusal comes first and names the real cause", "freemix-studio#operator guidance: stepping reaches every control on screen, also those that are off", "freemix-studio#operator guidance: roles follow the permission table", "freemix-studio#native media pages: every guest control says why it is off, and no reason holds a name or code", "freemix-studio#native desk pages: every virtual set control says why it is off, in both languages", "freemix-studio#author guides: every action and field has one complete entry in both languages"]
+gap = "Browser controls have less guidance than Studio. Verify hover help, keyboard use and VoiceOver by hand on a Mac."
 capability = "Discoverable operator UI"
 acceptance = "Simple defaults with progressive disclosure for advanced controls; every control explains itself on hover (what it does, its shortcut, and why it is disabled) in every shipped language"
 [features.contract]
