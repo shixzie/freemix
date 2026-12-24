@@ -1417,3 +1417,62 @@ test "overlay queue never exceeds 64 under random enqueue pressure" (seed: u64, 
     assert full.accepted()
     assert clean(full.state)
 }
+
+/// One command on stream 1 for each letter.
+priv fn stream_after(letters: str) -> Option<StreamState> {
+    let state = SwitcherState.initial()
+    for i in 0..letters.len() {
+        let command: SwitcherCommand = match std.text.byte(letters, i) {
+            'a' => .AddStream { target: 1, name: "web" },
+            'm' => .RemoveStream { target: 1 },
+            'n' => .RenameStream { target: 1, name: "main" },
+            'r' => .SetStreamArmed { target: 1, armed: true },
+            'd' => .SetStreamArmed { target: 1, armed: false },
+            's' => .SetStreamRunning { target: 1, running: true },
+            'x' => .SetStreamRunning { target: 1, running: false },
+            _ => .Tick,
+        }
+        state = step(state, command).state
+    }
+    state.stream_state(1)
+}
+
+test "stream start: only a real start counts" {
+    let cases: Vec<(str, u64)> = [
+        // Added, armed, refused while disarmed, and stopped while idle.
+        ("a", 0), ("ar", 0), ("as", 0), ("arx", 0),
+        ("ars", 1), ("arss", 1), ("arsx", 1), ("arsxx", 1), ("arsn", 1), ("arst", 1), ("arsd", 1), ("arsds", 1),
+        ("arsxs", 2), ("arsdrs", 2), ("arsxsxs", 3),
+        // Undoing a removal adds a new, idle entry.
+        ("arsma", 0), ("arsmars", 1),
+    ]
+    for (letters, starts) in cases {
+        assert stream_after(letters) is .Some(s) && s.starts == starts
+    }
+    assert stream_after("arsxs") is .Some(s) && s.running && s.armed
+}
+
+test "stream start: a restart changes only its own stream's count" {
+    let state = SwitcherState.initial()
+    for target in 1..=2 {
+        state = step(state, .AddStream { target, name: "s" }).state
+        state = step(state, .SetStreamArmed { target, armed: true }).state
+        state = step(state, .SetStreamRunning { target, running: true }).state
+    }
+    let before = state.clone()
+    state = step(state, .SetStreamRunning { target: 2, running: false }).state
+    let restarted = step(state, .SetStreamRunning { target: 2, running: true })
+    // The events are the ones clients already get.
+    assert restarted.result == .Applied { events: [.StreamRunningChanged { target: 2, running: true }] }
+    assert restarted.state.streams[0] == before.streams[0] && restarted.state.streams[1].starts == 2
+    assert clean(restarted.state) && restarted.state != before
+}
+
+test "stream start: an entry that is loaded running has not been started" {
+    let loaded = StreamState { target: 1, name: "web", armed: true, running: true }
+    assert loaded.starts == 0
+    let state = SwitcherState.initial()
+    state.streams = [loaded]
+    let again = step(state, .SetStreamRunning { target: 1, running: true })
+    assert again.accepted() && again.state == state
+}

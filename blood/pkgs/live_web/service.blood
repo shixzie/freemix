@@ -300,19 +300,10 @@ priv fn route_hls(mut c: Conn, routes: Vec<Route>, token: WebSecret, r: Request,
         reply(mut c, 405, "", "Allow: GET, HEAD\r\n", now)
         return
     }
-    if std.text.starts_with(r.path, "/v1/hls/") {
-        let slash = std.text.find_from(r.path, "/", 8) ?? 0
-        if slash > 8 {
-            let target = r.path[8..slash].clone()
-            let (rung, leaf) = split_rung(r.path[slash + 1..r.path.len()].clone())
-            if media_type(leaf) is .Some(kind) {
-                if root_of(routes, target) is .Some(root) {
-                    c.target = target.clone()
-                    serve(mut c, root, rung, leaf, kind, r, now)
-                    return
-                }
-            }
-        }
+    if hls_file(r.path) is .Some(file) && root_of(routes, file.target) is .Some(root) {
+        c.target = file.target.clone()
+        serve(mut c, root, file.rung, file.leaf, file.kind, r, now)
+        return
     }
     reply(mut c, 404, "", "", now)
 }

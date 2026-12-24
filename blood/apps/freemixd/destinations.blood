@@ -31,6 +31,9 @@ pub struct DestinationStatus {
     pub storage_switches: u64 = 0
     /// Requested encoding, independent of the raw picture and of other slots.
     pub format: Option<RecorderFormatStatus> = .None
+    /// Extra audio tracks. `hide_record_tracks` removes them for callers
+    /// who may not see the sound desk.
+    pub tracks: Vec<RecordTrackReport> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -56,6 +59,10 @@ priv struct Destination {
     handle: Option<freemix.live_sink.SinkHandle> = .None
     finishing: Vec<(freemix.live_sink.SinkHandle, u64)> = []
     take: u64 = 0
+    /// Observed stream start edges, including a Stop and Start between frames.
+    starts: u64 = 0
+    /// A completed public HLS directory belongs to its original take.
+    hls_base: Option<str> = .None
     confirmed: bool = false
     completed_frames: u64 = 0
     completed_bytes: u64 = 0
@@ -66,6 +73,8 @@ priv struct Destination {
     sampled_ms: u64 = 0
     sampled_bytes: u64 = 0
     next_playlist_ms: u64 = 0
+    /// Present exactly when `spec.tracks` is. Opened once, at launch.
+    tracks: Option<RecordTrackDesk> = .None
 }
 
 priv fn destination_error(id: u64, reason: str) -> MediaError {
@@ -163,6 +172,7 @@ priv fn sink_spec(
 priv fn prepare_recorder(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig, id: u64, cwd: str, formats: RecorderFormats,
+    tracks: RecordTrackRequests,
 ) fails { MediaError } {
     let file = if id == 1 { config.record_program.clone() } else { config.record_program_2.clone() }
     let .Some(path) = file else { return }
@@ -178,7 +188,15 @@ priv fn prepare_recorder(
             fallback: recording_fallback(config, cwd), minimum_free: SPACE_FLOOR,
         })
     }
+    spec.tracks = record_sink_tracks(tracks.slot(id))
     apply_recorder_format(mut spec, id, formats, config.video_toolbox)?
+    let desk: Option<RecordTrackDesk> = .None
+    let reports: Vec<RecordTrackReport> = []
+    if spec.tracks.is_some() {
+        let opened = open_record_tracks(tracks, id, show)?
+        reports = record_track_reports(opened)
+        desk = .Some(move opened)
+    }
     let frames = if seconds is .Some(duration) {
         (duration.to_u64() * spec.fps_num + spec.fps_den - 1) / spec.fps_den
     } else { 0u64 }
@@ -187,8 +205,10 @@ priv fn prepare_recorder(
     show.switcher.recorders[id - 1].running = active
     show.recording_desired[id - 1] = active
     live.destinations.push(Destination {
-        status: DestinationStatus { kind: "recorder", id, output, desired: active, format: recorder_format_status(spec) },
-        spec, route, recorder: true, segment_frames: frames,
+        status: DestinationStatus {
+            kind: "recorder", id, output, desired: active, format: recorder_format_status(spec), tracks: move reports,
+        },
+        spec, route, recorder: true, segment_frames: frames, tracks: move desk,
     })
 }
 
@@ -215,11 +235,12 @@ priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_argumen
 priv fn prepare_destinations(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig, cwd: str, srt: SrtLaunch, formats: RecorderFormats,
+    tracks: RecordTrackRequests = RecordTrackRequests {},
 ) needs { freemix.live_sink.Sinks, std.sys.Fs, freemix.live_sink.Volume } fails { MediaError } {
     if show.recording_desired.len() != 2 || show.switcher.recorders.len() != 2 {
         fail MediaError { message: "expected two recorder slots" }
     }
-    for id in 1..=2 { prepare_recorder(mut live, mut show, p, config, id, cwd, formats)? }
+    for id in 1..=2 { prepare_recorder(mut live, mut show, p, config, id, cwd, formats, tracks)? }
     for id in config.stream_targets {
         if !(p.stream_targets.any { target => target.id == id }) {
             fail destination_error(id, "unknown stream grant")
@@ -243,9 +264,11 @@ priv fn prepare_destinations(
         let backup: Option<freemix.live_sink.SinkTarget> = if t.backup_endpoint is .Some(uri) {
             .Some(stream_target(t, uri)?)
         } else { .None }
+        let hls_base: Option<str> = if spec.target is .Hls { dir, .. } { .Some(std.path.trim_dir_in(.Posix, dir)) } else { .None }
+        let starts = if show.switcher.stream_state(t.id) is .Some(s) { s.starts } else { 0 }
         live.destinations.push(Destination {
             status: DestinationStatus { kind: "stream", id: t.id, output, desired: active },
-            spec, route, recorder: false, alternate: backup,
+            spec, route, recorder: false, alternate: backup, hls_base: move hls_base, starts,
             delay: t.reconnect_delay_ms.to_u64(), retries: if t.protocol == .Hls { 0 } else { t.reconnect_attempts.to_u64() },
         })
     }

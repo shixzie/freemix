@@ -116,7 +116,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
     let encoders = query(config.ffmpeg, ["-hide_banner", "-encoders"])?
     let muxers = query(config.ffmpeg, ["-hide_banner", "-muxers"])?
     let protocols = query(config.ffmpeg, ["-hide_banner", "-protocols"])?
-    // Only a resized output needs these, so a failure here refuses no other.
+    // Only a resized output or extra audio tracks need these, so a failure here refuses no other.
     let filters = if (try query(config.ffmpeg, ["-hide_banner", "-filters"])) is .Ok(run) && run.ok { run.text } else { "" }
     if !version.ok || !encoders.ok || !muxers.ok || !protocols.ok {
         fail SinkError.Missing { what: "a working ffmpeg" }
@@ -146,6 +146,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         x265: listed(encoders.text, "libx265")
         hevc_videotoolbox: listed(encoders.text, "hevc_videotoolbox")
         scaling: ["crop", "scale", "format", "pad", "setsar", "setparams"].to_vec().all { name => listed(filters, name) }
+        audio_tracks: track_tools(filters, encoders.text)
     }
 }
 
@@ -163,6 +164,7 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkEr
     require(caps.aac, "the aac encoder")?
     require(caps.has_encoder(spec.encoder), "the ${spec.encoder.name()} encoder")?
     if resized(spec) { require(caps.scaling, "the filters that resize a picture")? }
+    if spec.tracks is .Some(_) { require(caps.audio_tracks, "the filter and encoder for extra audio tracks")? }
     match spec.target {
         .File { .. } => require(caps.files, "file output")?,
         .Segments { .. } => require(caps.files && caps.segments, "segmented output")?,

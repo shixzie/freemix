@@ -1,0 +1,214 @@
+namespace freemix.live_audio
+
+priv fn rt_strip(id: u64, side: RecordSide) -> RecordPick { RecordPick { tap: .Strip { input: iid(id) }, side } }
+
+priv fn rt_bus(source: HeadphoneSource, side: RecordSide) -> RecordPick { RecordPick { tap: .Bus { source }, side } }
+
+priv fn rt_plan(name: str, picks: [RecordPick]) -> RecordTrackPlan {
+    let out: Vec<RecordPick> = []
+    for p in picks { out.push(p) }
+    RecordTrackPlan { name: name.clone(), picks: out }
+}
+
+priv fn rt_column(t: RecordTracks, column: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let width = t.channels()
+    for f in 0..t.block().len() / width { out.push(t.block()[f * width + column]) }
+    out
+}
+
+priv fn rt_side(xs: [f32], side: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for f in 0..xs.len() / 2 { out.push(xs[2 * f + side]) }
+    out
+}
+
+priv fn rt_grants(show: freemix.engine.ShowState, ids: [u64]) -> Vec<RecordStripGrant> {
+    let out: Vec<RecordStripGrant> = []
+    for id in ids { if grant_record_strip(show, iid(id)) is .Some(g) { out.push(g) } }
+    out
+}
+
+/// One tick as the daemon makes it. The recorder's own mix is Program.
+priv fn rt_tick(mut t: RecordTracks, mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock])
+    fails { RecordTrackError, RenderError } {
+    t.capture(a, show, sources)?
+    let _ = a.render(show, sources)?
+    t.finish(a, a.program())?
+}
+
+test "record tracks: the own mix comes first, then buses and strips in the named order" {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[2] = freemix.engine.EngineStripSend { enabled: true }
+    show.inputs[1].strip.master_send = false
+    show.inputs[1].strip.muted = true
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let t = RecordTracks.start([
+        rt_plan("Host", [rt_strip(1, .Left), rt_strip(1, .Right)]),
+        rt_plan("Guest", [rt_strip(2, .Mono)]),
+        rt_plan("Cut", [rt_bus(.Aux { bus: 3 }, .Left), rt_bus(.Master, .Right), rt_strip(1, .Mono)]),
+    ], rt_grants(show, [1, 2]), a, show)?
+    assert t.channels() == 8 && t.block().is_empty()
+    let sources = [
+        SourceBlock { input: iid(1), samples: [0.5, -0.25, 0.5, -0.25, 0.5, -0.25, 0.5, -0.25] },
+        SourceBlock { input: iid(2), samples: [0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25] },
+    ]
+    for _ in 0..2 { rt_tick(mut t, mut a, show, sources)? }
+    let own = a.program().to_vec()
+    assert t.block().len() == 4 * 8
+    assert rt_column(t, 0) == rt_side(own, 0) && rt_column(t, 1) == rt_side(own, 1)
+    for (column, want) in [(0u64, 0.5f32), (1, 0.0), (2, 0.5), (3, -0.25), (4, 0.5), (5, 0.5), (6, 0.0), (7, 0.125)] {
+        for x in rt_column(t, column) { assert near(x, want) }
+    }
+    assert t.status(1) == .Some(RecordTrackStatus { first: 4, channels: 1, lost: false, silent_ticks: 0 })
+    assert t.status(2) is .Some(s) && s.first == 5 && s.channels == 3
+    assert t.status(3) is .None
+}
+
+test "record tracks: a delayed strip stays sample-aligned with the buses through holds and missed ticks" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 3
+    // The mixer's own pre-fader copy of the same strip is the reference.
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let t = RecordTracks.start([rt_plan("Host", [rt_strip(1, .Left), rt_bus(.Aux { bus: 1 }, .Left)])], rt_grants(show, [1]), a, show)?
+    let heard = 0u64
+    for n in 0..9 {
+        let samples: Vec<f32> = []
+        for f in 0..4 { for _ in 0..2 { samples.push((n * 4 + f + 1).to_f32() / 64.0) } }
+        let sources = [SourceBlock { input: iid(1), samples }]
+        show.inputs[0].lifecycle.paused = n == 5
+        // A mixer that refuses its first try gets the same tick again.
+        if n == 2 { t.capture(a, show, sources)? }
+        t.capture(a, show, sources)?
+        let _ = a.render(show, sources)?
+        // Nobody recorded this tick, for example without a picture.
+        if n == 3 { continue }
+        t.finish(a, a.program())?
+        let (mine, bus) = (rt_column(t, 2), rt_column(t, 3))
+        assert all_near(mine, bus)
+        if n == 0 { assert all_near(mine, [0.0, 0.0, 0.0, 1.0 / 64.0]) }
+        if n == 5 { assert mine == zeros(4) } else { heard += 1 }
+    }
+    assert heard == 7
+}
+
+test "record tracks: fractional frame rates give whole blocks whose sound never skips a sample" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_2997
+    let a = LiveAudio.new(tone_project(), show)?
+    let t = RecordTracks.start([rt_plan("Tone", [rt_strip(show.inputs[0].id.value, .Left)])], rt_grants(show, [show.inputs[0].id.value]), a, show)?
+    let total: u64 = 0
+    let lengths: Vec<u64> = []
+    for _ in 0..30 {
+        rt_tick(mut t, mut a, show, [])?
+        let mine = rt_column(t, 2)
+        assert t.block().len() == mine.len() * 3 && mine.len() * 2 == a.program().len()
+        if !lengths.contains(mine.len()) { lengths.push(mine.len()) }
+        for x in mine {
+            let want = std.f64.sin(6.283185307179586 * (total % 48).to_f64() / 48.0).to_f32() * 0.125
+            assert near(x, want)
+            total += 1
+        }
+    }
+    // 30 frames at 30000/1001 are 1.001 s, in blocks of two lengths.
+    assert total == 48_048 && lengths.len() == 2
+}
+
+test "record tracks: a replaced strip or removed output goes silent and is never swapped" {
+    let show = left_show()
+    let p = routed([(.Program, .Master)])
+    let a = LiveAudio.new(p, show)?
+    let plans = [
+        rt_plan("Host", [rt_strip(1, .Left)]), rt_plan("Guest", [rt_strip(2, .Left)]),
+        rt_plan("Feed", [rt_bus(.Output { output: p.outputs[0].id }, .Left)]),
+    ]
+    let grants = rt_grants(show, [1, 2])
+    let t = RecordTracks.start(plans, grants, a, show)?
+    let sources = [constant(1, 0.5), constant(2, 0.25)]
+    rt_tick(mut t, mut a, show, sources)?
+    assert rt_column(t, 2) == [0.5f32; 4].to_vec() && all_near(rt_column(t, 4), rt_side(a.program(), 0))
+    show.inputs[0].generation += 1
+    // Until the mixer follows the show there is no tick to take.
+    assert (try t.capture(a, show, sources)) is .Err(.Render { error: .Topology })
+    a = a.rebuild(freemix.model.Project {}, show)?
+    for _ in 0..2 { rt_tick(mut t, mut a, show, sources)? }
+    assert rt_column(t, 2) == zeros(4) && rt_column(t, 3) == [0.25f32; 4].to_vec() && rt_column(t, 4) == zeros(4)
+    assert t.status(0) is .Some(s) && s.lost && s.silent_ticks == 2
+    assert t.status(1) is .Some(s) && !s.lost && s.silent_ticks == 0
+    assert t.status(2) is .Some(s) && s.lost
+    assert (try RecordTracks.start(plans, rt_grants(show, [1, 2]), a, show)) is .Err(.Unavailable { track: 2 })
+    // The old grant does not reach the new take, in this or a new recording.
+    let host = [rt_plan("Host", [rt_strip(1, .Left)])]
+    assert (try RecordTracks.start(host, grants, a, show)) is .Err(.NotGranted { track: 0 })
+    let next = RecordTracks.start(host, rt_grants(show, [1]), a, show)?
+    rt_tick(mut next, mut a, show, sources)?
+    assert rt_column(next, 2) == [0.5f32; 4].to_vec()
+}
+
+test "record tracks: a tick out of order or of another length leaves no block" {
+    let show = left_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let t = RecordTracks.start([rt_plan("Host", [rt_strip(1, .Left)])], rt_grants(show, [1]), a, show)?
+    assert (try t.finish(a, a.program())) is .Err(.Clock)
+    t.capture(a, show, [])?
+    assert (try t.finish(a, a.program())) is .Err(.Clock)
+    let _ = a.render(show, [])?
+    assert (try t.finish(a, a.program()[0..6])) is .Err(.Clock) && t.block().is_empty()
+    t.finish(a, a.program())?
+    assert t.block().len() == 12
+    assert (try t.finish(a, a.program())) is .Err(.Clock) && t.block().is_empty()
+    // A malformed block is refused as the mixer refuses it.
+    let short = SourceBlock { input: iid(1), samples: [0.0f32; 6].to_vec() }
+    assert (try t.capture(a, show, [short])) is .Err(.Render { error: .Source { .. } })
+    assert (try t.finish(a, a.program())) is .Err(.Clock)
+}
+
+test "record tracks: plans that repeat, exceed or miss their sources are refused" {
+    let show = left_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let grants = rt_grants(show, [1])
+    assert (try RecordTracks.start([], grants, a, show)) is .Err(.NoTracks)
+    assert (try RecordTracks.start([rt_plan("A", [])], grants, a, show)) is .Err(.Width { track: 0 })
+    let one = rt_strip(1, .Left)
+    assert (try RecordTracks.start([rt_plan("A", [one]), rt_plan("B", [one, one])], grants, a, show)) is .Err(.Repeated { track: 1 })
+    for pick in [rt_strip(999, .Left), rt_bus(.Aux { bus: 8 }, .Left), rt_bus(.Mix { number: 16 }, .Left),
+        rt_bus(.Output { output: freemix.types.OutputId { value: 999 } }, .Left)] {
+        assert (try RecordTracks.start([rt_plan("A", [pick])], grants, a, show)) is .Err(.Unavailable { track: 0 })
+    }
+    let many: Vec<RecordTrackPlan> = []
+    for _ in 0..32 { many.push(rt_plan("A", [one])) }
+    assert (try check_record_tracks(many)) is .Err(.Capacity)
+    let wide: Vec<RecordPick> = []
+    for bus in 1..=7 { for side in [RecordSide.Left, .Right] { wide.push(rt_bus(.Aux { bus }, side)) } }
+    // Four times 14 and the own pair fit; five times do not.
+    many.clear()
+    for _ in 0..4 { many.push(rt_plan("A", wide)) }
+    check_record_tracks(many)?
+    many.push(rt_plan("A", wide))
+    assert (try check_record_tracks(many)) is .Err(.Capacity)
+}
+
+test "record tracks: a strip needs its own grant, and an alias one for what it hears" {
+    let show = left_show()
+    show.inputs[0].strip.muted = true
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let host = [rt_plan("Bus", [rt_bus(.Program, .Left)]), rt_plan("Host", [rt_strip(1, .Left)])]
+    assert (try RecordTracks.start(host, [], a, show)) is .Err(.NotGranted { track: 1 })
+    assert (try RecordTracks.start(host, rt_grants(show, [2]), a, show)) is .Err(.NotGranted { track: 1 })
+    // Buses hold no more than the operator already hears.
+    let _ = RecordTracks.start(host[0..1], [], a, show)?
+    let t = RecordTracks.start(host, rt_grants(show, [1]), a, show)?
+    rt_tick(mut t, mut a, show, [constant(1, 0.5)])?
+    // Muted, so Program is silent and the granted strip is not.
+    assert rt_column(t, 2) == zeros(4) && rt_column(t, 3) == [0.5f32; 4].to_vec()
+    let taken = grant_record_strip(show, iid(1))
+    show.inputs[1].saved_kind = .Some(.Alias { target: iid(1), crop: .None, effects: [], opacity: 255, mask: .None })
+    let alias = grant_record_strip(show, iid(2))
+    assert taken.is_some() && alias.is_some() && alias != taken
+    show.inputs[0].generation += 1
+    assert grant_record_strip(show, iid(2)) != alias
+    show.inputs[0].lifecycle.closed = true
+    assert grant_record_strip(show, iid(1)) is .None && grant_record_strip(show, iid(2)) is .None
+    assert grant_record_strip(show, iid(999)) is .None
+}

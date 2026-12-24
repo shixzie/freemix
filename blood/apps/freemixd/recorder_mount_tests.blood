@@ -11,7 +11,7 @@ test "recorder routing: each armed slot gets its own format without exposing a p
     let project = default_demo_project()?
     let show = freemix.engine.from_project(project)?
     let live = new_media()
-    for n in 1..=2 { prepare_recorder(mut live, mut show, project, config, n, "/takes", launch.recorder_formats)? }
+    for n in 1..=2 { prepare_recorder(mut live, mut show, project, config, n, "/takes", launch.recorder_formats, launch.record_tracks)? }
     assert live.destinations.len() == 2
     let status = describe_media(live)
     let .Some(a) = status.destinations[0].format else { assert false; return }

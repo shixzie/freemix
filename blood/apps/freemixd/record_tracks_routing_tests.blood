@@ -1,0 +1,44 @@
+namespace freemixd_main
+
+test "record tracks mount: the application approves dry strips separately and never prints track names" {
+    let args = opt_strings(["serve", "show.freemix", "--port=8123", "--native-media", "--record-program=/rec/a.mp4",
+        "--record-program-2=/rec/b.mkv", "--record-track=Guest Mic=strip:3.l", "--record-track-2=Band=aux:B+aux:C",
+        "--record-track-codec-2=pcm"])
+    let why = opt_error(args)
+    assert why.contains("--allow-record-strip 3") && !why.contains("Guest Mic")
+    args.push("--allow-record-strip=3")
+    let opts = opt_serve(args)?
+    assert opts.record_tracks.first.plans[0].name == "Guest Mic" && opts.record_tracks.second.plans[0].picks.len() == 4
+    assert opts.record_tracks.second.codec == .Some(.Pcm24) && opts.record_tracks.strips.len() == 1
+    assert !describe_runtime_options(opts).contains("Guest Mic")
+    assert daemon_help_text().contains("A MUTED INPUT IS STILL RECORDED")
+}
+
+test "record tracks mount: a native audio session alone sees private track names in HTTP status" {
+    let tokens = [
+        freemix.api.TokenBinding { token: "audio", caller: page_caller(.Audio) },
+        freemix.api.TokenBinding { token: "viewer", caller: page_caller(.Viewer) },
+        freemix.api.TokenBinding { token: "web", caller: freemix.ingress.CallerContext { web: true, ..page_caller(.Audio) } },
+    ].to_vec()
+    provide { RtmHost, RtmCalls, RtmSpace, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated } {
+        let project = rtm_project()?
+        let show = rtm_show()
+        let live = rtm_live(mut show, project)?
+        rtm_tick(mut live, mut show, project, 0.25)
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), project)?
+        provide { DaemonControlLayer(core, move live), freemix.api.TokenAuthenticator.Memory(tokens), RtmInner,
+            MonitorRoutes, http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for token in ["viewer", "web", "audio", "viewer"] {
+                let response = server.call(http.TestReq.get("/api/media/status").header("Authorization", "Bearer ${token}"))
+                assert response.status == 200 && response.body_text()?.contains("\"Host\"") == (token == "audio")
+            }
+        }
+    }
+}
+
+priv layer RtmInner: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response { http.Response.status(404) }
+}

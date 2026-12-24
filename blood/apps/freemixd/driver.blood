@@ -7,6 +7,7 @@ pub struct MediaStatus {
     pub inputs: Vec<FeedStatus>
     pub stinger_buffers: Vec<StingerBuffer> = []
     pub destinations: Vec<DestinationStatus>
+    pub renditions: Vec<RenditionReport> = []
     pub title_diagnostics: u64
     pub audio_error: Option<str>
     pub gpu_composites: u64
@@ -49,11 +50,14 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     alias_statuses(live.roster.aliases, mut inputs)
     let buffers = live.stingers.loads.map { item => item.report.clone() }
     for report in sting_image_reports(live.sting_images) { buffers.push(report.clone()) }
+    let destinations = live.destinations.map { slot => slot.status.clone() }
+    for ladder in move rendition_destinations(live.renditions) { destinations.push(move ladder) }
     MediaStatus {
         native: live.native, frame: live.meters.frame,
         inputs: move inputs,
         stinger_buffers: move buffers,
-        destinations: live.destinations.map { slot => slot.status.clone() },
+        destinations: move destinations,
+        renditions: describe_renditions(live.renditions),
         title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
@@ -187,12 +191,13 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.virtual_cameras = prepare_virtual(options.virtual_cameras, project)?
     live.device_ports = prepare_device_ports(options.device_ports, prepared, project, config, mut live.frames)?
     prepare_headphones(mut live, project, options.headphones, prepared.frame_rate)?
-    prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt, options.recorder_formats)?
+    prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt, options.recorder_formats, options.record_tracks)?
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
     live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd)?
     live.delays = prepare_live_delays(project, options.delays, delay_run)?
     bind_delay_sources(mut live.delays, prepared)?
     live.delay_movie = prepare_delay_movie(live, project, config, options.delays, cwd)?
+    live.renditions = prepare_renditions(live, mut prepared, project, config, options.renditions, cwd)?
     live.srt = prepare_srt(options.srt, prepared, project, options.native, std.sys.Clock.now() / 1_000_000)?
     live.srt_started = !live.srt.feeds.is_empty()
     live.omt = prepare_omt(options.omt, prepared, project, options.native)?
@@ -507,6 +512,7 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
     -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
         freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
     let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
+    capture_destination_tracks(mut live, show, project, blocks.view_of(), samples)
     plugin_tick(mut live.plugins, show, mut blocks, samples, now_ms)
     advance_media(mut live, show, project, blocks.view_of())
     if live.guests.is_some() { GuestStudio.send(mut live, show, project, now_ms) }
@@ -564,6 +570,9 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         follow_direct(live.direct, show, project)
         let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
         feed_iso(mut live.iso, show, project, live.frames, blocks, samples)
+        // Copy only granted strips while the input blocks are still dry.
+        // Audio topology retries below must never advance the strip clock.
+        capture_destination_tracks(mut live, show, project, blocks.view_of(), samples)
         plugin_tick(mut live.plugins, show, mut blocks, samples, now_ms)
         sync_headphones(mut live, project, show.frame_rate)
         advance_media(mut live, show, project, blocks.view_of())
@@ -600,7 +609,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             pump_device_ports(mut live.device_ports, now_ms)
         }
         publish_omt(mut live, show, project)
-        output_tick(mut live, show, project, now_ms)
+        encode_outputs(mut live, show, project, now_ms)
         update_publications(mut live, now_ms)
         move delivered
     }

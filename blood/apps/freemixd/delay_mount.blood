@@ -59,11 +59,12 @@ priv fn reserved_outputs(live: MediaState, move reserved: IsoReserved) -> IsoRes
         reserve_sink(mut reserved, pair.key)
     }
     if live.delay_movie is .Some(movie) { reserve_sink(mut reserved, movie) }
+    reserve_renditions(mut reserved, live.renditions)
     move reserved
 }
 
 priv fn encoder_count(live: MediaState) -> u64 {
-    let n = iso_other_sinks(live.destinations) + live.iso.plans.len()
+    let n = iso_other_sinks(live.destinations) + live.iso.plans.len() + rendition_sinks(live.renditions)
     if live.key_fill.plan.is_some() { n += 2 }
     if live.delay_movie.is_some() { n += 1 }
     n

@@ -1,0 +1,110 @@
+namespace freemixd_main
+
+// Only the HTTP route table is simulated here. No socket or process.
+priv layer LadderWeb: freemix.live_web.LiveWeb {
+    let attempts: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open() -> freemix.live_web.LiveWebAddresses {
+        freemix.live_web.LiveWebAddresses { hls: .Some(std.sys.SocketAddr.localhost(8100)) }
+    }
+    fn set_hls(routes: Vec<freemix.live_web.HlsRoute>) -> Vec<str> {
+        attempts.with { mut n =>
+            n += 1
+            if n == 1 && !routes.is_empty() { [routes[0].target.clone()] } else { [] }
+        }
+    }
+    fn set_access(access: Option<freemix.live_web.LiveLanAccess>) {}
+    fn set_media(directory: Option<str>, expected: Option<std.sys.FileId>) {}
+    fn end_sessions() {}
+    fn poll_once(now_ms: u64) -> u64 { 0 }
+    fn status(now_ms: u64) -> freemix.live_web.LiveWebStatus {
+        freemix.live_web.LiveWebStatus {
+            phase: .Off, url: "", viewers: 0, egress_kbps: 0, live_lan_bytes: 0, hls_bytes: 0, connections: 0,
+        }
+    }
+    fn close() {}
+}
+
+test "rendition routing: an ordinary stream grant cannot also publish a ladder" {
+    let args = opt_strings(["serve", "show.freemix", "--port=8123", "--renditions=5=64x64:300:64,128x128:1200:128"])
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    args.push("--rendition-seconds=3")
+    let options = opt_serve(args)?
+    assert options.renditions.seconds == .Some(3) && options.renditions.grants[0].target == 5
+    args.push("--allow-stream=5")
+    assert opt_error(args).contains("--renditions")
+}
+
+test "rendition routing: one output feeds a whole ladder and retries a refused route without waiting on withdrawal" {
+    provide { RtmHost, RtmSpace, LadderWeb } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        // The unit fixture has no scenes. The default output would try to
+        // display scene 1, so explicitly route this output to the program.
+        p.logical_outputs = [freemix.model.LogicalOutputConfig { slot: freemix.model.LogicalOutputSlot(1) }]
+        let live = new_media()
+        live.native = true
+        live.renditions = rend_desk(p)?
+        live.delivery.bound = freemix.live_web.LiveWeb.open()?
+        assert encoder_count(live) == 3 && live.destinations.is_empty()
+        for frame in 1..=3 {
+            show.current_frame = frame
+            advance_media(mut live, show, p, [])
+            assert live.meters.error.is_none()
+            encode_outputs(mut live, show, p, frame * 33)
+            assert live.renditions.runs[0].group.is_some()
+            update_publications(mut live, frame * 33)
+            assert live.delivery.targets.is_empty() && live.delivery.retry.len() == 1
+        }
+        update_publications(mut live, 283)
+        let status = describe_media(live)
+        assert status.hls_targets == [5u64] && live.delivery.retry.is_empty()
+        assert status.destinations.len() == 1 && stream_state(status.destinations[0]) == .Live
+        assert status.renditions[0].rungs.len() == 3 && status.renditions[0].ticks == 3 && status.renditions[0].silent == 0
+        for rung in status.renditions[0].rungs { assert rung.published && rung.ticks == 3 }
+        assert live.output_caches.len() == 1 && !std.json.encode(status).contains("/live/")
+        show.switcher.streams[0].running = false
+        encode_outputs(mut live, show, p, 284)
+        update_publications(mut live, 284)
+        assert live.delivery.targets.is_empty() && live.delivery.routes.is_empty()
+        assert service_outputs(mut live, true)
+    } }
+}
+
+test "rendition routing: a quick single stream restart waits for the old handle and uses a fresh directory" {
+    provide { RtmHost, RtmSpace, LadderWeb } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        p.stream_targets[0].running = true
+        p.stream_targets[0].startup = .ReconcileDesiredState
+        let show = rend_show(p, true)?
+        p.logical_outputs = [freemix.model.LogicalOutputConfig { slot: freemix.model.LogicalOutputSlot(1) }]
+        let live = new_media()
+        live.native = true
+        live.delivery.bound = freemix.live_web.LiveWeb.open()?
+        let config = rend_config()
+        config.stream_targets = [5]
+        prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {})?
+        for frame in 1..=3 {
+            if frame == 2 { rend_restart(mut show) }
+            show.current_frame = frame
+            advance_media(mut live, show, p, [])
+            assert live.meters.error.is_none()
+            encode_outputs(mut live, show, p, frame * 33)
+            update_publications(mut live, frame * 33)
+            let d = live.destinations[0]
+            if frame == 1 {
+                assert d.status.generation == 1 && live.delivery.retry.len() == 1
+            } else if frame == 2 {
+                assert d.handle.is_none() && d.finishing.len() == 1 && live.delivery.retry.is_empty()
+            } else {
+                assert d.status.generation == 2 && d.status.finalized == 1
+                assert live.delivery.routes[0].directory == "/live/main-002"
+                assert std.sys.Fs.exists("/live/main/index.m3u8")?
+            }
+            assert service_outputs(mut live, false)
+        }
+        assert service_outputs(mut live, true)
+    } }
+}

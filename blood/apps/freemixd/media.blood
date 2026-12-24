@@ -79,6 +79,7 @@ pub struct MediaState {
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None
     ptz_granted: bool = false
     destinations: Vec<Destination> = []
+    renditions: RenditionDesk = RenditionDesk {}
     gpu_composites: u64 = 0
     presenting: bool = false
     display_override: bool = false
@@ -280,6 +281,7 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
                 if caller.web || !caller.role.allows_audio() {
                     status.headphones = .None
                     status.plugins = .None
+                    hide_record_tracks(mut status)
                 }
                 http.Response.json(200, status)
             },

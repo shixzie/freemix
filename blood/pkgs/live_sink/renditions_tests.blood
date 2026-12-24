@@ -1,0 +1,274 @@
+namespace freemix.live_sink
+
+priv struct RenditionSeen {
+    frames: u64 = 0
+    values: u64 = 0
+    asked: u64 = 0
+    stopped: bool = false
+    aborted: bool = false
+}
+
+/// Which sink misbehaves, counted from 1 in opening order. Zero is none.
+@derive(Copy)
+priv struct RenditionTrouble {
+    /// Does not open.
+    absent: u64 = 0
+    /// Fails after its first frame.
+    dying: u64 = 0
+    /// Never has room again after its second frame.
+    slow: u64 = 0
+    /// Reports room but drops its third frame.
+    torn: u64 = 0
+    /// Every sink is full for this many questions after its second frame.
+    jam: u64 = 0
+}
+
+priv fn rendition_answer(c: RenditionSeen, handle: SinkHandle, t: RenditionTrouble) -> SinkStatus {
+    let dead = handle.id == t.dying && c.frames == 1
+    let full = c.frames == 2 && (handle.id == t.slow || c.asked <= t.jam)
+    let phase: SinkPhase = if dead { .Failed { reason: .Pipe } } else if c.aborted { .Failed { reason: .Aborted } }
+        else if c.stopped { .Finished } else { .Running }
+    SinkStatus {
+        handle, phase, ended: dead || c.aborted || c.stopped, accepted_frames: c.frames, accepted_samples: c.values / 2,
+        dropped_frames: 0, repaired_values: 0, queued_frames: if full && t.jam + t.slow > 0 { 4 } else { 0 }, queued_bytes: 0,
+        encoded_frames: c.frames, encoded_us: 0, output_bytes: 0,
+    }
+}
+
+/// Answers calls from counters. It launches, encodes and stores nothing.
+priv layer RenditionScript(trouble: RenditionTrouble): Sinks {
+    let seen: std.sync.Mutex<Vec<RenditionSeen>> = std.sync.Mutex.new([])
+    fn probe() -> SinkCaps fails { SinkError } { fail .TooManySinks }
+    fn open(_spec: SinkSpec) -> SinkHandle fails { SinkError } {
+        let id = seen.with { mut all =>
+            all.push(RenditionSeen {})
+            all.len()
+        }
+        if id == trouble.absent { fail .TooManySinks }
+        SinkHandle { id }
+    }
+    fn push(handle: SinkHandle, _rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
+        seen.with { mut all =>
+            let i = handle.id - 1
+            if all[i].stopped || all[i].aborted { return .Ended }
+            if handle.id == trouble.torn && all[i].frames == 2 { return .Dropped }
+            all[i].frames += 1
+            all[i].values += master.len()
+            all[i].asked = 0
+            .Queued
+        }
+    }
+    fn pump(_budget_us: u64) fails { SinkError } {}
+    fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
+        seen.with { mut all =>
+            all[handle.id - 1].asked += 1
+            rendition_answer(all[handle.id - 1], handle, trouble)
+        }
+    }
+    fn log(_handle: SinkHandle) -> str fails { SinkError } { "" }
+    fn stop(handle: SinkHandle) fails { SinkError } { seen.with { mut all => all[handle.id - 1].stopped = true } }
+    fn abort(handle: SinkHandle) fails { SinkError } { seen.with { mut all => all[handle.id - 1].aborted = true } }
+    fn reap(handle: SinkHandle) -> SinkReport fails { SinkError } {
+        seen.with { mut all =>
+            SinkReport { status: rendition_answer(all[handle.id - 1], handle, trouble), log: "", outputs: [] }
+        }
+    }
+}
+
+priv fn rendition_ladder() -> RenditionLadder {
+    RenditionLadder {
+        dir: "/live/main"
+        rungs: [
+            Rendition { width: 64, height: 64, video_kbps: 300, audio_kbps: 64 },
+            Rendition { width: 96, height: 96, video_kbps: 600 },
+            Rendition { width: 128, height: 128, video_kbps: 1200 },
+        ]
+        width: 128, height: 128, fps_num: 30_000, fps_den: 1001, queue_frames: 4
+    }
+}
+
+priv fn rendition_refused(l: RenditionLadder) -> bool { (try check_renditions(l)).is_err() }
+
+priv fn rendition_block(n: u64) -> Vec<f32> {
+    Vec.filled(((n + 1) * 48_000 * 1001 / 30_000 - n * 48_000 * 1001 / 30_000) * 2, 0.25f32)
+}
+
+/// Offers `count` ticks from `from` and answers how many were queued.
+priv fn rendition_run(mut g: RenditionGroup, from: u64, count: u64) -> u64 needs { Sinks } {
+    let picture: Vec<u8> = Vec.filled(128 * 128 * 4, 9u8)
+    let queued = 0u64
+    for n in from..from + count { if g.offer(n, picture, rendition_block(n)) == .Queued { queued += 1 } }
+    queued
+}
+
+test "renditions live: only a rising H.264 ladder of the source's shape is accepted" {
+    let good = rendition_ladder()
+    check_renditions(good)?
+    let one = good.clone()
+    one.rungs.truncate(1)
+    let flat = good.clone()
+    flat.rungs[1].video_kbps = 300
+    let shrinking = good.clone()
+    shrinking.rungs[2].width = 64
+    shrinking.rungs[2].height = 64
+    let upscaled = good.clone()
+    upscaled.rungs[2].width = 192
+    upscaled.rungs[2].height = 192
+    let squeezed = good.clone()
+    squeezed.rungs[0].height = 72
+    let odd = good.clone()
+    odd.rungs[1].width = 95
+    let quieter = good.clone()
+    quieter.rungs[2].audio_kbps = 32
+    let hevc = good.clone()
+    hevc.encoder = .X265
+    let long = good.clone()
+    long.seconds = 11
+    let short = good.clone()
+    short.window = 2
+    let relative = good.clone()
+    relative.dir = "live"
+    let deep = good.clone()
+    deep.queue_frames = 241
+    for l in [one, flat, shrinking, upscaled, squeezed, odd, quieter, hevc, long, short, relative, deep] {
+        assert rendition_refused(l)
+    }
+    // 854x480 is the usual rounding of a 16:9 picture.
+    let wide = good.clone()
+    wide.width = 1920
+    wide.height = 1080
+    wide.rungs = [Rendition { width: 854, height: 480, video_kbps: 1400 }, Rendition { width: 1920, height: 1080, video_kbps: 5000 }]
+    check_renditions(wide)?
+    // Level 5.2 carries UHD at 60 frames but not at 120.
+    let uhd = wide.clone()
+    uhd.width = 3840
+    uhd.height = 2160
+    uhd.fps_num = 60
+    uhd.fps_den = 1
+    uhd.rungs[1] = Rendition { width: 3840, height: 2160, video_kbps: 20_000 }
+    check_renditions(uhd)?
+    uhd.fps_num = 120
+    assert rendition_refused(uhd)
+}
+
+test "renditions live: rungs differ only in directory, size and rates" {
+    let l = rendition_ladder()
+    let first = l.spec(0)
+    for i in 0..3 {
+        let spec = l.spec(i)
+        assert spec.target == .Hls { dir: "/live/main/${i}", seconds: 2, window: 6 }
+        assert spec.encoded_size() == (l.rungs[i].width, l.rungs[i].height)
+        spec.target = first.target.clone()
+        spec.picture = first.picture
+        spec.video_kbps = first.video_kbps
+        spec.audio_kbps = first.audio_kbps
+        assert spec == first
+        let args = sink_args(l.spec(i), .None)?
+        assert has_pair(args.view_of(), "-force_key_frames", "expr:gte(t,n_forced*2)")
+        assert has_pair(args.view_of(), "-hls_time", "2")
+        assert has_pair(args.view_of(), "-b:v", "${l.rungs[i].video_kbps}k")
+    }
+    l.seconds = 3
+    assert l.spec(1).keyframe_s == 1
+}
+
+test "renditions live: every rung gets every tick and the same sound" {
+    provide { RenditionScript(RenditionTrouble {}) } {
+        let g = RenditionGroup.start(rendition_ladder())?
+        assert rendition_run(mut g, 0, 30) == 30
+        let picture: Vec<u8> = Vec.filled(128 * 128 * 4, 0u8)
+        assert g.offer(29, picture, []) == .Refused
+        assert g.offer(30, picture[0..8], []) == .Refused
+        // Two show ticks are missing, and this one has no sound.
+        assert g.offer(32, picture, []) == .Queued
+        assert g.counts() == (RenditionCounts { ticks: 31, skipped: 2, refused: 2, silent: 1 })
+        g.stop()
+        assert g.offer(33, picture, []) == .Ended
+        g.poll()
+        assert g.finished()
+        let rows = g.status()
+        for r in rows {
+            assert r.complete && r.ticks == 31 && r.end == .Some(.Stopped)
+            assert r.sink is .Some(st) && st.accepted_samples * 30_000 / (48_000 * 1001) >= 30
+            assert r.sink is .Some(a) && rows[0].sink is .Some(b) && a.accepted_samples == b.accepted_samples
+        }
+    }
+}
+
+test "renditions live: a rung that dies, tears or never opens leaves the others alone" {
+    for t in [RenditionTrouble { dying: 2 }, RenditionTrouble { torn: 2 }, RenditionTrouble { absent: 2 }] {
+        provide { RenditionScript(t) } {
+            let g = RenditionGroup.start(rendition_ladder())?
+            assert rendition_run(mut g, 0, 10) == 10
+            assert g.live() == 2
+            g.poll()
+            let rows = g.status()
+            assert rows[1].phase == .Ended && !rows[1].complete && rows[1].end != .Some(.Stopped)
+            assert rows[0].phase == .Live && rows[0].ticks == 10 && rows[2].ticks == 10
+            g.stop()
+            g.poll()
+            let last = g.status()
+            assert g.finished() && last[0].complete && last[2].complete && !last[1].complete
+        }
+    }
+}
+
+test "renditions live: a short jam costs all rungs the same ticks, a lasting one costs only the slow rung" {
+    provide { RenditionScript(RenditionTrouble { jam: 3 }) } {
+        let g = RenditionGroup.start(rendition_ladder())?
+        assert rendition_run(mut g, 0, 20) == 17
+        assert g.live() == 3 && g.counts().dropped == 3
+        for r in g.status() { assert r.ticks == 17 }
+    }
+    provide { RenditionScript(RenditionTrouble { slow: 3 }) } {
+        let g = RenditionGroup.start(rendition_ladder())?
+        // Two ticks, then 14 of patience (half of 29.97), then the others go on.
+        assert rendition_run(mut g, 0, 30) == 16
+        g.poll()
+        let rows = g.status()
+        assert rows[2].end == .Some(.Lagging { tick: 16 }) && rows[2].ticks == 2
+        assert rows[0].ticks == 16 && rows[1].ticks == 16 && g.counts().dropped == 14
+    }
+}
+
+test "renditions live: an evicted rung is killed, not finished, and the last one ends the ladder" {
+    provide { RenditionScript(RenditionTrouble {}) } {
+        let g = RenditionGroup.start(rendition_ladder())?
+        assert rendition_run(mut g, 0, 3) == 3
+        g.evict(0, .Unusable)
+        g.evict(0, .Misaligned)
+        g.evict(9, .Unusable)
+        g.poll()
+        let row = g.status()[0].clone()
+        assert row.end == .Some(.Unusable) && !row.complete
+        assert row.sink is .Some(st) && st.phase == .Failed { reason: .Aborted }
+        g.evict(1, .Misaligned)
+        g.evict(2, .Misaligned)
+        assert rendition_run(mut g, 3, 1) == 0
+        g.poll()
+        assert g.finished() && g.live() == 0
+    }
+}
+
+test "renditions live: dropped ticks never move the sound by more than a sample" {
+    let skew = 0i64
+    let total = 0u64
+    let sent = 0u64
+    for n in 0..5000 {
+        // Every seventh tick is lost, which breaks the mixer's alternation.
+        if n % 7 == 3 { continue }
+        let block = rendition_block(n)
+        let samples = rendition_samples(skew, 30_000, 1001, block.len() / 2)
+        let out: Vec<f32> = []
+        assert rendition_sound(mut out, block, samples) && out.len() == samples * 2
+        skew += (samples * 30_000).to_i64() - (48_000 * 1001u64).to_i64()
+        total += samples
+        sent += 1
+        let exact = sent * 48_000 * 1001 / 30_000
+        assert total + 1 >= exact && total <= exact + 1
+    }
+    let out: Vec<f32> = []
+    assert !rendition_sound(mut out, [0.5, 0.5], 1600) && out.len() == 3200 && out[0] == 0.0
+    assert rendition_sound(mut out, [0.1, 0.2, 0.3, 0.4], 3) && out[4] == 0.3 && out[5] == 0.4
+    assert rendition_sound(mut out, [0.1, 0.2, 0.3, 0.4], 1) && out.len() == 2
+}

@@ -1,0 +1,605 @@
+namespace freemixd_main
+
+// Adaptive HLS (OR-007). One granted stream target becomes a directory with
+// one HLS output per rendition and a master playlist over them:
+//
+//   <dir>/index.m3u8        written here, only over renditions that really play
+//   <dir>/0/index.m3u8 ...  written by the encoders
+//
+// Each media tick: `sync_renditions`, `rendition_pictures`, `feed_renditions`,
+// `Sinks.pump`, `poll_renditions`, `publish_renditions`.
+//
+// A rendition that fails is taken off the master playlist and its encoder is
+// killed; the rest go on. It returns with the next take. Only when none is
+// left does the target fail.
+
+priv const RENDITION_STOP_MS: u64 = 18_000
+priv const RENDITION_SAMPLE_MS: u64 = 1000
+priv const RENDITION_SPACE_MS: u64 = 5000
+/// How long an encoder may take to publish, beyond three segments.
+priv const RENDITION_READY_MS: u64 = 15_000
+/// A listed rendition may be unreadable this many samples in a row.
+priv const RENDITION_MISSES: u64 = 5
+
+/// Safe for the HTTP status: numbers and fixed tokens, never a path.
+@derive(Eq, Show, std.Json)
+pub struct RenditionRungReport {
+    pub rung: u64
+    pub width: u64
+    pub height: u64
+    pub video_kbps: u64
+    pub audio_kbps: u64
+    /// off, starting, live, congested, draining, finished or failed.
+    pub state: str = "off"
+    pub reason: Option<str> = .None
+    /// On the master playlist now.
+    pub published: bool = false
+    /// As declared there.
+    pub bandwidth_bps: u64 = 0
+    pub codecs: Option<str> = .None
+    pub ticks: u64 = 0
+    pub queued: u64 = 0
+    pub encoded: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenditionReport {
+    pub target: u64
+    pub output: u64
+    /// off, waiting_for_source, starting, live, degraded, congested, draining or failed.
+    pub state: str
+    pub reason: Option<str> = .None
+    pub take: u64 = 0
+    pub segment_seconds: u64
+    pub ticks: u64 = 0
+    /// Ticks no rendition got, because one or all had no room.
+    pub dropped: u64 = 0
+    pub skipped: u64 = 0
+    pub silent: u64 = 0
+    /// Ticks sent as black because the output could not be drawn.
+    pub gaps: u64 = 0
+    pub free_bytes: Option<u64> = .None
+    pub rungs: Vec<RenditionRungReport> = []
+}
+
+priv struct RenditionRun {
+    plan: RenditionPlan
+    desired: bool = false
+    /// The stream's start count this run has acted on.
+    starts: u64 = 0
+    /// Failed until the operator stops and starts the target.
+    latched: bool = false
+    fault: Option<str> = .None
+    take: u64 = 0
+    /// The current take's directory, created here.
+    root: Option<ViewerRoot> = .None
+    /// `root` exists and waits for its first picture.
+    ready: bool = false
+    group: Option<freemix.live_sink.RenditionGroup> = .None
+    rows: Vec<freemix.live_sink.RenditionStatus> = []
+    counts: freemix.live_sink.RenditionCounts = freemix.live_sink.RenditionCounts {}
+    stopping: bool = false
+    deadline_ms: u64 = 0
+    opened_ms: u64 = 0
+    elapsed_ms: u64 = 0
+    sample_ms: u64 = 0
+    space_ms: u64 = 0
+    /// By rung: what the master playlist says of it, once it has played.
+    variants: Vec<Option<freemix.live_web.RenditionVariant>> = []
+    misses: Vec<u64> = []
+    /// Rungs on the master playlist on disk.
+    published: Vec<u64> = []
+    /// Every rendition failed, so the master playlist must go.
+    retire: bool = false
+    gaps: u64 = 0
+    free_bytes: Option<u64> = .None
+    segments: u64 = 0
+    target_ms: u64 = 0
+}
+
+priv struct RenditionDesk {
+    runs: Vec<RenditionRun> = []
+    black: Vec<u8> = []
+    /// Shutdown has begun.
+    closed: bool = false
+}
+
+priv fn rendition_reason(end: freemix.live_sink.RenditionEnd) -> str {
+    match end {
+        .Stopped => "stopped",
+        .Lagging { .. } => "too_slow",
+        .OutOfStep { .. } => "out_of_step",
+        .NotOpened { error } | .Encoder { error } => iso_sink_token(error),
+        .Failed { reason } => failure_for(reason).token(),
+        .Unusable => "no_playable_segments",
+        .Misaligned => "segments_misaligned",
+    }
+}
+
+priv fn rendition_dir(dir: str, take: u64) -> str {
+    if take <= 1 { return dir.clone() }
+    let number = "${take}"
+    while number.len() < 3 { number = "0${number}" }
+    "${dir}-${number}"
+}
+
+/// Stops the take. With `kill`, viewers see a stream that broke off; without,
+/// one that ended.
+priv fn halt_rendition(mut r: RenditionRun, kill: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    r.ready = false
+    if r.group.take() is .Some(g) {
+        if kill { g.abort() } else if !r.stopping { g.stop() }
+        if !r.stopping { r.deadline_ms = now_ms.saturating_add(RENDITION_STOP_MS) }
+        r.stopping = true
+        r.group = .Some(move g)
+    }
+}
+
+priv fn fail_rendition(mut r: RenditionRun, reason: str, kill: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    if !r.latched { r.fault = .Some(reason.clone()) }
+    r.latched = true
+    halt_rendition(mut r, kill, now_ms)
+}
+
+/// Room for the listed segments, the ones not yet deleted, and the reserve
+/// every output leaves on its volume.
+priv fn rendition_space(l: freemix.live_sink.RenditionLadder) -> u64 {
+    let total = 0u64
+    for rung in l.rungs {
+        let (peak, _) = freemix.live_web.rendition_rates(rung.video_kbps, rung.audio_kbps, l.seconds)
+        total += peak / 8 * l.seconds * (l.window + 4)
+    }
+    SPACE_FLOOR + total
+}
+
+/// Creates the next take's directory. The encoders start with the first
+/// picture, in `feed_renditions`.
+priv fn open_rendition(mut r: RenditionRun, now_ms: u64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs } {
+    if !r.desired || r.latched || r.ready || r.group is .Some(_) { return }
+    let free = freemix.live_sink.Volume.available(freemix.persistence.path_parent(r.plan.ladder.dir))
+    r.free_bytes = free
+    if (free ?? 0) < rendition_space(r.plan.ladder) {
+        fail_rendition(mut r, if free.is_some() { "storage:low_space" } else { "storage:unavailable" }, false, now_ms)
+        return
+    }
+    r.take += 1
+    let path = rendition_dir(r.plan.ladder.dir, r.take)
+    if (try std.sys.Fs.create_dir_mode(path, 493)) is .Err(error) {
+        fail_rendition(mut r, if error.kind == .Exists { "directory_exists" } else { "storage" }, false, now_ms)
+        return
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .Dir && st.file_id() is .Some(identity) {
+        r.root = .Some(ViewerRoot { path, identity })
+        r.ready = true
+        r.rows = []
+        r.counts = freemix.live_sink.RenditionCounts {}
+        r.gaps = 0
+        r.elapsed_ms = 0
+        r.published = []
+        r.retire = false
+        r.segments = 0
+        r.variants = []
+        r.misses = []
+        for _ in 0..r.plan.ladder.rungs.len() {
+            r.variants.push(.None)
+            r.misses.push(0)
+        }
+        return
+    }
+    fail_rendition(mut r, "storage", false, now_ms)
+}
+
+/// Removes the master playlist of a take whose renditions all failed, before
+/// another take can replace what is known of it.
+priv fn retire_rendition(mut r: RenditionRun) needs { std.sys.Fs } {
+    if !r.retire { return }
+    r.retire = false
+    let listed = !r.published.is_empty()
+    r.published = []
+    if listed && r.root is .Some(root) && original_root(root) { let _ = try std.sys.Fs.remove("${root.path}/index.m3u8") }
+}
+
+/// Follows the operator's stream commands. Call it before rendering.
+priv fn sync_renditions(mut desk: RenditionDesk, show: freemix.engine.ShowState, now_ms: u64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs } {
+    if desk.closed { return }
+    for r in mut desk.runs {
+        retire_rendition(mut r)
+        let wanted = false
+        let starts = 0u64
+        if show.switcher.stream_state(r.plan.target) is .Some(s) {
+            wanted = s.armed && s.running
+            starts = s.starts
+        }
+        // Stopped and started since the last tick.
+        let restarted = wanted && r.desired && starts != r.starts
+        r.starts = starts
+        if wanted != r.desired || restarted {
+            r.desired = wanted
+            r.latched = false
+            if wanted { r.fault = .None }
+            // A take still waiting for its first picture is as good as new.
+            if !wanted || r.group is .Some(_) { halt_rendition(mut r, false, now_ms) }
+        }
+        open_rendition(mut r, now_ms)
+    }
+}
+
+priv fn rendition_wants(r: RenditionRun) -> bool {
+    r.desired && !r.latched && !r.stopping && (r.ready || r.group is .Some(_))
+}
+
+/// Adds the pictures the ladders need to the ones `output_tick` renders.
+priv fn rendition_pictures(desk: RenditionDesk, mut routes: Vec<PictureRoute>) {
+    for r in desk.runs { if rendition_wants(r) && !routes.contains(r.plan.route) { routes.push(r.plan.route) } }
+}
+
+priv fn launch_rendition(mut r: RenditionRun, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    let .Some(root) = r.root else { return }
+    r.ready = false
+    let ladder = r.plan.ladder.clone()
+    ladder.dir = root.path.clone()
+    match (try freemix.live_sink.RenditionGroup.start(ladder)) {
+        .Ok(group) => {
+            r.rows = group.status()
+            r.group = .Some(move group)
+            r.stopping = false
+            r.opened_ms = now_ms
+            r.sample_ms = now_ms
+            r.space_ms = now_ms.saturating_add(RENDITION_SPACE_MS)
+        },
+        // The plan has already passed every rule this could refuse.
+        .Err(_) => fail_rendition(mut r, "settings", true, now_ms),
+    }
+}
+
+priv fn offer_rendition(mut r: RenditionRun, rgba: [u8], mixer: Option<freemix.live_audio.LiveAudio>, frame: u64)
+    needs { freemix.live_sink.Sinks } {
+    let .Some(g) = r.group.take() else { return }
+    if mixer is .Some(m) && m.output(r.plan.output) is .Some(sound) { let _ = g.offer(frame, rgba, sound) }
+    else { let _ = g.offer(frame, rgba, []) }
+    r.group = .Some(move g)
+}
+
+/// Once per media tick and rendered route, with the same picture the other
+/// outputs of that route get. The first picture launches the encoders, which
+/// blocks that tick. Later, an output that cannot be drawn is sent as black
+/// and missing sound as silence, so the segments stay on the show's clock.
+priv fn feed_renditions(
+    mut desk: RenditionDesk, route: PictureRoute, picture: Result<freemix.types.RawVideo, freemix.live_video.VideoError>,
+    mixer: Option<freemix.live_audio.LiveAudio>, frame: u64, now_ms: u64,
+) needs { freemix.live_sink.Sinks } {
+    for r in mut desk.runs {
+        if r.plan.route != route || !rendition_wants(r) { continue }
+        let bytes = r.plan.ladder.width * r.plan.ladder.height * 4
+        match picture {
+            .Ok(raw) => {
+                if raw.format.dims.width != r.plan.ladder.width || raw.data.len() != bytes {
+                    // The show's canvas is no longer the one that was admitted.
+                    fail_rendition(mut r, "picture_size", false, now_ms)
+                    continue
+                }
+                if r.ready { launch_rendition(mut r, now_ms) }
+                offer_rendition(mut r, raw.data, mixer, frame)
+            },
+            .Err(_) => {
+                if r.group is .None { continue }
+                if desk.black.len() != bytes { desk.black = Vec.filled(bytes, 0u8) }
+                r.gaps += 1
+                offer_rendition(mut r, desk.black, mixer, frame)
+            },
+        }
+    }
+}
+
+/// Why the ladder has nothing left: the first rung's reason that is a failure.
+priv fn rendition_failure(rows: [freemix.live_sink.RenditionStatus]) -> str {
+    for row in rows { if row.end is .Some(end) && end != .Stopped { return rendition_reason(end) } }
+    "encoder"
+}
+
+/// Whether every rung that was asked to finish did.
+priv fn renditions_whole(rows: [freemix.live_sink.RenditionStatus]) -> bool {
+    for row in rows { if row.end == .Some(.Stopped) && row.ticks > 0 && !row.complete { return false } }
+    true
+}
+
+/// Whether a rung on the master playlist has ended.
+priv fn rendition_lost(rows: [freemix.live_sink.RenditionStatus], published: [u64]) -> bool {
+    for row in rows {
+        if row.end is .None { continue }
+        for rung in published { if rung == row.rung { return true } }
+    }
+    false
+}
+
+/// After every `Sinks.pump`. True while encoders still need pumping.
+priv fn poll_renditions(mut desk: RenditionDesk, now_ms: u64) -> bool needs { freemix.live_sink.Sinks } {
+    let pending = false
+    for r in mut desk.runs {
+        let .Some(g) = r.group.take() else { continue }
+        g.poll()
+        if !r.stopping && g.live() == 0 {
+            r.fault = .Some(rendition_failure(g.status()))
+            r.latched = true
+            r.retire = true
+            r.stopping = true
+            r.deadline_ms = now_ms.saturating_add(RENDITION_STOP_MS)
+        }
+        let killed = r.stopping && !g.finished() && now_ms >= r.deadline_ms
+        if killed { g.abort() }
+        r.rows = g.status()
+        r.counts = g.counts()
+        r.elapsed_ms = now_ms.saturating_sub(r.opened_ms)
+        if !g.finished() && !killed {
+            r.group = .Some(move g)
+            pending = true
+            continue
+        }
+        // A child that will not die is left to the sink layer.
+        r.stopping = false
+        let whole = renditions_whole(r.rows)
+        if (killed || !whole) && r.fault is .None { r.fault = .Some("incomplete") }
+    }
+    pending
+}
+
+/// Removes a rung the viewers could not use, or gives it more time.
+priv fn miss_rendition(mut r: RenditionRun, mut g: freemix.live_sink.RenditionGroup, i: u64, now_ms: u64)
+    needs { freemix.live_sink.Sinks } {
+    r.misses[i] += 1
+    let limit = RENDITION_READY_MS + r.plan.ladder.seconds * 3000
+    let gone = if r.variants[i] is .None { now_ms.saturating_sub(r.opened_ms) >= limit } else { r.misses[i] >= RENDITION_MISSES }
+    if gone { g.evict(i, .Unusable) }
+}
+
+priv fn rendition_variant(l: freemix.live_sink.RenditionLadder, i: u64, s: freemix.live_web.RenditionSample)
+    -> freemix.live_web.RenditionVariant {
+    let rung = l.rungs[i]
+    let (peak, average) = freemix.live_web.rendition_rates(rung.video_kbps, rung.audio_kbps, l.seconds)
+    freemix.live_web.RenditionVariant {
+        rung: i, width: rung.width, height: rung.height, fps_num: l.fps_num, fps_den: l.fps_den,
+        // A hardware encoder may exceed the rate it was given.
+        bandwidth_bps: std.num.max<u64>(peak, s.measured_bps), average_bps: average, codecs: s.codecs.clone(),
+    }
+}
+
+/// The rung most others agree with, and the lowest of those. A single odd one
+/// can then never cost the others their place.
+priv fn rendition_lead(samples: [(u64, freemix.live_web.RenditionSample)], tolerance: u64) -> u64 {
+    let best = 0u64
+    let most = 0u64
+    for i in 0..samples.len() {
+        let agree = 0u64
+        for (_, other) in samples { if freemix.live_web.renditions_aligned(samples[i].1, other, tolerance) { agree += 1 } }
+        if agree > most {
+            most = agree
+            best = i
+        }
+    }
+    best
+}
+
+/// Reads every live rung's playlist as a viewer would, and evicts one whose
+/// segments differ from the others' by half a frame or more.
+priv fn sample_renditions(mut r: RenditionRun, mut g: freemix.live_sink.RenditionGroup, root: ViewerRoot, now_ms: u64)
+    needs { freemix.live_sink.Sinks, std.sys.Fs } {
+    let ladder = r.plan.ladder.clone()
+    let tolerance = 1_000_000_000 * ladder.fps_den / ladder.fps_num / 2
+    let samples: Vec<(u64, freemix.live_web.RenditionSample)> = []
+    for row in g.status() {
+        let i = row.rung
+        if row.end is .Some(_) { continue }
+        let seen: Option<freemix.live_web.RenditionSample> = if row.directory_id is .Some(id) {
+            freemix.live_web.rendition_sample(root.path, root.identity, i, id)
+        } else { .None }
+        match move seen {
+            .Some(sample) => samples.push((i, move sample)),
+            .None => miss_rendition(mut r, mut g, i, now_ms),
+        }
+    }
+    if samples.is_empty() { return }
+    let lead = samples[rendition_lead(samples, tolerance)].1.clone()
+    r.segments = lead.durations_ns.len()
+    r.target_ms = lead.target_duration_ms
+    for (i, sample) in samples {
+        if !freemix.live_web.renditions_aligned(lead, sample, tolerance) {
+            g.evict(i, .Misaligned)
+            continue
+        }
+        r.misses[i] = 0
+        if r.variants[i] is .None { r.variants[i] = .Some(rendition_variant(ladder, i, sample)) }
+    }
+}
+
+/// Rewrites the master playlist when its list of renditions changes. The first
+/// one waits until every live rendition can be played.
+priv fn write_renditions(mut r: RenditionRun, g: freemix.live_sink.RenditionGroup, root: ViewerRoot) -> bool needs { std.sys.Fs } {
+    let list: Vec<freemix.live_web.RenditionVariant> = []
+    let rungs: Vec<u64> = []
+    for row in g.status() {
+        if row.end is .Some(_) { continue }
+        if r.variants[row.rung] is .Some(v) {
+            list.push(v.clone())
+            rungs.push(row.rung)
+        } else { return true }
+    }
+    if rungs.is_empty() || rungs == r.published { return true }
+    let .Some(text) = freemix.live_web.rendition_master(list) else { return false }
+    if !freemix.live_web.publish_renditions_master(root.path, root.identity, text) { return false }
+    r.published = move rungs
+    true
+}
+
+/// After `poll_renditions`, on the media tick. Checks the volume and the
+/// published files, at most about once a second, and at once when a listed
+/// rendition is lost.
+priv fn publish_renditions(mut desk: RenditionDesk, now_ms: u64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs } {
+    for r in mut desk.runs {
+        let .Some(root) = r.root.clone() else { continue }
+        retire_rendition(mut r)
+        if r.stopping || r.latched { continue }
+        let .Some(g) = r.group.take() else { continue }
+        let fault: Option<str> = .None
+        let lost = rendition_lost(r.rows, r.published)
+        if now_ms >= r.space_ms {
+            r.space_ms = now_ms.saturating_add(RENDITION_SPACE_MS)
+            // A missing measurement keeps the last one, as for other outputs.
+            if freemix.live_sink.Volume.available(root.path) is .Some(free) {
+                r.free_bytes = .Some(free)
+                if free < SPACE_FLOOR { fault = .Some("storage:low_space") }
+            }
+        }
+        if fault is .None && (lost || now_ms >= r.sample_ms) {
+            if !original_root(root) { fault = .Some("storage_changed") } else {
+                if now_ms >= r.sample_ms {
+                    r.sample_ms = now_ms.saturating_add(RENDITION_SAMPLE_MS)
+                    sample_renditions(mut r, mut g, root, now_ms)
+                }
+                if !write_renditions(mut r, g, root) { fault = .Some("storage") }
+            }
+        }
+        r.rows = g.status()
+        r.group = .Some(move g)
+        if fault is .Some(reason) { fail_rendition(mut r, reason, reason == "storage_changed", now_ms) }
+    }
+}
+
+/// The daemon's shutdown. Pump and `poll_renditions` until it answers false.
+priv fn close_renditions(mut desk: RenditionDesk, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    desk.closed = true
+    for r in mut desk.runs {
+        r.desired = false
+        halt_rendition(mut r, false, now_ms)
+    }
+}
+
+/// False after a failure of a whole ladder, or a stop that left one unfinished.
+priv fn renditions_ok(desk: RenditionDesk) -> bool { desk.runs.all { r => r.fault is .None } }
+
+/// Extra time for each output pump. Every rendition takes a whole raw frame.
+priv fn rendition_pump_us(desk: RenditionDesk) -> u64 {
+    let n = 0u64
+    for r in desk.runs { if r.group is .Some(g) { n += g.live() } }
+    n * 1000
+}
+
+/// Routes for the token-guarded listener, which serves `<rung>/` below them.
+/// Each take has its own directory, so an old player never sees a new take
+/// under old segment numbers without reloading the master playlist.
+priv fn rendition_publications(desk: RenditionDesk, mut routes: Vec<freemix.live_web.HlsRoute>) {
+    for r in desk.runs {
+        if !rendition_wants(r) || r.published.is_empty() { continue }
+        if r.root is .Some(root) {
+            routes.push(freemix.live_web.HlsRoute {
+                target: "${r.plan.target}", directory: root.path.clone(), expected: .Some(root.identity),
+            })
+        }
+    }
+}
+
+priv fn rendition_state(r: RenditionRun) -> str {
+    if r.latched { return "failed" }
+    if r.stopping { return "draining" }
+    if r.group is .None { return if r.desired { "waiting_for_source" } else { "off" } }
+    if r.published.is_empty() { return "starting" }
+    let live = 0u64
+    let stalled = false
+    for row in r.rows {
+        if row.end is .Some(_) { continue }
+        live += 1
+        if row.sink is .Some(st) && st.phase == .Stalled { stalled = true }
+    }
+    if stalled { "congested" } else if live < r.rows.len() { "degraded" } else { "live" }
+}
+
+priv fn rendition_rung_report(r: RenditionRun, i: u64) -> RenditionRungReport {
+    let rung = r.plan.ladder.rungs[i]
+    let out = RenditionRungReport {
+        rung: i, width: rung.width, height: rung.height, video_kbps: rung.video_kbps, audio_kbps: rung.audio_kbps,
+        published: rendition_wants(r) && r.published.contains(i),
+    }
+    if i < r.variants.len() && r.variants[i] is .Some(v) {
+        out.bandwidth_bps = v.bandwidth_bps
+        out.codecs = .Some(v.codecs.clone())
+    }
+    if i >= r.rows.len() { return move out }
+    let row = r.rows[i].clone()
+    out.ticks = row.ticks
+    let failed = false
+    if row.end is .Some(end) {
+        out.reason = .Some(rendition_reason(end))
+        failed = end != .Stopped
+    }
+    out.state = match row.phase {
+        .Live => if out.published { "live" } else { "starting" },
+        .Draining => if failed { "failed" } else { "draining" },
+        .Ended => if row.complete || (!failed && row.ticks == 0) { "finished" } else { "failed" },
+    }
+    if row.sink is .Some(st) {
+        if row.phase == .Live && st.phase == .Stalled { out.state = "congested" }
+        out.queued = st.queued_frames
+        out.encoded = st.encoded_frames
+    }
+    move out
+}
+
+/// Empty without grants.
+priv fn describe_renditions(desk: RenditionDesk) -> Vec<RenditionReport> {
+    let out: Vec<RenditionReport> = []
+    for r in desk.runs {
+        let rungs: Vec<RenditionRungReport> = []
+        for i in 0..r.plan.ladder.rungs.len() { rungs.push(rendition_rung_report(r, i)) }
+        out.push(RenditionReport {
+            target: r.plan.target, output: r.plan.output.value, state: rendition_state(r), reason: r.fault.clone(),
+            take: r.take, segment_seconds: r.plan.ladder.seconds, ticks: r.counts.ticks, dropped: r.counts.dropped,
+            skipped: r.counts.skipped, silent: r.counts.silent, gaps: r.gaps, free_bytes: r.free_bytes, rungs: move rungs,
+        })
+    }
+    out
+}
+
+priv fn rendition_failure_code(reason: str) -> freemix.protocol.OutputFailureCode {
+    match reason {
+        "storage:low_space" => .DiskFull,
+        "storage" | "storage:unavailable" | "storage_changed" | "directory_exists" | "incomplete" => .WriteError,
+        "too_slow" => .FellBehind,
+        _ => .Unknown,
+    }
+}
+
+/// Each ladder as the one stream target it is, for the snapshot and the
+/// stream status that every client already understands. A ladder that lost
+/// renditions is still on air, with the loss in `fault`.
+priv fn rendition_destinations(desk: RenditionDesk) -> Vec<DestinationStatus> {
+    let out: Vec<DestinationStatus> = []
+    for r in desk.runs {
+        let state = rendition_state(r)
+        let d = DestinationStatus {
+            kind: "stream", id: r.plan.target, output: .Some(r.plan.output.value), desired: r.desired, generation: r.take,
+            state: if state == "degraded" { "live" } else { state.clone() }, fault: r.fault.clone(),
+            accepted: r.counts.ticks, dropped: r.counts.dropped, elapsed_ms: r.elapsed_ms, free_bytes: r.free_bytes,
+        }
+        let live = 0u64
+        for row in r.rows {
+            if row.end is .Some(_) { continue }
+            live += 1
+            if row.sink is .Some(st) {
+                d.queued = std.num.max<u64>(d.queued, st.queued_frames)
+                d.encoded = if live == 1 { st.encoded_frames } else { std.num.min<u64>(d.encoded, st.encoded_frames) }
+                d.samples = st.accepted_samples
+            }
+        }
+        if state == "degraded" { d.fault = .Some("${live} of ${r.rows.len()} renditions") }
+        if r.latched { d.failure = .Some(freemix.protocol.OutputFailure.new(rendition_failure_code(r.fault ?? ""))) }
+        if rendition_wants(r) && !r.published.is_empty() && r.free_bytes is .Some(free) {
+            d.local = .Some(freemix.protocol.StreamLocalStatus {
+                segments: r.segments.to_u32(), target_duration_ms: r.target_ms.to_u32(), free_bytes: free,
+            })
+        }
+        out.push(move d)
+    }
+    out
+}

@@ -1,0 +1,179 @@
+namespace freemix.live_web
+
+// The master playlist over a ladder of HLS outputs in `<directory>/<0..7>`,
+// and what must be true of a rung before it is listed there.
+
+/// Enough of a segment for its tables, its first audio and the first keyframe.
+priv const RENDITION_HEAD_BYTES: u64 = 32_768
+/// What the encoders' `aac` produces.
+priv const RENDITION_AUDIO_CODEC: str = "mp4a.40.2"
+
+/// One line pair of the master playlist.
+@derive(Eq, Show)
+pub struct RenditionVariant {
+    /// 0 to 7, its directory.
+    pub rung: u64
+    pub width: u64
+    pub height: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    /// The most any segment needs, transport included.
+    pub bandwidth_bps: u64
+    pub average_bps: u64
+    pub codecs: str
+}
+
+/// What a rung has really published.
+@derive(Eq, Show)
+pub struct RenditionSample {
+    pub media_sequence: u64
+    /// Of the listed segments, in order.
+    pub durations_ns: Vec<u64>
+    pub target_duration_ms: u64
+    /// From the newest segment's own parameter set.
+    pub codecs: str
+    /// The newest segment's size over its duration.
+    pub measured_bps: u64
+    /// The encoder has finished this playlist.
+    pub ended: bool
+}
+
+/// The rates to declare for an encoder whose maximum is its rate and whose
+/// buffer holds two seconds, as every sink has: a segment may also contain a
+/// whole buffer. A tenth and 40 kb/s cover the transport stream around it.
+pub fn rendition_rates(video_kbps: u64, audio_kbps: u64, seconds: u64) -> (u64, u64) {
+    let long = std.num.max<u64>(seconds, 1)
+    let burst = (video_kbps * 2 + long - 1) / long
+    ((video_kbps + burst + audio_kbps) * 1100 + 40_000, (video_kbps + audio_kbps) * 1100 + 40_000)
+}
+
+priv fn rendition_hex(b: u8) -> str {
+    let table = "0123456789abcdef"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    "${table[hi..hi + 1]}${table[lo..lo + 1]}"
+}
+
+/// The RFC 6381 name of the H.264 stream in a transport stream's first bytes.
+/// A segment starts with its parameter sets, so they lie inside one packet.
+/// PES and table bytes cannot match: their start codes have the high bit set.
+priv fn avc_codec(head: [u8]) -> Option<str> {
+    if head.len() < 188 || head[0] != 0x47 { return .None }
+    let i = 4u64
+    while i + 7 <= head.len() {
+        let unit = head[i + 3]
+        if head[i] == 0 && head[i + 1] == 0 && head[i + 2] == 1 && unit < 128 && (unit & 31) == 7 && (unit & 96) != 0 {
+            let (profile, flags, level) = (head[i + 4], head[i + 5], head[i + 6])
+            if profile != 66 && profile != 77 && profile != 100 { return .None }
+            if level < 10 || level > 62 { return .None }
+            return .Some("avc1.${rendition_hex(profile)}${rendition_hex(flags)}${rendition_hex(level)}")
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn segment_head(root: Root, rung: str, leaf: str) -> Option<(Vec<u8>, u64)> needs { std.sys.Fs } {
+    let .Some((raw, len)) = open_media(root, .Some(rung.clone()), leaf) else { return .None }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    let want = std.num.min<u64>(len, RENDITION_HEAD_BYTES)
+    if want == 0 { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(want)
+    if (try std.sys.Fs.read_at(fd, 0, want, mut bytes)).is_err() || bytes.len() != want { return .None }
+    .Some((std.bytes.Bytes.into_vec(move bytes), len))
+}
+
+/// Reads rung `rung` as a viewer would. `.None` until it has a well-formed
+/// playlist of independent segments and the newest one starts with H.264, or
+/// if either directory is no longer the one its creator pinned.
+pub fn rendition_sample(directory: str, expected: std.sys.FileId, rung: u64, rung_id: std.sys.FileId)
+    -> Option<RenditionSample> needs { std.sys.Fs } {
+    if rung > 7 { return .None }
+    let .Some(root) = approve(directory) else { return .None }
+    if root.id != .Some(expected) { return .None }
+    let .Some(inner) = approve("${directory}/${rung}") else { return .None }
+    if inner.id != .Some(rung_id) { return .None }
+    let name = "${rung}"
+    let .Some(text) = read_playlist(root, .Some(name.clone())) else { return .None }
+    let id = freemix.network.HlsRenditionId { value: rung + 1 }
+    let .Ok(list) = (try freemix.network.HlsPlaylistMetadata.parse_m3u8(text, id, 1)) else { return .None }
+    if list.segments.is_empty() { return .None }
+    let durations: Vec<u64> = []
+    for segment in list.segments {
+        if media_type(segment.uri) != .Some("video/mp2t") || !segment.independent { return .None }
+        durations.push(segment.duration_ns)
+    }
+    let last = list.segments[list.segments.len() - 1]
+    let .Some((head, len)) = segment_head(root, name, last.uri) else { return .None }
+    let .Some(video) = avc_codec(head) else { return .None }
+    let ms = std.num.max<u64>(last.duration_ns / 1_000_000, 1)
+    .Some(RenditionSample {
+        media_sequence: list.media_sequence, durations_ns: move durations,
+        target_duration_ms: list.target_duration_ns / 1_000_000,
+        codecs: "${video},${RENDITION_AUDIO_CODEC}", measured_bps: len * 8000 / ms, ended: list.end_list,
+    })
+}
+
+priv fn comparable_end(s: RenditionSample) -> u64 {
+    let n = s.durations_ns.len()
+    s.media_sequence + (if s.ended { n.saturating_sub(1) } else { n })
+}
+
+/// Whether the segments both rungs list have the same lengths, so a player
+/// may change from one to the other at any of them. Rungs with no number in
+/// common yet are not compared. A finished playlist's last segment is cut
+/// wherever the stream stopped, so it does not count.
+pub fn renditions_aligned(a: RenditionSample, b: RenditionSample, tolerance_ns: u64) -> bool {
+    let first = std.num.max<u64>(a.media_sequence, b.media_sequence)
+    let end = std.num.min<u64>(comparable_end(a), comparable_end(b))
+    let n = first
+    while n < end {
+        let x = a.durations_ns[n - a.media_sequence]
+        let y = b.durations_ns[n - b.media_sequence]
+        let off = if x > y { x - y } else { y - x }
+        if off > tolerance_ns { return false }
+        n += 1
+    }
+    true
+}
+
+/// `29.970`
+priv fn frame_rate_text(num: u64, den: u64) -> str {
+    let milli = (num * 1000 + den / 2) / den
+    let part = "${milli % 1000}"
+    while part.len() < 3 { part = "0${part}" }
+    "${milli / 1000}.${part}"
+}
+
+priv fn codec_text(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !name_byte(b) && b != '.' && b != ',' { return false }
+    }
+    s.len() > 0 && s.len() <= 128
+}
+
+/// The master playlist, in the order given, or `.None` for a list no player
+/// should be sent.
+pub fn rendition_master(variants: [RenditionVariant]) -> Option<str> {
+    if variants.len() == 0 || variants.len() > freemix.network.HLS_MAX_MASTER_VARIANTS { return .None }
+    let out = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+    let seen: Vec<u64> = []
+    for v in variants {
+        if v.rung > 7 || seen.contains(v.rung) || v.width == 0 || v.height == 0 || v.fps_num == 0 || v.fps_den == 0 ||
+            v.average_bps == 0 || v.bandwidth_bps < v.average_bps || !codec_text(v.codecs) { return .None }
+        seen.push(v.rung)
+        out.push("#EXT-X-STREAM-INF:BANDWIDTH=${v.bandwidth_bps},AVERAGE-BANDWIDTH=${v.average_bps}")
+        out.push(",RESOLUTION=${v.width}x${v.height},FRAME-RATE=${frame_rate_text(v.fps_num, v.fps_den)}")
+        out.push(",CODECS=\"${v.codecs}\"\n${v.rung}/index.m3u8\n")
+    }
+    .Some(out)
+}
+
+/// Replaces `<directory>/index.m3u8` in one step, so a reader sees the old
+/// list or the new one. False if the directory is not the pinned one.
+pub fn publish_renditions_master(directory: str, expected: std.sys.FileId, text: str) -> bool needs { std.sys.Fs } {
+    let .Some(root) = approve(directory) else { return false }
+    if root.id != .Some(expected) { return false }
+    (try std.sys.Fs.write_atomic("${directory}/index.m3u8", std.bytes.of_str(text))).is_ok()
+}

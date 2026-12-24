@@ -40,8 +40,10 @@ priv fn muxer_name(c: SinkContainer) -> str {
 /// `delay_moov` keeps the edit list that hides AAC priming, which `empty_moov` would lose.
 priv const MOVFLAGS: str = "+frag_keyframe+delay_moov+default_base_moof"
 
-priv fn add_wav(mut args: Vec<str>, path: str) {
-    add(mut args, ["-map", "1:a:0", "-c:a", "pcm_s24le", "-rf64", "auto", "-f", "wav", "file:${path}"])
+priv fn add_wav(mut args: Vec<str>, path: str, tracks: bool) {
+    add(mut args, ["-map", "1:a:0"])
+    if tracks { add_main_pair(mut args) }
+    add(mut args, ["-c:a", "pcm_s24le", "-rf64", "auto", "-f", "wav", "file:${path}"])
 }
 
 priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
@@ -55,7 +57,7 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             }
             if container == .Mp4 { add(mut args, ["-movflags", MOVFLAGS]) }
             add(mut args, ["-f", muxer_name(container), "file:${path}"])
-            if wav is .Some(w) { add_wav(mut args, w) }
+            if wav is .Some(w) { add_wav(mut args, w, spec.tracks.is_some()) }
         }
         .Segments { dir, container, seconds, wav } => {
             add(mut args, [
@@ -65,7 +67,7 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             if container == .Mp4 { add(mut args, ["-segment_format_options", "movflags=${MOVFLAGS}"]) }
             // Relative to the child's directory, so a `%` in `dir` is never a pattern.
             args.push(if container == .Mp4 { "seg-%05d.mp4" } else { "seg-%05d.mkv" })
-            if wav { add_wav(mut args, "${dir}/audio.wav") }
+            if wav { add_wav(mut args, "${dir}/audio.wav", spec.tracks.is_some()) }
         }
         .Hls { seconds, window, .. } => {
             let flags = if window == 0 { "independent_segments+temp_file" } else {
@@ -112,11 +114,12 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
         "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", progress, "-stats_period", "0.5", "-y",
         "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", size,
         "-framerate", rate.clone(), "-i", "pipe:0",
-        "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:3",
+        "-f", "f32le", "-ar", "48000", "-ac", "${sink_audio_channels(spec.tracks)}", "-i", "pipe:3",
     ]
     if preset is .Some(p) { add(mut args, ["-fpre", p.clone()]) }
+    add(mut args, ["-map", "0:v:0", "-map", "1:a:0"])
+    if spec.tracks is .Some(tracks) { add_track_maps(mut args, tracks) }
     add(mut args, [
-        "-map", "0:v:0", "-map", "1:a:0",
         "-vf",
         picture_filter(spec),
         "-s", "${width}x${height}", "-pix_fmt", "yuv420p", "-r", rate, "-fps_mode", "cfr",
@@ -126,8 +129,10 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
         "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
         "-bufsize:v", "${spec.video_kbps * 2}k", "-g", "${gop}",
         "-force_key_frames", "expr:gte(t,n_forced*${spec.keyframe_s})",
-        "-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2",
     ])
+    if spec.tracks is .Some(tracks) { add_track_codecs(mut args, tracks, spec.audio_kbps) } else {
+        add(mut args, ["-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2"])
+    }
     add_target(mut args, spec)?
     args
 }

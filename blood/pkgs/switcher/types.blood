@@ -391,13 +391,18 @@ pub struct StingerSlotState {
     pub phase: StingerPhase
 }
 
-/// Stream inventory entry with distinct armed and running flags.
-@derive(Eq, Hash, Show, std.Json)
+/// Stream inventory entry with distinct armed and running flags. It has no
+/// JSON form, so `starts` cannot reach a project file or a client.
+@derive(Eq, Hash, Show)
 pub struct StreamState {
     pub target: u64
     pub name: str
     pub armed: bool
     pub running: bool
+    /// How often `running` has gone from false to true in this inventory
+    /// entry. Whoever samples the state now and then sees a stop and start
+    /// in between by this number. Loaded and newly added entries have zero.
+    pub starts: u64 = 0
 }
 
 /// Recorder slot with armed and running flags.

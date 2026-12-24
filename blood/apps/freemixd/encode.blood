@@ -45,12 +45,19 @@ priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink
             }
         }
         spec.target = move next
+    } else if spec.target is .Hls { seconds, window, .. } && d.hls_base is .Some(base) {
+        spec.target = .Hls { dir: rendition_dir(base, d.status.generation + 1), seconds, window }
     } else if d.status.backup && d.alternate is .Some(target) {
         spec.target = target.clone()
     }
     match (try freemix.live_sink.Sinks.open(spec)) {
         .Ok(handle) => {
             d.handle = .Some(handle)
+            if spec.target is .Hls { .. } {
+                d.spec.target = spec.target.clone()
+                d.status.local = .None
+                d.next_playlist_ms = 0
+            }
             d.status.generation += 1
             d.status.state = opening_state(d)
             d.segment_count = 0
@@ -109,11 +116,13 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
                     d.status.finalized += 1
                     if d.recorder && d.take == take && st.encoded_frames > 0 { d.confirmed = true }
                 }
-                else if !(d.spec.target is .Cmaf { .. }) && !d.latched {
+                else if !(d.spec.target is .Cmaf { .. }) && !d.latched && (d.recorder || d.take == take) {
                     output_failed(mut d, "encoder did not finalize the output", now_ms, .WriteError)
                 }
             },
-            .Err(error) => output_failed(mut d, sink_error(error), now_ms),
+            .Err(error) => {
+                if d.recorder || d.take == take { output_failed(mut d, sink_error(error), now_ms) }
+            },
         }
         let _ = d.finishing.try_remove(i)
     }
@@ -180,8 +189,14 @@ priv fn opening_state(d: Destination) -> str {
     if d.recorder && d.confirmed { "recording" } else { "starting" }
 }
 
-priv fn set_desired(mut d: Destination, desired: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
-    if d.status.desired != desired {
+priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.ShowState, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    let restart = false
+    if !d.recorder && d.status.kind == "stream" && show.switcher.stream_state(d.status.id) is .Some(stream) {
+        restart = desired && d.status.desired && d.starts != stream.starts
+        d.starts = stream.starts
+    }
+    if restart { finish_segment(mut d, now_ms) }
+    if d.status.desired != desired || restart {
         d.status.desired = desired
         d.attempts = 0
         d.retry_at = 0
@@ -190,6 +205,7 @@ priv fn set_desired(mut d: Destination, desired: bool, now_ms: u64) needs { free
         d.status.elapsed_ms = 0
         d.status.bitrate_kbps = 0
         d.status.remaining_alert_seconds = .None
+        d.status.local = .None
         d.confirmed = false
         if desired {
             d.take += 1
@@ -212,7 +228,7 @@ priv fn push_pair(
         .Ok(.Queued) => {
             d.segment_count += 1
             d.status.accepted += 1
-            d.status.samples += audio.len() / 2
+            d.status.samples += audio.len() / freemix.live_sink.sink_audio_channels(d.spec.tracks)
         },
         .Ok(.Dropped) => {
             d.status.dropped += 1
@@ -230,17 +246,48 @@ priv fn push_pair(
     }
 }
 
+/// The mix a recording has without extra tracks: its output's, or Program.
+priv fn main_mix(output: Option<u64>, mixer: freemix.live_audio.LiveAudio) -> Option<[f32]> {
+    if output is .Some(number) { return mixer.output(freemix.types.OutputId { value: number }) }
+    .Some(mixer.program())
+}
+
+/// Makes the slot's mapped block, or says why it has none.
+priv fn mapped_fault(mut desk: RecordTrackDesk, mixer: freemix.live_audio.LiveAudio, main: [f32], channels: u64) -> Option<str> {
+    finish_record_tracks(mut desk, mixer, main) catch { e => return .Some(e.message.clone()) }
+    if main.is_empty() || record_track_block(desk).len() != main.len() / 2 * channels {
+        return .Some("the recording tracks do not fit the encoder")
+    }
+    .None
+}
+
 priv fn encode_picture(
     mut d: Destination, rgba: [u8], mixer: freemix.live_audio.LiveAudio, now_ms: u64,
 ) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
-    if d.status.output is .Some(number) {
-        if mixer.output(freemix.types.OutputId { value: number }) is .Some(samples) {
-            push_pair(mut d, rgba, samples, now_ms)
-        } else {
-            finish_segment(mut d, now_ms)
-            output_failed(mut d, "output has no audio mix", now_ms)
-        }
-    } else { push_pair(mut d, rgba, mixer.program(), now_ms) }
+    let output = d.status.output
+    let .Some(main) = main_mix(output, mixer) else {
+        finish_segment(mut d, now_ms)
+        output_failed(mut d, "output has no audio mix", now_ms)
+        return
+    }
+    if d.spec.tracks.is_none() {
+        push_pair(mut d, rgba, main, now_ms)
+        return
+    }
+    // A recording with tracks never falls back to the plain mix: its encoder
+    // reads wider blocks, and a skipped tick would shift all later sound.
+    let channels = freemix.live_sink.sink_audio_channels(d.spec.tracks)
+    let fault: Option<str> = .Some("the recording tracks are not running")
+    if d.tracks.take() is .Some(desk) {
+        fault = mapped_fault(mut desk, mixer, main, channels)
+        d.status.tracks = record_track_reports(desk)
+        if fault.is_none() { push_pair(mut d, rgba, record_track_block(desk), now_ms) }
+        d.tracks = .Some(move desk)
+    }
+    if fault is .Some(reason) {
+        finish_segment(mut d, now_ms)
+        output_failed(mut d, reason, now_ms, .CaptureFailed)
+    }
 }
 
 /// Scene and transition rendering for the native output routes.
@@ -312,13 +359,27 @@ priv fn render_route(
     }
 }
 
+/// The file capability stays with the playlist publisher. The frame fan-out
+/// itself only needs sinks, so callers cannot accidentally republish a route.
+priv fn encode_outputs(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter,
+        DisplayProbe, freemix.process.Processes, std.sys.Fs } {
+    sync_renditions(mut live.renditions, show, now_ms)
+    output_tick(mut live, show, p, now_ms)
+    publish_renditions(mut live.renditions, now_ms)
+}
+
+priv fn output_pump_us(live: MediaState) -> u64 {
+    iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill) + rendition_pump_us(live.renditions)
+}
+
 /// Render each distinct route once, then borrow the same pixels for every
 /// matching encoder and display. Free the frame before rendering another route.
 priv fn output_tick(
     mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64,
 ) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
     freemix.process.Processes } {
-    if live.destinations.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
+    if live.destinations.is_empty() && live.renditions.runs.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
         live.iso.plans.is_empty() && live.virtual_cameras.lanes.is_empty() { return }
     let routes: Vec<PictureRoute> = []
     let windows: Vec<(freemix.presenter.Route, PictureRoute)> = []
@@ -335,11 +396,12 @@ priv fn output_tick(
     }
     for slot in mut live.destinations {
         let desired = wants_output(slot, show)
-        set_desired(mut slot, desired, now_ms)
+        set_desired(mut slot, desired, show, now_ms)
         if !desired || slot.latched || slot.retry_at > now_ms { continue }
-        if slot.spec.target is .Cmaf { .. } && !slot.finishing.is_empty() { continue }
+        if !slot.recorder && !slot.finishing.is_empty() { continue }
         if !routes.contains(slot.route) { routes.push(slot.route) }
     }
+    rendition_pictures(live.renditions, mut routes)
     virtual_routes(live.virtual_cameras, mut routes)
     let i = live.output_caches.len()
     while i > 0 {
@@ -363,7 +425,7 @@ priv fn output_tick(
         }
         for slot in mut live.destinations {
             if slot.route != route || !slot.status.desired || slot.latched || slot.retry_at > now_ms { continue }
-            if slot.spec.target is .Cmaf { .. } && !slot.finishing.is_empty() { continue }
+            if !slot.recorder && !slot.finishing.is_empty() { continue }
             match result {
                 .Ok(frame) => {
                     if live.audio is .Some(mixer) {
@@ -380,6 +442,13 @@ priv fn output_tick(
                 },
             }
         }
+        if !live.renditions.runs.is_empty() {
+            if live.meters.error.is_none() {
+                feed_renditions(mut live.renditions, route, result, live.audio, show.current_frame, now_ms)
+            } else {
+                feed_renditions(mut live.renditions, route, result, .None, show.current_frame, now_ms)
+            }
+        }
         if !live.virtual_cameras.lanes.is_empty() {
             let picture: Option<freemix.types.RawVideo> = match move result {
                 .Ok(frame) => .Some(move frame), .Err(_) => .None,
@@ -393,9 +462,10 @@ priv fn output_tick(
     }
     if live.presenting { refresh_screens(mut live, p, unavailable) }
     if !routes.is_empty() { live.gpu_composites = PictureRenderer.gpu_composites() }
-    if !live.destinations.is_empty() || live.key_fill.sink.is_some() || live.iso.group.is_some() {
-        let _ = try freemix.live_sink.Sinks.pump(iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill))
+    if !live.destinations.is_empty() || !live.renditions.runs.is_empty() || live.key_fill.sink.is_some() || live.iso.group.is_some() {
+        let _ = try freemix.live_sink.Sinks.pump(output_pump_us(live))
         let _ = poll_key_fill(mut live.key_fill, now_ms)
+        let _ = poll_renditions(mut live.renditions, now_ms)
     }
 }
 
@@ -426,7 +496,7 @@ priv fn refresh_screens(mut live: MediaState, p: freemix.model.Project, unavaila
 
 priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
     needs { freemix.live_sink.Sinks, std.sys.Clock } {
-    if live.destinations.is_empty() && live.iso.plans.is_empty() && live.key_fill.plan.is_none() { return true }
+    if live.destinations.is_empty() && live.renditions.runs.is_empty() && live.iso.plans.is_empty() && live.key_fill.plan.is_none() { return true }
     let start = std.sys.Clock.now() / 1_000_000
     let ok = true
     if draining {
@@ -437,9 +507,10 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
         }
         request_iso(mut live.iso, false, start)
         request_key_fill(mut live.key_fill, false, start)
+        close_renditions(mut live.renditions, start)
     }
     loop {
-        let budget = if draining { 10_000u64 } else { iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill) }
+        let budget = if draining { 10_000u64 } else { output_pump_us(live) }
         if (try freemix.live_sink.Sinks.pump(budget)).is_err() { ok = false }
         let now = std.sys.Clock.now() / 1_000_000
         let pending = false
@@ -451,6 +522,7 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
         // Before the deadline below, which matches the ISO desk's own.
         if poll_iso(mut live.iso, now) { pending = true }
         if poll_key_fill(mut live.key_fill, now) { pending = true }
+        if poll_renditions(mut live.renditions, now) { pending = true }
         if !draining || !pending { break }
         if now.saturating_sub(start) >= 18_000 {
             for slot in mut live.destinations {
@@ -464,5 +536,5 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
         }
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    ok && iso_ok(live.iso) && key_fill_ok(live.key_fill)
+    ok && iso_ok(live.iso) && key_fill_ok(live.key_fill) && renditions_ok(live.renditions)
 }

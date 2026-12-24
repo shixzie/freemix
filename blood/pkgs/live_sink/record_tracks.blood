@@ -1,0 +1,149 @@
+namespace freemix.live_sink
+
+// Named audio tracks inside one recording (AU-010). The sound pipe carries
+// one interleaved block per frame: the ordinary stereo mix first, then every
+// track's channels. FFmpeg reads that one stream and copies channels out of it
+// for each track, so all tracks share one clock, one file and, in a managed
+// recording, one fragment. The stereo mix stays the first, default track and
+// remains the only content of the WAV sidecar.
+
+pub const SINK_MAX_AUDIO_CHANNELS: u64 = 64
+/// Beside the ordinary mix.
+pub const SINK_MAX_TRACKS: u64 = freemix.record.MAX_RECORDER_TRACKS - 1
+
+@derive(Copy, Eq, Show)
+pub enum SinkTrackCodec {
+    /// Mono or stereo tracks, in either container.
+    Aac
+    /// Lossless and up to 16 channels, only in Matroska.
+    Pcm24
+}
+
+@derive(Eq, Show)
+pub struct SinkTrack {
+    pub name: str
+    pub channels: u64
+}
+
+@derive(Eq, Show)
+pub struct SinkTracks {
+    pub tracks: Vec<SinkTrack>
+    pub codec: SinkTrackCodec = .Aac
+    /// The ordinary mix, which is always AAC.
+    pub main: str = "Program"
+}
+
+/// Channels in every pushed block.
+pub fn SinkTracks.channels(t: SinkTracks) -> u64 {
+    let n: u64 = 2
+    for track in t.tracks { n += track.channels }
+    n
+}
+
+/// Interleaved channels of a sink's sound: two unless it has tracks.
+pub fn sink_audio_channels(tracks: Option<SinkTracks>) -> u64 {
+    if tracks is .Some(t) { t.channels() } else { 2 }
+}
+
+/// Everything the container, a managed recording or the pipe could not honour.
+/// `target` and `recording` are the spec's own.
+pub fn check_sink_tracks(t: SinkTracks, target: SinkTarget, recording: Option<RecordPlan>) fails { SinkError } {
+    let container = match target {
+        .File { container, .. } => container
+        .Segments { container, .. } => container
+        _ => fail SinkError.InvalidSpec { detail: "audio tracks need a file recording" }
+    }
+    if t.codec == .Pcm24 && (container != .Mkv || recording is .Some(_)) {
+        bad("PCM tracks need a Matroska recording")?
+    }
+    if t.tracks.is_empty() || t.tracks.len() > SINK_MAX_TRACKS { bad("a recording has 1 to ${SINK_MAX_TRACKS} extra audio tracks")? }
+    if !freemix.record.valid_track_name(t.main) { bad("an audio track name is empty, too long or has a control character")? }
+    let names: Vec<str> = [std.text.ascii_lower_str(t.main)]
+    let widest: u64 = if t.codec == .Aac { 2 } else { freemix.record.MAX_TRACK_CHANNELS }
+    for track in t.tracks {
+        if !freemix.record.valid_track_name(track.name) { bad("an audio track name is empty, too long or has a control character")? }
+        let name = std.text.ascii_lower_str(track.name)
+        if names.contains(name) { bad("two audio tracks share a name")? }
+        names.push(name)
+        between(track.channels, 1, widest, "channels of an audio track")?
+    }
+    if t.channels() > SINK_MAX_AUDIO_CHANNELS { bad("the audio tracks have over ${SINK_MAX_AUDIO_CHANNELS} channels")? }
+}
+
+/// Whether FFmpeg's `-filters` and `-encoders` listings have what tracks need.
+priv fn track_tools(filters: str, encoders: str) -> bool { listed(filters, "pan") && listed(encoders, "pcm_s24le") }
+
+/// Copies `width` channels from `first` on. Ones and single inputs only, which
+/// FFmpeg remaps without touching a sample.
+priv fn track_filter(first: u64, width: u64) -> str {
+    let out = if width == 1 { "pan=mono" } else if width == 2 { "pan=stereo" } else { "pan=${width}c" }
+    for i in 0..width { out.push("|c${i}=c${first + i}") }
+    out
+}
+
+priv fn track_kbps(width: u64, audio_kbps: u64) -> u64 {
+    if width == 1 { std.num.max<u64>(32, audio_kbps / 2) } else { audio_kbps }
+}
+
+/// One more use of the sound pipe per track, after the ordinary mix's own map.
+priv fn add_track_maps(mut args: Vec<str>, t: SinkTracks) {
+    for _ in 0..t.tracks.len() { add(mut args, ["-map", "1:a:0"]) }
+}
+
+/// Takes the place of the ordinary mix's audio options. Names are whole
+/// arguments, never part of a filter or a shell line.
+priv fn add_track_codecs(mut args: Vec<str>, t: SinkTracks, audio_kbps: u64) {
+    add(mut args, [
+        "-ar", "48000", "-filter:a:0", track_filter(0, 2), "-c:a:0", "aac", "-b:a:0", "${audio_kbps}k",
+        "-metadata:s:a:0", "title=${t.main}", "-metadata:s:a:0", "handler_name=${t.main}", "-disposition:a:0", "default",
+    ])
+    let first: u64 = 2
+    for i in 0..t.tracks.len() {
+        let track = t.tracks[i]
+        let n = i + 1
+        add(mut args, ["-filter:a:${n}", track_filter(first, track.channels)])
+        match t.codec {
+            .Aac => add(mut args, ["-c:a:${n}", "aac", "-b:a:${n}", "${track_kbps(track.channels, audio_kbps)}k"])
+            .Pcm24 => add(mut args, ["-c:a:${n}", "pcm_s24le"])
+        }
+        add(mut args, [
+            "-metadata:s:a:${n}", "title=${track.name}", "-metadata:s:a:${n}", "handler_name=${track.name}",
+            "-disposition:a:${n}", "0",
+        ])
+        first += track.channels
+    }
+}
+
+/// For a WAV that FFmpeg itself writes from the same pipe.
+priv fn add_main_pair(mut args: Vec<str>) { add(mut args, ["-af", track_filter(0, 2)]) }
+
+/// What the extra tracks add to a recording, for its free-space estimate.
+pub fn SinkTracks.kbps(t: SinkTracks, audio_kbps: u64) -> u64 {
+    let n: u64 = 0
+    for track in t.tracks {
+        n += match t.codec { .Aac => track_kbps(track.channels, audio_kbps), .Pcm24 => track.channels * 1152 }
+    }
+    n
+}
+
+/// Samples per channel in an interleaved block, or `None` if it does not hold
+/// whole samples or is longer than two seconds.
+priv fn block_samples(values: u64, channels: u64) -> Option<u64> {
+    if channels == 0 || values % channels != 0 || values > SINK_AUDIO_RATE * 2 * channels { return .None }
+    .Some(values / channels)
+}
+
+/// A second of queued sound in bytes, whatever its width. FFmpeg reads audio
+/// ahead of video, so more than this means it stopped.
+priv fn audio_limit(channels: u64) -> u64 { SINK_AUDIO_RATE * 4 * channels }
+
+/// The ordinary mix alone, for the stereo sidecar of a managed recording.
+priv fn main_pair(block: [f32], channels: u64, mut out: Vec<f32>) {
+    out.clear()
+    let i: u64 = 0
+    while i + channels <= block.len() {
+        out.push(block[i])
+        out.push(block[i + 1])
+        i += channels
+    }
+}

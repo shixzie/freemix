@@ -165,6 +165,7 @@ pub fn check_iso_lanes(lanes: [IsoLane], limits: IsoLimits) fails { IsoError } {
         let spec = lane.spec
         check_sink_spec(spec) catch { error => fail IsoError.InvalidLane { input: lane.camera.input, error } }
         if spec.recording is .None { iso_bad("every camera needs a managed recording")? }
+        if spec.tracks is .Some(_) { iso_bad("a camera recording has no extra audio tracks")? }
         if spec.fps_num != lanes[0].spec.fps_num || spec.fps_den != lanes[0].spec.fps_den {
             iso_bad("every camera must use the group's frame rate")?
         }

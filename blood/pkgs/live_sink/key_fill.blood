@@ -158,6 +158,7 @@ pub fn check_key_fill(fill: SinkSpec, key: SinkSpec) fails { KeyFillError } {
     if !alike { kf_bad("fill and key must use the same kind of file, HLS, RTMP or SRT target")? }
     if kf_same_place(fill.target, key.target) { kf_bad("fill and key must go to different places")? }
     if fill.recording is .Some(_) || key.recording is .Some(_) { kf_bad("fill and key cannot be managed recordings")? }
+    if fill.tracks is .Some(_) || key.tracks is .Some(_) { kf_bad("fill and key have no extra audio tracks")? }
 }
 
 /// Opens both encoders for one acquisition. An invalid pair opens nothing. If

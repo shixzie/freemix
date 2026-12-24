@@ -2,8 +2,6 @@ namespace freemix.live_sink
 
 /// One write's share, so a fast sink cannot hold up the others.
 priv const WRITE_CHUNK: u64 = 1_048_576
-/// A second of audio. FFmpeg reads audio ahead of video, so more than this means it stopped.
-priv const AUDIO_LIMIT: u64 = 384_000
 priv const STALL_SHOWN_NS: u64 = 1_000_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 
@@ -20,6 +18,10 @@ priv struct Sink {
     num: u64
     den: u64
     queue_frames: u64
+    /// Interleaved in every audio block: stereo, then any extra tracks.
+    channels: u64 = 2
+    /// The stereo part of a wider block, for a managed WAV.
+    pair: Vec<f32> = []
     stall_ns: u64
     drain_ns: u64
     /// Offered audio minus offered video, in samples times `num`.
@@ -206,7 +208,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
             t.next += 1
             t.sinks.push(Sink {
                 id, directory_id, proc, frame_bytes: spec.width * spec.height * 4, num: spec.fps_num, den: spec.fps_den,
-                queue_frames: spec.queue_frames, stall_ns: spec.stall_ms * NS_PER_MS,
+                queue_frames: spec.queue_frames, channels: sink_audio_channels(spec.tracks), stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, writer: move writer, storage_backup: backup,
             })
@@ -235,21 +237,23 @@ priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutco
     if rgba.len() != s.frame_bytes {
         fail SinkError.BadFrame { detail: "frame has ${rgba.len()} bytes, not ${s.frame_bytes}" }
     }
-    if master.len() % 2 != 0 || master.len() > SINK_AUDIO_RATE * 4 {
-        fail SinkError.BadFrame { detail: "audio block has ${master.len()} values" }
+    let .Some(samples) = block_samples(master.len(), s.channels) else {
+        fail SinkError.BadFrame { detail: "audio block has ${master.len()} values for ${s.channels} channels" }
     }
-    let samples = master.len() / 2
     let skew = s.skew + (samples * s.num).to_i64() - (SINK_AUDIO_RATE * s.den).to_i64()
     if skew >= s.num.to_i64() || skew <= 0 - s.num.to_i64() {
         fail SinkError.BadFrame { detail: "audio block of ${samples} samples does not match the frame rate" }
     }
     s.skew = skew
-    if s.video.len() >= s.queue_frames || s.audio.len() - s.audio_at > AUDIO_LIMIT {
+    if s.video.len() >= s.queue_frames || s.audio.len() - s.audio_at > audio_limit(s.channels) {
         s.dropped += 1
         return .Dropped
     }
     if s.writer.take() is .Some(w) {
-        let ok = queue_pcm(mut w, master)
+        let ok = if s.channels == 2 { queue_pcm(mut w, master) } else {
+            main_pair(master, s.channels, mut s.pair)
+            queue_pcm(mut w, s.pair)
+        }
         s.writer = .Some(move w)
         if !ok {
             s.dropped += 1

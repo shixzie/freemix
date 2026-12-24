@@ -1019,6 +1019,7 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
                 return .Ok([])
             }
             state.streams[index].running = running
+            if running { state.streams[index].starts += 1 }
             .Ok([SwitcherEvent.StreamRunningChanged { target, running }])
         }
         .ArmRecorder { slot, armed } => {

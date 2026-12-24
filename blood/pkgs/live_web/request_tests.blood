@@ -93,3 +93,32 @@ test "parsing never traps on arbitrary bytes" (seed: u64, mut t: std.Tape) {
         let _ = allowed_host(s)
     }
 }
+
+test "stream start: a query never changes which HLS file is served" {
+    let plain = HlsFile { target: "5", rung: .None, leaf: "index.m3u8", kind: "application/vnd.apple.mpegurl" }
+    let nested = HlsFile { target: "5", rung: .Some("0"), leaf: "seg-000001.ts", kind: "video/mp2t" }
+    for query in ["", "?", "?t=1", "?a=/../x", "??", "?x=/v1/hls/6/index.m3u8", "?_HLS_msn=4&_HLS_part=1", "?%00"] {
+        assert hls_file("/v1/hls/5/index.m3u8${query}") == .Some(plain.clone())
+        assert hls_file("/v1/hls/5/0/seg-000001.ts${query}") == .Some(nested.clone())
+    }
+}
+
+test "stream start: a query cannot supply a missing part of an HLS path" {
+    for path in ["", "?", "/", "/v1/hls", "/v1/hls/", "/v1/hls/5", "/v1/hls/5/", "/v1/hls//index.m3u8", "/v1/hls/5/0", "/v1/hls/5/0/",
+        "/v1/hls/5/8/index.m3u8", "/v1/hls/5/0/0/index.m3u8", "/v1/hls/5/../index.m3u8", "/v1/hls/5/notes.txt",
+        "/v1/hls/5/index.m3u8/", "/v1/hls/5/index.m3u8%3Fa=1", "/v1/hls/5/index.m3u8#a", "/v2/hls/5/index.m3u8",
+        "/live/index.m3u8"] {
+        for query in ["", "?", "?/index.m3u8", "?/v1/hls/5/index.m3u8"] { assert hls_file("${path}${query}") is .None }
+    }
+    for path in ["/v1/hls?/5/index.m3u8", "/v1/hls/?5/index.m3u8", "/v1/hls/5?/index.m3u8", "/v1/hls/5/?index.m3u8",
+        "/v1/hls/5/index?.m3u8", "?/v1/hls/5/index.m3u8"] { assert hls_file(path) is .None }
+}
+
+test "stream start: a request keeps its query out of the other routing checks" {
+    let .Ready { request } = parse("GET /v1/hls/5/index.m3u8?token=x HTTP/1.1\r\nHost: a\r\n\r\n") else {
+        assert false
+        return
+    }
+    // The token is taken from the header alone.
+    assert request.bearer is .None && hls_file(request.path) is .Some(file) && file.target == "5"
+}

@@ -71,6 +71,9 @@ pub fn surface_view(core: freemix.control.ControlCore, media: std.sync.Mutex<Med
             if slot.status.kind == "recorder" && recorder_sample(slot.status).realized == .Recording { view.recording = true }
             if slot.status.kind == "stream" && stream_state(slot.status) is .Live | .Congested { view.streaming = true }
         }
+        for run in live.renditions.runs {
+            if rendition_wants(run) && !run.published.is_empty() { view.streaming = true }
+        }
         for meter in live.meters.inputs {
             if meter.muted { continue }
             view.peaks.push(freemix.automation.SurfacePeak {

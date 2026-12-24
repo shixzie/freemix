@@ -52,6 +52,8 @@ pub struct DaemonRuntimeOptions {
     /// Camera recordings granted for this launch. Empty records none.
     iso: IsoLaunch = IsoLaunch {}
     recorder_formats: RecorderFormats = RecorderFormats {}
+    record_tracks: RecordTrackRequests = RecordTrackRequests {}
+    renditions: RenditionLaunch = RenditionLaunch {}
     direct: DirectLaunch = DirectLaunch {}
     delays: LiveDelayLaunch = LiveDelayLaunch {}
     decks: Vec<DeckLaunch> = []
@@ -268,6 +270,8 @@ pub fn daemon_help_text() -> str {
     out.push("  --input-triggers FILE          run saved shortcuts as Operator on input and timer events\n")
     out.push("                                (absolute path to a protected JSON file outside projects)\n")
     out.push(RECORDER_FORMAT_HELP)
+    out.push(RECORD_TRACKS_HELP)
+    out.push(RENDITIONS_HELP)
     out.push(DIRECT_HELP)
     out.push(ISO_HELP)
     out.push(LIVE_DELAY_HELP)
@@ -524,7 +528,9 @@ priv fn resolve_options_with_tokens(
     let (peers, omt) = take_omt_options(local)?
     let (pages, srt) = take_srt_options(peers)?
     let (recorders, browser) = take_browser_options(pages)?
-    let (sound, formats) = take_recorder_formats(recorders)?
+    let (tracks, formats) = take_recorder_formats(recorders)?
+    let (streams, record_tracks) = take_record_tracks(tracks)?
+    let (sound, renditions) = take_rendition_options(streams)?
     let (voices, plugins) = take_plugin_options(sound)?
     let (drawing, guests) = take_guest_options(voices)?
     let (ordinary, telestrator) = take_telestrator_option(drawing)?
@@ -586,12 +592,16 @@ priv fn resolve_options_with_tokens(
             }
             check_recorder_formats(formats, options.native)?
             options.recorder_formats = formats
+            check_record_track_options(record_tracks, options.native)?
+            options.record_tracks = move record_tracks
             check_iso_launch(secrets.iso, options.native)?
             options.iso = move secrets.iso
             check_live_delay_launch(secrets.delays, options.native.is_some())?
             options.delays = move secrets.delays
             check_key_fill_launch(secrets.key_fill, options.native)?
             options.key_fill = move secrets.key_fill
+            check_rendition_launch(renditions, options.native, options.key_fill)?
+            options.renditions = move renditions
             options.linear_video = secrets.linear_video
             check_virtual_launch(secrets.virtual_cameras, options.native.is_some())?
             options.virtual_cameras = move secrets.virtual_cameras

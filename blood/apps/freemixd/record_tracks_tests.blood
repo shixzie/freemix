@@ -1,0 +1,150 @@
+namespace freemixd_main
+
+priv fn rtd_args(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+priv fn rtd_refusal(items: [str]) -> str {
+    match (try take_record_tracks(rtd_args(items))) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+priv fn rtd_requests(items: [str]) -> RecordTrackRequests fails { freemix.daemon_arguments.ArgError } {
+    let (_, requests) = take_record_tracks(rtd_args(items))?
+    requests
+}
+
+priv fn rtd_config(first: str, second: Option<str>) -> freemix.daemon_arguments.DaemonConfig {
+    let c = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    c.record_program = .Some(first.clone())
+    c.record_program_2 = second.clone()
+    c
+}
+
+test "record tracks: options name channels per slot and leave every other argument" {
+    let (rest, r) = take_record_tracks(rtd_args([
+        "serve", "show.freemix", "--record-track", "Host = strip:3", "--record-track=Mics=strip:4.mono+aux:B.r",
+        "--record-program", "a.mp4", "--record-track-2", "Clean=output:12", "--record-track-codec-2=pcm", "--record-wav",
+    ]))?
+    assert rest == rtd_args(["serve", "show.freemix", "--record-program", "a.mp4", "--record-wav"])
+    assert r.first.plans.len() == 2 && r.first.codec is .None && r.second.codec == .Some(.Pcm24)
+    let strip = freemix.live_audio.RecordTap.Strip { input: freemix.types.InputId { value: 3 } }
+    assert r.first.plans[0].name == "Host" && r.first.plans[0].picks.len() == 2
+    assert r.first.plans[0].picks[0] == (freemix.live_audio.RecordPick { tap: strip, side: .Left })
+    assert r.first.plans[0].picks[1] == (freemix.live_audio.RecordPick { tap: strip, side: .Right })
+    assert r.first.plans[1].picks[0].side == .Mono
+    assert r.first.plans[1].picks[1] == (freemix.live_audio.RecordPick { tap: .Bus { source: .Aux { bus: 2 } }, side: .Right })
+    let .Some(t) = record_sink_tracks(r.first) else { assert false; return }
+    assert t.channels() == 6 && t.codec == .Aac && t.tracks[1].name == "Mics" && t.tracks[1].channels == 2
+    assert record_sink_tracks(RecordTrackRequest {}) is .None
+    for bad in ["Host", "=master", "Host=", "Host=strip:0", "Host=strip:03", "Host=strip:3.x", "Host=aux:H", "Host=master+", "Host=mix:17"] {
+        assert rtd_refusal(["--record-track", bad.clone()]) != ""
+    }
+    assert rtd_refusal(["--record-track", "--record-wav"]).contains("missing value")
+    assert rtd_refusal(["--record-track-codec=flac"]).contains("aac or pcm")
+    assert rtd_refusal(["--record-track-codec=aac", "--record-track-codec", "pcm"]).contains("duplicate")
+}
+
+test "record tracks: what the recorder or its file cannot hold is refused at launch" {
+    check_record_track_options(RecordTrackRequests {}, .None)?
+    let one = rtd_requests(["--record-track", "Host=strip:3", "--allow-record-strip", "3"])?
+    check_record_track_options(one, .Some(rtd_config("a.mp4", .None)))?
+    assert (try check_record_track_options(one, .None)).is_err()
+    let two = rtd_requests(["--record-track-2", "Host=strip:3", "--allow-record-strip=3"])?
+    assert (try check_record_track_options(two, .Some(rtd_config("a.mp4", .None)))).is_err()
+    check_record_track_options(two, .Some(rtd_config("a.mp4", .Some("b.mp4"))))?
+    assert (try check_record_track_options(rtd_requests(["--record-track-codec", "aac"])?, .Some(rtd_config("a.mp4", .None)))).is_err()
+    let pcm = rtd_requests(["--record-track", "All=aux:A+aux:B", "--record-track-codec=pcm"])?
+    check_record_track_options(pcm, .Some(rtd_config("a.mkv", .None)))?
+    assert (try check_record_track_options(pcm, .Some(rtd_config("a.mp4", .None)))).is_err()
+    for items in [["--record-track", "All=aux:A+aux:B"], ["--record-track", "Program=master"], ["--record-track", "A=master.l+master.l"]] {
+        assert (try check_record_track_options(rtd_requests(items)?, .Some(rtd_config("a.mkv", .None)))).is_err()
+    }
+}
+
+test "record tracks: a strip is recorded only with its own launch grant" {
+    let config = rtd_config("a.mp4", .None)
+    for (items, why) in [
+        (["--record-track", "Host=strip:3"].to_vec(), "--allow-record-strip 3"),
+        (["--record-track", "Host=strip:3", "--allow-record-strip", "4"].to_vec(), "--allow-record-strip 3"),
+        (["--record-track", "Host=strip:3", "--allow-record-strip", "3", "--allow-record-strip", "4"].to_vec(), "--allow-record-strip 4"),
+        (["--allow-record-strip", "3"].to_vec(), "--allow-record-strip 3"),
+    ] {
+        match (try check_record_track_options(rtd_requests(items)?, .Some(config.clone()))) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains(why)
+        }
+    }
+    for bad in ["0", "03", "x", "strip:3"] { assert rtd_refusal(["--allow-record-strip", bad.clone()]) != "" }
+    assert rtd_refusal(["--allow-record-strip", "3", "--allow-record-strip=3"]).contains("duplicate")
+    assert RECORD_TRACKS_HELP.contains("A MUTED INPUT IS STILL RECORDED IN FULL")
+    // Another source under an allowed number is not recorded.
+    let show = freemix.engine.ShowState.demo()
+    let id = show.inputs[0].id.value
+    let desk = open_record_tracks(rtd_requests(["--record-track", "Host=strip:${id}", "--allow-record-strip", "${id}"])?, 1, show)?
+    show.inputs[0].generation += 1
+    let mixer = freemix.live_audio.LiveAudio.new(freemix.model.Project {}, show)?
+    capture_record_tracks(mut desk, true, mixer, show, [])
+    let _ = mixer.render(show, [])?
+    match (try finish_record_tracks(mut desk, mixer, mixer.program())) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("restart to allow it again")
+    }
+    assert record_track_block(desk).is_empty()
+}
+
+test "record tracks: a saved recorder map keeps its names and order, and split files are refused" {
+    let map = freemix.record.RecorderTrackMap.from_document(
+        "freemix-record-track-map 1\ninventory master 2\ninventory aux:2 2\ntrack 4d6978 master 0 master 1\ntrack 426f6f7468 aux:2 1\n")?
+    let plans = record_plans_of_map(map)?
+    assert plans.len() == 2 && plans[0].name == "Mix" && plans[1].name == "Booth"
+    assert plans[0].picks[1] == (freemix.live_audio.RecordPick { tap: .Bus { source: .Master }, side: .Right })
+    assert plans[1].picks.len() == 1 && plans[1].picks[0] == (freemix.live_audio.RecordPick { tap: .Bus { source: .Aux { bus: 2 } }, side: .Right })
+    assert (try record_plans_of_map(map.with_layout(.SplitPerTrack))).is_err()
+    let wide = freemix.record.RecorderTrackMap.from_document("freemix-record-track-map 1\ninventory master 4\ntrack 4d master 3\n")?
+    assert (try record_plans_of_map(wide)).is_err()
+}
+
+test "record tracks: a desk follows its recorder and never yields a tick without its tracks" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_2997
+    let id = show.inputs[0].id.value
+    let mixer = freemix.live_audio.LiveAudio.new(freemix.model.Project {}, show)?
+    let desk = open_record_tracks(rtd_requests(["--record-track", "Host=strip:${id}.l", "--allow-record-strip", "${id}"])?, 1, show)?
+    let samples = 0u64
+    for tick in 0..12 {
+        let on = tick >= 2 && tick < 10
+        let frames = mixer.next_frames()
+        let sound: Vec<f32> = Vec.filled(frames * 2, 0.25f32)
+        let sources = [freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: sound }]
+        capture_record_tracks(mut desk, on, mixer, show, sources)
+        let _ = mixer.render(show, sources)?
+        if !on {
+            assert (try finish_record_tracks(mut desk, mixer, mixer.program())).is_err() && record_track_block(desk).is_empty()
+            continue
+        }
+        finish_record_tracks(mut desk, mixer, mixer.program())?
+        let block = record_track_block(desk).to_vec()
+        assert block.len() == frames * 3
+        for f in 0..frames { assert block[3 * f + 2] == 0.25 && block[3 * f] == mixer.program()[2 * f] }
+        samples += frames
+    }
+    // Eight frames at 30000/1001 from tick 2.
+    assert samples == 10 * 48_000 * 1001 / 30_000 - 2 * 48_000 * 1001 / 30_000
+    assert record_track_reports(desk) == [RecordTrackReport { name: "Host", channels: 1 }].to_vec()
+    let absent = rtd_requests(["--record-track", "Nobody=strip:999", "--allow-record-strip", "999"])?
+    assert (try open_record_tracks(absent, 1, show)).is_err()
+    // A source that is not there faults the slot instead of recording without it.
+    let missing = open_record_tracks(rtd_requests(["--record-track", "Nobody=output:999"])?, 1, show)?
+    capture_record_tracks(mut missing, true, mixer, show, [])
+    let _ = mixer.render(show, [])?
+    match (try finish_record_tracks(mut missing, mixer, mixer.program())) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("not in the show")
+    }
+    // An ordinary recorder's desk does nothing.
+    let plain = RecordTrackDesk { request: RecordTrackRequest {} }
+    capture_record_tracks(mut plain, true, mixer, show, [])
+    assert plain.tracks is .None && plain.fault is .None
+}

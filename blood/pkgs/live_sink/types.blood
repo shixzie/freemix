@@ -60,6 +60,8 @@ pub struct RecordPlan {
 pub struct SinkSpec {
     pub target: SinkTarget
     pub recording: Option<RecordPlan> = .None
+    /// More named audio tracks in a file. They widen the block that `push` takes.
+    pub tracks: Option<SinkTracks> = .None
     /// The size of the frames `push` takes. Even, as 4:2:0 video needs.
     pub width: u64
     pub height: u64
@@ -197,6 +199,8 @@ pub struct SinkCaps {
     pub hevc_videotoolbox: bool = false
     /// The filters that encode another size than the one given.
     pub scaling: bool = false
+    /// The filter and encoder that extra audio tracks use.
+    pub audio_tracks: bool = false
 }
 
 /// `ffmpeg` is a `PATH` name or an absolute path. Secrets wait in `secret_dir` (the user's
@@ -218,6 +222,7 @@ pub service Sinks {
     /// Queues one tightly packed RGBA8 frame (alpha is ignored) with its interleaved stereo block
     /// at 48 kHz. On rational rates block lengths alternate; from any starting phase their sum
     /// must stay within one sample of the video's duration. Dropped ticks count towards it.
+    /// With `tracks`, every sample is that stereo pair and then each track's channels in order.
     fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError }
     /// Moves queued data for every sink until it is gone or `budget_us` has passed, and advances
     /// stops, stalls and exits. A budget of 0 makes one nonblocking pass, which moves about one
@@ -311,6 +316,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     between(spec.height, 16, 8192, "height")?
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
     check_picture(spec)?
+    if spec.tracks is .Some(tracks) { check_sink_tracks(tracks, spec.target, spec.recording)? }
     between(spec.fps_num, 1, 1_000_000, "fps_num")?
     between(spec.fps_den, 1, 1_000_000, "fps_den")?
     if spec.fps_num < spec.fps_den || spec.fps_num > spec.fps_den * 240 { bad("frame rate must be 1 to 240")? }

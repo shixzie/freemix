@@ -1,0 +1,220 @@
+namespace freemix.live_sink
+
+priv fn rt_tracks(codec: SinkTrackCodec, widths: [u64]) -> SinkTracks {
+    let tracks: Vec<SinkTrack> = []
+    for w in widths { tracks.push(SinkTrack { name: "Track ${tracks.len() + 1}", channels: w }) }
+    SinkTracks { tracks, codec }
+}
+
+priv fn rt_file(container: SinkContainer) -> SinkTarget { .File { path: "/rec/a.mp4", container, wav: .None } }
+
+priv fn rt_ok(t: SinkTracks, target: SinkTarget, managed: bool) -> bool {
+    let plan: Option<RecordPlan> = if managed { .Some(RecordPlan {}) } else { .None }
+    (try check_sink_tracks(t, target, plan)).is_ok()
+}
+
+/// What FFmpeg's `pan` does with a filter made only of copies.
+priv fn rt_pan(filter: str, block: [f32], channels: u64) -> Vec<f32> {
+    let from: Vec<u64> = []
+    for part in std.text.split(filter, "|") {
+        let at = std.text.find(part, "=c") ?? part.len()
+        if part.starts_with("c") && at < part.len() { from.push(std.num.parse_u64(part[at + 2..]) ?? 999) }
+    }
+    let out: Vec<f32> = []
+    for f in 0..block.len() / channels { for c in from { out.push(block[f * channels + c]) } }
+    out
+}
+
+test "record tracks: containers and managed recordings take only what they can hold" {
+    let aac = rt_tracks(.Aac, [2, 1])
+    let pcm = rt_tracks(.Pcm24, [2, 6, 16])
+    assert rt_ok(aac, rt_file(.Mp4), true) && rt_ok(aac, rt_file(.Mp4), false) && rt_ok(aac, rt_file(.Mkv), false)
+    assert rt_ok(pcm, rt_file(.Mkv), false)
+    assert !rt_ok(pcm, rt_file(.Mp4), true) && !rt_ok(pcm, rt_file(.Mp4), false) && !rt_ok(pcm, rt_file(.Mkv), true)
+    assert !rt_ok(aac, .Hls { dir: "/h", seconds: 2, window: 6 }, false)
+    assert rt_ok(aac, .Segments { dir: "/s", container: .Mp4, seconds: 2, wav: false }, false)
+    assert !rt_ok(rt_tracks(.Aac, []), rt_file(.Mkv), false) && !rt_ok(rt_tracks(.Aac, [3]), rt_file(.Mkv), false)
+    assert !rt_ok(rt_tracks(.Pcm24, [0]), rt_file(.Mkv), false) && !rt_ok(rt_tracks(.Pcm24, [17]), rt_file(.Mkv), false)
+    assert rt_ok(rt_tracks(.Pcm24, [16, 16, 16, 14]), rt_file(.Mkv), false)
+    assert !rt_ok(rt_tracks(.Pcm24, [16, 16, 16, 15]), rt_file(.Mkv), false)
+    let many: Vec<u64> = Vec.filled(31, 1u64)
+    assert rt_ok(rt_tracks(.Aac, many), rt_file(.Mp4), true)
+    many.push(1)
+    assert !rt_ok(rt_tracks(.Aac, many), rt_file(.Mp4), true)
+    for name in ["", "a\nb", "TRACK 1", "program"] {
+        let named = rt_tracks(.Aac, [2, 1])
+        named.tracks[1].name = name.clone()
+        assert !rt_ok(named, rt_file(.Mp4), true)
+    }
+}
+
+test "record tracks: every track copies its own channels from the one sound pipe" {
+    let t = rt_tracks(.Pcm24, [2, 1, 3])
+    t.tracks[1].name = "Ana|c0=c9; rm -x"
+    let args: Vec<str> = []
+    add_track_maps(mut args, t)
+    assert args == ["-map", "1:a:0", "-map", "1:a:0", "-map", "1:a:0"].to_vec()
+    args.clear()
+    add_track_codecs(mut args, t, 160)
+    for (option, value) in [
+        ("-filter:a:0", "pan=stereo|c0=c0|c1=c1"), ("-c:a:0", "aac"), ("-b:a:0", "160k"), ("-disposition:a:0", "default"),
+        ("-filter:a:1", "pan=stereo|c0=c2|c1=c3"), ("-c:a:1", "pcm_s24le"),
+        ("-filter:a:2", "pan=mono|c0=c4"), ("-disposition:a:2", "0"),
+        ("-filter:a:3", "pan=3c|c0=c5|c1=c6|c2=c7"),
+        ("-metadata:s:a:2", "title=Ana|c0=c9; rm -x"), ("-metadata:s:a:2", "handler_name=Ana|c0=c9; rm -x"),
+    ] { assert has_pair(args, option, value) }
+    assert !args.contains("-ac") && !args.contains("-b:a:1")
+    args.clear()
+    add_track_codecs(mut args, rt_tracks(.Aac, [2, 1]), 160)
+    assert has_pair(args, "-b:a:1", "160k") && has_pair(args, "-b:a:2", "80k")
+    assert rt_tracks(.Aac, [2, 1]).kbps(160) == 240 && t.kbps(160) == 6 * 1152
+    assert track_kbps(1, 32) == 32
+    let filters = " .. pan A->A x\n"
+    assert track_tools(filters, " A....D pcm_s24le x\n") && !track_tools(filters, "") && !track_tools("", " A....D pcm_s24le x\n")
+}
+
+test "record tracks: packed signals come back whole from filters and sidecar" {
+    let t = rt_tracks(.Pcm24, [2, 1, 3])
+    let channels = t.channels()
+    assert channels == 8 && sink_audio_channels(.Some(t)) == 8 && sink_audio_channels(.None) == 2
+    // Sample `f` of channel `c` is c * 1000 + f.
+    let block: Vec<f32> = []
+    for f in 0..1601 { for c in 0..channels { block.push((c * 1000 + f).to_f32()) } }
+    let first: u64 = 0
+    for width in [2u64, 2, 1, 3] {
+        let got = rt_pan(track_filter(first, width), block, channels)
+        assert got.len() == 1601 * width
+        for i in 0..got.len() { assert got[i] == ((first + i % width) * 1000 + i / width).to_f32() }
+        first += width
+    }
+    let pair: Vec<f32> = []
+    main_pair(block, channels, mut pair)
+    assert pair == rt_pan("pan=stereo|c0=c0|c1=c1", block, channels)
+    main_pair(pair.clone(), 2, mut pair)
+    assert pair.len() == 3202
+}
+
+test "record tracks: blocks of a fractional rate are counted per channel" {
+    let total: u64 = 0
+    for n in 0..30 {
+        let samples = (n + 1) * 48_000 * 1001 / 30_000 - n * 48_000 * 1001 / 30_000
+        assert block_samples(samples * 7, 7) == .Some(samples)
+        assert block_samples(samples * 7 + 1, 7) is .None
+        total += samples
+    }
+    assert total == 48_048
+    // For two channels both limits are what the sink had before.
+    assert block_samples(SINK_AUDIO_RATE * 4, 2) is .Some(_) && block_samples(SINK_AUDIO_RATE * 4 + 2, 2) is .None
+    assert audio_limit(2) == 384_000 && audio_limit(64) == 32 * 384_000 && block_samples(0, 0) is .None
+}
+
+priv fn rt_spec(container: SinkContainer, wav: Option<str>, tracks: Option<SinkTracks>) -> SinkSpec {
+    let spec = spec_for(.File { path: "/rec/a.mp4", container, wav: wav.clone() })
+    spec.tracks = tracks.clone()
+    spec
+}
+
+priv fn rt_count(args: [str], word: str) -> u64 {
+    let n: u64 = 0
+    for a in args { if a == word { n += 1 } }
+    n
+}
+
+test "record tracks: a spec with tracks widens the pipe and one without keeps its arguments" {
+    let plain = sink_args(rt_spec(.Mkv, .Some("/rec/a.wav"), .None), .None)?
+    assert rt_count(plain, "1:a:0") == 2 && rt_count(plain, "-ac") == 2 && has_pair(plain, "-ac", "2")
+    assert has_pair(plain, "-c:a", "aac") && has_pair(plain, "-b:a", "160k") && !plain.contains("-af")
+    let spec = rt_spec(.Mkv, .Some("/rec/a.wav"), .Some(rt_tracks(.Pcm24, [2, 6])))
+    let args = sink_args(spec, .None)?
+    // The mix, two tracks and the WAV, which takes the mix alone.
+    assert rt_count(args, "1:a:0") == 4 && rt_count(args, "-ac") == 1 && has_pair(args, "-ac", "10")
+    assert has_pair(args, "-filter:a:2", "pan=6c|c0=c4|c1=c5|c2=c6|c3=c7|c4=c8|c5=c9")
+    assert has_pair(args, "-af", "pan=stereo|c0=c0|c1=c1") && args[args.len() - 1] == "file:/rec/a.wav"
+    let managed = rt_spec(.Mp4, .Some("/rec/a.wav"), .Some(rt_tracks(.Aac, [2, 1])))
+    managed.recording = .Some(RecordPlan {})
+    check_sink_spec(managed)?
+    let piped = sink_args(managed, .None)?
+    assert has_pair(piped, "-ac", "5") && !piped.contains("-af") && piped[piped.len() - 1] == "pipe:1"
+    managed.tracks = .Some(rt_tracks(.Pcm24, [2]))
+    assert refused(managed)
+    let caps = SinkCaps {
+        version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+        rtmp: true, rtmps: true, srt: true, private_options: true
+    }
+    assert (try caps.require_spec(spec)) is .Err(.Missing { .. })
+    caps.require_spec(rt_spec(.Mkv, .None, .None))?
+    caps.audio_tracks = true
+    caps.require_spec(spec)?
+}
+
+test "record tracks: camera groups and key pairs refuse extra tracks" {
+    let lane = iso_lane(2)
+    lane.spec.tracks = .Some(rt_tracks(.Aac, [2]))
+    assert iso_refused([iso_lane(1), lane], IsoLimits {})
+    let fill = kf_spec("fill")
+    check_key_fill(fill, kf_spec("key"))?
+    fill.tracks = .Some(rt_tracks(.Aac, [2]))
+    assert (try check_key_fill(fill, kf_spec("key"))) is .Err(.InvalidPair { .. })
+}
+
+/// A sink with no child: only its queues are used.
+priv fn rt_sink(channels: u64) -> Sink {
+    Sink {
+        id: 1, proc: 0, frame_bytes: 4, num: 30_000, den: 1001, queue_frames: 8, channels, stall_ns: 1, drain_ns: 1
+        progress_ns: 0, preset: .None, hidden: [], outputs: []
+    }
+}
+
+test "record tracks: the queue takes whole wide blocks and its sidecar only the mix" {
+    let s = rt_sink(5)
+    let book = RecordBook { name: "a.mp4", wav: true, fps_num: 30_000, fps_den: 1001 }
+    s.writer = .Some(RecordWriter { minimum: 0, book })
+    let pixel = [1u8, 2, 3, 4]
+    let total: u64 = 0
+    for n in 0..5 {
+        let due = iso_due(n)
+        let block: Vec<f32> = []
+        for _ in 0..due { for x in [0.5f32, -0.5, 0.25, 0.125, 1.0] { block.push(x) } }
+        // The mix alone, or a torn sample, is not a block for this sink.
+        assert (try push_tick(mut s, pixel, block[0..due * 2 / 5 * 5], 0)) is .Err(.BadFrame { .. })
+        assert (try push_tick(mut s, pixel, block[1..], 0)) is .Err(.BadFrame { .. })
+        assert push_tick(mut s, pixel, block, 0)? == .Queued
+        total += due
+    }
+    assert s.samples == total && s.accepted == 5 && s.dropped == 0 && s.audio.len() == total * 5 * 4
+    // 0.25 is the third channel of the last sample.
+    let at = s.audio.len() - 12
+    assert s.audio[at..at + 4].to_vec() == [0u8, 0, 128, 62].to_vec()
+    let .Some(w) = s.writer.take() else { assert false; return }
+    // Stereo PCM24, as the header and recovery expect.
+    assert w.held == total * 6 && w.pcm.len() == 5
+    let .Some(first) = w.pcm.pop_front() else { assert false; return }
+    assert first[0..6].to_vec() == [0u8, 0, 64, 0, 0, 192].to_vec()
+    let stereo = rt_sink(2)
+    let own: Vec<f32> = Vec.filled(iso_due(0) * 2, 0.5f32)
+    assert push_tick(mut stereo, pixel, own, 0)? == .Queued && stereo.audio.len() == iso_due(0) * 8
+}
+
+test "record tracks: the service opens a sink with tracks only with the tools for them" {
+    let encoders = " V....D libx264  x\n A....D aac  x\n A....D pcm_s24le  x\n"
+    for filters in [" .. pan A->A x\n", " .. scale V->V x\n"] {
+        provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, filters) } {
+            std.sys.Fs.make_dir_all("/rec")?
+            provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+                let spec = rt_spec(.Mkv, .None, .Some(rt_tracks(.Pcm24, [2, 1])))
+                if !Sinks.probe()?.audio_tracks {
+                    assert (try Sinks.open(spec)) is .Err(.Missing { .. }) && !std.sys.Fs.exists("/rec/a.mp4")?
+                    continue
+                }
+                let handle = Sinks.open(spec)?
+                let frame: Vec<u8> = Vec.filled(64 * 48 * 4, 7u8)
+                let sound: Vec<f32> = Vec.filled(1601 * 5, 0.0f32)
+                assert Sinks.push(handle, frame, sound)? == .Queued
+                assert (try Sinks.push(handle, frame, sound[0..3204])) is .Err(.BadFrame { .. })
+                assert Sinks.status(handle)?.accepted_samples == 1601
+                let args = Sinks.log(handle)?
+                assert args.contains("-ac 5") && args.contains("pan=mono|c0=c4") && args.contains("title=Track 2")
+            }
+        }
+    }
+}

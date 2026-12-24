@@ -1,0 +1,454 @@
+namespace freemixd_main
+
+priv struct RendSeen {
+    frames: u64 = 0
+    red: u8 = 0
+    stopped: bool = false
+    aborted: bool = false
+}
+
+/// Which sink misbehaves, counted from 1 over all takes. Zero is none.
+@derive(Copy)
+priv struct RendTrouble {
+    /// Fails after its third frame.
+    dying: u64 = 0
+    /// Creates its directory but never a playlist.
+    blank: u64 = 0
+    /// Cuts its segments elsewhere.
+    skewed: u64 = 0
+    /// Nothing opens.
+    broken: bool = false
+    /// A stop never completes.
+    stuck: bool = false
+}
+
+priv fn rend_answer(c: RendSeen, handle: freemix.live_sink.SinkHandle, t: RendTrouble) -> freemix.live_sink.SinkStatus {
+    let dead = handle.id == t.dying && c.frames == 3
+    let done = c.stopped && !t.stuck
+    let phase: freemix.live_sink.SinkPhase = if dead { .Failed { reason: .Pipe } }
+        else if c.aborted { .Failed { reason: .Aborted } } else if done { .Finished }
+        else if c.stopped { .Draining } else { .Running }
+    freemix.live_sink.SinkStatus {
+        handle, phase, ended: dead || c.aborted || done, accepted_frames: c.frames, accepted_samples: c.red.to_u64(),
+        dropped_frames: 0, repaired_values: 0, queued_frames: 0, queued_bytes: 0, encoded_frames: c.frames, encoded_us: 0,
+        output_bytes: 0,
+    }
+}
+
+/// The start of a transport stream segment with a High profile parameter set.
+priv fn rend_segment() -> Vec<u8> {
+    let out: Vec<u8> = [0x47, 0x41, 0, 0x30, 0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x67, 100, 0, 31]
+    while out.len() < 376 { out.push(255) }
+    out
+}
+
+/// Publishes in memory, at once, what an encoder would. It launches nothing.
+priv layer RendCalls(trouble: RendTrouble): freemix.live_sink.Sinks needs { std.sys.Fs } {
+    let seen: std.sync.Mutex<Vec<RendSeen>> = std.sync.Mutex.new([])
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
+        freemix.live_sink.SinkCaps { version: "script", x264: true, videotoolbox: true, aac: true, files: true,
+            segments: true, hls: true, rtmp: true, rtmps: true, srt: true, private_options: true, scaling: true }
+    }
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let .Hls { dir, .. } = spec.target else { fail .TooManySinks }
+        if trouble.broken { fail .TooManySinks }
+        let id = seen.with { mut all =>
+            all.push(RendSeen {})
+            all.len()
+        }
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir, 493)?
+            if id != trouble.blank {
+                let length = if id == trouble.skewed { "1.500000" } else { "2.000000" }
+                let list = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                list.push("#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:${length},\nseg-000000.ts\n")
+                std.sys.Fs.write("${dir}/seg-000000.ts", rend_segment())?
+                std.sys.Fs.write_atomic("${dir}/index.m3u8", std.bytes.of_str(list))?
+            }
+            std.sys.Fs.lstat(dir)?.file_id()
+        }
+        match made {
+            .Ok(directory_id) => freemix.live_sink.SinkHandle { id, directory_id },
+            .Err(error) => fail freemix.live_sink.SinkError.Exists { path: error.path.clone() },
+        }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            let i = handle.id - 1
+            if all[i].stopped || all[i].aborted { return .Ended }
+            all[i].frames += 1
+            all[i].red = rgba[0]
+            .Queued
+        }
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => rend_answer(all[handle.id - 1], handle, trouble) }
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "/private/log" }
+    fn stop(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => all[handle.id - 1].stopped = true }
+    }
+    fn abort(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => all[handle.id - 1].aborted = true }
+    }
+    fn reap(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            freemix.live_sink.SinkReport { status: rend_answer(all[handle.id - 1], handle, trouble), log: "/private/log", outputs: [] }
+        }
+    }
+}
+
+/// Stream target 5 is HLS and 6 is SRT, both of output 1.
+priv fn rend_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 128, height: 128 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    p.outputs = [freemix.model.Output {}]
+    p.stream_targets = [
+        freemix.model.StreamTarget { id: 5, protocol: .Hls, endpoint: "hls:///live/main" },
+        freemix.model.StreamTarget { id: 6, protocol: .Srt, endpoint: "srt://192.0.2.1:9000", key: .Some("secret") },
+    ]
+    move p
+}
+
+priv fn rend_config() -> freemix.daemon_arguments.DaemonConfig { freemix.daemon_arguments.DaemonConfig.new("/show.freemix") }
+
+priv fn rend_launch(id: u64) -> RenditionLaunch fails { freemix.daemon_arguments.ArgError } {
+    let l = RenditionLaunch {}
+    set_rendition_option(mut l, "--renditions", "${id}=64x64:300:64,96x96:600:96,128x128:1200:128")?
+    move l
+}
+
+/// A show whose only stream is the ladder's, started or not.
+priv fn rend_show(p: freemix.model.Project, running: bool) -> freemix.engine.ShowState fails { freemix.engine.EngineLoadError } {
+    let bare = p.clone()
+    bare.stream_targets = []
+    bare.outputs = []
+    let show = freemix.engine.from_project(bare)?
+    show.switcher.streams = [freemix.switcher.StreamState { target: 5, name: "Web", armed: true, running }]
+    move show
+}
+
+priv fn rend_desk(p: freemix.model.Project) -> RenditionDesk fails { MediaError, freemix.daemon_arguments.ArgError } {
+    let desk = RenditionDesk {}
+    for plan in plan_renditions(p, rend_config(), rend_launch(5)?, ["/live/main"], 0, 0, IsoReserved {})? {
+        desk.runs.push(RenditionRun { plan: plan.clone() })
+    }
+    move desk
+}
+
+priv fn rend_good() -> Result<freemix.types.RawVideo, freemix.live_video.VideoError> { .Ok(iso_picture(128, 7)) }
+
+/// One media tick in the driver's order.
+priv fn rend_tick(mut desk: RenditionDesk, mut show: freemix.engine.ShowState,
+    picture: Result<freemix.types.RawVideo, freemix.live_video.VideoError>, now_ms: u64) -> bool
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs } {
+    show.current_frame += 1
+    sync_renditions(mut desk, show, now_ms)
+    let routes: Vec<PictureRoute> = []
+    rendition_pictures(desk, mut routes)
+    for route in routes { feed_renditions(mut desk, route, picture, .None, show.current_frame, now_ms) }
+    let pending = poll_renditions(mut desk, now_ms)
+    publish_renditions(mut desk, now_ms)
+    pending
+}
+
+priv fn rend_routes(desk: RenditionDesk) -> Vec<freemix.live_web.HlsRoute> {
+    let routes: Vec<freemix.live_web.HlsRoute> = []
+    rendition_publications(desk, mut routes)
+    routes
+}
+
+priv fn rend_master(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+test "renditions live: options describe one ladder per HLS target and leave the rest alone" {
+    let (rest, l) = take_rendition_options(["--headless", "--renditions=5=640x360:900:96,1280x720:3000:128",
+        "--rendition-seconds", "4", "--port", "8080"])?
+    assert rest == ["--headless", "--port", "8080"] && l.seconds == .Some(4) && l.grants.len() == 1
+    assert l.grants[0].rungs[1] == freemix.live_sink.Rendition { width: 1280, height: 720, video_kbps: 3000, audio_kbps: 128 }
+    for bad in ["5", "5=", "=640x360:900:96,1280x720:3000:128", "0=640x360:900:96,1280x720:3000:128", "5=640x360:900:96",
+        "5=640:900:96,1280x720:3000:128", "5=640x360:900,1280x720:3000", "5=640x360:49:96,1280x720:3000:128",
+        "5=640x360:900:31,1280x720:3000:128", "5=640x360:900:96,,1280x720:3000:128"] {
+        let fresh = RenditionLaunch {}
+        assert (try set_rendition_option(mut fresh, "--renditions", bad)).is_err()
+    }
+    assert (try take_rendition_options(["--renditions", "--headless"])).is_err()
+    assert (try set_rendition_option(mut l, "--rendition-seconds", "2")).is_err()
+    assert (try set_rendition_option(mut l, "--renditions", "5=640x360:900:96,1280x720:3000:128")).is_err()
+
+    let none = KeyFillLaunch {}
+    check_rendition_launch(l, .Some(rend_config()), none)?
+    assert (try check_rendition_launch(l, .None, none)).is_err()
+    let both = rend_config()
+    both.stream_targets = [5]
+    assert (try check_rendition_launch(l, .Some(both), none)).is_err()
+    let keyed = KeyFillLaunch { key: .Some(.Stream(5)) }
+    assert (try check_rendition_launch(l, .Some(rend_config()), keyed)).is_err()
+    assert (try check_rendition_launch(RenditionLaunch { seconds: .Some(2) }, .Some(rend_config()), none)).is_err()
+}
+
+test "renditions live: a plan needs its own HLS target, directory, encoders and memory" {
+    let p = rend_project()?
+    let c = rend_config()
+    let l = rend_launch(5)?
+    let dirs = ["/live/main"].to_vec()
+    let plans = plan_renditions(p, c, l, dirs, 13, 0, IsoReserved {})?
+    assert plans.len() == 1 && plans[0].route == .Output(p.outputs[0].id) && plans[0].ladder.queue_frames == 8
+    // Three renditions do not fit beside fourteen other encoders.
+    assert (try plan_renditions(p, c, l, dirs, 14, 0, IsoReserved {})).is_err()
+    assert (try plan_renditions(p, c, l, dirs, 0, freemix.live_sink.SINK_MAX_QUEUE_BYTES, IsoReserved {})).is_err()
+    for id in [6u64, 7] { assert (try plan_renditions(p, c, rend_launch(id)?, dirs, 0, 0, IsoReserved {})).is_err() }
+    let single = c.clone()
+    single.stream_targets = [5]
+    assert (try plan_renditions(p, single, l, dirs, 0, 0, IsoReserved {})).is_err()
+    for taken in ["/live", "/LIVE/main", "/live/main/0"] {
+        let denied = try plan_renditions(p, c, l, dirs, 0, 0, IsoReserved { closed: [taken.clone()] })
+        assert denied is .Err(e) && !e.message.contains("/live")
+    }
+    assert (try plan_renditions(p, c, l, ["/shows/a.freemix/live"], 0, 0, IsoReserved {})).is_err()
+    let small = p.clone()
+    small.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 96 }
+    assert (try plan_renditions(small, c, l, dirs, 0, 0, IsoReserved {})).is_err()
+    // Fast enough to outgrow what the listener serves, but only in long segments.
+    let fast = l.clone()
+    fast.grants[0].rungs[2].video_kbps = 60_000
+    fast.seconds = .Some(1)
+    assert (try plan_renditions(p, c, fast, dirs, 0, 0, IsoReserved {})).is_ok()
+    fast.seconds = .Some(10)
+    let large = try plan_renditions(p, c, fast, dirs, 0, 0, IsoReserved {})
+    assert large is .Err(e) && e.message.contains("too large")
+    let hd = 1920u64 * 1080 * 4
+    assert rendition_queue(hd, 5, 0) == .Some(8) && rendition_queue(hd * 4, 6, 0) == .Some(3)
+    assert rendition_queue(hd * 4, 8, 0) is .None
+}
+
+test "renditions live: a granted target starts with the project only when it is told to" {
+    let p = rend_project()?
+    for (startup, running, active) in [(freemix.model.StartupPolicy.ReconcileDesiredState, true, true),
+        (freemix.model.StartupPolicy.ReconcileDesiredState, false, false), (freemix.model.StartupPolicy.Stopped, true, false)] {
+        p.stream_targets[0].startup = startup
+        p.stream_targets[0].running = running
+        let show = rend_show(p, false)?
+        show.switcher.streams[0].armed = false
+        if running { show.deferred_streams.push(5) }
+        arm_renditions(mut show, p, 5)
+        assert show.switcher.streams[0].armed && show.switcher.streams[0].running == active
+        assert show.deferred_streams.contains(5) == (running && !active)
+    }
+}
+
+test "renditions live: the ladder is published once whole, follows stream commands and numbers its takes" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, false)?
+        let desk = rend_desk(p)?
+        assert !rend_tick(mut desk, mut show, rend_good(), 0) && describe_renditions(desk)[0].state == "off"
+        assert !std.sys.Fs.exists("/live/main")?
+
+        show.switcher.streams[0].running = true
+        // Nothing is launched before the output has a picture.
+        let _ = rend_tick(mut desk, mut show, .Err(.MissingBus), 10)
+        assert describe_renditions(desk)[0].state == "waiting_for_source" && rend_routes(desk).is_empty()
+        assert rend_tick(mut desk, mut show, rend_good(), 20)
+        let routes = rend_routes(desk)
+        assert routes.len() == 1 && routes[0].target == "5" && routes[0].directory == "/live/main"
+        let list = freemix.network.HlsMasterPlaylist.parse_m3u8(rend_master("/live/main/index.m3u8"))?
+        assert list.variants.len() == 3 && list.variants[2].playlist_uri == "2/index.m3u8" && list.variants[2].width == 128
+        assert list.variants[0].codecs == .Some("avc1.64001f,mp4a.40.2")
+        // The reader of single streams accepts the ladder too.
+        assert freemix.live_web.playlist_health("/live/main", routes[0].expected) is .Some(h) && h.segments == 1
+
+        // A source that disappears later is black, not a gap in the segments.
+        let _ = rend_tick(mut desk, mut show, .Err(.MissingBus), 30)
+        let report = describe_renditions(desk)[0].clone()
+        assert report.state == "live" && report.ticks == 2 && report.gaps == 1 && report.take == 1
+        assert report.rungs.all { r => r.published && r.state == "live" && r.ticks == 2 }
+        let row = rendition_destinations(desk)[0].clone()
+        assert row.kind == "stream" && row.id == 5 && stream_state(row) == .Live && row.local is .Some(_) && row.samples == 0
+        assert rendition_sinks(desk) == 3 && rendition_pump_us(desk) == 3000
+
+        show.switcher.streams[0].running = false
+        assert !rend_tick(mut desk, mut show, rend_good(), 40)
+        assert rend_routes(desk).is_empty() && describe_renditions(desk)[0].state == "off" && renditions_ok(desk)
+        // What was published stays, and the next take does not touch it.
+        assert rend_master("/live/main/index.m3u8").contains("2/index.m3u8")
+        show.switcher.streams[0].running = true
+        assert rend_tick(mut desk, mut show, rend_good(), 50)
+        assert rend_routes(desk)[0].directory == "/live/main-002"
+        close_renditions(mut desk, 60)
+        assert !poll_renditions(mut desk, 60) && renditions_ok(desk)
+        let _ = rend_tick(mut desk, mut show, rend_good(), 70)
+        assert describe_renditions(desk)[0].take == 2 && rend_routes(desk).is_empty()
+    } }
+}
+
+test "renditions live: a lost rendition leaves the master playlist and nothing else" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble { dying: 1 }) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        for i in 0..6 { let _ = rend_tick(mut desk, mut show, rend_good(), i * 33) }
+        let report = describe_renditions(desk)[0].clone()
+        assert report.state == "degraded" && report.reason is .None && report.ticks == 6
+        assert report.rungs[0].state == "failed" && report.rungs[0].reason.is_some() && !report.rungs[0].published
+        assert report.rungs[1].ticks == 6 && report.rungs[2].published
+        let list = freemix.network.HlsMasterPlaylist.parse_m3u8(rend_master("/live/main/index.m3u8"))?
+        assert list.variants.len() == 2 && list.variants[0].playlist_uri == "1/index.m3u8"
+        let row = rendition_destinations(desk)[0].clone()
+        assert stream_state(row) == .Live && row.fault == .Some("2 of 3 renditions") && rend_routes(desk).len() == 1
+    } }
+}
+
+test "renditions live: a rendition that never publishes or cuts elsewhere is not offered to viewers" {
+    for t in [RendTrouble { blank: 2 }, RendTrouble { skewed: 1 }] {
+        provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(t) } {
+            std.sys.Fs.make_dir_all("/live")?
+            let p = rend_project()?
+            let show = rend_show(p, true)?
+            let desk = rend_desk(p)?
+            let _ = rend_tick(mut desk, mut show, rend_good(), 0)
+            if t.blank > 0 {
+                // It still has time, so there is no partial ladder yet.
+                let _ = rend_tick(mut desk, mut show, rend_good(), 20_000)
+                assert rend_routes(desk).is_empty() && describe_renditions(desk)[0].state == "starting"
+                let _ = rend_tick(mut desk, mut show, rend_good(), 21_000)
+            }
+            let _ = rend_tick(mut desk, mut show, rend_good(), 22_000)
+            let bad = if t.blank > 0 { 1u64 } else { 0u64 }
+            let reason = if t.blank > 0 { "no_playable_segments" } else { "segments_misaligned" }
+            let report = describe_renditions(desk)[0].clone()
+            assert report.state == "degraded" && report.rungs[bad].reason == .Some(reason)
+            assert !rend_master("/live/main/index.m3u8").contains("${bad}/index.m3u8")
+            assert rend_routes(desk).len() == 1
+        } }
+    }
+}
+
+test "renditions live: storage faults and a dead encoder fail closed until the operator starts again" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR)) } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        assert !rend_tick(mut desk, mut show, rend_good(), 0)
+        let row = rendition_destinations(desk)[0].clone()
+        assert stream_state(row) == .Failed && row.fault == .Some("storage:low_space") && row.failure.is_some()
+        assert !std.sys.Fs.exists("/live/main")? && !renditions_ok(desk)
+    } }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble { broken: true }) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        for i in 0..3 { let _ = rend_tick(mut desk, mut show, rend_good(), i) }
+        let report = describe_renditions(desk)[0].clone()
+        assert report.state == "failed" && report.reason == .Some("encoder_capacity") && report.take == 1
+        assert !std.sys.Fs.exists("/live/main/index.m3u8")? && rend_routes(desk).is_empty()
+        show.switcher.streams[0].running = false
+        let _ = rend_tick(mut desk, mut show, rend_good(), 10)
+        show.switcher.streams[0].running = true
+        let _ = rend_tick(mut desk, mut show, rend_good(), 20)
+        assert describe_renditions(desk)[0].take == 2
+    } }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        let _ = rend_tick(mut desk, mut show, rend_good(), 0)
+        assert rend_routes(desk).len() == 1
+        // Another directory takes the name.
+        std.sys.Fs.rename("/live/main", "/live/moved")?
+        std.sys.Fs.make_dir_all("/live/main")?
+        let _ = rend_tick(mut desk, mut show, rend_good(), 1000)
+        assert describe_renditions(desk)[0].reason == .Some("storage_changed") && rend_routes(desk).is_empty()
+        assert std.sys.Fs.list("/live/main")?.is_empty()
+    } }
+}
+
+test "renditions live: shutdown ends at its deadline even if an encoder does not" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble { stuck: true }) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        let _ = rend_tick(mut desk, mut show, rend_good(), 0)
+        close_renditions(mut desk, 100)
+        assert poll_renditions(mut desk, 100) && describe_renditions(desk)[0].state == "draining"
+        assert poll_renditions(mut desk, 100 + RENDITION_STOP_MS - 1)
+        assert !poll_renditions(mut desk, 100 + RENDITION_STOP_MS)
+        assert !renditions_ok(desk) && describe_renditions(desk)[0].reason == .Some("incomplete")
+    } }
+}
+
+/// A stop and a start that both land between two media ticks.
+priv fn rend_restart(mut show: freemix.engine.ShowState) {
+    for running in [false, true] {
+        show.switcher = freemix.switcher.step(show.switcher.clone(), .SetStreamRunning { target: 5, running }).state
+    }
+}
+
+test "renditions live: a restart between two ticks begins a new take" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        // Without a picture there is nothing to restart.
+        let _ = rend_tick(mut desk, mut show, .Err(.MissingBus), 0)
+        rend_restart(mut show)
+        let _ = rend_tick(mut desk, mut show, rend_good(), 10)
+        assert describe_renditions(desk)[0].take == 1 && rend_routes(desk)[0].directory == "/live/main"
+        let _ = rend_tick(mut desk, mut show, rend_good(), 20)
+        assert describe_renditions(desk)[0].ticks == 2
+
+        rend_restart(mut show)
+        // The old encoders finish first, off the listener.
+        assert !rend_tick(mut desk, mut show, rend_good(), 30) && rend_routes(desk).is_empty()
+        for i in 4..7 { let _ = rend_tick(mut desk, mut show, rend_good(), i * 10) }
+        let report = describe_renditions(desk)[0].clone()
+        assert report.state == "live" && report.take == 2 && report.ticks == 3 && renditions_ok(desk)
+        assert rend_routes(desk)[0].directory == "/live/main-002"
+    } }
+}
+
+test "renditions live: a restart between two ticks clears a failure" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble { broken: true }) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        for i in 0..3 { let _ = rend_tick(mut desk, mut show, rend_good(), i) }
+        assert describe_renditions(desk)[0].state == "failed" && describe_renditions(desk)[0].take == 1
+        rend_restart(mut show)
+        let _ = rend_tick(mut desk, mut show, rend_good(), 10)
+        assert describe_renditions(desk)[0].take == 2
+        for i in 0..3 { let _ = rend_tick(mut desk, mut show, rend_good(), 20 + i) }
+        assert describe_renditions(desk)[0].take == 2
+    } }
+}
+
+test "renditions live: a dead take's master playlist goes even if a restart comes first" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble {}) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let p = rend_project()?
+        let show = rend_show(p, true)?
+        let desk = rend_desk(p)?
+        let _ = rend_tick(mut desk, mut show, rend_good(), 0)
+        assert std.sys.Fs.exists("/live/main/index.m3u8")?
+        // As `service_outputs` leaves it between two media ticks.
+        desk.runs[0].retire = true
+        desk.runs[0].latched = true
+        desk.runs[0].group = .None
+        rend_restart(mut show)
+        let _ = rend_tick(mut desk, mut show, rend_good(), 10)
+        assert !std.sys.Fs.exists("/live/main/index.m3u8")? && std.sys.Fs.exists("/live/main-002/index.m3u8")?
+    } }
+}

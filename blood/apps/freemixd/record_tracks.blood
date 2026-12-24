@@ -1,0 +1,291 @@
+namespace freemixd_main
+
+// Extra audio tracks of the program recorders (AU-010), for example
+//   --record-track "Host=strip:3" --allow-record-strip 3 --record-track "Band=aux:B"
+// Each recorder keeps its ordinary mix as the first track. Strips are recorded
+// even while muted, so naming one in a track is not enough to record it.
+
+pub const RECORD_TRACKS_HELP: str = "  --record-track NAME=SOURCES    add a named audio track to slot 1's file; repeat for more.\n                                SOURCES joins master, program, aux:A..G, mix:1..16, output:ID\n                                or strip:INPUT with +; add .l, .r or .mono for one channel\n  --record-track-2 NAME=SOURCES  the same for slot 2\n  --allow-record-strip INPUT     required for every strip:INPUT; repeat for more.\n                                WARNING: A STRIP IS RECORDED DRY, BEFORE ITS MUTE, FADER AND\n                                PROCESSING. A MUTED INPUT IS STILL RECORDED IN FULL. To keep\n                                a mute, record a bus. Allows only the source open at launch\n  --record-track-codec aac|pcm   aac (default) takes 1 or 2 channels a track; pcm is lossless,\n                                takes up to 16 and needs a .mkv file\n  --record-track-codec-2 CODEC   the same for slot 2\n"
+
+@derive(Eq, Show)
+pub struct RecordTrackRequest {
+    pub plans: Vec<freemix.live_audio.RecordTrackPlan> = []
+    pub codec: Option<freemix.live_sink.SinkTrackCodec> = .None
+}
+
+@derive(Eq, Show)
+pub struct RecordTrackRequests {
+    pub first: RecordTrackRequest = RecordTrackRequest {}
+    pub second: RecordTrackRequest = RecordTrackRequest {}
+    /// Inputs that may be recorded dry, in either slot.
+    pub strips: Vec<freemix.types.InputId> = []
+}
+
+pub fn RecordTrackRequests.slot(r: RecordTrackRequests, id: u64) -> RecordTrackRequest {
+    if id == 2 { r.second.clone() } else { r.first.clone() }
+}
+
+priv fn strip_input(text: str) -> Option<freemix.types.InputId> {
+    let n = std.num.parse_u64(text) ?? 0
+    if n > 0 && text == "${n}" { .Some(freemix.types.InputId { value: n }) } else { .None }
+}
+
+priv fn record_tap(text: str) -> freemix.live_audio.RecordTap fails { freemix.daemon_arguments.ArgError } {
+    if text.starts_with("strip:") {
+        if strip_input(text[6..]) is .Some(input) { return .Strip { input } }
+        fail recorder_arg("expected strip:INPUT with an input number")
+    }
+    let source = headphone_source(text) catch {
+        _ => fail recorder_arg("expected master, program, aux:A..G, mix:1..16, output:ID or strip:INPUT")
+    }
+    .Bus { source }
+}
+
+/// One source of a track: a stereo pair, or one channel with a suffix.
+priv fn add_record_picks(mut picks: Vec<freemix.live_audio.RecordPick>, text: str) fails { freemix.daemon_arguments.ArgError } {
+    let sides: Vec<freemix.live_audio.RecordSide> = [.Left, .Right]
+    let base = text.clone()
+    for (end, side) in [(".l", freemix.live_audio.RecordSide.Left), (".r", .Right), (".mono", .Mono)] {
+        if !text.ends_with(end) { continue }
+        base = text[0..text.len() - end.len()].clone()
+        sides = [side]
+        break
+    }
+    let tap = record_tap(base)?
+    for side in sides { picks.push(freemix.live_audio.RecordPick { tap, side }) }
+}
+
+/// The first `=` ends the name, so a name has none.
+priv fn parse_record_track(text: str) -> freemix.live_audio.RecordTrackPlan fails { freemix.daemon_arguments.ArgError } {
+    let at = std.text.find(text, "=") ?? 0
+    let name = std.text.trim(text[0..at])
+    if !freemix.record.valid_track_name(name) { fail recorder_arg("a recording track is NAME=SOURCES with a name of up to 64 bytes") }
+    let picks: Vec<freemix.live_audio.RecordPick> = []
+    let sources = text[at + 1..].clone()
+    for source in std.text.split(sources, "+") {
+        if picks.len() >= freemix.live_audio.RECORD_TRACK_CHANNELS { fail recorder_arg("a recording track has up to 16 channels") }
+        add_record_picks(mut picks, std.text.trim(source))?
+    }
+    freemix.live_audio.RecordTrackPlan { name, picks }
+}
+
+priv fn set_record_track(mut request: RecordTrackRequest, name: str, codec: bool, value: str)
+    fails { freemix.daemon_arguments.ArgError } {
+    if !codec {
+        if request.plans.len() >= freemix.live_audio.RECORD_MAX_TRACKS { fail recorder_arg("too many ${name} options") }
+        request.plans.push(parse_record_track(value)?)
+        return
+    }
+    if request.codec.is_some() { fail recorder_arg("duplicate option `${name}`") }
+    request.codec = match value {
+        "aac" => .Some(.Aac)
+        "pcm" => .Some(.Pcm24)
+        _ => fail recorder_arg("${name} expects aac or pcm")
+    }
+}
+
+/// Takes the recording track options out of `args`.
+pub fn take_record_tracks(args: Vec<str>) -> (Vec<str>, RecordTrackRequests) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let requests = RecordTrackRequests {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let eq = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..eq].clone()
+        let second = name.ends_with("-2")
+        let option = if second { name[0..name.len() - 2].clone() } else { name.clone() }
+        let codec = option == "--record-track-codec"
+        let allow = name == "--allow-record-strip"
+        if option != "--record-track" && !codec && !allow {
+            rest.push(raw)
+            continue
+        }
+        let value = ""
+        if eq < raw.len() {
+            value = raw[eq + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail recorder_arg("missing value for ${name}") }
+        if allow {
+            let .Some(input) = strip_input(value) else { fail recorder_arg("${name} expects an input number") }
+            if requests.strips.contains(input) { fail recorder_arg("duplicate option `${name} ${value}`") }
+            requests.strips.push(input)
+        } else if second { set_record_track(mut requests.second, name, codec, value)? }
+        else { set_record_track(mut requests.first, name, codec, value)? }
+    }
+    (rest, requests)
+}
+
+/// The encoder's half of a request, or `None` for an ordinary recording.
+priv fn record_sink_tracks(request: RecordTrackRequest) -> Option<freemix.live_sink.SinkTracks> {
+    if request.plans.is_empty() { return .None }
+    let tracks: Vec<freemix.live_sink.SinkTrack> = []
+    for plan in request.plans { tracks.push(freemix.live_sink.SinkTrack { name: plan.name.clone(), channels: plan.picks.len() }) }
+    .Some(freemix.live_sink.SinkTracks { tracks, codec: request.codec ?? .Aac })
+}
+
+priv fn record_track_reason(e: freemix.live_audio.RecordTrackError) -> str {
+    match e {
+        .NoTracks => "there are no recording tracks"
+        .Capacity => "the recording tracks have too many channels"
+        .Width { track } => "recording track ${track + 1} has too few or too many channels"
+        .Repeated { track } => "recording track ${track + 1} names a channel twice"
+        .Unavailable { track } => "a source of recording track ${track + 1} is not in the show"
+        .NotGranted { track } => "a strip of recording track ${track + 1} was not allowed, or its source changed; restart to allow it again"
+        .Clock => "the recording tracks lost the audio clock"
+        .Render { .. } => "the recording tracks could not be mixed"
+    }
+}
+
+/// Everything known before the project is read, including what the file type
+/// cannot hold. A managed .mp4 takes AAC tracks of one or two channels.
+pub fn check_record_track_options(requests: RecordTrackRequests, config: Option<freemix.daemon_arguments.DaemonConfig>)
+    fails { freemix.daemon_arguments.ArgError } {
+    let used: Vec<freemix.types.InputId> = []
+    for id in 1..=2 {
+        let request = requests.slot(id)
+        let end = if id == 2 { "-2" } else { "" }
+        let .Some(tracks) = record_sink_tracks(request) else {
+            if request.codec.is_some() { fail recorder_arg("--record-track-codec${end} requires --record-track${end}") }
+            continue
+        }
+        let file: Option<str> = if config is .Some(c) {
+            if id == 2 { c.record_program_2.clone() } else { c.record_program.clone() }
+        } else { .None }
+        let .Some(path) = file else { fail recorder_arg("--record-track${end} requires --record-program${end}") }
+        freemix.live_audio.check_record_tracks(request.plans) catch {
+            e => fail recorder_arg("--record-track${end}: ${record_track_reason(e)}")
+        }
+        let container: freemix.live_sink.SinkContainer = if path.ends_with(".mkv") { .Mkv } else { .Mp4 }
+        freemix.live_sink.check_sink_tracks(tracks, .File { path: "/x", container, wav: .None }, .None) catch {
+            e => fail recorder_arg("--record-track${end}: ${sink_error(e)}")
+        }
+        for plan in request.plans {
+            for pick in plan.picks {
+                let .Strip { input } = pick.tap else { continue }
+                if !requests.strips.contains(input) {
+                    fail recorder_arg("--record-track${end}: strip:${input.value} is recorded even while muted, so it also needs --allow-record-strip ${input.value}")
+                }
+                used.push(input)
+            }
+        }
+    }
+    for input in requests.strips {
+        if !used.contains(input) { fail recorder_arg("--allow-record-strip ${input.value} has no track with strip:${input.value}") }
+    }
+}
+
+/// Tracks of a saved recorder map. Its buses are stereo here, and one file
+/// holds them all, so a map that asks for anything else is refused.
+priv fn record_plans_of_map(map: freemix.record.RecorderTrackMap) -> Vec<freemix.live_audio.RecordTrackPlan> fails { MediaError } {
+    if map.layout is .SplitPerTrack { fail MediaError { message: "a split recorder track map cannot be recorded into one file" } }
+    let plans: Vec<freemix.live_audio.RecordTrackPlan> = []
+    for track in map.tracks {
+        let picks: Vec<freemix.live_audio.RecordPick> = []
+        for s in track.sources {
+            if s.channel > 1 { fail MediaError { message: "a recorder track map names a channel that no bus has" } }
+            let source: freemix.live_audio.HeadphoneSource = match s.bus { .Master => .Master, .Aux { number } => .Aux { bus: number } }
+            picks.push(freemix.live_audio.RecordPick { tap: .Bus { source }, side: if s.channel == 0 { .Left } else { .Right } })
+        }
+        plans.push(freemix.live_audio.RecordTrackPlan { name: track.name.clone(), picks })
+    }
+    move plans
+}
+
+/// One track for the status page. No path or input name.
+@derive(Eq, Show, std.Json)
+pub struct RecordTrackReport {
+    pub name: str
+    pub channels: u64
+    /// A source is gone; that part of the track is silent.
+    pub lost: bool = false
+    pub silent_ticks: u64 = 0
+}
+
+/// One recorder slot's tracks. They are pinned when it starts recording and
+/// let go when it stops. The strip grants stay, but reach no other source.
+priv struct RecordTrackDesk {
+    request: RecordTrackRequest
+    /// Given once, for the sources that were open at launch.
+    grants: Vec<freemix.live_audio.RecordStripGrant> = []
+    tracks: Option<freemix.live_audio.RecordTracks> = .None
+    /// Why the coming block cannot be made.
+    fault: Option<str> = .None
+    /// The last finished block.
+    block: Vec<f32> = []
+    /// Unprocessed sound, held back as long as the plugins hold the mix.
+    dry: Vec<PluginLane> = []
+}
+
+/// One slot's desk. Call it once at launch: making it again later would allow
+/// whatever source has the number by then.
+priv fn open_record_tracks(requests: RecordTrackRequests, id: u64, show: freemix.engine.ShowState) -> RecordTrackDesk fails { MediaError } {
+    let grants: Vec<freemix.live_audio.RecordStripGrant> = []
+    for input in requests.strips {
+        let .Some(grant) = freemix.live_audio.grant_record_strip(show, input) else {
+            fail MediaError { message: "--allow-record-strip ${input.value}: the show has no such open input" }
+        }
+        grants.push(grant)
+    }
+    RecordTrackDesk { request: requests.slot(id), grants }
+}
+
+/// Right before every mixer render, with the mixer and blocks it will use.
+/// `recording` is whether the operator wants this slot to run now.
+priv fn capture_record_tracks(mut d: RecordTrackDesk, recording: bool, mixer: freemix.live_audio.LiveAudio,
+    show: freemix.engine.ShowState, sources: [freemix.live_audio.SourceBlock]) {
+    if d.request.plans.is_empty() { return }
+    d.block.clear()
+    d.fault = .None
+    if !recording {
+        d.tracks = .None
+        return
+    }
+    if d.tracks is .None {
+        match (try freemix.live_audio.RecordTracks.start(d.request.plans, d.grants, mixer, show)) {
+            .Ok(tracks) => d.tracks = .Some(move tracks)
+            .Err(e) => {
+                d.fault = .Some(record_track_reason(e))
+                return
+            }
+        }
+    }
+    let .Some(tracks) = d.tracks.take() else { return }
+    if (try tracks.capture(mixer, show, sources)) is .Err(e) { d.fault = .Some(record_track_reason(e)) }
+    d.tracks = .Some(move tracks)
+}
+
+/// After the render, once for each frame the slot records. `main` is the mix
+/// it records without tracks. On an error the caller ends the recording: the
+/// tick must not be skipped, nor recorded without its tracks.
+priv fn finish_record_tracks(mut d: RecordTrackDesk, mixer: freemix.live_audio.LiveAudio, main: [f32]) fails { MediaError } {
+    d.block.clear()
+    if d.fault is .Some(reason) { fail MediaError { message: reason.clone() } }
+    let .Some(tracks) = d.tracks.take() else { fail MediaError { message: "the recording tracks are not running" } }
+    let done = try tracks.finish(mixer, main)
+    if done.is_ok() { d.block = tracks.block().to_vec() }
+    d.tracks = .Some(move tracks)
+    if done is .Err(e) { fail MediaError { message: record_track_reason(e) } }
+}
+
+/// The interleaved block for the encoder. Empty unless the last call for this
+/// slot was a `finish_record_tracks` that succeeded.
+priv fn record_track_block(d: RecordTrackDesk) -> [f32] { d.block }
+
+priv fn record_track_reports(d: RecordTrackDesk) -> Vec<RecordTrackReport> {
+    let out: Vec<RecordTrackReport> = []
+    for i in 0..d.request.plans.len() {
+        let plan = d.request.plans[i]
+        let report = RecordTrackReport { name: plan.name.clone(), channels: plan.picks.len() }
+        if d.tracks is .Some(tracks) && tracks.status(i) is .Some(s) {
+            report.lost = s.lost
+            report.silent_ticks = s.silent_ticks
+        }
+        out.push(report)
+    }
+    out
+}

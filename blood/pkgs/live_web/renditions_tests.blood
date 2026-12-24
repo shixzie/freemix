@@ -1,0 +1,124 @@
+namespace freemix.live_web
+
+/// The first packet of a segment with a High profile parameter set at `level`.
+priv fn segment_bytes(level: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x47, 0x41, 0, 0x30, 0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 9, 0xf0]
+    out.push_bytes([0u8, 0, 0, 1, 0x67, 100, 0])
+    out.push(level)
+    while out.len() < 376 { out.push(255) }
+    out
+}
+
+priv fn media_list(first: u64, durations: [str]) -> str {
+    let out = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${first}\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+    for i in 0..durations.len() { out.push("#EXTINF:${durations[i]},\nseg-00000${first + i}.ts\n") }
+    out
+}
+
+priv fn pinned_id(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(id) = std.sys.Fs.lstat(path)?.file_id() else {
+        fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+    }
+    id
+}
+
+priv fn variant(rung: u64) -> RenditionVariant {
+    RenditionVariant { rung, width: 640, height: 360, fps_num: 30_000, fps_den: 1001, bandwidth_bps: 2_000_000,
+        average_bps: 1_000_000, codecs: "avc1.64001e,mp4a.40.2" }
+}
+
+test "renditions live: the master playlist carries what a player chooses by" {
+    let (peak, average) = rendition_rates(1000, 128, 2)
+    assert (peak, average) == (2_380_800, 1_280_800)
+    // A long segment dilutes one buffer.
+    assert rendition_rates(1000, 128, 10).0 < peak
+    let low = variant(0)
+    let high = variant(3)
+    high.width = 1920
+    high.height = 1080
+    high.fps_num = 50
+    high.fps_den = 1
+    let .Some(text) = rendition_master([low.clone(), high.clone()]) else { assert false; return }
+    assert text.contains("BANDWIDTH=2000000,AVERAGE-BANDWIDTH=1000000,RESOLUTION=640x360,FRAME-RATE=29.970,CODECS=\"avc1.64001e,mp4a.40.2\"\n0/index.m3u8\n")
+    assert text.contains("RESOLUTION=1920x1080,FRAME-RATE=50.000") && text.ends_with("3/index.m3u8\n")
+    let parsed = freemix.network.HlsMasterPlaylist.parse_m3u8(text)?
+    assert parsed.variants.len() == 2 && parsed.variants[1].width == 1920 && parsed.variants[0].bandwidth_bps == 2_000_000
+
+    let quoted = low.clone()
+    quoted.codecs = "avc1\",X=\""
+    let inverted = low.clone()
+    inverted.average_bps = 3_000_000
+    for bad in [variant(8), quoted, inverted] { assert rendition_master([bad.clone()]) is .None }
+    assert rendition_master([low.clone(), low.clone()]) is .None
+    assert rendition_master([]) is .None
+}
+
+test "renditions live: the codec comes from the stream, and only H.264 is accepted" {
+    assert avc_codec(segment_bytes(31)) == .Some("avc1.64001f")
+    assert avc_codec(segment_bytes(0)) is .None
+    let other = segment_bytes(31)
+    other[0] = 0
+    assert avc_codec(other) is .None
+    // An HEVC parameter set has no H.264 one.
+    let hevc = segment_bytes(31)
+    hevc[22] = 0x42
+    assert avc_codec(hevc) is .None
+    let whole = segment_bytes(31)
+    for n in 0..200 { let _ = avc_codec(whole.view_of()[0..n]) }
+}
+
+test "renditions live: a rung counts only once it can be played from its pinned directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out/live/0")?
+        let root = pinned_id("/out/live")?
+        let own = pinned_id("/out/live/0")?
+        assert rendition_sample("/out/live", root, 0, own) is .None
+        std.sys.write_text("/out/live/0/index.m3u8", media_list(4, ["2.000000", "1.980000"]))?
+        // The playlist names a segment that is not there.
+        assert rendition_sample("/out/live", root, 0, own) is .None
+        std.sys.Fs.write("/out/live/0/seg-000005.ts", segment_bytes(30))?
+        let .Some(s) = rendition_sample("/out/live", root, 0, own) else { assert false; return }
+        assert s.media_sequence == 4 && s.durations_ns == [2_000_000_000, 1_980_000_000] && s.target_duration_ms == 2000
+        assert s.codecs == "avc1.64001e,mp4a.40.2" && s.measured_bps == 376 * 8000 / 1980 && !s.ended
+        assert rendition_sample("/out/live", own, 0, own) is .None
+        assert rendition_sample("/out/live", root, 0, root) is .None
+        assert rendition_sample("/out/live", root, 1, own) is .None
+        assert rendition_sample("/out/live", root, 8, own) is .None
+        std.sys.write_text("/out/live/0/index.m3u8", std.text.replace(media_list(4, ["2.0"]), "seg-000004", "../secret"))?
+        assert rendition_sample("/out/live", root, 0, own) is .None
+        std.sys.write_text("/out/live/0/index.m3u8", "${media_list(5, ["1.0"])}#EXT-X-ENDLIST\n")?
+        assert rendition_sample("/out/live", root, 0, own) is .Some(done) && done.ended
+    }
+}
+
+test "renditions live: rungs are compared segment by segment where their windows overlap" {
+    let a = RenditionSample { media_sequence: 4, durations_ns: [2_000, 2_010, 2_000], target_duration_ms: 2000, codecs: "",
+        measured_bps: 0, ended: false }
+    let b = a.clone()
+    assert renditions_aligned(a, b, 0)
+    // One behind: its first segment has already left the other's list.
+    b.media_sequence = 3
+    b.durations_ns = [1, 2_000, 2_010]
+    assert renditions_aligned(a, b, 0) && renditions_aligned(b, a, 0)
+    b.durations_ns[2] = 1_990
+    assert !renditions_aligned(a, b, 19) && renditions_aligned(a, b, 20)
+    b.ended = true
+    assert renditions_aligned(a, b, 0)
+    b.ended = false
+    b.media_sequence = 90
+    assert renditions_aligned(a, b, 0)
+}
+
+test "renditions live: the master is replaced whole, and never in another directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out/live")?
+        let id = pinned_id("/out/live")?
+        assert publish_renditions_master("/out/live", id, "one") && publish_renditions_master("/out/live", id, "two")
+        assert std.sys.Fs.read_text("/out/live/index.m3u8")? == "two"
+        assert std.sys.Fs.list("/out/live")?.len() == 1
+        std.sys.Fs.rename("/out/live", "/out/old")?
+        std.sys.Fs.make_dir_all("/out/live")?
+        assert !publish_renditions_master("/out/live", id, "three")
+        assert !std.sys.Fs.exists("/out/live/index.m3u8")?
+    }
+}

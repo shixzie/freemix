@@ -1,0 +1,106 @@
+namespace freemixd_main
+
+pub const RENDITIONS_HELP: str = "  --renditions ID=WxH:VIDEO:AUDIO,WxH:VIDEO:AUDIO[,...]\n                                publish HLS stream target ID as an adaptive ladder of 2 to 8\n                                renditions, lowest bitrate first, rates in kb/s. Needs\n                                --native-media; use it instead of --allow-stream ID. The ladder\n                                is one of the five stream targets and each rendition uses one of\n                                the 16 encoders all outputs share.\n  --rendition-seconds N          segment length of every ladder, 1 to 10 (default 2)\n"
+
+priv const RENDITION_MAX_LADDERS: u64 = 5
+
+@derive(Eq)
+priv struct RenditionGrant {
+    /// An HLS stream target of the project.
+    target: u64
+    rungs: Vec<freemix.live_sink.Rendition>
+}
+
+/// Launch grants for adaptive outputs. Never persisted or advertised.
+@derive(Eq)
+priv struct RenditionLaunch {
+    grants: Vec<RenditionGrant> = []
+    seconds: Option<u64> = .None
+}
+
+priv fn rendition_refuse(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn rendition_rung(text: str) -> freemix.live_sink.Rendition fails { freemix.daemon_arguments.ArgError } {
+    let parts = std.text.split(text, ":")
+    if parts.len() != 3 { fail rendition_refuse("--renditions needs WIDTHxHEIGHT:VIDEO:AUDIO for each rendition") }
+    let .Some((width, height)) = parse_record_size(parts[0]) else {
+        fail rendition_refuse("--renditions expects sizes such as 1280x720")
+    }
+    let video_kbps = osc_number(parts[1]) ?? 0
+    let audio_kbps = osc_number(parts[2]) ?? 0
+    if video_kbps < 50 || video_kbps > 200_000 || audio_kbps < 32 || audio_kbps > 320 {
+        fail rendition_refuse("--renditions takes 50 to 200000 kb/s of video and 32 to 320 of audio")
+    }
+    freemix.live_sink.Rendition { width, height, video_kbps, audio_kbps }
+}
+
+priv fn set_rendition_option(mut l: RenditionLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--rendition-seconds" {
+        let seconds = osc_number(value) ?? 0
+        if l.seconds is .Some(_) || seconds == 0 || seconds > 10 { fail rendition_refuse("${name} takes 1 to 10, once") }
+        l.seconds = .Some(seconds)
+        return
+    }
+    let at = std.text.find(value, "=") ?? 0
+    let id = osc_number(value[0..at].clone()) ?? 0
+    if id == 0 || at + 1 >= value.len() { fail rendition_refuse("${name} needs TARGET=RENDITIONS") }
+    if l.grants.len() >= RENDITION_MAX_LADDERS || (l.grants.any { g => g.target == id }) {
+        fail rendition_refuse("${name} accepts ${RENDITION_MAX_LADDERS} different stream targets")
+    }
+    let rungs: Vec<freemix.live_sink.Rendition> = []
+    for part in std.text.split(value[at + 1..].clone(), ",") {
+        if rungs.len() >= freemix.live_sink.RENDITION_MAX { fail rendition_refuse("${name} accepts up to 8 renditions") }
+        rungs.push(rendition_rung(part)?)
+    }
+    if rungs.len() < freemix.live_sink.RENDITION_MIN { fail rendition_refuse("${name} needs at least 2 renditions") }
+    l.grants.push(RenditionGrant { target: id, rungs: move rungs })
+}
+
+/// Takes the ladder options out of `args`.
+priv fn take_rendition_options(args: Vec<str>) -> (Vec<str>, RenditionLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let l = RenditionLaunch {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        if name != "--renditions" && name != "--rendition-seconds" {
+            rest.push(raw)
+            continue
+        }
+        let value = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail rendition_refuse("missing value for ${name}") }
+        set_rendition_option(mut l, name, value)?
+    }
+    (rest, l)
+}
+
+/// After every option is known. One target has one publisher.
+priv fn check_rendition_launch(
+    l: RenditionLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>, key_fill: KeyFillLaunch,
+) fails { freemix.daemon_arguments.ArgError } {
+    if l.grants.is_empty() {
+        if l.seconds is .Some(_) { fail rendition_refuse("--rendition-seconds needs --renditions") }
+        return
+    }
+    let .Some(config) = native else { fail rendition_refuse("--renditions requires --native-media") }
+    for g in l.grants {
+        if config.stream_targets.contains(g.target) {
+            fail rendition_refuse("stream target ${g.target} has both --renditions and --allow-stream")
+        }
+        for place in [key_fill.fill.clone(), key_fill.key.clone()] {
+            if place is .Some(.Stream(id)) && id == g.target {
+                fail rendition_refuse("stream target ${g.target} is already a key/fill output")
+            }
+        }
+    }
+}

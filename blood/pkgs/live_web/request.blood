@@ -235,3 +235,25 @@ priv fn split_rung(relative: str) -> (Option<str>, str) {
     }
     (.None, relative.clone())
 }
+
+/// What a request to the token-guarded listener names.
+@derive(Eq, Show)
+priv struct HlsFile {
+    target: str
+    rung: Option<str>
+    leaf: str
+    /// Its content type.
+    kind: str
+}
+
+/// Reads `/v1/hls/<target>/[<rung>/]<leaf>`. A query, which players and
+/// caches add, selects nothing. The caller still looks up the target.
+priv fn hls_file(url: str) -> Option<HlsFile> {
+    let path = url[0..std.text.find(url, "?") ?? url.len()].clone()
+    if !std.text.starts_with(path, "/v1/hls/") { return .None }
+    let slash = std.text.find_from(path, "/", 8) ?? 0
+    if slash <= 8 { return .None }
+    let (rung, leaf) = split_rung(path[slash + 1..path.len()].clone())
+    let .Some(kind) = media_type(leaf) else { return .None }
+    .Some(HlsFile { target: path[8..slash].clone(), rung, leaf, kind })
+}

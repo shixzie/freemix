@@ -93,6 +93,7 @@ priv fn can_switch_volume(slot: Destination) -> bool needs { freemix.live_sink.V
 priv fn recording_bps(slot: Destination) -> u64 {
     let kbps = slot.spec.video_kbps + slot.spec.audio_kbps
     if slot.spec.target is .File { wav: .Some(_), .. } { kbps += 2304 }
+    if slot.spec.tracks is .Some(tracks) { kbps += tracks.kbps(slot.spec.audio_kbps) }
     kbps * 1000
 }
 
@@ -218,6 +219,9 @@ priv fn monitor_storage(mut live: MediaState, now_ms: u64)
         sample_playlist(mut slot, now_ms)
     }
     if !due { return }
+    for run in live.renditions.runs {
+        if run.free_bytes is .Some(free) { minimum = .Some(std.num.min<u64>(free, minimum ?? free)) }
+    }
     live.disk.next_ms = now_ms.saturating_add(SPACE_INTERVAL_MS)
     if minimum is .Some(free) {
         live.disk.available = minimum

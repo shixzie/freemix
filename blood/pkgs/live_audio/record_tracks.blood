@@ -1,0 +1,335 @@
+namespace freemix.live_audio
+
+// Extra recording tracks (AU-010). A recorder's own stereo mix stays the
+// first pair of its block; every track adds its channels after it. All of a
+// block's channels come from one mixer tick, so nothing can drift apart and
+// one interleaved pipe carries them.
+//
+// A strip is recorded as replay and ISO hear it: before its processing, mute
+// and fader, but after its alignment delay, so it lines up with the buses.
+// A MUTED MICROPHONE IS THEREFORE RECORDED. Naming a strip in a track is not
+// enough: each needs a `RecordStripGrant` for the very take that is recorded.
+//
+// Once per tick: `capture` right before the mixer renders (again if the mixer
+// was rebuilt), then `finish` right after it, then read `block`.
+
+/// Channels one block may hold, the recorder's own pair included.
+pub const RECORD_MAX_CHANNELS: u64 = 64
+/// Tracks beside the recorder's own mix.
+pub const RECORD_MAX_TRACKS: u64 = 31
+pub const RECORD_TRACK_CHANNELS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum RecordTap {
+    /// Stereo, as the headphones hear it. Program is after Fade to Black.
+    Bus { source: HeadphoneSource }
+    Strip { input: freemix.types.InputId }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordSide {
+    Left
+    Right
+    /// Half of each side, which cannot clip.
+    Mono
+}
+
+/// One recorded channel.
+@derive(Copy, Eq, Show)
+pub struct RecordPick {
+    pub tap: RecordTap
+    pub side: RecordSide
+}
+
+@derive(Eq, Show)
+pub struct RecordTrackPlan {
+    pub name: str
+    /// One channel each, in order.
+    pub picks: Vec<RecordPick>
+}
+
+/// `track` counts from zero.
+@derive(Copy, Eq, Show)
+pub enum RecordTrackError {
+    NoTracks
+    Capacity
+    Width { track: u64 }
+    Repeated { track: u64 }
+    /// A bus, output, mix or input that the show does not have now.
+    Unavailable { track: u64 }
+    /// A strip without a grant, or whose source changed since it was granted.
+    NotGranted { track: u64 }
+    /// `finish` did not follow the `capture` and render of the same samples,
+    /// or the recorder's own mix has another length. There is no block.
+    Clock
+    Render { error: RenderError }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordTrackStatus {
+    /// Its first channel in the block.
+    pub first: u64
+    pub channels: u64
+    /// One of its strips was replaced or closed, or its bus is gone. That
+    /// channel stays silent; no other source ever takes its place.
+    pub lost: bool
+    pub silent_ticks: u64
+}
+
+/// One opening of a strip and of the source it hears.
+@derive(Copy, Eq)
+priv struct StripPin {
+    generation: u64
+    heard: freemix.types.InputId
+    source_generation: u64
+}
+
+/// Leave to record one strip dry, as it is now: its number alone is no grant.
+/// Replacing or reopening the strip, or the source it hears, ends it.
+@derive(Copy, Eq)
+pub struct RecordStripGrant {
+    input: freemix.types.InputId
+    take: StripPin
+}
+
+priv struct RecordStrip {
+    input: freemix.types.InputId
+    pin: StripPin
+    reads: u64
+    line: freemix.audio.SampleDelay
+    samples: Vec<f32>
+    /// Has sound in this block. A held strip keeps its delay line as it is.
+    running: bool = false
+    lost: bool = false
+}
+
+@derive(Copy)
+priv struct RecordTick {
+    first: u64
+    frames: u64
+    settled: bool = false
+}
+
+@derive(Copy)
+priv struct TrackSpan {
+    first: u64
+    channels: u64
+    lost: bool = false
+    silent_ticks: u64 = 0
+}
+
+@derive(Copy)
+priv struct RecordLane {
+    side: RecordSide
+    track: u64
+    source: Option<HeadphoneSource>
+    strip: u64 = 0
+}
+
+pub struct RecordTracks {
+    lanes: Vec<RecordLane>
+    strips: Vec<RecordStrip>
+    tracks: Vec<TrackSpan>
+    scratch: Vec<f32>
+    packed: Vec<f32>
+    length: u64 = 0
+    tick: Option<RecordTick> = .None
+}
+
+/// What needs no show: counts, widths and repeated channels.
+pub fn check_record_tracks(plans: [RecordTrackPlan]) fails { RecordTrackError } {
+    if plans.is_empty() { fail RecordTrackError.NoTracks }
+    if plans.len() > RECORD_MAX_TRACKS { fail RecordTrackError.Capacity }
+    let total: u64 = 2
+    for t in 0..plans.len() {
+        let picks = plans[t].picks
+        if picks.is_empty() || picks.len() > RECORD_TRACK_CHANNELS { fail RecordTrackError.Width { track: t } }
+        for i in 0..picks.len() {
+            for j in 0..i { if picks[i] == picks[j] { fail RecordTrackError.Repeated { track: t } } }
+        }
+        total += picks.len()
+    }
+    if total > RECORD_MAX_CHANNELS { fail RecordTrackError.Capacity }
+}
+
+/// Call this only for an input that the operator named for it. `None` if the
+/// show does not have it open.
+pub fn grant_record_strip(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Option<RecordStripGrant> {
+    let .Some(row) = show.input_index(input) else { return .None }
+    let .Some(tap) = sound_source(show, row) else { return .None }
+    if tap.closed { return .None }
+    let heard = show.inputs[tap.row]
+    let take = StripPin { generation: show.inputs[row].generation, heard: heard.id, source_generation: heard.generation }
+    .Some(RecordStripGrant { input, take })
+}
+
+priv fn pin_strip(a: LiveAudio, row: u64) -> StripPin {
+    let ch = a.channels[row]
+    StripPin { generation: ch.generation, heard: ch.heard, source_generation: ch.source_generation }
+}
+
+priv fn record_source_exists(a: LiveAudio, show: freemix.engine.ShowState, source: HeadphoneSource) -> bool {
+    match source {
+        .Program | .Master => true
+        .Aux { bus } => bus >= 1 && bus <= 7
+        .Output { output } => a.destinations.any { d => d.id == output }
+        // Mix 1 is Program. The mixer adds the others' lanes when it renders.
+        .Mix { number } => number == 1 || freemix.switcher.mix_index(show.switcher, number).is_some()
+    }
+}
+
+/// Start one recording. The mixer must match `show`. Refuses the whole set if
+/// any part of it is missing now or any strip in it is not granted.
+pub fn RecordTracks.start(plans: [RecordTrackPlan], grants: [RecordStripGrant], a: LiveAudio, show: freemix.engine.ShowState)
+    -> RecordTracks fails { RecordTrackError } {
+    check_record_tracks(plans)?
+    if !a.matches_inputs(show) { fail RecordTrackError.Render { error: .Topology } }
+    let lanes: Vec<RecordLane> = []
+    let strips: Vec<RecordStrip> = []
+    let tracks: Vec<TrackSpan> = []
+    for t in 0..plans.len() {
+        tracks.push(TrackSpan { first: 2 + lanes.len(), channels: plans[t].picks.len() })
+        for pick in plans[t].picks {
+            match pick.tap {
+                .Bus { source } => {
+                    if !record_source_exists(a, show, source) { fail RecordTrackError.Unavailable { track: t } }
+                    lanes.push(RecordLane { side: pick.side, track: t, source: .Some(source) })
+                }
+                .Strip { input } => {
+                    let .Some(row) = show.input_index(input) else { fail RecordTrackError.Unavailable { track: t } }
+                    if show.inputs[row].lifecycle.closed { fail RecordTrackError.Unavailable { track: t } }
+                    let pin = pin_strip(a, row)
+                    let granted = grants.any { g => g.input == input && g.take == pin }
+                    if !granted { fail RecordTrackError.NotGranted { track: t } }
+                    let at = strips.len()
+                    for i in 0..strips.len() { if strips[i].input == input { at = i } }
+                    if at == strips.len() {
+                        let line = delay(show.inputs[row].strip.delay_samples.to_u64()) catch {
+                            error => fail RecordTrackError.Render { error }
+                        }
+                        strips.push(RecordStrip {
+                            input, pin, reads: a.channels[row].patch.reads, line, samples: zeros(2 * MAX_FRAMES),
+                        })
+                    }
+                    lanes.push(RecordLane { side: pick.side, track: t, source: .None, strip: at })
+                }
+            }
+        }
+    }
+    let width = 2 + lanes.len()
+    RecordTracks { lanes, strips: move strips, tracks, scratch: zeros(2 * MAX_FRAMES), packed: zeros(width * MAX_FRAMES) }
+}
+
+/// Channels in every block: the recorder's own two and all tracks'.
+pub fn RecordTracks.channels(t: RecordTracks) -> u64 { 2 + t.lanes.len() }
+
+/// The finished block, interleaved. Empty unless the last `finish` succeeded.
+pub fn RecordTracks.block(t: RecordTracks) -> [f32] { t.packed[0..t.length] }
+
+pub fn RecordTracks.status(t: RecordTracks, track: u64) -> Option<RecordTrackStatus> {
+    if track >= t.tracks.len() { return .None }
+    let s = t.tracks[track]
+    .Some(RecordTrackStatus { first: s.first, channels: s.channels, lost: s.lost, silent_ticks: s.silent_ticks })
+}
+
+/// Moves the captured samples through the delay lines, once.
+priv fn settle_strips(mut t: RecordTracks) fails { RecordTrackError } {
+    let .Some(tick) = t.tick else { return }
+    if tick.settled { return }
+    let n = tick.frames * 2
+    for i in 0..t.strips.len() {
+        if !t.strips[i].running { continue }
+        delayed(mut t.strips[i].line, mut t.strips[i].samples[0..n], mut t.scratch[0..n]) catch {
+            error => fail RecordTrackError.Render { error }
+        }
+    }
+    t.tick = .Some(RecordTick { settled: true, ..tick })
+}
+
+priv fn capture_strip(mut s: RecordStrip, a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock], fresh: bool)
+    fails { RenderError } {
+    let n = a.next_frames() * 2
+    s.running = false
+    for i in 0..n { s.samples[i] = 0.0 }
+    let .Some(row) = show.input_index(s.input) else {
+        s.lost = true
+        return
+    }
+    if show.inputs[row].lifecycle.closed || pin_strip(a, row) != s.pin { s.lost = true }
+    if s.lost || !sounding(show, row) { return }
+    let block = a.source_samples(show, s.input, sources)?
+    let frames = show.inputs[row].strip.delay_samples.to_u64()
+    let reads = a.channels[row].patch.reads
+    // As in the mixer: neither another delay nor another channel pair may
+    // play what the old one still holds.
+    if fresh || frames != s.line.delay_frames || reads != s.reads { s.line = delay(frames)? }
+    s.reads = reads
+    for i in 0..n { s.samples[i] = block[i] }
+    s.running = true
+}
+
+/// Takes the strips of the coming tick from the same blocks the mixer gets.
+/// Repeating it before the render starts the tick again, for a mixer that was
+/// rebuilt or refused its first try.
+pub fn RecordTracks.capture(mut t: RecordTracks, a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock])
+    fails { RecordTrackError } {
+    t.length = 0
+    if !a.matches_inputs(show) { fail RecordTrackError.Render { error: .Topology } }
+    // After a tick that could not be read the delay lines miss some sound.
+    let fresh = t.tick.is_none()
+    if t.tick is .Some(last) && last.first != a.position {
+        // Nobody may have taken the last tick; its sound was still played.
+        settle_strips(mut t)?
+        fresh = last.first + last.frames != a.position
+    }
+    t.tick = .None
+    for i in 0..t.strips.len() {
+        capture_strip(mut t.strips[i], a, show, sources, fresh) catch { error => fail RecordTrackError.Render { error } }
+    }
+    t.tick = .Some(RecordTick { first: a.position, frames: a.next_frames() })
+}
+
+/// Writes one stereo source into one column of the block.
+@budget(max_heap_allocs: 0)
+priv fn pack_side(src: [f32], side: RecordSide, mut out: [f32], width: u64, column: u64) {
+    for f in 0..src.len() / 2 {
+        out[f * width + column] = match side {
+            .Left => src[2 * f]
+            .Right => src[2 * f + 1]
+            .Mono => 0.5 * src[2 * f] + 0.5 * src[2 * f + 1]
+        }
+    }
+}
+
+/// `main` is the mix this recorder would have had without tracks. After an
+/// error there is no block, and the caller must end the file: leaving out a
+/// tick would shift all later sound against the picture.
+pub fn RecordTracks.finish(mut t: RecordTracks, a: LiveAudio, main: [f32]) fails { RecordTrackError } {
+    t.length = 0
+    let .Some(tick) = t.tick else { fail RecordTrackError.Clock }
+    let n = tick.frames * 2
+    if tick.settled || a.length != n || a.position != tick.first + tick.frames || main.len() != n { fail RecordTrackError.Clock }
+    settle_strips(mut t)?
+    let width = t.channels()
+    pack_side(main, .Left, mut t.packed, width, 0)
+    pack_side(main, .Right, mut t.packed, width, 1)
+    for span in mut t.tracks { span.lost = false }
+    for i in 0..t.lanes.len() {
+        let lane = t.lanes[i]
+        let lost = false
+        if lane.source is .Some(source) {
+            if headphone_feed(a, source) is .Some(feed) && feed.len() == n {
+                pack_side(feed, lane.side, mut t.packed, width, 2 + i)
+            } else {
+                lost = true
+                for f in 0..tick.frames { t.packed[f * width + 2 + i] = 0.0 }
+            }
+        } else {
+            lost = t.strips[lane.strip].lost
+            pack_side(t.strips[lane.strip].samples[0..n], lane.side, mut t.packed, width, 2 + i)
+        }
+        if lost { t.tracks[lane.track].lost = true }
+    }
+    for span in mut t.tracks { if span.lost { span.silent_ticks += 1 } }
+    t.length = tick.frames * width
+}

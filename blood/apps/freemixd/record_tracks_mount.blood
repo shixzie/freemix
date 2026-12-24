@@ -1,0 +1,135 @@
+namespace freemixd_main
+
+// Extra recording tracks in the running show. In one tick:
+//
+//   gather_sources -> capture_destination_tracks -> plugin_tick -> advance_media -> output_tick
+//
+// Strips are taken before the plugins, which replace the blocks in place. The
+// plugins also delay every block, so the dry sound waits here just as long and
+// stays in step with the buses of the same file.
+
+/// Whether this slot's tracks are needed now. A failed take stays ended until
+/// the operator stops it; `output_tick` clears the latch when a new one starts.
+priv fn takes_tracks(d: Destination, show: freemix.engine.ShowState) -> bool {
+    wants_output(d, show) && !(d.latched && d.status.desired)
+}
+
+/// Gives the mixer the roster and routes that the coming render needs, so that
+/// the tracks find a bus which was added in this tick. If the render still has
+/// to rebuild, the clock and the captured samples stay valid.
+priv fn settle_record_mixer(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) {
+    let patches = sound_patches(show, live.feeds)
+    let .Some(mixer) = live.audio.take() else {
+        if (try new_mixer(live.plugins, project, show, patches)) is .Ok(fresh) { live.audio = .Some(move fresh) }
+        return
+    }
+    let stale = !mixer.matches_inputs(show)
+    if (try mixer.reconcile_outputs(project)) is .Err(.Topology) { stale = true }
+    // The render meets any other error again and reports it.
+    if stale && (try rebuild_mixer(live.plugins, mixer, project, show, patches)) is .Ok(next) { mixer = move next }
+    live.audio = .Some(move mixer)
+}
+
+/// The inputs whose blocks this slot's strips hear.
+priv fn dry_inputs(request: RecordTrackRequest, show: freemix.engine.ShowState) -> Vec<freemix.types.InputId> {
+    let out: Vec<freemix.types.InputId> = []
+    for plan in request.plans {
+        for pick in plan.picks {
+            let .Strip { input } = pick.tap else { continue }
+            let .Some(source) = freemix.live_video.acquired_input(show, input) else { continue }
+            if !out.contains(source) { out.push(source) }
+        }
+    }
+    out
+}
+
+/// The dry blocks that are due, `delay` frames late. Lanes come and go as they
+/// do in `plugin_tick`. It also runs between takes: a take that starts then has
+/// the sound that belongs to its first picture.
+priv fn delay_dry(mut desk: RecordTrackDesk, show: freemix.engine.ShowState, dry: [freemix.live_audio.SourceBlock],
+    delay: u64, samples: u64) -> Vec<freemix.live_audio.SourceBlock> {
+    let wanted = dry_inputs(desk.request, show)
+    desk.dry.retain { lane =>
+        if show.input_index(lane.input) is .Some(k) {
+            !show.inputs[k].lifecycle.closed && show.inputs[k].generation == lane.generation
+        } else { false }
+    }
+    for lane in mut desk.dry { lane.fed = false }
+    for block in dry {
+        let id = block.input
+        let .Some(row) = show.input_index(id) else { continue }
+        if !wanted.contains(id) || block.channels == 0 || block.samples.len() != samples * block.channels { continue }
+        let at = desk.dry.find_index { lane => lane.input == id }
+        if at is .Some(k) && (desk.dry[k].line.channels() != block.channels || desk.dry[k].layout != block.layout) {
+            let _ = desk.dry.try_remove(k)
+            at = .None
+        }
+        if at.is_none() {
+            desk.dry.push(PluginLane {
+                input: id, generation: show.inputs[row].generation, layout: block.layout,
+                line: freemix.plugins.PluginLine.new(block.channels, delay, false),
+            })
+        }
+        let k = at ?? (desk.dry.len() - 1)
+        desk.dry[k].fed = true
+        desk.dry[k].quiet = 0
+        desk.dry[k].line.push(block.samples.view_of())
+    }
+    let out: Vec<freemix.live_audio.SourceBlock> = []
+    let k: u64 = 0
+    while k < desk.dry.len() {
+        let channels = desk.dry[k].line.channels()
+        if !desk.dry[k].fed {
+            // Play out what is still inside, then forget the lane.
+            if desk.dry[k].quiet >= delay {
+                let _ = desk.dry.try_remove(k)
+                continue
+            }
+            desk.dry[k].quiet += samples
+            let silence: Vec<f32> = Vec.filled(samples * channels, 0.0f32)
+            desk.dry[k].line.push(silence.view_of())
+        }
+        out.push(freemix.live_audio.SourceBlock {
+            input: desk.dry[k].input, channels, layout: desk.dry[k].layout, samples: desk.dry[k].line.pull(samples),
+        })
+        k += 1
+    }
+    out
+}
+
+priv fn capture_slot_tracks(mut desk: RecordTrackDesk, recording: bool, mixer: Option<freemix.live_audio.LiveAudio>,
+    show: freemix.engine.ShowState, dry: [freemix.live_audio.SourceBlock]) {
+    if mixer is .Some(a) {
+        capture_record_tracks(mut desk, recording, a, show, dry)
+        return
+    }
+    desk.block.clear()
+    if !recording { desk.tracks = .None }
+    desk.fault = .Some("the audio mix is unavailable")
+}
+
+/// Once in a tick, between `gather_sources` and `plugin_tick`, with the blocks
+/// and the sample count of the former. Do not repeat it for a second render.
+priv fn capture_destination_tracks(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    dry: [freemix.live_audio.SourceBlock], samples: u64) {
+    if !(live.destinations.any { d => d.tracks.is_some() }) { return }
+    settle_record_mixer(mut live, show, project)
+    // As `plugin_tick`, which leaves such a tick alone.
+    let delayed = live.plugins.running && samples > 0 && samples <= freemix.plugins.AUDIO_PLUGIN_MAX_FRAMES
+    let delay = live.plugins.delay
+    for slot in mut live.destinations {
+        let recording = takes_tracks(slot, show)
+        let .Some(desk) = slot.tracks.take() else { continue }
+        if delayed {
+            let due = delay_dry(mut desk, show, dry, delay, samples)
+            capture_slot_tracks(mut desk, recording, live.audio, show, due.view_of())
+        } else { capture_slot_tracks(mut desk, recording, live.audio, show, dry) }
+        slot.tracks = .Some(move desk)
+    }
+}
+
+/// Track names can tell who has a microphone. Call it for web sessions and for
+/// roles without audio, before the status leaves the daemon.
+priv fn hide_record_tracks(mut status: MediaStatus) {
+    for d in mut status.destinations { d.tracks.clear() }
+}

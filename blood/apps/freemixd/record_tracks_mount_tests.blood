@@ -1,0 +1,267 @@
+namespace freemixd_main
+
+priv struct RtmSeen {
+    channels: u64
+    pushes: u64 = 0
+    frames: u64 = 0
+    /// The first extra channel, in thousandths, at both ends of the last block.
+    first: u64 = 0
+    last: u64 = 0
+    stopped: bool = false
+}
+
+priv fn rtm_milli(x: f32) -> u64 { (x.to_f64() * 1000.0).round().to_u64() }
+
+priv fn rtm_counts(seen: std.sync.Mutex<Vec<RtmSeen>>, id: u64) -> str {
+    let c = seen.with { rows => rows[id - 1].clone() }
+    "${c.channels} ${c.pushes} ${c.first} ${c.last}"
+}
+
+priv fn rtm_answer(c: RtmSeen, handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus {
+    freemix.live_sink.SinkStatus {
+        handle, phase: if c.stopped { .Finished } else { .Running }, ended: c.stopped, accepted_frames: c.pushes,
+        accepted_samples: c.frames, dropped_frames: 0, repaired_values: 0, queued_frames: 0, queued_bytes: 0,
+        encoded_frames: c.pushes, encoded_us: 0, output_bytes: 0,
+    }
+}
+
+/// Counts what each encoder is given and refuses blocks that do not hold whole
+/// samples of its own width. It starts and stores nothing.
+priv layer RtmCalls: freemix.live_sink.Sinks {
+    let seen: std.sync.Mutex<Vec<RtmSeen>> = std.sync.Mutex.new([])
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
+        freemix.live_sink.SinkCaps {
+            version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+            rtmp: true, rtmps: true, srt: true, private_options: true, audio_tracks: true
+        }
+    }
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let channels = freemix.live_sink.sink_audio_channels(spec.tracks)
+        seen.with { mut all =>
+            all.push(RtmSeen { channels })
+            freemix.live_sink.SinkHandle { id: all.len() }
+        }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, _rgba: [u8], master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        let bad = seen.with { mut all =>
+            let i = handle.id - 1
+            let width = all[i].channels
+            if master.is_empty() || master.len() % width != 0 { true } else {
+                all[i].pushes += 1
+                all[i].frames += master.len() / width
+                if width > 2 {
+                    all[i].first = rtm_milli(master[2])
+                    all[i].last = rtm_milli(master[master.len() - width + 2])
+                }
+                false
+            }
+        }
+        if bad { fail .BadFrame { detail: "block width" } }
+        .Queued
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => rtm_answer(all[handle.id - 1], handle) }
+    }
+    /// Carries the counts out of the layer.
+    fn log(handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } {
+        rtm_counts(seen, handle.id)
+    }
+    fn stop(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => all[handle.id - 1].stopped = true }
+    }
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        let status = seen.with { mut all => rtm_answer(all[handle.id - 1], handle) }
+        freemix.live_sink.SinkReport { status, log: "", outputs: [] }
+    }
+}
+
+priv layer RtmSpace: freemix.live_sink.Volume {
+    fn available(directory: str) -> Option<u64> { .Some(SPACE_FLOOR * 8) }
+}
+
+priv bundle RtmHost = {
+    std.sys.MemFs, std.sys.Clock.Fixed, freemix.process.Processes.Unavailable, freemix.presenter.Presenter.Off, DisplayProbe.Off,
+    freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local,
+}
+
+priv fn rtm_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    move p
+}
+
+priv fn rtm_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Color { r: 9, g: 9, b: 9, a: 255 }
+    move show
+}
+
+/// Slot 1 records input 1 dry beside Program; slot 2 is an ordinary recorder.
+/// Everything goes through the launch path, on a filesystem in memory.
+priv fn rtm_live(mut show: freemix.engine.ShowState, p: freemix.model.Project) -> MediaState
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs }
+    fails { MediaError, freemix.daemon_arguments.ArgError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/rec")?
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    config.record_program = .Some("/rec/tracks.mp4")
+    config.record_program_2 = .Some("/rec/plain.mp4")
+    config.record_on_start = true
+    let id = show.inputs[0].id.value
+    let (_, tracks) = take_record_tracks([
+        "--record-track", "Host=strip:${id}.l", "--allow-record-strip", "${id}",
+    ].to_vec())?
+    let live = new_media()
+    live.native = true
+    prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {}, tracks)?
+    move live
+}
+
+/// One tick in the driver's order. The input sounds at `level`.
+priv fn rtm_tick(mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project, level: f32)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+        freemix.process.Processes, std.sys.Fs, std.sys.Clock } {
+    show.current_frame += 1
+    let now = show.current_frame * 33
+    let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 1600 }
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    blocks.push(freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: Vec.filled(samples * 2, level) })
+    capture_destination_tracks(mut live, show, p, blocks.view_of(), samples)
+    plugin_tick(mut live.plugins, show, mut blocks, samples, now)
+    advance_media(mut live, show, p, blocks.view_of())
+    output_tick(mut live, show, p, now)
+    let _ = service_outputs(mut live, false)
+}
+
+priv fn rtm_log(live: MediaState, slot: u64) -> str needs { freemix.live_sink.Sinks } {
+    let .Some(handle) = live.destinations[slot].handle else { return "closed" }
+    freemix.live_sink.Sinks.log(handle) ?? "lost"
+}
+
+test "record tracks mount: only the mapped recorder gets wide blocks, through a mixer rebuild and a new take" {
+    provide { RtmHost, RtmCalls, RtmSpace } {
+        let p = rtm_project()?
+        let show = rtm_show()
+        // Muted on the desk, and still recorded: that is what was allowed.
+        show.inputs[0].strip.muted = true
+        let live = rtm_live(mut show, p)?
+        assert live.destinations.len() == 2 && live.destinations[0].tracks.is_some() && live.destinations[1].tracks.is_none()
+        assert live.destinations[1].spec.tracks.is_none() && live.destinations[1].status.tracks.is_empty()
+        // One mono AAC track beside a mix of 160 kbit/s.
+        assert recording_bps(live.destinations[0]) == recording_bps(live.destinations[1]) + 80_000
+        for _ in 0..3 { rtm_tick(mut live, mut show, p, 0.25) }
+        assert rtm_log(live, 0) == "3 3 250 250" && rtm_log(live, 1) == "2 3 0 0"
+        // A new mix-minus output makes the mixer rebuild in the middle of the take.
+        p.outputs.push(freemix.model.Output {})
+        p.output_mix_minus.push(freemix.model.OutputMixMinus { output: p.outputs[0].id, input: show.inputs[0].id })
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.5) }
+        assert rtm_log(live, 0) == "3 5 500 500"
+        for slot in live.destinations {
+            // Samples are counted for each channel, whatever the block's width.
+            assert slot.status.accepted == 5 && slot.status.samples == 5 * 1600 && slot.status.generation == 1
+            assert slot.status.state == "recording" && slot.status.fault.is_none()
+        }
+        assert live.destinations[0].status.tracks == [RecordTrackReport { name: "Host", channels: 1 }].to_vec()
+        show.switcher.recorders[0].running = false
+        rtm_tick(mut live, mut show, p, 0.5)
+        assert live.destinations[0].handle.is_none() && live.destinations[1].status.accepted == 6
+        show.switcher.recorders[0].running = true
+        rtm_tick(mut live, mut show, p, 0.75)
+        assert live.destinations[0].status.generation == 2 && rtm_log(live, 0) == "3 1 750 750"
+        let status = describe_media(live)
+        assert std.json.encode(status).contains("Host") && !std.json.encode(status).contains("/rec")
+        hide_record_tracks(mut status)
+        assert !std.json.encode(status).contains("Host")
+    }
+}
+
+test "record tracks mount: a replaced source goes silent, then refuses a new take without touching the other slot" {
+    provide { RtmHost, RtmCalls, RtmSpace } {
+        let p = rtm_project()?
+        let show = rtm_show()
+        let live = rtm_live(mut show, p)?
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.25) }
+        show.inputs[0].generation += 1
+        rtm_tick(mut live, mut show, p, 0.25)
+        // The file keeps its length, but nothing of the new source is in the track.
+        assert rtm_log(live, 0) == "3 3 0 0"
+        assert live.destinations[0].status.tracks[0].lost && live.destinations[0].status.tracks[0].silent_ticks == 1
+        show.switcher.recorders[0].running = false
+        rtm_tick(mut live, mut show, p, 0.25)
+        show.switcher.recorders[0].running = true
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.25) }
+        let one = live.destinations[0]
+        assert one.latched && one.handle.is_none() && one.status.state == "failed" && one.status.generation == 1
+        assert one.status.fault is .Some(why) && why.contains("restart to allow it again")
+        assert one.status.failure is .Some(f) && f.code == .CaptureFailed
+        let two = live.destinations[1]
+        assert !two.latched && two.status.accepted == 6 && two.status.state == "recording" && two.status.fault.is_none()
+    }
+}
+
+test "record tracks mount: a block that does not fit the encoder ends only its own recording" {
+    provide { RtmHost, RtmCalls, RtmSpace } {
+        let p = rtm_project()?
+        let show = rtm_show()
+        let live = rtm_live(mut show, p)?
+        rtm_tick(mut live, mut show, p, 0.25)
+        let .Some(wide) = live.destinations[0].spec.tracks.clone() else { assert false; return }
+        wide.tracks[0].channels = 2
+        live.destinations[0].spec.tracks = .Some(move wide)
+        rtm_tick(mut live, mut show, p, 0.25)
+        assert live.destinations[0].latched && live.destinations[0].status.accepted == 1
+        assert live.destinations[0].status.fault is .Some(why) && why.contains("do not fit")
+        assert live.destinations[1].status.accepted == 2 && !live.destinations[1].latched
+    }
+}
+
+test "record tracks mount: a dry strip waits as long as the plugins hold the mix" {
+    provide { RtmHost, RtmCalls, RtmSpace } {
+        let p = rtm_project()?
+        let show = rtm_show()
+        let live = rtm_live(mut show, p)?
+        // Longer than one block of 1600 and shorter than two.
+        live.plugins = PluginDesk { running: true, delay: 2000 }
+        rtm_tick(mut live, mut show, p, 0.25)
+        assert rtm_log(live, 0) == "3 1 0 0"
+        rtm_tick(mut live, mut show, p, 0.5)
+        assert rtm_log(live, 0) == "3 2 0 250"
+        // Program holds the very same sound back by the same time.
+        let .Some(mixer) = live.audio else { assert false; return }
+        let main = mixer.program()
+        assert main[0] == 0.0 && main[main.len() - 2] > 0.1
+        assert main[2 * 399] == 0.0 && main[2 * 400] > 0.0
+        rtm_tick(mut live, mut show, p, 0.5)
+        assert rtm_log(live, 0) == "3 3 250 500"
+    }
+}
+
+test "record tracks mount: a mixer that the render itself rebuilds keeps the captured tick" {
+    provide { RtmHost, RtmCalls, RtmSpace } {
+        let p = rtm_project()?
+        let show = rtm_show()
+        let live = rtm_live(mut show, p)?
+        rtm_tick(mut live, mut show, p, 0.25)
+        show.current_frame += 1
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        blocks.push(freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: Vec.filled(3200, 0.5f32) })
+        capture_destination_tracks(mut live, show, p, blocks.view_of(), 1600)
+        // The plugins put other sound in the blocks, then the routes change.
+        blocks.clear()
+        blocks.push(freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: Vec.filled(3200, 0.125f32) })
+        p.outputs.push(freemix.model.Output {})
+        p.output_mix_minus.push(freemix.model.OutputMixMinus { output: p.outputs[0].id, input: show.inputs[0].id })
+        advance_media(mut live, show, p, blocks.view_of())
+        assert live.meters.error.is_none()
+        output_tick(mut live, show, p, 66)
+        assert rtm_log(live, 0) == "3 2 500 500" && !live.destinations[0].latched
+        // Without a capture there is no block, and never a plain one instead.
+        show.current_frame += 1
+        advance_media(mut live, show, p, blocks.view_of())
+        output_tick(mut live, show, p, 99)
+        assert live.destinations[0].latched && live.destinations[0].status.accepted == 2
+        assert live.destinations[1].status.accepted == 3 && !live.destinations[1].latched
+    }
+}

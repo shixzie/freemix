@@ -1,0 +1,415 @@
+namespace freemix.live_sink
+
+// One picture and its sound encoded at several sizes and rates for adaptive
+// HLS. Each rung is an ordinary HLS sink in `<dir>/<rung>`. All rungs receive
+// exactly the same ticks, so frame `n`, every keyframe and every segment
+// number mean the same moment in each of them.
+
+pub const RENDITION_MIN: u64 = 2
+/// Rung directories are the single digits 0 to 7, which is what is served.
+pub const RENDITION_MAX: u64 = 8
+/// H.264 level 5.2, the most that common players decode, in macroblocks.
+priv const RENDITION_MAX_PICTURE: u64 = 36_864
+priv const RENDITION_MAX_RATE: u64 = 2_073_600
+
+@derive(Copy, Eq, Show)
+pub struct Rendition {
+    pub width: u64
+    pub height: u64
+    pub video_kbps: u64
+    pub audio_kbps: u64 = 128
+}
+
+@derive(Eq, Show)
+pub struct RenditionLadder {
+    /// Absolute. The owner creates it; every rung creates its own directory inside.
+    pub dir: str
+    /// From the lowest bitrate to the highest.
+    pub rungs: Vec<Rendition>
+    /// The frames given to `offer`.
+    pub width: u64
+    pub height: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub encoder: SinkEncoder = .X264
+    pub seconds: u64 = 2
+    /// Segments that stay listed.
+    pub window: u64 = 6
+    pub queue_frames: u64 = 8
+}
+
+@derive(Eq, Show)
+pub enum RenditionError {
+    InvalidLadder { detail: str }
+    InvalidRung { rung: u64, error: SinkError }
+}
+
+/// Why a rung left the ladder. The others continue without it.
+@derive(Eq, Show)
+pub enum RenditionEnd {
+    Stopped
+    /// It held up the others for too long.
+    Lagging { tick: u64 }
+    /// It refused a tick that another rung had already taken.
+    OutOfStep { tick: u64 }
+    NotOpened { error: SinkError }
+    Failed { reason: SinkFailure }
+    Encoder { error: SinkError }
+    /// The publisher found no usable playlist or segment.
+    Unusable
+    /// Its segments did not match the other rungs'.
+    Misaligned
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenditionPhase { Live, Draining, Ended }
+
+@derive(Copy, Eq, Show)
+pub enum RenditionOffer {
+    /// Every live rung took the tick.
+    Queued
+    /// A rung had no room, so no rung got the tick.
+    Dropped
+    /// The tick was not later, or the picture has the wrong size.
+    Refused
+    /// No rung is live.
+    Ended
+}
+
+/// No `Show`: a directory's identity has none.
+@derive(Eq)
+pub struct RenditionStatus {
+    pub rung: u64
+    pub phase: RenditionPhase
+    pub end: Option<RenditionEnd>
+    /// Everything it was given is in a finished playlist.
+    pub complete: bool
+    pub ticks: u64
+    pub directory_id: Option<std.sys.FileId>
+    /// `.None` if the encoder never opened.
+    pub sink: Option<SinkStatus>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenditionCounts {
+    /// Ticks every live rung was given.
+    pub ticks: u64 = 0
+    pub dropped: u64 = 0
+    /// Show ticks nobody offered.
+    pub skipped: u64 = 0
+    pub refused: u64 = 0
+    /// Ticks sent with silence because their sound was missing or unusable.
+    pub silent: u64 = 0
+}
+
+priv struct RenditionRow {
+    handle: Option<SinkHandle> = .None
+    directory_id: Option<std.sys.FileId> = .None
+    end: Option<RenditionEnd> = .None
+    sink: Option<SinkStatus> = .None
+    ticks: u64 = 0
+    /// Ticks in a row it had no room for.
+    blocked: u64 = 0
+}
+
+/// Once per media tick `offer`, then the owner's usual `Sinks.pump`, then
+/// `poll`. It never pumps or sleeps, and its only picture buffers are the
+/// sinks' own bounded queues. Finish with `stop`, then pump and `poll` until
+/// `finished`, or `abort`.
+pub struct RenditionGroup {
+    rows: Vec<RenditionRow> = []
+    frame_bytes: u64
+    queue_frames: u64
+    num: u64
+    den: u64
+    /// About half a second of ticks.
+    patience: u64
+    skew: i64 = 0
+    last: Option<u64> = .None
+    counts: RenditionCounts = RenditionCounts {}
+    stopping: bool = false
+    sound: Vec<f32> = []
+}
+
+priv fn rendition_bad(detail: str) fails { RenditionError } { fail RenditionError.InvalidLadder { detail: detail.clone() } }
+
+/// What rung `i` asks of its encoder. Keyframes and segment cuts depend only
+/// on values that are the same for all rungs.
+pub fn RenditionLadder.spec(l: RenditionLadder, i: u64) -> SinkSpec {
+    let r = l.rungs[i]
+    SinkSpec {
+        target: .Hls { dir: "${l.dir}/${i}", seconds: l.seconds, window: l.window }
+        width: l.width, height: l.height, fps_num: l.fps_num, fps_den: l.fps_den, encoder: l.encoder
+        // `check_renditions` allows only a rounding error between the two
+        // shapes, which is better spread out than shown as a thin bar.
+        picture: .Some(SinkPicture { width: r.width, height: r.height, fit: .Stretch })
+        video_kbps: r.video_kbps, audio_kbps: r.audio_kbps
+        keyframe_s: if l.seconds % 2 == 0 { 2 } else { 1 }
+        queue_frames: l.queue_frames
+    }
+}
+
+/// Raw picture memory the whole ladder may hold: every queue and the two
+/// frames each sink recycles.
+pub fn RenditionLadder.queue_bytes(l: RenditionLadder) -> u64 {
+    l.width * l.height * 4 * (l.queue_frames + 2) * l.rungs.len()
+}
+
+/// Everything that can be refused before an encoder starts.
+pub fn check_renditions(l: RenditionLadder) fails { RenditionError } {
+    let n = l.rungs.len()
+    if n < RENDITION_MIN || n > RENDITION_MAX { rendition_bad("a ladder has ${RENDITION_MIN} to ${RENDITION_MAX} renditions")? }
+    if l.encoder.codec() != .H264 { rendition_bad("HLS renditions are H.264")? }
+    if l.seconds == 0 || l.seconds > 10 { rendition_bad("segments must be 1 to 10 seconds")? }
+    if l.window < 3 || l.window > 60 { rendition_bad("a live window has 3 to 60 segments")? }
+    for i in 0..n {
+        let r = l.rungs[i]
+        check_sink_spec(l.spec(i)) catch { error => fail RenditionError.InvalidRung { rung: i, error } }
+        if r.width > l.width || r.height > l.height { rendition_bad("a rendition is larger than its source")? }
+        // Within two pixels of the source's shape.
+        let a = r.width * l.height
+        let b = r.height * l.width
+        let off = if a > b { a - b } else { b - a }
+        if off > 2 * std.num.max<u64>(l.width, l.height) { rendition_bad("every rendition must have the source's shape")? }
+        let blocks = ((r.width + 15) / 16) * ((r.height + 15) / 16)
+        if blocks > RENDITION_MAX_PICTURE || blocks * l.fps_num > RENDITION_MAX_RATE * l.fps_den {
+            rendition_bad("a rendition exceeds H.264 level 5.2")?
+        }
+        if i == 0 { continue }
+        let below = l.rungs[i - 1]
+        if r.video_kbps <= below.video_kbps { rendition_bad("video bitrates must increase from rendition to rendition")? }
+        if r.width < below.width || r.height < below.height || r.audio_kbps < below.audio_kbps {
+            rendition_bad("a higher bitrate cannot have a smaller picture or poorer sound")?
+        }
+    }
+    if l.queue_bytes() > SINK_MAX_QUEUE_BYTES { rendition_bad("the encoder queues are too large")? }
+}
+
+/// Opens every rung before the first tick. An invalid ladder opens nothing.
+/// A rung whose encoder does not start is already ended in `status`, and the
+/// others run. Launching may block.
+pub fn RenditionGroup.start(l: RenditionLadder) -> RenditionGroup needs { Sinks } fails { RenditionError } {
+    check_renditions(l)?
+    let g = RenditionGroup {
+        frame_bytes: l.width * l.height * 4, queue_frames: l.queue_frames, num: l.fps_num, den: l.fps_den,
+        patience: std.num.max<u64>(1, l.fps_num / (2 * l.fps_den)),
+    }
+    for i in 0..l.rungs.len() {
+        let row = RenditionRow {}
+        match (try Sinks.open(l.spec(i))) {
+            .Ok(handle) => {
+                row.handle = .Some(handle)
+                row.directory_id = handle.directory_id
+            },
+            .Err(error) => row.end = .Some(.NotOpened { error }),
+        }
+        g.rows.push(move row)
+    }
+    move g
+}
+
+/// The first reason wins. Only a deliberate stop finishes the playlist: a rung
+/// that failed must go stale, so that its viewers move to another one instead
+/// of believing that the show is over.
+priv fn rendition_end(mut r: RenditionRow, end: RenditionEnd) needs { Sinks } {
+    if r.end is .Some(_) { return }
+    r.end = .Some(end.clone())
+    let .Some(handle) = r.handle else { return }
+    let drains = end is .Stopped && r.ticks > 0
+    if !drains || (try Sinks.stop(handle)).is_err() { let _ = try Sinks.abort(handle) }
+}
+
+priv fn rendition_poll(mut r: RenditionRow) needs { Sinks } {
+    let .Some(handle) = r.handle else { return }
+    let st = Sinks.status(handle) catch {
+        error => {
+            r.handle = .None
+            if r.end is .None { r.end = .Some(.Encoder { error }) }
+            return
+        }
+    }
+    r.sink = .Some(st)
+    if r.end is .None {
+        if st.phase is .Failed { reason } { r.end = .Some(.Failed { reason }) }
+        else if st.ended { r.end = .Some(.Failed { reason: .Incomplete }) }
+    }
+    if st.ended && (try Sinks.reap(handle)) is .Ok(report) {
+        r.sink = .Some(report.status)
+        r.handle = .None
+    }
+}
+
+/// Whether the encoder can take one more frame, or why it never will.
+priv fn rendition_room(r: RenditionRow, queue_frames: u64) -> Result<bool, RenditionEnd> needs { Sinks } {
+    let .Some(handle) = r.handle else { return .Err(.Stopped) }
+    match (try Sinks.status(handle)) {
+        .Err(error) => .Err(.Encoder { error }),
+        .Ok(st) => match st.phase {
+            .Failed { reason } => .Err(.Failed { reason }),
+            .Draining | .Finished => .Err(.Failed { reason: .Aborted }),
+            _ => .Ok(st.queued_frames < queue_frames),
+        },
+    }
+}
+
+/// The caller's block length, unless dropped ticks have broken the 1601/1602
+/// alternation of a fractional rate. Then the nearest that keeps time.
+priv fn rendition_samples(skew: i64, num: u64, den: u64, given: u64) -> u64 {
+    let step = SINK_AUDIO_RATE * den
+    let low = step / num
+    for n in [given, low, low + 1] {
+        if n > SINK_AUDIO_RATE * 2 { continue }
+        let next = skew + (n * num).to_i64() - step.to_i64()
+        if next < num.to_i64() && next > 0 - num.to_i64() { return n }
+    }
+    low
+}
+
+/// Copies `master` into `out` at `samples` stereo pairs. One pair too many is
+/// cut and one too few repeats the last. Anything else becomes silence, and
+/// the answer is false.
+priv fn rendition_sound(mut out: Vec<f32>, master: [f32], samples: u64) -> bool {
+    out.clear()
+    let given = master.len() / 2
+    let near = given > 0 && master.len() % 2 == 0 && given <= samples + 1 && samples <= given + 1
+    if !near {
+        for _ in 0..samples * 2 { out.push(0.0) }
+        return false
+    }
+    for i in 0..samples {
+        let at = std.num.min<u64>(i, given - 1) * 2
+        out.push(master[at])
+        out.push(master[at + 1])
+    }
+    true
+}
+
+/// Rungs still taking ticks.
+pub fn RenditionGroup.live(g: RenditionGroup) -> u64 {
+    let n = 0u64
+    for r in g.rows { if r.end is .None { n += 1 } }
+    n
+}
+
+/// Offers one tightly packed RGBA8 picture and its interleaved stereo block
+/// at 48 kHz, or an empty block for silence. Room is checked in every rung
+/// before any rung is given anything, so overload costs all of them the same
+/// tick and never their alignment. A rung that blocks the others for half a
+/// second is ended; if all are full at once the machine is slow, not a rung,
+/// and their own stall timers decide.
+pub fn RenditionGroup.offer(mut g: RenditionGroup, tick: u64, rgba: [u8], master: [f32]) -> RenditionOffer needs { Sinks } {
+    if g.stopping || g.live() == 0 { return .Ended }
+    if rgba.len() != g.frame_bytes || (g.last is .Some(old) && tick <= old) {
+        g.counts.refused += 1
+        return .Refused
+    }
+    if g.last is .Some(old) { g.counts.skipped += tick - old - 1 }
+    g.last = .Some(tick)
+
+    let queue_frames = g.queue_frames
+    let open = 0u64
+    let full = 0u64
+    for r in mut g.rows {
+        if r.end is .Some(_) { continue }
+        match rendition_room(r, queue_frames) {
+            .Ok(true) => {
+                r.blocked = 0
+                open += 1
+            },
+            .Ok(false) => {
+                r.blocked += 1
+                full += 1
+            },
+            .Err(end) => rendition_end(mut r, end),
+        }
+    }
+    if open == 0 && full == 0 { return .Ended }
+    if full > 0 && open > 0 {
+        let patience = g.patience
+        for r in mut g.rows {
+            if r.end is .None && r.blocked > patience {
+                rendition_end(mut r, .Lagging { tick })
+                full -= 1
+            }
+        }
+    }
+    if full > 0 {
+        g.counts.dropped += 1
+        return .Dropped
+    }
+
+    let samples = rendition_samples(g.skew, g.num, g.den, master.len() / 2)
+    if !rendition_sound(mut g.sound, master, samples) { g.counts.silent += 1 }
+    let sound = std.mem.take(mut g.sound)
+    let taken = false
+    for r in mut g.rows {
+        if r.end is .Some(_) { continue }
+        let .Some(handle) = r.handle else { continue }
+        match (try Sinks.push(handle, rgba, sound)) {
+            .Ok(.Queued) => {
+                r.ticks += 1
+                taken = true
+            },
+            // The others have this tick or are about to get it.
+            .Ok(.Dropped) => rendition_end(mut r, .OutOfStep { tick }),
+            .Ok(.Ended) => {
+                rendition_poll(mut r)
+                rendition_end(mut r, .OutOfStep { tick })
+            },
+            .Err(error) => rendition_end(mut r, .Encoder { error: error.clone() }),
+        }
+    }
+    g.sound = move sound
+    if !taken { return .Ended }
+    g.skew += (samples * g.num).to_i64() - (SINK_AUDIO_RATE * g.den).to_i64()
+    g.counts.ticks += 1
+    .Queued
+}
+
+/// Takes one rung out of the ladder, for a publisher that cannot use it.
+pub fn RenditionGroup.evict(mut g: RenditionGroup, rung: u64, end: RenditionEnd) needs { Sinks } {
+    if rung < g.rows.len() { rendition_end(mut g.rows[rung], end) }
+}
+
+/// Collects failures and finished rungs after `Sinks.pump`.
+pub fn RenditionGroup.poll(mut g: RenditionGroup) needs { Sinks } {
+    for r in mut g.rows { rendition_poll(mut r) }
+    if g.finished() { g.sound = [] }
+}
+
+/// Finishes every live rung's playlist while the owner keeps pumping.
+pub fn RenditionGroup.stop(mut g: RenditionGroup) needs { Sinks } {
+    g.stopping = true
+    for r in mut g.rows { rendition_end(mut r, .Stopped) }
+}
+
+/// Kills what still runs. If the system will not release a child yet,
+/// `finished` stays false; pump and poll again.
+pub fn RenditionGroup.abort(mut g: RenditionGroup) needs { Sinks } {
+    g.stopping = true
+    for r in mut g.rows {
+        if r.end is .None { r.end = .Some(.Stopped) }
+        if r.handle is .Some(handle) { let _ = try Sinks.abort(handle) }
+    }
+    g.poll()
+}
+
+/// No rung owns an encoder any more.
+pub fn RenditionGroup.finished(g: RenditionGroup) -> bool { g.rows.all { r => r.handle is .None } }
+
+pub fn RenditionGroup.counts(g: RenditionGroup) -> RenditionCounts { g.counts }
+
+/// In the ladder's order.
+pub fn RenditionGroup.status(g: RenditionGroup) -> Vec<RenditionStatus> {
+    let out: Vec<RenditionStatus> = []
+    for i in 0..g.rows.len() {
+        let r = g.rows[i]
+        let phase: RenditionPhase = if r.handle is .None { .Ended } else if r.end is .Some(_) { .Draining } else { .Live }
+        let complete = phase == .Ended && r.ticks > 0 && r.sink is .Some(st) && st.phase == .Finished &&
+            st.accepted_frames == r.ticks
+        out.push(RenditionStatus {
+            rung: i, phase, end: r.end.clone(), complete, ticks: r.ticks, directory_id: r.directory_id, sink: r.sink,
+        })
+    }
+    out
+}

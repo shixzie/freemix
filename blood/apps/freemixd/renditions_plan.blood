@@ -1,0 +1,144 @@
+namespace freemixd_main
+
+priv struct RenditionPlan {
+    target: u64
+    output: freemix.types.OutputId
+    route: PictureRoute
+    /// Of the first take; later takes number the same directory.
+    ladder: freemix.live_sink.RenditionLadder
+}
+
+priv fn rendition_error(id: u64, reason: str) -> MediaError { MediaError { message: "renditions of stream target ${id}: ${reason}" } }
+
+/// The longest queue, up to 8 frames, that every rung can have. A sink also
+/// recycles two frames.
+priv fn rendition_queue(frame: u64, rungs: u64, used: u64) -> Option<u64> {
+    if frame == 0 || rungs == 0 { return .None }
+    let frames = freemix.live_sink.SINK_MAX_QUEUE_BYTES.saturating_sub(used) / frame / rungs
+    if frames < 5 { .None } else { .Some(std.num.min<u64>(frames - 2, 8)) }
+}
+
+/// Every rule that needs no filesystem. `sinks` and `used` are what the other
+/// outputs may hold, and `dirs` the real directory of each grant. Nothing is
+/// opened, and no message contains a path.
+priv fn plan_renditions(
+    p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: RenditionLaunch,
+    dirs: [str], sinks: u64, used: u64, move reserved: IsoReserved,
+) -> Vec<RenditionPlan> fails { MediaError } {
+    let plans: Vec<RenditionPlan> = []
+    let rungs = 0u64
+    for g in launch.grants { rungs += g.rungs.len() }
+    if rungs == 0 { return move plans }
+    let first = launch.grants[0].target
+    if sinks + rungs > freemix.live_sink.SINK_MAX { fail rendition_error(first, "encoder capacity exhausted") }
+    let dims = p.settings.video.dims
+    let rate = p.settings.frame_rate
+    let .Some(queue_frames) = rendition_queue(dims.width * dims.height * 4, rungs, used) else {
+        fail rendition_error(first, "encoder queue budget exceeded")
+    }
+    for i in 0..launch.grants.len() {
+        let id = launch.grants[i].target
+        let .Some(at) = (p.stream_targets.find_index { t => t.id == id }) else { fail rendition_error(id, "unknown stream target") }
+        let t = p.stream_targets[at].clone()
+        if t.protocol != .Hls { fail rendition_error(id, "only an HLS target can be a ladder") }
+        if t.backup_endpoint.is_some() { fail rendition_error(id, "a ladder has no backup endpoint") }
+        if config.stream_targets.contains(id) { fail rendition_error(id, "already granted as a single stream") }
+        let ladder = freemix.live_sink.RenditionLadder {
+            dir: dirs[i].clone(), rungs: launch.grants[i].rungs.clone(), width: dims.width, height: dims.height,
+            fps_num: rate.num, fps_den: rate.den, encoder: if config.video_toolbox { .VideoToolbox } else { .X264 },
+            seconds: launch.seconds ?? 2, queue_frames,
+        }
+        freemix.live_sink.check_renditions(ladder) catch {
+            freemix.live_sink.RenditionError.InvalidLadder { detail } => fail rendition_error(id, detail),
+            freemix.live_sink.RenditionError.InvalidRung { rung, .. } =>
+                fail rendition_error(id, "rendition ${rung + 1} has an unusable size, rate or directory"),
+        }
+        for rung in ladder.rungs {
+            // The HTTP listener serves no larger file.
+            let (peak, _) = freemix.live_web.rendition_rates(rung.video_kbps, rung.audio_kbps, ladder.seconds)
+            if peak / 8 * ladder.seconds > freemix.live_web.WEB_MAX_FILE_BYTES {
+                fail rendition_error(id, "segments would be too large; lower the bitrate or --rendition-seconds")
+            }
+        }
+        let whole = ladder.spec(0)
+        whole.target = .Hls { dir: ladder.dir.clone(), seconds: ladder.seconds, window: ladder.window }
+        kf_clear_of(whole, reserved) catch { _ => fail rendition_error(id, "another output or project owns this directory") }
+        reserved.closed.push(ladder.dir.clone())
+        plans.push(RenditionPlan { target: id, output: t.output, route: picture_route(p, .Some(t.output.value))?, ladder: move ladder })
+    }
+    move plans
+}
+
+/// Raw picture memory promised to the outputs prepared before the ladders.
+priv fn rendition_used_bytes(live: MediaState) -> u64 {
+    let used = iso_other_bytes(live.destinations)
+    for lane in live.iso.plans { used += lane.spec.width * lane.spec.height * 4 * lane.spec.queue_frames }
+    if live.key_fill.plan is .Some(pair) { used += pair.fill.width * pair.fill.height * 8 * pair.fill.queue_frames }
+    if live.delay_movie is .Some(movie) { used += movie.width * movie.height * 4 * movie.queue_frames }
+    used
+}
+
+/// Encoders the ladders can hold at once. A new take waits for the last one,
+/// so it is one per rendition.
+priv fn rendition_sinks(desk: RenditionDesk) -> u64 {
+    let n = 0u64
+    for r in desk.runs { n += r.plan.ladder.rungs.len() }
+    n
+}
+
+priv fn reserve_renditions(mut reserved: IsoReserved, desk: RenditionDesk) {
+    for r in desk.runs { reserved.closed.push(r.plan.ladder.dir.clone()) }
+}
+
+/// Call last among the encoding outputs, whose plans are final by then. It
+/// arms the granted targets, so the ordinary stream commands start and stop
+/// the ladders, and opens nothing.
+priv fn prepare_renditions(
+    live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
+    config: freemix.daemon_arguments.DaemonConfig, launch: RenditionLaunch, cwd: str,
+) -> RenditionDesk needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
+    if launch.grants.is_empty() { return RenditionDesk {} }
+    let dirs: Vec<str> = []
+    for g in launch.grants {
+        let .Some(at) = (p.stream_targets.find_index { t => t.id == g.target }) else {
+            fail rendition_error(g.target, "unknown stream target")
+        }
+        let endpoint = p.stream_targets[at].endpoint.clone()
+        if !endpoint.starts_with("hls:///") { fail rendition_error(g.target, "HLS requires an absolute directory") }
+        let dir = std.path.trim_dir_in(.Posix, endpoint[6..].clone())
+        dirs.push(iso_real_path(dir, cwd) catch { _ => fail rendition_error(g.target, "the output's parent directory is missing") })
+    }
+    let places = iso_reserve(live.destinations, config, IsoLaunch {}, cwd) catch {
+        _ => fail MediaError { message: "renditions: an output directory is missing" }
+    }
+    let reserved = reserved_outputs(live, move places)
+    let plans = plan_renditions(p, config, launch, dirs, encoder_count(live), rendition_used_bytes(live), move reserved)?
+    let caps = freemix.live_sink.Sinks.probe() catch {
+        error => fail MediaError { message: "renditions: ${iso_sink_token(error)}" }
+    }
+    let seen: Vec<str> = []
+    let desk = RenditionDesk {}
+    for plan in move plans {
+        for i in 0..plan.ladder.rungs.len() {
+            caps.require_spec(plan.ladder.spec(i)) catch { error => fail rendition_error(plan.target, iso_sink_token(error)) }
+        }
+        check_new_path(plan.ladder.dir, mut seen, plan.target)?
+        arm_renditions(mut show, p, plan.target)
+        desk.runs.push(RenditionRun { plan: move plan })
+    }
+    move desk
+}
+
+/// The same startup rule as a single stream's.
+priv fn arm_renditions(mut show: freemix.engine.ShowState, p: freemix.model.Project, id: u64) {
+    let active = p.stream_targets.any { t => t.id == id && t.startup == .ReconcileDesiredState && t.running }
+    for stream in mut show.switcher.streams {
+        if stream.target == id {
+            stream.armed = true
+            stream.running = active
+        }
+    }
+    if !active { return }
+    let waiting = show.deferred_streams.find_index { n => n == id }
+    if waiting is .Some(at) { let _ = show.deferred_streams.try_remove(at) }
+}
