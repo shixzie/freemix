@@ -1,0 +1,711 @@
+namespace freemixd_main
+
+// Live RTMP publishers. `RtmpInlets.pump_once` moves socket and pipe bytes
+// without waiting. Each publisher's packets go two ways: as FLV into one
+// FFmpeg child for pictures and sound, and into the bounded `RtmpTape`, whose
+// own worker writes them to disk.
+
+priv const RTMP_DECK_FRAMES: u64 = 8
+priv const RTMP_DECK_PRIME: u64 = 2
+priv const RTMP_DECK_RATE: u64 = 48_000
+priv const RTMP_DECK_MAX_BYTES: u64 = 1_073_741_824
+/// Compressed bytes a slow decoder may leave waiting.
+priv const RTMP_FEED_MAX_BYTES: u64 = 16_777_216
+/// Between two decoder starts of one input.
+priv const RTMP_RESTART_MS: u64 = 1_000
+/// A decoder that takes packets but gives nothing back.
+priv const RTMP_DECODE_STALL_MS: u64 = 10_000
+
+@derive(Eq, Show)
+pub struct RtmpPublishHealth {
+    /// off, waiting, starting or live.
+    pub state: str = "off"
+    pub fault: Option<str> = .None
+    /// Rises with each accepted connection.
+    pub generation: u64 = 0
+    pub decoders: u64 = 0
+    pub pictures: u64 = 0
+    pub samples: u64 = 0
+    pub dropped: u64 = 0
+    pub underruns: u64 = 0
+    pub buffered: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct RtmpPublishTick {
+    pub picture: Option<freemix.types.RawVideo> = .None
+    /// Interleaved at 48 kHz, as wide as the grant.
+    pub sound: Option<Vec<f32>> = .None
+}
+
+/// The publishers approved for this launch. Only final shutdown can wait.
+pub service RtmpInlets {
+    /// Opens the one listener, or fails and opens nothing.
+    fn start(launch: RtmpPublishLaunch, plans: Vec<RtmpPublishPlan>) fails { MediaError }
+    fn pump_once(now_ms: u64)
+    fn take(input: u64, samples: u64) -> Option<RtmpPublishTick>
+    /// Ends one input's approval for the rest of the launch. With the last
+    /// one the listener closes.
+    fn revoke(input: u64)
+    fn health(input: u64) -> RtmpPublishHealth
+    /// Connections turned away, and why the last one was.
+    fn refused() -> (u64, Option<str>)
+    fn close() -> bool
+}
+
+pub layer RtmpInlets.Off: RtmpInlets {
+    fn start(_launch: RtmpPublishLaunch, plans: Vec<RtmpPublishPlan>) fails { MediaError } {
+        if !plans.is_empty() { fail MediaError { message: "RTMP publisher listener is unavailable" } }
+    }
+    fn pump_once(_now_ms: u64) {}
+    fn take(_input: u64, _samples: u64) -> Option<RtmpPublishTick> { .None }
+    fn revoke(_input: u64) {}
+    fn health(_input: u64) -> RtmpPublishHealth { RtmpPublishHealth {} }
+    fn refused() -> (u64, Option<str>) { (0, .None) }
+    fn close() -> bool { true }
+}
+
+// ---------------------------------------------------------------- one decoder
+
+/// Decoded pictures and sound of one FFmpeg child, kept in step.
+priv struct RtmpDeck {
+    video: bool = false
+    audio: bool = false
+    partial: Vec<u8> = []
+    filled: u64 = 0
+    frames: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    sound: Vec<u8> = []
+    /// Sound still to arrive that belongs to ticks already played or dropped.
+    debt: u64 = 0
+    primed: bool = false
+    frames_out: u64 = 0
+    samples_out: u64 = 0
+}
+
+priv struct RtmpReader {
+    plan: RtmpPublishPlan
+    flv: freemix.network.RtmpFlv = freemix.network.RtmpFlv {}
+    connected: bool = false
+    child: Option<u64> = .None
+    /// FLV bytes for the child, already written up to `at`.
+    feed: Vec<u8> = []
+    at: u64 = 0
+    deck: RtmpDeck = RtmpDeck {}
+    started_ms: Option<u64> = .None
+    /// The last output, or the first input after a pause.
+    moved_ms: u64 = 0
+    fed_ms: u64 = 0
+    fault: Option<str> = .None
+    generation: u64 = 0
+    decoders: u64 = 0
+    pictures: u64 = 0
+    sound_bytes: u64 = 0
+    dropped: u64 = 0
+    underruns: u64 = 0
+}
+
+priv struct RtmpTable {
+    door: Option<freemix.network.RtmpDoor> = .None
+    readers: Vec<RtmpReader> = []
+    /// Children with a stop request and no confirmed exit yet.
+    dead: Vec<u64> = []
+}
+
+priv fn rtmp_frame_bytes(p: RtmpPublishPlan) -> u64 { p.canvas.width * p.canvas.height * 4 }
+priv fn rtmp_stride(p: RtmpPublishPlan) -> u64 { p.grant.channels * 4 }
+
+/// The child reads standard input and nothing else.
+priv fn rtmp_decode_args(p: RtmpPublishPlan, shape: freemix.network.RtmpFlvShape) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-filter_threads", "2",
+        "-protocol_whitelist", "pipe", "-format_whitelist", "flv", "-fflags", "nobuffer", "-probesize", "1048576",
+        "-analyzeduration", "1000000", "-f", "flv", "-i", "pipe:0"]
+    let c = p.canvas
+    if shape.video {
+        let size = "${c.width}:${c.height}"
+        for a in ["-map", "0:V:0", "-vf",
+            "fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
+            "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"] { args.push(a.clone()) }
+    }
+    if shape.audio {
+        let n = p.grant.channels
+        let filter = "aresample=48000:async=1:first_pts=0".clone()
+        if n != 2 {
+            // `pan` leaves a channel the stream lacks silent.
+            let map = "pan=${n}c".clone()
+            for i in 0..n { map.push("|c${i}=c${i}") }
+            filter = "${map},${filter}"
+        }
+        for a in ["-map", "0:a:0", "-af", filter, "-ar", "48000"] { args.push(a.clone()) }
+        if n == 2 { for a in ["-ac", "2"] { args.push(a.clone()) } }
+        for a in ["-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"] { args.push(a.clone()) }
+    }
+    args
+}
+
+/// A small fixed environment. FFREPORT, which writes logs, stays behind.
+priv fn rtmp_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
+    for name in ["PATH", "HOME", "TMPDIR"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
+    }
+    env
+}
+
+/// Each live turn advances the stop deadlines without waiting for a process.
+/// The process service keeps ownership until an exit can be confirmed.
+priv fn rtmp_reaped(id: u64) -> bool needs { freemix.process.Processes } {
+    match (try freemix.process.Processes.poll_once(id)) {
+        .Ok(status) => status.phase is .Exited { .. } && (try freemix.process.Processes.release(id)).is_ok(),
+        .Err(.UnknownChild { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn rtmp_reap(mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    let i = 0u64
+    while i < dead.len() {
+        if rtmp_reaped(dead[i]) { let _ = dead.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// Revoke both outputs immediately; old pictures and samples cannot cross
+/// the next key frame even if the old child needs a signal to exit.
+priv fn rtmp_drop_child(mut r: RtmpReader, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    if r.child.take() is .Some(id) {
+        if r.deck.video { let _ = try freemix.process.Processes.close(id, .Stdout) }
+        if r.deck.audio { let _ = try freemix.process.Processes.close(id, .Extra) }
+        let _ = try freemix.process.Processes.stop(id, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 100 })
+        if !rtmp_reaped(id) { dead.push(id) }
+    }
+    r.feed = []
+    r.at = 0
+    r.deck = RtmpDeck {}
+    r.flv.restart()
+}
+
+priv fn rtmp_break(mut r: RtmpReader, mut dead: Vec<u64>, fault: str) needs { freemix.process.Processes } {
+    rtmp_drop_child(mut r, mut dead)
+    r.fault = .Some(fault.clone())
+}
+
+priv fn rtmp_start_child(mut r: RtmpReader, mut dead: Vec<u64>, shape: freemix.network.RtmpFlvShape, now_ms: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Env } {
+    // Settings that change all the time must not start a process each time.
+    let early = r.started_ms is .Some(t) && now_ms.saturating_sub(t) < RTMP_RESTART_MS
+    rtmp_drop_child(mut r, mut dead)
+    if early { return false }
+    // At most eight retiring children plus the eight active slots.
+    if dead.len() >= freemix.network.RTMP_DOOR_MAX_GRANTS {
+        r.fault = .Some("decoder_busy")
+        return false
+    }
+    r.started_ms = .Some(now_ms)
+    let spec = freemix.process.ProcSpec {
+        program: "ffmpeg", args: rtmp_decode_args(r.plan, shape), env: .Some(rtmp_child_env()), stdin: true,
+        stdout: shape.video, extra: if shape.audio { .FromChild } else { .Off },
+    }
+    let id = freemix.process.Processes.start(spec) catch {
+        freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => {
+            r.fault = .Some("missing_tool")
+            return false
+        }
+        _ => {
+            r.fault = .Some("process")
+            return false
+        }
+    }
+    r.child = .Some(id)
+    r.decoders += 1
+    r.moved_ms = now_ms
+    r.deck = RtmpDeck { video: shape.video, audio: shape.audio }
+    true
+}
+
+/// Queues one packet for the decoder.
+priv fn rtmp_decode_packet(mut r: RtmpReader, mut dead: Vec<u64>, event: freemix.network.RtmpIngestEvent, now_ms: u64)
+    needs { freemix.process.Processes, std.sys.Env } {
+    let part = r.flv.accept(event) catch {
+        _ => {
+            rtmp_break(mut r, mut dead, "codec")
+            return
+        }
+    }
+    if part.start is .Some(shape) {
+        if !rtmp_start_child(mut r, mut dead, shape, now_ms) {
+            r.flv.restart()
+            return
+        }
+        // `rtmp_start_child` ended the old file, and this is the new one.
+        r.flv.shape = .Some(shape)
+    }
+    if part.bytes.is_empty() || r.child is .None { return }
+    if r.feed.len() - r.at + part.bytes.len() > RTMP_FEED_MAX_BYTES {
+        r.dropped += 1
+        rtmp_break(mut r, mut dead, "decoder_slow")
+        return
+    }
+    if r.at == r.feed.len() {
+        r.feed = []
+        r.at = 0
+    }
+    if now_ms.saturating_sub(r.fed_ms) >= RTMP_RESTART_MS { r.moved_ms = now_ms }
+    r.fed_ms = now_ms
+    r.feed.push_bytes(part.bytes)
+}
+
+// ---------------------------------------------------------------- decoded media
+
+/// The first sample of this file's tick `n`, exact for rational rates.
+priv fn rtmp_tick_at(p: RtmpPublishPlan, n: u64) -> u64 { n * RTMP_DECK_RATE * p.canvas.rate.den / p.canvas.rate.num }
+
+/// Removes `n` sample frames, or notes what has yet to arrive.
+priv fn rtmp_skip_sound(mut d: RtmpDeck, stride: u64, n: u64) {
+    let want = n * stride
+    let have = std.num.min<u64>(want, d.sound.len())
+    d.sound.consume(have)
+    d.debt += want - have
+    d.samples_out += n
+}
+
+/// Drops the oldest picture together with its sound, so the two stay in step.
+priv fn rtmp_drop_tick(mut r: RtmpReader) {
+    r.dropped += 1
+    let _ = r.deck.frames.pop_front()
+    r.deck.frames_out += 1
+    let until = rtmp_tick_at(r.plan, r.deck.frames_out)
+    if r.deck.audio && until > r.deck.samples_out {
+        rtmp_skip_sound(mut r.deck, rtmp_stride(r.plan), until - r.deck.samples_out)
+    }
+}
+
+priv fn rtmp_read_video(mut r: RtmpReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    let size = rtmp_frame_bytes(r.plan)
+    for _ in 0..RTMP_DECK_FRAMES * 4 {
+        if r.deck.partial.is_empty() { r.deck.partial = Vec.zeroed_u8(size) }
+        let .Moved { bytes } = freemix.process.Processes.read(id, .Stdout, mut r.deck.partial[r.deck.filled..])? else { return }
+        r.moved_ms = now_ms
+        r.deck.filled += bytes
+        if r.deck.filled < size { continue }
+        r.deck.filled = 0
+        r.pictures += 1
+        let done: Vec<u8> = []
+        std.mem.swap(mut done, mut r.deck.partial)
+        r.deck.frames.push_back(move done)
+        if r.deck.frames.len() > RTMP_DECK_FRAMES { rtmp_drop_tick(mut r) }
+    }
+}
+
+priv fn rtmp_read_audio(mut r: RtmpReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    let buf: [u8; 32768] = [0u8; 32768]
+    let stride = rtmp_stride(r.plan)
+    for _ in 0..32 {
+        let .Moved { bytes } = freemix.process.Processes.read(id, .Extra, mut buf)? else { return }
+        r.moved_ms = now_ms
+        let owed = std.num.min<u64>(bytes, r.deck.debt)
+        r.deck.debt -= owed
+        r.deck.sound.push_bytes(buf[owed..bytes])
+        r.sound_bytes = r.sound_bytes.saturating_add(bytes)
+        // Pictures set the pace; half a second more covers uneven muxing.
+        let cap = (rtmp_tick_at(r.plan, RTMP_DECK_FRAMES) + RTMP_DECK_RATE / 2) * stride
+        while r.deck.sound.len() > cap {
+            if r.deck.video { rtmp_drop_tick(mut r) } else {
+                r.dropped += 1
+                rtmp_skip_sound(mut r.deck, stride, RTMP_DECK_RATE / 100)
+            }
+        }
+    }
+}
+
+/// Moves the child's pipes. False once it has ended by itself.
+priv fn rtmp_move_child(mut r: RtmpReader, id: u64, now_ms: u64) -> bool needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    // Nonblocking does not guarantee fairness: a reader returning short
+    // writes must still leave time to drain its own video and audio pipes.
+    let end = std.num.min<u64>(r.feed.len(), r.at + 1_048_576)
+    for _ in 0..32 {
+        if r.at >= end { break }
+        match freemix.process.Processes.write(id, .Stdin, r.feed[r.at..end])? {
+            .Moved { bytes } => { if bytes == 0 { break }; r.at += bytes },
+            .Blocked => break,
+            .Closed => return false,
+        }
+    }
+    if r.at >= 1_048_576 {
+        r.feed.consume(r.at)
+        r.at = 0
+    }
+    if r.deck.video { rtmp_read_video(mut r, id, now_ms)? }
+    if r.deck.audio { rtmp_read_audio(mut r, id, now_ms)? }
+    !(freemix.process.Processes.poll_once(id)?.phase is .Exited { .. })
+}
+
+priv fn rtmp_pump_child(mut r: RtmpReader, mut dead: Vec<u64>, now_ms: u64) needs { freemix.process.Processes } {
+    let .Some(id) = r.child else { return }
+    let result = try rtmp_move_child(mut r, id, now_ms)
+    match result {
+        .Ok(true) => {
+            let fed = now_ms.saturating_sub(r.fed_ms) < RTMP_RESTART_MS
+            if fed && now_ms.saturating_sub(r.moved_ms) >= RTMP_DECODE_STALL_MS { rtmp_break(mut r, mut dead, "decoder_stalled") }
+        }
+        .Ok(false) => rtmp_break(mut r, mut dead, "decoder"),
+        .Err(_) => rtmp_break(mut r, mut dead, "process"),
+    }
+}
+
+/// NaN and infinity become silence, as does sound that has not arrived.
+priv fn rtmp_take_sound(mut r: RtmpReader, n: u64) -> Vec<f32> {
+    let width = r.plan.grant.channels
+    let have = std.num.min<u64>(n, r.deck.sound.len() / rtmp_stride(r.plan))
+    let out: Vec<f32> = Vec.with_capacity(n * width)
+    for i in 0..have * width {
+        let bits = std.bytes.load_u32_le(r.deck.sound, i * 4)
+        out.push(if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) })
+    }
+    while out.len() < n * width { out.push(0.0) }
+    rtmp_skip_sound(mut r.deck, rtmp_stride(r.plan), n)
+    out
+}
+
+priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
+    if r.child is .None || samples > RTMP_DECK_RATE / 2 { return .None }
+    let video = r.deck.video
+    let need = if video && !r.deck.primed { RTMP_DECK_PRIME } else { 1u64 }
+    // Sound that stopped while pictures pile up must not hold them back.
+    let heard = !r.deck.audio || r.deck.sound.len() >= samples * rtmp_stride(r.plan) || (video && r.deck.frames.len() >= RTMP_DECK_FRAMES)
+    if (video && r.deck.frames.len() < need) || !heard {
+        if r.deck.primed { r.underruns += 1 }
+        return .None
+    }
+    r.deck.primed = true
+    // It plays, so what went wrong before is over.
+    r.fault = .None
+    let tick = RtmpPublishTick {}
+    if r.deck.audio { tick.sound = .Some(rtmp_take_sound(mut r, samples)) }
+    if video && r.deck.frames.pop_front() is .Some(data) {
+        let c = r.plan.canvas
+        let pts = c.rate.pts_ns(r.deck.frames_out)
+        r.deck.frames_out += 1
+        tick.picture = .Some(freemix.types.RawVideo {
+            data: move data
+            format: freemix.types.VideoFormat {
+                dims: freemix.types.VideoDimensions { width: c.width, height: c.height }
+                rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+            }
+            pts_ns: pts
+            duration_ns: (c.rate.pts_ns(r.deck.frames_out) - pts).to_u64()
+        })
+    }
+    .Some(tick)
+}
+
+// ---------------------------------------------------------------- the layer
+
+priv fn rtmp_route(mut r: RtmpReader, mut dead: Vec<u64>, move piece: freemix.network.RtmpDoorPiece, now_ms: u64)
+    needs { freemix.process.Processes, std.sys.Env, RtmpTape } {
+    let input = r.plan.grant.input
+    let connection = piece.connection
+    match move piece.item {
+        .Publishing { .. } => {
+            rtmp_drop_child(mut r, mut dead)
+            r.flv = freemix.network.RtmpFlv {}
+            r.connected = true
+            r.generation = connection
+            r.fault = .None
+            RtmpTape.begin(input)
+        }
+        .Media { event } => {
+            rtmp_decode_packet(mut r, mut dead, event, now_ms)
+            RtmpTape.push(input, move event)
+        }
+        .Ended { fault } => {
+            rtmp_drop_child(mut r, mut dead)
+            r.connected = false
+            r.fault = if fault is .Some(why) { .Some(why.token()) } else { .None }
+            RtmpTape.end(input, false)
+        }
+    }
+}
+
+priv fn rtmp_pump_all(mut t: RtmpTable, now_ms: u64)
+    needs { freemix.network.OmtLink, freemix.process.Processes, std.sys.Env, RtmpTape } {
+    let pieces: Vec<freemix.network.RtmpDoorPiece> = []
+    if t.door.take() is .Some(d) {
+        d.pump(now_ms, mut pieces)
+        t.door = .Some(move d)
+    }
+    for piece in move pieces {
+        let .Some(i) = (t.readers.find_index { r => r.plan.grant.input == piece.id }) else { continue }
+        rtmp_route(mut t.readers[i], mut t.dead, move piece, now_ms)
+    }
+    for r in mut t.readers { rtmp_pump_child(mut r, mut t.dead, now_ms) }
+    rtmp_reap(mut t.dead)
+}
+
+priv fn rtmp_end_all(mut t: RtmpTable) needs { freemix.network.OmtLink, freemix.process.Processes, RtmpTape } {
+    if t.door.take() is .Some(d) { d.close() }
+    for r in mut t.readers {
+        rtmp_drop_child(mut r, mut t.dead)
+        RtmpTape.end(r.plan.grant.input, false)
+    }
+    t.readers = []
+}
+
+priv fn rtmp_shut(state: std.sync.Mutex<RtmpTable>) needs { freemix.network.OmtLink, freemix.process.Processes, RtmpTape } {
+    state.with { mut t => rtmp_end_all(mut t) }
+}
+
+priv fn rtmp_door_of(launch: RtmpPublishLaunch, plans: Vec<RtmpPublishPlan>) -> freemix.network.RtmpDoor
+    needs { freemix.network.OmtLink } fails { MediaError } {
+    let .Some(listen) = launch.listen else { fail MediaError { message: "RTMP publishers need a listener" } }
+    let config = freemix.network.RtmpDoorConfig { listen, peers: launch.peers.clone(), grants: [] }
+    let bytes: u64 = 0
+    for p in plans {
+        bytes += rtmp_frame_bytes(p) * (RTMP_DECK_FRAMES + 1) + RTMP_FEED_MAX_BYTES
+        config.grants.push(freemix.network.RtmpInletGrant {
+            id: p.grant.input, app: p.grant.app.clone(), key: p.grant.key.as_bytes(), stall_ms: p.stall_ms,
+        })
+    }
+    if bytes > RTMP_DECK_MAX_BYTES { fail MediaError { message: "RTMP publishers need too much memory" } }
+    let d = freemix.network.RtmpDoor.new(config) catch { _ => fail MediaError { message: "RTMP publisher settings were refused" } }
+    d.open() catch { _ => fail MediaError { message: "could not open the RTMP publisher listener" } }
+    move d
+}
+
+/// Leaving the scope closes the listener and requests every child's exit.
+/// The enclosing process service owns children until exit is confirmed.
+pub layer RtmpInlets.Live: RtmpInlets needs { freemix.network.OmtLink, freemix.process.Processes, std.sys.Env, RtmpTape } {
+    let state: std.sync.Mutex<RtmpTable> = std.sync.Mutex.new(RtmpTable {})
+    defer rtmp_shut(state)
+
+    fn start(launch: RtmpPublishLaunch, plans: Vec<RtmpPublishPlan>) fails { MediaError } {
+        state.with_try { mut t =>
+            if t.door.is_some() || !t.readers.is_empty() || !t.dead.is_empty() {
+                fail MediaError { message: "an RTMP publisher listener is already mounted or stopping" }
+            }
+            if plans.is_empty() { return }
+            t.door = .Some(rtmp_door_of(launch, plans)?)
+            for p in plans { t.readers.push(RtmpReader { plan: p.clone() }) }
+        }
+    }
+    fn pump_once(now_ms: u64) { state.with { mut t => rtmp_pump_all(mut t, now_ms) } }
+    fn take(input: u64, samples: u64) -> Option<RtmpPublishTick> {
+        state.with { mut t =>
+            for r in mut t.readers { if r.plan.grant.input == input { return rtmp_take(mut r, samples) } }
+            .None
+        }
+    }
+    fn revoke(input: u64) {
+        state.with { mut t =>
+            if t.door.take() is .Some(d) {
+                d.revoke(input)
+                t.door = .Some(move d)
+            }
+            for i in 0..t.readers.len() {
+                if t.readers[i].plan.grant.input != input { continue }
+                rtmp_drop_child(mut t.readers[i], mut t.dead)
+                let _ = t.readers.try_remove(i)
+                break
+            }
+        }
+        RtmpTape.end(input, true)
+    }
+    fn health(input: u64) -> RtmpPublishHealth {
+        state.with { mut t =>
+            for r in t.readers {
+                if r.plan.grant.input != input { continue }
+                return RtmpPublishHealth {
+                    state: if !r.connected { "waiting" } else if r.deck.primed { "live" } else { "starting" },
+                    fault: r.fault.clone(), generation: r.generation, decoders: r.decoders, pictures: r.pictures,
+                    samples: r.sound_bytes / rtmp_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.deck.frames.len(),
+                }
+            }
+            RtmpPublishHealth {}
+        }
+    }
+    fn refused() -> (u64, Option<str>) {
+        state.with { mut t =>
+            let out: (u64, Option<str>) = (0, .None)
+            if t.door is .Some(d) { out = (d.refused, if d.refusal is .Some(why) { .Some(why.token()) } else { .None }) }
+            out
+        }
+    }
+    fn close() -> bool { state.with { mut t => rtmp_end_all(mut t); rtmp_reap(mut t.dead); t.dead.is_empty() } }
+}
+
+// ---------------------------------------------------------------- the desk
+
+priv struct RtmpPublishFeed {
+    plan: RtmpPublishPlan
+    /// The decoder run its queued pictures came from.
+    run: Option<(u64, u64)> = .None
+    queue: PictureDelay = PictureDelay {}
+    fault: Option<str> = .None
+    health: RtmpPublishHealth = RtmpPublishHealth {}
+}
+
+/// One launch's RTMP publishers, kept beside the driver's media state.
+pub struct RtmpPublishDesk {
+    feeds: Vec<RtmpPublishFeed> = []
+    refused: u64 = 0
+    refusal: Option<str> = .None
+}
+
+/// Checks every approval against the project, then opens the listener.
+/// `native` is the launch's own config, before `grant_network` adds to it.
+pub fn prepare_rtmp_publish(
+    launch: RtmpPublishLaunch, show: freemix.engine.ShowState, project: freemix.model.Project,
+    native: Option<freemix.daemon_arguments.DaemonConfig>,
+) -> RtmpPublishDesk needs { RtmpInlets } fails { MediaError } {
+    let desk = RtmpPublishDesk {}
+    let plans = plan_rtmp_publish_inputs(launch, native, show, project)?
+    if plans.is_empty() { return move desk }
+    RtmpInlets.start(launch, plans)?
+    for p in plans { desk.feeds.push(RtmpPublishFeed { plan: p.clone() }) }
+    move desk
+}
+
+/// The same open row with the same source as at launch. An ID that comes to
+/// mean something else never gets the old approval back.
+priv fn rtmp_still_ours(plan: RtmpPublishPlan, show: freemix.engine.ShowState) -> bool {
+    if !owns_input(show, plan.ticket) { return false }
+    let .Some(i) = show.input_index(plan.ticket.input) else { return false }
+    rtmp_matches_input(show, i, plan.kind)
+}
+
+/// Closes what no longer belongs to its input. Call it on every catalogue
+/// change, before a new source can take over the ID; ticks repeat it.
+pub fn retire_rtmp_publish(mut desk: RtmpPublishDesk, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>)
+    needs { RtmpInlets } {
+    let i: u64 = 0
+    while i < desk.feeds.len() {
+        if rtmp_still_ours(desk.feeds[i].plan, show) {
+            i += 1
+            continue
+        }
+        let id = desk.feeds[i].plan.grant.input
+        RtmpInlets.revoke(id)
+        clear_picture(mut frames, id)
+        let _ = desk.feeds.try_remove(i)
+    }
+}
+
+priv fn rtmp_feed_tick(
+    mut feed: RtmpPublishFeed, show: freemix.engine.ShowState, samples: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+) needs { RtmpInlets } {
+    let id = feed.plan.ticket.input
+    // Taken even while unused, so the stream stays live and in step.
+    let tick = RtmpInlets.take(id.value, samples)
+    feed.health = RtmpInlets.health(id.value)
+    feed.fault = feed.health.fault.clone()
+    let run: Option<(u64, u64)> = .Some((feed.health.generation, feed.health.decoders))
+    if run != feed.run {
+        feed.run = run
+        feed.queue.pending.clear()
+    }
+    let .Some(i) = show.input_index(id) else { return }
+    let input = show.inputs[i]
+    if !freemix.live_video.acquisition_needed(show, id) { return }
+    if feed.health.state == "waiting" {
+        feed.queue.pending.clear()
+        if feed.plan.loss_slate && !freezes_slot(show, input) { clear_picture(mut frames, id.value) }
+        return
+    }
+    let .Some(got) = tick else { return }
+    if got.sound.take() is .Some(pcm) {
+        blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move pcm, channels: feed.plan.grant.channels })
+    }
+    if freezes_slot(show, input) { return }
+    if got.picture.take() is .Some(p) {
+        if (try deliver_picture(mut feed.queue, mut frames, input, move p)).is_err() { feed.fault = .Some("delay_capacity") }
+    }
+}
+
+/// Once per show frame, after `RtmpInlets.pump_once`: publishes each input's
+/// next picture and `samples` sample frames of sound.
+pub fn rtmp_publish_tick(
+    mut desk: RtmpPublishDesk, show: freemix.engine.ShowState, samples: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+) needs { RtmpInlets } {
+    if desk.feeds.is_empty() { return }
+    retire_rtmp_publish(mut desk, show, mut frames)
+    for feed in mut desk.feeds { rtmp_feed_tick(mut feed, show, samples, mut frames, mut blocks) }
+    let (count, why) = RtmpInlets.refused()
+    desk.refused = count
+    desk.refusal = why
+}
+
+/// For the driver's list of input states.
+priv fn rtmp_publish_statuses(desk: RtmpPublishDesk, mut inputs: Vec<FeedStatus>) {
+    for feed in desk.feeds {
+        let h = feed.health
+        let row = FeedStatus {
+            input: feed.plan.grant.input, kind: "rtmp", generation: h.generation, fault: feed.fault.clone(),
+            state: match h.state {
+                "live" => "playing",
+                "starting" => "buffering",
+                _ => if h.generation > 0 { "recovering" } else { "buffering" },
+            },
+            buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.generation.saturating_sub(1),
+            sound_channels: if h.samples > 0 { feed.plan.grant.channels } else { 0 },
+        }
+        if feed.fault == .Some("missing_tool") {
+            row.state = "failed"
+            row.offline = .Some(.ToolUnavailable)
+        } else if row.state == "recovering" { row.offline = .Some(.NetworkUnavailable) }
+        inputs.push(move row)
+    }
+}
+
+/// Holds no address, app, key or peer.
+@derive(Eq, Show, std.Json)
+pub struct RtmpPublishInputReport {
+    pub input: u64
+    pub state: str
+    pub fault: Option<str> = .None
+    pub generation: u64 = 0
+    pub decoders: u64 = 0
+    pub pictures: u64 = 0
+    pub samples: u64 = 0
+    pub dropped: u64 = 0
+    pub underruns: u64 = 0
+    pub buffered: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RtmpPublishReport {
+    pub inputs: Vec<RtmpPublishInputReport> = []
+    /// Connections turned away, and a fixed word for the last one.
+    pub refused: u64 = 0
+    pub refusal: Option<str> = .None
+    pub recordings: Vec<RtmpRecordReport> = []
+}
+
+pub fn describe_rtmp_publish(desk: RtmpPublishDesk) -> Option<RtmpPublishReport> needs { RtmpTape } {
+    let recordings = RtmpTape.look()
+    if desk.feeds.is_empty() && recordings.is_empty() { return .None }
+    let report = RtmpPublishReport { refused: desk.refused, refusal: desk.refusal.clone(), recordings: move recordings }
+    for feed in desk.feeds {
+        let h = feed.health
+        report.inputs.push(RtmpPublishInputReport {
+            input: feed.plan.grant.input, state: h.state.clone(), fault: feed.fault.clone(), generation: h.generation, decoders: h.decoders,
+            pictures: h.pictures, samples: h.samples, dropped: h.dropped, underruns: h.underruns, buffered: h.buffered,
+        })
+    }
+    .Some(report)
+}
+
+/// Closes the listener and every connection. Repeating it is harmless.
+pub fn close_rtmp_publish(mut desk: RtmpPublishDesk) -> bool needs { RtmpInlets, std.sys.Clock } {
+    desk.feeds = []
+    // All children share a deadline; the iteration cap covers a fixed clock.
+    let started = std.sys.Clock.now()
+    for _ in 0..100 {
+        if RtmpInlets.close() { return true }
+        if std.sys.Clock.now().saturating_sub(started) >= 500_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    RtmpInlets.close()
+}

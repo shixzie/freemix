@@ -6,7 +6,7 @@ namespace freemixd_main
 priv fn private_launch_files(options: DaemonRuntimeOptions) -> Vec<str> {
     let paths: Vec<str> = []
     for path in [options.relay_file.clone(), options.data_feeds.clone(), options.input_triggers.clone(),
-        options.plugins.file.clone(), options.surface_file.clone(), options.social_file.clone()] {
+        options.plugins.file.clone(), options.surface_file.clone(), options.social_file.clone(), options.publishers.file.clone()] {
         if path is .Some(file) { paths.push(file.clone()) }
     }
     paths

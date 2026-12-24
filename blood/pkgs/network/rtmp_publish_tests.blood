@@ -1,0 +1,362 @@
+namespace freemix.network
+
+// Sessions, the listener and the FLV writer over byte vectors. No socket is opened.
+
+priv const RTMP_DOOR_KEY: str = "studio-key-0123456789"
+priv const RTMP_DOOR_OTHER: str = "second-key-0123456789"
+
+priv fn rtmp_door_digest(key: str) -> [u8; 32] {
+    let raw: [u8] = key
+    std.crypto.sha256(raw)
+}
+
+priv fn rtmp_door_grants() -> Vec<RtmpInletGrant> {
+    [RtmpInletGrant { id: 3, app: "live", key: rtmp_door_digest(RTMP_DOOR_KEY) },
+        RtmpInletGrant { id: 4, app: "live", key: rtmp_door_digest(RTMP_DOOR_OTHER) }]
+}
+
+priv fn rtmp_door_client(app: str, key: str) -> RtmpPublisher
+    fails { RtmpSessionError, RtmpDestinationError, RtmpConfigError } {
+    RtmpPublisher.new(RtmpPublishConfig.from_url("rtmp://127.0.0.1:1935/${app}/${key}")?, rtmp_test_random())?
+}
+
+/// Shuttles pieces of at most `piece` bytes until quiet. The fault, if one ended it.
+priv fn rtmp_inlet_exchange(mut p: RtmpPublisher, mut s: RtmpInlet, piece: u64, busy: [u64], mut out: Vec<RtmpInletEvent>)
+    -> Option<RtmpInletFault> fails { RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    let grants = rtmp_door_grants()
+    while p.queued_bytes() > 0 || s.pending().len() > 0 {
+        let up = p.pending().to_vec()
+        p.sent(up.len())
+        let at: u64 = 0
+        while at < up.len() && !s.closed() {
+            let end = std.num.min<u64>(at + piece, up.len())
+            if (try s.feed(up[at..end], grants, busy, mut out)) is .Err(fault) { return .Some(fault) }
+            at = end
+        }
+        let down = s.pending().to_vec()
+        s.sent(down.len())
+        if p.state() != .Closed && down.len() > 0 { let _ = p.feed(down)? }
+    }
+    .None
+}
+
+priv fn rtmp_door_video(key: bool) -> RtmpVideoPacket {
+    .Nalus { keyframe: key, composition_ms: 0, data: [0, 0, 0, 2, if key { 0x65 } else { 0x41 }, 1] }
+}
+
+priv fn rtmp_door_picture() -> RtmpVideoPacket fails { RtmpMediaError } {
+    .SequenceHeader { config: RtmpAvcConfig.new([rtmp_test_sps()], [rtmp_test_pps()])? }
+}
+
+test "rtmp publisher: the inlet admits one key in any fragmentation and passes its packets on" {
+    for piece in [1u64, 7, 1_537, 100_000] {
+        let p = rtmp_door_client("live", RTMP_DOOR_KEY)?
+        let s = RtmpInlet.new()
+        let out: Vec<RtmpInletEvent> = []
+        assert rtmp_inlet_exchange(mut p, mut s, piece, [], mut out)? is .None
+        assert p.state() == .Live && out == [RtmpInletEvent.Publishing { id: 3 }]
+        p.send_metadata(RtmpStreamMetadata { width: 640, height: 360, frame_rate: 25.0, video_kbps: 800, audio_kbps: 128, sample_rate: 48_000, channels: 2 })?
+        p.send_video(0, rtmp_door_picture()?)?
+        p.send_video(40, rtmp_door_video(true))?
+        p.send_audio(40, .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? })?
+        p.send_audio(61, .Raw { data: Vec.filled(9_000, 3) })?
+        p.finish()?
+        assert rtmp_inlet_exchange(mut p, mut s, piece, [], mut out)? is .None
+        assert out.len() == 6 && out[5] == .Ended { fault: .None } && s.closed()
+        assert out[2] == .Media { event: .Video { timestamp: 40, packet: rtmp_door_video(true) } }
+        assert out[4] == .Media { event: .Audio { timestamp: 61, packet: .Raw { data: Vec.filled(9_000, 3) } } }
+    }
+}
+
+test "rtmp publisher: refusals are fixed words and never name a key" {
+    for (app, key, busy, want) in [("live", "wrong-key-0123456789", 0u64, RtmpInletFault.Key), ("other", RTMP_DOOR_KEY, 0, .Application),
+        ("live", RTMP_DOOR_KEY, 3, .Busy), ("live", RTMP_DOOR_OTHER, 3, .Protocol)] {
+        let p = rtmp_door_client(app, key)?
+        let s = RtmpInlet.new()
+        let out: Vec<RtmpInletEvent> = []
+        let got = rtmp_inlet_exchange(mut p, mut s, 4_096, [busy], mut out)?
+        // The second publisher is not held up by the first.
+        if want == .Protocol {
+            assert got is .None && out == [RtmpInletEvent.Publishing { id: 4 }]
+            continue
+        }
+        assert got == .Some(want) && out.is_empty() && s.closed() && s.grant() is .None
+        let answer = std.text.from_utf8_lossy(s.pending())
+        assert !answer.is_empty() && !answer.contains(key)
+        assert try { let _ = p.feed(s.pending())?; false } catch { RtmpSessionError.Rejected { .. } => true, _ => false }
+    }
+    // A short key is refused even when its digest was approved.
+    let weak = [RtmpInletGrant { id: 9, app: "live", key: rtmp_door_digest("short") }]
+    assert rtmp_inlet_match("live", "short", weak) is .None
+    assert rtmp_inlet_match("live", RTMP_DOOR_KEY, rtmp_door_grants()) == .Some(3)
+}
+
+priv fn rtmp_inlet_greeted() -> RtmpInlet fails { RtmpInletFault } {
+    let s = RtmpInlet.new()
+    let hello: Vec<u8> = Vec.filled(3_073, 0)
+    hello[0] = 3
+    let out: Vec<RtmpInletEvent> = []
+    s.feed(hello, rtmp_door_grants(), [], mut out)?
+    s.sent(s.pending().len())
+    s
+}
+
+test "rtmp publisher: a stranger can neither fill memory nor send media" {
+    let out: Vec<RtmpInletEvent> = []
+    let grants = rtmp_door_grants()
+    let other = RtmpInlet.new()
+    assert (try other.feed([6], grants, [], mut out)) is .Err(.Handshake)
+    // A length beyond 16 KiB is refused from its header alone.
+    let long = rtmp_inlet_greeted()?
+    assert (try long.feed([3, 0, 0, 0, 0, 0x40, 1, 20, 0, 0, 0, 0], grants, [], mut out)) is .Err(.Protocol)
+    assert (try long.feed([0], grants, [], mut out)) is .Err(.Protocol)
+    // Small messages without end run out of courtesy.
+    let chatty = rtmp_inlet_greeted()?
+    let note: Vec<u8> = [3, 0, 0, 0, 0, 0, 100, 18, 0, 0, 0, 0]
+    for _ in 0..100 { note.push_byte(0) }
+    let fault: Option<RtmpInletFault> = .None
+    let sent: u64 = 0
+    while fault is .None && sent < 2_000 {
+        if (try chatty.feed(note, grants, [], mut out)) is .Err(why) { fault = .Some(why) }
+        sent += 1
+    }
+    assert fault == .Some(.Flood) && sent < 600
+    let early = rtmp_inlet_greeted()?
+    assert (try early.feed([3, 0, 0, 0, 0, 0, 1, 9, 1, 0, 0, 0, 0x17], grants, [], mut out)) is .Err(.Protocol)
+    assert out.is_empty()
+}
+
+// ---------------------------------------------------------------- the listener
+
+priv struct RtmpWire { id: u64, peer: Option<std.sys.IpAddr>, up: Vec<u8> = [], down: Vec<u8> = [], open: bool = true, cut: bool = false }
+priv struct RtmpWires { next: u64 = 10, wires: Vec<RtmpWire> = [], arriving: Vec<u64> = [], listening: bool = false }
+
+priv shareable service RtmpCable {
+    fn call(peer: Option<std.sys.IpAddr>) -> u64
+    fn put(id: u64, bytes: [u8])
+    fn got(id: u64) -> Vec<u8>
+    fn alive(id: u64) -> bool
+    fn listening() -> bool
+    fn cut(id: u64)
+}
+
+priv layer RtmpWiring: OmtLink, RtmpCable {
+    let state: std.sync.Mutex<RtmpWires> = std.sync.Mutex.new(RtmpWires {})
+    fn call(peer: Option<std.sys.IpAddr>) -> u64 {
+        state.with { mut s =>
+            s.next += 1
+            s.wires.push(RtmpWire { id: s.next, peer })
+            s.arriving.push(s.next)
+            s.next
+        }
+    }
+    fn put(id: u64, bytes: [u8]) { state.with { mut s => for w in mut s.wires { if w.id == id { w.up.push_bytes(bytes) } } } }
+    fn got(id: u64) -> Vec<u8> {
+        state.with { mut s =>
+            let out: Vec<u8> = []
+            for w in mut s.wires { if w.id == id { std.mem.swap(mut out, mut w.down) } }
+            out
+        }
+    }
+    fn alive(id: u64) -> bool { state.with { mut s => s.wires.any { w => w.id == id && w.open } } }
+    fn listening() -> bool { state.with { mut s => s.listening } }
+    fn cut(id: u64) { state.with { mut s => for w in mut s.wires { if w.id == id { w.cut = true } } } }
+    fn dial(_address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } { fail OmtLinkError.Failed }
+    fn connected(_id: u64) -> bool fails { OmtLinkError } { true }
+    fn listen(_address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
+        state.with { mut s => s.listening = true }
+        1
+    }
+    fn port(_listener: u64) -> u16 fails { OmtLinkError } { 1_935 }
+    fn accept(_listener: u64) -> Option<OmtArrival> fails { OmtLinkError } {
+        state.with { mut s =>
+            let found: Option<OmtArrival> = .None
+            if s.arriving.try_remove(0) is .Some(id) {
+                for w in s.wires { if w.id == id { found = .Some(OmtArrival { id, peer: w.peer }) } }
+            }
+            found
+        }
+    }
+    // At most 5 000 bytes at a time, so everything arrives in pieces.
+    fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError } {
+        let n = std.num.min<u64>(bytes.len(), 5_000)
+        state.with { mut s => for w in mut s.wires { if w.id == id { w.down.push_bytes(bytes[0..n]) } } }
+        n
+    }
+    fn recv(id: u64, max_bytes: u64) -> OmtLinkRead fails { OmtLinkError } {
+        state.with { mut s =>
+            let out: OmtLinkRead = .Closed
+            for w in mut s.wires {
+                if w.id != id || !w.open { continue }
+                let n = std.num.min<u64>(std.num.min<u64>(max_bytes, 5_000), w.up.len())
+                if n > 0 {
+                    out = .Data { bytes: w.up[0..n].to_vec() }
+                    w.up.consume(n)
+                } else if !w.cut { out = .Idle }
+            }
+            out
+        }
+    }
+    fn close(id: u64) {
+        state.with { mut s =>
+            if id == 1 { s.listening = false }
+            for w in mut s.wires { if w.id == id { w.open = false } }
+        }
+    }
+}
+
+/// Runs a client against the door until both are quiet.
+priv fn rtmp_door_talk(mut d: RtmpDoor, mut p: RtmpPublisher, wire: u64, now_ms: u64, mut out: Vec<RtmpDoorPiece>)
+    needs { OmtLink, RtmpCable } fails { RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    for _ in 0..12 {
+        RtmpCable.put(wire, p.pending())
+        p.sent(p.queued_bytes())
+        d.pump(now_ms, mut out)
+        let down = RtmpCable.got(wire)
+        if !down.is_empty() && p.state() != .Closed { let _ = p.feed(down)? }
+    }
+}
+
+priv fn rtmp_door_rejected(mut d: RtmpDoor, mut p: RtmpPublisher, wire: u64, now_ms: u64, mut out: Vec<RtmpDoorPiece>) -> bool
+    needs { OmtLink, RtmpCable } {
+    try {
+        rtmp_door_talk(mut d, mut p, wire, now_ms, mut out)?
+        false
+    } catch { RtmpSessionError.Rejected { .. } => true, _ => false }
+}
+
+priv fn rtmp_door_config() -> RtmpDoorConfig {
+    RtmpDoorConfig { listen: std.sys.SocketAddr.localhost(1_935), grants: rtmp_door_grants() }
+}
+
+test "rtmp publisher: a listener stays on loopback or on a private tunnel with named peers" {
+    rtmp_door_config().check()?
+    let far = std.sys.SocketAddr.parse("10.8.0.1:1935")?
+    let peer = std.sys.IpAddr.parse("10.8.0.2")?
+    let tunnel = RtmpDoorConfig { listen: far, peers: [peer], grants: rtmp_door_grants() }
+    tunnel.check()?
+    let open = tunnel.clone()
+    open.peers = []
+    assert (try open.check()).is_err()
+    for address in ["0.0.0.0:1935", "8.8.8.8:1935", "224.0.0.1:1935", "172.32.0.1:1935"] {
+        let c = tunnel.clone()
+        c.listen = std.sys.SocketAddr.parse(address)?
+        assert (try c.check()).is_err()
+    }
+    let twice = rtmp_door_config()
+    twice.grants[1].key = twice.grants[0].key
+    assert (try twice.check()).is_err()
+    provide { RtmpWiring } {
+        let d = RtmpDoor.new(tunnel)?
+        d.open()?
+        let out: Vec<RtmpDoorPiece> = []
+        let known = RtmpCable.call(.Some(peer))
+        let stranger = RtmpCable.call(.Some(std.sys.IpAddr.parse("10.8.0.3")?))
+        let unnamed = RtmpCable.call(.None)
+        d.pump(0, mut out)
+        assert RtmpCable.alive(known) && !RtmpCable.alive(stranger) && !RtmpCable.alive(unnamed) && d.refused == 2
+    }
+}
+
+test "rtmp publisher: admission is bounded, silence ends it and a revoked grant closes the door" {
+    provide { RtmpWiring } {
+        let d = RtmpDoor.new(rtmp_door_config())?
+        d.open()?
+        let out: Vec<RtmpDoorPiece> = []
+        let wires: Vec<u64> = []
+        for _ in 0..11 { wires.push(RtmpCable.call(.None)) }
+        d.pump(0, mut out)
+        d.pump(1, mut out)
+        assert d.guests.len() == 8 && d.refused == 3
+        d.pump(10_001, mut out)
+        assert d.guests.is_empty() && d.refusal == .Some(.Timeout) && out.is_empty()
+        for w in wires { assert !RtmpCable.alive(w) }
+
+        let a = RtmpCable.call(.None)
+        let first = rtmp_door_client("live", RTMP_DOOR_KEY)?
+        rtmp_door_talk(mut d, mut first, a, 20_000, mut out)?
+        assert first.state() == .Live && out == [RtmpDoorPiece { id: 3, connection: 1, item: .Publishing { id: 3 } }]
+        // The same key again while the first still sends.
+        let b = RtmpCable.call(.None)
+        let second = rtmp_door_client("live", RTMP_DOOR_KEY)?
+        assert rtmp_door_rejected(mut d, mut second, b, 21_000, mut out)
+        assert d.status(3).connected && d.refusal == .Some(.Busy) && !RtmpCable.alive(b)
+        // Silent for three seconds, so a reconnect takes its place.
+        out = []
+        let c = RtmpCable.call(.None)
+        let third = rtmp_door_client("live", RTMP_DOOR_KEY)?
+        rtmp_door_talk(mut d, mut third, c, 24_000, mut out)?
+        assert third.state() == .Live && !RtmpCable.alive(a) && RtmpCable.alive(c)
+        assert out == [RtmpDoorPiece { id: 3, connection: 1, item: .Ended { fault: .Some(.Timeout) } },
+            RtmpDoorPiece { id: 3, connection: 2, item: .Publishing { id: 3 } }]
+        // A broken connection is told apart from a goodbye.
+        out = []
+        RtmpCable.cut(c)
+        d.pump(24_100, mut out)
+        assert out == [RtmpDoorPiece { id: 3, connection: 2, item: .Ended { fault: .Some(.Lost) } }] && !d.status(3).connected
+
+        let again = RtmpCable.call(.None)
+        let last = rtmp_door_client("live", RTMP_DOOR_KEY)?
+        rtmp_door_talk(mut d, mut last, again, 25_000, mut out)?
+        d.revoke(3)
+        assert !RtmpCable.alive(again) && RtmpCable.listening() && d.is_open()
+        let late = RtmpCable.call(.None)
+        let gone = rtmp_door_client("live", RTMP_DOOR_KEY)?
+        assert rtmp_door_rejected(mut d, mut gone, late, 25_100, mut out) && d.refusal == .Some(.Key)
+        d.revoke(4)
+        assert !d.is_open() && !RtmpCable.listening()
+        d.pump(25_200, mut out)
+    }
+}
+
+// ---------------------------------------------------------------- FLV
+
+test "rtmp publisher: an FLV file starts at a key frame with what the stream carries" {
+    let f = RtmpFlv {}
+    let head = RtmpIngestEvent.Video { timestamp: 1_000, packet: rtmp_door_picture()? }
+    let aac = RtmpIngestEvent.Audio { timestamp: 1_000, packet: .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? } }
+    assert f.accept(head)? == RtmpFlvPart {} && f.accept(aac)? == RtmpFlvPart {}
+    assert f.accept(.Video { timestamp: 1_000, packet: rtmp_door_video(false) })?.bytes.is_empty()
+    let begun = f.accept(.Video { timestamp: 1_040, packet: rtmp_door_video(true) })?
+    assert begun.start == .Some(RtmpFlvShape { video: true, audio: true })
+    assert begun.bytes[0..13].to_vec() == ['F', 'L', 'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0]
+    // The previous-tag sizes tile the file.
+    let at: u64 = 13
+    let tags: u64 = 0
+    while at < begun.bytes.len() {
+        let size = rtmp_chunk_read_u24(begun.bytes, at + 1).to_u64() + 11
+        assert rtmp_chunk_read_u32(begun.bytes, at + size).to_u64() == size
+        at += size + 4
+        tags += 1
+    }
+    assert at == begun.bytes.len() && tags == 3
+    // Sound from before the first picture is left out.
+    assert f.accept(.Audio { timestamp: 1_020, packet: .Raw { data: [1, 2] } })?.bytes.is_empty()
+    let sound = f.accept(.Audio { timestamp: 1_061, packet: .Raw { data: [1, 2] } })?
+    assert sound.start is .None && sound.bytes == [8, 0, 0, 4, 0, 0, 21, 0, 0, 0, 0, 0xAF, 1, 1, 2, 0, 0, 0, 15]
+    // Repeating a header changes nothing. A jump starts a new file.
+    assert f.accept(head)?.bytes.is_empty() && f.shape is .Some(_)
+    assert f.accept(.Video { timestamp: 60_000, packet: rtmp_door_video(false) })?.bytes.is_empty()
+    assert f.accept(.Video { timestamp: 60_040, packet: rtmp_door_video(true) })?.start is .Some(_)
+}
+
+test "rtmp publisher: FLV goes on without sound or pictures that never come, and over a clock wrap" {
+    let f = RtmpFlv {}
+    let near: u64 = 4_294_967_296 - 1_000
+    let _ = f.accept(.Video { timestamp: near.to_u32(), packet: rtmp_door_picture()? })?
+    assert f.accept(.Video { timestamp: near.to_u32(), packet: rtmp_door_video(true) })?.start is .None
+    let late = f.accept(.Video { timestamp: 1_000, packet: rtmp_door_video(true) })?
+    assert late.start == .Some(RtmpFlvShape { video: true, audio: false })
+    assert f.accept(.Audio { timestamp: 1_010, packet: .Raw { data: [1, 2] } })?.bytes.is_empty()
+    assert !f.accept(.Video { timestamp: 1_040, packet: rtmp_door_video(false) })?.bytes.is_empty()
+
+    let radio = RtmpFlv {}
+    let _ = radio.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? } })?
+    assert radio.accept(.Audio { timestamp: 500, packet: .Raw { data: [1, 2] } })?.start is .None
+    let on = radio.accept(.Audio { timestamp: 2_000, packet: .Raw { data: [1, 2] } })?
+    assert on.start == .Some(RtmpFlvShape { video: false, audio: true }) && on.bytes[4] == 4
+    // Pictures that do arrive begin a file with both.
+    let _ = radio.accept(.Video { timestamp: 2_100, packet: rtmp_door_picture()? })?
+    let both = radio.accept(.Video { timestamp: 2_100, packet: rtmp_door_video(true) })?
+    assert both.start == .Some(RtmpFlvShape { video: true, audio: true })
+}

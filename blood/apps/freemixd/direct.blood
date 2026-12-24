@@ -152,6 +152,38 @@ priv fn direct_source(id: freemix.types.InputId, net: freemix.model.NetworkStrea
     out
 }
 
+/// Direct pulls and incoming publishers share the same output namespace.
+/// A later take or failover may add a suffix in either directory.
+priv fn check_copy_place(grant: DirectGrant, reserved: IsoReserved, mut used: Vec<IsoPlace>)
+    -> freemix.live_sink.RecordPlan fails { MediaError } {
+    let id = freemix.types.InputId { value: grant.input }
+    let place = iso_place(grant.path)
+    let dirs = [freemix.persistence.path_parent(grant.path)].to_vec()
+    if reserved.fallback is .Some(dir) { dirs.push(dir.clone()) }
+    for dir in dirs {
+        for part in std.text.split(dir, "/") {
+            if iso_fold(part).ends_with(".freemix") { fail input_error(id, "recordings must stay outside projects") }
+        }
+        for root in reserved.closed {
+            if iso_inside(dir, root) { fail input_error(id, "another output owns this directory") }
+        }
+        for other in reserved.places {
+            if other.dir == iso_fold(dir) && iso_names_meet(place.stem, other.stem) {
+                fail input_error(id, "the filename could collide with another recording")
+            }
+        }
+    }
+    for other in used {
+        if iso_names_meet(place.stem, other.stem) { fail input_error(id, "two direct filenames could collide") }
+    }
+    used.push(move place)
+    let plan = freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR }
+    let _ = freemix.live_sink.DirectFile.new(grant.path, plan) catch {
+        _ => fail input_error(id, "invalid direct filename or directories")
+    }
+    move plan
+}
+
 /// Every rule that needs no filesystem. `launch` paths are real and absolute.
 priv fn plan_direct(
     p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: DirectLaunch, reserved: IsoReserved,
@@ -163,30 +195,7 @@ priv fn plan_direct(
         let id = source.input
         let .NetworkStream { config: net } = source.kind else { fail input_error(id, "direct recording needs a network input") }
         let from = direct_source(id, net)?
-        let place = iso_place(grant.path)
-        let dirs = [freemix.persistence.path_parent(grant.path)].to_vec()
-        if reserved.fallback is .Some(dir) { dirs.push(dir.clone()) }
-        for dir in dirs {
-            for part in std.text.split(dir, "/") {
-                if iso_fold(part).ends_with(".freemix") { fail input_error(id, "recordings must stay outside projects") }
-            }
-            for root in reserved.closed {
-                if iso_inside(dir, root) { fail input_error(id, "another output owns this directory") }
-            }
-            for other in reserved.places {
-                if other.dir == iso_fold(dir) && iso_names_meet(place.stem, other.stem) {
-                    fail input_error(id, "the filename could collide with another recording")
-                }
-            }
-        }
-        for other in used {
-            if iso_names_meet(place.stem, other.stem) { fail input_error(id, "two direct filenames could collide") }
-        }
-        used.push(move place)
-        let recording = freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR }
-        let _ = freemix.live_sink.DirectFile.new(grant.path, recording) catch {
-            _ => fail input_error(id, "invalid direct filename or directories")
-        }
+        let recording = check_copy_place(grant, reserved, mut used)?
         desk.rows.push(DirectRow { plan: DirectPlan { source: move source, from: move from, path: grant.path.clone(), recording: move recording } })
     }
     move desk
@@ -207,40 +216,59 @@ priv fn direct_capacity(live: MediaState, count: u64) fails { MediaError } {
     }
 }
 
-/// The other recording plans are final. Authorize every path (including
-/// backup names) and source before looking for any interrupted recordings.
-priv fn prepare_direct(live: MediaState, p: freemix.model.Project, options: DaemonRuntimeOptions)
-    -> DirectDesk needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { MediaError } {
-    if options.direct.grants.is_empty() { return DirectDesk {} }
+priv fn plan_copies(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, publishers: RtmpPublishLaunch,
+    pull: DirectLaunch, push: DirectLaunch, move reserved: IsoReserved) -> (DirectDesk, RtmpRecordJob) fails { MediaError } {
+    reserved.fallback = pull.fallback.clone()
+    let desk = plan_direct(p, config, pull, reserved)?
+    for g in pull.grants {
+        reserved.places.push(iso_place(g.path))
+        if pull.fallback is .Some(dir) {
+            reserved.places.push(iso_place(std.path.join(dir, freemix.persistence.path_leaf(g.path))))
+        }
+    }
+    reserved.fallback = push.fallback.clone()
+    let job = plan_rtmp_record(publishers, push.grants, reserved)?
+    (move desk, move job)
+}
+
+/// Authorize both kinds of copy against every final output plan before
+/// recovery can rename anything. Use the resolved paths for recovery too.
+priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: DaemonRuntimeOptions, publishers: RtmpPublishLaunch)
+    -> (DirectDesk, RtmpRecordJob) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { MediaError } {
+    let count = options.direct.grants.len() + options.publishers.records.len()
+    if count == 0 { return (DirectDesk {}, RtmpRecordJob {}) }
     let .Some(config) = options.native else { fail MediaError { message: "direct recording requires native media" } }
-    direct_capacity(live, options.direct.grants.len())?
+    direct_capacity(live, count)?
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "direct recording needs a working directory" } }
-    let real = direct_resolved(options.direct, cwd)?
-    let other = iso_reserve(live.destinations, config, IsoLaunch { fallback: real.fallback.clone() }, cwd)?
-    let desk = plan_direct(p, config, real, reserved_outputs(live, move other))?
-    for row in desk.rows {
-        if real.fallback is .Some(dir) {
-            let id = row.plan.source.input
-            check_roots(freemix.persistence.path_parent(row.plan.path), dir, id.value) catch {
-                _ => fail input_error(id, "the recording directories must be distinct real directories")
+    let pull = direct_resolved(options.direct, cwd)?
+    let push = direct_resolved(DirectLaunch { grants: options.publishers.records.clone(), fallback: options.publishers.fallback.clone() }, cwd)?
+    let other = iso_reserve(live.destinations, config, IsoLaunch {}, cwd)?
+    let plans = plan_copies(p, config, publishers, pull, push, reserved_outputs(live, move other))?
+    let launches = [pull, push]
+    for l in launches {
+        if l.fallback is .Some(dir) {
+            for g in l.grants {
+                check_roots(freemix.persistence.path_parent(g.path), dir, g.input) catch {
+                    _ => fail input_error(freemix.types.InputId { value: g.input }, "the recording directories must be distinct real directories")
+                }
             }
         }
     }
-    recover_direct(real, cwd)?
+    for l in launches { if !l.grants.is_empty() { recover_direct(l, cwd)? } }
     let seen: Vec<str> = []
-    for row in desk.rows {
-        let id = row.plan.source.input
-        let path = row.plan.path
-        iso_new_path(path, mut seen, id)?
-        if real.fallback is .Some(dir) {
-            iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(path)), mut seen, id)?
+    for l in launches {
+        for g in l.grants {
+            let id = freemix.types.InputId { value: g.input }
+            iso_new_path(g.path, mut seen, id)?
+            if l.fallback is .Some(dir) {
+                iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(g.path)), mut seen, id)?
+            }
         }
     }
-    move desk
+    move plans
 }
 
-/// Repairs interrupted files. Run beside `recover_iso`, before
-/// `prepare_direct` refuses names that already exist. Prints counts only.
+/// Repairs interrupted files before the no-clobber checks. Prints counts only.
 priv fn recover_direct(launch: DirectLaunch, cwd: str) needs { std.sys.Fs, std.sys.Stdio } fails { MediaError } {
     let grants: Vec<IsoGrant> = launch.grants.map { g => IsoGrant { input: g.input, path: g.path.clone() } }
     recover_iso(IsoLaunch { grants: move grants, fallback: launch.fallback.clone() }, cwd)?

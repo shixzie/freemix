@@ -24,6 +24,25 @@ priv fn omt_launch_name(launch: OmtLaunch) -> str needs { freemix.discovery.Resp
     "FreeMix"
 }
 
+/// Check permission for both ISO planes against the resolved launch without
+/// granting a general-purpose reader permission to open any of these URLs.
+priv fn check_iso_providers(options: DaemonRuntimeOptions, publishers: RtmpPublishLaunch)
+    fails { freemix.daemon_arguments.ArgError } {
+    let .Some(c) = options.native.clone() else {
+        check_iso_launch(options.iso, .None)?
+        return
+    }
+    for ids in [omt_input_ids(options.omt), srt_input_ids(options.srt), rtmp_publish_input_ids(publishers)] {
+        for id in ids {
+            if c.network_inputs.contains(id) {
+                fail freemix.daemon_arguments.ArgError { message: "use just one network provider per input" }
+            }
+            c.network_inputs.push(id)
+        }
+    }
+    check_iso_launch(options.iso, .Some(move c))?
+}
+
 /// Fold an explicitly granted provider into the catalogue and capture its
 /// generation. A provider may only claim an open, previously unclaimed row.
 priv fn grant_network(mut roster: InputRoster, mut config: freemix.daemon_arguments.DaemonConfig,
@@ -79,8 +98,9 @@ priv fn srt_statuses(desk: SrtDesk, mut inputs: Vec<FeedStatus>) {
     }
 }
 
-priv fn retire_network(mut live: MediaState, show: freemix.engine.ShowState) needs { OmtPeers, SrtFeeds } {
+priv fn retire_network(mut live: MediaState, show: freemix.engine.ShowState) needs { OmtPeers, SrtFeeds, RtmpInlets } {
     if live.roster.dedicated.is_empty() { return }
+    retire_rtmp_publish(mut live.publishers, show, mut live.frames)
     let i: u64 = 0
     while i < live.omt.feeds.len() {
         if omt_still_ours(live.omt.feeds[i], show) { i += 1; continue }
@@ -101,7 +121,7 @@ priv fn retire_network(mut live: MediaState, show: freemix.engine.ShowState) nee
 }
 
 priv fn poll_network(mut live: MediaState, now_ms: u64)
-    needs { OmtPeers, SrtFeeds, freemix.discovery.Responder } {
+    needs { OmtPeers, SrtFeeds, RtmpInlets, freemix.discovery.Responder } {
     if live.omt_status.is_some() {
         OmtPeers.pump_once(now_ms)
         if now_ms >= live.omt_follow_ms {
@@ -111,6 +131,7 @@ priv fn poll_network(mut live: MediaState, now_ms: u64)
     }
     // Keep reaping children which were still running at revocation.
     if live.srt_started { SrtFeeds.pump_once(now_ms) }
+    if live.publishers_started { RtmpInlets.pump_once(now_ms) }
 }
 
 priv fn publish_omt(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)

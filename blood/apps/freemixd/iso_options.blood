@@ -94,14 +94,14 @@ priv fn iso_option(mut launch: IsoLaunch, name: str, value: str) fails { freemix
 /// After every option is known. An ISO grant never implies the permission to
 /// open its input: that has to be on the same command line. `prepare_iso`
 /// checks again that each permission fits the loaded project's input.
-priv fn check_iso_launch(launch: IsoLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>) fails { freemix.daemon_arguments.ArgError } {
+priv fn check_iso_options(launch: IsoLaunch, native: bool) fails { freemix.daemon_arguments.ArgError } {
     if launch.grants.is_empty() {
         if !launch.sounds.is_empty() || launch.fallback is .Some(_) || launch.kbps is .Some(_) || launch.wav is .Some(_) {
             iso_refuse("ISO recording options need --record-iso")?
         }
         return
     }
-    let .Some(config) = native else {
+    if !native {
         fail freemix.daemon_arguments.ArgError { message: "--record-iso requires --native-media" }
     }
     for sound in launch.sounds {
@@ -109,6 +109,11 @@ priv fn check_iso_launch(launch: IsoLaunch, native: Option<freemix.daemon_argume
             iso_refuse("--record-iso-audio ${sound.0} has no matching --record-iso")?
         }
     }
+}
+
+priv fn check_iso_launch(launch: IsoLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>) fails { freemix.daemon_arguments.ArgError } {
+    check_iso_options(launch, native.is_some())?
+    let .Some(config) = native else { return }
     for grant in launch.grants {
         iso_permitted(config, grant.input)?
         if iso_pick(launch, grant.input) is .Some(pick) { iso_permitted(config, pick.input)? }
@@ -117,7 +122,7 @@ priv fn check_iso_launch(launch: IsoLaunch, native: Option<freemix.daemon_argume
 
 priv fn iso_permitted(config: freemix.daemon_arguments.DaemonConfig, id: u64) fails { freemix.daemon_arguments.ArgError } {
     if !config.capture_inputs.contains(id) && !config.network_inputs.contains(id) {
-        iso_refuse("recording input ${id} also requires --allow-capture ${id} or --allow-network-input ${id}")?
+        iso_refuse("recording input ${id} also requires --allow-capture ${id}, --allow-network-input ${id} or an approved provider")?
     }
 }
 

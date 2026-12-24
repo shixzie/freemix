@@ -1,0 +1,304 @@
+namespace freemix.network
+
+// One inbound publishing connection without a socket. Unlike `RtmpIngest` it
+// chooses among several publishers, and a peer that has not shown a key can
+// make it hold only a few kilobytes.
+
+/// Shorter keys never match, even if their digest was configured.
+pub const RTMP_INLET_MIN_KEY_BYTES: u64 = 16
+/// What a peer may send after the handshake before its key is accepted.
+priv const RTMP_INLET_COURTESY: u64 = 65_536
+priv const RTMP_INLET_OUTBOX: u64 = 65_536
+priv const RTMP_INLET_MAX_MESSAGE: u32 = 8_388_608
+priv const RTMP_INLET_STREAM: u32 = 1
+
+/// One approved publisher. Has no Show, though it holds only a digest.
+@derive(Eq)
+pub struct RtmpInletGrant {
+    pub id: u64
+    pub app: str
+    /// SHA-256 of the stream key.
+    pub key: [u8; 32]
+    /// Without a byte for this long, its connection is dropped.
+    pub stall_ms: u64 = 10_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum RtmpInletFault {
+    Handshake
+    Protocol
+    /// Too much before a key, or too many unread answers.
+    Flood
+    Application
+    Key
+    /// This publisher is already connected and still sending.
+    Busy
+    /// Not H.264 with AAC-LC in plain FLV packets.
+    Codec
+    Timeout
+    /// The connection broke without a goodbye.
+    Lost
+}
+
+pub fn RtmpInletFault.token(f: RtmpInletFault) -> str {
+    match f {
+        .Handshake => "handshake",
+        .Protocol => "protocol",
+        .Flood => "flood",
+        .Application => "application",
+        .Key => "key",
+        .Busy => "busy",
+        .Codec => "codec",
+        .Timeout => "timeout",
+        .Lost => "lost",
+    }
+}
+
+@derive(Eq, Show)
+pub enum RtmpInletEvent {
+    /// The key was accepted for this grant.
+    Publishing { id: u64 }
+    Media { event: RtmpIngestEvent }
+    Ended { fault: Option<RtmpInletFault> }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RtmpInletState { Hello, HelloReply, Connect, Ready, Publishing, Closed }
+
+pub struct RtmpInlet {
+    state: RtmpInletState = .Hello
+    hello: Vec<u8> = []
+    decoder: RtmpChunkDecoder
+    encoder: RtmpChunkEncoder
+    outbox: Vec<u8> = []
+    app: str = ""
+    streams: u64 = 0
+    grant: Option<u64> = .None
+    received: u64 = 0
+    acknowledged: u64 = 0
+}
+
+priv fn rtmp_inlet_limits(admitted: bool) -> RtmpChunkLimits {
+    if admitted {
+        return RtmpChunkLimits {
+            max_message_bytes: RTMP_INLET_MAX_MESSAGE, max_chunk_size: RTMP_MAX_MESSAGE_LENGTH,
+            max_in_flight_bytes: 12_582_912, max_streams: 16, max_pending_bytes: 9_437_184,
+        }
+    }
+    RtmpChunkLimits {
+        max_message_bytes: 16_384, max_chunk_size: RTMP_MAX_MESSAGE_LENGTH,
+        max_in_flight_bytes: 32_768, max_streams: 8, max_pending_bytes: 131_072,
+    }
+}
+
+priv fn rtmp_inlet_words() -> RtmpAmfLimits {
+    RtmpAmfLimits { max_depth: 8, max_entries: 64, max_values: 256, max_string_bytes: 4_096 }
+}
+
+pub fn RtmpInlet.new() -> RtmpInlet {
+    RtmpInlet { decoder: RtmpChunkDecoder.new_with_limits(rtmp_inlet_limits(false)), encoder: RtmpChunkEncoder.new() }
+}
+
+pub fn RtmpInlet.grant(s: RtmpInlet) -> Option<u64> { s.grant }
+pub fn RtmpInlet.closed(s: RtmpInlet) -> bool { s.state == .Closed }
+/// Answers to send, still valid after a failure.
+pub fn RtmpInlet.pending(s: RtmpInlet) -> [u8] { s.outbox.view_of() }
+pub fn RtmpInlet.sent(mut s: RtmpInlet, count: u64) { s.outbox.consume(std.num.min<u64>(count, s.outbox.len())) }
+
+priv fn rtmp_inlet_queue(mut s: RtmpInlet, csid: u32, kind: u8, stream_id: u32, move payload: Vec<u8>) fails { RtmpInletFault } {
+    let message = RtmpMessage.new(csid, 0, kind, stream_id, move payload) catch { _ => fail RtmpInletFault.Protocol }
+    let bytes = s.encoder.encode(message) catch { _ => fail RtmpInletFault.Protocol }
+    if s.outbox.len() + bytes.len() > RTMP_INLET_OUTBOX { fail RtmpInletFault.Flood }
+    s.outbox.push_bytes(bytes)
+}
+
+priv fn rtmp_inlet_reply(mut s: RtmpInlet, stream_id: u32, name: str, transaction: f64, move values: Vec<RtmpAmfValue>)
+    fails { RtmpInletFault } {
+    let command = RtmpAmfCommand.new(name, transaction, move values) catch { _ => fail RtmpInletFault.Protocol }
+    let payload = command.encode() catch { _ => fail RtmpInletFault.Protocol }
+    rtmp_inlet_queue(mut s, RTMP_CSID_COMMAND, RTMP_MSG_AMF0_COMMAND, stream_id, move payload)?
+}
+
+/// Takes any piece of the byte stream. `busy` lists grants that must not be
+/// taken over now. Events before a failure are in `out`; after one the
+/// session is closed and `pending` may hold a refusal worth sending.
+pub fn RtmpInlet.feed(mut s: RtmpInlet, bytes: [u8], grants: [RtmpInletGrant], busy: [u64], mut out: Vec<RtmpInletEvent>)
+    fails { RtmpInletFault } {
+    if s.state == .Closed { fail RtmpInletFault.Protocol }
+    let state = s.state
+    s.state = .Closed
+    let from: u64 = 0
+    if state == .Hello {
+        from = std.num.min<u64>(bytes.len(), 1 + RTMP_HELLO_BYTES - s.hello.len())
+        s.hello.push_bytes(bytes[0..from])
+        if s.hello.len() > 0 && s.hello[0] != RTMP_HANDSHAKE_VERSION { fail RtmpInletFault.Handshake }
+        if s.hello.len() == 1 + RTMP_HELLO_BYTES {
+            let reply = RtmpHandshake.server_response(s.hello[1..]) catch { _ => fail RtmpInletFault.Handshake }
+            s.outbox.push_byte(reply.s0)
+            s.outbox.push_bytes(reply.s1)
+            s.outbox.push_bytes(reply.s2)
+            s.hello = []
+            state = .HelloReply
+        }
+    }
+    if state == .HelloReply {
+        // C2 is only counted. Common encoders do not echo S1 exactly.
+        let taken = std.num.min<u64>(bytes.len() - from, RTMP_HELLO_BYTES - s.hello.len())
+        s.hello.push_bytes(bytes[from..from + taken])
+        from += taken
+        if s.hello.len() == RTMP_HELLO_BYTES {
+            s.hello = []
+            state = .Connect
+        }
+    }
+    if from < bytes.len() {
+        s.received += bytes.len() - from
+        if s.grant is .None && s.received > RTMP_INLET_COURTESY { fail RtmpInletFault.Flood }
+        let messages = s.decoder.feed(bytes[from..]) catch { _ => fail RtmpInletFault.Protocol }
+        for message in messages {
+            state = rtmp_inlet_message(mut s, message, state, grants, busy, mut out)?
+            if state == .Closed { return }
+        }
+        if s.received - s.acknowledged >= RTMP_WINDOW_ACK_BYTES.to_u64() {
+            let ack = RtmpAcknowledgement.new((s.received & 0xFFFF_FFFF).to_u32()).encode()
+            rtmp_inlet_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_ACK, 0, move ack)?
+            s.acknowledged = s.received
+        }
+    }
+    s.state = state
+}
+
+priv fn rtmp_inlet_message(
+    mut s: RtmpInlet, message: RtmpMessage, state: RtmpInletState, grants: [RtmpInletGrant], busy: [u64],
+    mut out: Vec<RtmpInletEvent>,
+) -> RtmpInletState fails { RtmpInletFault } {
+    let kind = message.message_type_id
+    let size = message.payload.len()
+    if kind == RTMP_MSG_AMF0_COMMAND || (kind == RTMP_MSG_AMF3_COMMAND && size > 1 && message.payload[0] == 0) {
+        let skip: u64 = if kind == RTMP_MSG_AMF3_COMMAND { 1 } else { 0 }
+        let command = RtmpAmfCommand.decode(message.payload[skip..], rtmp_inlet_words()) catch {
+            _ => fail RtmpInletFault.Protocol
+        }
+        return rtmp_inlet_command(mut s, command, state, grants, busy, mut out)?
+    }
+    if kind == RTMP_MSG_USER_CONTROL {
+        let event = RtmpUserControlEvent.decode(message.payload) catch { _ => fail RtmpInletFault.Protocol }
+        if event is .PingRequest { timestamp } {
+            let reply = RtmpUserControlEvent.PingResponse { timestamp }.encode() catch { _ => fail RtmpInletFault.Protocol }
+            rtmp_inlet_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_USER_CONTROL, 0, move reply)?
+        }
+        return state
+    }
+    if kind == RTMP_MSG_AGGREGATE { fail RtmpInletFault.Codec }
+    // Descriptions such as onMetaData are not needed: the packets carry their own.
+    if kind != RTMP_MSG_AUDIO && kind != RTMP_MSG_VIDEO { return state }
+    if state != .Publishing || message.message_stream_id != RTMP_INLET_STREAM { fail RtmpInletFault.Protocol }
+    if size == 0 { return state }
+    if kind == RTMP_MSG_VIDEO {
+        // Frame type 5 is a seek note for players, not a picture.
+        if message.payload[0] >> 4 == 5 { return state }
+        let packet = RtmpVideoPacket.decode(message.payload) catch { _ => fail RtmpInletFault.Codec }
+        out.push(.Media { event: .Video { timestamp: message.timestamp, packet: move packet } })
+        return state
+    }
+    if size == 2 && message.payload[0] >> 4 == RTMP_FLV_FORMAT_AAC { return state }
+    let packet = RtmpAudioPacket.decode(message.payload) catch { _ => fail RtmpInletFault.Codec }
+    if packet is .SequenceHeader { config } && config.object_type != 2 { fail RtmpInletFault.Codec }
+    out.push(.Media { event: .Audio { timestamp: message.timestamp, packet: move packet } })
+    state
+}
+
+priv fn rtmp_inlet_command(
+    mut s: RtmpInlet, command: RtmpAmfCommand, state: RtmpInletState, grants: [RtmpInletGrant], busy: [u64],
+    mut out: Vec<RtmpInletEvent>,
+) -> RtmpInletState fails { RtmpInletFault } {
+    let name = command.name.clone()
+    if state == .Connect {
+        if name != "connect" { fail RtmpInletFault.Protocol }
+        return rtmp_inlet_connect(mut s, command, grants)?
+    }
+    match name {
+        "connect" => fail RtmpInletFault.Protocol,
+        "createStream" => {
+            s.streams += 1
+            if s.streams > 4 { fail RtmpInletFault.Flood }
+            rtmp_inlet_reply(mut s, 0, "_result", command.transaction_id, [.Null, .Number(RTMP_INLET_STREAM.to_f64())])?
+            state
+        }
+        "publish" => {
+            if state != .Ready || s.streams == 0 { fail RtmpInletFault.Protocol }
+            rtmp_inlet_publish(mut s, command, grants, busy, mut out)?
+        }
+        "FCUnpublish" | "deleteStream" | "closeStream" => {
+            if state == .Publishing { out.push(.Ended { fault: .None }) }
+            .Closed
+        }
+        // releaseStream and FCPublish need no answer. They repeat the key.
+        _ => state,
+    }
+}
+
+priv fn rtmp_inlet_connect(mut s: RtmpInlet, command: RtmpAmfCommand, grants: [RtmpInletGrant])
+    -> RtmpInletState fails { RtmpInletFault } {
+    let app: str = ""
+    if command.object_property(0, "app") is .Some(value) { app = value.as_string() ?? "" }
+    if app.ends_with("/") { app = app[0..app.len() - 1].clone() }
+    let known = false
+    for g in grants { if g.app == app { known = true } }
+    if !known {
+        rtmp_inlet_reply(mut s, 0, "_error", command.transaction_id, [
+            .Null, rtmp_ingest_status("error", "NetConnection.Connect.Rejected", "Unknown application."),
+        ])?
+        fail RtmpInletFault.Application
+    }
+    s.app = app
+    rtmp_inlet_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_WINDOW_ACK_SIZE, 0, RtmpWindowAckSize.new(RTMP_WINDOW_ACK_BYTES).encode())?
+    rtmp_inlet_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_SET_PEER_BANDWIDTH, 0,
+        RtmpSetPeerBandwidth.new(RTMP_WINDOW_ACK_BYTES, .Dynamic).encode())?
+    let size = RtmpSetChunkSize { size: RTMP_PUBLISH_DEFAULT_CHUNK_SIZE }.encode() catch { _ => fail RtmpInletFault.Protocol }
+    rtmp_inlet_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_SET_CHUNK_SIZE, 0, move size)?
+    rtmp_inlet_reply(mut s, 0, "_result", command.transaction_id, [
+        .Object([rtmp_amf_text_property("fmsVer", "FMS/3,0,1,123"), rtmp_amf_number_property("capabilities", 31.0)]),
+        rtmp_ingest_status("status", "NetConnection.Connect.Success", "Connection succeeded."),
+    ])?
+    .Ready
+}
+
+/// Compares with every grant, whatever matches first.
+priv fn rtmp_inlet_match(app: str, key: str, grants: [RtmpInletGrant]) -> Option<u64> {
+    if key.len() < RTMP_INLET_MIN_KEY_BYTES || key.len() > RTMP_MAX_STREAM_KEY_BYTES { return .None }
+    let raw: [u8] = key
+    let digest = std.crypto.sha256(raw)
+    let found: Option<u64> = .None
+    for g in grants {
+        let wanted = g.key
+        if std.crypto.ct_eq_fixed(digest, wanted) && g.app == app { found = .Some(g.id) }
+    }
+    found
+}
+
+priv fn rtmp_inlet_refuse(mut s: RtmpInlet, text: str, fault: RtmpInletFault) -> RtmpInletState fails { RtmpInletFault } {
+    rtmp_inlet_reply(mut s, RTMP_INLET_STREAM, "onStatus", 0.0, [
+        .Null, rtmp_ingest_status("error", "NetStream.Publish.BadName", text),
+    ])?
+    fail fault
+}
+
+priv fn rtmp_inlet_publish(
+    mut s: RtmpInlet, command: RtmpAmfCommand, grants: [RtmpInletGrant], busy: [u64], mut out: Vec<RtmpInletEvent>,
+) -> RtmpInletState fails { RtmpInletFault } {
+    let found = rtmp_inlet_match(s.app, command.string_arg(1) ?? "", grants)
+    let mode = command.string_arg(2) ?? "live"
+    if found is .None || mode != "live" { return rtmp_inlet_refuse(mut s, "Stream key rejected.", .Key)? }
+    let id = found ?? 0
+    for taken in busy { if taken == id { return rtmp_inlet_refuse(mut s, "Already publishing.", .Busy)? } }
+    let begin = RtmpUserControlEvent.StreamBegin { stream_id: RTMP_INLET_STREAM }.encode() catch { _ => fail RtmpInletFault.Protocol }
+    rtmp_inlet_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_USER_CONTROL, 0, move begin)?
+    rtmp_inlet_reply(mut s, RTMP_INLET_STREAM, "onStatus", 0.0, [
+        .Null, rtmp_ingest_status("status", "NetStream.Publish.Start", "Publishing."),
+    ])?
+    s.grant = .Some(id)
+    s.decoder.limits = rtmp_inlet_limits(true)
+    out.push(.Publishing { id })
+    .Publishing
+}

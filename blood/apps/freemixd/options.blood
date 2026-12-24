@@ -69,6 +69,7 @@ pub struct DaemonRuntimeOptions {
     relay_file: Option<str> = .None
     omt: OmtLaunch = OmtLaunch {}
     srt: SrtLaunch = SrtLaunch {}
+    publishers: RtmpPublishWords = RtmpPublishWords {}
     browser: freemix.browser.BrowserLaunch = freemix.browser.BrowserLaunch.new()
     headphones: HeadphoneGrant = HeadphoneGrant {}
     pub headless: bool
@@ -272,6 +273,7 @@ pub fn daemon_help_text() -> str {
     out.push(RECORDER_FORMAT_HELP)
     out.push(RECORD_TRACKS_HELP)
     out.push(RENDITIONS_HELP)
+    out.push(RTMP_PUBLISH_HELP)
     out.push(DIRECT_HELP)
     out.push(ISO_HELP)
     out.push(LIVE_DELAY_HELP)
@@ -526,7 +528,8 @@ priv fn resolve_options_with_tokens(
     }
     let (local, relay) = take_relay_option(extras)?
     let (peers, omt) = take_omt_options(local)?
-    let (pages, srt) = take_srt_options(peers)?
+    let (push, srt) = take_srt_options(peers)?
+    let (pages, publishers) = take_rtmp_publish_options(push)?
     let (recorders, browser) = take_browser_options(pages)?
     let (tracks, formats) = take_recorder_formats(recorders)?
     let (streams, record_tracks) = take_record_tracks(tracks)?
@@ -594,7 +597,7 @@ priv fn resolve_options_with_tokens(
             options.recorder_formats = formats
             check_record_track_options(record_tracks, options.native)?
             options.record_tracks = move record_tracks
-            check_iso_launch(secrets.iso, options.native)?
+            check_iso_options(secrets.iso, options.native.is_some())?
             options.iso = move secrets.iso
             check_live_delay_launch(secrets.delays, options.native.is_some())?
             options.delays = move secrets.delays
@@ -632,6 +635,8 @@ priv fn resolve_options_with_tokens(
                 }
             }
             options.guests = move guests
+            check_rtmp_publish_words(publishers, options.native.is_some())?
+            options.publishers = move publishers
             check_launch_files(options)?
             if !omt.is_empty() || !srt.is_empty() || srt.rendezvous {
                 let .Some(native) = options.native else {
@@ -654,6 +659,9 @@ priv fn resolve_options_with_tokens(
                 options.srt = move srt
                 check_media_listeners(options, Delivery {})?
             }
+            // A publisher file contains the remaining grants. Its contents
+            // are checked under the writer lock before recovery can start.
+            if options.publishers.file.is_none() { check_iso_providers(options, RtmpPublishLaunch {})? }
             check_browser_options(options, browser)?
             check_direct_launch(secrets.direct, options.native)?
             for grant in secrets.direct.grants {

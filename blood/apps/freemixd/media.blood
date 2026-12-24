@@ -74,6 +74,8 @@ pub struct MediaState {
     omt_follow_ms: u64 = 0
     srt: SrtDesk = SrtDesk {}
     srt_started: bool = false
+    publishers: RtmpPublishDesk = RtmpPublishDesk {}
+    publishers_started: bool = false
     browser: BrowserDesk = BrowserDesk {}
     delays: LiveDelayDesk = LiveDelayDesk {}
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None

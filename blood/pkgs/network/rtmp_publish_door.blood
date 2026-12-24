@@ -1,0 +1,271 @@
+namespace freemix.network
+
+// The listener for approved publishers. RTMP is plain text, so it opens only
+// on loopback or on a private tunnel address with a list of peers. `pump`
+// never waits.
+
+pub const RTMP_DOOR_MAX_GRANTS: u64 = 8
+pub const RTMP_DOOR_MAX_PEERS: u64 = 16
+/// Connections that have not shown a key yet.
+priv const RTMP_DOOR_WAITING: u64 = 8
+priv const RTMP_DOOR_HANDSHAKE_MS: u64 = 10_000
+/// A publisher silent for this long may be replaced by a new connection with
+/// the same key: its old one is most likely dead.
+priv const RTMP_DOOR_TAKEOVER_MS: u64 = 3_000
+priv const RTMP_DOOR_LINGER_MS: u64 = 1_000
+priv const RTMP_DOOR_READ: u64 = 65_536
+/// Reads for one publisher and pump, so none can hold up the others.
+priv const RTMP_DOOR_ROUNDS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum RtmpDoorError { Config, Listen }
+
+/// Has no Show: it holds addresses.
+@derive(Eq)
+pub struct RtmpDoorConfig {
+    pub listen: std.sys.SocketAddr
+    /// The tunnel's other ends. Required beyond loopback, empty on it.
+    pub peers: Vec<std.sys.IpAddr> = []
+    pub grants: Vec<RtmpInletGrant>
+}
+
+pub fn rtmp_door_loopback(ip: std.sys.IpAddr) -> bool { if ip is .V4(a) { a.addr >> 24 == 127 } else { false } }
+
+/// A private or carrier-grade IPv4 address, as tunnels use.
+pub fn rtmp_door_private(ip: std.sys.IpAddr) -> bool {
+    let .V4(a) = ip else { return false }
+    a.addr >> 24 == 10 || a.addr >> 20 == 0xAC1 || a.addr >> 16 == 0xC0A8 || a.addr >> 22 == 0x191
+}
+
+pub fn RtmpDoorConfig.check(c: RtmpDoorConfig) fails { RtmpDoorError } {
+    let local = rtmp_door_loopback(c.listen.ip())
+    if c.listen.port() == 0 || c.grants.is_empty() || c.grants.len() > RTMP_DOOR_MAX_GRANTS || c.peers.len() > RTMP_DOOR_MAX_PEERS
+        || local != c.peers.is_empty() || (!local && !rtmp_door_private(c.listen.ip())) { fail RtmpDoorError.Config }
+    for ip in c.peers { if !rtmp_door_private(ip) { fail RtmpDoorError.Config } }
+    for i in 0..c.grants.len() {
+        let g = c.grants[i].clone()
+        if g.id == 0 || g.app.is_empty() || g.app.len() > 128 || g.stall_ms < 1_000 || g.stall_ms > 600_000 { fail RtmpDoorError.Config }
+        for j in 0..i { if c.grants[j].id == g.id || c.grants[j].key == g.key { fail RtmpDoorError.Config } }
+    }
+}
+
+/// One event of one publisher. `connection` rises with each accepted key.
+@derive(Eq, Show)
+pub struct RtmpDoorPiece {
+    pub id: u64
+    pub connection: u64
+    pub item: RtmpInletEvent
+}
+
+priv struct RtmpDoorRow {
+    grant: RtmpInletGrant
+    /// The connection that owns this grant now.
+    link: Option<u64> = .None
+    heard_ms: u64 = 0
+    connections: u64 = 0
+    fault: Option<RtmpInletFault> = .None
+}
+
+priv struct RtmpDoorGuest {
+    link: u64
+    inlet: RtmpInlet
+    since_ms: u64
+    /// Set once refused: only the answer is still sent, until then.
+    leaving: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpDoorStatus {
+    pub connected: bool = false
+    pub connections: u64 = 0
+    pub fault: Option<RtmpInletFault> = .None
+}
+
+pub struct RtmpDoor {
+    listen: std.sys.SocketAddr
+    peers: Vec<std.sys.IpAddr>
+    listener: Option<u64> = .None
+    rows: Vec<RtmpDoorRow> = []
+    guests: Vec<RtmpDoorGuest> = []
+    /// Connections turned away, and why the last one was.
+    pub refused: u64 = 0
+    pub refusal: Option<RtmpInletFault> = .None
+}
+
+pub fn RtmpDoor.new(c: RtmpDoorConfig) -> RtmpDoor fails { RtmpDoorError } {
+    c.check()?
+    let d = RtmpDoor { listen: c.listen, peers: c.peers.clone() }
+    for g in c.grants { d.rows.push(RtmpDoorRow { grant: g.clone() }) }
+    move d
+}
+
+pub fn RtmpDoor.open(mut d: RtmpDoor) needs { OmtLink } fails { RtmpDoorError } {
+    if d.listener is .Some(_) || d.rows.is_empty() { fail RtmpDoorError.Config }
+    d.listener = .Some(OmtLink.listen(d.listen) catch { _ => fail RtmpDoorError.Listen })
+}
+
+pub fn RtmpDoor.is_open(d: RtmpDoor) -> bool { d.listener is .Some(_) }
+
+pub fn RtmpDoor.status(d: RtmpDoor, id: u64) -> RtmpDoorStatus {
+    for r in d.rows {
+        if r.grant.id == id {
+            return RtmpDoorStatus { connected: r.link is .Some(_), connections: r.connections, fault: r.fault }
+        }
+    }
+    RtmpDoorStatus {}
+}
+
+priv fn rtmp_door_accept(mut d: RtmpDoor, listener: u64, now_ms: u64) needs { OmtLink } {
+    for _ in 0..RTMP_DOOR_WAITING {
+        let .Ok(.Some(got)) = (try OmtLink.accept(listener)) else { return }
+        let known = d.peers.is_empty()
+        if got.peer is .Some(ip) && d.peers.contains(ip) { known = true }
+        let waiting: u64 = 0
+        for g in d.guests { if g.inlet.grant is .None { waiting += 1 } }
+        // A refused connection may still be flushing its last reply. Count
+        // those connections too, even if they had already shown a key.
+        if !known || waiting >= RTMP_DOOR_WAITING || d.guests.len() >= RTMP_DOOR_WAITING + RTMP_DOOR_MAX_GRANTS {
+            OmtLink.close(got.id)
+            d.refused += 1
+            d.refusal = .Some(if known { .Flood } else { .Application })
+            continue
+        }
+        d.guests.push(RtmpDoorGuest { link: got.id, inlet: RtmpInlet.new(), since_ms: now_ms })
+    }
+}
+
+/// False if the connection is gone.
+priv fn rtmp_door_flush(mut g: RtmpDoorGuest) -> bool needs { OmtLink } {
+    for _ in 0..16 {
+        if g.inlet.outbox.is_empty() { break }
+        let n = OmtLink.send(g.link, g.inlet.pending()) catch { _ => return false }
+        if n == 0 { break }
+        g.inlet.sent(n)
+    }
+    true
+}
+
+/// The row this connection still owns.
+priv fn rtmp_door_owned(d: RtmpDoor, g: RtmpDoorGuest) -> Option<u64> {
+    for i in 0..d.rows.len() { if d.rows[i].link == .Some(g.link) { return .Some(i) } }
+    .None
+}
+
+priv fn rtmp_door_end(mut d: RtmpDoor, g: RtmpDoorGuest, fault: Option<RtmpInletFault>, mut out: Vec<RtmpDoorPiece>) {
+    if rtmp_door_owned(d, g) is .Some(i) {
+        d.rows[i].link = .None
+        d.rows[i].fault = fault
+        out.push(RtmpDoorPiece { id: d.rows[i].grant.id, connection: d.rows[i].connections, item: .Ended { fault } })
+    } else if fault is .Some(_) {
+        d.refused += 1
+        d.refusal = fault
+    }
+}
+
+/// Hands on what one read brought. True once the publisher said goodbye.
+priv fn rtmp_door_route(mut d: RtmpDoor, g: RtmpDoorGuest, move events: Vec<RtmpInletEvent>, now_ms: u64, mut out: Vec<RtmpDoorPiece>) -> bool {
+    let done = false
+    for e in move events {
+        if e is .Ended { .. } {
+            rtmp_door_end(mut d, g, .None, mut out)
+            done = true
+            continue
+        }
+        if e is .Publishing { id } {
+            for i in 0..d.rows.len() {
+                if d.rows[i].grant.id != id { continue }
+                if d.rows[i].link is .Some(_) {
+                    out.push(RtmpDoorPiece { id, connection: d.rows[i].connections, item: .Ended { fault: .Some(.Timeout) } })
+                }
+                d.rows[i].link = .Some(g.link)
+                d.rows[i].connections += 1
+                d.rows[i].fault = .None
+                d.rows[i].heard_ms = now_ms
+            }
+        }
+        if rtmp_door_owned(d, g) is .Some(i) {
+            out.push(RtmpDoorPiece { id: d.rows[i].grant.id, connection: d.rows[i].connections, item: move e })
+        }
+    }
+    done
+}
+
+/// Serves one connection. False once it should be closed.
+priv fn rtmp_door_serve(mut d: RtmpDoor, mut g: RtmpDoorGuest, now_ms: u64, mut out: Vec<RtmpDoorPiece>) -> bool needs { OmtLink } {
+    if g.leaving is .Some(until) { return now_ms < until && rtmp_door_flush(mut g) && !g.inlet.outbox.is_empty() }
+    if g.inlet.grant is .Some(_) {
+        // Replaced by a newer connection, or its grant is gone.
+        let .Some(i) = rtmp_door_owned(d, g) else { return false }
+        if now_ms.saturating_sub(d.rows[i].heard_ms) >= d.rows[i].grant.stall_ms {
+            rtmp_door_end(mut d, g, .Some(.Timeout), mut out)
+            return false
+        }
+    } else if now_ms.saturating_sub(g.since_ms) >= RTMP_DOOR_HANDSHAKE_MS {
+        rtmp_door_end(mut d, g, .Some(.Timeout), mut out)
+        return false
+    }
+    let rounds: u64 = if g.inlet.grant is .Some(_) { RTMP_DOOR_ROUNDS } else { 1 }
+    for _ in 0..rounds {
+        let got = OmtLink.recv(g.link, RTMP_DOOR_READ) catch { _ => OmtLinkRead.Closed }
+        let .Data { bytes } = got else {
+            if got is .Idle { break }
+            rtmp_door_end(mut d, g, .Some(.Lost), mut out)
+            return false
+        }
+        if rtmp_door_owned(d, g) is .Some(i) { d.rows[i].heard_ms = now_ms }
+        let grants: Vec<RtmpInletGrant> = []
+        let busy: Vec<u64> = []
+        if g.inlet.grant is .None {
+            for r in d.rows {
+                grants.push(r.grant.clone())
+                if r.link is .Some(_) && now_ms.saturating_sub(r.heard_ms) < RTMP_DOOR_TAKEOVER_MS { busy.push(r.grant.id) }
+            }
+        }
+        let events: Vec<RtmpInletEvent> = []
+        let result = try g.inlet.feed(bytes, grants, busy, mut events)
+        if rtmp_door_route(mut d, g, move events, now_ms, mut out) { return false }
+        if result is .Err(fault) {
+            rtmp_door_end(mut d, g, .Some(fault), mut out)
+            g.leaving = .Some(now_ms.saturating_add(RTMP_DOOR_LINGER_MS))
+            return rtmp_door_flush(mut g) && !g.inlet.outbox.is_empty()
+        }
+        if g.inlet.closed() { return false }
+    }
+    if rtmp_door_flush(mut g) { return true }
+    rtmp_door_end(mut d, g, .Some(.Lost), mut out)
+    false
+}
+
+/// Moves what the sockets can take or give now, and adds each publisher's
+/// events in order.
+pub fn RtmpDoor.pump(mut d: RtmpDoor, now_ms: u64, mut out: Vec<RtmpDoorPiece>) needs { OmtLink } {
+    let .Some(listener) = d.listener else { return }
+    rtmp_door_accept(mut d, listener, now_ms)
+    let guests: Vec<RtmpDoorGuest> = []
+    std.mem.swap(mut guests, mut d.guests)
+    for g in move guests {
+        if rtmp_door_serve(mut d, mut g, now_ms, mut out) { d.guests.push(move g) } else { OmtLink.close(g.link) }
+    }
+}
+
+/// Ends a grant for good. Its key opens nothing from now on, and without any
+/// grant left the listener closes too.
+pub fn RtmpDoor.revoke(mut d: RtmpDoor, id: u64) needs { OmtLink } {
+    for i in 0..d.rows.len() {
+        if d.rows[i].grant.id != id { continue }
+        if d.rows[i].link is .Some(link) {
+            OmtLink.close(link)
+            d.guests.retain { g => g.link != link }
+        }
+        let _ = d.rows.try_remove(i)
+        break
+    }
+    if d.rows.is_empty() { d.close() }
+}
+
+pub fn RtmpDoor.close(mut d: RtmpDoor) needs { OmtLink } {
+    for g in d.guests { OmtLink.close(g.link) }
+    if d.listener.take() is .Some(id) { OmtLink.close(id) }
+    d.guests = []
+    d.rows = []
+}

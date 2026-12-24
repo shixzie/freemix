@@ -1,0 +1,405 @@
+namespace freemixd_main
+
+// Stores publishers' own packets. The media side only adds to a bounded
+// queue; files and commits stay on a worker of their own.
+
+/// Compressed bytes of all publishers that may wait for the disk.
+priv const RTMP_TAPE_BYTES: u64 = 33_554_432
+/// Bound tiny packets and connection churn independently of the byte cap.
+/// Each publisher can still signal a gap and end its current take under load.
+priv const RTMP_TAPE_ITEMS: u64 = 8_192
+priv const RTMP_TAPE_ROOM: u64 = RTMP_TAPE_ITEMS - 2 * freemix.network.RTMP_DOOR_MAX_GRANTS
+priv const RTMP_TAPE_HEADER_BYTES: u64 = 262_144
+priv const RTMP_TAPE_IDLE_MS: i64 = 20
+
+@derive(Eq, Show)
+pub enum RtmpTapeItem {
+    /// A publisher connected. Its packets go to a file of their own.
+    Begin
+    Packet { event: freemix.network.RtmpIngestEvent }
+    /// The disk fell behind and packets are missing here.
+    Lost
+    End { revoked: bool }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RtmpRecordReport {
+    pub input: u64
+    /// waiting, recording or ended.
+    pub state: str = "waiting"
+    /// Why the last file ended, as a fixed token. Never a path.
+    pub reason: Option<str> = .None
+    pub files: u64 = 0
+    pub pictures: u64 = 0
+    pub bytes: u64 = 0
+    /// Packets that did not fit the queue.
+    pub lost: u64 = 0
+    pub backup: bool = false
+    pub complete: bool = true
+}
+
+/// Every call holds one short lock and never waits for a disk.
+pub shareable service RtmpTape {
+    fn begin(input: u64)
+    fn push(input: u64, move event: freemix.network.RtmpIngestEvent)
+    /// `revoked` also discards what still waits and refuses this input for good.
+    fn end(input: u64, revoked: bool)
+    fn next() -> Option<(u64, RtmpTapeItem)>
+    fn publish(reports: Vec<RtmpRecordReport>)
+    fn look() -> Vec<RtmpRecordReport>
+    /// Nothing more comes in. The worker still stores what is queued.
+    fn close()
+    fn closed() -> bool
+}
+
+pub layer RtmpTape.Off: RtmpTape {
+    fn begin(_input: u64) {}
+    fn push(_input: u64, move _event: freemix.network.RtmpIngestEvent) {}
+    fn end(_input: u64, _revoked: bool) {}
+    fn next() -> Option<(u64, RtmpTapeItem)> { .None }
+    fn publish(_reports: Vec<RtmpRecordReport>) {}
+    fn look() -> Vec<RtmpRecordReport> { [] }
+    fn close() {}
+    fn closed() -> bool { true }
+}
+
+priv struct RtmpTapeRow {
+    input: u64
+    running: bool = false
+    revoked: bool = false
+    /// Waiting for room and a key frame. The newest headers are kept.
+    behind: bool = false
+    picture: Option<freemix.network.RtmpIngestEvent> = .None
+    sound: Option<freemix.network.RtmpIngestEvent> = .None
+    lost: u64 = 0
+}
+
+priv struct RtmpReel {
+    rows: Vec<RtmpTapeRow> = []
+    items: std.VecDeque<(u64, RtmpTapeItem)> = std.VecDeque.new()
+    bytes: u64 = 0
+    closed: bool = false
+    reports: Vec<RtmpRecordReport> = []
+}
+
+priv fn rtmp_reel(inputs: Vec<u64>) -> std.sync.Mutex<RtmpReel> {
+    let reel = RtmpReel {}
+    for input in inputs {
+        reel.rows.push(RtmpTapeRow { input })
+        reel.reports.push(RtmpRecordReport { input })
+    }
+    std.sync.Mutex.new(move reel)
+}
+
+/// With a fixed cost, so that tiny packets are bounded too.
+priv fn rtmp_event_size(e: freemix.network.RtmpIngestEvent) -> u64 {
+    match e {
+        .Video { packet: .SequenceHeader { config }, .. } => {
+            let size = 256u64
+            for bytes in config.sps { size += 32 + bytes.len() }
+            for bytes in config.pps { size += 32 + bytes.len() }
+            size
+        },
+        .Video { packet: .Nalus { data, .. }, .. } | .Audio { packet: .Raw { data }, .. } => data.len() + 256,
+        _ => 256,
+    }
+}
+
+priv fn rtmp_item_size(item: RtmpTapeItem) -> u64 { if item is .Packet { event } { rtmp_event_size(event) } else { 0 } }
+
+priv fn rtmp_reel_add(mut s: RtmpReel, input: u64, move item: RtmpTapeItem) {
+    s.bytes += rtmp_item_size(item)
+    s.items.push_back((input, move item))
+}
+
+priv fn rtmp_reel_push(mut s: RtmpReel, i: u64, move event: freemix.network.RtmpIngestEvent) {
+    if !(event is .Video { .. } | .Audio { .. }) { return }
+    let input = s.rows[i].input
+    let size = rtmp_event_size(event)
+    if event is .Video { packet, .. } && packet is .SequenceHeader { .. } {
+        if size > RTMP_TAPE_HEADER_BYTES {
+            // Do not resume using parameter sets for a different codec run.
+            s.rows[i].lost += 1
+            rtmp_reel_end(mut s, i, false)
+            return
+        }
+        s.rows[i].picture = .Some(event.clone())
+    }
+    if event is .Audio { packet, .. } && packet is .SequenceHeader { .. } { s.rows[i].sound = .Some(event.clone()) }
+    if s.rows[i].behind {
+        let key = event is .Video { packet, .. } && packet is .Nalus { keyframe, .. } && keyframe
+        if !key || s.bytes + size > RTMP_TAPE_BYTES / 2 || s.items.len() + 3 > RTMP_TAPE_ROOM {
+            s.rows[i].lost += 1
+            return
+        }
+        s.rows[i].behind = false
+        if s.rows[i].picture.clone() is .Some(head) { rtmp_reel_add(mut s, input, .Packet { event: move head }) }
+        if s.rows[i].sound.clone() is .Some(head) { rtmp_reel_add(mut s, input, .Packet { event: move head }) }
+    } else if s.bytes + size > RTMP_TAPE_BYTES || s.items.len() >= RTMP_TAPE_ROOM {
+        s.rows[i].behind = true
+        s.rows[i].lost += 1
+        rtmp_reel_add(mut s, input, .Lost)
+        return
+    }
+    rtmp_reel_add(mut s, input, .Packet { event: move event })
+}
+
+priv fn rtmp_reel_end(mut s: RtmpReel, i: u64, revoked: bool) {
+    let input = s.rows[i].input
+    if revoked {
+        for _ in 0..s.items.len() {
+            let .Some((owner, item)) = s.items.pop_front() else { break }
+            if owner == input { s.bytes -= rtmp_item_size(item) }
+            else { s.items.push_back((owner, move item)) }
+        }
+        s.rows[i].revoked = true
+    }
+    if s.rows[i].running || revoked { rtmp_reel_add(mut s, input, .End { revoked }) }
+    s.rows[i].running = false
+    s.rows[i].picture = .None
+    s.rows[i].sound = .None
+}
+
+priv fn rtmp_reel_next(mut s: RtmpReel) -> Option<(u64, RtmpTapeItem)> {
+    let .Some((input, item)) = s.items.pop_front() else { return .None }
+    s.bytes -= rtmp_item_size(item)
+    .Some((input, move item))
+}
+
+/// For exactly the inputs with an `--rtmp-record` grant.
+pub layer RtmpTape.Live(inputs: Vec<u64>): RtmpTape {
+    let reel: std.sync.Mutex<RtmpReel> = rtmp_reel(inputs)
+
+    fn begin(input: u64) {
+        reel.with { mut s =>
+            for i in 0..s.rows.len() {
+                if s.rows[i].input != input || s.rows[i].revoked || s.closed { continue }
+                if s.rows[i].running { rtmp_reel_end(mut s, i, false) }
+                if s.items.len() >= RTMP_TAPE_ROOM {
+                    s.rows[i].lost += 1
+                    return
+                }
+                s.rows[i].running = true
+                s.rows[i].behind = false
+                s.rows[i].picture = .None
+                s.rows[i].sound = .None
+                rtmp_reel_add(mut s, input, .Begin)
+            }
+        }
+    }
+    fn push(input: u64, move event: freemix.network.RtmpIngestEvent) {
+        reel.with { mut s =>
+            if s.closed { return }
+            let .Some(i) = (s.rows.find_index { r => r.input == input && r.running }) else { return }
+            rtmp_reel_push(mut s, i, move event)
+        }
+    }
+    fn end(input: u64, revoked: bool) {
+        reel.with { mut s =>
+            if s.closed { return }
+            for i in 0..s.rows.len() {
+                if s.rows[i].input == input && !s.rows[i].revoked { rtmp_reel_end(mut s, i, revoked) }
+            }
+        }
+    }
+    fn next() -> Option<(u64, RtmpTapeItem)> { reel.with { mut s => rtmp_reel_next(mut s) } }
+    fn publish(reports: Vec<RtmpRecordReport>) { reel.with { mut s => { s.reports = reports.clone() } } }
+    fn look() -> Vec<RtmpRecordReport> {
+        reel.with { mut s =>
+            let out = s.reports.clone()
+            for r in mut out { for row in s.rows { if row.input == r.input { r.lost = row.lost } } }
+            out
+        }
+    }
+    fn close() {
+        reel.with { mut s =>
+            if s.closed { return }
+            for i in 0..s.rows.len() { if s.rows[i].running { rtmp_reel_end(mut s, i, false) } }
+            s.closed = true
+        }
+    }
+    fn closed() -> bool { reel.with { mut s => s.closed } }
+}
+
+// ---------------------------------------------------------------- the worker
+
+priv struct RtmpRecordPlan {
+    input: u64
+    path: str
+    recording: freemix.live_sink.RecordPlan
+}
+
+/// Plain data for the worker. Handles only ever exist there.
+pub struct RtmpRecordJob { plans: Vec<RtmpRecordPlan> = [] }
+
+pub fn rtmp_record_inputs(job: RtmpRecordJob) -> Vec<u64> { job.plans.map { p => p.input } }
+
+priv struct RtmpRecordRow {
+    plan: RtmpRecordPlan
+    push: Option<DirectPush> = .None
+    /// Files begun, across connections, so names keep counting.
+    take: u64 = 0
+    report: RtmpRecordReport
+}
+
+/// Adds the file that just ended to the report.
+priv fn rtmp_record_settle(mut row: RtmpRecordRow, mut d: DirectPush) {
+    row.take = d.take
+    let .Some(s) = d.last.take() else { return }
+    row.report.files += s.outputs.len()
+    row.report.pictures += s.pictures
+    row.report.bytes += s.bytes
+    if s.backup { row.report.backup = true }
+    if s.fragments > 0 && !s.complete { row.report.complete = false }
+    if s.end is .Some(end) {
+        if end is .Storage { row.report.complete = false }
+        row.report.reason = .Some(direct_reason(end))
+    }
+}
+
+/// `DirectPush.accept` for a caller whose queue already checked the owner:
+/// `RtmpTape.end` discards a revoked input's packets before the worker sees them.
+priv fn rtmp_record_event(mut row: RtmpRecordRow, mut d: DirectPush, event: freemix.network.RtmpIngestEvent)
+    needs { std.sys.Fs, freemix.live_sink.Volume } {
+    if d.ended { return }
+    let items = d.packets.accept(event) catch {
+        _ => {
+            d.finish(.Media { why: .Codec })
+            rtmp_record_settle(mut row, mut d)
+            row.report.reason = .Some("codec")
+            return
+        }
+    }
+    for item in items {
+        // Closes the previous file itself, so its result is counted here.
+        if item is .Format { .. } && d.file is .Some(_) {
+            push_close(mut d, .SourceEnded)
+            rtmp_record_settle(mut row, mut d)
+        }
+        if (try push_packet(mut d, item)) is .Err(end) {
+            push_close(mut d, end)
+            rtmp_record_settle(mut row, mut d)
+            row.report.reason = .Some(direct_reason(end))
+            if end is .Storage { row.report.complete = false }
+            if !direct_again(end) {
+                d.ended = true
+                return
+            }
+            d.packets.restart()
+        }
+    }
+}
+
+priv fn rtmp_record_item(mut row: RtmpRecordRow, item: RtmpTapeItem) needs { std.sys.Fs, freemix.live_sink.Volume } {
+    if item is .Begin {
+        let ticket = InputTicket { input: freemix.types.InputId { value: row.plan.input }, generation: 0 }
+        match (try DirectPush.new(ticket, row.plan.path, row.plan.recording)) {
+            .Ok(fresh) => {
+                let d = move fresh
+                d.take = row.take
+                row.push = .Some(move d)
+                row.report.state = "recording"
+            }
+            .Err(_) => {
+                row.report.reason = .Some("storage")
+                row.report.complete = false
+            }
+        }
+        return
+    }
+    let .Some(d) = row.push.take() else {
+        if item is .End { revoked } && revoked { row.report.state = "ended" }
+        return
+    }
+    match item {
+        .Packet { event } => rtmp_record_event(mut row, mut d, event),
+        .Lost => {
+            if d.file is .Some(_) {
+                push_close(mut d, .Media { why: .Gap })
+                rtmp_record_settle(mut row, mut d)
+            }
+            d.packets.restart()
+        }
+        .End { revoked } => {
+            if !d.ended {
+                d.finish(if revoked { .Revoked } else { .SourceEnded })
+                rtmp_record_settle(mut row, mut d)
+            }
+            row.report.state = if revoked { "ended" } else { "waiting" }
+            return
+        }
+        .Begin => (),
+    }
+    row.push = .Some(move d)
+}
+
+priv fn rtmp_record_reports(rows: Vec<RtmpRecordRow>) -> Vec<RtmpRecordReport> {
+    let out: Vec<RtmpRecordReport> = []
+    for row in rows {
+        let r = row.report.clone()
+        if row.push is .Some(d) && d.file is .Some(f) {
+            let s = f.status()
+            r.pictures += s.pictures
+            r.bytes += s.bytes
+        }
+        out.push(move r)
+    }
+    out
+}
+
+/// Runs until `RtmpTape.close`, then stores what is queued and finishes the
+/// files. False if one could not be finalized or its storage was refused.
+priv fn rtmp_record_worker(job: RtmpRecordJob) -> bool
+    needs { RtmpTape, std.sys.Fs, freemix.live_sink.Volume, std.tasks.Tasks } {
+    if job.plans.is_empty() { return true }
+    let rows: Vec<RtmpRecordRow> = []
+    for p in job.plans { rows.push(RtmpRecordRow { plan: p.clone(), report: RtmpRecordReport { input: p.input } }) }
+    let ok = true
+    loop {
+        // Read first: whatever came before the close is still stored.
+        let closing = RtmpTape.closed()
+        let taken = 0u64
+        for _ in 0..128 {
+            let .Some((input, item)) = RtmpTape.next() else { break }
+            taken += 1
+            for row in mut rows { if row.plan.input == input { rtmp_record_item(mut row, item) } }
+        }
+        if taken != 0 { RtmpTape.publish(rtmp_record_reports(rows)) }
+        if taken == 128 { continue }
+        if closing { break }
+        if (try std.tasks.sleep(std.time.millis(RTMP_TAPE_IDLE_MS))).is_err() {
+            // Seal the finite queue before the final drain, including a
+            // possible last packet accepted while this worker slept.
+            RtmpTape.close()
+            ok = false
+        }
+    }
+    for row in mut rows {
+        rtmp_record_item(mut row, .End { revoked: false })
+        if !row.report.complete { ok = false }
+    }
+    RtmpTape.publish(rtmp_record_reports(rows))
+    ok
+}
+
+/// What the daemon forks beside `direct_host`.
+priv fn rtmp_record_host(job: RtmpRecordJob) -> bool
+    needs { RtmpTape, std.sys.Fs, freemix.live_sink.VolumeSys, std.tasks.Tasks } {
+    if job.plans.is_empty() { return true }
+    provide { freemix.live_sink.Volume.Posix } { rtmp_record_worker(job) }
+}
+
+// ---------------------------------------------------------------- the grants
+
+/// Every rule that needs no filesystem. Paths are real and absolute.
+priv fn plan_rtmp_record(launch: RtmpPublishLaunch, grants: Vec<DirectGrant>, reserved: IsoReserved) -> RtmpRecordJob fails { MediaError } {
+    let job = RtmpRecordJob {}
+    let used: Vec<IsoPlace> = []
+    for grant in grants {
+        let id = freemix.types.InputId { value: grant.input }
+        if !(launch.grants.any { g => g.input == grant.input }) { fail input_error(id, "--rtmp-record needs this input in the RTMP publisher file") }
+        let recording = check_copy_place(grant, reserved, mut used)?
+        job.plans.push(RtmpRecordPlan { input: grant.input, path: grant.path.clone(), recording: move recording })
+    }
+    move job
+}

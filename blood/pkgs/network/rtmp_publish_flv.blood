@@ -1,0 +1,146 @@
+namespace freemix.network
+
+// Turns one publisher's packets into FLV files for a decoder's standard input.
+// Each file begins with a key frame and describes only what is in it, so the
+// decoder never waits for a stream that does not come.
+
+/// How long to look for the other kind of media before going on without it.
+priv const RTMP_FLV_PATIENCE_MS: u64 = 2_000
+priv const RTMP_FLV_JUMP_MS: u64 = 10_000
+priv const RTMP_FLV_BACK_MS: u64 = 5_000
+/// FLV readers take times as signed 32-bit numbers.
+priv const RTMP_FLV_LAST_MS: u64 = 0x7000_0000
+priv const RTMP_FLV_WRAP: u64 = 4_294_967_296
+
+@derive(Copy, Eq, Show)
+pub struct RtmpFlvShape { pub video: bool, pub audio: bool }
+
+@derive(Eq, Show)
+pub struct RtmpFlvPart {
+    /// A new file starts with these bytes and needs a new decoder.
+    pub start: Option<RtmpFlvShape> = .None
+    pub bytes: Vec<u8> = []
+}
+
+pub struct RtmpFlv {
+    picture: Option<RtmpAvcConfig> = .None
+    sound: Option<RtmpAacConfig> = .None
+    shape: Option<RtmpFlvShape> = .None
+    clock: Option<u64> = .None
+    /// Since when a file could have started.
+    waiting: Option<u64> = .None
+    base: u64 = 0
+    /// Packets left out while waiting for a start.
+    pub skipped: u64 = 0
+}
+
+/// Ends the current file. The next one starts at the next key frame.
+pub fn RtmpFlv.restart(mut f: RtmpFlv) {
+    f.shape = .None
+    f.waiting = .None
+}
+
+priv fn rtmp_flv_tag(mut out: Vec<u8>, kind: u8, ms: u64, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u24_be(body.len().to_u32())
+    out.push_u24_be((ms & 0xFF_FFFF).to_u32())
+    out.push_byte(((ms >> 24) & 0xFF).to_u8())
+    out.push_u24_be(0)
+    out.push_bytes(body)
+    out.push_u32_be((body.len() + 11).to_u32())
+}
+
+/// Stamps wrap after 49 days; the nearest value to the last one is meant.
+priv fn rtmp_flv_time(mut f: RtmpFlv, stamp: u32) -> u64 {
+    let ts = stamp.to_u64()
+    let now = RTMP_FLV_WRAP + ts
+    if f.clock is .Some(last) {
+        let ahead = (ts + RTMP_FLV_WRAP - last % RTMP_FLV_WRAP) % RTMP_FLV_WRAP
+        now = if ahead < RTMP_FLV_WRAP / 2 { last + ahead } else { last.saturating_sub(RTMP_FLV_WRAP - ahead) }
+        if now > last + RTMP_FLV_JUMP_MS || now + RTMP_FLV_BACK_MS < last { f.restart() }
+    }
+    f.clock = .Some(now)
+    if f.shape is .Some(_) && now > f.base + RTMP_FLV_LAST_MS { f.restart() }
+    if f.waiting is .None { f.waiting = .Some(now) }
+    now
+}
+
+priv fn rtmp_flv_begin(mut f: RtmpFlv, shape: RtmpFlvShape, now: u64) -> Vec<u8> fails { RtmpMediaError } {
+    let flags: u8 = (if shape.audio { 4u8 } else { 0u8 }) | (if shape.video { 1u8 } else { 0u8 })
+    let out: Vec<u8> = ['F', 'L', 'V', 1, flags, 0, 0, 0, 9, 0, 0, 0, 0]
+    if shape.video && f.picture is .Some(config) {
+        rtmp_flv_tag(mut out, RTMP_MSG_VIDEO, 0, RtmpVideoPacket.SequenceHeader { config: config.clone() }.encode()?)
+    }
+    if shape.audio && f.sound is .Some(config) {
+        rtmp_flv_tag(mut out, RTMP_MSG_AUDIO, 0, RtmpAudioPacket.SequenceHeader { config }.encode()?)
+    }
+    f.shape = .Some(shape)
+    f.base = now
+    out
+}
+
+/// The bytes one packet adds. An error leaves the file ended.
+pub fn RtmpFlv.accept(mut f: RtmpFlv, event: RtmpIngestEvent) -> RtmpFlvPart fails { RtmpMediaError } {
+    rtmp_flv_accept(mut f, event) catch {
+        error => {
+            f.restart()
+            fail error
+        }
+    }
+}
+
+priv fn rtmp_flv_accept(mut f: RtmpFlv, event: RtmpIngestEvent) -> RtmpFlvPart fails { RtmpMediaError } {
+    let part = RtmpFlvPart {}
+    if event is .Video { timestamp, packet } {
+        let now = rtmp_flv_time(mut f, timestamp)
+        if packet is .SequenceHeader { config } {
+            // Encoders repeat an unchanged header.
+            if f.picture != .Some(config.clone()) {
+                f.picture = .Some(config.clone())
+                f.restart()
+                f.waiting = .Some(now)
+            }
+            return part
+        }
+        let .Nalus { keyframe, .. } = packet else { return part }
+        if f.shape is .None {
+            let patient = f.sound is .None && now.saturating_sub(f.waiting ?? now) < RTMP_FLV_PATIENCE_MS
+            if !keyframe || f.picture is .None || patient {
+                f.skipped += 1
+                return part
+            }
+            let shape = RtmpFlvShape { video: true, audio: f.sound is .Some(_) }
+            part.bytes = rtmp_flv_begin(mut f, shape, now)?
+            part.start = .Some(shape)
+        }
+        rtmp_flv_tag(mut part.bytes, RTMP_MSG_VIDEO, now.saturating_sub(f.base), packet.encode()?)
+        return part
+    }
+    if event is .Audio { timestamp, packet } {
+        let now = rtmp_flv_time(mut f, timestamp)
+        if packet is .SequenceHeader { config } {
+            if f.sound != .Some(config) {
+                f.sound = .Some(config)
+                f.restart()
+                f.waiting = .Some(now)
+            }
+            return part
+        }
+        if f.shape is .None {
+            // Pictures decide the start if there are any.
+            if f.picture is .Some(_) || f.sound is .None || now.saturating_sub(f.waiting ?? now) < RTMP_FLV_PATIENCE_MS {
+                f.skipped += 1
+                return part
+            }
+            let shape = RtmpFlvShape { video: false, audio: true }
+            part.bytes = rtmp_flv_begin(mut f, shape, now)?
+            part.start = .Some(shape)
+        }
+        if now < f.base || f.sound is .None {
+            f.skipped += 1
+            return part
+        }
+        rtmp_flv_tag(mut part.bytes, RTMP_MSG_AUDIO, now - f.base, packet.encode()?)
+    }
+    part
+}

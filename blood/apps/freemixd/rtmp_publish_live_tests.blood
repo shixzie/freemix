@@ -1,0 +1,358 @@
+namespace freemixd_main
+
+// A real RTMP client and the real listener over byte vectors. Decoders and
+// files are in memory too: no socket, child or disk is touched.
+
+priv const RTMP_LIVE_KEY: str = "hidden-key-0123456789"
+
+priv struct RtmpLoop { calls: u64 = 0, waiting: bool = false, up: Vec<u8> = [], down: Vec<u8> = [], alive: bool = false, listening: bool = false }
+
+priv shareable service RtmpPlug {
+    fn call()
+    fn put(bytes: [u8])
+    fn got() -> Vec<u8>
+    fn alive() -> bool
+    fn listening() -> bool
+}
+
+/// One listener and one connection at a time.
+priv layer RtmpLoopback: freemix.network.OmtLink, RtmpPlug {
+    let state: std.sync.Mutex<RtmpLoop> = std.sync.Mutex.new(RtmpLoop {})
+    fn call() { state.with { mut s => { s.calls += 1; s.waiting = true; s.alive = true; s.up = []; s.down = [] } } }
+    fn put(bytes: [u8]) { state.with { mut s => s.up.push_bytes(bytes) } }
+    fn got() -> Vec<u8> {
+        state.with { mut s =>
+            let out: Vec<u8> = []
+            std.mem.swap(mut out, mut s.down)
+            out
+        }
+    }
+    fn alive() -> bool { state.with { mut s => s.alive } }
+    fn listening() -> bool { state.with { mut s => s.listening } }
+    fn dial(_address: std.sys.SocketAddr) -> u64 fails { freemix.network.OmtLinkError } { fail freemix.network.OmtLinkError.Failed }
+    fn connected(_id: u64) -> bool fails { freemix.network.OmtLinkError } { true }
+    fn listen(_address: std.sys.SocketAddr) -> u64 fails { freemix.network.OmtLinkError } {
+        state.with { mut s => s.listening = true }
+        1
+    }
+    fn port(_listener: u64) -> u16 fails { freemix.network.OmtLinkError } { 1_935 }
+    fn accept(_listener: u64) -> Option<freemix.network.OmtArrival> fails { freemix.network.OmtLinkError } {
+        state.with { mut s =>
+            let out: Option<freemix.network.OmtArrival> = .None
+            if s.waiting { out = .Some(freemix.network.OmtArrival { id: 100 + s.calls, peer: .None }) }
+            s.waiting = false
+            out
+        }
+    }
+    fn send(_id: u64, bytes: [u8]) -> u64 fails { freemix.network.OmtLinkError } {
+        state.with { mut s => s.down.push_bytes(bytes) }
+        bytes.len()
+    }
+    fn recv(_id: u64, max_bytes: u64) -> freemix.network.OmtLinkRead fails { freemix.network.OmtLinkError } {
+        state.with { mut s =>
+            let n = std.num.min<u64>(max_bytes, s.up.len())
+            let out: freemix.network.OmtLinkRead = .Idle
+            if n > 0 {
+                out = .Data { bytes: s.up[0..n].to_vec() }
+                s.up.consume(n)
+            }
+            out
+        }
+    }
+    fn close(id: u64) { state.with { mut s => if id == 1 { s.listening = false } else if id == 100 + s.calls { s.alive = false } } }
+}
+
+priv fn rtmp_live_text(rest: str, id: u64) -> str {
+    let hex = freemix.auth.TokenDigest.from_token(RTMP_LIVE_KEY).to_hex()
+    "{\"version\":1,\"port\":1935,\"publishers\":[{\"input\":${id},\"key_sha256\":\"${hex}\"}]${rest}}"
+}
+
+priv fn rtmp_live_plan(text: str) -> RtmpPublishLaunch fails { RtmpPublishFileError } {
+    plan_rtmp_publish(std.bytes.of_str(text).view_of(), relay_test_keys(), [8_123])?
+}
+
+/// Input 3 listens for a publisher.
+priv fn rtmp_live_project() -> freemix.model.Project fails { BootError } {
+    let p = iso_project()?
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtmp://127.0.0.1:1935/live", mode: .Listener } }
+    move p
+}
+
+priv fn rtmp_live_picture(at: u32, key: bool) -> freemix.network.RtmpIngestEvent {
+    .Video { timestamp: at, packet: rtmp_live_nal(key) }
+}
+
+priv fn rtmp_live_nal(key: bool) -> freemix.network.RtmpVideoPacket {
+    .Nalus { keyframe: key, composition_ms: 0, data: [0, 0, 0, 2, if key { 0x65 } else { 0x41 }, 1] }
+}
+
+priv fn rtmp_live_head() -> freemix.network.RtmpVideoPacket fails { freemix.network.RtmpMediaError } {
+    let sps: Vec<u8> = [0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xBF, 0xE5]
+    let pps: Vec<u8> = [0x68, 0xCE, 0x3C, 0x80]
+    .SequenceHeader { config: freemix.network.RtmpAvcConfig.new([sps], [pps])? }
+}
+
+test "rtmp publisher: launch words and the file approve inputs without repeating secrets" {
+    let (rest, w) = take_rtmp_publish_options(opt_strings(["serve", "--rtmp-publishers", "/private/rtmp.json", "--rtmp-record=3=/rec/a.mp4", "--port", "8123"]))?
+    assert rest == opt_strings(["serve", "--port", "8123"]) && w.file == .Some("/private/rtmp.json") && w.records[0].path == "/rec/a.mp4"
+    check_rtmp_publish_words(w, true)?
+    assert (try check_rtmp_publish_words(w, false)).is_err()
+    for bad in [["--rtmp-record", "hidden.mp4"], ["--rtmp-record", "3=hidden.mov"], ["--rtmp-record", "0=hidden.mp4"], ["--rtmp-publishers", "--port"]] {
+        assert (try take_rtmp_publish_options(opt_strings(bad))) is .Err(e) && !e.message.contains("hidden")
+    }
+    let alone = take_rtmp_publish_options(opt_strings(["--rtmp-record", "3=/rec/a.mp4"]))?.1
+    assert (try check_rtmp_publish_words(alone, true)).is_err()
+
+    let good = rtmp_live_plan(rtmp_live_text("", 3))?
+    assert rtmp_publish_input_ids(good) == [3u64] && good.grants[0].app == "live" && good.peers.is_empty()
+    let far = rtmp_live_plan(rtmp_live_text(",\"listen\":\"10.8.0.1\",\"trusted_tunnel\":{\"peers\":[\"10.8.0.2\"]}", 3))?
+    assert far.peers.len() == 1
+    for (tail, want) in [(",\"listen\":\"10.8.0.1\"", RtmpPublishFileError.Listen), (",\"listen\":\"0.0.0.0\"", .Listen),
+        (",\"listen\":\"studio.local\"", .Listen), (",\"trusted_tunnel\":{\"peers\":[\"10.8.0.2\"]}", .Tunnel),
+        (",\"listen\":\"10.8.0.1\",\"trusted_tunnel\":{\"peers\":[\"8.8.8.8\"]}", .Tunnel), (",\"port\":1936", .Invalid), (",\"key\":\"x\"", .Invalid)] {
+        assert (try rtmp_live_plan(rtmp_live_text(tail, 3))) == .Err(want)
+    }
+    assert (try rtmp_live_plan(rtmp_live_text("", 0))) == .Err(.Publisher { row: 1 })
+    let hex = freemix.auth.TokenDigest.from_token(RTMP_LIVE_KEY).to_hex()
+    let login = rtmp_live_text("", 3).replace(hex, relay_test_keys().viewer.to_hex())
+    assert (try rtmp_live_plan(login)) == .Err(.Reused { row: 1 })
+    assert (try rtmp_live_plan(rtmp_live_text("", 3).replace("1935", "8123"))) == .Err(.Port)
+}
+
+test "rtmp publisher: a project alone opens nothing and must match its approval" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let id = p.inputs[2].id.value
+    let l = rtmp_live_plan(rtmp_live_text("", id))?
+    assert plan_rtmp_publish_inputs(RtmpPublishLaunch {}, .None, show, p)?.is_empty()
+    assert plan_rtmp_publish_inputs(l, .Some(srt_native(p)), show, p)?.len() == 1
+    assert (try plan_rtmp_publish_inputs(l, .None, show, p)).is_err()
+    // Never together with the general network permission.
+    assert (try plan_rtmp_publish_inputs(l, .Some(iso_config(p)), show, p)).is_err()
+    for (url, mode) in [("rtmp://127.0.0.1:1936/live", freemix.model.StreamMode.Listener), ("rtmp://127.0.0.2:1935/live", .Listener),
+        ("rtmp://127.0.0.1:1935/other", .Listener), ("rtmp://127.0.0.1:1935/live", .Caller)] {
+        let q = p.clone()
+        q.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: url.clone(), mode } }
+        assert (try plan_rtmp_publish_inputs(l, .Some(srt_native(q)), show, q)).is_err()
+    }
+}
+
+/// Runs the client against the listener until both are quiet.
+priv fn rtmp_live_talk(mut c: freemix.network.RtmpPublisher, now_ms: u64) needs { RtmpInlets, RtmpPlug }
+    fails { freemix.network.RtmpSessionError, freemix.network.RtmpChunkError, freemix.network.RtmpAmfError, freemix.network.RtmpControlError } {
+    for _ in 0..8 {
+        RtmpPlug.put(c.pending())
+        c.sent(c.queued_bytes())
+        RtmpInlets.pump_once(now_ms)
+        let down = RtmpPlug.got()
+        if !down.is_empty() && c.state() != .Closed { let _ = c.feed(down)? }
+    }
+}
+
+test "rtmp publisher: one connection feeds pictures, sound and the recorder until its input is replaced" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let id = p.inputs[2].id.value
+    provide { RtmpLoopback, SrtPipes, std.sys.Env.Empty, RtmpTape.Live([id]) } { provide { RtmpStops, RtmpInlets.Live } {
+        let desk = prepare_rtmp_publish(rtmp_live_plan(rtmp_live_text("", id))?, show, p, .Some(srt_native(p)))?
+        assert RtmpPlug.listening() && SrtStage.count() == 0 && RtmpInlets.health(id).state == "waiting"
+        let url = "rtmp://127.0.0.1:1935/live/${RTMP_LIVE_KEY}"
+        let random: Vec<u8> = Vec.filled(1_528, 0x5A)
+        let c = freemix.network.RtmpPublisher.new(freemix.network.RtmpPublishConfig.from_url(url)?, random)?
+        RtmpPlug.call()
+        rtmp_live_talk(mut c, 10)?
+        assert c.state() == .Live && RtmpInlets.health(id).state == "starting" && SrtStage.count() == 0
+        c.send_video(0, rtmp_live_head()?)?
+        c.send_audio(0, .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? })?
+        c.send_video(0, rtmp_live_nal(true))?
+        c.send_audio(21, .Raw { data: [1, 2, 3] })?
+        rtmp_live_talk(mut c, 20)?
+        let child = SrtStage.child(1)
+        assert SrtStage.count() == 1 && child.spec.stdin && child.stdin[0..5].to_vec() == ['F', 'L', 'V', 1, 5]
+        for a in child.spec.args { assert !a.contains("hidden") && !a.contains("127.0.0.1") }
+
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        SrtStage.give(1, srt_pixels(1), srt_tone(1_600, 0.25))
+        SrtStage.give(1, srt_pixels(2), srt_tone(1_600, 0.5))
+        RtmpInlets.pump_once(40)
+        rtmp_publish_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert frames.len() == 1 && frames[0].frame.data[0] == 1 && blocks[0].samples[3_199] == 0.25
+        rtmp_publish_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert frames[0].frame.data[0] == 2 && blocks[1].samples[0] == 0.5
+        let rows: Vec<FeedStatus> = []
+        rtmp_publish_statuses(desk, mut rows)
+        assert rows[0].kind == "rtmp" && rows[0].state == "playing" && rows[0].sound_channels == 2
+        let .Some(report) = describe_rtmp_publish(desk) else { assert false; return }
+        let text = std.json.encode(report)
+        assert !text.contains("hidden") && !text.contains("127.0.0.1") && !text.contains("live/")
+
+        // The recorder sees the same packets, in order.
+        let kinds: Vec<str> = []
+        while RtmpTape.next() is .Some((owner, item)) {
+            assert owner == id
+            kinds.push(match item { .Begin => "begin", .Packet { .. } => "packet", .Lost => "lost", .End { .. } => "end" })
+        }
+        assert kinds == ["begin", "packet", "packet", "packet", "packet"]
+
+        // A goodbye clears the picture, and the listener stays for the next connection.
+        c.finish()?
+        rtmp_live_talk(mut c, 60)?
+        rtmp_publish_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert frames.is_empty() && SrtStage.child(1).gone && RtmpPlug.listening() && !RtmpPlug.alive()
+        let again = freemix.network.RtmpPublisher.new(freemix.network.RtmpPublishConfig.from_url(url)?, random)?
+        RtmpPlug.call()
+        rtmp_live_talk(mut again, 2_000)?
+        assert RtmpInlets.health(id).generation == 2 && RtmpPlug.alive()
+        // Another source under the same ID gets neither the connection nor the listener.
+        show.inputs[2].generation += 1
+        retire_rtmp_publish(mut desk, show, mut frames)
+        assert desk.feeds.is_empty() && !RtmpPlug.alive() && !RtmpPlug.listening() && RtmpInlets.health(id).state == "off"
+        show.inputs[2].generation -= 1
+        rtmp_publish_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert frames.is_empty() && !RtmpPlug.listening()
+    } }
+}
+
+test "rtmp publisher: a decoder that ends restarts at a key frame, and not more than once a second" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let l = rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?
+    let plan = plan_rtmp_publish_inputs(l, .Some(srt_native(p)), show, p)?[0].clone()
+    provide { SrtPipes, std.sys.Env.Empty, RtmpStops } {
+        let r = RtmpReader { plan }
+        let dead: Vec<u64> = []
+        rtmp_decode_packet(mut r, mut dead, .Video { timestamp: 0, packet: rtmp_live_head()? }, 0)
+        rtmp_decode_packet(mut r, mut dead, .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } }, 0)
+        rtmp_decode_packet(mut r, mut dead, rtmp_live_picture(0, true), 0)
+        SrtStage.end(1, "")
+        rtmp_pump_child(mut r, mut dead, 10)
+        assert r.child is .None && r.fault == .Some("decoder") && SrtStage.child(1).gone
+        rtmp_decode_packet(mut r, mut dead, rtmp_live_picture(40, true), 40)
+        assert SrtStage.count() == 1
+        rtmp_decode_packet(mut r, mut dead, rtmp_live_picture(1_040, false), 1_040)
+        assert SrtStage.count() == 1
+        rtmp_decode_packet(mut r, mut dead, rtmp_live_picture(1_080, true), 1_080)
+        assert SrtStage.count() == 2 && r.child == .Some(2)
+        // Packets go in and nothing comes out.
+        for n in 0..23 {
+            let at = (1_500 + n * 500).to_u32()
+            rtmp_decode_packet(mut r, mut dead, rtmp_live_picture(at, false), at.to_u64())
+            rtmp_pump_child(mut r, mut dead, at.to_u64())
+        }
+        assert r.child is .None && r.fault == .Some("decoder_stalled")
+        // A missing tool is named.
+        SrtStage.missing(true)
+        rtmp_decode_packet(mut r, mut dead, rtmp_live_picture(14_000, true), 14_000)
+        assert r.child is .None && r.fault == .Some("missing_tool") && dead.is_empty()
+    }
+}
+
+/// Fast exit on a nonblocking stop. `SrtPipes` alone simulates a child that
+/// never exits even after a stop request.
+priv layer RtmpStops: freemix.process.Processes needs { SrtStage, freemix.process.Processes } {
+    fn stop(id: u64, _policy: freemix.process.StopPolicy) { SrtStage.end(id, "") }
+    ..
+}
+
+priv fn rtmp_live_stream(input: u64, times: [u32]) needs { RtmpTape } fails { freemix.network.RtmpMediaError } {
+    RtmpTape.push(input, .Video { timestamp: times[0], packet: rtmp_live_head()? })
+    RtmpTape.push(input, .Audio { timestamp: times[0], packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } })
+    for i in 0..times.len() {
+        RtmpTape.push(input, rtmp_live_picture(times[i], i % 2 == 0))
+        RtmpTape.push(input, .Audio { timestamp: times[i], packet: .Raw { data: [1, 2, 3] } })
+    }
+}
+
+test "rtmp publisher: the worker stores each connection's packets in a file of its own" {
+    let job = RtmpRecordJob { plans: [RtmpRecordPlan { input: 3, path: "/rec/push.mp4", recording: freemix.live_sink.RecordPlan {} }] }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)), RtmpTape.Live(rtmp_record_inputs(job)), std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/rec")?
+        RtmpTape.begin(3)
+        rtmp_live_stream(3, [0, 40, 80, 120])?
+        RtmpTape.end(3, false)
+        RtmpTape.begin(3)
+        rtmp_live_stream(3, [500, 540])?
+        // Not granted.
+        RtmpTape.begin(4)
+        // Closed first, so the worker drains the queue once and never sleeps.
+        RtmpTape.close()
+        assert rtmp_record_worker(job)
+        let report = RtmpTape.look()[0].clone()
+        assert report.files == 2 && report.pictures == 6 && report.complete && report.state == "waiting"
+        let first = freemix.record.scan_fmp4(std.sys.Fs.read("/rec/push.mp4")?)
+        let second = freemix.record.scan_fmp4(std.sys.Fs.read("/rec/push-002.mp4")?)
+        assert first.error is .None && first.tracks.len() == 2 && first.fragments.len() == 2 && second.error is .None
+    }
+}
+
+test "rtmp publisher: the recording queue is bounded, resumes at a key frame and forgets revoked packets" {
+    provide { RtmpTape.Live([3u64, 4]) } {
+        RtmpTape.begin(3)
+        RtmpTape.push(3, .Video { timestamp: 0, packet: rtmp_live_head()? })
+        let big = freemix.network.RtmpIngestEvent.Video { timestamp: 0, packet: .Nalus { keyframe: false, composition_ms: 0, data: Vec.filled(8_000_000, 0) } }
+        for _ in 0..6 { RtmpTape.push(3, big.clone()) }
+        // Room for four. The rest is counted, with one mark where it is missing.
+        assert RtmpTape.look()[0].lost == 2
+        let items: u64 = 0
+        let last: Option<RtmpTapeItem> = .None
+        while RtmpTape.next() is .Some((_, item)) {
+            items += 1
+            last = .Some(item)
+        }
+        assert items == 7 && last == .Some(.Lost)
+        RtmpTape.push(3, rtmp_live_picture(40, false))
+        assert RtmpTape.next() is .None
+        RtmpTape.push(3, rtmp_live_picture(80, true))
+        assert RtmpTape.next() is .Some((3, .Packet { event: .Video { packet: .SequenceHeader { .. }, .. } }))
+
+        // The deque preserves order even across a long run of tiny packets.
+        while RtmpTape.next() is .Some(_) {}
+        for n in 0..5_000 { RtmpTape.push(3, .Audio { timestamp: n.to_u32(), packet: .Raw { data: [1] } }) }
+        for n in 0..5_000 {
+            assert RtmpTape.next() == .Some((3, .Packet { event: .Audio { timestamp: n.to_u32(), packet: .Raw { data: [1] } } }))
+        }
+        assert RtmpTape.next() is .None
+
+        RtmpTape.begin(4)
+        RtmpTape.end(3, true)
+        RtmpTape.begin(3)
+        RtmpTape.push(3, rtmp_live_picture(120, true))
+        assert RtmpTape.next() == .Some((4, .Begin)) && RtmpTape.next() == .Some((3, .End { revoked: true })) && RtmpTape.next() is .None
+    }
+}
+
+test "rtmp publisher: connection churn is bounded even when no packet has a payload" {
+    provide { RtmpTape.Live([1u64, 2]) } {
+        RtmpTape.begin(2)
+        for _ in 0..RTMP_TAPE_ITEMS { RtmpTape.begin(1) }
+        RtmpTape.end(2, true)
+        RtmpTape.end(1, false)
+        assert RtmpTape.look()[0].lost > 0
+        let count = 0u64
+        let open = false
+        let revoked = false
+        while RtmpTape.next() is .Some((input, item)) {
+            count += 1
+            if input == 2 {
+                assert item == .End { revoked: true } && !revoked
+                revoked = true
+            } else {
+                assert item == (if open { RtmpTapeItem.End { revoked: false } } else { RtmpTapeItem.Begin })
+                open = !open
+            }
+        }
+        assert count <= RTMP_TAPE_ITEMS && !open && revoked
+        RtmpTape.begin(1)
+        assert RtmpTape.next() == .Some((1, .Begin))
+    }
+}
+
+test "rtmp publisher: a recording needs its publisher and a name nothing else uses" {
+    let l = rtmp_live_plan(rtmp_live_text("", 3))?
+    let reserved = IsoReserved { places: [iso_place("/rec/program.mp4")], closed: ["/show"] }
+    assert rtmp_record_inputs(plan_rtmp_record(l, [DirectGrant { input: 3, path: "/rec/guest.mp4" }], reserved)?) == [3u64]
+    for (input, path) in [(4u64, "/rec/guest.mp4"), (3, "/rec/program.mp4"), (3, "/show/guest.mp4"), (3, "/a/b.freemix/guest.mp4")] {
+        assert (try plan_rtmp_record(l, [DirectGrant { input, path: path.clone() }], reserved)).is_err()
+    }
+}

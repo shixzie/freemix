@@ -1,0 +1,289 @@
+namespace freemixd_main
+
+// Launch approval for encoders that publish to this machine over RTMP. The
+// file names each publisher's input and the SHA-256 of its stream key, never
+// the key itself:
+//
+//   {"version":1,"port":1935,"publishers":[
+//     {"input":3,"app":"live","key_sha256":"<64 hex digits>","channels":2}]}
+//
+// RTMP is plain text, so it listens on loopback, where a tunnel such as SSH
+// ends. A private tunnel address needs the tunnel's other ends as well:
+//
+//   "listen":"10.8.0.1","trusted_tunnel":{"peers":["10.8.0.2"]}
+//
+// The input must be a network input in listener mode with the same address,
+// for example rtmp://127.0.0.1:1935/live, and no key in the project.
+
+pub const RTMP_PUBLISH_HELP: str = "  --rtmp-publishers FILE         let the encoders named in this file publish to their network inputs\n                                over RTMP (an absolute path outside every project; needs\n                                --native-media; loopback, or a trusted tunnel named in the file)\n  --rtmp-record ID=FILE.mp4      also store that publisher's own H.264 and AAC packets without\n                                encoding (repeat up to 8)\n  --rtmp-record-fallback-dir DIR\n                                existing directory on another volume\n"
+
+priv const RTMP_PUBLISH_FILE_BYTES: u64 = 65_536
+pub const RTMP_PUBLISH_MAX_CHANNELS: u64 = 8
+
+/// Holds paths, so there is no Show and nothing here may be put in an error.
+@derive(Eq)
+pub struct RtmpPublishWords {
+    pub file: Option<str> = .None
+    records: Vec<DirectGrant> = []
+    fallback: Option<str> = .None
+}
+
+priv fn rtmp_publish_refuse(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn rtmp_publish_word(mut w: RtmpPublishWords, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--rtmp-publishers" {
+        if w.file is .Some(_) { fail rtmp_publish_refuse("duplicate option `${name}`") }
+        w.file = .Some(value.clone())
+        return
+    }
+    if name == "--rtmp-record-fallback-dir" {
+        if w.fallback is .Some(_) { fail rtmp_publish_refuse("duplicate option `${name}`") }
+        w.fallback = .Some(value.clone())
+        return
+    }
+    let at = std.text.find(value, "=") ?? 0
+    let id = osc_number(value[0..at].clone()) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() || !value.ends_with(".mp4") || at + 5 >= value.len() {
+        fail rtmp_publish_refuse("${name} needs INPUT=FILE.mp4")
+    }
+    if w.records.len() >= freemix.network.RTMP_DOOR_MAX_GRANTS || (w.records.any { g => g.input == id }) {
+        fail rtmp_publish_refuse("${name} accepts 8 different inputs")
+    }
+    w.records.push(DirectGrant { input: id, path: value[at + 1..].clone() })
+}
+
+/// Takes every RTMP publisher option out of `args`. Errors never repeat a value.
+pub fn take_rtmp_publish_options(args: Vec<str>) -> (Vec<str>, RtmpPublishWords) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let words = RtmpPublishWords {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        at += 1
+        if name != "--rtmp-publishers" && name != "--rtmp-record" && name != "--rtmp-record-fallback-dir" {
+            rest.push(raw)
+            continue
+        }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.trim().is_empty() { fail rtmp_publish_refuse("missing value for ${name}") }
+        rtmp_publish_word(mut words, name, value)?
+    }
+    (rest, words)
+}
+
+/// After the other options are resolved. A recording never implies the listener.
+pub fn check_rtmp_publish_words(w: RtmpPublishWords, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if w.file is .Some(_) && !native { fail rtmp_publish_refuse("--rtmp-publishers requires --native-media") }
+    if w.file is .None && !w.records.is_empty() { fail rtmp_publish_refuse("--rtmp-record requires --rtmp-publishers") }
+    if w.records.is_empty() && w.fallback is .Some(_) { fail rtmp_publish_refuse("--rtmp-record-fallback-dir requires --rtmp-record") }
+}
+
+// ---------------------------------------------------------------- the file
+
+/// No message repeats a path, address, app or digest.
+@derive(Copy, Eq, Show)
+pub enum RtmpPublishFileError {
+    NotAbsolute
+    Project
+    InsideProject
+    Unreadable
+    Unprotected
+    TooLarge
+    Invalid
+    Version
+    Listen
+    Tunnel
+    Port
+    Count
+    /// Counted from 1.
+    Publisher { row: u64 }
+    Reused { row: u64 }
+}
+
+pub fn RtmpPublishFileError.message(e: RtmpPublishFileError) -> str {
+    match e {
+        .NotAbsolute => "--rtmp-publishers needs an absolute file path"
+        .Project => "the project folder could not be checked; create its parent folder, then start again"
+        .InsideProject => "the RTMP publisher file must not be inside a project"
+        .Unreadable => "the RTMP publisher file could not be read as a regular file"
+        .Unprotected => "the RTMP publisher file or its folder can be changed by other users"
+        .TooLarge => "the RTMP publisher file is too large"
+        .Invalid => "the RTMP publisher file is not valid"
+        .Version => "the RTMP publisher file has an unsupported version"
+        .Listen => "RTMP publishers need a numeric loopback address, or a private one with trusted_tunnel"
+        .Tunnel => "trusted_tunnel needs 1 to 16 private IPv4 peers and a listener that is not on loopback"
+        .Port => "RTMP publishers need a port of their own"
+        .Count => "the RTMP publisher file must name 1 to 8 publishers"
+        .Publisher { row } => "RTMP publisher ${row}: the input, app, key digest or channels are not valid or are repeated"
+        .Reused { row } => "RTMP publisher ${row}: its key is already used by another publisher or a FreeMix login"
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtmpPublishFileRow { input: u64, app: str = "live", key_sha256: str, channels: u64 = 2 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtmpPublishFileTunnel { peers: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RtmpPublishFile {
+    version: u64
+    listen: str = "127.0.0.1"
+    port: u64
+    trusted_tunnel: Option<RtmpPublishFileTunnel> = .None
+    publishers: Vec<RtmpPublishFileRow>
+}
+
+@derive(Eq)
+pub struct RtmpPublishGrant {
+    pub input: u64
+    pub app: str
+    pub key: freemix.auth.TokenDigest
+    pub channels: u64 = 2
+}
+
+/// No Show: it holds addresses.
+@derive(Eq)
+pub struct RtmpPublishLaunch {
+    pub listen: Option<std.sys.SocketAddr> = .None
+    pub peers: Vec<std.sys.IpAddr> = []
+    pub grants: Vec<RtmpPublishGrant> = []
+}
+
+pub fn RtmpPublishLaunch.is_empty(l: RtmpPublishLaunch) -> bool { l.grants.is_empty() }
+
+/// The inputs to reserve with `grant_network`.
+pub fn rtmp_publish_input_ids(l: RtmpPublishLaunch) -> Vec<u64> { l.grants.map { g => g.input } }
+
+priv fn plan_rtmp_publish(bytes: [u8], keys: StaticDigests, own: [u16]) -> RtmpPublishLaunch fails { RtmpPublishFileError } {
+    let raw = std.json.decode_value_bytes(bytes, 8) catch { _ => fail RtmpPublishFileError.Invalid }
+    if feed_repeats_name(raw) { fail RtmpPublishFileError.Invalid }
+    let file = std.json.decode_bytes<RtmpPublishFile>(bytes) catch { _ => fail RtmpPublishFileError.Invalid }
+    if file.version != 1 { fail RtmpPublishFileError.Version }
+    if file.port == 0 || file.port > 65_535 { fail RtmpPublishFileError.Port }
+    let port = file.port.to_u16()
+    for used in own { if used == port { fail RtmpPublishFileError.Port } }
+    let listen = std.sys.SocketAddr.parse_ip(file.listen, port) catch { _ => fail RtmpPublishFileError.Listen }
+    let out = RtmpPublishLaunch { listen: .Some(listen) }
+    let local = freemix.network.rtmp_door_loopback(listen.ip())
+    if file.trusted_tunnel is .Some(tunnel) {
+        if local || tunnel.peers.is_empty() || tunnel.peers.len() > freemix.network.RTMP_DOOR_MAX_PEERS { fail RtmpPublishFileError.Tunnel }
+        for text in tunnel.peers {
+            let ip = std.sys.IpAddr.parse(text) catch { _ => fail RtmpPublishFileError.Tunnel }
+            if !freemix.network.rtmp_door_private(ip) || out.peers.contains(ip) { fail RtmpPublishFileError.Tunnel }
+            out.peers.push(ip)
+        }
+        if !freemix.network.rtmp_door_private(listen.ip()) { fail RtmpPublishFileError.Listen }
+    } else if !local { fail RtmpPublishFileError.Listen }
+    if file.publishers.is_empty() || file.publishers.len() > freemix.network.RTMP_DOOR_MAX_GRANTS { fail RtmpPublishFileError.Count }
+    let used = [keys.operator, keys.viewer].to_vec()
+    if keys.admin is .Some(admin) { used.push(admin) }
+    let row: u64 = 0
+    for p in file.publishers {
+        row += 1
+        let bad = RtmpPublishFileError.Publisher { row }
+        if p.input == 0 || p.input > std.u32.MAX.to_u64() || !feed_name(p.app) || p.channels == 0 || p.channels > RTMP_PUBLISH_MAX_CHANNELS
+            || (out.grants.any { g => g.input == p.input }) { fail bad }
+        let digest = freemix.auth.TokenDigest.from_hex(p.key_sha256) catch { _ => fail bad }
+        if used.contains(digest) { fail RtmpPublishFileError.Reused { row } }
+        used.push(digest)
+        out.grants.push(RtmpPublishGrant { input: p.input, app: p.app.clone(), key: digest, channels: p.channels })
+    }
+    out
+}
+
+/// Read once at startup, with the same file rules as `--data-feeds`. `own`
+/// holds every other TCP port this daemon listens on.
+pub fn load_rtmp_publish(path: str, bundle: str, keys: StaticDigests, own: [u16]) -> RtmpPublishLaunch
+    needs { std.sys.Fs } fails { RtmpPublishFileError } {
+    if !feed_absolute(path) { fail RtmpPublishFileError.NotAbsolute }
+    let read: Result<std.bytes.Bytes, FeedManifestError> = try {
+        let project = feed_project_root(bundle)?
+        .Ok(read_feed_file(path, project, RTMP_PUBLISH_FILE_BYTES)?)
+    } catch { why => .Err(why) }
+    match read {
+        .Err(.Project) => fail RtmpPublishFileError.Project
+        .Err(.InsideProject) => fail RtmpPublishFileError.InsideProject
+        .Err(.Unprotected) => fail RtmpPublishFileError.Unprotected
+        .Err(.TooLarge) => fail RtmpPublishFileError.TooLarge
+        .Err(_) => fail RtmpPublishFileError.Unreadable
+        .Ok(bytes) => plan_rtmp_publish(bytes.view_of(), keys, own)?
+    }
+}
+
+// ---------------------------------------------------------------- the project
+
+/// What one approved input needs to run.
+@derive(Eq)
+pub struct RtmpPublishPlan {
+    pub grant: RtmpPublishGrant
+    /// The exact acquisition this approval is for.
+    pub ticket: InputTicket
+    kind: freemix.model.InputKind
+    pub canvas: freemix.live_source.Canvas
+    pub stall_ms: u64 = 10_000
+    pub loss_slate: bool = true
+}
+
+priv fn rtmp_publish_same_place(url: str, listen: std.sys.SocketAddr, app: str) -> bool {
+    match (try freemix.network.RtmpUrlParts.parse(url)) {
+        .Ok(u) => {
+            let suffix = ":${listen.port()}"
+            let full = listen.text()
+            u.scheme == "rtmp" && u.app == app && u.playpath.is_empty() && (u.port ?? 1_935) == listen.port()
+                && "${u.host}${suffix}" == full
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Both the running row and the saved description must identify the target.
+/// In particular, a missing saved kind cannot prove a listener's mode.
+priv fn rtmp_matches_input(show: freemix.engine.ShowState, index: u64, kind: freemix.model.InputKind) -> bool {
+    let .NetworkStream { config } = kind else { return false }
+    let row = show.inputs[index]
+    row.saved_kind is .Some(saved) && saved == kind && row.source is .Network { url } && url == config.url
+}
+
+/// Fits every approval to the loaded project. A project alone opens nothing.
+pub fn plan_rtmp_publish_inputs(
+    l: RtmpPublishLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>, show: freemix.engine.ShowState, p: freemix.model.Project,
+) -> Vec<RtmpPublishPlan> fails { MediaError } {
+    let plans: Vec<RtmpPublishPlan> = []
+    if l.is_empty() { return plans }
+    let .Some(config) = native else { fail MediaError { message: "RTMP publishers require --native-media" } }
+    let .Some(listen) = l.listen else { fail MediaError { message: "RTMP publishers need a listener" } }
+    let canvas = native_canvas(p)?
+    for g in l.grants {
+        let id = freemix.types.InputId { value: g.input }
+        let .Some(row) = p.input(id) else { fail input_error(id, "unknown RTMP publisher grant") }
+        let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown RTMP publisher grant") }
+        let .NetworkStream { config: net } = row.kind else { fail input_error(id, "an RTMP publisher needs a network input") }
+        if show.inputs[i].lifecycle.closed { fail input_error(id, "open the network input before granting it a publisher") }
+        if config.network_inputs.contains(g.input) { fail input_error(id, "choose either --rtmp-publishers or --allow-network-input") }
+        if !rtmp_matches_input(show, i, row.kind) { fail input_error(id, "the live network input has changed") }
+        if net.stream_key.is_some() || net.stream_id.is_some() || net.passphrase.is_some() {
+            fail input_error(id, "remove stream credentials from the project; the launch file approves the publisher")
+        }
+        if net.mode != .Listener || !rtmp_publish_same_place(net.url, listen, g.app) {
+            fail input_error(id, "the project's mode, numeric address and app do not match the RTMP publisher file")
+        }
+        let stall = if net.timeout_ms == 0 { 10_000u64 } else { std.num.min<u64>(std.num.max<u64>(net.timeout_ms.to_u64(), 1_000), 600_000) }
+        plans.push(RtmpPublishPlan {
+            grant: g.clone(), ticket: input_ticket(show.inputs[i]), kind: row.kind.clone(), canvas, stall_ms: stall, loss_slate: net.loss_slate,
+        })
+    }
+    plans
+}

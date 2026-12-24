@@ -28,6 +28,7 @@ pub struct MediaStatus {
     pub relay: Option<RelayStatus> = .None
     pub omt: Option<OmtReport> = .None
     pub srt: Option<SrtReport> = .None
+    pub publishers: Option<RtmpPublishReport> = .None
     pub headphones: Option<HeadphoneOutputStatus> = .None
     pub plugins: Option<PluginReport> = .None
     pub discs: Vec<DiscReport> = []
@@ -44,6 +45,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     relay_statuses(live.relay, mut inputs)
     omt_statuses(live.omt, mut inputs)
     srt_statuses(live.srt, mut inputs)
+    rtmp_publish_statuses(live.publishers, mut inputs)
     for status in move describe_browser(live.browser) { inputs.push(move status) }
     telestrator_status(live.telestrator, mut inputs)
     for item in live.images.inputs { inputs.push(item.status.clone()) }
@@ -124,6 +126,7 @@ pub enum MediaStep {
 pub service MediaDriver default MediaDriver.Generated {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool
     fn direct_status(live: MediaState) -> Vec<DirectReport>
+    fn publisher_status(live: MediaState) -> Option<RtmpPublishReport>
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation>
     fn display_change(mut live: MediaState, project: freemix.model.Project)
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64)
@@ -135,6 +138,7 @@ pub service MediaDriver default MediaDriver.Generated {
 pub layer MediaDriver.Generated: MediaDriver {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
     fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
+    fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
         .None
     }
@@ -158,10 +162,25 @@ pub layer MediaDriver.Generated: MediaDriver {
     }
 }
 
+/// Before the first tick no helper or encoder has run. A later failed grant
+/// must still release every listener, screen request and prepared reader.
+priv fn abandon_media(mut live: MediaState) needs { std.sys.Clock, freemix.capture_node.RelayLink, OmtPeers, SrtFeeds,
+    RtmpInlets, DiscFeeds, freemix.live_source.ScreenFeeds, freemix.live_source.Sources } {
+    let _ = close_rtmp_publish(mut live.publishers)
+    close_relay(mut live.relay)
+    close_omt(mut live.omt)
+    close_srt(mut live.srt)
+    close_discs(mut live.discs)
+    close_screen_live(mut live.screens)
+    close_stingers(mut live.stingers, mut live.video)
+    for feed in mut live.feeds { close_feed(mut feed) }
+}
+
 priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRuntimeOptions, delivery: Delivery = Delivery {},
-    relay: Option<RelayLaunch> = .None, delay_run: u64 = 0, guest_run: u64 = 0) -> MediaState
+    relay: Option<RelayLaunch> = .None, delay_run: u64 = 0, guest_run: u64 = 0,
+    publishers: RtmpPublishLaunch = RtmpPublishLaunch {}) -> MediaState
     needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays, freemix.capture_node.RelayLink,
-        OmtPeers, SrtFeeds, DiscFeeds, std.sys.Clock, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
+        OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, std.sys.Clock, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
         std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
     let live = new_media()
     live.video.linear.enabled = options.linear_video
@@ -180,8 +199,10 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
     let omt_ids = omt_input_ids(options.omt)
     let srt_ids = srt_input_ids(options.srt)
+    let publisher_ids = rtmp_publish_input_ids(publishers)
     grant_network(mut live.roster, mut config, prepared, omt_ids.view_of())?
     grant_network(mut live.roster, mut config, prepared, srt_ids.view_of())?
+    grant_network(mut live.roster, mut config, prepared, publisher_ids.view_of())?
     validate_grants(config, project)?
     live.guests = prepare_guests(options.guests, prepared, project, core.server.state_epoch, guest_run)?
     live.discs = prepare_discs(options.discs, prepared, project)?
@@ -198,19 +219,21 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     bind_delay_sources(mut live.delays, prepared)?
     live.delay_movie = prepare_delay_movie(live, project, config, options.delays, cwd)?
     live.renditions = prepare_renditions(live, mut prepared, project, config, options.renditions, cwd)?
-    live.srt = prepare_srt(options.srt, prepared, project, options.native, std.sys.Clock.now() / 1_000_000)?
-    live.srt_started = !live.srt.feeds.is_empty()
-    live.omt = prepare_omt(options.omt, prepared, project, options.native)?
-    live.omt_status = describe_omt(live.omt)
-    live.relay = prepare_relay(relay, project, config, mut live.frames, core.server)?
-    prepare_inputs(mut live, mut prepared, project, config) catch {
-        error => {
-            close_relay(mut live.relay)
-            fail error
-        }
+    // Dedicated providers see the original grants. The catalogue sees the
+    // combined list and reserves each dedicated ticket even after revocation.
+    let ready = try {
+        live.srt = prepare_srt(options.srt, prepared, project, options.native, std.sys.Clock.now() / 1_000_000)?
+        live.srt_started = !live.srt.feeds.is_empty()
+        live.omt = prepare_omt(options.omt, prepared, project, options.native)?
+        live.omt_status = describe_omt(live.omt)
+        live.relay = prepare_relay(relay, project, config, mut live.frames, core.server)?
+        live.publishers = prepare_rtmp_publish(publishers, prepared, project, options.native)?
+        live.publishers_started = !live.publishers.feeds.is_empty()
+        prepare_inputs(mut live, mut prepared, project, config)?
     }
+    if ready is .Err(error) { abandon_media(mut live); fail error }
     if !core.bind_native_inputs(config.capture_inputs.view_of(), config.network_inputs.view_of()) {
-        close_relay(mut live.relay)
+        abandon_media(mut live)
         fail MediaError { message: "capture and network grants must match the loaded sources" }
     }
     core.engine.runtime_update { mut show =>
@@ -421,7 +444,7 @@ priv fn receive(
 /// pre-fader blocks and the media feedback; pictures are in `live.frames`.
 priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
     -> (u64, Vec<freemix.live_audio.SourceBlock>, Vec<MediaStep>) needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
-        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
+        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
     // Replay borrows pre-fader strips before render_audio. Give it the
     // current roster, including generation changes that preserve ID/order.
     if live.audio is .Some(previous) && (live.rebuild_audio || !previous.matches_inputs(show)) {
@@ -479,7 +502,7 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
 
 priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
     now_ms: u64, samples: u64, mut blocks: Vec<freemix.live_audio.SourceBlock>, mut delivered: Vec<MediaStep>)
-    needs { freemix.live_source.Sources, freemix.process.Processes, OmtPeers, SrtFeeds, DiscFeeds, TelestratorDesk, std.sys.Fs, freemix.live_source.ScreenFeeds } {
+    needs { freemix.live_source.Sources, freemix.process.Processes, OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, TelestratorDesk, std.sys.Fs, freemix.live_source.ScreenFeeds } {
     if live.telestrator.owner.is_some() {
         telestrator_tick(mut live.telestrator, show, project.settings.video, now_ms, mut live.frames)
     }
@@ -497,6 +520,7 @@ priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, proje
     relay_frame(mut live.relay, show, project.settings.video, samples, mut live.frames, mut blocks)
     omt_receive_tick(mut live.omt, show, samples, mut live.frames, mut blocks)
     srt_receive_tick(mut live.srt, show, samples, now_ms, mut live.frames, mut blocks)
+    if live.publishers_started { rtmp_publish_tick(mut live.publishers, show, samples, mut live.frames, mut blocks) }
     for feed in mut live.feeds {
         if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
             source_state(mut feed.status, .Failed { error })
@@ -510,7 +534,7 @@ priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, proje
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
     -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
-        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
+        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
     let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
     capture_destination_tracks(mut live, show, project, blocks.view_of(), samples)
     plugin_tick(mut live.plugins, show, mut blocks, samples, now_ms)
@@ -523,7 +547,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     InputQueue, TimedImageQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
     freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures, freemix.playback.LiveClips,
     freemix.capture_node.RelayLink, freemix.capture_node.RelayGate,
-    OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, TelestratorDesk, freemix.discovery.Responder, DirectControl, freemix.live_source.ScreenFeeds,
+    OmtPeers, SrtFeeds, RtmpInlets, RtmpTape, DiscFeeds, GuestStudio, TelestratorDesk, freemix.discovery.Responder, DirectControl, freemix.live_source.ScreenFeeds,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool {
@@ -533,6 +557,10 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     fn direct_status(live: MediaState) -> Vec<DirectReport> {
         if live.direct.sources.is_empty() { return [] }
         describe_direct_watch(live.direct, direct_now())
+    }
+
+    fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> {
+        describe_rtmp_publish(live.publishers)
     }
 
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
@@ -629,6 +657,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             live.omt_status = .None
             close_srt(mut live.srt)
             live.srt_started = false
+            if !close_rtmp_publish(mut live.publishers) { ok = false }
+            live.publishers_started = false
             if !close_browser(mut live.browser) { ok = false }
             if !close_plugins(mut live.plugins) { ok = false }
             close_screen_live(mut live.screens)
@@ -651,7 +681,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         plugin_poll(mut live.plugins, std.sys.Clock.now() / 1_000_000)
         if !live.screens.tracks.is_empty() { freemix.live_source.ScreenFeeds.poll() }
         if live.browser.host.is_some() { browser_poll(mut live.browser, std.sys.Clock.now() / 1_000_000) }
-        if live.omt_status.is_some() || live.srt_started { poll_network(mut live, std.sys.Clock.now() / 1_000_000) }
+        if live.omt_status.is_some() || live.srt_started || live.publishers_started { poll_network(mut live, std.sys.Clock.now() / 1_000_000) }
         if live.relay.is_some() && live.roster.canvas is .Some(canvas) {
             relay_poll(mut live.relay, canvas.rate, std.sys.Clock.now())
         }

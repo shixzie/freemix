@@ -1,0 +1,166 @@
+namespace freemixd_main
+
+// Exercise the same plans and service composition as the daemon. All
+// publishers, network traffic and children here are in memory. No output
+// files, encoders or recording workers are opened.
+test "publisher routing: approved keys and sockets are exclusive across the listener manifests" {
+    let args = iso_args(["--rtmp-publishers=/private/publish.json", "--rtmp-record=3=/takes/front.mp4"])
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    let options = opt_serve(args)?
+    assert !describe_runtime_options(options).contains("private") && !describe_runtime_options(options).contains("front")
+    let clash = args.clone()
+    clash.push("--capture-relay=/private/publish.json")
+    assert opt_error(clash).contains("separate")
+
+    let launch = rtmp_live_plan(rtmp_live_text("", 3))?
+    let ports = listener_ports(options, Delivery {})
+    let count = ports.len()
+    let stolen = relay_test_file("suite", RTMP_LIVE_KEY, "")
+    let relay = plan_relay(std.bytes.of_str(stolen).view_of(), relay_test_keys(), [])?
+    assert (try approve_publishers(launch, .Some(relay), options.publishers, mut ports)) is .Err(e)
+        && e.message.contains("separate secrets") && !e.message.contains(RTMP_LIVE_KEY)
+    let wrong = rtmp_live_plan(rtmp_live_text("", 4))?
+    assert (try approve_publishers(wrong, .None, options.publishers, mut ports)).is_err()
+    assert ports.len() == count
+    approve_publishers(launch, .Some(relay_test_launch()?), options.publishers, mut ports)?
+    assert ports.len() == count + 1 && ports.contains(1_935)
+    assert (try approve_publishers(launch, .None, options.publishers, mut ports)) is .Err(e) && e.message.contains("listener")
+    assert ports.len() == count + 1
+}
+
+test "publisher routing: ISO requires its own source and sound grant without granting any project URL" {
+    let args = iso_args(["--native-media", "--rtmp-publishers=/private/publish.json", "--record-iso=3=/takes/camera.mp4"])
+    let options = opt_serve(args)?
+    let launch = rtmp_live_plan(rtmp_live_text("", 3))?
+    check_iso_providers(options, launch)?
+    assert options.native is .Some(c) && c.network_inputs.is_empty()
+    assert (try check_iso_providers(options, RtmpPublishLaunch {})).is_err()
+    for word in ["--allow-network-input=3", "--srt-input=3=caller:10.0.0.4:9000",
+        "--omt-input=3=192.0.2.3:6400", "--record-iso-audio=3=4:1,2"] {
+        let conflict = args.clone()
+        conflict.push(word.clone())
+        let o = opt_serve(conflict)?
+        assert (try check_iso_providers(o, launch)).is_err()
+    }
+    args.push("--record-iso-audio=3=4:1,2")
+    args.push("--allow-capture=4")
+    check_iso_providers(opt_serve(args)?, launch)?
+    for provider in ["--omt-input=3=192.0.2.3:6400", "--srt-input=3=caller:10.0.0.4:9000"] {
+        let o = opt_serve(iso_args(["--native-media", "--record-iso=3=/takes/iso.mp4", provider.clone()]))?
+        assert o.native is .Some(c) && c.network_inputs.is_empty()
+    }
+}
+
+test "publisher routing: every primary and backup take stays clear of direct, ISO and delay outputs" {
+    let p = iso_project()?
+    let c = iso_config(p)
+    let launch = rtmp_live_plan(rtmp_live_text("", 4))?
+    let pull = direct_launch(p)
+    pull.fallback = .Some("/spare")
+    let live = new_media()
+    live.iso.plans = plan_iso(p, c, iso_two(p), [], IsoReserved {})?
+    live.delay_movie = live_clip_spec(p, c, LiveDelayLaunch { clips: .Some("/takes/save.mp4") })?
+    let reserved = reserved_outputs(live, IsoReserved { closed: ["/web"] })
+    let push = DirectLaunch { grants: [DirectGrant { input: 4, path: "/rec/incoming.mp4" }] }
+    let (desk, job) = plan_copies(p, c, launch, pull, push, reserved.clone())?
+    assert desk.rows.len() == 1 && rtmp_record_inputs(job) == [4u64]
+    for path in ["/rec/cam.mp4", "/spare/CAM-003.mp4", "/iso/close-part001.mp4", "/takes/save-002.mp4",
+        "/web/shows/clip.mp4", "/Show.FREEMIX/incoming.mp4"] {
+        push.grants[0].path = path.clone()
+        assert (try plan_copies(p, c, launch, pull, push, reserved.clone())) is .Err(e) && !e.message.contains(path)
+    }
+    push.grants[0].path = "/new/cam.mp4"
+    for dir in ["/rec", "/spare", "/web/another"] {
+        push.fallback = .Some(dir.clone())
+        assert (try plan_copies(p, c, launch, pull, push, reserved.clone())).is_err()
+    }
+    direct_capacity(live, freemix.live_sink.SINK_MAX - 3)?
+    assert (try direct_capacity(live, freemix.live_sink.SINK_MAX - 2)).is_err()
+}
+
+test "publisher routing: a different live or saved source loses its ticket permanently" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let id = p.inputs[2].id.value
+    let launch = rtmp_live_plan(rtmp_live_text("", id))?
+    let config = srt_native(p)
+    provide { RtmpLoopback, SrtPipes, std.sys.Env.Empty, RtmpTape.Live([id]), std.sys.Clock.Fixed, SrtFeeds.Off, OmtPeers.Off } {
+        provide { RtmpInlets.Live } {
+            let live = test_roster(p)?
+            live.publishers = prepare_rtmp_publish(launch, show, p, .Some(config.clone()))?
+            assert RtmpPlug.listening()
+            assert (try prepare_rtmp_publish(launch, show, p, .Some(config.clone()))).is_err()
+            assert RtmpPlug.listening()
+            let missing = show.clone()
+            missing.inputs[2].saved_kind = .None
+            assert !rtmp_still_ours(live.publishers.feeds[0].plan, missing)
+            assert (try plan_rtmp_publish_inputs(launch, .Some(config.clone()), missing, p)).is_err()
+            let changed = show.clone()
+            changed.inputs[2].source = .Network { url: "rtmp://127.0.0.1:1935/other" }
+            assert (try plan_rtmp_publish_inputs(launch, .Some(config.clone()), changed, p)).is_err()
+            grant_network(mut live.roster, mut config, show, [id])?
+            validate_grants(config, p)?
+            put_picture(mut live.frames, id, iso_picture(16, 47))
+            retire_network(mut live, changed)
+            assert !RtmpPlug.listening() && live.frames.is_empty() && live.publishers.feeds.is_empty()
+            assert RtmpTape.next() == .Some((id, .End { revoked: true }))
+            assert dedicated_network(live.roster, input_ticket(show.inputs[2]))?
+            changed.inputs[2].generation += 1
+            assert (try dedicated_network(live.roster, input_ticket(changed.inputs[2]))).is_err()
+            retire_network(mut live, show)
+            assert !RtmpPlug.listening() && RtmpTape.next().is_none()
+            assert close_rtmp_publish(mut live.publishers)
+        }
+    }
+}
+
+test "publisher routing: close seals one finite ordered backlog even through late events" {
+    provide { RtmpTape.Live([3u64, 4]) } {
+        RtmpTape.begin(3)
+        for n in 0..260 { RtmpTape.push(3, rtmp_live_picture(n.to_u32(), n == 0)) }
+        RtmpTape.begin(4)
+        RtmpTape.close()
+        RtmpTape.begin(3)
+        RtmpTape.end(3, true)
+        RtmpTape.push(4, rtmp_live_picture(800, true))
+        RtmpTape.close()
+        assert RtmpTape.closed() && RtmpTape.next() == .Some((3, .Begin))
+        for n in 0..260 {
+            assert RtmpTape.next() == .Some((3, .Packet { event: rtmp_live_picture(n.to_u32(), n == 0) }))
+        }
+        assert RtmpTape.next() == .Some((4, .Begin))
+        for id in [3u64, 4] { assert RtmpTape.next() == .Some((id, .End { revoked: false })) }
+        assert RtmpTape.next().is_none()
+    }
+}
+
+test "publisher routing: stalled decoders never block a live turn and a failed shutdown is reported" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let id = p.inputs[2].id.value
+    let launch = rtmp_live_plan(rtmp_live_text("", id))?
+    provide { RtmpLoopback, SrtPipes, std.sys.Env.Empty, RtmpTape.Off, std.sys.Clock.Test } {
+        provide { RtmpInlets.Live } {
+            let desk = prepare_rtmp_publish(launch, show, p, .Some(srt_native(p)))?
+            let url = "rtmp://127.0.0.1:1935/live/${RTMP_LIVE_KEY}"
+            let random: Vec<u8> = Vec.filled(1_528, 0x5A)
+            let c = freemix.network.RtmpPublisher.new(freemix.network.RtmpPublishConfig.from_url(url)?, random)?
+            RtmpPlug.call()
+            rtmp_live_talk(mut c, 1)?
+            c.send_video(0, rtmp_live_head()?)?
+            c.send_audio(0, .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? })?
+            c.send_video(0, rtmp_live_nal(true))?
+            rtmp_live_talk(mut c, 2)?
+            assert SrtStage.count() == 1
+            let before = std.sys.Clock.now()
+            RtmpInlets.revoke(id)
+            assert std.sys.Clock.now() == before && !SrtStage.child(1).gone && !RtmpPlug.listening()
+            assert !close_rtmp_publish(mut desk)
+            assert std.sys.Clock.now() - before <= 500_000_000
+            SrtStage.end(1, "")
+            assert close_rtmp_publish(mut desk) && SrtStage.child(1).gone
+            assert close_rtmp_publish(mut desk)
+        }
+    }
+}

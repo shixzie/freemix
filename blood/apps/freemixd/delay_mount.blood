@@ -30,6 +30,7 @@ priv fn delay_losses(live: MediaState) -> Vec<freemix.types.InputId> {
     let lost = live_delay_losses(live.feeds)
     for f in live.omt.feeds { if f.state == "recovering" { lost.push(f.id) } }
     for f in live.srt.feeds { if f.health.state != "connected" { lost.push(f.id) } }
+    for f in live.publishers.feeds { if f.health.state != "live" { lost.push(f.plan.ticket.input) } }
     for f in live.browser.feeds { if f.cleared { lost.push(f.id) } }
     for f in live.screens.tracks {
         if f.status.fault.is_some() || f.status.state == "buffering" { lost.push(f.ticket.input) }
