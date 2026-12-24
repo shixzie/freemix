@@ -1,0 +1,225 @@
+namespace freemix.guest
+
+// Permission that ends and comes back before anybody asks. Test clock, random
+// bytes and the real lobby and links, in memory. `lt_*` and `ml_*` come from
+// `lobby_tests` and `media_link_tests`.
+
+priv fn mc_allow(lobby: u64, guest: GuestId, audio: bool, video: bool) -> bool needs { GuestLobby } {
+    lt_do(lobby, .Allow { guest, allows: LobbyAllows { audio, video } }).is_none()
+}
+
+priv fn mc_return(lobby: u64, guest: GuestId, video: ReturnVideoSelection, audio: ReturnAudioSource) -> bool needs { GuestLobby } {
+    lt_do(lobby, .Return { guest, video, audio }).is_none()
+}
+
+/// Sends 120 ms of sound and a picture.
+priv fn mc_send(key: str, sound: MediaStamp, picture: MediaStamp) -> (LobbyMedia, LobbyMedia) needs { MediaLinks } fails { LobbyRefusal } {
+    let a = MediaLinks.receive_sound(key, sound, Vec.filled(MEDIA_VOICE_START, 0.5f32))?.media
+    let b = MediaLinks.receive_picture(key, picture, ml_jpeg(64, 36))?.media
+    (a, b)
+}
+
+/// Whether sound waits for the host, and a picture, which it takes.
+priv fn mc_kept(guest: GuestId, g: u64) -> (bool, bool) needs { MediaLinks } fails { LobbyRefusal } {
+    let waits = false
+    for row in MediaLinks.status(lobby_operator_grants())? {
+        if row.guest == guest && row.generation == g { waits = row.voice_ms > 0 }
+    }
+    (waits, MediaLinks.take_photo(guest, g).is_some())
+}
+
+test "guest consent: off and on again drops what waited, whoever switched" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        let term = 1u64
+        for round in 0..3 {
+            let seq = round * 2 + 1
+            let _ = mc_send(key, MediaStamp { seq, term }, MediaStamp { seq, term })?
+            // Nothing asks between the two.
+            if round == 0 {
+                assert mc_allow(lobby, link.guest, false, false) && mc_allow(lobby, link.guest, true, true)
+            } else if round == 1 {
+                GuestLobby.report(link, lt_report(false, false))?
+                GuestLobby.report(link, lt_report(true, true))?
+            } else {
+                // One switch each, and both are needed.
+                assert mc_allow(lobby, link.guest, false, true) && mc_allow(lobby, link.guest, true, true)
+                GuestLobby.report(link, lt_report(true, false))?
+                GuestLobby.report(link, lt_report(true, true))?
+            }
+            term += 1
+            let now = MediaLinks.lines()[0]
+            assert now.audio_in && now.video_in && now.audio_term == term && now.video_term == term && now.generation == g
+            assert mc_kept(link.guest, g)? == (false, false)
+            // What is captured from now on is used.
+            lt_wait(1000)
+            let _ = mc_send(key, MediaStamp { seq: seq + 1, term }, MediaStamp { seq: seq + 1, term })?
+            assert mc_kept(link.guest, g)? == (true, true)
+            lt_wait(1000)
+        }
+        // The same permission again takes nothing away, nor does more of it.
+        assert mc_allow(lobby, link.guest, true, true)
+        GuestLobby.report(link, lt_report(true, true))?
+        assert MediaLinks.lines()[0].audio_term == term
+    } } }
+}
+
+test "guest consent: one direction and one guest never cost another" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (ana, _, ana_key) = ml_open(lobby, "Ana")?
+        let (bo, _, bo_key) = ml_open(lobby, "Bo")?
+        let g = MediaLinks.lines()[0].generation
+        let h = MediaLinks.lines()[1].generation
+        let first = MediaStamp { seq: 1, term: 1 }
+        let _ = mc_send(ana_key, first, first)?
+        let _ = mc_send(bo_key, first, first)?
+        assert MediaLinks.give_sound(ana.guest, g, 1, [0.5f32, 0.5].to_vec()) && MediaLinks.give_screen(ana.guest, g, 1, .Program, [7u8].to_vec())
+        // Only Ana's microphone.
+        assert mc_allow(lobby, ana.guest, false, true) && mc_allow(lobby, ana.guest, true, true)
+        assert mc_kept(ana.guest, g)? == (false, true) && mc_kept(bo.guest, h)? == (true, true)
+        let back = MediaLinks.sound(ana_key, 2, [])?
+        assert back.samples == [0.5f32, 0.5].to_vec() && back.media.audio_term == 2 && back.media.video_term == 1
+        assert MediaLinks.picture(ana_key, 2, [])?.jpeg == [7u8].to_vec()
+        assert MediaLinks.status(lobby_operator_grants())?[0].refused == 0
+    } } }
+}
+
+test "guest consent: what arrives late is refused by its term, and only the present one is kept" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        assert mc_allow(lobby, link.guest, false, false) && mc_allow(lobby, link.guest, true, true)
+        // Sent before that, or before the page was told any term, or made up.
+        let seq = 0u64
+        for term in [1u64, 0, 3, MAX_MEDIA_TERM] {
+            seq += 1
+            let stamp = MediaStamp { seq, term }
+            let (sound, picture) = mc_send(key, stamp, stamp)?
+            // The answer tells the page which term it is.
+            assert sound.audio_in && sound.audio_term == 2 && picture.video_in && picture.video_term == 2
+            assert mc_kept(link.guest, g)? == (false, false)
+            lt_wait(1000)
+        }
+        let row = MediaLinks.status(lobby_operator_grants())?[0]
+        assert row.refused == 4 * (MEDIA_VOICE_START + 1) && row.samples == 0 && row.pictures == 0 && row.gaps == 0 && row.dropped == 0
+        let good = MediaStamp { seq: 5, term: 2 }
+        let _ = mc_send(key, good, good)?
+        assert mc_kept(link.guest, g)? == (true, true)
+    } } }
+}
+
+test "guest consent: a page that shares again at once withdraws what it sent" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        let first = MediaStamp { seq: 1, term: 1 }
+        let _ = mc_send(key, first, first)?
+        // The lobby's reports never said off. The sound goes, the picture stays.
+        let told = MediaLinks.receive_sound(key, MediaStamp { seq: 2, term: 1, cut: true }, Vec.filled(960, 0.5f32))?
+        assert told.media.audio_in && told.media.audio_term == 2 && told.media.video_term == 1
+        assert mc_kept(link.guest, g)? == (false, true)
+        // An old one again changes nothing.
+        assert (try MediaLinks.receive_sound(key, MediaStamp { seq: 2, term: 1, cut: true }, [])) is .Err(.Malformed)
+        assert MediaLinks.lines()[0].audio_term == 2
+        let seen = MediaLinks.receive_picture(key, MediaStamp { seq: 2, term: 1, cut: true }, [])?
+        assert seen.media.audio_term == 2 && seen.media.video_term == 2
+        // It is no permission.
+        assert mc_allow(lobby, link.guest, false, false)
+        let shut = MediaLinks.receive_sound(key, MediaStamp { seq: 3, term: 3, cut: true }, Vec.filled(960, 0.5f32))?
+        assert !shut.media.audio_in && MediaLinks.status(lobby_operator_grants())?[0].samples == MEDIA_VOICE_START
+        assert (try GuestLobby.withdraw(link.guest, g + 1, true, true)) is .Err(.StaleMedia)
+    } } }
+}
+
+test "guest consent: the studio's sound and picture from before a change never reach the guest" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        let who = link.guest
+        assert MediaLinks.give_sound(who, g, 1, [0.5f32, 0.5].to_vec()) && MediaLinks.give_screen(who, g, 1, .Program, [7u8].to_vec())
+        // Another source for a moment, and back.
+        assert mc_return(lobby, who, .None, .Headphones) && mc_return(lobby, who, .Program, .Master)
+        let sound = MediaLinks.sound(key, 1, [])?
+        assert sound.samples.is_empty() && sound.media.return_audio_term == 3 && sound.first_frame == 1
+        let picture = MediaLinks.picture(key, 1, [])?
+        assert picture.jpeg.is_empty() && picture.media.return_video_term == 3 && picture.media.video_term == 1
+        // Mixed or drawn before it, and finished only now.
+        for term in [0u64, 1, 2, 4] {
+            assert !MediaLinks.give_sound(who, g, term, [0.5f32, 0.5].to_vec()) && !MediaLinks.give_screen(who, g, term, .Program, [7u8].to_vec())
+        }
+        assert MediaLinks.give_sound(who, g, 3, [0.25f32, 0.25].to_vec()) && MediaLinks.give_screen(who, g, 3, .Program, [8u8].to_vec())
+        assert MediaLinks.sound(key, 2, [])?.samples == [0.25f32, 0.25].to_vec() && MediaLinks.picture(key, 2, [])?.jpeg == [8u8].to_vec()
+        // The same choice again is no change.
+        assert mc_return(lobby, who, .Program, .Master) && MediaLinks.lines()[0].return_video_term == 3
+    } } }
+}
+
+test "guest consent: the host is told once to drop its own queues, and the mix has its term" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, _) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        let returns = GuestReturns.new()
+        assert guest_return_term(returns, link.guest, g).is_none()
+        assert adopt_guest_return(mut returns, link.guest, g) && guest_return_term(returns, link.guest, g) == .Some(1)
+        assert MediaLinks.renewed(link.guest, g) == MediaRenewed { voice: false, back: false }
+        assert mc_allow(lobby, link.guest, false, true) && mc_allow(lobby, link.guest, true, true)
+        let _ = MediaLinks.lines()
+        assert MediaLinks.renewed(link.guest, g) == MediaRenewed { voice: true, back: false }
+        assert MediaLinks.renewed(link.guest, g) == MediaRenewed { voice: false, back: false }
+        assert mc_return(lobby, link.guest, .Program, .Headphones)
+        let _ = MediaLinks.lines()
+        assert MediaLinks.renewed(link.guest, g) == MediaRenewed { voice: false, back: true }
+        // The mix keeps its term until it is planned again.
+        assert guest_return_term(returns, link.guest, g) == .Some(1)
+        refresh_guest_returns(mut returns)
+        assert guest_return_term(returns, link.guest, g) == .Some(2)
+        // Nothing is known of another connection.
+        assert MediaLinks.renewed(link.guest, g + 1) == MediaRenewed { voice: true, back: true }
+        close_guest_return(mut returns, link.guest, g)
+        assert guest_return_term(returns, link.guest, g).is_none()
+    } } }
+}
+
+test "guest consent: out of terms the connection ends, and a new one starts clean" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, seat, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        for _ in 1..MAX_MEDIA_TERM { GuestLobby.withdraw(link.guest, g, true, false)? }
+        let last = MediaStamp { seq: 1, term: MAX_MEDIA_TERM }
+        let _ = mc_send(key, last, MediaStamp { seq: 1, term: 1 })?
+        assert MediaLinks.lines()[0].audio_term == MAX_MEDIA_TERM
+        // One more would need a number that was used before.
+        assert mc_allow(lobby, link.guest, false, true) && mc_allow(lobby, link.guest, true, true)
+        assert mc_kept(link.guest, g)? == (false, false) && MediaLinks.lines().is_empty()
+        assert (try MediaLinks.receive_sound(key, MediaStamp { seq: 2, term: 1 }, [])) is .Err(.StaleMedia)
+        let next = MediaLinks.open(seat, GuestLobby.ticket(link)?.token)?
+        assert next.media.generation > g && next.media.audio_term == 1 && next.media.audio_in
+        let first = MediaStamp { seq: 1, term: 1 }
+        let _ = mc_send(next.token, first, first)?
+        assert mc_kept(link.guest, g)? == (false, false) && mc_kept(link.guest, next.media.generation)? == (true, true)
+    } } }
+}
+
+test "guest consent: an answer of the lobby that was overtaken changes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _) = lt_live(lobby, "Ana")?
+        let old = GuestLobby.redeem(GuestLobby.ticket(link)?.token)?
+        assert mc_allow(lobby, link.guest, false, true)
+        let new = GuestLobby.media(link.guest, old.generation)?
+        assert old.audio_in && !new.audio_in && new.audio_term == old.audio_term + 1
+        let core = media_core()
+        media_add(mut core, old, "x", 0)?
+        media_apply(mut core.rows[0], new)
+        media_apply(mut core.rows[0], old)
+        assert core.rows[0].media == new
+    } } }
+}

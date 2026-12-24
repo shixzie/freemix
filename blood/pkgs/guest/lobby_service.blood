@@ -30,6 +30,9 @@ pub service GuestLobby default GuestLobby.Off {
 
     fn redeem(token: str) -> LobbyMedia fails { LobbyRefusal }
     fn media(guest: GuestId, generation: u64) -> LobbyMedia fails { LobbyRefusal }
+    /// The guest's page says that what it sent so far is withdrawn. Starts a
+    /// new term, and allows or forbids nothing.
+    fn withdraw(guest: GuestId, generation: u64, audio: bool, video: bool) fails { LobbyRefusal }
     fn answer(guest: GuestId, generation: u64, kind: LobbySignalKind, body: str) fails { LobbyRefusal }
     /// Takes the guest's waiting messages out of the queue.
     fn take_signals(guest: GuestId, generation: u64) -> Vec<LobbySignal> fails { LobbyRefusal }
@@ -61,6 +64,7 @@ pub layer GuestLobby.Off: GuestLobby {
     fn leave(_link: LobbyLink) fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn redeem(_token: str) -> LobbyMedia fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn media(_guest: GuestId, _generation: u64) -> LobbyMedia fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
+    fn withdraw(_guest: GuestId, _generation: u64, _audio: bool, _video: bool) fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn answer(_guest: GuestId, _generation: u64, _kind: LobbySignalKind, _body: str) fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn take_signals(_guest: GuestId, _generation: u64) -> Vec<LobbySignal> fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn mix() -> MixMinusMatrix { MixMinusMatrix { routes: [] } }
@@ -246,6 +250,15 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
         state.with_try { mut s =>
             let _ = lobby_sweep(mut s, now)
             lobby_media_of(s, lobby_path(s, guest, generation)?)?
+        }
+    }
+
+    fn withdraw(guest: GuestId, generation: u64, audio: bool, video: bool) fails { LobbyRefusal } {
+        let now = lobby_now()
+        state.with_try { mut s =>
+            let _ = lobby_sweep(mut s, now)
+            let i = lobby_path(s, guest, generation)?
+            lobby_withdraw(mut s, i, audio, video)
         }
     }
 

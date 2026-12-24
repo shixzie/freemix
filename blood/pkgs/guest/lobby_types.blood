@@ -32,6 +32,9 @@ pub const MAX_LOBBY_SIGNAL_BYTES: u64 = 16_384
 pub const MAX_LOBBY_SIGNAL_QUEUE_BYTES: u64 = 65_536
 /// Chat rows in one answer, few enough for a full status to fit one line.
 pub const MAX_LOBBY_CHAT_PAGE: u64 = 8
+/// The last value of the terms in `LobbyMedia`, which take two bytes in a
+/// media request. The media path ends rather than count any further.
+pub const MAX_MEDIA_TERM: u64 = 65_535
 priv const MAX_LOBBY_ENDED: u64 = 16
 
 /// The producer in chat. Guests are numbered from 2 and never reused.
@@ -126,6 +129,14 @@ pub struct LobbyMedia {
     pub return_video: ReturnVideoSelection
     pub return_audio: ReturnAudioSource
     pub talkback: TalkbackState
+    /// One term for each of the four above. It starts at 1 with every
+    /// generation and moves each time that one is taken away or replaced, so
+    /// off and on again is not the same as on. Sound or a picture made in an
+    /// earlier term is never used.
+    pub audio_term: u64
+    pub video_term: u64
+    pub return_audio_term: u64
+    pub return_video_term: u64
 }
 
 /// What a guest's browser says about itself. Nothing is decided on the

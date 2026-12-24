@@ -164,6 +164,36 @@ test "record tracks: a tick out of order or of another length leaves no block" {
     assert (try t.finish(a, a.program())) is .Err(.Clock)
 }
 
+test "guest tracks: permission changes clear dry aliases and pending captures without disturbing other strips" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 5
+    show.inputs[1].strip.delay_samples = 5
+    show.inputs[2].strip.delay_samples = 5
+    show.inputs[2].saved_kind = .Some(.Alias { target: iid(1), crop: .None, effects: [], opacity: 255, mask: .None })
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let t = RecordTracks.start([
+        rt_plan("Voices", [rt_strip(1, .Left), rt_strip(2, .Left), rt_strip(3, .Left)]),
+    ], rt_grants(show, [1, 2, 3]), a, show)?
+    let before = [constant(1, 0.5), constant(2, 0.25)]
+    for _ in 0..3 { rt_tick(mut t, mut a, show, before)? }
+    assert rt_column(t, 2) == [0.5f32; 4].to_vec() && rt_column(t, 4) == rt_column(t, 2)
+    assert !t.flush_source(iid(4)) && !t.block().is_empty()
+    show.inputs[2].lifecycle.paused = true
+    t.capture(a, show, before)?
+    let _ = a.render(show, before)?
+    assert t.flush_source(iid(1)) && t.block().is_empty()
+    t.finish(a, a.program())?
+    assert rt_column(t, 2) == zeros(4) && rt_column(t, 4) == zeros(4) && rt_column(t, 3) == [0.25f32; 4].to_vec()
+    show.inputs[2].lifecycle.paused = false
+    for _ in 0..2 {
+        rt_tick(mut t, mut a, show, [constant(2, 0.25)])?
+        assert rt_column(t, 2) == zeros(4) && rt_column(t, 4) == zeros(4) && rt_column(t, 3) == [0.25f32; 4].to_vec()
+    }
+    for _ in 0..3 { rt_tick(mut t, mut a, show, [constant(1, 0.125)])? }
+    assert rt_column(t, 2) == [0.125f32; 4].to_vec() && rt_column(t, 4) == rt_column(t, 2)
+    assert t.flush_source(iid(1)) && t.block().is_empty()
+}
+
 test "record tracks: plans that repeat, exceed or miss their sources are refused" {
     let show = left_show()
     let a = LiveAudio.new(freemix.model.Project {}, show)?

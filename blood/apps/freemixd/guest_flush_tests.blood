@@ -1,0 +1,183 @@
+namespace freemixd_main
+
+// Old microphone sound in the strips of the real mixer, with constant sound in
+// memory. `gs_*`, `gc_*`, `gm_*` and `tb_*` come from the tests beside this
+// file. A strip's delay here is five ticks long.
+
+priv const GF_DELAY: u32 = 4_800
+
+priv fn gf_peak(s: GuestStage) -> f32 {
+    if s.live.audio is .Some(mixer) { freemix.live_audio.stereo_peaks(mixer.program()).left } else { -1.0 }
+}
+
+/// Inputs 1 and 2 are delayed; so is input 3, an alias of input 1.
+priv fn gf_stage() -> GuestStage fails { MediaError, freemix.live_audio.RenderError } {
+    let s = gs_stage()?
+    s.show.inputs[0].strip.delay_samples = GF_DELAY
+    s.show.inputs[0].strip.dsp.delay_us = 20_000
+    s.show.inputs[1].strip.delay_samples = GF_DELAY
+    let target = s.show.inputs[0].id
+    s.show.inputs[2].saved_kind = .Some(.Alias { target, crop: .None, effects: [], opacity: 255, mask: .None })
+    s.show.inputs[2].strip.delay_samples = GF_DELAY
+    s
+}
+
+priv fn gf_unbind(mut s: GuestStage, who: StageGuest) -> Option<freemix.protocol.TalkbackAnswer> needs { GuestStudio } {
+    gs_ask(mut s, .Bind { run: 7, authority: 3, guest: who.guest, input: .None })
+}
+
+/// What the mixer would play next without any new sound.
+priv fn gf_tail(s: GuestStage) -> f32 fails { freemix.live_audio.RenderError } {
+    let .Some(mixer) = s.live.audio else { return -1.0 }
+    let copy = mixer.rebuild(s.project, s.show)?
+    let _ = copy.render(s.show, [])?
+    freemix.live_audio.stereo_peaks(copy.master()).left
+}
+
+test "guest flush: an off and on between two ticks empties the strip and its alias, also through a rebuild" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gf_stage()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let people: Vec<StageGuest> = [gs_join(lobby, "Ana")?]
+            let who = freemix.guest.GuestId { value: people[0].guest.guest }
+            gs_tick(mut s)?
+            let input = gs_input(s, 0)
+            assert gs_bind(mut s, people[0], input) is .Some(.Status(_))
+            let _ = gs_talk(mut s, people, [0.25], 30)?
+            assert tb_near(gf_peak(s), 0.5) && gf_tail(s)? > 0.4
+
+            // The rebuilt mixer gets the delay lines of the one before.
+            gc_blink(lobby, who)?
+            s.show.inputs[3].generation += 1
+            let blocks = gs_hear(mut s)
+            assert gs_mix(mut s, blocks)? == 2
+            gs_send(mut s)
+            assert gf_peak(s) == 0.0 && gf_tail(s)? == 0.0
+            for _ in 0..30 {
+                let _ = gs_talk(mut s, people, [0.0625], 1)?
+                assert gf_peak(s) < 0.1251
+            }
+            assert tb_near(gf_peak(s), 0.125)
+
+            // A tick without a mix does not lose the mark.
+            gc_blink(lobby, who)?
+            let _ = gs_hear(mut s)
+            gs_send(mut s)
+            assert gf_tail(s)? > 0.1
+            gs_tick(mut s)?
+            assert gf_peak(s) == 0.0 && gf_tail(s)? == 0.0
+        } } }
+    } }
+}
+
+test "guest flush: a held strip, a mute, a removed guest and the end of the lobby leave nothing behind" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            for round in 0..4 {
+                let s = gf_stage()?
+                let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+                let ana = gs_join(lobby, "Ana")?
+                let who = freemix.guest.GuestId { value: ana.guest.guest }
+                gs_tick(mut s)?
+                let input = gs_input(s, 0)
+                assert gs_bind(mut s, ana, input) is .Some(.Status(_))
+                let _ = gs_talk(mut s, [ana], [0.25], 30)?
+                assert tb_near(gf_peak(s), 0.5)
+                match round {
+                    0 => {
+                        // Off and on while both strips stand still.
+                        s.show.inputs[0].lifecycle.paused = true
+                        s.show.inputs[2].lifecycle.paused = true
+                        gs_tick(mut s)?
+                        gc_blink(lobby, who)?
+                        gs_tick(mut s)?
+                        s.show.inputs[0].lifecycle.paused = false
+                        s.show.inputs[2].lifecycle.paused = false
+                    },
+                    1 => gc_allow(lobby, who, false, false)?,
+                    2 => freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Remove { guest: who })?,
+                    _ => GuestStudio.close(mut s.live),
+                }
+                for _ in 0..8 {
+                    gs_tick(mut s)?
+                    assert gf_peak(s) == 0.0
+                }
+                GuestStudio.close(mut s.live)
+            }
+        } } }
+    } }
+}
+
+test "guest flush: an input given to another guest forgets the first, and other guests play on" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gf_stage()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let guests: Vec<StageGuest> = []
+            for name in ["Ana", "Bo", "Cy"] { guests.push(gs_join(lobby, name)?) }
+            gs_tick(mut s)?
+            let first = gs_input(s, 0)
+            let second = gs_input(s, 1)
+            assert gs_bind(mut s, guests[0], first) is .Some(.Status(_)) && gs_bind(mut s, guests[1], second) is .Some(.Status(_))
+            let levels = [0.25f32, 0.125, 0.03125]
+            let _ = gs_talk(mut s, guests, levels, 30)?
+            assert tb_near(gf_peak(s), 0.625)
+
+            // As `plugin_tick` keeps them: one delay for every input.
+            for row in [first, second] {
+                s.live.plugins.lanes.push(PluginLane {
+                    input: freemix.types.InputId { value: row.input.value }, generation: row.generation, layout: .Some(.Mono),
+                    line: freemix.plugins.PluginLine.new(1, 960, false),
+                })
+            }
+            let _ = gs_hear(mut s)
+            gs_send(mut s)
+            assert s.live.plugins.lanes.len() == 2
+
+            assert gf_unbind(mut s, guests[0]) is .Some(.Status(_)) && gs_bind(mut s, guests[2], first) is .Some(.Status(_))
+            let samples = if s.live.audio is .Some(mixer) { mixer.next_frames() } else { 0 }
+            let blocks = gs_hear(mut s)
+            assert s.live.plugins.lanes.len() == 1 && s.live.plugins.lanes[0].input.value == second.input.value
+            assert gs_mix(mut s, blocks)? == 1
+            gs_send(mut s)
+            // Bo comes out of the delay without a gap, and the clock went on.
+            assert samples == 960 && tb_near(gf_peak(s), 0.125) && tb_near(gs_on_air(s), 0.125)
+            for _ in 0..30 {
+                let _ = gs_talk(mut s, guests, levels, 1)?
+                assert gf_peak(s) < 0.1876
+            }
+            assert tb_near(gf_peak(s), 0.1875)
+        } } }
+    } }
+}
+
+test "guest flush: a permission that ends after the queue was filled takes the queue along" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = gc_key(link, seat)?
+        pull_guest_sound(mut rig.t, 960)
+        let input = rig.show.inputs[0].id
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: link.guest, input: .Some(input) })?
+        for seq in 1..21 {
+            let _ = freemix.guest.MediaLinks.sound(key, seq, Vec.filled(1920, 0.5f32))?
+            for _ in 0..2 {
+                pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+                tb_tick(mut rig)?
+            }
+            gm_wait(40)
+        }
+        assert tb_near(tb_on_air(rig), 0.5)
+        let _ = freemix.guest.MediaLinks.sound(key, 21, Vec.filled(1920, 0.5f32))?
+        pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+        assert rig.t.paths[0].voice.fill_frames() > 0
+        gc_blink(lobby, link.guest)?
+        for _ in 0..3 {
+            tb_tick(mut rig)?
+            assert freemix.live_audio.stereo_peaks(rig.mixer.program()).left == 0.0 && rig.t.stale.is_empty()
+            pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+        }
+    } } }
+}

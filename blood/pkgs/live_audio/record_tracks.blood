@@ -226,6 +226,23 @@ pub fn RecordTracks.channels(t: RecordTracks) -> u64 { 2 + t.lanes.len() }
 /// The finished block, interleaved. Empty unless the last `finish` succeeded.
 pub fn RecordTracks.block(t: RecordTracks) -> [f32] { t.packed[0..t.length] }
 
+/// A contributor withdrew permission or changed seats. Forget the dry
+/// samples even on paused aliases, including a capture that has not yet
+/// reached `finish`. The next tick keeps the same grants and sample clock.
+@budget(max_heap_allocs: 0)
+pub fn RecordTracks.flush_source(mut t: RecordTracks, input: freemix.types.InputId) -> bool {
+    let found = false
+    for s in mut t.strips {
+        if s.pin.heard != input { continue }
+        s.line.reset()
+        for i in 0..s.samples.len() { s.samples[i] = 0.0 }
+        s.running = false
+        found = true
+    }
+    if found { t.length = 0 }
+    found
+}
+
 pub fn RecordTracks.status(t: RecordTracks, track: u64) -> Option<RecordTrackStatus> {
     if track >= t.tracks.len() { return .None }
     let s = t.tracks[track]

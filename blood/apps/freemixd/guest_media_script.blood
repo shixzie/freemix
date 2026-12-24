@@ -7,6 +7,11 @@ namespace freemixd_main
 //
 // Sound and pictures travel in separate requests, one of each at a time, so a
 // large picture does not hold up sound. What could not be sent is dropped.
+//
+// The studio numbers each permission, and every request says under which one
+// its load was captured. When the number changes, everything captured before is
+// thrown away here. When the guest stops sharing, the next request says so, and
+// nothing is captured again until the studio answered with a new number.
 priv const GUEST_MEDIA_SCRIPT: str = r##"
 (()=>{
 'use strict';
@@ -20,6 +25,9 @@ async function start(host){
   let source=null,mic=null,heard=null,pcm=[],seen=null,screen=null,quality=.6,turn=0;
   // The requests that carry sound or a picture now.
   const carrying={sound:null,picture:null};
+  // The number of the present permission, 0 before the first answer, and how
+  // often sharing stopped without the studio having confirmed it.
+  const terms={sound:0,picture:0},cuts={sound:0,picture:0};
   const audio=new AudioContext();
   // Never shown: the camera as it is, and the small copy that is sent.
   const camera=document.createElement('video'),small=document.createElement('canvas'),big=document.createElement('canvas');
@@ -29,8 +37,8 @@ async function start(host){
   button.textContent=t('Disconnect from the studio','Desconectar del estudio');
   button.onclick=()=>host.ended(t('Disconnected. Nothing is sent.','Desconectado. No se envía nada.'));
 
-  const sendsSound=()=>!over&&!!tracks.audio&&tracks.audio.readyState==='live'&&(flags&HEARS)!==0;
-  const sendsPicture=()=>!over&&!!tracks.video&&tracks.video.readyState==='live'&&(flags&SEES)!==0;
+  const sendsSound=()=>!over&&!!tracks.audio&&tracks.audio.readyState==='live'&&(flags&HEARS)!==0&&terms.sound>0&&cuts.sound===0;
+  const sendsPicture=()=>!over&&!!tracks.video&&tracks.video.readyState==='live'&&(flags&SEES)!==0&&terms.picture>0&&cuts.picture===0;
 
   function stopSound(){
     if(source)source.disconnect();
@@ -43,6 +51,13 @@ async function start(host){
   function withdraw(what){
     if(carrying[what])carrying[what].abort('withdrawn');
     carrying[what]=null;
+  }
+
+  /// Forgets what was captured so far. `apply` starts again from nothing.
+  function restart(what){
+    withdraw(what);
+    if(what==='sound')stopSound();
+    else{turn++;seen=null;camera.srcObject=null;}
   }
 
   /// Follows the tracks and the studio's word.
@@ -93,7 +108,10 @@ async function start(host){
   /// One request. Gives the answer, or null when the next one should be tried.
   async function exchange(what,seq,parts){
     const head=new DataView(new ArrayBuffer(8)),from=performance.now();
+    const said=cuts[what];
     head.setUint8(0,1);
+    head.setUint8(1,said?1:0);
+    head.setUint16(2,terms[what],true);
     head.setUint32(4,seq,true);
     const body=new Blob([head.buffer,...parts]);
     const cut=new AbortController(),stop=()=>cut.abort(),timer=setTimeout(stop,8000);
@@ -115,6 +133,10 @@ async function start(host){
       good=now;
       sent+=body.size;
       if(what==='sound')trip=trip===null?now-from:trip*.8+(now-from)*.2;
+      const term=data.getUint16(2,true);
+      // Sharing may have stopped once more meanwhile.
+      cuts[what]-=said;
+      if(term!==terms[what]){restart(what);terms[what]=term;}
       flags=data.getUint8(1);
       apply();
       return data;
@@ -179,7 +201,8 @@ async function start(host){
     if(!n||back.byteLength!==16+n)return;
     let shot;
     try{shot=await createImageBitmap(new Blob([back.buffer.slice(16)],{type:'image/jpeg'}));}catch(e){return;}
-    if(!over){
+    // The other loop may have learned meanwhile that it is over.
+    if(!over&&(flags&PICTURE)){
       if(big.width!==shot.width||big.height!==shot.height){big.width=shot.width;big.height=shot.height;}
       big.getContext('2d').drawImage(shot,0,0);
       if(!screen){
@@ -215,7 +238,12 @@ async function start(host){
     pictureLoop();
   }catch(e){close();throw e;}
   return {
-    update(next){tracks=next;apply();},
+    update(next){
+      if(tracks.audio&&next.audio!==tracks.audio)cuts.sound++;
+      if(tracks.video&&next.video!==tracks.video)cuts.picture++;
+      tracks=next;
+      apply();
+    },
     close,
     /// Jitter and loss are not known here, and not guessed.
     stats(){

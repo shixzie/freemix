@@ -122,7 +122,10 @@ priv fn guest_route(path: str, req: http.Request) -> http.Response needs { Guest
 priv layer GuestRoutes(tls: bool): http.App needs { http.App, GuestDesk } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        for path in GUEST_PATHS { b.add(.Post, path, b.len().to_u32())? }
+        // Refused from the headers, before a byte of a longer body is kept.
+        for path in GUEST_PATHS {
+            b.add(.Post, path, b.len().to_u32(), http.RoutePolicy { max_body: .Some(freemix.protocol.MAX_GUEST_BODY_BYTES) })?
+        }
     }
 
     fn handle(mut req: http.Request) -> http.Response {

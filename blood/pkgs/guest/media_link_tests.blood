@@ -23,17 +23,20 @@ priv fn ml_picture(key: str, seq: u64, jpeg: Vec<u8>) -> Option<LobbyRefusal> ne
 }
 
 test "guest media: requests and answers have exact bytes" {
-    assert media_request([1u8, 0, 0, 0, 2, 1, 0, 0]) == .Some(258)
+    assert media_request([1u8, 0, 0, 0, 2, 1, 0, 0]) == .Some(MediaStamp { seq: 258, term: 0 })
+    assert media_request([1u8, 1, 3, 1, 1, 0, 0, 0]) == .Some(MediaStamp { seq: 1, term: 259, cut: true }) && media_request([1u8, 2, 0, 0, 2, 1, 0, 0]).is_none()
     assert media_request([1u8, 0, 0, 0, 2, 1, 0]).is_none() && media_request([2u8, 0, 0, 0, 2, 1, 0, 0]).is_none()
     let .Some(samples) = media_samples([0u8, 0x40, 0, 0x80]) else { assert false; return }
     assert samples == [0.5f32, -1.0].to_vec()
     assert media_samples([0u8]).is_none() && media_samples(Vec.filled(MAX_MEDIA_SAMPLES * 2 + 2, 0u8)).is_none()
     let media = LobbyMedia { guest: GuestId { value: 2 }, slot: GuestSlot { number: 1 }, epoch: 1, generation: 1, audio_in: true, video_in: false,
-        return_video: .Program, return_audio: .Master, talkback: .On }
+        return_video: .Program, return_audio: .Master, talkback: .On,
+        audio_term: 258, video_term: 3, return_audio_term: 4, return_video_term: 5 }
     assert media_flags(media) == 13
     let bytes = media_sound_answer(MediaSound { media, first_frame: 7, samples: [1.0f32, -2.0].to_vec() })
-    assert bytes == [1u8, 13, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0xff, 0x7f, 1, 0x80].to_vec()
-    assert media_picture_answer(MediaPicture { media, number: 3, jpeg: [9u8].to_vec() }).len() == 17
+    assert bytes == [1u8, 13, 2, 1, 1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0xff, 0x7f, 1, 0x80].to_vec()
+    let picture = media_picture_answer(MediaPicture { media, number: 3, jpeg: [9u8].to_vec() })
+    assert picture.len() == 17 && picture[2] == 3 && picture[3] == 0
 }
 
 test "guest media: only a complete small baseline picture may be decoded" {
@@ -90,9 +93,9 @@ test "guest media: what is not allowed is not kept, and a mute drops what waits"
         GuestLobby.report(link, lt_report(true, false))?
         assert MediaLinks.take_photo(link.guest, g).is_none()
         // Removed: the key and the host's calls are dead together.
-        assert MediaLinks.give_sound(link.guest, g, [0.0f32, 0.0].to_vec())
+        assert MediaLinks.give_sound(link.guest, g, 1, [0.0f32, 0.0].to_vec())
         assert lt_do(lobby, .Remove { guest: link.guest }).is_none()
-        assert !MediaLinks.give_sound(link.guest, g, [0.0f32, 0.0].to_vec()) && !MediaLinks.give_screen(link.guest, g, .Program, [1u8].to_vec())
+        assert !MediaLinks.give_sound(link.guest, g, 1, [0.0f32, 0.0].to_vec()) && !MediaLinks.give_screen(link.guest, g, 1, .Program, [1u8].to_vec())
         assert ml_sound(key, 9, 0) is .Some(_) && MediaLinks.lines().is_empty()
     } } }
 }
@@ -103,17 +106,17 @@ test "guest media: a guest gets only their own return, and only of the chosen so
         let (ana, _, ana_key) = ml_open(lobby, "Ana")?
         let (bo, _, bo_key) = ml_open(lobby, "Bo")?
         let lines = MediaLinks.lines()
-        assert MediaLinks.give_sound(ana.guest, lines[0].generation, [0.25f32, 0.5].to_vec())
-        assert !MediaLinks.give_sound(ana.guest, lines[0].generation + 1, [1.0f32, 1.0].to_vec())
+        assert MediaLinks.give_sound(ana.guest, lines[0].generation, 1, [0.25f32, 0.5].to_vec())
+        assert !MediaLinks.give_sound(ana.guest, lines[0].generation + 1, 1, [1.0f32, 1.0].to_vec())
         assert MediaLinks.sound(bo_key, 1, [])?.samples.is_empty()
         assert MediaLinks.sound(ana_key, 1, [])?.samples == [0.25f32, 0.5].to_vec()
-        assert !MediaLinks.give_screen(ana.guest, lines[0].generation, .Preview, [1u8].to_vec())
-        assert MediaLinks.give_screen(ana.guest, lines[0].generation, .Program, [1u8].to_vec())
+        assert !MediaLinks.give_screen(ana.guest, lines[0].generation, 1, .Preview, [1u8].to_vec())
+        assert MediaLinks.give_screen(ana.guest, lines[0].generation, 1, .Program, [1u8].to_vec())
         assert MediaLinks.picture(bo_key, 1, [])?.jpeg.is_empty()
         // Withdrawn while the picture waited.
         assert lt_do(lobby, .Return { guest: ana.guest, video: .None, audio: .Master }).is_none()
         assert MediaLinks.picture(ana_key, 1, [])?.jpeg.is_empty()
-        assert MediaLinks.give_screen(bo.guest, lines[1].generation, .Program, [7u8].to_vec())
+        assert MediaLinks.give_screen(bo.guest, lines[1].generation, 1, .Program, [7u8].to_vec())
         let shown = MediaLinks.picture(bo_key, 2, [])?
         assert shown.jpeg == [7u8].to_vec() && shown.number == 1 && MediaLinks.picture(bo_key, 3, [])?.jpeg.is_empty()
     } } }
@@ -135,7 +138,7 @@ test "guest media: volume, pace and waiting sound are bounded" {
         lt_wait(1000)
         assert ml_picture(key, 7, [1u8, 2].to_vec()) == .Some(.Malformed)
         // Nobody fetches: the newest half second remains.
-        for _ in 0..40 { assert MediaLinks.give_sound(link.guest, g, Vec.filled(1920, 0.0f32)) }
+        for _ in 0..40 { assert MediaLinks.give_sound(link.guest, g, 1, Vec.filled(1920, 0.0f32)) }
         let back = MediaLinks.sound(key, 7, [])?
         assert back.samples.len() == MAX_MEDIA_RETURN * 2 && back.first_frame == 40 * 960 - MAX_MEDIA_RETURN
         lt_wait(MEDIA_IDLE_MS)

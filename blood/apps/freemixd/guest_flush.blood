@@ -1,0 +1,73 @@
+namespace freemixd_main
+
+// Old microphone sound beyond the guest queues (RC-002). `MediaLinks` and
+// `Talkback` drop what they hold when a microphone's permission ends. What
+// they gave away before is in the plugins' delay and in the mixer's strips.
+//
+//   begin_talkback --> settle_voice_feeds --> flush_guest_lanes --> render_talkback
+//
+// Each tick compares who speaks on which input with the tick before. A
+// permission that went off and on in between has another number, so it counts
+// as somebody else. An input stays marked until a mix without its old sound
+// has succeeded: a rebuild copies the delay lines of the mixer before it.
+
+/// One microphone on one input. `term` rises whenever its permission ends.
+@derive(Copy, Eq)
+priv struct VoiceFeed {
+    input: freemix.types.InputId
+    guest: u64
+    generation: u64
+    term: u64
+}
+
+/// Marks each input whose speaker came, went or changed.
+priv fn settle_voice_feeds(mut t: Talkback, move now: Vec<VoiceFeed>) {
+    let marks: Vec<freemix.types.InputId> = []
+    for feed in t.feeds { if !now.contains(feed) { marks.push(feed.input) } }
+    for feed in now { if !t.feeds.contains(feed) { marks.push(feed.input) } }
+    for input in marks { if !t.stale.contains(input) { t.stale.push(input) } }
+    t.feeds = move now
+}
+
+/// After `begin_talkback` and before `plugin_tick`, which would hand the old
+/// sound to the mixer after its strips were emptied. A guest's input has no
+/// plugin of its own, so its lane is only a delay and can go.
+priv fn flush_guest_lanes(mut desk: PluginDesk, t: Talkback) {
+    if t.stale.is_empty() { return }
+    desk.lanes.retain { lane => !t.stale.contains(lane.input) }
+}
+
+/// A dry strip has two delays of its own: the time the plugin chain
+/// holds back the mix, and the alignment of the source or any alias.
+/// Reset both before the next capture, also between takes.
+priv fn flush_guest_tracks(mut live: MediaState, stale: [freemix.types.InputId]) {
+    if stale.is_empty() { return }
+    for d in mut live.destinations {
+        let .Some(desk) = d.tracks.take() else { continue }
+        for id in stale { desk.dry.retain { lane => lane.input != id } }
+        if desk.tracks.take() is .Some(tracks) {
+            for id in stale {
+                if tracks.flush_source(id) { desk.block.clear() }
+            }
+            desk.tracks = .Some(move tracks)
+        }
+        d.tracks = .Some(move desk)
+    }
+}
+
+/// Before every attempt to mix. The marks stay until `render_talkback` knows
+/// that the mix succeeded. An error must end this mix.
+priv fn flush_guest_strips(mut mixer: freemix.live_audio.LiveAudio, t: Talkback) fails { freemix.live_audio.RenderError } {
+    for input in t.stale { let _ = mixer.flush_source(input)? }
+}
+
+/// Shutdown, before `close_talkback`: the mixer may go on without guests.
+priv fn forget_guest_voices(mut live: MediaState, mut t: Talkback) {
+    let nobody: Vec<VoiceFeed> = []
+    settle_voice_feeds(mut t, move nobody)
+    flush_guest_lanes(mut live.plugins, t)
+    flush_guest_tracks(mut live, t.stale)
+    let .Some(mixer) = live.audio.take() else { return }
+    // A mixer that still has the sound is not kept; the next tick makes one.
+    if (try flush_guest_strips(mut mixer, t)).is_ok() { live.audio = .Some(move mixer) }
+}

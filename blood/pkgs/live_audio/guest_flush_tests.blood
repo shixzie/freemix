@@ -1,0 +1,89 @@
+namespace freemix.live_audio
+
+// Constant and stepped blocks through the real mixer, in memory.
+
+/// Input 1 with its aliases 30 and 31, each with another delay, and input 2.
+priv fn flush_show() -> freemix.engine.ShowState {
+    let show = alias_show()
+    show.inputs[row_of(show, 1)].strip.delay_samples = 10
+    show.inputs[row_of(show, 30)].strip.dsp.delay_us = 250
+    show.inputs[row_of(show, 30)].strip.dsp.high_pass_enabled = true
+    show.inputs[row_of(show, 31)].strip.delay_samples = 7
+    show.inputs[row_of(show, 31)].strip.dsp.delay_us = 125
+    show.inputs[row_of(show, 2)].strip.delay_samples = 9
+    show.inputs[row_of(show, 2)].strip.dsp.high_pass_enabled = true
+    show
+}
+
+priv fn step_block(id: u64, i: u64) -> SourceBlock { constant(id, (i % 7).to_f32() / 20.0) }
+
+test "guest flush: delays and filters of a source and its aliases are emptied, and nothing else moves" {
+    let show = flush_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    // The same show, in which nobody ever spoke on input 1.
+    let never = LiveAudio.new(freemix.model.Project {}, show)?
+    let without = LiveAudio.new(freemix.model.Project {}, show)?
+    for i in 0..8 {
+        let _ = a.render(show, [constant(1, 0.5), step_block(2, i)])?
+        let _ = without.render(show, [constant(1, 0.5), step_block(2, i)])?
+        let _ = never.render(show, [step_block(2, i)])?
+    }
+    assert a.master().to_vec() != never.master().to_vec()
+    // Any strip names the source.
+    let at = a.next_frames()
+    assert a.flush_source(iid(31))? && !a.flush_source(iid(999))? && a.next_frames() == at
+    let old = false
+    for i in 8..20 {
+        let one = a.render(show, [step_block(2, i)])?
+        let two = never.render(show, [step_block(2, i)])?
+        let _ = without.render(show, [step_block(2, i)])?
+        assert one.first_sample == two.first_sample && one.first_sample == i * 4
+        assert a.master().to_vec() == never.master().to_vec()
+        if without.master().to_vec() != never.master().to_vec() { old = true }
+    }
+    // It would have been heard otherwise.
+    assert old
+    // The settings are still there: 10 frames, then the new sound.
+    for i in 0..3 {
+        assert peak_of(a, 1) == 0.0
+        let _ = a.render(show, [constant(1, 0.25)])?
+        assert near(peak_of(a, 1), if i == 2 { 0.25 } else { 0.0 })
+    }
+}
+
+test "guest flush: a held strip forgets too, and a rebuild from an emptied mixer stays empty" {
+    let show = flush_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    for _ in 0..8 { let _ = a.render(show, [constant(1, 0.5)])? }
+    for id in [1u64, 30, 31] { show.inputs[row_of(show, id)].lifecycle.paused = true }
+    let _ = a.render(show, [constant(1, 0.5)])?
+    let full = a.rebuild(freemix.model.Project {}, show)?
+    let _ = a.flush_source(iid(1))?
+    let empty = a.rebuild(freemix.model.Project {}, show)?
+    for id in [1u64, 30, 31] { show.inputs[row_of(show, id)].lifecycle.paused = false }
+    let _ = full.render(show, [])?
+    let _ = empty.render(show, [])?
+    assert stereo_peaks(full.master()).left > 0.4 && stereo_peaks(empty.master()).left == 0.0
+    // Flushing after the rebuild does the same.
+    let _ = full.flush_source(iid(1))?
+    let _ = full.render(show, [])?
+    assert stereo_peaks(full.master()).left == 0.0
+}
+
+test "guest flush: a microphone that shares its gain has no old sound and no old level" {
+    let show = left_show()
+    show.inputs[row_of(show, 1)].strip.delay_samples = 12
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let c = mics([mic(1), mic(2)])
+    c.groups[0].hold_us = 1_000_000
+    a.set_automix(c)?
+    for _ in 0..8 { let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])? }
+    assert a.automix_strip(iid(1)) is .Some(s) && near(s.level, 0.5)
+    let _ = a.flush_source(iid(1))?
+    for _ in 0..4 {
+        let _ = a.render(show, [constant(2, 0.25)])?
+        assert peak_of(a, 1) == 0.0
+        assert a.automix_strip(iid(1)) is .Some(s) && s.level == 0.0
+        assert a.automix_strip(iid(2)) is .Some(s) && near(s.level, 0.25)
+    }
+}

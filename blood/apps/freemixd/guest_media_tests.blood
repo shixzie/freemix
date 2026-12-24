@@ -8,8 +8,12 @@ priv fn gm_req(path: str, key: str, move body: Vec<u8>) -> http.TestReq {
         .header("Content-Type", "application/octet-stream").header("X-FreeMix-Media", key).body_bytes(body)
 }
 
-priv fn gm_body(seq: u8, load: [u8]) -> Vec<u8> {
-    let out = [1u8, 0, 0, 0, seq, 0, 0, 0].to_vec()
+/// Captured in the first term of a connection.
+priv fn gm_body(seq: u8, load: [u8]) -> Vec<u8> { gm_stamped(seq, 1, false, load) }
+
+priv fn gm_stamped(seq: u8, term: u8, cut: bool, load: [u8]) -> Vec<u8> {
+    let mark: u8 = if cut { 1 } else { 0 }
+    let out = [1u8, mark, term, 0, seq, 0, 0, 0].to_vec()
     out.push_bytes(load)
     out
 }
@@ -65,7 +69,7 @@ test "guest media: the page gets the host script and one worklet file, over TLS 
 }
 
 test "guest media: sound and pictures travel only with this guest's key and from our page" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
@@ -77,7 +81,7 @@ test "guest media: sound and pictures travel only with this guest's key and from
             let key = opened.json<GuestMediaKey>()?
             assert server.call(gm_open(seat, ticket.token)).status == 409
             let g = key.generation
-            assert freemix.guest.MediaLinks.give_sound(link.guest, g, [0.5f32, -0.5].to_vec())
+            assert freemix.guest.MediaLinks.give_sound(link.guest, g, 1, [0.5f32, -0.5].to_vec())
             let back = server.call(gm_req("sound", key.token, gm_body(1, Vec.filled(1920, 0u8))))
             assert back.status == 200 && back.body.len() == 20 && back.body[1] == 11 && back.body[4] == 1
             assert back.headers_all("Cache-Control")[0] == "no-store"
@@ -98,7 +102,7 @@ test "guest media: sound and pictures travel only with this guest's key and from
 }
 
 test "guest media: voices reach the mix and every guest hears it without their own" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let keys: Vec<str> = []
@@ -133,12 +137,12 @@ test "guest media: voices reach the mix and every guest hears it without their o
         tb_tick(mut rig)?
         assert tb_near(tb_on_air(rig), 0.25)
         freemix.guest.MediaLinks.close(keys[1])
-        assert !freemix.guest.MediaLinks.give_sound(guests[1], rig.t.paths[0].generation, [0.0f32, 0.0].to_vec())
+        assert !freemix.guest.MediaLinks.give_sound(guests[1], rig.t.paths[0].generation, 1, [0.0f32, 0.0].to_vec())
     } } }
 }
 
 test "guest media: a camera reaches its input and leaves with the permission" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (link, seat) = gm_join(lobby, "Ana")?
@@ -174,7 +178,7 @@ test "guest media: a camera reaches its input and leaves with the permission" {
 }
 
 test "guest media: a return picture is drawn once for all and only for those who may see it" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (ana, ana_seat) = gm_join(lobby, "Ana")?

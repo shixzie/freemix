@@ -118,7 +118,7 @@ priv layer GuestPage(tls: bool): http.App needs { http.App, GuestMedia } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, "/guest", b.len().to_u32())?
-        b.add(.Post, "/v1/guest/media", b.len().to_u32())?
+        b.add(.Post, "/v1/guest/media", b.len().to_u32(), http.RoutePolicy { max_body: .Some(freemix.protocol.MAX_GUEST_BODY_BYTES) })?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

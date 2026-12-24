@@ -3,7 +3,9 @@ namespace freemixd_main
 // Guests' pictures into the show and the studio's back to them. JPEG work
 // happens on a worker, which sees only bytes and pixels: it knows neither the
 // lobby nor the show. The foreground asks the lobby again when a result comes
-// back, so a picture that was being decoded when its guest was muted is lost.
+// back, and compares the term of the permission it was made in. So a picture
+// that was at the worker when a permission ended is lost, also if the same is
+// allowed again by then.
 
 /// The long side of pictures decoded and sent.
 priv const GUEST_PHOTO_SIDE: u64 = 640
@@ -163,6 +165,8 @@ priv fn guest_picture_worker() needs { GuestPictureQueue } {
 priv struct GuestPhoto {
     guest: u64
     generation: u64
+    /// The guest's `video_term` when it was taken.
+    term: u64
     at_ms: u64
     frame: freemix.types.RawVideo
     /// Not yet in the show's frames.
@@ -173,9 +177,7 @@ priv struct GuestPhoto {
 priv struct GuestDecoding {
     guest: u64
     generation: u64
-    /// The guest or the producer withdrew it meanwhile. Allowing pictures
-    /// again does not bring this one back.
-    withdrawn: bool = false
+    term: u64
 }
 
 /// An input that shows a guest now.
@@ -185,11 +187,21 @@ priv struct GuestPlace {
     queue: PictureDelay = PictureDelay {}
 }
 
+/// A guest who could see a return picture when it was drawn.
 @derive(Copy)
+priv struct GuestViewer {
+    guest: freemix.guest.GuestId
+    generation: u64
+    /// Their `return_video_term` then.
+    term: u64
+}
+
 priv struct GuestScreen {
     source: freemix.guest.ReturnVideoSelection
     due_ms: u64
     busy: bool = true
+    /// Of the picture at the worker.
+    viewers: Vec<GuestViewer> = []
 }
 
 /// Belongs to the media state, under its lock.
@@ -218,37 +230,42 @@ priv fn guest_line(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u6
     .None
 }
 
-priv fn guest_shows(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u64) -> bool {
-    guest_line(lines, guest, generation) is .Some(media) && media.video_in
+/// Whether a picture taken in this term may be shown now.
+priv fn guest_shows(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u64, term: u64) -> bool {
+    guest_line(lines, guest, generation) is .Some(media) && media.video_in && media.video_term == term
 }
 
 /// Takes finished work, checks it against `lines`, and offers new decodings.
-/// Call it in every tick: it is what notices that a picture was withdrawn.
+/// `lines` must be asked in the same tick.
 priv fn collect_guest_pictures(mut g: GuestPictures, lines: [freemix.guest.LobbyMedia], format: freemix.types.VideoFormat, now_ms: u64)
     needs { freemix.guest.MediaLinks, GuestPictureQueue } {
-    for job in mut g.decoding { if !guest_shows(lines, job.guest, job.generation) { job.withdrawn = true } }
     while GuestPictureQueue.take() is .Some(done) {
         match move done {
             .Decoded { guest, generation, frame } => {
-                let wanted = g.decoding.any { job => job.guest == guest && job.generation == generation && !job.withdrawn }
+                // No term is 0.
+                let term = 0u64
+                for job in g.decoding { if job.guest == guest && job.generation == generation { term = job.term } }
                 g.decoding.retain { job => job.guest != guest }
-                if wanted && frame is .Some(picture) {
+                if guest_shows(lines, guest, generation, term) && frame is .Some(picture) {
                     g.photos.retain { p => p.guest != guest }
-                    g.photos.push(GuestPhoto { guest, generation, at_ms: now_ms, frame: move picture })
+                    g.photos.push(GuestPhoto { guest, generation, term, at_ms: now_ms, frame: move picture })
                 }
             }
             .Encoded { source, jpeg } => {
-                for screen in mut g.screens { if screen.source == source { screen.busy = false } }
+                let viewers: Vec<GuestViewer> = []
+                for screen in mut g.screens {
+                    if screen.source != source { continue }
+                    screen.busy = false
+                    viewers = std.mem.replace(mut screen.viewers, [])
+                }
                 if jpeg is .Some(bytes) {
-                    for media in lines {
-                        if media.return_video == source { let _ = freemix.guest.MediaLinks.give_screen(media.guest, media.generation, source, bytes) }
-                    }
+                    for v in viewers { let _ = freemix.guest.MediaLinks.give_screen(v.guest, v.generation, v.term, source, bytes) }
                 }
             }
         }
     }
     g.photos.retain { p =>
-        now_ms.saturating_sub(p.at_ms) < GUEST_PHOTO_MS && guest_shows(lines, p.guest, p.generation)
+        now_ms.saturating_sub(p.at_ms) < GUEST_PHOTO_MS && guest_shows(lines, p.guest, p.generation, p.term)
     }
     let small = format
     small.dims = guest_box(format.dims, GUEST_PHOTO_SIDE)
@@ -258,7 +275,7 @@ priv fn collect_guest_pictures(mut g: GuestPictures, lines: [freemix.guest.Lobby
         if !media.video_in || (g.decoding.any { job => job.guest == guest }) || g.decoding.len() >= freemix.guest.MAX_GUEST_SESSIONS { continue }
         let .Some(jpeg) = freemix.guest.MediaLinks.take_photo(media.guest, media.generation) else { continue }
         if GuestPictureQueue.offer(.Decode { guest, generation: media.generation, jpeg: move jpeg, format: small }) {
-            g.decoding.push(GuestDecoding { guest, generation: media.generation })
+            g.decoding.push(GuestDecoding { guest, generation: media.generation, term: media.video_term })
         }
     }
 }
@@ -355,7 +372,15 @@ priv fn guest_pictures_out(mut g: GuestPictures, mut cache: freemix.live_video.C
     let drawn = try freemix.live_video.render(mut cache, show, project, frames, bus, size.width, size.height)
     cache.swap_rasters(mut g.rasters)
     let .Ok(frame) = drawn else { return }
-    if GuestPictureQueue.offer(.Encode { source: g.screens[i].source, frame: move frame }) { g.screens[i].busy = true }
+    let source = g.screens[i].source
+    let viewers: Vec<GuestViewer> = []
+    for m in lines {
+        if m.return_video == source { viewers.push(GuestViewer { guest: m.guest, generation: m.generation, term: m.return_video_term }) }
+    }
+    if GuestPictureQueue.offer(.Encode { source, frame: move frame }) {
+        g.screens[i].busy = true
+        g.screens[i].viewers = move viewers
+    }
 }
 
 /// Shutdown, or guests are switched off. Call `GuestPictureQueue.close` too.

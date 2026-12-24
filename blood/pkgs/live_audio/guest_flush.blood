@@ -1,0 +1,33 @@
+namespace freemix.live_audio
+
+// Forgetting one source's sound (RC-002). A strip may hold up to a second of
+// it in its delay and more in its processing. When the person behind the
+// source changes, or takes back their consent, none of that may come out.
+
+/// Empty the delay lines and processing of every strip that hears `input`:
+/// its own and all its aliases, also while they are held. Call it before the
+/// tick that must not have the old sound, and again after a rebuild made from
+/// an older mixer. False when no strip hears it.
+///
+/// Settings stay, and so do the sample clock, meters, loudness and all other
+/// strips. Sound that was already mixed into a bus stays there, including a
+/// strip that hears Program or Preview. After an error nothing was emptied;
+/// then the caller must not play this mixer.
+pub fn LiveAudio.flush_source(mut a: LiveAudio, input: freemix.types.InputId) -> bool fails { RenderError } {
+    let heard = input
+    for ch in a.channels { if ch.id == input { heard = ch.heard } }
+    let fresh: Vec<(u64, Processor)> = []
+    for k in 0..a.channels.len() {
+        let ch = a.channels[k]
+        if ch.heard != heard { continue }
+        fresh.push((k, prepare(effective(ch.dsp, ch.controls), ch.plugins)?))
+    }
+    let found = !fresh.is_empty()
+    while fresh.try_pop() is .Some((k, processor)) {
+        a.channels[k].alignment.reset()
+        a.channels[k].processor = move processor
+        // Nor does the old voice keep its hold on the group's gain.
+        rest_strip(mut a.automix.strips[k])
+    }
+    found
+}

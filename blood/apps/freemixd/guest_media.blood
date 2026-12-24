@@ -69,14 +69,14 @@ priv fn guest_media_exchange(req: http.Request, sound: bool) -> Vec<u8>
     needs { freemix.guest.MediaLinks } fails { freemix.protocol.GuestRefusal } {
     let token = guest_media_token(req)?
     let body = req.body_bytes()
-    let .Some(seq) = freemix.guest.media_request(body) else { fail freemix.protocol.GuestRefusal.Malformed }
+    let .Some(stamp) = freemix.guest.media_request(body) else { fail freemix.protocol.GuestRefusal.Malformed }
     let load = body[freemix.guest.MEDIA_REQUEST_HEAD..body.len()]
     if sound {
         let .Some(samples) = freemix.guest.media_samples(load) else { fail freemix.protocol.GuestRefusal.Malformed }
-        let back = freemix.guest.MediaLinks.sound(token, seq, samples) catch { e => fail wire_guest_refusal(e) }
+        let back = freemix.guest.MediaLinks.receive_sound(token, stamp, samples) catch { e => fail wire_guest_refusal(e) }
         return freemix.guest.media_sound_answer(back)
     }
-    let back = freemix.guest.MediaLinks.picture(token, seq, load.to_vec()) catch { e => fail wire_guest_refusal(e) }
+    let back = freemix.guest.MediaLinks.receive_picture(token, stamp, load.to_vec()) catch { e => fail wire_guest_refusal(e) }
     freemix.guest.media_picture_answer(back)
 }
 
@@ -146,14 +146,32 @@ priv layer GuestMediaRoutes(tls: bool): http.App needs { http.App, freemix.guest
 // ---- Sound ---------------------------------------------------------------
 
 /// Gives a connection its queues in talkback. Its ticket is already used, so
-/// this takes the place of `open_talk_path`. Repeating it changes nothing.
-priv fn adopt_talk_path(mut t: Talkback, media: freemix.guest.LobbyMedia) -> bool needs { freemix.guest.GuestLobby } {
+/// this takes the place of `open_talk_path`. Repeating it changes nothing,
+/// except that sound from before a permission ended leaves the queues.
+priv fn adopt_talk_path(mut t: Talkback, media: freemix.guest.LobbyMedia) -> bool
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
     let guest = media.guest.value
     if !freemix.guest.adopt_guest_return(mut t.desk, media.guest, media.generation) { return false }
-    if talk_path(t, guest, media.generation).is_some() { return true }
-    let .Ok(voice) = (try output_side(t.config)) else { return false }
+    let renewed = freemix.guest.MediaLinks.renewed(media.guest, media.generation)
+    if talk_path(t, guest, media.generation) is .Some(i) {
+        if renewed.back {
+            // Less than a packet, mixed from the source before.
+            t.paths[i].out.first_frame += t.paths[i].out.samples.len() / 2
+            t.paths[i].out.samples.clear()
+        }
+        if !renewed.voice && t.paths[i].term == media.audio_term { return true }
+    }
+    let .Ok(voice) = (try output_side(t.config)) else {
+        t.paths.retain { p => p.guest != guest }
+        return false
+    }
+    if talk_path(t, guest, media.generation) is .Some(i) {
+        t.paths[i].voice = move voice
+        t.paths[i].term = media.audio_term
+        return true
+    }
     t.paths.retain { p => p.guest != guest }
-    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, voice: move voice })
+    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, term: media.audio_term, voice: move voice })
     true
 }
 
@@ -173,11 +191,13 @@ priv fn pull_guest_sound(mut t: Talkback, frames: u64) needs { freemix.guest.Gue
 }
 
 /// After `finish_talkback`. Hands every guest their own mix, which is without
-/// their voice. A connection that ended gets nothing.
+/// their voice. A connection that ended gets nothing, nor does one whose
+/// source changed since this was mixed.
 priv fn push_guest_sound(mut t: Talkback) needs { freemix.guest.MediaLinks } {
     for line in t.desk.lines() {
+        let .Some(term) = freemix.guest.guest_return_term(t.desk, line.guest, line.generation) else { continue }
         while take_guest_return(mut t, line.guest.value, line.generation) is .Some(packet) {
-            let _ = freemix.guest.MediaLinks.give_sound(line.guest, line.generation, packet.samples)
+            let _ = freemix.guest.MediaLinks.give_sound(line.guest, line.generation, term, packet.samples)
         }
     }
 }

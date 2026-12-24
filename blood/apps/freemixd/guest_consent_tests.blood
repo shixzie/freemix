@@ -1,0 +1,228 @@
+namespace freemixd_main
+
+// A permission that ends and comes back between two ticks, while something is
+// under way: on the network, in the talkback queues or at the picture worker.
+// The real routes, lobby, links, mixer and JPEG code with made-up sound and
+// pictures, all in memory. `gm_*`, `gx_*`, `gr_*`, `gp_*` and `tb_*` come from
+// the tests beside this file.
+
+priv fn gc_allow(lobby: u64, guest: freemix.guest.GuestId, audio: bool, video: bool)
+    needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+        .Allow { guest, allows: freemix.guest.LobbyAllows { audio, video } })?
+}
+
+/// Everything off and on again, with nobody asking in between.
+priv fn gc_blink(lobby: u64, guest: freemix.guest.GuestId) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    gc_allow(lobby, guest, false, false)?
+    gc_allow(lobby, guest, true, true)?
+}
+
+priv fn gc_return(lobby: u64, guest: freemix.guest.GuestId, video: freemix.guest.ReturnVideoSelection, audio: freemix.guest.ReturnAudioSource)
+    needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Return { guest, video, audio })?
+}
+
+priv fn gc_key(link: freemix.guest.LobbyLink, seat: str) -> str
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token.clone()
+}
+
+test "guest consent: an upload from before the permission ended is refused by its number" {
+    provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (link, seat) = gm_join(lobby, "Ana")?
+            let ticket = freemix.guest.GuestLobby.ticket(link)?
+            let opened = server.call(gm_open(seat, ticket.token))
+            let key = opened.json<GuestMediaKey>()?
+            let load: Vec<u8> = Vec.filled(1920, 0u8)
+            let first = server.call(gm_req("sound", key.token, gm_stamped(1, 0, false, [])))
+            assert first.status == 200 && first.body[2] == 1 && first.body[3] == 0
+            gc_blink(lobby, link.guest)?
+            // Both were on their way. The answers say the permission is there
+            // and has another number.
+            let sound = server.call(gm_req("sound", key.token, gm_stamped(2, 1, false, load)))
+            assert sound.status == 200 && sound.body[1] % 4 == 3 && sound.body[2] == 2
+            let picture = server.call(gm_req("picture", key.token, gm_stamped(1, 1, false, gm_jpeg(200)?)))
+            assert picture.status == 200 && picture.body[2] == 2
+            assert gx_heard()? == 0 && freemix.guest.MediaLinks.take_photo(link.guest, key.generation).is_none()
+            // Captured after that.
+            assert server.call(gm_req("sound", key.token, gm_stamped(3, 2, false, load))).status == 200
+            assert server.call(gm_req("picture", key.token, gm_stamped(2, 2, false, gm_jpeg(100)?))).status == 200
+            assert gx_heard()? == 960
+            // The guest stopped sharing and began again, faster than a report.
+            let cut = server.call(gm_req("picture", key.token, gm_stamped(3, 2, true, [])))
+            assert cut.status == 200 && cut.body[1] % 4 == 3 && cut.body[2] == 3
+            assert freemix.guest.MediaLinks.take_photo(link.guest, key.generation).is_none()
+            let odd = gm_stamped(4, 3, false, [])
+            odd[1] = 2
+            assert server.call(gm_req("picture", key.token, odd)).status == 400
+        } }
+    } } }
+}
+
+test "guest consent: sound already in the mixer's queue is not heard after an off and on" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = gc_key(link, seat)?
+        pull_guest_sound(mut rig.t, 960)
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: link.guest, input: .Some(rig.show.inputs[0].id) })?
+        let seq = 0u64
+        for level in [0.5f32, 0.25] {
+            for step in 0..20 {
+                seq += 1
+                let _ = freemix.guest.MediaLinks.sound(key, seq, Vec.filled(1920, level))?
+                for _ in 0..2 {
+                    pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+                    tb_tick(mut rig)?
+                    // Nothing of the loud part in the second round.
+                    assert tb_on_air(rig) < level + 0.0001
+                    push_guest_sound(mut rig.t)
+                }
+                gm_wait(40)
+            }
+            assert tb_near(tb_on_air(rig), level)
+            gc_blink(lobby, link.guest)?
+        }
+        // The very next tick is silent, though the microphone is allowed.
+        pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+        tb_tick(mut rig)?
+        assert tb_near(tb_on_air(rig), 0.0) && rig.t.paths[0].audio_in
+    } } }
+}
+
+test "guest consent: a return that was mixed before the source changed is dropped" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = gc_key(link, seat)?
+        pull_guest_sound(mut rig.t, 960)
+        tb_tick(mut rig)?
+        gc_return(lobby, link.guest, .Program, .Headphones)?
+        gc_return(lobby, link.guest, .Program, .Master)?
+        push_guest_sound(mut rig.t)
+        assert freemix.guest.MediaLinks.sound(key, 1, [])?.samples.is_empty()
+        // Too little for a packet: it goes before the next mix.
+        push_talk_out(mut rig.t.paths[0].out, Vec.filled(200, 0.5f32))
+        let at = rig.t.paths[0].out.first_frame
+        gc_return(lobby, link.guest, .Program, .Headphones)?
+        pull_guest_sound(mut rig.t, 960)
+        assert rig.t.paths[0].out.samples.is_empty() && rig.t.paths[0].out.first_frame == at + 100
+        tb_tick(mut rig)?
+        push_guest_sound(mut rig.t)
+        assert freemix.guest.MediaLinks.sound(key, 2, [])?.samples.len() == 1920
+    } } }
+}
+
+test "guest consent: a picture at the worker or in the show does not outlive an off and on" {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = gc_key(link, seat)?
+        let g = new_guest_pictures()
+        let seq = 0u64
+        for round in 0..2 {
+            // One is shown, and the next is being decoded.
+            for _ in 0..2 {
+                seq += 1
+                let _ = freemix.guest.MediaLinks.picture(key, seq, gm_jpeg(200)?)?
+                gx_tick(mut g, 0)
+                assert g.decoding.len() == 1
+                if seq % 2 == 1 {
+                    assert guest_picture_step()
+                    gx_tick(mut g, 0)
+                    assert g.photos.len() == 1 && g.decoding.is_empty()
+                }
+            }
+            // No tick between the two switches.
+            if round == 0 { gc_blink(lobby, link.guest)? } else {
+                gx_share(link, false)?
+                gx_share(link, true)?
+            }
+            assert guest_picture_step()
+            gx_tick(mut g, 0)
+            assert g.photos.is_empty() && g.decoding.is_empty()
+            gm_wait(1500)
+        }
+        GuestPictureQueue.close()
+    } } }
+}
+
+test "guest consent: a return picture goes only to those who could see it when it was drawn" {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let keys: Vec<str> = []
+        let guests: Vec<freemix.guest.GuestId> = []
+        for name in ["Ana", "Bo", "Cy"] {
+            let (link, seat) = gm_join(lobby, name)?
+            keys.push(gc_key(link, seat)?)
+            guests.push(link.guest)
+        }
+        gc_return(lobby, guests[2], .None, .Master)?
+        let g = new_guest_pictures()
+        let cache = freemix.live_video.Cache.new()
+        guest_pictures_out(mut g, mut cache, rig.show, rig.project, [], 0)
+        guest_pictures_out(mut g, mut cache, rig.show, rig.project, [], 200)
+        assert g.screens.len() == 1 && g.screens[0].busy && g.screens[0].viewers.len() == 2
+        // Ana loses it for a moment, and Cy gets it for the first time.
+        gc_return(lobby, guests[0], .None, .Master)?
+        gc_return(lobby, guests[0], .Program, .Master)?
+        gc_return(lobby, guests[2], .Program, .Master)?
+        assert guest_picture_step()
+        gx_tick(mut g, 210)
+        assert freemix.guest.MediaLinks.picture(keys[0], 1, [])?.jpeg.is_empty() && freemix.guest.MediaLinks.picture(keys[2], 1, [])?.jpeg.is_empty()
+        assert !freemix.guest.MediaLinks.picture(keys[1], 1, [])?.jpeg.is_empty() && !g.screens[0].busy
+        // The next one is for all three.
+        guest_pictures_out(mut g, mut cache, rig.show, rig.project, [], 400)
+        assert g.screens[0].viewers.len() == 3 && guest_picture_step()
+        gx_tick(mut g, 410)
+        for key in keys { assert !freemix.guest.MediaLinks.picture(key, 2, [])?.jpeg.is_empty() }
+        GuestPictureQueue.close()
+    } } }
+}
+
+test "guest consent: the lobby's requests and the ticket have a limit that holds before the body" {
+    let most = freemix.protocol.MAX_GUEST_BODY_BYTES
+    let full = "{}"
+    while full.len() < most { full.push(" ") }
+    provide { GuestBodyNeighbour, GuestDeskProbe, GuestMediaProbe } {
+        provide { GuestRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for path in GUEST_PATHS {
+                let answer = server.call(gr_seat(path, "${full} ").expect_continue())
+                assert answer.status == 413 && !answer.saw_continue && answer.closed
+            }
+            // The largest one gets through, and other endpoints keep theirs.
+            assert server.call(gr_seat("/v1/guest/link", full)).status == 200
+            assert server.call(http.TestReq.post("/other").body_bytes(Vec.filled(200_000, 0u8))).status == 200
+            assert GuestDesk.manage(.Admin, .Status { after: 0 }) == .Opened { lobby: 2 }
+        } }
+        provide { GuestPage(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let asked = "\"ticket\":\"fmt1_${GP_HEX}\"}"
+            let room = "{"
+            while room.len() + asked.len() < most { room.push(" ") }
+            assert server.call(gr_seat("/v1/guest/media", "${room}${asked}")).status == 200
+            let answer = server.call(gr_seat("/v1/guest/media", "${room} ${asked}").expect_continue())
+            assert answer.status == 413 && !answer.saw_continue && answer.closed
+            assert server.call(http.TestReq.post("/other").body_bytes(Vec.filled(200_000, 0u8))).status == 200
+        } }
+    }
+}
+
+test "guest consent: the page starts again from nothing under a new number" {
+    let parts = GUEST_MEDIA_SCRIPT.split("function restart(what){")
+    assert parts.len() == 2
+    let restart = parts[1].split("function apply(){")[0].clone()
+    assert restart.contains("withdraw(what)") && restart.contains("stopSound()") && restart.contains("turn++")
+    assert GUEST_MEDIA_SCRIPT.contains("if(term!==terms[what]){restart(what);terms[what]=term;}")
+    // Nothing is sent before a number is known or while a stop is unconfirmed.
+    assert GUEST_MEDIA_SCRIPT.contains("terms.sound>0&&cuts.sound===0;") && GUEST_MEDIA_SCRIPT.contains("terms.picture>0&&cuts.picture===0;")
+    assert GUEST_MEDIA_SCRIPT.contains("head.setUint8(1,said?1:0);") && GUEST_MEDIA_SCRIPT.contains("head.setUint16(2,terms[what],true);")
+}

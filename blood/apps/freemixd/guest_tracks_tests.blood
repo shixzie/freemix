@@ -1,0 +1,28 @@
+namespace freemixd_main
+
+// Counted sinks see the exact block that would go to each encoder.
+test "guest tracks: clearing a voice drops both the plugin and recorder delay at a take boundary" {
+    provide { RtmHost, RtmCalls, RtmSpace } {
+        let p = rtm_project()?
+        let show = rtm_show()
+        show.inputs[0].strip.delay_samples = 2_000
+        let live = rtm_live(mut show, p)?
+        live.plugins = PluginDesk { running: true, delay: 2_000 }
+        for _ in 0..4 { rtm_tick(mut live, mut show, p, 0.25) }
+        assert rtm_log(live, 0) == "3 4 250 250"
+        flush_guest_tracks(mut live, [show.inputs[0].id])
+        for _ in 0..4 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert rtm_log(live, 0) == "3 8 0 0"
+        for _ in 0..4 { rtm_tick(mut live, mut show, p, 0.125) }
+        assert rtm_log(live, 0) == "3 12 125 125"
+        show.switcher.recorders[0].running = false
+        rtm_tick(mut live, mut show, p, 0.125)
+        flush_guest_tracks(mut live, [show.inputs[0].id])
+        show.switcher.recorders[0].running = true
+        for n in 1..=4 {
+            rtm_tick(mut live, mut show, p, 0.0)
+            assert rtm_log(live, 0) == "3 ${n} 0 0"
+        }
+        assert live.destinations[1].status.accepted == 17
+    }
+}

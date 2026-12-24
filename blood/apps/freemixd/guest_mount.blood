@@ -118,6 +118,8 @@ priv fn hear_guests(mut live: MediaState, show: freemix.engine.ShowState, projec
     let roster = g.desk.roster.clone()
     talk_desk_tick(mut g.desk, mut g.talk, roster, g.authority, now_ms)
     let voices = begin_talkback(mut g.talk, project, show.frame_rate, samples)
+    flush_guest_lanes(mut live.plugins, g.talk)
+    flush_guest_tracks(mut live, g.talk.stale)
     if live.audio is .Some(mixer) { add_guest_voices(mixer, mut blocks, move voices) }
     guest_pictures_in(mut g.pictures, g.talk, show, project.settings.video, mut live.frames, now_ms)
     live.guests = .Some(move g)
@@ -188,6 +190,7 @@ priv fn leave_guest_talk(mut live: MediaState, session: u64) needs { freemix.gue
 priv fn close_guests(mut live: MediaState) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
     let .Some(g) = live.guests.take() else { return }
     close_talk_desk(mut g.desk, mut g.talk)
+    forget_guest_voices(mut live, mut g.talk)
     close_talkback(mut g.talk)
     close_guest_pictures(mut g.pictures, mut live.frames)
     let grants = freemix.guest.lobby_admin_grants()

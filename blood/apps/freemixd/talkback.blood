@@ -38,6 +38,8 @@ priv struct TalkPath {
     guest: u64
     generation: u64
     audio_in: bool
+    /// The `audio_term` that the sound in `voice` was sent in.
+    term: u64
     voice: freemix.audio.SourceSyncState
     out: TalkOut = TalkOut {}
 }
@@ -61,6 +63,10 @@ priv struct Talkback {
     /// This tick's talkers and length.
     talk: Vec<freemix.live_audio.TalkBlock> = []
     frames: u64 = 0
+    /// This tick's microphones, and the inputs that may still hold sound of
+    /// others. See `guest_flush`.
+    feeds: Vec<VoiceFeed> = []
+    stale: Vec<freemix.types.InputId> = []
 }
 
 priv fn new_talkback(rate: freemix.types.FrameRate) -> Talkback fails { MediaError } {
@@ -119,7 +125,7 @@ priv fn open_talk_path(mut t: Talkback, token: str) -> freemix.guest.LobbyMedia
     let media = freemix.guest.open_guest_return(mut t.desk, token)?
     let guest = media.guest.value
     t.paths.retain { p => p.guest != guest }
-    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, voice: move voice })
+    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, term: media.audio_term, voice: move voice })
     media
 }
 
@@ -230,6 +236,8 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
     t.frames = frames
     if rate != t.rate && (try retime_talkback(mut t, rate)).is_err() {
         t.lines.clear()
+        let nobody: Vec<VoiceFeed> = []
+        settle_voice_feeds(mut t, move nobody)
         return []
     }
     freemix.guest.refresh_guest_returns(mut t.desk)
@@ -237,16 +245,28 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
     t.paths.retain { p => lines.any { l => l.guest.value == p.guest && l.generation == p.generation } }
 
     let sources: Vec<freemix.live_audio.SourceBlock> = []
+    let feeds: Vec<VoiceFeed> = []
     let plans: Vec<freemix.live_audio.ReturnPlan> = []
     let routes: Vec<freemix.live_audio.TalkRoute> = []
     for line in lines {
         let guest = line.guest.value
         let .Some(i) = talk_path(t, guest, line.generation) else { continue }
         t.paths[i].audio_in = line.audio_in
+        // The permission may have ended after the queue was filled.
+        let term = freemix.guest.guest_voice_term(t.desk, line.guest, line.generation) ?? 0
+        if term != t.paths[i].term {
+            let .Ok(clean) = (try output_side(t.config)) else {
+                t.paths.retain { p => p.guest != guest }
+                continue
+            }
+            t.paths[i].voice = move clean
+            t.paths[i].term = term
+        }
         // Also while off, so that nothing old is heard later.
         let voice = pull_talk_in(mut t.paths[i].voice, frames)
         if line.audio_in {
             if line.input is .Some(input) {
+                feeds.push(VoiceFeed { input, guest, generation: line.generation, term })
                 sources.push(freemix.live_audio.SourceBlock { input, samples: voice.clone(), channels: 1, layout: .Some(.Mono) })
             }
             t.talk.push(freemix.live_audio.TalkBlock { key: guest, samples: move voice })
@@ -266,6 +286,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         plans.push(freemix.live_audio.ReturnPlan { key: TALK_PRODUCER, epoch: seat.epoch, source: .Silent, dim: false })
         t.seat = .Some(move seat)
     }
+    settle_voice_feeds(mut t, move feeds)
     // Never leave an old plan running.
     if (try t.lines.set(plans, routes)).is_err() { t.lines.clear() }
     move sources
@@ -296,12 +317,16 @@ priv fn add_guest_voices(mixer: freemix.live_audio.LiveAudio, mut blocks: Vec<fr
 }
 
 /// Step 3, in place of `render_with_headphones`. After `Topology`, rebuild
-/// the mixer and call this again; steps 1 and 2 are not repeated.
+/// the mixer and call this again; steps 1 and 2 are not repeated. Strips whose
+/// speaker changed are emptied first, in every attempt.
 priv fn render_talkback(mut mixer: freemix.live_audio.LiveAudio, project: freemix.model.Project, show: freemix.engine.ShowState,
     sources: [freemix.live_audio.SourceBlock], tracks: [freemix.live_audio.StingerSound],
     mut phones: Vec<freemix.live_audio.Headphones>, mut t: Talkback) -> freemix.live_audio.RenderReport
     fails { freemix.live_audio.RenderError } {
-    mixer.render_with_returns(project, show, sources, tracks, mut phones, mut t.lines, t.talk)?
+    flush_guest_strips(mut mixer, t)?
+    let report = mixer.render_with_returns(project, show, sources, tracks, mut phones, mut t.lines, t.talk)?
+    t.stale.clear()
+    report
 }
 
 /// Step 4, also after a tick that failed. Silence then keeps every stream's
@@ -325,6 +350,8 @@ priv fn close_talkback(mut t: Talkback) {
     t.lines.clear()
     t.paths.clear()
     t.talk.clear()
+    t.feeds.clear()
+    t.stale.clear()
     t.seat = .None
     t.desk = freemix.guest.GuestReturns.new()
 }

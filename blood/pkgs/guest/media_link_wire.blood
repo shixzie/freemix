@@ -3,11 +3,17 @@ namespace freemix.guest
 // The bytes of a guest's media requests. One request carries a guest's sound
 // or picture and its answer the studio's. Numbers are little endian.
 //
-//   request:  1, 0, 0, 0, u32 sequence, then s16 mono or a JPEG
-//   answer:   1, flags, 0, 0, u32 length, u64 number, then s16 stereo or a JPEG
+//   request:  1, cut, u16 term, u32 sequence, then s16 mono or a JPEG
+//   answer:   1, flags, u16 term, u32 length, u64 number, then s16 stereo or a JPEG
 //
 // `length` counts stereo frames, or JPEG bytes. `number` is the position of
 // the first frame in the return, or the picture's number.
+//
+// `term` is `audio_term` for sound and `video_term` for pictures. The answer
+// says which one it is now, and the page sends what it captured after that
+// under this number, or 0 while it was told none. What comes under another
+// number was captured before a permission ended, and is dropped. `cut` is 1
+// when the guest stopped sharing since the last request, and 0 otherwise.
 
 pub const MEDIA_REQUEST_HEAD: u64 = 8
 pub const MEDIA_ANSWER_HEAD: u64 = 16
@@ -32,10 +38,21 @@ pub fn media_flags(media: LobbyMedia) -> u8 {
     flags
 }
 
-/// The sequence number of a request. `None` for another format.
-pub fn media_request(body: [u8]) -> Option<u64> {
-    if body.len() < MEDIA_REQUEST_HEAD || body[0] != 1 || body[1] != 0 || body[2] != 0 || body[3] != 0 { return .None }
-    .Some(body[4].to_u64() + body[5].to_u64() * 256 + body[6].to_u64() * 65_536 + body[7].to_u64() * 16_777_216)
+/// The head of a request, as the page wrote it.
+@derive(Copy, Eq, Show)
+pub struct MediaStamp {
+    pub seq: u64
+    pub term: u64
+    pub cut: bool = false
+}
+
+/// `None` for another format.
+pub fn media_request(body: [u8]) -> Option<MediaStamp> {
+    if body.len() < MEDIA_REQUEST_HEAD || body[0] != 1 || body[1] > 1 { return .None }
+    .Some(MediaStamp {
+        seq: body[4].to_u64() + body[5].to_u64() * 256 + body[6].to_u64() * 65_536 + body[7].to_u64() * 16_777_216,
+        term: body[2].to_u64() + body[3].to_u64() * 256, cut: body[1] == 1,
+    })
 }
 
 pub fn media_samples(bytes: [u8]) -> Option<Vec<f32>> {
@@ -49,18 +66,18 @@ pub fn media_samples(bytes: [u8]) -> Option<Vec<f32>> {
     .Some(move out)
 }
 
-priv fn media_answer(flags: u8, length: u64, number: u64, room: u64) -> std.bytes.Bytes {
+priv fn media_answer(flags: u8, term: u64, length: u64, number: u64, room: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(MEDIA_ANSWER_HEAD + room)
     out.push_byte(1)
     out.push_byte(flags)
-    out.push_u16_le(0)
+    out.push_u16_le(term.to_u16())
     out.push_u32_le(length.to_u32())
     out.push_u64_le(number)
     out
 }
 
 pub fn media_sound_answer(sound: MediaSound) -> Vec<u8> {
-    let out = media_answer(media_flags(sound.media), sound.samples.len() / 2, sound.first_frame, sound.samples.len() * 2)
+    let out = media_answer(media_flags(sound.media), sound.media.audio_term, sound.samples.len() / 2, sound.first_frame, sound.samples.len() * 2)
     for v in sound.samples {
         let held: f32 = if !std.f32.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
         let n = (held * 32_767.0).to_i64()
@@ -71,7 +88,7 @@ pub fn media_sound_answer(sound: MediaSound) -> Vec<u8> {
 }
 
 pub fn media_picture_answer(picture: MediaPicture) -> Vec<u8> {
-    let out = media_answer(media_flags(picture.media), picture.jpeg.len(), picture.number, picture.jpeg.len())
+    let out = media_answer(media_flags(picture.media), picture.media.video_term, picture.jpeg.len(), picture.number, picture.jpeg.len())
     out.push_bytes(picture.jpeg.view_of())
     std.bytes.Bytes.into_vec(move out)
 }
