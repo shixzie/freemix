@@ -1,0 +1,447 @@
+namespace freemix.process
+
+// The real `Processes.Posix` layer over real children made of ordinary POSIX tools. Nothing here is
+// simulated, so these tests need `--engine native` (the default chooses it for them).
+
+priv bundle LiveRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv }
+
+/// `sh -c script sh args...`
+priv fn live_sh(script: str, args: Vec<str>) -> ProcSpec {
+    let all: Vec<str> = ["-c", script.clone(), "sh"]
+    for a in args { all.push(a.clone()) }
+    ProcSpec { program: "/bin/sh", args: all, stdout: true }
+}
+
+priv fn live_ms(since: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_sub(since) / NS_PER_MS
+}
+
+/// The next line of stdout, without its newline; empty when none comes within about two seconds.
+priv fn live_line(id: u64) -> str needs { Processes } fails { ProcError } {
+    let line: Vec<u8> = []
+    let one: [u8; 1] = [0u8; 1]
+    let idle: u64 = 0
+    while idle < 400 {
+        match Processes.read(id, .Stdout, mut one)? {
+            .Moved { .. } => {
+                if one[0] == '\n' { return std.text.from_utf8_lossy(line.view_of()) }
+                line.push(one[0])
+            }
+            .Closed => return ""
+            .Blocked => {
+                idle += 1
+                let _ = Processes.wait(id, false, 5)?
+            }
+        }
+    }
+    ""
+}
+
+/// Everything on stdout until end of file.
+priv fn live_text(id: u64) -> str needs { Processes } fails { ProcError } {
+    let out: Vec<u8> = []
+    if !slurp(id, .Stdout, mut out)? { return "no end of file" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether our own child `pid` was reaped: the system no longer knows it as a child, and it has not
+/// even a zombie's entry in Linux's process table.
+priv fn live_reaped(pid: i32) -> bool needs { std.sys.ProcSys, std.sys.Fs } fails { std.sys.IoError } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let ours = try { let _ = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?; true } catch {
+        std.os.Errno { code } => code != std.os.ECHILD,
+    }
+    if ours { return false }
+    if std.os.target() is .Linux { return !std.sys.Fs.exists("/proc/${pid}")? }
+    std.sys.ProcSys.kill(pid, 0) != 0
+}
+
+/// Whether some process, not necessarily our child, still executes. A zombie does not; the sandbox's
+/// init may take its time to collect one.
+priv fn live_runs(pid: i32) -> bool needs { std.sys.ProcSys, std.sys.Fs } {
+    if std.sys.ProcSys.kill(pid, 0) != 0 { return false }
+    if std.os.target() is .Linux {
+        let stat = try { std.sys.Fs.read_text("/proc/${pid}/stat")? } catch { _ => return false }
+        return !stat.contains(") Z ") && !stat.contains(") X ")
+    }
+    true
+}
+
+/// Waits until `pid` no longer executes, for at most about a second.
+priv fn live_dies(pid: i32) -> bool needs { std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..200 {
+        if !live_runs(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn live_pid(line: str) -> i32 { (std.num.parse_u64(line) ?? 0).to_i32() }
+
+/// This process's open descriptors, or 0 where only Linux could tell.
+priv fn live_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Linux { return std.sys.Fs.list("/proc/self/fd")?.len() }
+    0
+}
+
+/// The lowest free descriptor: rises with every one leaked, on every system.
+priv fn live_lowest() -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.Libc.open("/dev/null", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    std.sys.close_raw(fd)
+    fd
+}
+
+test "posix live: exit codes and deadly signals are told apart, and the child is reaped" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let cases: Vec<(str, ProcExit)> = [
+            ("exit 0", ProcExit.Code { code: 0 }),
+            ("exit 1", ProcExit.Code { code: 1 }),
+            ("exit 143", ProcExit.Code { code: 143 }),
+            ("exit 255", ProcExit.Code { code: 255 }),
+            ("kill -TERM $$$$", ProcExit.Signal { number: 15 }),
+            ("kill -KILL $$$$", ProcExit.Signal { number: 9 }),
+            ("kill -HUP $$$$", ProcExit.Signal { number: 1 }),
+        ]
+        for c in cases {
+            let id = Processes.start(live_sh(c.0, []))?
+            let pid = Processes.poll_once(id)?.pid
+            assert finish(id)? == .Some(c.1)
+            assert live_reaped(pid)?
+            // The answer stays, and nothing more happens to the number.
+            Processes.stop(id, StopPolicy { drain_ms: 0, terminate_ms: 0 })?
+            assert Processes.poll_once(id)?.phase == .Exited { exit: c.1 }
+            Processes.release(id)?
+        }
+        let yes = Processes.start(ProcSpec { program: "true" })?
+        let no = Processes.start(ProcSpec { program: "false" })?
+        assert finish(yes)? == .Some(.Code { code: 0 }) && finish(no)? == .Some(.Code { code: 1 })
+    } }
+}
+
+test "posix live: a child sees end of input when stdin is closed and not before" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let spec = live_sh("cat; printf '|end'; exit 4", [])
+        spec.stdin = true
+        let id = Processes.start(spec)?
+        // Another child started meanwhile must not hold this one's input open.
+        let other = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+        assert Processes.write(id, .Stdin, b"hello\n")? == .Moved { bytes: 6 }
+        assert live_line(id)? == "hello"
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert Processes.poll_once(id)?.phase == .Running
+        Processes.close(id, .Stdin)?
+        assert live_text(id)? == "|end"
+        assert finish(id)? == .Some(.Code { code: 4 })
+        Processes.abort(other)?
+    } }
+}
+
+test "posix live: floods on stdout and stderr pass a small reader without deadlock or hoarding" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        // Four megabytes on each, 64 times what a pipe holds.
+        let spec = live_sh("yes errors | head -c 4194304 >&2 & yes | head -c 4194304; wait; exit 6", [])
+        spec.stderr_limit = 4096
+        let id = Processes.start(spec)?
+        // Nobody reads yet: the pipes push back, the child waits, and nothing is stored for it.
+        std.sys.Clock.sleep(std.time.millis(50))
+        let early = Processes.poll_once(id)?
+        assert early.phase == .Running && early.stderr_bytes <= STDERR_ROUNDS * 8192
+        let small: [u8; 1024] = [0u8; 1024]
+        let got: u64 = 0
+        let ended = false
+        for _ in 0..200_000 {
+            match Processes.read(id, .Stdout, mut small)? {
+                .Moved { bytes } => got += bytes
+                .Closed => {
+                    ended = true
+                    break
+                }
+                .Blocked => {
+                    let _ = Processes.poll_once(id)?
+                    let _ = Processes.wait(id, false, 5)?
+                }
+            }
+        }
+        assert ended && got == 4_194_304
+        assert finish(id)? == .Some(.Code { code: 6 })
+        let tail = Processes.stderr(id)?
+        assert tail.bytes.len() == 4096 && tail.dropped == 4_194_304 - 4096
+    } }
+}
+
+test "posix live: the kept stderr never grows past twice its limit" {
+    let c = Child { id: 1, pid: 0, has_stdin: false, has_stdout: false, extra_kind: .Off, limit: 1000 }
+    let piece: [u8; 700] = [7u8; 700]
+    for _ in 0..1000 {
+        keep_tail(mut c, piece)
+        assert c.tail.len() <= 2000
+    }
+    assert c.seen == 700_000 && tail_of(c).bytes.len() == 1000 && tail_of(c).dropped == 699_000
+}
+
+test "posix live: a departed reader ends a flooding child by SIGPIPE" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        // This process ignores SIGPIPE; its children must not inherit that.
+        let id = Processes.start(ProcSpec { program: "yes", stdout: true })?
+        assert live_line(id)? == "y"
+        Processes.close(id, .Stdout)?
+        assert finish(id)? == .Some(.Signal { number: 13 })
+    } }
+}
+
+test "posix live: a child that ignores SIGTERM is killed at its deadline and reaped" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let id = Processes.start(live_sh("trap '' TERM; echo ready; while :; do sleep 1; done", []))?
+        assert live_line(id)? == "ready"
+        let pid = Processes.poll_once(id)?.pid
+        let since = std.sys.Clock.now()
+        Processes.stop(id, StopPolicy { drain_ms: 40, terminate_ms: 120 })?
+        let asked = false
+        let exit: Option<ProcExit> = .None
+        for _ in 0..500 {
+            let phase = Processes.poll_once(id)?.phase
+            if phase is .Terminating { asked = true }
+            if phase is .Exited { exit: how } {
+                exit = .Some(how)
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        let took = live_ms(since)
+        assert asked && exit == .Some(.Signal { number: 9 })
+        assert took >= 160 && took < 1500
+        assert live_reaped(pid)?
+    } }
+}
+
+test "posix live: grandchildren in the group end with an abort, a stop and a leader's own exit" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        // The grandchild ignores SIGTERM, so only the group's SIGKILL can end it.
+        let helper = "sh -c 'trap \"\" TERM; echo $$$$; exec sleep 30' & "
+        let aborted = Processes.start(live_sh("${helper} wait", []))?
+        let a = live_pid(live_line(aborted)?)
+        assert a > 1 && live_runs(a)
+        Processes.abort(aborted)?
+        assert live_dies(a)
+
+        let stopped = Processes.start(live_sh("${helper} wait", []))?
+        let b = live_pid(live_line(stopped)?)
+        assert b > 1 && live_runs(b)
+        Processes.stop(stopped, StopPolicy { drain_ms: 0, terminate_ms: 5000 })?
+        assert finish(stopped)? == .Some(.Signal { number: 15 })
+        assert live_dies(b)
+
+        let left = Processes.start(live_sh("${helper} read x; exit 3", []))?
+        let c = live_pid(live_line(left)?)
+        assert c > 1
+        assert finish(left)? == .Some(.Code { code: 3 })
+        assert live_dies(c)
+    } }
+}
+
+test "posix live: a grandchild that leaves the group for its own session is out of reach" {
+    // The known limit of a process group. `setsid` is a Linux tool.
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig } { provide { Processes.Posix } {
+        let id = Processes.start(live_sh("setsid sh -c 'echo $$$$; exec sleep 5' & wait", []))?
+        let pid = live_pid(live_line(id)?)
+        assert pid > 1
+        Processes.abort(id)?
+        std.sys.Clock.sleep(std.time.millis(30))
+        let survived = live_runs(pid)
+        let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+        assert survived && live_dies(pid)
+    } }
+}
+
+test "posix live: failed and finished spawns leak no descriptor and no zombie" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let codes: Vec<i32> = []
+        let bad: Vec<ProcSpec> = [
+            ProcSpec { program: "freemix-no-such-program", stdin: true, stdout: true, extra: .ToChild },
+            ProcSpec { program: "/dev/null", stdin: true, stdout: true, extra: .FromChild },
+            ProcSpec { program: "true", cwd: .Some("/freemix/no/such/directory"), stdout: true },
+        ]
+        let before = live_fds()?
+        let lowest = live_lowest()?
+        for round in 0..60 {
+            for spec in bad {
+                let code: i32 = try { let _ = Processes.start(spec)?; 0 } catch {
+                    ProcError.SpawnFailed { program, code } if program == spec.program => code,
+                    _ => -1,
+                }
+                if round == 0 { codes.push(code) }
+            }
+            let id = Processes.start(ProcSpec { program: "true", stdin: true, stdout: true, extra: .FromChild })?
+            if round % 2 == 0 {
+                assert finish(id)? is .Some(_)
+                Processes.release(id)?
+            } else {
+                Processes.abort(id)?
+            }
+        }
+        assert codes == [std.os.ENOENT, 13i32, std.os.ENOENT]
+        assert live_fds()? == before && live_lowest()? == lowest
+        assert ProcessShutdown.remaining() == 0
+    } }
+}
+
+test "posix live: the child gets exactly the arguments and environment it was given" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let given = Processes.start(ProcSpec { program: "/usr/bin/env", env: .Some(["FM_ONLY=one two"]), stdout: true })?
+        assert live_text(given)? == "FM_ONLY=one two\n"
+        let none: Vec<str> = []
+        let empty = Processes.start(ProcSpec { program: "/usr/bin/env", env: .Some(none), stdout: true })?
+        assert live_text(empty)? == ""
+        // None is documented to pass on everything this process has.
+        let inherited = Processes.start(ProcSpec { program: "/usr/bin/env", stdout: true })?
+        let want = std.bytes.Bytes.new()
+        for e in std.sys.inherited_env() { want.push_str("${e}\n") }
+        assert live_text(inherited)? == want.to_str()?
+        let args = Processes.start(live_sh("printf '<%s>' \"$$0\" \"$$@\"", ["a b", "", "$$HOME", "*"]))?
+        assert live_text(args)? == "<sh><a b><><$$HOME><*>"
+    } }
+}
+
+test "posix live: a child inherits no descriptor besides its own ports" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        // A descriptor without close-on-exec, as one this process was itself started with would be.
+        let kept = std.os.Libc.open("/dev/null", std.os.O_RDONLY, 0)?
+        let _ = std.os.Libc.fcntl(kept, std.os.F_SETFD, 0)?
+        let sibling = Processes.start(ProcSpec { program: "cat", stdin: true, stdout: true, extra: .ToChild })?
+        let probe = Processes.start(live_sh("test -e /dev/fd/$$1 && echo open || echo shut", ["${kept}"]))?
+        let seen = live_line(probe)?
+        let plain: Vec<str> = []
+        let ported: Vec<str> = []
+        if std.os.target() is .Linux {
+            let a = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+            for e in std.sys.Fs.list("/proc/${Processes.poll_once(a)?.pid}/fd")? { plain.push(e.name.clone()) }
+            for e in std.sys.Fs.list("/proc/${Processes.poll_once(sibling)?.pid}/fd")? { ported.push(e.name.clone()) }
+            Processes.abort(a)?
+        }
+        std.sys.close_raw(kept)
+        assert seen == "shut"
+        if std.os.target() is .Linux {
+            plain.sort()
+            ported.sort()
+            assert plain == ["0", "1", "2"]
+            assert ported == ["0", "1", "2", "3"]
+        }
+    } }
+}
+
+test "posix live: a child collected elsewhere is Unknown, and its number is never signalled" {
+    // The table's own view: the child is gone before the abort looks.
+    provide { LiveRig } {
+        let e = Ending {}
+        let t = Table { next: 1, children: [] }
+        let id = start_child(mut t, ProcSpec { program: "true" })?
+        let pid = t.children[0].pid
+        let status = std.sys.SpawnStatus { value: 0 }
+        assert id == 1 && std.sys.ProcSys.wait(pid, mut status, 0)? == pid
+        let hits: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+        let got = abort_counted(mut e, pid, hits)
+        close_child(mut t.children[0])
+        let signals = std.sync.Mutex.into_inner(move hits)
+        assert got == .Some(.Unknown) && signals == 0
+    }
+}
+
+/// The real system calls, counting signals.
+priv layer CountedExits(hits: std.sync.Mutex<u64>): ChildExits needs { std.sys.ProcSys } {
+    fn reap(pid: i32) -> Option<ProcExit> { reap_pid(pid) }
+    fn signal(pid: i32, sig: i32) {
+        hits.with { mut n => n += 1 }
+        signal_pid(pid, sig)
+    }
+}
+
+priv fn abort_counted(mut e: Ending, pid: i32, hits: std.sync.Mutex<u64>) -> Option<ProcExit>
+    needs { std.sys.ProcSys, std.sys.Clock } {
+    provide { CountedExits(hits) } { abort_pid(mut e, pid) }
+}
+
+test "posix live: shutdown ends every kind of child under one deadline and lets finalizers finish" {
+    provide { LiveRig } {
+        let dir = std.test.TempDir.with_prefix("fmlive")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(std.test.TempDir.path(dir), "saved")
+        provide { Processes.Posix } {
+            let stubborn: Vec<u64> = []
+            for _ in 0..3 {
+                stubborn.push(Processes.start(live_sh("trap '' TERM; echo ready; while :; do sleep 1; done", []))?)
+            }
+            // Like an encoder: told to stop, it logs, writes its trailer and only then exits.
+            let saver = Processes.start(live_sh(
+                "trap 'echo stopping >&2; echo trailer > \"$$1\"; exit 5' TERM; echo ready; while :; do sleep 1; done", [file.clone()]
+            ))?
+            let willing = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+            let done = Processes.start(ProcSpec { program: "true" })?
+            for id in stubborn { assert live_line(id)? == "ready" }
+            assert live_line(saver)? == "ready"
+            assert finish(done)? == .Some(.Code { code: 0 })
+            let pids: Vec<i32> = [Processes.poll_once(saver)?.pid, Processes.poll_once(willing)?.pid]
+            for id in stubborn { pids.push(Processes.poll_once(id)?.pid) }
+
+            ProcessShutdown.begin()
+            assert ProcessShutdown.remaining() == 5
+            ProcessShutdown.seal()
+            let fds = live_fds()?
+            let refused = try { let _ = Processes.start(ProcSpec { program: "true" })?; false } catch {
+                ProcError.ShuttingDown => true,
+                _ => false,
+            }
+            assert refused && live_fds()? == fds
+
+            let since = std.sys.Clock.now()
+            assert ProcessShutdown.finish() == 0
+            let took = live_ms(since)
+            // One SIGTERM window for all three stubborn ones, not one each.
+            assert took >= 500 && took < 1000
+            assert ProcessShutdown.remaining() == 0
+            for pid in pids { assert live_reaped(pid)? }
+            assert Processes.poll_once(willing)?.phase == .Exited { exit: .Signal { number: 15 } }
+            for id in stubborn { assert Processes.poll_once(id)?.phase == .Exited { exit: .Signal { number: 9 } } }
+            assert Processes.poll_once(saver)?.phase == .Exited { exit: .Code { code: 5 } }
+            assert std.sys.Fs.read_text(file)? == "trailer\n"
+            // Some shells also report their helper's end there.
+            assert std.text.from_utf8_lossy(Processes.stderr(saver)?.bytes.view_of()).ends_with("stopping\n")
+            let again = std.sys.Clock.now()
+            assert ProcessShutdown.finish() == 0 && live_ms(again) < 100
+        }
+    }
+}
+
+/// The real system calls, except that `spared` gets no signal, as if the system could not end it.
+/// No ordinary tool survives SIGKILL.
+priv layer SparingExits(spared: i32): ChildExits needs { std.sys.ProcSys } {
+    fn reap(pid: i32) -> Option<ProcExit> { reap_pid(pid) }
+    fn signal(pid: i32, sig: i32) { if pid != spared { signal_pid(pid, sig) } }
+}
+
+test "posix live: the finish names the one real child that survived, and gets it once it can" {
+    provide { LiveRig } {
+        let t = Table { next: 1, children: [] }
+        for _ in 0..3 { let _ = start_child(mut t, ProcSpec { program: "sleep", args: ["30"] })? }
+        let left: Vec<i32> = []
+        for c in t.children { left.push(c.pid) }
+        let pids = left.clone()
+        let ended: Vec<(i32, ProcExit)> = []
+        let since = std.sys.Clock.now()
+        provide { SparingExits(pids[1]) } { finish_all(mut t.ending, mut left, mut ended) }
+        let took = live_ms(since)
+        let told = left.clone()
+        let alive = live_runs(pids[1])
+        // A later finish does not wait, but its SIGKILL is real now.
+        provide { PosixExits } { finish_all(mut t.ending, mut left, mut ended) }
+        for _ in 0..200 {
+            if left.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+            provide { PosixExits } { finish_all(mut t.ending, mut left, mut ended) }
+        }
+        for c in mut t.children { close_child(mut c) }
+        assert told == [pids[1]] && alive && took >= 2000 && took < 2600
+        assert left.is_empty() && ended.len() == 3
+        for pid in pids { assert live_reaped(pid)? }
+    }
+}

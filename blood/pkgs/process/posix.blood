@@ -9,6 +9,10 @@ priv const SPAWN_CLOEXEC_DEFAULT: i16 = if std.os.linux() { 0 } else { 16384 }
 priv const MAX_ROUNDS: u64 = 1024
 priv const STDERR_ROUNDS: u64 = 32
 priv const NS_PER_MS: u64 = 1_000_000
+/// Linux descriptors below this are checked for being inheritable. The numbers a parent process
+/// hands down are low ones.
+priv const INHERIT_SCAN: u64 = 1024
+priv const F_GETFD: i32 = 1
 
 priv struct Child {
     id: u64
@@ -119,6 +123,22 @@ priv fn checked(rc: i32) fails { std.os.Errno } {
     if rc != 0 { fail std.os.Errno { code: rc } }
 }
 
+/// Marks whatever this process holds without close-on-exec, so that no child keeps it. Darwin's
+/// spawn does this by itself. A socket or file this process was started with would otherwise stay
+/// open in every child. Descriptors 0 to 2 are replaced in the child and stay as they are.
+priv fn keep_private() needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { return }
+    for n in 3..INHERIT_SCAN {
+        let fd = n.to_i32()
+        let flags = try { std.os.Libc.fcntl(fd, F_GETFD, 0)? } catch { _ => continue }
+        if flags & std.os.FD_CLOEXEC != 0 { continue }
+        // Another thread may have closed it since.
+        try { std.sys.close_on_exec(fd)? } catch {
+            std.os.Errno { code } => if code != std.os.EBADF { fail std.os.Errno { code } },
+        }
+    }
+}
+
 priv fn fill_actions(spec: ProcSpec, e: Ends, mut a: std.sys.SpawnActions)
     needs { std.sys.ProcSys } fails { std.os.Errno } {
     if e.in_child >= 0 {
@@ -194,6 +214,7 @@ priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
     let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
     let e = Ends {}
     let got: Result<i32, i32> = try {
+        keep_private()?
         open_ends(spec, mut e)?
         .Ok(spawn_child(spec, e)?)
     } catch {
@@ -247,10 +268,14 @@ priv fn close_port(mut c: Child, port: ProcPort) needs { std.os.Libc } {
     }
 }
 
-priv fn close_child(mut c: Child) needs { std.os.Libc } {
+priv fn close_ports(mut c: Child) needs { std.os.Libc } {
     shut(mut c.stdin)
     shut(mut c.stdout)
     shut(mut c.extra)
+}
+
+priv fn close_child(mut c: Child) needs { std.os.Libc } {
+    close_ports(mut c)
     shut(mut c.errors)
 }
 
@@ -447,15 +472,16 @@ priv fn end_child(mut c: Child, mut ending: Ending) -> bool needs { std.os.Libc,
     true
 }
 
-/// Closes the pipes of running children first, so each sees its end of input at once, then ends all
-/// together. Answers how many are left.
+/// Closes the ports of running children first, so each sees its end of input at once, then ends all
+/// together. Answers how many are left. Stderr closes last: a child that logs while it finalizes a
+/// file on SIGTERM would otherwise die of SIGPIPE before the file is complete.
 priv fn finish_table(mut t: Table) -> u64 needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     let left: Vec<i32> = []
     for c in mut t.children {
         // The number of a reaped child may already belong to another process.
         if exited(c) { continue }
         drain_stderr(mut c)
-        close_child(mut c)
+        close_ports(mut c)
         left.push(c.pid)
     }
     let ended: Vec<(i32, ProcExit)> = []
@@ -464,6 +490,8 @@ priv fn finish_table(mut t: Table) -> u64 needs { std.os.Libc, std.sys.ProcSys, 
         if exited(c) { continue }
         c.phase = .Killing
         for e in ended { if e.0 == c.pid { c.phase = .Exited { exit: e.1 } } }
+        drain_stderr(mut c)
+        shut(mut c.errors)
     }
     left.len()
 }

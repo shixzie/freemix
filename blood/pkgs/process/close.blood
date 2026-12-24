@@ -39,8 +39,10 @@ priv fn seal_ending(mut e: Ending) {
     e.sealed = true
 }
 
-/// Kills an unreaped child and waits for its end as long as `e` allows. None if it goes on.
+/// Kills a child and waits for its end as long as `e` allows. None if it goes on.
 priv fn abort_pid(mut e: Ending, pid: i32) -> Option<ProcExit> needs { ChildExits, std.sys.Clock } {
+    // Looked at first: once a child is collected, here or elsewhere, its number may be another's.
+    if ChildExits.reap(pid) is .Some(exit) { return .Some(exit) }
     ChildExits.signal(pid, std.sys.SIGKILL)
     let window = if e.begun { std.num.min<u64>(SHUTDOWN_ABORT_NS, e.aborts_ns) } else { ABORT_WAIT_NS }
     let since = std.sys.Clock.now()

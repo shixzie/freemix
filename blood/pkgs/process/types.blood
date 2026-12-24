@@ -33,7 +33,12 @@ pub enum ExtraPipe { Off, ToChild, FromChild }
 pub enum ProcPort { Stdin, Stdout, Extra }
 
 /// `program` is a path or a `PATH` name and `args` follow it verbatim; no shell is involved.
-/// An unrequested stdin or stdout is `/dev/null`.
+/// An unrequested stdin or stdout is `/dev/null`, and no other descriptor of this process is passed
+/// on. Every user of the machine can read `args`, so secrets belong in `env` or on a pipe.
+///
+/// The child leads a process group. Whatever ends the child also kills what is left of that group,
+/// at once and by SIGKILL, so a program with work to finish must be the child itself and not a
+/// shell's. A grandchild that moves to another group or session (`setsid`) is out of reach.
 @derive(Eq, Show)
 pub struct ProcSpec {
     pub program: str
@@ -144,7 +149,7 @@ pub service Processes {
 /// Call `begin`, stop everything in the usual order, finalize recordings, then call `finish`.
 pub service ProcessShutdown {
     /// From now on all `Processes.abort` calls share SHUTDOWN_ABORTS_NS of waiting, and none waits
-    /// longer than SHUTDOWN_ABORT_NS. Without time left an abort still kills, but only looks once.
+    /// longer than SHUTDOWN_ABORT_NS. Without time left an abort still kills, but does not wait.
     /// Its answer stays true: `Ok` means reaped, and a child it reports as `StillRunning` is kept
     /// for `finish`. Nothing else changes, so children may still finish by themselves.
     fn begin()
@@ -153,7 +158,8 @@ pub service ProcessShutdown {
     /// Children not reaped yet, including those whose owner gave up on them. Never waits.
     fn remaining() -> u64
     /// Ends every child that is left within one deadline of CLOSE_TERM_NS + CLOSE_KILL_NS, and
-    /// answers how many the system still has not ended. Includes `seal`. A later call, and the
+    /// answers how many the system still has not ended. Their ports close first, but stderr stays
+    /// open so that a child may log while it finishes. Includes `seal`. A later call, and the
     /// end of the layer's scope, look once more without waiting. Children can still be polled
     /// and released.
     fn finish() -> u64

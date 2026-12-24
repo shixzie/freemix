@@ -30,7 +30,7 @@ test "process shutdown: aborts share one wait, answer truthfully and still kill 
         for pid in 105..140 { assert abort_pid(mut e, pid.to_i32()) is .None }
         let s = SimStage.look()
         assert s.now_ns == SHUTDOWN_ABORTS_NS && e.aborts_ns == 0 && !s.misused
-        assert s.kids.all({ k => k.kills == 1 && k.terms == 0 }) && s.kids[39].looks == 1
+        assert s.kids.all({ k => k.kills == 1 && k.terms == 0 }) && s.kids[39].looks == 2
         // Shutdown has begun, but nothing is refused yet.
         assert !e.sealed && !e.finished
     } }
