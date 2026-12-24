@@ -1,0 +1,50 @@
+namespace freemix_cli_main
+
+test "settings mount: the root parser accepts a starter rehearsal, requires a project and lists the command" {
+    let args: Vec<str> = ["settings", "show.freemix", "starter", "take"]
+    assert parse_cli(args)? is .Settings { call } && call.action is .Import { apply: false, .. }
+    assert (try parse_cli(["settings", "starter"])).is_err()
+    assert help_text().contains(settings_help())
+}
+
+priv fn sxm_session() -> CliSession fails { CliFailure } {
+    let project = default_project("Show")?
+    let show = freemix.engine.from_project(project) catch { _ => fail CliFailure.domain("show") }
+    CliSession { project, show, revision: 5, head_sequence: 5 }
+}
+
+test "settings mount: errors hide paths, names and text from files" {
+    assert settings_quiet("`/Users/ana/a.freemix` does not exist", "/Users/ana/a.freemix") == "(hidden) does not exist"
+    assert settings_quiet("cannot open /private/Users/Ana B/journal", "a.freemix") == "a file or folder could not be used"
+    let quoted = settings_quiet("invalid shortcut action token `title_text.2.1.5345`; and \"Lower \\\"x\\\"\" again", "")
+    assert !quoted.contains("5345") && !quoted.contains("Lower") && quoted.contains("invalid shortcut action")
+    assert settings_quiet("file is not UTF-8 text", "") == "file is not UTF-8 text"
+}
+
+test "settings mount: reports count what is pending, saved, unsure and ignored" {
+    let text = settings_partial(2, 5, 9, "no space")
+    for part in ["no space", "2 of 5", "revision 9", "edit 3 may", "2 were not tried"] { assert text.contains(part) }
+    assert settings_pending(3, 9).contains("3 shortcut edits pending") && settings_pending(0, 9).contains("Nothing is pending")
+    assert settings_console_note(0).is_empty() && settings_console_note(4).contains("4 console settings in this file are ignored")
+}
+
+test "settings mount: a project folder is never an export destination" {
+    for folder in ["/a/show.freemix", "/a/show.freemix/journal", "/a/Show.FREEMIX/x", "/.freemix"] { assert settings_in_bundle(folder) }
+    for folder in ["/", "/a/freemix", "/a/show.freemix.old", "/a/b"] { assert !settings_in_bundle(folder) }
+    let above = settings_folders("/a/b")
+    assert above.len() == 3 && above[0] == "/" && above[1] == "/a" && above[2] == "/a/b"
+}
+
+test "settings mount: a plan is rehearsed, holds the revision guard and gives no edits on a conflict" {
+    let session = sxm_session()?
+    let .Ok(source) = freemix.studio.settings_starter("take", [1, 2]) else { assert false; return }
+    let (plan, steps) = settings_plan(session, source, "stop")?
+    assert plan.ready && steps.len() == 2 && session.show.shortcuts.is_empty()
+    assert (try settings_expect(session, .Some(4))) is .Err(why) && why.message.contains("nothing was changed")
+    assert (try settings_expect(session, .Some(5))).is_ok() && (try settings_expect(session, .None)).is_ok()
+    let made = freemix.engine.step(session.show, steps[0])
+    session.show = made.show.clone()
+    let .Ok(fade) = freemix.studio.settings_starter("take", [2]) else { assert false; return }
+    let (clash, none) = settings_plan(session, fade, "stop")?
+    assert !clash.ready && none.is_empty()
+}

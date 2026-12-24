@@ -1,0 +1,64 @@
+namespace freemix_cli_main
+
+// Code Mode: an agent sends a short program in a small part of JavaScript
+// instead of one request per step. A program can read, decide and change the
+// show through `AgentMethods`. There is nothing else in it to reach: no
+// files, network, clock, loops or functions of its own.
+
+priv const AGENT_CODE_HELP: str = r#"Write a short program in this subset of JavaScript. Send statements, not a function.
+
+const show = await fm.show.get({});
+if (show.program === null) throw new Error("no program");
+const { items } = await fm.inputs.list({ limit: 5 });
+return { program: show.program, live: items.filter(i => i.live).map(i => i.name) };
+
+statement   const NAME = value;  const { a, b: c } = value;  let NAME = value;  NAME = value;
+            if (value) ... else ...   return value;   throw new Error(text);   { ... }
+call        await fm.domain.method({ field: value })   One object, written in place. Not in callbacks.
+value       "text"  'text'  `text ${value}`  12.5  true  false  null  undefined
+            { a: value, name }   [value, value]   (value)
+member      value.name   value["name"]   list[0]   value?.name   list.length   text.length
+operators   !  -  *  /  %  +  <  <=  >  >=  ===  !==  &&  ||  ??  a ? b : c   (== null and != null too)
+lists       map filter find findIndex some every, with item => value or (item, index) => value
+            includes at slice join
+text        includes startsWith endsWith toLowerCase toUpperCase trim
+
+Not available: loops, functions, classes, spread, try, Promise, imports, sorting, summing.
+The whole program is checked before the first call: names, methods and field names.
+A field that is undefined stops the call before it is sent.
+Calls run one at a time, in order, and are never retried. A failure stops the program and lists
+the changes already accepted in "completed". Do not send those again.
+Answers {"result": returned value, "completed": [receipts of accepted changes], "calls": count}.
+Limits: 16 KiB of code, 16 calls written out, 64 KiB of arguments per call, 256 KiB of result."#
+
+priv fn agent_code_help() -> str { AGENT_CODE_HELP }
+
+/// Changes accepted before the failure come first. Sending the program again
+/// would repeat them, so it is no longer offered for a retry.
+priv fn code_stopped(before: Vec<std.json.Value>, e: AgentError) -> AgentError {
+    let report = e.clone()
+    if before.is_empty() { return report }
+    let completed = before.clone()
+    completed.append_cloned(e.completed)
+    report.completed = move completed
+    report.retryable = false
+    report
+}
+
+/// Runs one program. Nothing is called until all of it has been checked.
+priv fn agent_code(code: str) -> std.json.Value needs { AgentMethods } fails { AgentError } {
+    let plan = code_plan(code)?
+    for i in 0..plan.calls.len() {
+        let path = plan.calls[i].path.clone()
+        plan.calls[i].write = AgentMethods.check(path, plan.calls[i].fields) catch { e => fail code_named(e, path) }
+    }
+    let m = CodeMachine { cells: plan.cells.clone(), slots: std.Vec.filled<u64>(plan.slots, CODE_UNDEFINED) }
+    let result = code_run(plan, mut m) catch { e => fail code_stopped(m.completed, e) }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for receipt in m.completed { items.push(receipt.clone()) }
+    let answer = std.json.object()
+    answer.push("result", result)
+    answer.push("completed", .List { items: move items })
+    answer.push("calls", std.json.Value.from_u64(m.calls))
+    answer.finish()
+}

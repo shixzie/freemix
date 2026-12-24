@@ -101,8 +101,9 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
     // A repeated key gets its first receipt before anything else is checked.
     for row in s.prod.done {
         if row.0 != c.idempotency_key { continue }
-        if row.1 != c.id { return pt_result(dt_refused(c.id, s.revision, "conflict", "key reused")) }
-        return pt_result(.Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None })
+        // The daemon's own answer, also for a key that belongs to another change.
+        return pt_result(freemix.control.peer_reply(c.id, c.id,
+            .Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None }, s.revision))
     }
     if s.race {
         s.race = false

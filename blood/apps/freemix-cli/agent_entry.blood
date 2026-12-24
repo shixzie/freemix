@@ -1,0 +1,204 @@
+namespace freemix_cli_main
+
+// Only process launch options can grant access. No project, token or
+// endpoint can be selected by an incoming MCP call or by Code Mode.
+priv const AGENT_HELP: str = r#"
+Agents:
+  freemix-cli agent search [QUERY] [--all] [--offset N] [--limit N]
+  freemix-cli agent call METHOD [JSON|-] --control 127.0.0.1:PORT
+  freemix-cli code --control 127.0.0.1:PORT [--eval PROGRAM]
+  freemix-cli mcp --control 127.0.0.1:PORT
+  freemix-cli agent help
+  Search is offline. Code reads stdin to EOF without --eval; call reads stdin with -.
+  mcp uses newline-delimited JSON-RPC over stdin/stdout, with tools, resources and prompts. Never pass credentials in argv.
+  Supply FREEMIX_CONTROL_TOKEN in the environment. Default: inspect only.
+  Options: --timeout-ms 50..10000 (per call), --project ID, --grant NAME[,NAME...].
+  Grant names: graphics-read, switch, edit, media, audio, plugins, clocks, automation,
+  record, stream, replay, history. Every write grant needs --project.
+"#
+
+@derive(Copy, Eq, Show)
+priv enum AgentMode { Help, Search, Call, Execute, Mcp }
+
+priv struct AgentLaunch {
+    mode: AgentMode
+    access: AgentAccess = AgentAccess {}
+    path: str = ""
+    text: Option<str> = .None
+    all: bool = false
+    offset: u64 = 0
+    limit: u64 = 8
+}
+
+priv fn is_agent_command(args: Vec<str>) -> bool {
+    !args.is_empty() && (args[0] is "agent" | "mcp" | "code")
+}
+
+priv fn agent_usage() -> AgentError {
+    agent_error("usage", "Check the launch options with freemix-cli agent help.")
+}
+
+priv fn agent_option_number(value: str, low: u64, high: u64) -> u64 fails { AgentError } {
+    let n = std.num.parse_u64(value) catch { _ => fail agent_usage() }
+    if n < low || n > high || value != "${n}" { fail agent_usage() }
+    n
+}
+
+priv fn agent_grants(mut access: AgentAccess, value: str) fails { AgentError } {
+    if value.is_empty() || value.ends_with(",") { fail agent_usage() }
+    for grant in value.split(",") {
+        let valid = false
+        for named in AGENT_GRANTS { if grant == named { valid = true; break } }
+        if !valid || access.grants.contains(grant) {
+            fail agent_error("usage", "Use each named grant once. Wildcards and role overrides are refused.")
+        }
+        access.grants.push(grant.clone())
+    }
+}
+
+priv fn agent_launch(args: Vec<str>) -> AgentLaunch fails { AgentError } {
+    if !is_agent_command(args) { fail agent_usage() }
+    if args.len() == 2 && (args[1] is "help" | "--help" | "-h") { return AgentLaunch { mode: .Help } }
+    let mode: AgentMode = match args[0] {
+        "mcp" => .Mcp,
+        "code" => .Execute,
+        _ => match remote_word(args, 1) {
+            "search" => .Search, "call" => .Call, _ => fail agent_usage(),
+        },
+    }
+    let launch = AgentLaunch { mode }
+    let i: u64 = if args[0] == "agent" { 2 } else { 1 }
+    if mode == .Call {
+        let path = remote_word(args, i)
+        if path.len() > 96 || path.starts_with("--") || !agent_identifier(path) { fail agent_usage() }
+        launch.path = path
+        i += 1
+        launch.text = .Some("{}")
+    }
+    if (mode is .Search | .Call) && i < args.len() && !args[i].starts_with("--") {
+        if mode == .Search { launch.path = args[i].clone() }
+        else if args[i] == "-" { launch.text = .None }
+        else { launch.text = .Some(args[i].clone()) }
+        i += 1
+    }
+    let seen: Vec<str> = []
+    while i < args.len() {
+        let key = args[i]
+        if key != "--grant" {
+            if seen.contains(key) { fail agent_usage() }
+            seen.push(key.clone())
+        }
+        i += 1
+        if key == "--all" && mode == .Search { launch.all = true; continue }
+        if i >= args.len() { fail agent_usage() }
+        let value = args[i]
+        i += 1
+        match key {
+            "--control" => {
+                let _ = remote_address(value) catch { _ => fail agent_error("usage", "Use a loopback --control address: 127.0.0.1:PORT.") }
+                launch.access.endpoint = value.clone()
+            },
+            "--timeout-ms" => launch.access.timeout_ms = agent_option_number(value, 50, 10_000)?,
+            "--project" => {
+                if value.len() > 128 || value.starts_with("--") || !agent_identifier(value) { fail agent_usage() }
+                launch.access.project = value.clone()
+            },
+            "--grant" => agent_grants(mut launch.access, value)?,
+            "--eval" if mode == .Execute => launch.text = .Some(value.clone()),
+            "--limit" if mode == .Search => launch.limit = agent_option_number(value, 1, 20)?,
+            "--offset" if mode == .Search => launch.offset = agent_option_number(value, 0, 65_535)?,
+            _ => fail agent_usage(),
+        }
+    }
+    if mode != .Search && launch.access.endpoint.is_empty() { fail agent_error("usage", "Supply --control 127.0.0.1:PORT.") }
+    for grant in launch.access.grants {
+        if grant != "graphics-read" && launch.access.project.is_empty() {
+            fail agent_error("usage", "Pin --project to the ID from show.get before enabling writes.")
+        }
+    }
+    move launch
+}
+
+priv fn agent_input(launch: AgentLaunch, limit: u64) -> str needs { std.sys.Stdio } fails { AgentError } {
+    if launch.text is .Some(text) {
+        if text.len() > limit { fail agent_error("too_large", "Input exceeds ${limit} bytes.") }
+        return text.clone()
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let room = limit + 1 - bytes.len()
+        let read = std.sys.Stdio.read_in_max(mut bytes, room) catch { _ => fail agent_error("io", "Could not read standard input.") }
+        if bytes.len() > limit { fail agent_error("too_large", "Input exceeds ${limit} bytes.") }
+        if read == 0 { break }
+    }
+    bytes.to_str() catch { _ => fail agent_error("encoding", "Supply UTF-8 text.") }
+}
+
+priv fn agent_once(launch: AgentLaunch) -> std.json.Value needs { AgentTools, std.sys.Stdio } fails { AgentError } {
+    let args = std.json.object()
+    match launch.mode {
+        .Search => {
+            args.push("query", agent_string(launch.path))
+            args.push("limit", std.json.Value.from_u64(launch.limit))
+            args.push("offset", std.json.Value.from_u64(launch.offset))
+            args.push("all", .Bool { value: launch.all })
+            AgentTools.call(AGENT_FIND, args.finish())?
+        },
+        .Call => {
+            let text = agent_input(launch, AGENT_INPUT_BYTES)?
+            let bytes = std.bytes.of_str(text)
+            let value = std.json.decode_value_bytes(bytes.view_of(), 32) catch { _ => fail agent_bad("args") }
+            args.push("method", agent_string(launch.path))
+            args.push("args", value)
+            AgentTools.call(AGENT_CALL, args.finish())?
+        },
+        .Execute => {
+            args.push("code", agent_string(agent_input(launch, 16_384)?))
+            AgentTools.call(AGENT_EXECUTE, args.finish())?
+        },
+        _ => fail agent_usage(),
+    }
+}
+
+priv fn agent_print(text: str) -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("${text}\n")
+    if (try std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())) is .Ok(true) { return 0u8 }
+    std.sys.Stdio.eprintln("Could not deliver the answer. Check the show before repeating any change.")
+    1u8
+}
+
+priv fn agent_run(launch: AgentLaunch) -> u8 needs { AgentTools, std.sys.Stdio } {
+    match (try agent_once(launch)) {
+        .Ok(result) => agent_print(result.encode()),
+        .Err(e) => {
+            std.sys.Stdio.eprintln(std.json.encode(e))
+            if e.unknown { 3u8 } else { 1u8 }
+        },
+    }
+}
+
+priv fn agent_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let launch = agent_launch(args) catch {
+        e => {
+            std.sys.Stdio.eprintln(std.json.encode(e))
+            return 2u8
+        }
+    }
+    if launch.mode == .Help { return agent_print("${AGENT_HELP}\n${agent_code_help()}") }
+    let specs = agent_catalogue()
+    provide { NativeAgentMethods(launch.access, specs) } {
+        if launch.mode == .Mcp { agent_serve(launch.access, specs) }
+        else { provide { LocalAgentTools(launch.access, specs) } { agent_run(launch) } }
+    }
+}
+
+/// Each call goes through the client's streams, where it can be cancelled.
+priv fn agent_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, std.sys.Net, std.sys.Stdio } {
+    provide { McpStdin } {
+        provide { McpDesk } {
+            provide { McpWatched } {
+                provide { LocalAgentTools(access, specs) } { agent_mcp(access, specs) }
+            }
+        }
+    }
+}

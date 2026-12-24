@@ -29,6 +29,7 @@ fn dispatch(invocation: CliInvocation) -> CliOutcome needs { std.sys.Fs } fails 
         .Help => CliOutcome.success(help_text())
         .Artwork { call } => run_artwork(call)?
         .VirtualSet { call } => run_virtual_set(call)?
+        .Settings { call } => run_settings(call)?
         .New { path, name } => cmd_new(path, name)?
         .Status { path, json } => cmd_status(path, json)?
         .Routing { path, action, json, expected, key, following } => local_routing(path, action, json, expected, key, following)?

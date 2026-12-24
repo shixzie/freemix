@@ -1,0 +1,228 @@
+namespace freemix_cli_main
+
+// Colour grades. A target has values of its own or follows a library grade.
+// The desk has no fingerprint: the revision alone guards a change.
+
+@derive(std.Json)
+priv struct AuGradeValues {
+    exposure: i32
+    contrast: u32
+    saturation: u32
+    temperature: u32
+    tint: i32
+}
+
+/// `target`, `input`, `scene` and `layer` are what a change takes.
+@derive(std.Json)
+priv struct AuGradeRow {
+    target: str
+    input: Option<str> = .None
+    scene: Option<str> = .None
+    layer: Option<str> = .None
+    name: str
+    locked: bool
+    graded: bool = false
+    /// The library grade it follows.
+    grade: Option<str> = .None
+    /// Null without a grade, or if the library grade is gone.
+    values: Option<AuGradeValues> = .None
+}
+
+@derive(std.Json)
+priv struct AuGradeRows { scene: Option<str>, offset: u32, total: u32, next: Option<u32>, targets: Vec<AuGradeRow> }
+
+@derive(std.Json)
+priv struct AuGrade { grade: str, name: str, values: AuGradeValues, uses: u32, locked: bool }
+
+@derive(std.Json)
+priv struct AuGrades { offset: u32, total: u32, next: Option<u32>, grades: Vec<AuGrade> }
+
+@derive(std.Json)
+priv struct AuLut { lut: str, name: str, kind: str, size: u32 }
+
+@derive(std.Json)
+priv struct AuLuts { offset: u32, total: u32, next: Option<u32>, luts: Vec<AuLut> }
+
+priv const AU_GRADE_FIELDS: [str; 5] = ["exposure", "contrast", "saturation", "temperature", "tint"]
+
+priv fn au_grade_value_params(optional: bool) -> Vec<AgentParam> {
+    let stops = freemix.protocol.MAX_GRADE_DESK_EXPOSURE.to_i64()
+    let tint = freemix.protocol.MAX_GRADE_DESK_TINT.to_i64()
+    [
+        agent_param("exposure", .Int { low: -stops, high: stops }, "Thousandths of a stop. 0 is neutral.", optional),
+        agent_param("contrast", .Int { low: 0, high: freemix.protocol.MAX_GRADE_DESK_CONTRAST.to_i64() }, "Thousandths. 1000 is neutral.", optional),
+        agent_param("saturation", .Int { low: 0, high: freemix.protocol.MAX_GRADE_DESK_SATURATION.to_i64() },
+            "Thousandths. 1000 is neutral, 0 is black and white.", optional),
+        agent_param("temperature", .Int { low: freemix.protocol.MIN_GRADE_DESK_KELVIN.to_i64(), high: freemix.protocol.MAX_GRADE_DESK_KELVIN.to_i64() },
+            "Kelvin. 6500 is neutral.", optional),
+        agent_param("tint", .Int { low: -tint, high: tint }, "Thousandths. 0 is neutral.", optional),
+    ]
+}
+
+priv fn au_grade_target_params() -> Vec<AgentParam> {
+    [
+        agent_param("target", .Choice(["program", "input", "layer"]), "What to grade."),
+        agent_param("input", .Id, "Input ID. Only with target input, and needed there.", true),
+        agent_param("scene", .Id, "Scene ID. Only with target layer, and needed there.", true),
+        agent_param("layer", .Id, "Layer ID in the scene. Only with target layer, and needed there.", true),
+    ]
+}
+
+priv fn au_presets() -> Vec<str> {
+    let out: Vec<str> = []
+    for preset in freemix.protocol.GRADE_DESK_PRESETS { out.push(preset.token()) }
+    move out
+}
+
+priv fn au_grade_specs(mut out: Vec<AgentSpec>) {
+    let grade = agent_param("grade", .Id, "Library grade ID from grades.library.")
+    let name = AgentKind.Text { bytes: freemix.protocol.MAX_GRADE_DESK_NAME_BYTES }
+    let live = "Seen at once where it is on air."
+    out.push(agent_spec("grades.targets", "Reads the grades of the program and of every input, with their padlocks.",
+        .Graphics, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("grades.layers", "Reads the grade of every layer of one scene.",
+        .Graphics, GX_READ, false, gx_page_params([gx_scene_param()])))
+    out.push(agent_spec("grades.library", "Reads the library grades and how many targets follow each.",
+        .Graphics, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("grades.luts", "Lists the LUTs the show keeps. They cannot be applied here, and their files are not shown.",
+        .Graphics, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("grades.set", "Gives a target grade values of its own. ${live}",
+        .Graphics, GX_EDIT, true, au_with(au_grade_target_params(), au_grade_value_params(false))))
+    out.push(agent_spec("grades.applyPreset", "Copies the values of a built-in look to a target. ${live}", .Graphics, GX_EDIT, true,
+        au_with(au_grade_target_params(), [agent_param("preset", .Choice(au_presets()), "Built-in look.")])))
+    out.push(agent_spec("grades.use", "Ties a target to a library grade, whose later edits it follows. ${live}",
+        .Graphics, GX_EDIT, true, au_with(au_grade_target_params(), [grade.clone()])))
+    out.push(agent_spec("grades.clear", "Takes the grade off a target. ${live}", .Graphics, GX_EDIT, true, au_grade_target_params()))
+    out.push(agent_spec("grades.addLibrary", "Adds a grade to the library. Read grades.library again for its ID.", .Graphics, GX_EDIT, true,
+        au_with([agent_param("name", name, "Name without outer spaces.")], au_grade_value_params(false))))
+    out.push(agent_spec("grades.editLibrary", "Renames a library grade, or replaces all five of its values, on every target that follows it. ${live}",
+        .Graphics, GX_EDIT, true, au_with([grade.clone(), agent_param("name", name, "New name. Without it the name stays.", true)], au_grade_value_params(true))))
+    out.push(agent_spec("grades.removeLibrary", "Removes a library grade that no target follows.", .Graphics, GX_EDIT, true, [grade]))
+}
+
+priv fn au_grade_target(args: std.json.Value) -> freemix.protocol.GradeDeskTarget fails { AgentError } {
+    let word = agent_text(args, "target")?
+    // A place the target does not have is a mistake, not a detail.
+    if word != "input" && agent_has(args, "input") { fail agent_bad("input") }
+    for name in ["scene", "layer"] { if word != "layer" && agent_has(args, name) { fail agent_bad(name) } }
+    match word {
+        "program" => .Program,
+        "input" => .Input { input: agent_id(args, "input")? },
+        "layer" => .Layer { scene: agent_id(args, "scene")?, layer: agent_id(args, "layer")? },
+        _ => fail agent_bad("target"),
+    }
+}
+
+priv fn au_grade_values(args: std.json.Value) -> freemix.protocol.GradeDeskValues fails { AgentError } {
+    freemix.protocol.GradeDeskValues {
+        exposure: au_i32(args, "exposure")?, contrast: au_u32(args, "contrast")?, saturation: au_u32(args, "saturation")?,
+        temperature: au_u32(args, "temperature")?, tint: au_i32(args, "tint")?,
+    }
+}
+
+/// All five or none, so that no value is changed by being left out.
+priv fn au_grade_maybe_values(args: std.json.Value) -> Option<freemix.protocol.GradeDeskValues> fails { AgentError } {
+    let given = false
+    for name in AU_GRADE_FIELDS { if agent_has(args, name) { given = true } }
+    if !given { return .None }
+    .Some(au_grade_values(args)?)
+}
+
+priv fn au_grade_preset(args: std.json.Value) -> freemix.protocol.GradeDeskPreset fails { AgentError } {
+    let word = agent_text(args, "preset")?
+    for preset in freemix.protocol.GRADE_DESK_PRESETS { if preset.token() == word { return preset } }
+    fail agent_bad("preset")
+}
+
+priv fn au_grade_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let operation: freemix.protocol.GradeDeskOperation = match path {
+        "grades.targets" => return au_grade_ask(id, .Targets, args)?,
+        "grades.layers" => return au_grade_ask(id, .Layers { scene: agent_id(args, "scene")? }, args)?,
+        "grades.library" => return au_grade_ask(id, .Library, args)?,
+        "grades.luts" => return au_grade_ask(id, .Luts, args)?,
+        "grades.set" => .Set { target: au_grade_target(args)?, values: au_grade_values(args)? },
+        "grades.applyPreset" => .Preset { target: au_grade_target(args)?, preset: au_grade_preset(args)? },
+        "grades.use" => .Use { target: au_grade_target(args)?, grade: agent_id(args, "grade")? },
+        "grades.clear" => .Clear { target: au_grade_target(args)? },
+        "grades.addLibrary" => .LibraryAdd { name: agent_text(args, "name")?, values: au_grade_values(args)? },
+        "grades.editLibrary" => .LibraryEdit {
+            grade: agent_id(args, "grade")?, name: au_optional_text(args, "name")?, values: au_grade_maybe_values(args)?,
+        },
+        "grades.removeLibrary" => .LibraryRemove { grade: agent_id(args, "grade")? },
+        _ => fail agent_unsupported(),
+    }
+    let command = freemix.protocol.GradeDeskCommand { operation }
+    command.validate() catch { e => fail gx_wire(e) }
+    .Change(.Grade { operation: command })
+}
+
+priv fn au_grade_ask(id: str, part: freemix.protocol.GradeDeskPart, args: std.json.Value) -> AgentPlan fails { AgentError } {
+    let request = freemix.protocol.GradeDeskRequest {
+        request_id: id.clone(), query: freemix.protocol.GradeDeskQuery { part, offset: gx_offset(args)?, at: gx_at(args)? },
+    }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.GradeDeskRequest(request))
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn au_grade_shown(v: freemix.protocol.GradeDeskValues) -> AuGradeValues {
+    AuGradeValues { exposure: v.exposure, contrast: v.contrast, saturation: v.saturation, temperature: v.temperature, tint: v.tint }
+}
+
+priv fn au_grade_row(row: freemix.protocol.GradeDeskRow) -> AuGradeRow {
+    let out = AuGradeRow { target: "program", name: au_label(row.name, "Program"), locked: row.locked }
+    match row.target {
+        .Program => {},
+        .Input { input } => {
+            out.target = "input"
+            out.input = .Some("${input}")
+            out.name = au_label(row.name, "Input ${input}")
+        },
+        .Layer { scene, layer } => {
+            out.target = "layer"
+            out.scene = .Some("${scene}")
+            out.layer = .Some("${layer}")
+            out.name = au_label(row.name, "Layer ${layer}")
+        },
+    }
+    if row.state is .Some(state) {
+        out.graded = true
+        if state.library is .Some(grade) { out.grade = .Some("${grade}") }
+        if state.values is .Some(v) { out.values = .Some(au_grade_shown(v)) }
+    }
+    move out
+}
+
+priv fn au_grade_rows(rows: Vec<freemix.protocol.GradeDeskRow>) -> Vec<AuGradeRow> {
+    let out: Vec<AuGradeRow> = []
+    for row in rows { out.push(au_grade_row(row)) }
+    move out
+}
+
+priv fn au_grade_data(reply: freemix.protocol.GradeDeskReply) -> std.json.Value fails { AgentError } {
+    match reply {
+        .Targets { offset, total, rows } => agent_value(AuGradeRows {
+            scene: .None, offset, total, next: gx_next(offset, rows.len(), total), targets: au_grade_rows(rows),
+        })?,
+        .Layers { scene, offset, total, rows } => agent_value(AuGradeRows {
+            scene: .Some("${scene}"), offset, total, next: gx_next(offset, rows.len(), total), targets: au_grade_rows(rows),
+        })?,
+        .Library { offset, total, grades } => {
+            let rows: Vec<AuGrade> = []
+            for g in grades {
+                rows.push(AuGrade { grade: "${g.grade}", name: au_label(g.name, "Grade ${g.grade}"), values: au_grade_shown(g.values),
+                    uses: g.uses, locked: g.locked })
+            }
+            agent_value(AuGrades { offset, total, next: gx_next(offset, grades.len(), total), grades: move rows })?
+        },
+        .Luts { offset, total, luts } => {
+            let rows: Vec<AuLut> = []
+            for l in luts {
+                rows.push(AuLut { lut: "${l.lut}", name: au_label(l.name, "LUT ${l.lut}"), kind: if l.cube { "cube" } else { "line" }, size: l.size })
+            }
+            agent_value(AuLuts { offset, total, next: gx_next(offset, luts.len(), total), luts: move rows })?
+        },
+        .UnknownScene { .. } => fail gx_missing("scene"),
+    }
+}

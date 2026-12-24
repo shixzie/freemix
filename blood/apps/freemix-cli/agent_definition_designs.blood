@@ -1,0 +1,567 @@
+namespace freemix_cli_main
+
+// Title designs. An element is written the way it is read. Pictures and fonts
+// are files of the project, so their assets are neither shown nor taken, and
+// text made of styled runs is shown but cannot be written.
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdOutline {
+    color: GxColor
+    width: u32
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdShadow {
+    color: GxColor
+    x: i32
+    y: i32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdStyle {
+    family: str
+    weight: str
+    size: u32
+    color: GxColor
+    spacing: i32
+    line_height: u32
+    horizontal: str
+    vertical: str
+    background: Option<GxColor> = .None
+    outline: Option<AdOutline> = .None
+    shadow: Option<AdShadow> = .None
+    fit_min: u32
+    width_permille: u32
+    max_lines: u32
+    ellipsis: str
+}
+
+/// `kind` says which of the other members apply.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdContent {
+    kind: str
+    field: Option<str> = .None
+    /// Only read: the texts of styled runs.
+    runs: Option<Vec<str>> = .None
+    fit: Option<str> = .None
+    placeholder: Option<GxColor> = .None
+    shape: Option<str> = .None
+    fill: Option<GxColor> = .None
+    stroke: Option<GxColor> = .None
+    stroke_width: Option<u32> = .None
+    radius: Option<u32> = .None
+    /// The production clock to show. Without it, the title's own time.
+    clock: Option<str> = .None
+    down: Option<bool> = .None
+    right: Option<bool> = .None
+    speed: Option<u32> = .None
+    gap: Option<u32> = .None
+    start_ms: Option<str> = .None
+    at_ms: Option<str> = .None
+    format: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdElement {
+    element: str
+    name: str
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+    z: i32
+    visible: bool
+    opacity: u8
+    color_field: Option<str> = .None
+    style: AdStyle
+    content: AdContent
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdField {
+    field: str
+    name: str
+    exposed: bool
+    kind: str
+    text: Option<str> = .None
+    number: Option<str> = .None
+    color: Option<GxColor> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdGroup {
+    group: str
+    name: str
+    parent: Option<str>
+    elements: Vec<str>
+    visible: bool
+    opacity: u8
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdFont {
+    family: str
+    weight: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdDesign {
+    title: str
+    name: str
+    width: u32
+    height: u32
+    background: GxColor
+    fonts: Vec<AdFont>
+    elements: u32
+    fields: u32
+    groups: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdDesignPage {
+    title: str
+    part: str
+    offset: u32
+    /// Null after an empty page. designs.get has the totals.
+    next: Option<u32>
+    rows: Vec<std.json.Value>
+}
+
+priv const AD_ELEMENT: str = "Whole element as designs.elements returns it: {element: ID, name, x, y, width, height, z, visible, opacity 0-255, colorField?: ID, style: {family, weight: light|regular|medium|bold|black, size, color, spacing, lineHeight, horizontal and vertical: start|center|end, background?, outline?: {color, width}, shadow?: {color, x, y}, fitMin, widthPermille, maxLines, ellipsis}, content}. content is {kind: text, field}, {kind: image, field, fit: stretch|contain|cover|none, placeholder}, {kind: shape, shape: rectangle|ellipse, fill, stroke, strokeWidth, radius}, {kind: clock, clock?: name, down, startMs, atMs, format: minutes_seconds|minutes_seconds_tenths|minutes_seconds_compact} or {kind: ticker, field, right, speed, gap, atMs}. Colors are {red, green, blue, alpha}; startMs and atMs are decimal strings."
+
+priv const AD_SIDE: i64 = 32_768
+
+priv fn ad_design_param() -> AgentParam { agent_param("title", .Id, "Input ID of the title.") }
+
+priv fn ad_design_edit_spec(path: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    let params: Vec<AgentParam> = [ad_design_param()]
+    for p in more { params.push(p.clone()) }
+    agent_spec(path, "${about} A title on air changes at once.", .Graphics, GX_EDIT, true, params)
+}
+
+priv fn ad_design_page_spec(path: str, about: str) -> AgentSpec {
+    agent_spec(path, about, .Graphics, GX_READ, false, [
+        ad_design_param(), agent_param("at", .Counter, "Revision that designs.get returned."),
+        agent_param("offset", .Int { low: 0, high: freemix.protocol.MAX_DESIGN_ELEMENTS.to_i64() }, "First row; use the previous page's next. Default 0.", true),
+    ])
+}
+
+priv fn ad_design_specs(mut out: Vec<AgentSpec>) {
+    let name = agent_param("name", .Text { bytes: freemix.protocol.MAX_DESIGN_NAME_BYTES }, "Nonblank name.")
+    let element = agent_param("element", .Id, "Element ID from designs.elements.")
+    let group = agent_param("group", .Id, "Group ID from designs.groups.")
+    let side = freemix.protocol.MAX_DESIGN_SIDE.to_i64()
+    let opacity = agent_param("opacity", .Int { low: 0, high: 255 }, "255 is opaque.")
+    let x = agent_param("x", .Int { low: -AD_SIDE, high: AD_SIDE }, "Left edge in canvas pixels.")
+    let y = agent_param("y", .Int { low: -AD_SIDE, high: AD_SIDE }, "Top edge in canvas pixels.")
+
+    out.push(agent_spec("designs.get", "Reads a title design's canvas, fonts and the numbers of elements, fields and groups. A title that plays a template file has no design here.",
+        .Graphics, GX_READ, false, [ad_design_param()]))
+    out.push(ad_design_page_spec("designs.elements", "Reads a design's elements with their style. Read until next is null or reaches the total."))
+    out.push(ad_design_page_spec("designs.fields", "Reads a design's fields and default values. titles.get has the live values. Pictures are not named."))
+    out.push(ad_design_page_spec("designs.groups", "Reads a design's element groups."))
+    out.push(agent_spec("designs.create", "Adds a title input with a ready design, animated and off air. It has no logo; an operator can add pictures.",
+        .Graphics, GX_EDIT, true, [
+            agent_param("title", .Id, "An ID that no input in inputs.list has."), name.clone(),
+            agent_param("preset", .Choice(["blank", "lower_third", "headline", "news_ticker", "score_bug", "countdown"]), "The design to start from."),
+            agent_param("width", .Int { low: 64, high: side }, "Canvas width in pixels, usually the show's."),
+            agent_param("height", .Int { low: 64, high: side }, "Canvas height in pixels."),
+        ]))
+    out.push(ad_design_edit_spec("designs.rename", "Renames a design.", [name.clone()]))
+    out.push(ad_design_edit_spec("designs.setCanvas", "Sets the canvas size and background. Elements stay where they are.", [
+        agent_param("width", .Int { low: 1, high: side }, "Width in pixels."), agent_param("height", .Int { low: 1, high: side }, "Height in pixels."),
+        agent_param("background", .Object, "{red, green, blue, alpha}, each 0-255."),
+    ]))
+    out.push(ad_design_edit_spec("designs.putElement", "Adds an element or replaces the one with its ID whole. Read it first and send it back changed.",
+        [agent_param("definition", .Object, AD_ELEMENT)]))
+    out.push(ad_design_edit_spec("designs.copyElement", "Copies an element into the same group.", [element.clone(),
+        agent_param("newElement", .Id, "An ID that no element of the design has.")]))
+    out.push(ad_design_edit_spec("designs.removeElement", "Removes an element and its motion.", [element]))
+    out.push(ad_design_edit_spec("designs.putField", "Adds a field or replaces the one with its ID whole. Give one of text, number or color.", [
+        agent_param("field", .Id, "Field ID from designs.fields, or a new one."), name.clone(),
+        agent_param("exposed", .Flag, "Whether operators may change it."),
+        agent_param("text", .Text { bytes: freemix.protocol.MAX_TITLE_FIELD_BYTES }, "Default of a text field.", true),
+        agent_param("number", .Text { bytes: 20 }, "Default of a number field, as a decimal string.", true),
+        agent_param("color", .Object, "Default of a color field: {red, green, blue, alpha}, each 0-255.", true),
+    ]))
+    out.push(ad_design_edit_spec("designs.removeField", "Removes a field with its live value. Refused while an element shows it.",
+        [agent_param("field", .Id, "Field ID from designs.fields.")]))
+    out.push(ad_design_edit_spec("designs.putGroup", "Adds a group or replaces the one with its ID whole. Its elements leave the groups they were in.", [
+        agent_param("group", .Id, "Group ID from designs.groups, or a new one."), name,
+        agent_param("parent", .Id, "Group it lies in. None without it.", true),
+        agent_param("elements", .Array { limit: freemix.protocol.MAX_DESIGN_ELEMENTS }, "Element IDs."),
+        agent_param("visible", .Flag, "Whether its elements show."), opacity,
+    ]))
+    out.push(ad_design_edit_spec("designs.moveGroup", "Moves everything in a group.", [group.clone(),
+        agent_param("dx", .Int { low: -2 * AD_SIDE, high: 2 * AD_SIDE }, "Pixels to the right."),
+        agent_param("dy", .Int { low: -2 * AD_SIDE, high: 2 * AD_SIDE }, "Pixels down.")]))
+    out.push(ad_design_edit_spec("designs.fitGroup", "Stretches everything in a group to fill a box. Text keeps its size.", [group.clone(), x, y,
+        agent_param("width", .Int { low: 1, high: AD_SIDE }, "Width in pixels."), agent_param("height", .Int { low: 1, high: AD_SIDE }, "Height in pixels.")]))
+    out.push(ad_design_edit_spec("designs.removeGroup", "Removes a group.", [group,
+        agent_param("withContents", .Flag, "True also removes its elements and inner groups; false keeps them.")]))
+}
+
+// ---- Values --------------------------------------------------------------
+
+priv fn ad_color(c: freemix.protocol.WireDesignColor) -> GxColor { GxColor { red: c.red, green: c.green, blue: c.blue, alpha: c.alpha } }
+
+priv fn ad_wire_color(c: GxColor) -> freemix.protocol.WireDesignColor {
+    freemix.protocol.WireDesignColor { red: c.red, green: c.green, blue: c.blue, alpha: c.alpha }
+}
+
+priv fn ad_have_color(c: Option<GxColor>) -> freemix.protocol.WireDesignColor fails { AgentError } {
+    let .Some(color) = c else { fail agent_bad("definition") }
+    ad_wire_color(color)
+}
+
+priv fn ad_weight(w: freemix.protocol.WireDesignWeight) -> str {
+    match w { .Light => "light", .Regular => "regular", .Medium => "medium", .Bold => "bold", .Black => "black" }
+}
+
+priv fn ad_wire_weight(word: str) -> freemix.protocol.WireDesignWeight fails { AgentError } {
+    match word {
+        "light" => .Light,
+        "regular" => .Regular,
+        "medium" => .Medium,
+        "bold" => .Bold,
+        "black" => .Black,
+        _ => fail agent_bad("definition"),
+    }
+}
+
+priv fn ad_align(a: freemix.protocol.WireDesignAlign) -> str { match a { .Start => "start", .Center => "center", .End => "end" } }
+
+priv fn ad_wire_align(word: str) -> freemix.protocol.WireDesignAlign fails { AgentError } {
+    match word { "start" => .Start, "center" => .Center, "end" => .End, _ => fail agent_bad("definition") }
+}
+
+priv fn ad_wire_fit(word: str) -> freemix.protocol.WireDesignFit fails { AgentError } {
+    match word { "stretch" => .Stretch, "contain" => .Contain, "cover" => .Cover, "none" => .None, _ => fail agent_bad("definition") }
+}
+
+priv fn ad_wire_format(word: str) -> freemix.protocol.WireDesignClockFormat fails { AgentError } {
+    match word {
+        "minutes_seconds" => .MinutesSeconds,
+        "minutes_seconds_tenths" => .MinutesSecondsTenths,
+        "minutes_seconds_compact" => .MinutesSecondsCompact,
+        _ => fail agent_bad("definition"),
+    }
+}
+
+priv fn ad_style(s: freemix.protocol.WireDesignStyle) -> AdStyle {
+    let out = AdStyle {
+        family: s.family.clone(), weight: ad_weight(s.weight), size: s.size, color: ad_color(s.color), spacing: s.spacing,
+        line_height: s.line_height, horizontal: ad_align(s.horizontal), vertical: ad_align(s.vertical), fit_min: s.fit_min,
+        width_permille: s.width_permille, max_lines: s.max_lines, ellipsis: s.ellipsis.clone(),
+    }
+    if s.background is .Some(c) { out.background = .Some(ad_color(c)) }
+    if s.outline is .Some(o) { out.outline = .Some(AdOutline { color: ad_color(o.color), width: o.width }) }
+    if s.shadow is .Some(d) { out.shadow = .Some(AdShadow { color: ad_color(d.color), x: d.x, y: d.y }) }
+    out
+}
+
+priv fn ad_wire_style(s: AdStyle) -> freemix.protocol.WireDesignStyle fails { AgentError } {
+    let out = freemix.protocol.WireDesignStyle {
+        family: s.family.clone(), weight: ad_wire_weight(s.weight)?, size: s.size, color: ad_wire_color(s.color), spacing: s.spacing,
+        line_height: s.line_height, horizontal: ad_wire_align(s.horizontal)?, vertical: ad_wire_align(s.vertical)?, fit_min: s.fit_min,
+        width_permille: s.width_permille, max_lines: s.max_lines, ellipsis: s.ellipsis.clone(),
+    }
+    if s.background is .Some(c) { out.background = .Some(ad_wire_color(c)) }
+    if s.outline is .Some(o) { out.outline = .Some(freemix.protocol.WireDesignOutline { color: ad_wire_color(o.color), width: o.width }) }
+    if s.shadow is .Some(d) { out.shadow = .Some(freemix.protocol.WireDesignShadow { color: ad_wire_color(d.color), x: d.x, y: d.y }) }
+    out
+}
+
+// ---- Elements ------------------------------------------------------------
+
+priv fn ad_content(kind: freemix.protocol.WireDesignKind) -> AdContent {
+    let out = AdContent { kind: "text" }
+    match kind {
+        .Text { field, runs } => {
+            out.field = agent_wide(field)
+            if !runs.is_empty() {
+                let texts: Vec<str> = []
+                for run in runs { texts.push(run.text.clone()) }
+                out.runs = .Some(move texts)
+            }
+        },
+        .Image { field, fit, placeholder } => {
+            out.kind = "image"
+            out.field = .Some("${field}")
+            out.fit = .Some(match fit { .Stretch => "stretch", .Contain => "contain", .Cover => "cover", .None => "none" })
+            out.placeholder = .Some(ad_color(placeholder))
+        },
+        .Shape { shape, fill, stroke, stroke_width, radius } => {
+            out.kind = "shape"
+            out.shape = .Some(match shape { .Rectangle => "rectangle", .Ellipse => "ellipse" })
+            out.fill = .Some(ad_color(fill))
+            out.stroke = .Some(ad_color(stroke))
+            out.stroke_width = .Some(stroke_width)
+            out.radius = .Some(radius)
+        },
+        .Clock { production, down, start_ms, at_ms, format } => {
+            out.kind = "clock"
+            out.clock = production.clone()
+            out.down = .Some(down)
+            out.start_ms = .Some("${start_ms}")
+            out.at_ms = .Some("${at_ms}")
+            out.format = .Some(match format {
+                .MinutesSeconds => "minutes_seconds",
+                .MinutesSecondsTenths => "minutes_seconds_tenths",
+                .MinutesSecondsCompact => "minutes_seconds_compact",
+            })
+        },
+        .Ticker { field, right, speed, gap, at_ms } => {
+            out.kind = "ticker"
+            out.field = .Some("${field}")
+            out.right = .Some(right)
+            out.speed = .Some(speed)
+            out.gap = .Some(gap)
+            out.at_ms = .Some("${at_ms}")
+        },
+    }
+    out
+}
+
+/// The members a content has, in the order they are declared.
+priv fn ad_content_members(c: AdContent) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.field.is_some() { out.push("field") }
+    if c.fit.is_some() { out.push("fit") }
+    if c.placeholder.is_some() { out.push("placeholder") }
+    if c.shape.is_some() { out.push("shape") }
+    if c.fill.is_some() { out.push("fill") }
+    if c.stroke.is_some() { out.push("stroke") }
+    if c.stroke_width.is_some() { out.push("strokeWidth") }
+    if c.radius.is_some() { out.push("radius") }
+    if c.clock.is_some() { out.push("clock") }
+    if c.down.is_some() { out.push("down") }
+    if c.right.is_some() { out.push("right") }
+    if c.speed.is_some() { out.push("speed") }
+    if c.gap.is_some() { out.push("gap") }
+    if c.start_ms.is_some() { out.push("startMs") }
+    if c.at_ms.is_some() { out.push("atMs") }
+    if c.format.is_some() { out.push("format") }
+    out
+}
+
+priv fn ad_content_ms(text: Option<str>) -> u64 fails { AgentError } {
+    freemix.protocol.parse_canonical_u64(text ?? "") ?? fail agent_bad("definition")
+}
+
+priv fn ad_content_field(c: AdContent) -> u64 fails { AgentError } { gx_nested_id(c.field ?? "", "definition")? }
+
+/// The defaults below are never used: the members were just counted.
+priv fn ad_wire_content(c: AdContent) -> freemix.protocol.WireDesignKind fails { AgentError } {
+    if c.runs.is_some() { fail ad_unsupported("Text made of styled runs") }
+    let needs: Vec<str> = match c.kind {
+        "text" => ["field"],
+        "image" => ["field", "fit", "placeholder"],
+        "shape" => ["shape", "fill", "stroke", "strokeWidth", "radius"],
+        "clock" => if c.clock.is_some() { ["clock", "down", "startMs", "atMs", "format"] } else { ["down", "startMs", "atMs", "format"] },
+        "ticker" => ["field", "right", "speed", "gap", "atMs"],
+        _ => fail agent_bad("definition"),
+    }
+    if ad_content_members(c) != needs { fail agent_bad("definition") }
+    match c.kind {
+        "text" => .Text { field: .Some(ad_content_field(c)?), runs: [] },
+        "image" => .Image { field: ad_content_field(c)?, fit: ad_wire_fit(c.fit ?? "")?, placeholder: ad_have_color(c.placeholder)? },
+        "shape" => .Shape {
+            shape: match (c.shape ?? "") { "rectangle" => .Rectangle, "ellipse" => .Ellipse, _ => fail agent_bad("definition") },
+            fill: ad_have_color(c.fill)?, stroke: ad_have_color(c.stroke)?, stroke_width: c.stroke_width ?? 0, radius: c.radius ?? 0,
+        },
+        "clock" => .Clock {
+            production: c.clock.clone(), down: c.down ?? false, start_ms: ad_content_ms(c.start_ms)?, at_ms: ad_content_ms(c.at_ms)?,
+            format: ad_wire_format(c.format ?? "")?,
+        },
+        "ticker" => .Ticker {
+            field: ad_content_field(c)?, right: c.right ?? false, speed: c.speed ?? 0, gap: c.gap ?? 0, at_ms: ad_content_ms(c.at_ms)?,
+        },
+        _ => fail agent_bad("definition"),
+    }
+}
+
+priv fn ad_element(e: freemix.protocol.WireDesignElement) -> AdElement {
+    AdElement {
+        element: "${e.id}", name: e.name.clone(), x: e.x, y: e.y, width: e.width, height: e.height, z: e.z, visible: e.visible,
+        opacity: e.opacity, color_field: agent_wide(e.color_field), style: ad_style(e.style), content: ad_content(e.kind),
+    }
+}
+
+priv fn ad_wire_element(e: AdElement) -> freemix.protocol.WireDesignElement fails { AgentError } {
+    let color_field: Option<u64> = .None
+    if e.color_field is .Some(text) { color_field = .Some(gx_nested_id(text, "definition")?) }
+    freemix.protocol.WireDesignElement {
+        id: gx_nested_id(e.element, "definition")?, name: e.name.clone(), x: e.x, y: e.y, width: e.width, height: e.height, z: e.z,
+        visible: e.visible, opacity: e.opacity, style: ad_wire_style(e.style)?, color_field, kind: ad_wire_content(e.content)?,
+    }
+}
+
+priv fn ad_design_field(f: freemix.protocol.WireDesignField) -> AdField {
+    let row = AdField { field: "${f.id}", name: f.name.clone(), exposed: f.exposed, kind: "image" }
+    match f.value {
+        .Text { text } => {
+            row.kind = "text"
+            row.text = .Some(text.clone())
+        },
+        .Number { value } => {
+            row.kind = "number"
+            row.number = .Some("${value}")
+        },
+        .Color { red, green, blue, alpha } => {
+            row.kind = "color"
+            row.color = .Some(GxColor { red, green, blue, alpha })
+        },
+        .Image { .. } => {},
+    }
+    row
+}
+
+// ---- Requests ------------------------------------------------------------
+
+priv fn ad_design_ask(id: str, args: std.json.Value, part: freemix.protocol.TitleDesignPart) -> AgentPlan fails { AgentError } {
+    let query = freemix.protocol.TitleDesignQuery { input: gx_title_input(args)?, part, offset: 0 }
+    if part != .Overview {
+        query.at = .Some(agent_counter(args, "at")?)
+        if agent_has(args, "offset") { query.offset = gx_int(args, "offset", 0, freemix.protocol.MAX_DESIGN_ELEMENTS.to_i64())?.to_u32() }
+    }
+    let request = freemix.protocol.TitleDesignRequest { request_id: id.clone(), query }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.TitleDesignRequest(request))
+}
+
+priv fn ad_design_create(args: std.json.Value) -> freemix.protocol.TitleDesignCommand fails { AgentError } {
+    let side = freemix.protocol.MAX_DESIGN_SIDE.to_i64()
+    let preset: freemix.protocol.WireTitlePreset = match agent_text(args, "preset")? {
+        "blank" => .Blank,
+        "lower_third" => .LowerThird,
+        "headline" => .Headline,
+        "news_ticker" => .NewsTicker,
+        "score_bug" => .ScoreBug,
+        "countdown" => .Countdown,
+        _ => fail agent_bad("preset"),
+    }
+    .Create {
+        input: gx_title_input(args)?, name: agent_text(args, "name")?, preset, width: gx_int(args, "width", 64, side)?.to_u32(),
+        height: gx_int(args, "height", 64, side)?.to_u32(), logo: .None,
+    }
+}
+
+priv fn ad_design_put_field(args: std.json.Value) -> freemix.protocol.WireDesignField fails { AgentError } {
+    let row = GxTitleEdit { field: agent_text(args, "field")? }
+    if agent_has(args, "text") { row.text = .Some(agent_text(args, "text")?) }
+    if agent_has(args, "number") { row.number = .Some(agent_text(args, "number")?) }
+    if agent_has(args, "color") { row.color = .Some(gx_record<GxColor>(args, "color")?) }
+    let value = gx_title_value(row) catch { _ => fail agent_error("invalid_argument", "Give exactly one of text, number or color, as the input schema describes it.") }
+    freemix.protocol.WireDesignField { id: agent_id(args, "field")?, name: agent_text(args, "name")?, exposed: agent_bool(args, "exposed")?, value }
+}
+
+priv fn ad_design_put_group(args: std.json.Value) -> freemix.protocol.WireDesignGroup fails { AgentError } {
+    // Left out, they would empty the group.
+    if !agent_has(args, "elements") { fail agent_bad("elements") }
+    freemix.protocol.WireDesignGroup {
+        id: agent_id(args, "group")?, name: agent_text(args, "name")?, parent: agent_optional_id(args, "parent")?,
+        elements: ad_ids(args, "elements", freemix.protocol.MAX_DESIGN_ELEMENTS)?, visible: agent_bool(args, "visible")?,
+        opacity: gx_int(args, "opacity", 0, 255)?.to_u8(),
+    }
+}
+
+priv fn ad_design_edit(path: str, args: std.json.Value) -> freemix.protocol.WireDesignEdit fails { AgentError } {
+    let side = freemix.protocol.MAX_DESIGN_SIDE.to_i64()
+    match path {
+        "designs.rename" => .Rename { name: agent_text(args, "name")? },
+        "designs.setCanvas" => .Canvas {
+            width: gx_int(args, "width", 1, side)?.to_u32(), height: gx_int(args, "height", 1, side)?.to_u32(),
+            background: ad_wire_color(gx_record<GxColor>(args, "background")?),
+        },
+        "designs.putElement" => .PutElement { element: ad_wire_element(gx_record<AdElement>(args, "definition")?)? },
+        "designs.copyElement" => .CopyElement { id: agent_id(args, "element")?, new_id: agent_id(args, "newElement")? },
+        "designs.removeElement" => .RemoveElement { id: agent_id(args, "element")? },
+        "designs.putField" => .PutField { field: ad_design_put_field(args)? },
+        "designs.removeField" => .RemoveField { id: agent_id(args, "field")? },
+        "designs.putGroup" => .PutGroup { group: ad_design_put_group(args)? },
+        "designs.moveGroup" => .MoveGroup {
+            id: agent_id(args, "group")?, dx: gx_int(args, "dx", -2 * AD_SIDE, 2 * AD_SIDE)?.to_i32(), dy: gx_int(args, "dy", -2 * AD_SIDE, 2 * AD_SIDE)?.to_i32(),
+        },
+        "designs.fitGroup" => .FitGroup {
+            id: agent_id(args, "group")?, x: gx_int(args, "x", -AD_SIDE, AD_SIDE)?.to_i32(), y: gx_int(args, "y", -AD_SIDE, AD_SIDE)?.to_i32(),
+            width: gx_int(args, "width", 1, AD_SIDE)?.to_u32(), height: gx_int(args, "height", 1, AD_SIDE)?.to_u32(),
+        },
+        "designs.removeGroup" => .RemoveGroup { id: agent_id(args, "group")?, with_contents: agent_bool(args, "withContents")? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn ad_design_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let operation: freemix.protocol.TitleDesignCommand = match path {
+        "designs.get" => return ad_design_ask(id, args, .Overview)?,
+        "designs.elements" => return ad_design_ask(id, args, .Elements)?,
+        "designs.fields" => return ad_design_ask(id, args, .Fields)?,
+        "designs.groups" => return ad_design_ask(id, args, .Groups)?,
+        "designs.create" => ad_design_create(args)?,
+        _ => {
+            let edit = ad_design_edit(path, args)?
+            .Edit { input: gx_title_input(args)?, edits: [edit] }
+        },
+    }
+    operation.validate() catch { e => fail gx_wire(e) }
+    .Change(.TitleDesign { operation })
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn ad_design_page(asked: freemix.protocol.TitleDesignQuery, part: str, offset: u32, rows: Vec<std.json.Value>)
+    -> std.json.Value fails { AgentError } {
+    if offset != asked.offset { fail gx_mismatch() }
+    let next: Option<u32> = if rows.is_empty() { .None } else { .Some((offset.to_u64() + rows.len()).to_u32()) }
+    agent_value(AdDesignPage { title: "${asked.input.value}", part: part.clone(), offset, next, rows: rows.clone() })?
+}
+
+priv fn ad_design_data(asked: freemix.protocol.TitleDesignQuery, m: freemix.protocol.TitleDesignMessage)
+    -> std.json.Value fails { AgentError } {
+    if m.reply is .UnknownTitle { fail gx_missing("title") }
+    if m.reply is .NotDesigned { fail agent_error("unsupported", "This title plays a template file and has no design to edit.") }
+    // At another revision the daemon answers with the overview.
+    gx_same_revision(asked.at, m.revision)?
+    let rows: Vec<std.json.Value> = []
+    match (asked.part, m.reply) {
+        (.Overview, .Overview { overview }) => {
+            let fonts: Vec<AdFont> = []
+            for font in overview.fonts { fonts.push(AdFont { family: font.family.clone(), weight: ad_weight(font.weight) }) }
+            agent_value(AdDesign {
+                title: "${asked.input.value}", name: overview.name.clone(), width: overview.width, height: overview.height,
+                background: ad_color(overview.background), fonts: move fonts, elements: overview.elements, fields: overview.fields,
+                groups: overview.groups,
+            })?
+        },
+        (.Elements, .Elements { offset, rows: found }) => {
+            for e in found { rows.push(ad_lean(agent_value(ad_element(e))?)) }
+            ad_design_page(asked, "elements", offset, rows)?
+        },
+        (.Fields, .Fields { offset, rows: found }) => {
+            for f in found { rows.push(ad_lean(agent_value(ad_design_field(f))?)) }
+            ad_design_page(asked, "fields", offset, rows)?
+        },
+        (.Groups, .Groups { offset, rows: found }) => {
+            for g in found {
+                let elements: Vec<str> = []
+                for id in g.elements { elements.push("${id}") }
+                rows.push(ad_lean(agent_value(AdGroup {
+                    group: "${g.id}", name: g.name.clone(), parent: agent_wide(g.parent), elements: move elements, visible: g.visible, opacity: g.opacity,
+                })?))
+            }
+            ad_design_page(asked, "groups", offset, rows)?
+        },
+        _ => fail gx_mismatch(),
+    }
+}

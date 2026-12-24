@@ -1,0 +1,177 @@
+namespace freemix_cli_main
+
+// All methods in this family operate on the catalogue returned at handshake.
+// Names are descriptive only. Mutations take stable IDs, never a position in
+// the catalogue, a file name, an endpoint, or a capture device selector.
+priv fn agent_switch_specs(mut out: Vec<AgentSpec>) {
+    let input = agent_param("input", .Id, "Stable input ID from inputs.list.")
+    let channel = agent_param("channel", .Int { low: 1, high: 8 }, "Overlay channel.")
+    let frames = agent_param("frames", .Int { low: 1, high: 3_600 }, "Transition length in show frames.")
+    let mix = agent_param("mix", .Int { low: 1, high: 16 }, "Mix number. Defaults to 1 (main).", true)
+    let slot = agent_param("slot", .Int { low: 1, high: 8 }, "Configured Stinger slot.")
+    let effect = agent_param("effect", .Choice([
+        "fade", "alpha_fade", "wipe", "vertical_wipe", "slide", "vertical_slide",
+        "zoom", "fly", "fly_rotate", "cube", "cube_zoom", "cross_zoom", "merge",
+    ]), "Transition effect.")
+    let page = [
+        agent_param("offset", .Int { low: 0, high: 65_535 }, "Zero-based page offset, default 0.", true),
+        agent_param("limit", .Int { low: 1, high: 64 }, "Maximum rows, default 32.", true),
+    ].to_vec()
+    out.push(agent_spec("show.get", "Show name, on-air program and preview IDs, desired buses, frame, transition, locks and history.", .Viewer, "inspect", false))
+    out.push(agent_spec("inputs.list", "Input IDs, names, categories, tally, locks, source availability and freeze state. Use next as offset.", .Viewer, "inspect", false, page))
+    out.push(agent_spec("inputs.get", "One input by ID, including movie and pending reload flags. frozen is the request; freeze is the result: live, requested, held or declined, with freezeReason over_budget, source_missing, revoked or not_held.", .Viewer, "inspect", false, [input.clone()]))
+    out.push(agent_spec("mixes.list", "Main and secondary mixes with program and preview sources, blackout and Stinger readiness.", .Viewer, "inspect", false))
+    out.push(agent_spec("overlays.list", "Live main overlay channels with sources, transitions and queued inputs.", .Viewer, "inspect", false))
+    out.push(agent_spec("playlist.get", "Playlist cursor, loop setting and ordered entries. Use next as offset.", .Viewer, "inspect", false, page))
+    out.push(agent_spec("outputs.get", "Recorder and stream requests plus sampled runtime states. Null means no fresh report; never infer success from a request.", .Viewer, "inspect", false))
+    out.push(agent_spec("switcher.preview", "Select the preview input. This may fire configured input triggers.", .Operator, "switch", true, [input.clone(), mix.clone()]))
+    out.push(agent_spec("switcher.cut", "Take preview to program immediately on a preview/program mix.", .Operator, "switch", true, [mix.clone()]))
+    out.push(agent_spec("switcher.transition", "Take preview to program with an automatic transition.", .Operator, "switch", true, [effect, frames.clone(), mix.clone()]))
+    out.push(agent_spec("switcher.black", "Fade the mix to black or restore its picture. Zero frames cuts.", .Operator, "switch", true, [
+        agent_param("active", .Flag, "True for black; false for live picture."),
+        agent_param("frames", .Int { low: 0, high: 3_600 }, "Fade length in frames."), mix.clone(),
+    ]))
+    out.push(agent_spec("switcher.stinger", "Take preview with the selected Stinger. Its configured missing-media fallback may run.", .Operator, "switch", true, [slot, frames.clone(), mix]))
+    out.push(agent_spec("overlays.take", "Show an input on a main overlay using the channel's configured transition.", .Operator, "switch", true, [input.clone(), channel.clone()]))
+    out.push(agent_spec("overlays.clear", "Take a main overlay off air.", .Operator, "switch", true, [channel]))
+    out.push(agent_spec("inputs.rename", "Rename an existing input without changing its source.", .Graphics, "edit", true, [
+        input.clone(), agent_param("name", .Text { bytes: 128 }, "New nonblank display name."),
+    ]))
+    out.push(agent_spec("inputs.pause", "Suspend acquisition of an input or resume it; this can affect live video and sound.", .Graphics, "edit", true, [
+        input.clone(), agent_param("paused", .Flag, "True to pause the source, false to resume."),
+    ]))
+    out.push(agent_spec("inputs.freeze", "Request a hold of the live input picture, or release it, including on Program. Acceptance does not prove a hold: read freeze back with inputs.get. The hold ends on close or replacement.", .Operator, "switch", true, [
+        input.clone(), agent_param("frozen", .Flag, "True to hold the picture, false to release it."),
+    ]))
+    out.push(agent_spec("media.transport", "Control a movie or move between items of a media list. May affect on-air playback.", .Operator, "media", true, [
+        input.clone(), agent_param("action", .Choice(["play", "pause", "stop", "restart", "next", "previous"]), "Transport operation."),
+    ]))
+    out.push(agent_spec("media.seek", "Seek a movie to a zero-based source frame.", .Operator, "media", true, [
+        input.clone(), agent_param("frame", .Int { low: 0, high: 4_294_967_295 }, "Frame from the start of the movie."),
+    ]))
+    out.push(agent_spec("media.configure", "Change saved trim, speed and end behaviour. Supply at least one setting. Active media can require a reload.", .Graphics, "edit", true, [
+        input,
+        agent_param("trimIn", .Int { low: 0, high: 4_294_967_295 }, "First source frame.", true),
+        agent_param("trimOut", .Int { low: 0, high: 4_294_967_295 }, "Out point. Cannot combine with clearOut.", true),
+        agent_param("clearOut", .Flag, "True removes the trim out point.", true),
+        agent_param("start", .Int { low: 0, high: 4_294_967_295 }, "Starting source frame.", true),
+        agent_param("speed", .Int { low: 2_500, high: 40_000 }, "Speed in basis points. 10000 is normal.", true),
+        agent_param("end", .Choice(["stop", "hold", "loop"]), "End action.", true),
+    ]))
+    out.push(agent_spec("playlist.run", "Start or change the live playlist. It can take inputs to air and fire triggers.", .Operator, "automation", true, [
+        agent_param("action", .Choice(["start", "stop", "pause", "resume", "next", "previous"]), "Playback control."),
+    ]))
+    out.push(agent_spec("playlist.jump", "Jump the live playlist to an entry by stable ID.", .Operator, "automation", true, [
+        agent_param("entry", .Id, "Entry ID from playlist.get."),
+    ]))
+    out.push(agent_spec("recorders.set", "Request program recording or stop it. Confirm the actual recorder state with outputs.get.", .Operator, "record", true, [
+        agent_param("slot", .Int { low: 1, high: 2 }, "Recorder slot."), agent_param("active", .Flag, "True starts recording; false stops it."),
+    ]))
+    out.push(agent_spec("streams.set", "Request publishing or stop a configured destination. Confirm with outputs.get.", .Operator, "stream", true, [
+        agent_param("target", .Id, "Stream target ID from outputs.get."), agent_param("active", .Flag, "True starts publishing; false stops it."),
+    ]))
+    for op in ["undo", "redo"] {
+        out.push(agent_spec("history.${op}", "Apply ${op} to the next shared project history entry. Can change other operators' edits.", .Graphics, "history", true, [
+            agent_param("edit", .Id, "Exact next edit ID returned by show.get."),
+        ]))
+    }
+}
+
+priv fn agent_switch_input(args: std.json.Value) -> freemix.protocol.WireInputId fails { AgentError } {
+    freemix.protocol.WireInputId { value: agent_id(args, "input")? }
+}
+
+priv fn agent_switch_bus(path: str, args: std.json.Value) -> freemix.protocol.CommandPayload fails { AgentError } {
+    let number = freemix.protocol.WireMixNumber { number: 1 }
+    if agent_has(args, "mix") { number.number = agent_int(args, "mix")?.to_u8() }
+    if path == "switcher.preview" {
+        let input = agent_switch_input(args)?
+        if number.is_main() { return .SelectPreview { input } }
+        return .Bank { operation: .SecondaryMixSelectPreview { number, source: .Input(input) } }
+    }
+    if path == "switcher.cut" {
+        if number.is_main() { return .Cut }
+        return .Bank { operation: .SecondaryMixCut { number } }
+    }
+    let duration_frames = agent_int(args, "frames")?.to_u32()
+    if path == "switcher.transition" {
+        let kind = freemix.protocol.AutoTransitionKind.from_token(agent_text(args, "effect")?) ?? fail agent_bad("effect")
+        if number.is_main() { return .Transition { kind, duration_frames } }
+        return .Bank { operation: .SecondaryMixTransition { number, kind, duration_frames } }
+    }
+    if path == "switcher.black" {
+        let active = agent_bool(args, "active")?
+        if number.is_main() { return .SetFadeToBlack { active, duration_frames } }
+        return .Bank { operation: .SecondaryMixFadeToBlack { number, active, duration_frames } }
+    }
+    if path == "switcher.stinger" {
+        let slot = freemix.protocol.WireStingerSlotId.new(agent_int(args, "slot")?.to_u8()) ?? fail agent_bad("slot")
+        if number.is_main() { return .Bank { operation: .Stinger { slot, duration_frames } } }
+        return .Bank { operation: .MixStinger { targets: [number], slot, duration_frames } }
+    }
+    fail agent_unsupported()
+}
+
+priv fn agent_switch_media(args: std.json.Value) -> freemix.protocol.MediaSettingsPatch fails { AgentError } {
+    let patch = freemix.protocol.MediaSettingsPatch {}
+    if agent_has(args, "trimIn") { patch.trim_in = .Some(agent_int(args, "trimIn")?.to_u64()) }
+    if agent_has(args, "trimOut") { patch.trim_out = .Some(agent_int(args, "trimOut")?.to_u64()) }
+    if agent_has(args, "clearOut") { patch.clear_trim_out = agent_bool(args, "clearOut")? }
+    if agent_has(args, "start") { patch.start_frame = .Some(agent_int(args, "start")?.to_u64()) }
+    if agent_has(args, "speed") { patch.speed_basis_points = .Some(agent_int(args, "speed")?.to_u32()) }
+    if agent_has(args, "end") {
+        patch.end_action = .Some(freemix.protocol.WireMediaEndAction.from_token(agent_text(args, "end")?) ?? fail agent_bad("end"))
+    }
+    patch.validate() catch { _ => fail agent_bad("settings") }
+    patch
+}
+
+/// All casts below follow range validation against `agent_switch_specs`.
+priv fn agent_switch_plan(path: str, args: std.json.Value) -> AgentPlan fails { AgentError } {
+    if path.starts_with("switcher.") { return .Change(agent_switch_bus(path, args)?) }
+    match path {
+        "show.get" | "inputs.list" | "inputs.get" | "overlays.list" | "mixes.list" | "playlist.get" => .Snapshot,
+        "outputs.get" => .Outputs,
+        "inputs.rename" => {
+            let name = agent_text(args, "name")?
+            if name.trim().is_empty() || name != remote_clean(name) { fail agent_bad("name") }
+            .Change(.Inputs { operation: .Rename { input: agent_switch_input(args)?, name } })
+        },
+        "inputs.pause" => .Change(.Inputs { operation: .Pause { input: agent_switch_input(args)?, paused: agent_bool(args, "paused")? } }),
+        "inputs.freeze" => .Change(.Inputs { operation: .Freeze { input: agent_switch_input(args)?, frozen: agent_bool(args, "frozen")? } }),
+        "overlays.take" | "overlays.clear" => {
+            let channel = freemix.protocol.WireOverlayChannelId { number: agent_int(args, "channel")?.to_u8() }
+            let active = path == "overlays.take"
+            let source: Option<freemix.protocol.WireInputId> = if active { .Some(agent_switch_input(args)?) } else { .None }
+            .Change(.SetOverlay { channel, source, active, duration_frames: 1 })
+        },
+        "media.transport" => {
+            let operation: freemix.protocol.MediaOperation = match agent_text(args, "action")? {
+                "play" => .Play, "pause" => .Pause, "stop" => .Stop, "restart" => .Restart,
+                "next" => .Next, "previous" => .Previous, _ => fail agent_bad("action"),
+            }
+            .Change(.Media { input: agent_switch_input(args)?, operation })
+        },
+        "media.seek" => .Change(.Media { input: agent_switch_input(args)?, operation: .Seek { frame: agent_int(args, "frame")?.to_u64() } }),
+        "media.configure" => .Change(.ConfigureMedia { input: agent_switch_input(args)?, patch: agent_switch_media(args)? }),
+        "playlist.run" => {
+            let operation: freemix.protocol.PlaylistOperation = match agent_text(args, "action")? {
+                "start" => .Start { at: .Now, from: .None }, "stop" => .Stop, "pause" => .Pause, "resume" => .Resume,
+                "next" => .Next, "previous" => .Previous, _ => fail agent_bad("action"),
+            }
+            .Change(.Playlist { operation })
+        },
+        "playlist.jump" => .Change(.Playlist { operation: .Jump { entry: agent_id(args, "entry")? } }),
+        "recorders.set" => {
+            let recorder = freemix.protocol.WireRecorderSlot.new(agent_int(args, "slot")?.to_u8()) ?? fail agent_bad("slot")
+            if agent_bool(args, "active")? { .Change(.RecordStart { recorder }) } else { .Change(.RecordStop { recorder }) }
+        },
+        "streams.set" => {
+            let target = freemix.protocol.WireStreamTargetId { value: agent_id(args, "target")? }
+            if agent_bool(args, "active")? { .Change(.StreamStart { target }) } else { .Change(.StreamStop { target }) }
+        },
+        "history.undo" => .Change(.Undo { expected_edit: agent_id(args, "edit")? }),
+        "history.redo" => .Change(.Redo { expected_edit: agent_id(args, "edit")? }),
+        _ => fail agent_unsupported(),
+    }
+}

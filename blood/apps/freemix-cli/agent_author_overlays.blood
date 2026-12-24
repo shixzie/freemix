@@ -1,0 +1,240 @@
+namespace freemix_cli_main
+
+// The overlay desk. Unlike `overlays.take`, a change here names the input's
+// generation, or the place in the queue and what was read there. Playing a
+// channel is live; its transition and appearance are project edits.
+
+@derive(std.Json)
+priv struct AuOverlayInput { input: str, generation: str, name: str, closed: bool }
+
+@derive(std.Json)
+priv struct AuOverlayWaiting { index: u32, input: str, generation: str, name: str, closed: bool }
+
+@derive(std.Json)
+priv struct AuOverlayChannel {
+    channel: u8
+    air: str
+    /// What it shows, or the last input it showed.
+    source: Option<AuOverlayInput>
+    transition: str
+    frames: u32
+    position: str
+    border: str
+    queued: u32
+    locked: bool
+    /// The IDs of the outputs it is assigned to.
+    outputs: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AuOverlayChannels { offset: u32, total: u32, next: Option<u32>, channels: Vec<AuOverlayChannel> }
+
+@derive(std.Json)
+priv struct AuOverlayQueue { channel: u8, offset: u32, total: u32, next: Option<u32>, queue: Vec<AuOverlayWaiting> }
+
+@derive(std.Json)
+priv struct AuOverlaySources { offset: u32, total: u32, next: Option<u32>, inputs: Vec<AuOverlayInput> }
+
+/// `followsChannels` false: an assignment to it has no effect yet.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuOverlayOutput {
+    output: str
+    name: str
+    follows_channels: bool
+}
+
+@derive(std.Json)
+priv struct AuOverlayOutputs { offset: u32, total: u32, next: Option<u32>, outputs: Vec<AuOverlayOutput> }
+
+priv fn au_transitions() -> Vec<freemix.protocol.OverlayTransitionKind> {
+    [.Cut, .Fade, .Wipe, .VerticalWipe, .Slide, .VerticalSlide, .Zoom, .Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge]
+}
+
+priv fn au_positions() -> Vec<freemix.protocol.OverlayPositionPreset> { [.FullFrame, .TopLeft, .TopRight, .BottomLeft, .BottomRight] }
+
+priv fn au_borders() -> Vec<freemix.protocol.OverlayBorderPreset> { [.None, .ThinWhite, .ThickWhite] }
+
+priv fn au_position_word(position: freemix.protocol.OverlayPositionPreset) -> str {
+    match position {
+        .FullFrame => "full_frame", .TopLeft => "top_left", .TopRight => "top_right",
+        .BottomLeft => "bottom_left", .BottomRight => "bottom_right",
+    }
+}
+
+priv fn au_border_word(border: freemix.protocol.OverlayBorderPreset) -> str {
+    match border { .None => "none", .ThinWhite => "thin_white", .ThickWhite => "thick_white" }
+}
+
+priv fn au_channel_param() -> AgentParam {
+    agent_param("channel", .Int { low: 1, high: freemix.protocol.OVERLAY_DESK_CHANNELS.to_i64() }, "Overlay channel.")
+}
+
+priv fn au_overlay_play(name: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    agent_spec("overlayDesk.${name}", about, .Operator, GX_SWITCH, true, au_with([au_channel_param()], more))
+}
+
+priv fn au_overlay_specs(mut out: Vec<AgentSpec>) {
+    let last = freemix.protocol.MAX_OVERLAY_DESK_QUEUE.to_i64() - 1
+    let source: Vec<AgentParam> = [agent_param("input", .Id, "Input ID from overlayDesk.sources."),
+        agent_param("generation", .Counter, "The input's generation from overlayDesk.sources. Refused if the input was replaced or reopened since.")]
+    let place: Vec<AgentParam> = [agent_param("index", .Int { low: 0, high: last }, "Place in overlayDesk.queue, from 0."),
+        agent_param("input", .Id, "The input that was read at that place.")]
+    let cut = agent_param("cut", .Flag, "True does it at once, without the channel's transition. Default false.", true)
+    let transitions: Vec<str> = []
+    for kind in au_transitions() { transitions.push(kind.token()) }
+    let positions: Vec<str> = []
+    for position in au_positions() { positions.push(au_position_word(position)) }
+    let borders: Vec<str> = []
+    for border in au_borders() { borders.push(au_border_word(border)) }
+
+    // Operators play overlays, so the reads take their role, as for titles.
+    out.push(agent_spec("overlayDesk.channels", "Reads the overlay channels: what is on air, transition, appearance, queue length, padlock and assigned outputs.",
+        .Operator, "inspect", false, gx_page_params([])))
+    out.push(agent_spec("overlayDesk.queue", "Reads the inputs that wait in one overlay channel.",
+        .Operator, "inspect", false, gx_page_params([au_channel_param()])))
+    out.push(agent_spec("overlayDesk.sources", "Reads the inputs an overlay can show, with the generations that changes need. A closed one cannot be taken.",
+        .Operator, "inspect", false, gx_page_params([])))
+    out.push(agent_spec("overlayDesk.outputs", "Reads the project outputs a channel can be assigned to. If followsChannels is false, an assignment has no effect until the output's overlays are set to follow the channels.",
+        .Operator, "inspect", false, gx_page_params([])))
+    out.push(au_overlay_play("take", "Puts an input on air in an overlay channel.", au_with(source, [cut.clone()])))
+    out.push(au_overlay_play("update", "Swaps the picture of a channel that is on air, without a transition.", source.clone()))
+    out.push(au_overlay_play("off", "Takes an overlay channel off air.", [cut]))
+    out.push(au_overlay_play("next", "Puts the first input of the queue on air. Refused if another one is first by now.",
+        [agent_param("input", .Id, "The input at index 0 of overlayDesk.queue.")]))
+    out.push(au_overlay_play("enqueue", "Adds an input to the queue of a channel. Nothing goes on air.",
+        au_with(source, [agent_param("index", .Int { low: 0, high: last }, "Place in the queue, from 0. Without it, the end.", true)])))
+    out.push(au_overlay_play("dequeue", "Takes one input out of the queue of a channel.", place.clone()))
+    out.push(au_overlay_play("moveQueued", "Moves one input in the queue of a channel.",
+        au_with(place, [agent_param("to", .Int { low: 0, high: last }, "New place, from 0.")])))
+    out.push(au_overlay_play("clearQueue", "Empties the queue of a channel. What is on air stays.", []))
+    out.push(agent_spec("overlayDesk.setTransition", "Sets how a channel comes and goes.", .Graphics, GX_EDIT, true, [au_channel_param(),
+        agent_param("transition", .Choice(transitions), "Transition."),
+        agent_param("frames", .Int { low: 1, high: freemix.protocol.MAX_OVERLAY_DESK_FRAMES.to_i64() }, "Length in show frames.")]))
+    out.push(agent_spec("overlayDesk.setAppearance", "Sets where a channel sits and its border. Seen at once if the channel is on air.",
+        .Graphics, GX_EDIT, true, [au_channel_param(), agent_param("position", .Choice(positions), "Place in the picture."),
+            agent_param("border", .Choice(borders), "Border.")]))
+    out.push(agent_spec("overlayDesk.setOutput", "Assigns a channel to one project output, or takes it back. The other outputs stay as they are.",
+        .Graphics, GX_EDIT, true, [au_channel_param(), agent_param("output", .Id, "Output ID from overlayDesk.outputs."),
+            agent_param("included", .Flag, "True assigns the channel, false takes it back.")]))
+}
+
+priv fn au_channel(args: std.json.Value) -> freemix.protocol.WireOverlayChannelId fails { AgentError } {
+    freemix.protocol.WireOverlayChannelId { number: agent_int(args, "channel")?.to_u8() }
+}
+
+priv fn au_input(args: std.json.Value) -> freemix.protocol.WireInputId fails { AgentError } {
+    freemix.protocol.WireInputId { value: agent_id(args, "input")? }
+}
+
+priv fn au_overlay_source(args: std.json.Value) -> freemix.protocol.OverlayDeskSource fails { AgentError } {
+    freemix.protocol.OverlayDeskSource { input: au_input(args)?, generation: agent_counter(args, "generation")? }
+}
+
+priv fn au_overlay_place(args: std.json.Value) -> freemix.protocol.OverlayDeskPlace fails { AgentError } {
+    freemix.protocol.OverlayDeskPlace { at: au_u32(args, "index")?, input: au_input(args)? }
+}
+
+priv fn au_transition(args: std.json.Value) -> freemix.protocol.OverlayTransitionKind fails { AgentError } {
+    let word = agent_text(args, "transition")?
+    for kind in au_transitions() { if kind.token() == word { return kind } }
+    fail agent_bad("transition")
+}
+
+priv fn au_position(args: std.json.Value) -> freemix.protocol.OverlayPositionPreset fails { AgentError } {
+    let word = agent_text(args, "position")?
+    for position in au_positions() { if au_position_word(position) == word { return position } }
+    fail agent_bad("position")
+}
+
+priv fn au_border(args: std.json.Value) -> freemix.protocol.OverlayBorderPreset fails { AgentError } {
+    let word = agent_text(args, "border")?
+    for border in au_borders() { if au_border_word(border) == word { return border } }
+    fail agent_bad("border")
+}
+
+priv fn au_overlay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let operation: freemix.protocol.OverlayDeskOperation = match path {
+        "overlayDesk.channels" => return au_overlay_ask(id, .Channels, args)?,
+        "overlayDesk.queue" => return au_overlay_ask(id, .Queue { channel: au_channel(args)? }, args)?,
+        "overlayDesk.sources" => return au_overlay_ask(id, .Sources, args)?,
+        "overlayDesk.outputs" => return au_overlay_ask(id, .Outputs, args)?,
+        "overlayDesk.take" => .Take { source: au_overlay_source(args)?, cut: au_flag(args, "cut")? },
+        "overlayDesk.update" => .Update { source: au_overlay_source(args)? },
+        "overlayDesk.off" => .Off { cut: au_flag(args, "cut")? },
+        "overlayDesk.next" => .Next { input: au_input(args)? },
+        "overlayDesk.enqueue" => {
+            let at: Option<u32> = .None
+            if agent_has(args, "index") { at = .Some(au_u32(args, "index")?) }
+            .Enqueue { source: au_overlay_source(args)?, at }
+        },
+        "overlayDesk.dequeue" => .Dequeue { place: au_overlay_place(args)? },
+        "overlayDesk.moveQueued" => .Move { place: au_overlay_place(args)?, to: au_u32(args, "to")? },
+        "overlayDesk.clearQueue" => .ClearQueue,
+        "overlayDesk.setTransition" => .Transition { kind: au_transition(args)?, duration_frames: au_u32(args, "frames")? },
+        "overlayDesk.setAppearance" => .Appearance { position: au_position(args)?, border: au_border(args)? },
+        "overlayDesk.setOutput" => .Output { output: freemix.protocol.WireOutputId { value: agent_id(args, "output")? }, included: agent_bool(args, "included")? },
+        _ => fail agent_unsupported(),
+    }
+    let command = freemix.protocol.OverlayDeskCommand { channel: au_channel(args)?, operation }
+    command.validate() catch { e => fail gx_wire(e) }
+    .Change(.OverlayDesk { operation: command })
+}
+
+priv fn au_overlay_ask(id: str, part: freemix.protocol.OverlayDeskPart, args: std.json.Value) -> AgentPlan fails { AgentError } {
+    let request = freemix.protocol.OverlayDeskRequest {
+        request_id: id.clone(), query: freemix.protocol.OverlayDeskQuery { part, offset: gx_offset(args)?, at: gx_at(args)? },
+    }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.OverlayDeskRequest(request))
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn au_overlay_input(row: freemix.protocol.OverlayDeskInput) -> AuOverlayInput {
+    AuOverlayInput {
+        input: "${row.input.value}", generation: "${row.generation}", name: au_label(row.name, "Input ${row.input.value}"), closed: row.closed,
+    }
+}
+
+priv fn au_overlay_channel(row: freemix.protocol.OverlayDeskChannel) -> AuOverlayChannel {
+    let source: Option<AuOverlayInput> = .None
+    if row.source is .Some(input) { source = .Some(au_overlay_input(input)) }
+    AuOverlayChannel {
+        channel: row.channel.number, air: match row.air { .Off => "off", .Entering => "entering", .On => "on", .Leaving => "leaving" },
+        source: move source, transition: row.transition.token(), frames: row.duration_frames, position: au_position_word(row.position),
+        border: au_border_word(row.border), queued: row.queued, locked: row.locked,
+        outputs: row.outputs.map { id => "${id.value}" },
+    }
+}
+
+priv fn au_overlay_data(reply: freemix.protocol.OverlayDeskReply) -> std.json.Value fails { AgentError } {
+    match reply {
+        .Channels { offset, total, channels } => {
+            let rows: Vec<AuOverlayChannel> = []
+            for row in channels { rows.push(au_overlay_channel(row)) }
+            agent_value(AuOverlayChannels { offset, total, next: gx_next(offset, channels.len(), total), channels: move rows })?
+        },
+        .Queue { channel, offset, total, inputs } => {
+            let rows: Vec<AuOverlayWaiting> = []
+            for i in 0..inputs.len() {
+                let row = au_overlay_input(inputs[i])
+                rows.push(AuOverlayWaiting { index: offset + i.to_u32(), input: row.input.clone(), generation: row.generation.clone(),
+                    name: row.name.clone(), closed: row.closed })
+            }
+            agent_value(AuOverlayQueue { channel: channel.number, offset, total, next: gx_next(offset, inputs.len(), total), queue: move rows })?
+        },
+        .Sources { offset, total, inputs } => {
+            let rows: Vec<AuOverlayInput> = []
+            for row in inputs { rows.push(au_overlay_input(row)) }
+            agent_value(AuOverlaySources { offset, total, next: gx_next(offset, inputs.len(), total), inputs: move rows })?
+        },
+        .Outputs { offset, total, outputs } => {
+            let rows: Vec<AuOverlayOutput> = []
+            for row in outputs {
+                rows.push(AuOverlayOutput { output: "${row.output.value}", name: au_label(row.name, "Output ${row.output.value}"), follows_channels: row.routed })
+            }
+            agent_value(AuOverlayOutputs { offset, total, next: gx_next(offset, outputs.len(), total), outputs: move rows })?
+        },
+    }
+}

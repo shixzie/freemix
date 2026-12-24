@@ -1,0 +1,285 @@
+namespace freemix_cli_main
+
+// Return only the documented public fields. In particular, omit the reason a
+// source is offline, stream details, monitor names, destinations and auth data.
+priv fn agent_display_name(text: str) -> str {
+    if text.contains("/") || text.contains("\\") || text.contains("@") || text.contains("://") { return "[withheld]" }
+    remote_clean(text)
+}
+
+priv fn agent_wide(n: Option<u64>) -> Option<str> {
+    if n is .Some(value) { return .Some("${value}") }
+    .None
+}
+
+@derive(std.Json)
+priv struct AgentShowView {
+    name: str
+    frame: str
+    fpsNumerator: str
+    fpsDenominator: str
+    program: str
+    preview: str
+    desiredProgram: str
+    desiredPreview: str
+    transitionFrame: u32
+    transitionFrames: u32
+    manual: bool
+    blackTarget: bool
+    blackLevel: u16
+    inputCount: u64
+    mixes: Vec<u8>
+    locked: bool
+    undoDepth: u16
+    redoDepth: u16
+    nextUndo: Option<str>
+    nextRedo: Option<str>
+}
+
+priv fn agent_show_view(s: freemix.protocol.SnapshotMessage) -> AgentShowView {
+    AgentShowView {
+        name: agent_display_name(s.show_name), frame: "${s.frame}", fpsNumerator: "${s.frame_rate.num}", fpsDenominator: "${s.frame_rate.den}",
+        program: "${s.realized_program.value}", preview: "${s.realized_preview.value}", desiredProgram: "${s.desired_program.value}",
+        desiredPreview: "${s.desired_preview.value}", transitionFrame: s.transition_elapsed_frames, transitionFrames: s.transition_duration_frames,
+        manual: s.realized_manual_transition is .Active { .. }, blackTarget: s.desired_fade_to_black.target_active,
+        blackLevel: s.realized_fade_to_black.position.numerator, inputCount: s.inputs.len(), mixes: s.mix_numbers.clone(),
+        locked: s.edit_locks.project, undoDepth: s.edit_history.undo_depth, redoDepth: s.edit_history.redo_depth,
+        nextUndo: agent_wide(s.edit_history.next_undo), nextRedo: agent_wide(s.edit_history.next_redo),
+    }
+}
+
+@derive(std.Json)
+priv struct AgentInputView {
+    id: str
+    name: str
+    category: str
+    color: str
+    movie: bool
+    live: bool
+    preview: bool
+    locked: bool
+    paused: bool
+    closed: bool
+    offline: bool
+    preparing: bool
+    frozen: bool
+    freeze: str
+    freezeReason: Option<str>
+    reload: bool
+}
+
+priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.protocol.InputStatus) -> AgentInputView {
+    let frozen = s.frozen_inputs.contains(row.input)
+    let freeze = freemix.protocol.input_freeze(frozen, s.freeze_states, row.input)
+    let freezeReason: Option<str> = if freeze is .Declined(reason) { .Some(reason.token()) } else { .None }
+    AgentInputView {
+        id: "${row.input.value}", name: agent_display_name(row.name), category: agent_display_name(row.lifecycle.category),
+        color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
+        preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
+        paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(),
+        preparing: row.lifecycle.preparing, frozen,
+        freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, reload: s.media_reload.contains(row.input),
+    }
+}
+
+priv fn agent_switch_page(args: std.json.Value, count: u64) -> (u64, u64, Option<u64>) fails { AgentError } {
+    let offset = if agent_has(args, "offset") { agent_int(args, "offset")?.to_u64() } else { 0u64 }
+    let limit = if agent_has(args, "limit") { agent_int(args, "limit")?.to_u64() } else { 32u64 }
+    let end = std.num.min<u64>(count, offset + limit)
+    (std.num.min<u64>(offset, count), end, if end < count { .Some(end) } else { .None })
+}
+
+@derive(std.Json)
+priv struct AgentInputPage { items: Vec<AgentInputView>, total: u64, next: Option<u64> }
+
+@derive(std.Json)
+priv struct AgentOverlayView {
+    channel: u8
+    source: Option<str>
+    active: bool
+    opacity: u8
+    effect: str
+    frames: u32
+    queue: Vec<str>
+    outputs: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AgentOverlayList { items: Vec<AgentOverlayView> }
+
+priv fn agent_overlay_list(s: freemix.protocol.SnapshotMessage) -> AgentOverlayList {
+    let items: Vec<AgentOverlayView> = []
+    for row in s.overlays {
+        let queue: Vec<str> = []
+        let outputs: Vec<str> = []
+        for input in row.queued_sources { queue.push("${input.value}") }
+        for dest in row.included_outputs { outputs.push("${dest.value}") }
+        let source: Option<str> = if row.source is .Some(input) { .Some("${input.value}") } else { .None }
+        items.push(AgentOverlayView { channel: row.channel.number, source, active: row.active, opacity: row.opacity,
+            effect: row.transition.token(), frames: row.duration_frames, queue, outputs })
+    }
+    AgentOverlayList { items }
+}
+
+@derive(std.Json)
+priv struct AgentMixView {
+    mix: u8
+    program: Option<str>
+    preview: Option<str>
+    destination: Option<str> = .None
+    blackTarget: bool
+    blackLevel: u16
+}
+
+@derive(std.Json)
+priv struct AgentStingerView { slot: u8, input: str, preload: bool, cutFrame: u32, readiness: str }
+
+@derive(std.Json)
+priv struct AgentMixList { items: Vec<AgentMixView>, stingers: Vec<AgentStingerView> }
+
+priv fn agent_mix_source(source: Option<freemix.protocol.WireSecondaryMixSource>) -> Option<str> {
+    match source {
+        .None => .None,
+        .Some(.Input(input)) => .Some("${input.value}"),
+        .Some(.Mix(mix)) => .Some("mix:${mix.number}"),
+    }
+}
+
+priv fn agent_mix_list(s: freemix.protocol.SnapshotMessage) -> AgentMixList {
+    let items: Vec<AgentMixView> = [AgentMixView {
+        mix: 1, program: .Some("${s.realized_program.value}"), preview: .Some("${s.realized_preview.value}"),
+        blackTarget: s.desired_fade_to_black.target_active, blackLevel: s.realized_fade_to_black.position.numerator,
+    }]
+    for row in s.secondary_mix_states {
+        items.push(AgentMixView {
+            mix: row.number.number, program: agent_mix_source(row.program), preview: agent_mix_source(row.preview),
+            destination: agent_mix_source(row.destination), blackTarget: row.fade_to_black.target_active, blackLevel: row.fade_to_black.position.numerator,
+        })
+    }
+    let stingers: Vec<AgentStingerView> = []
+    for row in s.stingers {
+        let readiness = match row.readiness { .NotRequested => "not_requested", .Ready => "ready", .Missing => "missing" }
+        stingers.push(AgentStingerView { slot: row.slot.number, input: "${row.media_input.value}", preload: row.preload, cutFrame: row.cut_point_frames, readiness })
+    }
+    AgentMixList { items, stingers }
+}
+
+@derive(std.Json)
+priv struct AgentPlaylistRow {
+    id: str
+    input: str
+    frames: str
+    enabled: bool
+    followMedia: bool
+    effect: str
+    transitionFrames: u32
+}
+
+@derive(std.Json)
+priv struct AgentPlaylistPage {
+    frame: str
+    loopMode: str
+    state: str
+    entry: Option<str>
+    items: Vec<AgentPlaylistRow>
+    total: u64
+    next: Option<u64>
+}
+
+priv fn agent_playlist_page(p: freemix.protocol.PlaylistStatus, args: std.json.Value) -> AgentPlaylistPage fails { AgentError } {
+    let (start, end, next) = agent_switch_page(args, p.entries.len())?
+    let items: Vec<AgentPlaylistRow> = []
+    for i in start..end {
+        let row = p.entries[i]
+        let effect = match row.effect {
+            .Cut => "cut", .Fade => "fade", .AlphaFade => "alpha_fade", .Wipe => "wipe", .Slide => "slide", .Zoom => "zoom",
+            .Stinger { slot } => "stinger:${slot}",
+        }
+        items.push(AgentPlaylistRow { id: "${row.id}", input: "${row.input.value}", frames: "${row.duration_frames}",
+            enabled: row.enabled, followMedia: row.follow_media, effect, transitionFrames: row.transition_frames })
+    }
+    let loopMode = match p.loop_mode { .Off => "off", .All => "all", .One => "one" }
+    let entry: Option<str> = .None
+    let state = match p.state {
+        .Stopped => "stopped",
+        .Armed { from, .. } => { entry = agent_wide(from); "armed" },
+        .Playing { entry: n, .. } => { entry = .Some("${n}"); "playing" },
+        .Paused { entry: n, .. } => { entry = .Some("${n}"); "paused" },
+        .Finished { last } => { entry = agent_wide(last); "finished" },
+    }
+    AgentPlaylistPage { frame: "${p.frame}", loopMode, state, entry, items, total: p.entries.len(), next }
+}
+
+priv fn agent_snapshot_data(path: str, args: std.json.Value, s: freemix.protocol.SnapshotMessage,
+    playlist: freemix.protocol.PlaylistStatus) -> std.json.Value fails { AgentError } {
+    match path {
+        "show.get" => agent_value(agent_show_view(s))?,
+        "inputs.get" => {
+            let id = agent_switch_input(args)?
+            for row in s.inputs { if row.input == id { return agent_value(agent_input_view(s, row))? } }
+            fail agent_error("not_found", "That input is absent. Refresh inputs.list.")
+        },
+        "inputs.list" => {
+            let (start, end, next) = agent_switch_page(args, s.inputs.len())?
+            let items: Vec<AgentInputView> = []
+            for i in start..end { items.push(agent_input_view(s, s.inputs[i])) }
+            agent_value(AgentInputPage { items, total: s.inputs.len(), next })?
+        },
+        "overlays.list" => agent_value(agent_overlay_list(s))?,
+        "mixes.list" => agent_value(agent_mix_list(s))?,
+        "playlist.get" => agent_value(agent_playlist_page(playlist, args)?)?,
+        _ => fail agent_unsupported(),
+    }
+}
+
+@derive(std.Json)
+priv struct AgentRecorderView {
+    slot: u8
+    requested: bool
+    state: Option<str> = .None
+    elapsedMs: Option<str> = .None
+    remainingSeconds: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct AgentStreamView {
+    target: str
+    name: str
+    requested: bool
+    state: Option<str> = .None
+    connected: Option<bool> = .None
+    dropped: Option<str> = .None
+    reconnects: Option<str> = .None
+    bitrateKbps: Option<u32> = .None
+}
+
+@derive(std.Json)
+priv struct AgentOutputView { recorders: Vec<AgentRecorderView>, streams: Vec<AgentStreamView> }
+
+priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteReports) -> std.json.Value fails { AgentError } {
+    let recorders: Vec<AgentRecorderView> = []
+    let streams: Vec<AgentStreamView> = []
+    for row in s.recordings {
+        let r = AgentRecorderView { slot: row.recorder.value, requested: row.desired_active }
+        for sample in reports.recorders {
+            if sample.recorder != row.recorder { continue }
+            r.state = .Some(sample.realized.token())
+            r.elapsedMs = .Some("${sample.elapsed_ms}")
+            r.remainingSeconds = agent_wide(sample.remaining_seconds)
+        }
+        recorders.push(r)
+    }
+    for row in s.streams {
+        let r = AgentStreamView { target: "${row.target.value}", name: agent_display_name(row.name), requested: row.desired_running }
+        for sample in reports.streams {
+            if sample.target != row.target { continue }
+            r.state = .Some(sample.realized.token())
+            r.connected = .Some(sample.connected)
+            r.dropped = .Some("${sample.dropped_pairs}")
+            r.reconnects = .Some("${sample.reconnects}")
+            r.bitrateKbps = .Some(sample.bitrate_kbps)
+        }
+        streams.push(r)
+    }
+    agent_value(AgentOutputView { recorders, streams })?
+}

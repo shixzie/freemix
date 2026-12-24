@@ -1,0 +1,282 @@
+namespace freemix_cli_main
+
+// Statuses here are built in memory. No daemon, storage or media is involved.
+
+priv fn rt_args(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn rt_in(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+priv fn rt_server(epoch: u64 = 3) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "show", state_epoch: epoch, log_id: "log" }
+}
+
+priv fn rt_operation(path: str, args: str) -> Option<freemix.protocol.ReplayOperation> {
+    match (try agent_replay_plan(path, rt_args(args), "q1")) {
+        .Ok(.Change(.Replay { operation })) => .Some(operation.clone()),
+        _ => .None,
+    }
+}
+
+priv fn rt_refusal(path: str, args: str) -> str {
+    match (try agent_replay_plan(path, rt_args(args), "q1")) {
+        .Err(e) => e.code.clone(),
+        .Ok(_) => "accepted",
+    }
+}
+
+priv fn rt_player(input: u64) -> freemix.protocol.ReplayPlayerStatus {
+    freemix.protocol.ReplayPlayerStatus {
+        input: rt_in(input), event: .None, angle: .None, speed: .Full, rate_milli: 0, shuttling: false, playing: false
+        frame: .None, playlist: [], playlist_index: .None, linked: .None, live: false
+    }
+}
+
+priv fn rt_event(id: u32) -> freemix.protocol.ReplayEventStatus {
+    freemix.protocol.ReplayEventStatus {
+        id, name: "Goal ${id}", in_frame: 9_007_199_254_740_993, out_frame: 9_007_199_254_741_000, angles: [rt_in(1), rt_in(2)], complete: true
+    }
+}
+
+priv fn rt_status(id: Option<str>) -> freemix.protocol.ReplayStatusMessage {
+    let a = rt_player(7)
+    a.event = .Some(4)
+    a.angle = .Some(rt_in(2))
+    a.speed = .Half
+    a.playing = true
+    a.frame = .Some(9_007_199_254_740_995)
+    a.playlist = [freemix.protocol.ReplayPlaylistEntry { event: 4, angle: .None, speed: .Quarter }]
+    a.playlist_index = .Some(0)
+    let settings = freemix.protocol.ReplaySettings.default()
+    settings.sources = [rt_in(1), rt_in(2)]
+    settings.storage_root = .Some("/private/clips")
+    let entries: Vec<freemix.protocol.ReplayListEntry> = []
+    for i in 1..=70 {
+        entries.push(freemix.protocol.ReplayListEntry { event: i.to_u32(), angle: .None, marks: .None, speed: .Some(.Half) })
+    }
+    freemix.protocol.ReplayStatusMessage {
+        server: rt_server(), sequence: 88, request_id: id.clone(), feed: .Recorded, settings, root: "/private/clips"
+        live_frame: .Some(18_446_744_073_709_551_615), mark_in: .Some(0), mark_out: .None, recorded: []
+        // Out of order, as after an import.
+        events: [rt_event(9), rt_event(4), rt_event(6)]
+        lists: [freemix.protocol.ReplayListStatus { id: 5, name: "Half time", entries }]
+        players: [a, rt_player(8)], storage: .None
+    }
+}
+
+priv fn rt_clip(event: u32) -> freemix.protocol.ReelClip {
+    freemix.protocol.ReelClip {
+        event, angle: rt_in(2), trim_in_frames: 5, trim_out_frames: 0, speed_percent: 50, reverse: false, dissolve_frames: 0
+    }
+}
+
+priv fn rt_reels(id: Option<str>, error: Option<str> = .None) -> freemix.protocol.ReelStatusMessage {
+    let music = freemix.protocol.ReelMusic { path: "/private/bed.wav", level_percent: 50, duck_percent: 20 }
+    let spec = freemix.protocol.ReelSpec { id: 9_007_199_254_740_993, name: "Best of", clips: [rt_clip(4), rt_clip(6)], music: .Some(music) }
+    freemix.protocol.ReelStatusMessage {
+        server: rt_server(), sequence: 2, request_id: id.clone()
+        reels: [freemix.protocol.ReelStatus { id: spec.id, spec, total_frames: .Some(240), error: error.clone() }]
+        exports: [freemix.protocol.ReelExportStatus {
+            job: 1, reel: 1, destination: "/exports/secret.mp4", state: .Running, completed_frames: 1, total_frames: .None, bytes: .None, failure: .None
+        }]
+    }
+}
+
+priv fn rt_reply(path: str, args: str, msg: freemix.protocol.ServerMessage) -> str {
+    match (try agent_replay_reply(path, rt_args(args), "q1", rt_server(), msg)) {
+        .Ok(.Some(r)) => r.data.encode(),
+        .Ok(.None) => "ignored",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+test "agent replay: methods ask for the least role and grant" {
+    let specs: Vec<AgentSpec> = []
+    agent_replay_specs(mut specs)
+    let seen: Vec<str> = []
+    for s in specs {
+        assert !seen.contains(s.path)
+        seen.push(s.path.clone())
+        assert s.path.starts_with("replay.") || s.path.starts_with("reels.")
+        assert s.role != .Admin
+        assert s.write == !agent_replay_is_read(s.path)
+        if !s.write { assert s.role == .Viewer && s.grant == "inspect" }
+        else if s.path == "replay.returnTo" { assert s.role == .Operator && s.grant == "switch" }
+        else if s.path == "reels.set" { assert s.role == .Graphics && s.grant == "replay" }
+        else { assert s.role == .Replay && s.grant == "replay" }
+        // Every listed path is planned: empty arguments fail on a value, not on the path.
+        assert rt_refusal(s.path, "{}") != "unknown_method"
+        for p in s.params { assert p.name != "show" && p.name != "revision" && p.name != "key" }
+    }
+    assert seen.len() == 26
+}
+
+test "agent replay: reads ask for one correlated status" {
+    assert agent_replay_plan("replay.events", rt_args("{\"limit\":2}"), "q1")? is .Ask(.ReplayStatusRequest(r)) && r.request_id == "q1"
+    assert agent_replay_plan("reels.get", rt_args("{\"reel\":\"3\"}"), "q1")? is .Ask(.ReelStatusRequest(r)) && r.request_id == "q1"
+    assert rt_refusal("replay.events", "{\"limit\":65}") == "invalid_argument"
+    assert rt_refusal("replay.events", "{\"after\":\"01\"}") == "invalid_argument"
+    assert rt_refusal("replay.list", "{\"list\":\"4294967296\"}") == "invalid_argument"
+    assert rt_refusal("reels.get", "{\"reel\":\"0\"}") == "invalid_argument"
+    for path in ["replay.configure", "replay.deleteEvent", "reels.export", "reels.cancelExport", "reels.delete", "outputs.start"] {
+        assert rt_refusal(path, "{}") == "unknown_method"
+    }
+}
+
+test "agent replay: deck controls become typed commands" {
+    assert rt_operation("replay.markIn", "{}") == .Some(.MarkIn)
+    assert rt_operation("replay.markOut", "{}") == .Some(.MarkOut)
+    assert rt_operation("replay.captureMarks", "{}") == .Some(.CaptureMarks { name: .None })
+    assert rt_operation("replay.captureMarks", "{\"name\":\"Goal\"}") == .Some(.CaptureMarks { name: .Some("Goal") })
+    assert rt_operation("replay.captureLast", "{\"seconds\":10}") == .Some(.CaptureLast { seconds: 10 })
+    assert rt_operation("replay.renameEvent", "{\"event\":\"4\",\"name\":\"Save\"}") == .Some(.RenameEvent { event: 4, name: "Save" })
+    assert rt_operation("replay.cue", "{\"deck\":\"7\",\"event\":\"4\",\"angle\":\"2\"}")
+        == .Some(.Cue { input: rt_in(7), event: 4, angle: .Some(rt_in(2)) })
+    assert rt_operation("replay.angle", "{\"deck\":\"7\",\"angle\":\"1\"}") == .Some(.Angle { input: rt_in(7), angle: rt_in(1) })
+    assert rt_operation("replay.play", "{\"deck\":\"7\"}") == .Some(.Play { input: rt_in(7), speed: .Full })
+    assert rt_operation("replay.play", "{\"deck\":\"7\",\"speed\":25}") == .Some(.Play { input: rt_in(7), speed: .Quarter })
+    assert rt_operation("replay.pause", "{\"deck\":\"8\"}") == .Some(.Pause { input: rt_in(8) })
+    assert rt_operation("replay.step", "{\"deck\":\"7\",\"frames\":-600}") == .Some(.Step { input: rt_in(7), frames: -600 })
+    assert rt_operation("replay.link", "{\"deck\":\"7\",\"other\":\"8\"}") == .Some(.Link { input: rt_in(7), linked: .Some(rt_in(8)) })
+    assert rt_operation("replay.unlink", "{\"deck\":\"7\"}") == .Some(.Link { input: rt_in(7), linked: .None })
+    assert rt_operation("replay.showLive", "{\"deck\":\"7\",\"live\":true}") == .Some(.Live { input: rt_in(7), live: true })
+    assert rt_operation("replay.loadList", "{\"deck\":\"7\",\"list\":\"5\"}") == .Some(.PlaylistFromList { input: rt_in(7), list: 5 })
+    assert rt_operation("replay.next", "{\"deck\":\"7\"}") == .Some(.PlaylistNext { input: rt_in(7) })
+    assert rt_operation("replay.previous", "{\"deck\":\"7\"}") == .Some(.PlaylistPrev { input: rt_in(7) })
+    assert rt_operation("replay.returnTo", "{\"deck\":\"7\",\"to\":\"1\"}") == .Some(.Return { input: rt_in(7), to: rt_in(1) })
+}
+
+test "agent replay: bad deck values are refused before sending" {
+    assert rt_refusal("replay.captureLast", "{\"seconds\":7}") == "invalid_argument"
+    assert rt_refusal("replay.captureMarks", "{\"name\":\"  \"}") == "invalid_argument"
+    assert rt_refusal("replay.renameEvent", "{\"event\":\"4\",\"name\":\"\"}") == "invalid_argument"
+    assert rt_refusal("replay.cue", "{\"deck\":7,\"event\":\"4\"}") == "invalid_argument"
+    assert rt_refusal("replay.cue", "{\"deck\":\"7\",\"event\":\"4294967296\"}") == "invalid_argument"
+    assert rt_refusal("replay.play", "{\"deck\":\"7\",\"speed\":60}") == "invalid_argument"
+    assert rt_refusal("replay.play", "{\"deck\":\"7\",\"speed\":9999}") == "invalid_argument"
+    assert rt_refusal("replay.step", "{\"deck\":\"7\",\"frames\":0}") == "invalid_argument"
+    assert rt_refusal("replay.step", "{\"deck\":\"7\",\"frames\":601}") == "invalid_argument"
+    assert rt_refusal("replay.link", "{\"deck\":\"7\",\"other\":\"7\"}") == "invalid_argument"
+    assert rt_refusal("replay.returnTo", "{\"deck\":\"7\",\"to\":\"7\"}") == "invalid_argument"
+}
+
+test "agent replay: playlists are typed and bounded" {
+    let entries: Vec<freemix.protocol.ReplayPlaylistEntry> = [
+        freemix.protocol.ReplayPlaylistEntry { event: 4, angle: .None, speed: .Full },
+        freemix.protocol.ReplayPlaylistEntry { event: 6, angle: .Some(rt_in(2)), speed: .Half },
+    ]
+    assert rt_operation("replay.setPlaylist", "{\"deck\":\"7\",\"entries\":[{\"event\":\"4\"},{\"event\":\"6\",\"angle\":\"2\",\"speed\":50}]}")
+        == .Some(.PlaylistSet { input: rt_in(7), entries })
+    assert rt_operation("replay.setPlaylist", "{\"deck\":\"7\",\"entries\":[]}") == .Some(.PlaylistSet { input: rt_in(7), entries: [] })
+    let rows: Vec<str> = []
+    for _ in 0..17 { rows.push("{\"event\":\"4\"}") }
+    for bad in ["${std.text.join(rows, ",")}", "{\"event\":\"4\",\"path\":\"x\"}", "{\"event\":\"4\",\"event\":\"5\"}", "4", "{}"] {
+        assert rt_refusal("replay.setPlaylist", "{\"deck\":\"7\",\"entries\":[${bad}]}") == "invalid_argument"
+    }
+}
+
+test "agent replay: a reel read can be written back" {
+    let got = rt_reply("reels.get", "{\"reel\":\"9007199254740993\"}", .ReelStatus(rt_reels(.Some("q1"))))
+    let read = rt_args(got)
+    let clips = read.get("clips")?.encode()
+    let base = agent_text(read, "fingerprint")?
+    let plan = agent_replay_plan("reels.set", rt_args("{\"reel\":\"9007199254740993\",\"fingerprint\":\"${base}\",\"name\":\"Best of\",\"clips\":${clips}}"), "q1")?
+    let .Change(.Reel { operation: .Edit { edit } }) = plan else { fail agent_error("test", "not a guarded reel edit") }
+    assert edit.reel == 9_007_199_254_740_993 && edit.name == "Best of" && edit.clips == [rt_clip(4), rt_clip(6)].to_vec()
+    // The base covers the music, which the edit itself never names.
+    let seen = rt_reels(.None).reels[0].spec.clone()
+    assert edit.base == .Read { fingerprint: seen.fingerprint() }
+    seen.music = .None
+    assert edit.base != .Read { fingerprint: seen.fingerprint() }
+    assert !std.json.encode(edit).contains("music")
+    assert agent_text(rt_args(rt_reply("reels.list", "{}", .ReelStatus(rt_reels(.Some("q1"))))).get("reels")?.at(0)?, "fingerprint")? == base
+}
+
+test "agent replay: a reel edit must say what it is based on" {
+    let rest = "\"reel\":\"1\",\"name\":\"R\",\"clips\":[{\"event\":\"4\",\"angle\":\"2\"}]"
+    let made = agent_replay_plan("reels.set", rt_args("{\"fingerprint\":\"new\",${rest}}"), "q1")?
+    assert made is .Change(.Reel { operation: .Edit { edit } }) && edit.base == .New
+    let top = agent_replay_plan("reels.set", rt_args("{\"fingerprint\":\"18446744073709551615\",${rest}}"), "q1")?
+    assert top is .Change(.Reel { operation: .Edit { edit } }) && edit.base == .Read { fingerprint: std.u64.MAX }
+    assert rt_refusal("reels.set", "{${rest}}") == "invalid_argument"
+    for bad in ["\"\"", "\"New\"", "\"new \"", "\"01\"", "\"-1\"", "\"18446744073709551616\"", "7", "null", "true"] {
+        assert rt_refusal("reels.set", "{\"fingerprint\":${bad},${rest}}") == "invalid_argument"
+    }
+}
+
+test "agent replay: bad reel clips are refused" {
+    let good = "{\"event\":\"4\",\"angle\":\"2\"}"
+    assert rt_refusal("reels.set", "{\"reel\":\"1\",\"fingerprint\":\"new\",\"name\":\"R\",\"clips\":[${good}]}") == "accepted"
+    assert rt_refusal("reels.set", "{\"reel\":\"1\",\"fingerprint\":\"new\",\"name\":\" \",\"clips\":[${good}]}") == "invalid_argument"
+    for bad in [
+        "", "{\"event\":\"4\"}", "{\"event\":\"4\",\"angle\":\"2\",\"dissolve\":5}", "{\"event\":\"4\",\"angle\":\"2\",\"speed\":33}",
+        "{\"event\":\"4\",\"angle\":\"2\",\"trim_in\":-1}", "{\"event\":\"4\",\"angle\":\"2\",\"trim_out\":216001}",
+        "${good},{\"event\":\"6\",\"angle\":\"2\",\"dissolve\":601}", "{\"event\":\"4\",\"angle\":\"2\",\"music\":\"/x\"}",
+    ] {
+        assert rt_refusal("reels.set", "{\"reel\":\"1\",\"fingerprint\":\"new\",\"name\":\"R\",\"clips\":[${bad}]}") == "invalid_argument"
+    }
+}
+
+test "agent replay: status keeps wide numbers and drops paths" {
+    let text = rt_reply("replay.status", "{}", .ReplayStatus(rt_status(.Some("q1"))))
+    assert text.contains("\"live_frame\":\"18446744073709551615\"") && text.contains("\"mark_in\":\"0\"")
+    assert text.contains("\"sources\":[\"1\",\"2\"]") && !text.contains("private")
+    let decks = rt_args(rt_reply("replay.decks", "{}", .ReplayStatus(rt_status(.Some("q1"))))).get("decks")?
+    assert decks.len() == 2
+    let a = decks.at(0)?
+    assert agent_text(a, "deck")? == "7" && agent_text(a, "name")? == "A" && agent_text(a, "event")? == "4"
+    assert agent_text(a, "frame")? == "9007199254740995" && agent_int(a, "speed")? == 50 && agent_bool(a, "playing")?
+    assert agent_text(decks.at(1)?, "deck")? == "8" && agent_text(decks.at(1)?, "name")? == "B"
+}
+
+test "agent replay: events and lists are paged in order" {
+    let msg: freemix.protocol.ServerMessage = .ReplayStatus(rt_status(.Some("q1")))
+    let first = rt_args(rt_reply("replay.events", "{\"limit\":2}", msg))
+    let rows = first.get("events")?
+    assert rows.len() == 2 && agent_text(rows.at(0)?, "event")? == "4" && agent_text(rows.at(1)?, "event")? == "6"
+    assert agent_text(rows.at(0)?, "in_frame")? == "9007199254740993" && agent_text(first, "next")? == "6"
+    let rest = rt_args(rt_reply("replay.events", "{\"limit\":2,\"after\":\"6\"}", msg))
+    assert rest.get("events")?.len() == 1 && agent_text(rest.get("events")?.at(0)?, "event")? == "9"
+    assert (try agent_text(rest, "next")).is_err()
+
+    let lists = rt_args(rt_reply("replay.lists", "{}", msg)).get("lists")?
+    assert lists.len() == 1 && agent_int(lists.at(0)?, "entries")? == 70
+    let page = rt_args(rt_reply("replay.list", "{\"list\":\"5\"}", msg))
+    assert page.get("entries")?.len() == 64 && agent_int(page, "next")? == 64
+    let tail = rt_args(rt_reply("replay.list", "{\"list\":\"5\",\"offset\":64}", msg))
+    assert tail.get("entries")?.len() == 6 && agent_text(tail.get("entries")?.at(0)?, "event")? == "65"
+    assert rt_reply("replay.list", "{\"list\":\"6\"}", msg) == "not_found"
+}
+
+test "agent replay: reels show no path and no export" {
+    let msg: freemix.protocol.ServerMessage = .ReelStatus(rt_reels(.Some("q1"), .Some("cannot read /private/clip")))
+    let text = rt_reply("reels.list", "{}", msg)
+    assert text.contains("\"next_id\":\"9007199254740994\"") && text.contains("\"music\":true")
+    for secret in ["private", "exports", "secret"] {
+        assert !text.contains(secret)
+        assert !rt_reply("reels.get", "{\"reel\":\"9007199254740993\"}", msg).contains(secret)
+    }
+    assert rt_reply("reels.get", "{\"reel\":\"2\"}", msg) == "not_found"
+}
+
+test "agent replay: only this request's answer counts" {
+    assert rt_reply("replay.status", "{}", .ReplayStatus(rt_status(.None))) == "ignored"
+    assert rt_reply("replay.status", "{}", .ReplayStatus(rt_status(.Some("q2")))) == "ignored"
+    assert rt_reply("replay.status", "{}", .ReelStatus(rt_reels(.None))) == "ignored"
+    assert rt_reply("replay.status", "{}", .ReelStatus(rt_reels(.Some("q1")))) == "invalid_response"
+    assert rt_reply("reels.list", "{}", .ReplayStatus(rt_status(.Some("q1")))) == "invalid_response"
+    let moved = rt_status(.Some("q1"))
+    moved.server = rt_server(4)
+    assert rt_reply("replay.status", "{}", .ReplayStatus(moved)) == "invalid_response"
+    let swapped = rt_reels(.Some("q1"))
+    swapped.reels[0].id = 3
+    assert rt_reply("reels.list", "{}", .ReelStatus(swapped)) == "invalid_response"
+
+    let error = freemix.protocol.ErrorMessage {
+        request_id: .Some("q1"), current_revision: .Some(4)
+        error: freemix.protocol.StructuredError.new("unavailable", "no /private/clips", true)
+    }
+    let failure = try agent_replay_reply("replay.status", rt_args("{}"), "q1", rt_server(), .Error(error.clone()))
+    assert failure is .Err(e) && e.code == "unavailable" && e.retryable && !e.message.contains("private")
+    error.request_id = .Some("q2")
+    assert rt_reply("replay.status", "{}", .Error(error)) == "ignored"
+}

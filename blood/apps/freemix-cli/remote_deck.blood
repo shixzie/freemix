@@ -454,6 +454,7 @@ priv fn deck_change(
             let op = deck_reel_operation(fd, mut w, snapshot, edit, until)?
             receipt.command = op.token()
             match op {
+                .Edit { edit } => receipt.reel = .Some(edit.reel),
                 .Set { spec } => {
                     receipt.reel = .Some(spec.id)
                     // The ID and any kept music come from what was just listed.

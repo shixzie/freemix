@@ -1,0 +1,248 @@
+namespace freemix_cli_main
+
+// Search and execution share the exact same catalogue. Discovery is local:
+// it cannot open a socket or even check whether a credential is present.
+priv const AGENT_GRANTS: [str; 12] = [
+    "graphics-read", "switch", "edit", "media", "audio", "plugins", "clocks",
+    "automation", "record", "stream", "replay", "history",
+]
+priv const AGENT_INPUT_BYTES: u64 = 65_536
+priv const AGENT_OUTPUT_BYTES: u64 = 131_072
+
+@derive(Eq, Show)
+priv struct AgentAccess {
+    endpoint: str = ""
+    project: str = ""
+    grants: Vec<str> = []
+    timeout_ms: u64 = 3_000
+}
+
+priv fn agent_enabled(access: AgentAccess, spec: AgentSpec) -> bool {
+    if spec.role == .Admin { return false }
+    if spec.write {
+        if access.project.is_empty() || spec.grant == "inspect" || spec.grant == "graphics-read" { return false }
+    } else if spec.grant != "inspect" && spec.grant != "graphics-read" { return false }
+    spec.grant == "inspect" || access.grants.contains(spec.grant)
+}
+
+priv fn agent_writable(access: AgentAccess) -> bool {
+    !access.project.is_empty() && access.grants.any { grant => grant != "graphics-read" }
+}
+
+priv fn agent_parameters(spec: AgentSpec) -> Vec<AgentParam> {
+    let out = spec.params.clone()
+    if spec.write {
+        out.push(agent_param("project", .Text { bytes: 128 }, "Project ID from show.get; must match the launch grant."))
+        out.push(agent_param("log", .Text { bytes: 128 }, "Current daemon log ID from show.get. Changes on restart."))
+        out.push(agent_param("revision", .Counter, "Exact revision read or returned by the previous accepted command."))
+        out.push(agent_param("retryKey", .Text { bytes: 96 }, "Unique operation key: letters, digits, dot, colon, underscore, hyphen. Reuse only for an identical retry."))
+    }
+    move out
+}
+
+priv fn agent_identifier(text: str) -> bool {
+    if text.is_empty() { return false }
+    for b in std.bytes.of_str(text) {
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if b != '.' && b != ':' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn agent_validate_names(params: Vec<AgentParam>, names: Vec<str>) fails { AgentError } {
+    if names.len() > params.len() { fail agent_error("invalid_argument", "Too many fields. Use only the documented arguments.") }
+    for i in 0..names.len() {
+        let found = false
+        for p in params { if p.name == names[i] { found = true; break } }
+        if !found { fail agent_error("unknown_field", "An argument is not in this method's input schema.") }
+        for k in 0..i {
+            if names[k] == names[i] { fail agent_error("duplicate_field", "Each field may appear only once.") }
+        }
+    }
+    for p in params {
+        if !p.optional && !names.contains(p.name) { fail agent_error("missing_field", "Supply '${p.name}'.") }
+    }
+}
+
+/// Reject ambiguities before any derived or custom decoder can select the
+/// last of two identically named fields (including escaped spellings).
+priv fn agent_tree(value: std.json.Value, depth: u64) fails { AgentError } {
+    if depth > 32 { fail agent_error("too_deep", "Use at most 32 levels of arguments.") }
+    match value {
+        .Object { keys, values } => {
+            let seen: Map<str, bool> = Map.new()
+            for i in 0..keys.len() {
+                if seen.contains(keys.get(i)) { fail agent_error("duplicate_field", "Each field may appear only once.") }
+                seen.insert(keys.get(i).clone(), true)
+                agent_tree(values.get(i), depth + 1)?
+            }
+        },
+        .List { items } => for i in 0..items.len() { agent_tree(items.get(i), depth + 1)? },
+        _ => (),
+    }
+}
+
+priv fn agent_argument_names(args: std.json.Value) -> Vec<str> fails { AgentError } {
+    let .Object { keys, .. } = args else { fail agent_error("invalid_argument", "Arguments must be one JSON object.") }
+    if args.encode().len() > AGENT_INPUT_BYTES { fail agent_error("too_large", "Pass at most 64 KiB of arguments.") }
+    agent_tree(args, 0)?
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+    move names
+}
+
+priv fn agent_validate_values(params: Vec<AgentParam>, args: std.json.Value) fails { AgentError } {
+    for p in params {
+        let .Some(v) = args.get_view(p.name) else {
+            if !p.optional { fail agent_bad(p.name) }
+            continue
+        }
+        let valid = match p.kind {
+            .Id => agent_id(args, p.name)? > 0,
+            .Counter => { let _ = agent_counter(args, p.name)?; true },
+            .Int { low, high } => {
+                let n = agent_int(args, p.name)?
+                n >= low && n <= high
+            },
+            .Text { bytes } => v.as_str_view() is .Some(s) && s.len() <= bytes,
+            .Flag => v.is_bool(),
+            .Choice(choices) => v.as_str() is .Some(s) && choices.contains(s),
+            .Object => v.is_object(),
+            .Array { limit } => v.is_array() && v.len() <= limit,
+        }
+        if !valid { fail agent_bad(p.name) }
+    }
+}
+
+priv fn agent_validate(params: Vec<AgentParam>, args: std.json.Value) fails { AgentError } {
+    agent_validate_names(params, agent_argument_names(args)?)?
+    agent_validate_values(params, args)?
+}
+
+priv fn agent_schema_member(p: AgentParam) -> std.json.Value {
+    let out = std.json.object()
+    out.push("description", agent_string(p.about))
+    match p.kind {
+        .Id | .Counter => {
+            out.push("type", agent_string("string"))
+            out.push("pattern", agent_string(if p.kind is .Id { "^[1-9][0-9]{0,19}$" } else { "^(0|[1-9][0-9]{0,19})$" }))
+        },
+        .Int { low, high } => {
+            out.push("type", agent_string("integer"))
+            out.push("minimum", std.json.Value.from_i64(low))
+            out.push("maximum", std.json.Value.from_i64(high))
+        },
+        .Text { bytes } => {
+            out.push("type", agent_string("string"))
+            out.push("maxLength", std.json.Value.from_u64(bytes))
+            out.push("x-maxUtf8Bytes", std.json.Value.from_u64(bytes))
+            if p.name == "retryKey" { out.push("pattern", agent_string("^[a-zA-Z0-9._:-]+$")) }
+        },
+        .Choice(choices) => {
+            out.push("type", agent_string("string"))
+            let items = std.buf.new<std.json.Value>()
+            for s in choices { items.push(agent_string(s)) }
+            out.push("enum", .List { items: move items })
+        },
+        .Flag => out.push("type", agent_string("boolean")),
+        .Object => out.push("type", agent_string("object")),
+        .Array { limit } => {
+            out.push("type", agent_string("array"))
+            out.push("maxItems", std.json.Value.from_u64(limit))
+        },
+    }
+    out.finish()
+}
+
+priv fn agent_schema(params: Vec<AgentParam>) -> std.json.Value {
+    let properties = std.json.object()
+    let required = std.buf.new<std.json.Value>()
+    for p in params {
+        properties.push(p.name, agent_schema_member(p))
+        if !p.optional { required.push(agent_string(p.name)) }
+    }
+    let out = std.json.object()
+    out.push("type", agent_string("object"))
+    out.push("properties", properties.finish())
+    out.push("required", .List { items: move required })
+    out.push("additionalProperties", .Bool { value: false })
+    out.finish()
+}
+
+priv fn agent_search_params() -> Vec<AgentParam> {
+    [
+        agent_param("query", .Text { bytes: 128 }, "Filter by words in a method path, description, grant or parameter name. Exact path returns only that method.", true),
+        agent_param("offset", .Int { low: 0, high: 65_535 }, "Pass next to continue a page.", true),
+        agent_param("limit", .Int { low: 1, high: 20 }, "Maximum methods on a page, default 8.", true),
+        agent_param("all", .Flag, "Include methods disabled at launch. This does not enable them.", true),
+    ]
+}
+
+priv fn agent_call_params() -> Vec<AgentParam> {
+    [
+        agent_param("method", .Text { bytes: 96 }, "Exact path, e.g. inputs.list, without the fm. prefix."),
+        agent_param("args", .Object, "Arguments from that method's schema. Defaults to {}.", true),
+    ]
+}
+
+priv fn agent_program_params() -> Vec<AgentParam> {
+    [agent_param("code", .Text { bytes: 16_384 }, "A finite FreeMix Code Mode program. End with return.")]
+}
+
+@derive(std.Json)
+priv struct AgentListing {
+    method: str
+    description: str
+    grant: str
+    role: str
+    enabled: bool
+    write: bool
+    inputSchema: std.json.Value
+}
+
+@derive(std.Json)
+priv struct AgentResults {
+    items: Vec<AgentListing>
+    total: u64
+    next: Option<u64>
+    readOnly: bool
+}
+
+priv fn agent_matches(spec: AgentSpec, query: str, exact: bool) -> bool {
+    if query.is_empty() { return true }
+    let path = freemix.model.ascii_lowercase(spec.path)
+    if exact { return path == query }
+    let text = "${path} ${spec.about} ${spec.grant}"
+    for p in spec.params { text.push(" ${p.name}") }
+    text = freemix.model.ascii_lowercase(text)
+    for word in query.split(" ") {
+        if !word.is_empty() && !text.contains(word) { return false }
+    }
+    true
+}
+
+priv fn agent_search(catalogue: Vec<AgentSpec>, access: AgentAccess, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    agent_validate(agent_search_params(), args)?
+    let query = if agent_has(args, "query") { freemix.model.ascii_lowercase(agent_text(args, "query")?.trim()) } else { "" }
+    let all = agent_has(args, "all") && agent_bool(args, "all")?
+    let offset = if agent_has(args, "offset") { agent_int(args, "offset")?.to_u64() } else { 0u64 }
+    let limit = if agent_has(args, "limit") { agent_int(args, "limit")?.to_u64() } else { 8u64 }
+    let exact = catalogue.any { s => freemix.model.ascii_lowercase(s.path) == query }
+    let total: u64 = 0
+    let items: Vec<AgentListing> = []
+    for spec in catalogue {
+        let enabled = agent_enabled(access, spec)
+        if !enabled && !all { continue }
+        if !agent_matches(spec, query, exact) { continue }
+        if total >= offset && items.len() < limit {
+            items.push(AgentListing {
+                method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
+                enabled, write: spec.write, inputSchema: agent_schema(agent_parameters(spec)),
+            })
+        }
+        total += 1
+    }
+    let end = offset + items.len()
+    let next: Option<u64> = if end < total { .Some(end) } else { .None }
+    agent_value(AgentResults { items, total, next, readOnly: !agent_writable(access) })?
+}

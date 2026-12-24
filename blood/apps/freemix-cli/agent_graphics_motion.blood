@@ -1,0 +1,209 @@
+namespace freemix_cli_main
+
+// Keyframes of a scene or a title. A change replaces whole tracks and leaves
+// the rest. A key is [time, value, curve].
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxTrack {
+    target: str
+    property: str
+    keys: Vec<Vec<i64>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxTrackName {
+    target: str
+    property: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxTracks {
+    owner: str
+    id: str
+    width: u32
+    height: u32
+    in_ms: u32
+    out_ms: u32
+    stagger_ms: u32
+    offset: u32
+    total: u32
+    next: Option<u32>
+    tracks: Vec<GxTrack>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxTarget {
+    target: str
+    name: str
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+    rotation: i32
+    tilt: i32
+    opacity: u8
+    crop: Option<freemix.protocol.AnimationCrop>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxTargets {
+    owner: str
+    id: str
+    offset: u32
+    total: u32
+    next: Option<u32>
+    targets: Vec<GxTarget>
+}
+
+priv fn gx_owner_params() -> Vec<AgentParam> {
+    [
+        agent_param("owner", .Choice(["scene", "title"]), "What is animated."),
+        agent_param("id", .Id, "Scene ID, or the title's input ID."),
+    ]
+}
+
+priv fn gx_animation_specs(mut out: Vec<AgentSpec>) {
+    let most: AgentKind = .Int { low: 0, high: freemix.protocol.MAX_ANIMATION_TIME_MS.to_i64() }
+    out.push(agent_spec("animation.tracks",
+        "Reads keyframe tracks. Keys are [time, value, curve]; time is a 30 fps frame in a scene and milliseconds in a title.",
+        .Graphics, GX_READ, false, gx_page_params(gx_owner_params())))
+    let targets = gx_owner_params()
+    targets.push(agent_param("at", .Counter, "Revision that animation.tracks answered with."))
+    targets.push(agent_param("offset", .Int { low: 0, high: GX_MAX_OFFSET }, "First row to return; use the previous page's next.", true))
+    out.push(agent_spec("animation.targets", "Reads the layers or title elements that can be animated, at rest.",
+        .Graphics, GX_READ, false, targets))
+    let set = gx_owner_params()
+    set.push(agent_param("tracks", .Array { limit: freemix.protocol.MAX_ANIMATION_TRACKS },
+        "Rows {target: ID, property, keys: [[time, value, curve]]}, times rising. Scenes: x, y, width, height, scale, rotation, tilt, opacity, crop_x, crop_y, crop_width, crop_height, curve 0. Titles: OffsetX, OffsetY, Scale, Rotation, Opacity, curve 0-19."))
+    out.push(agent_spec("animation.setTracks", "Replaces the named tracks as one edit and leaves the others.", .Graphics, GX_EDIT, true, set))
+    let drop = gx_owner_params()
+    drop.push(agent_param("tracks", .Array { limit: freemix.protocol.MAX_ANIMATION_TRACKS }, "Rows {target: ID, property}."))
+    out.push(agent_spec("animation.removeTracks", "Removes the named tracks as one edit.", .Graphics, GX_EDIT, true, drop))
+    out.push(agent_spec("animation.setTitleTimes", "Sets how long a title takes to come in and go out.", .Graphics, GX_EDIT, true, [
+        gx_title_param(), agent_param("inMs", most.clone(), "Time to come in."), agent_param("outMs", most.clone(), "Time to go out."),
+        agent_param("staggerMs", most, "Delay between elements."),
+    ]))
+}
+
+priv fn gx_owner(args: std.json.Value) -> freemix.protocol.AnimationOwner fails { AgentError } {
+    match agent_text(args, "owner")? {
+        "scene" => .Scene { scene: agent_id(args, "id")? },
+        "title" => .Title { input: agent_id(args, "id")? },
+        _ => fail agent_bad("owner"),
+    }
+}
+
+priv fn gx_owner_word(owner: freemix.protocol.AnimationOwner) -> str { if owner.is_title() { "title" } else { "scene" } }
+
+priv fn gx_animation_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let change = match path {
+        "animation.tracks" => return gx_animation_ask(id, args, .Tracks)?,
+        "animation.targets" => {
+            if !agent_has(args, "at") { fail agent_bad("at") }
+            return gx_animation_ask(id, args, .Targets)?
+        },
+        "animation.setTracks" => {
+            let tracks: Vec<freemix.protocol.AnimationTrack> = []
+            for row in gx_rows<GxTrack>(args, "tracks", freemix.protocol.MAX_ANIMATION_TRACKS)? {
+                if row.keys.is_empty() { fail agent_bad("tracks") }
+                tracks.push(freemix.protocol.AnimationTrack {
+                    target: gx_nested_id(row.target, "tracks")?, property: row.property.clone(), keys: gx_pack_keys(row.keys)?,
+                })
+            }
+            freemix.protocol.AnimationChange { owner: gx_owner(args)?, tracks: move tracks }
+        },
+        "animation.removeTracks" => {
+            let tracks: Vec<freemix.protocol.AnimationTrack> = []
+            for row in gx_rows<GxTrackName>(args, "tracks", freemix.protocol.MAX_ANIMATION_TRACKS)? {
+                tracks.push(freemix.protocol.AnimationTrack {
+                    target: gx_nested_id(row.target, "tracks")?, property: row.property.clone(), keys: "",
+                })
+            }
+            freemix.protocol.AnimationChange { owner: gx_owner(args)?, tracks: move tracks }
+        },
+        "animation.setTitleTimes" => {
+            let most = freemix.protocol.MAX_ANIMATION_TIME_MS.to_i64()
+            freemix.protocol.AnimationChange {
+                owner: .Title { input: agent_id(args, "title")? }, tracks: [],
+                times: .Some(freemix.protocol.AnimationTimes {
+                    in_ms: gx_int(args, "inMs", 0, most)?.to_u32(), out_ms: gx_int(args, "outMs", 0, most)?.to_u32(),
+                    stagger_ms: gx_int(args, "staggerMs", 0, most)?.to_u32(),
+                }),
+            }
+        },
+        _ => fail agent_unsupported(),
+    }
+    change.validate() catch { e => fail gx_wire(e) }
+    .Change(.Animation { change })
+}
+
+priv fn gx_animation_ask(id: str, args: std.json.Value, part: freemix.protocol.AnimationPart) -> AgentPlan fails { AgentError } {
+    let request = freemix.protocol.AnimationRequest {
+        request_id: id.clone(),
+        query: freemix.protocol.AnimationQuery { owner: gx_owner(args)?, part, offset: gx_offset(args)?, at: gx_at(args)? },
+    }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.AnimationRequest(request))
+}
+
+priv fn gx_pack_keys(keys: Vec<Vec<i64>>) -> str fails { AgentError } {
+    if keys.len() > freemix.protocol.MAX_ANIMATION_TRACK_KEYS { fail agent_bad("tracks") }
+    let out: Vec<freemix.protocol.AnimationKey> = []
+    for k in keys {
+        if k.len() != 3 { fail agent_bad("tracks") }
+        // The protocol's own limits are tighter; these only make the casts safe.
+        if k[0] < 0 || k[0] > 4_294_967_295 || k[2] < 0 || k[2] > 4_294_967_295 { fail agent_bad("tracks") }
+        if k[1] < -2_147_483_648 || k[1] > 2_147_483_647 { fail agent_bad("tracks") }
+        out.push(freemix.protocol.AnimationKey { time: k[0].to_u32(), value: k[1].to_i32(), curve: k[2].to_u32() })
+    }
+    freemix.protocol.pack_animation_keys(out)
+}
+
+priv fn gx_animation_data(asked: freemix.protocol.AnimationQuery, m: freemix.protocol.AnimationMessage)
+    -> std.json.Value fails { AgentError } {
+    match m.reply {
+        .UnknownOwner => fail gx_missing(gx_owner_word(m.owner)),
+        .Unsupported => fail agent_error("unsupported", "This animation holds something that cannot be edited here."),
+        _ => {},
+    }
+    // A stale page is answered with tracks, whatever part was asked for.
+    gx_same_revision(asked.at, m.revision)?
+    match (asked.part, m.reply) {
+        (.Tracks, .Tracks { width, height, times, offset, total, tracks }) => {
+            if offset != asked.offset { fail gx_mismatch() }
+            let rows: Vec<GxTrack> = []
+            for t in tracks {
+                let keys: Vec<Vec<i64>> = []
+                let points = t.points(m.owner) catch { _ => fail gx_mismatch() }
+                for k in points {
+                    keys.push([k.time.to_i64(), k.value.to_i64(), k.curve.to_i64()])
+                }
+                rows.push(GxTrack { target: "${t.target}", property: t.property.clone(), keys: move keys })
+            }
+            agent_value(GxTracks {
+                owner: gx_owner_word(m.owner), id: "${m.owner.id()}", width, height, in_ms: times.in_ms, out_ms: times.out_ms,
+                stagger_ms: times.stagger_ms, offset, total, next: gx_next(offset, tracks.len(), total), tracks: move rows,
+            })?
+        },
+        (.Targets, .Targets { offset, total, targets }) => {
+            if offset != asked.offset { fail gx_mismatch() }
+            let rows: Vec<GxTarget> = []
+            for t in targets {
+                rows.push(GxTarget {
+                    target: "${t.id}", name: t.name.clone(), x: t.x, y: t.y, width: t.width, height: t.height,
+                    rotation: t.rotation, tilt: t.tilt, opacity: t.opacity, crop: t.crop,
+                })
+            }
+            agent_value(GxTargets {
+                owner: gx_owner_word(m.owner), id: "${m.owner.id()}", offset, total,
+                next: gx_next(offset, targets.len(), total), targets: move rows,
+            })?
+        },
+        _ => fail gx_mismatch(),
+    }
+}

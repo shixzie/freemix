@@ -1,0 +1,39 @@
+namespace freemix_cli_main
+
+priv fn sxl_parse(line: str) -> Option<SettingsCli> {
+    let words = line.split(" ")
+    try { .Some(parse_settings_cli(words.view_of())?) } catch { _ => .None }
+}
+
+test "settings exchange: the command line changes nothing unless told to" {
+    assert sxl_parse("settings a.freemix plan k.fmsettings") ==
+        .Some(SettingsCli { path: "a.freemix", action: .Import { source: .File("k.fmsettings"), merge: "stop", apply: false } })
+    assert sxl_parse("settings a.freemix import k.fmsettings --merge file --expect 7") ==
+        .Some(SettingsCli { path: "a.freemix", action: .Import { source: .File("k.fmsettings"), merge: "file", apply: true }, expected: .Some(7) })
+    assert sxl_parse("settings a.freemix plan k --expect 7") is .Some(look) && look.expected == .Some(7)
+    assert sxl_parse("settings a.freemix starter fade:20") is .Some(call) && call.action is .Import { apply: false, .. }
+    assert sxl_parse("settings a.freemix starter take apply") is .Some(call) && call.action is .Import { apply: true, .. }
+    assert sxl_parse("settings a.freemix export k.fmsettings --name Desk --replace") ==
+        .Some(SettingsCli { path: "a.freemix", action: .Export { file: "k.fmsettings", name: "Desk", replace: true } })
+    for bad in ["settings", "settings a.freemix", "settings a.freemix export", "settings a.freemix wipe k", "settings a.freemix plan k extra",
+        "settings a.freemix import k --merge all", "settings a.freemix import k --merge",
+        "settings a.freemix export k --merge mine", "settings a.freemix import k --replace", "settings a.freemix import k --expect 1 --expect 1",
+        "settings a.freemix starter take now", "settings a.freemix plan k --server x"] {
+        assert sxl_parse(bad).is_none()
+    }
+}
+
+test "settings exchange: a project import is rehearsed whole, and its shortcuts read back" {
+    let project = default_project("Show")?
+    let show = freemix.engine.from_project(project)?
+    let spec = freemix.protocol.ShortcutSpec { name: "Go", enabled: true, key: freemix.protocol.parse_shortcut_key("F9"), osc: .None,
+        action: .Actions([.Take { input: .None, effect: .Cut, duration_frames: 0 }]) }
+    let add: freemix.protocol.ShortcutCommand = .Create { shortcut: 1, spec: spec.clone() }
+    let steps = settings_steps(show, [add.clone()])?
+    assert steps.len() == 1 && show.shortcuts.is_empty()
+    let result = freemix.engine.step(show, steps[0])
+    assert result.rejection.is_none()
+    let rows = settings_rows(result.show)
+    assert rows.len() == 1 && rows[0].1 == .Some(spec) && settings_export_rows(result.show)[0].0 == "Go"
+    assert (try settings_steps(show, [add.clone(), add])) is .Err(why) && why.message.contains("nothing was changed")
+}

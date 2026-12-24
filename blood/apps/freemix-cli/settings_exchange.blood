@@ -1,0 +1,128 @@
+namespace freemix_cli_main
+
+// `settings`: the shortcuts of a closed project to and from a settings file
+// (RC-013), and starter shortcuts (RC-004). This holds the grammar and the
+// commit. Reading the file and planning are `freemix.studio`'s.
+
+pub const SETTINGS_WORD: str = "settings"
+
+@derive(Eq, Show)
+pub enum SettingsSourceArg { File(str), Starter(str) }
+
+@derive(Eq, Show)
+pub enum SettingsAction {
+    /// The name inside the file. An existing file stays unless `replace`.
+    Export { file: str, name: str, replace: bool }
+    /// Without `apply` it only prints the report.
+    Import { source: SettingsSourceArg, merge: str, apply: bool }
+}
+
+@derive(Eq, Show)
+pub struct SettingsCli {
+    pub path: str
+    pub action: SettingsAction
+    pub expected: Option<u64> = .None
+}
+
+priv fn settings_usage(detail: str) -> CliUsageError { remote_usage("settings: ${detail}") }
+
+/// `args` follow argv[0], so `args[0]` is `settings` itself.
+pub fn parse_settings_cli(args: [str]) -> SettingsCli fails { CliUsageError } {
+    let words: Vec<str> = []
+    let name: Option<str> = .None
+    let merge: Option<str> = .None
+    let expected: Option<u64> = .None
+    let replace = false
+    let i: u64 = 1
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("--") {
+            words.push(word)
+            continue
+        }
+        if word == "--replace" && !replace {
+            replace = true
+            continue
+        }
+        if !(word is "--expect" | "--name" | "--merge") || i >= args.len() { fail settings_usage("unknown, repeated or incomplete option") }
+        let value = args[i].clone()
+        i += 1
+        if word == "--expect" && expected.is_none() { expected = .Some(remote_number(value, "revision", 0, MAX_ID)?) }
+        else if word == "--name" && name.is_none() { name = .Some(value) }
+        else if word == "--merge" && merge.is_none() {
+            if !(value is "stop" | "mine" | "file") { fail settings_usage("--merge is stop, mine or file") }
+            merge = .Some(value)
+        } else { fail settings_usage("an option is repeated") }
+    }
+    if words.len() != 3 && words.len() != 4 { fail settings_usage("give the project, then export, plan, import or starter, then a file or set") }
+    let verb = words[1].clone()
+    if words.len() == 4 && verb != "starter" { fail settings_usage("too many words") }
+    let how: str = (merge ?? "stop").clone()
+    let title: str = (name ?? "Settings").clone()
+    let action: SettingsAction = match verb {
+        "export" => .Export { file: words[2].clone(), name: title.clone(), replace },
+        "plan" => .Import { source: .File(words[2].clone()), merge: how.clone(), apply: false },
+        "import" => .Import { source: .File(words[2].clone()), merge: how.clone(), apply: true },
+        "starter" => {
+            if words.len() == 4 && words[3] != "apply" { fail settings_usage("only apply may follow the starter set") }
+            .Import { source: .Starter(words[2].clone()), merge: how.clone(), apply: words.len() == 4 }
+        }
+        _ => fail settings_usage("say export, plan, import or starter"),
+    }
+    match action {
+        .Export { .. } => if merge.is_some() { fail settings_usage("--merge belongs to an import") },
+        .Import { .. } => if replace || name.is_some() { fail settings_usage("--name and --replace belong to export") },
+    }
+    SettingsCli { path: words[0].clone(), action, expected }
+}
+
+priv fn settings_help() -> str {
+    let out: str = "  freemix-cli settings <show.freemix> export FILE.fmsettings [--name TEXT] [--replace] [--expect REVISION]\n"
+    out.push("  freemix-cli settings <show.freemix> plan FILE [--merge stop|mine|file] [--expect REVISION]\n")
+    out.push("  freemix-cli settings <show.freemix> import FILE [--merge stop|mine|file] [--expect REVISION]\n")
+    out.push("  freemix-cli settings <show.freemix> starter take|fade|fade:FRAMES|overlays|media [apply] [--merge ...] [--expect REVISION]\n")
+    out.push("  Shares a show's shortcuts. FILE may also be a .fmshortcuts file. plan and starter without apply change nothing.\n")
+    out.push("  stop changes nothing if anything conflicts, mine keeps the show's shortcuts, file lets the file win.\n")
+    out.push("  Title text, stream steps and names that look like paths are never exported. Console settings in a\n")
+    out.push("  file are not imported here, and none are exported: use Studio for those. A file cannot go inside a project.\n")
+    out
+}
+
+/// The shortcuts of the show in the form the planner takes.
+priv fn settings_rows(show: freemix.engine.ShowState) -> Vec<(freemix.protocol.ShortcutEntry, Option<freemix.protocol.ShortcutSpec>)> {
+    freemix.control.settings_exchange_shortcuts(show).map { row => (row.row.clone(), row.spec.clone()) }
+}
+
+/// The same for an export, with the reason where a shortcut has to stay.
+priv fn settings_export_rows(show: freemix.engine.ShowState) -> Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)> {
+    freemix.control.settings_exchange_shortcuts(show).map { row => (row.row.name.clone(), row.spec.clone(), row.why.clone()) }
+}
+
+priv fn settings_expect(session: CliSession, expected: Option<u64>) fails { CliFailure } {
+    if expected is .Some(n) && session.revision != n {
+        fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
+    }
+}
+
+/// The engine commands of an import, after all of them passed on a copy.
+priv fn settings_steps(show: freemix.engine.ShowState, commands: Vec<freemix.protocol.ShortcutCommand>) -> Vec<freemix.engine.EngineCommand> fails { CliFailure } {
+    match freemix.control.settings_exchange_rehearse(show, commands) {
+        .Ok((_, steps)) => steps,
+        // The message can name shortcuts; the issue is a fixed word.
+        .Err(why) => fail CliFailure.domain("the show refuses this import (${why.issue}); nothing was changed"),
+    }
+}
+
+/// Saves the rehearsed `steps`, one journal entry each. The caller holds the
+/// writer lock from before it loaded `session`. If the disk fails half way,
+/// the edits before it stay.
+priv fn settings_commit(path: str, session: CliSession, steps: Vec<freemix.engine.EngineCommand>) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+    let now = session.clone()
+    for i in 0..steps.len() {
+        now = apply_engine_command(path, now, steps[i].clone(), 0, "shortcut") catch {
+            e => fail CliFailure.domain(settings_partial(i, steps.len(), now.revision, settings_quiet(e.message, path)))
+        }
+    }
+    now
+}

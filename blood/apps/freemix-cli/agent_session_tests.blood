@@ -1,0 +1,220 @@
+namespace freemix_cli_main
+
+// Start at the same argument dispatcher as main. All I/O is provided here:
+// captured standard streams, a fixed environment, a virtual clock, and the
+// in-memory daemon that exercises the wire codecs and actual show reducer.
+priv fn agt_run(args: Vec<str>, input: str = "", token: str = OPERATOR) -> CliOutcome
+    needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, token.clone()), (REMOTE_PIN_ENV, PIN)])?
+    provide { DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let exit_code = agent_cli(args)
+        CliOutcome { exit_code, stdout: std.sys.Stdio.Capture.stdout_text()?, stderr: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv const AGT_LOCAL: str = "127.0.0.1:9"
+priv const AGT_PREVIEW: str = r#"{"project":"1","log":"log-1","revision":"5","retryKey":"take.3","input":"3"}"#
+
+priv fn agt_call(method: str, json: str = "{}", grant: str = "") -> CliOutcome
+    needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    let args: Vec<str> = ["agent", "call", method.clone(), "-", "--control", AGT_LOCAL]
+    if !grant.is_empty() { args.append_cloned(["--project", "1", "--grant", grant.clone()]) }
+    agt_run(args, json)?
+}
+
+priv fn agt_code(code: str, grant: str = "") -> CliOutcome
+    needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    let args: Vec<str> = ["code", "--control", AGT_LOCAL]
+    if !grant.is_empty() { args.append_cloned(["--project", "1", "--grant", grant.clone()]) }
+    agt_run(args, code)?
+}
+
+priv fn agt_ok(out: CliOutcome) -> std.json.Value needs { std.r#test.Asserts } fails { AgentError } {
+    std.r#test.assert_eq("agent standard error", out.stderr, "")
+    assert out.exit_code == 0u8 && out.stdout.ends_with("\n")
+    assert !out.stdout.contains(OPERATOR) && !out.stdout.contains(PIN)
+    asw_json(out.stdout)?
+}
+
+priv fn agt_err(out: CliOutcome, code: str) -> std.json.Value needs { std.r#test.Asserts } fails { AgentError } {
+    assert out.stdout == "" && out.exit_code != 0u8 && !out.stderr.contains(OPERATOR) && !out.stderr.contains(PIN)
+    let reply = asw_json(out.stderr)?
+    std.r#test.assert_eq("agent error", agent_text(reply, "code")?, code)
+    assert agent_bool(reply, "unknown")? == (out.exit_code == 3u8)
+    reply
+}
+
+test "agent session: catalogue has one schema and one grant per method, with no role overrides" {
+    let catalogue = agent_catalogue()
+    let all = AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() }
+    let seen: Map<str, bool> = Map.new()
+    let names: Map<str, bool> = Map.new()
+    let reads: u64 = 0
+    for spec in catalogue {
+        assert !seen.contains(spec.path) && agent_identifier(spec.path) && spec.path.split(".").len() == 2
+        seen.insert(spec.path.clone(), true)
+        names.insert(spec.grant.clone(), true)
+        assert spec.role != .Admin && agent_enabled(all, spec)
+        let fields: Vec<str> = []
+        for field in agent_parameters(spec) {
+            assert !fields.contains(field.name) && !(field.name is "role" | "token" | "endpoint" | "grant")
+            fields.push(field.name.clone())
+        }
+        let index = agent_resolve(catalogue, all, spec.path, fields)?
+        assert catalogue[index] == spec
+        if spec.write {
+            assert !agent_enabled(AgentAccess {}, spec)
+            for required in ["project", "log", "revision", "retryKey"] { assert fields.contains(required) }
+        } else if agent_enabled(AgentAccess {}, spec) { reads += 1 }
+        let schema = agent_schema(agent_parameters(spec))
+        assert schema.get("properties")?.len() == fields.len() && !agent_bool(schema, "additionalProperties")?
+    }
+    for grant in AGENT_GRANTS { assert names.contains(grant) }
+    let page = agent_search(catalogue, AgentAccess {}, asw_json("{}")?)?
+    assert page.get("total")?.as_u64() == .Some(reads)
+    assert catalogue.len() >= 160 && reads >= 20
+}
+
+test "agent session: launch authority and offline search require no connection or token" {
+    let bad: Vec<Vec<str>> = [
+        ["mcp"], ["agent", "call"], ["code", "--control", "192.0.2.2:9"],
+        ["mcp", "--control", AGT_LOCAL, "--grant", "switch"],
+        ["mcp", "--control", AGT_LOCAL, "--grant", "edit,edit", "--project", "1"],
+        ["mcp", "--control", AGT_LOCAL, "--grant", "admin", "--project", "1"],
+        ["mcp", "--control", AGT_LOCAL, "--grant", "*", "--project", "1"],
+        ["mcp", "--control", AGT_LOCAL, "--token", OPERATOR],
+        ["code", "--control", AGT_LOCAL, "--timeout-ms", "10001"],
+        ["code", "--control", AGT_LOCAL, "--control", AGT_LOCAL],
+        ["agent", "search", "--limit", "21"],
+    ]
+    for row in bad { assert (try agent_launch(row)).is_err() }
+    let ok = agent_launch(["mcp", "--control", AGT_LOCAL, "--grant", "edit,graphics-read", "--project", "1", "--grant", "switch"])?
+    assert ok.access.grants.len() == 3 && ok.mode == .Mcp
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let found = agt_ok(agt_run(["agent", "search", "switcher.preview", "--all"], "", "")?)?
+        assert agent_bool(found, "readOnly")? && !agent_bool(found.get("items")?.at(0)?, "enabled")?
+        let missing = agt_run(["agent", "call", "show.get", "--control", AGT_LOCAL], "", "")?
+        let _ = agt_err(missing, "credential")?
+        let _ = agt_err(agt_call("switcher.preview", AGT_PREVIEW)?, "grant_required")?
+        let _ = agt_err(agt_call("switcher.preview", AGT_PREVIEW, "audio")?, "grant_required")?
+        let _ = agt_err(agt_call("inputs.get", r#"{"input":"1","input":"2"}"#)?, "duplicate_field")?
+        let _ = agt_err(agt_call("inputs.get", r#"{"input":1}"#)?, "invalid_argument")?
+        let _ = agt_err(agt_code(std.text.repeat("x", 16_385))?, "too_large")?
+        assert DtDaemon.counts() == (0, 0)
+    }
+}
+
+test "agent session: project, daemon log, roles and revision are checked on the native connection" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let s = agt_ok(agt_call("show.get")?)?
+        assert agent_text(s, "project")? == "1" && agent_text(s, "log")? == "log-1" && agent_text(s, "revision")? == "5"
+        assert DtDaemon.role() == .Viewer && DtDaemon.counts() == (1, 1)
+        let _ = agt_err(agt_call("switcher.cut", r#"{"project":"2","log":"log-1","revision":"5","retryKey":"t"}"#, "switch")?, "project_mismatch")?
+        assert DtDaemon.counts() == (1, 1)
+        let _ = agt_err(agt_call("switcher.cut", r#"{"project":"1","log":"stale","revision":"5","retryKey":"t"}"#, "switch")?, "identity_mismatch")?
+        let _ = agt_err(agt_call("switcher.cut", r#"{"project":"1","log":"log-1","revision":"6","retryKey":"t"}"#, "switch")?, "revision_conflict")?
+        let _ = agt_err(agt_run(["agent", "call", "show.get", "--control", AGT_LOCAL, "--project", "7"])?, "project_mismatch")?
+        DtDaemon.set(.Max(.Viewer))
+        let _ = agt_err(agt_call("switcher.preview", AGT_PREVIEW, "switch")?, "permission_denied")?
+        assert DtDaemon.commands().is_empty() && DtDaemon.counts() == (5, 5)
+        DtDaemon.set(.Max(.Operator))
+        DtDaemon.set(.Race)
+        let error = agt_err(agt_call("switcher.preview", AGT_PREVIEW, "switch")?, "revision_conflict")?
+        assert agent_text(error, "currentRevision")? == "6" && !agent_bool(error, "retryable")?
+        assert DtDaemon.commands().len() == 1 && DtDaemon.commands()[0].expected_revision == .Some(5)
+        assert agent_text(agt_ok(agt_call("show.get")?)?, "preview")? == "2"
+    }
+}
+
+test "agent session: lost answer stays unknown, identical retry reads the receipt and key reuse conflicts" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        DtDaemon.set(.Prod(.Lose))
+        let lost = agt_err(agt_call("switcher.preview", AGT_PREVIEW, "switch")?, "outcome_unknown")?
+        assert agent_bool(lost, "unknown")? && !agent_bool(lost, "retryable")?
+        assert DtDaemon.role() == .Operator && DtDaemon.revision() == 6 && DtDaemon.counts() == (1, 1)
+        let submitted = DtDaemon.commands()
+        let again = agt_ok(agt_call("switcher.preview", AGT_PREVIEW, "switch")?)?
+        assert agent_text(again, "retryKey")? == "take.3" && agent_text(again, "revision")? == "6"
+        assert agent_bool(again, "accepted")? && DtDaemon.commands() == submitted && DtDaemon.revision() == 6
+        let other = r#"{"project":"1","log":"log-1","revision":"6","retryKey":"take.3","input":"4"}"#
+        let _ = agt_err(agt_call("switcher.preview", other, "switch")?, "conflict")?
+        assert agent_text(agt_ok(agt_call("show.get")?)?, "preview")? == "3"
+        assert DtDaemon.revision() == 6 && DtDaemon.counts() == (4, 4)
+    }
+}
+
+test "agent session: all static calls preflight together and later failures preserve accepted receipts" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let first = r#"const s = await fm.show.get({});
+            const receipt = await fm.switcher.preview({ project:s.project, log:s.log, revision:s.revision, input:'3', retryKey:'b.1' });"#
+        let _ = agt_err(agt_code("${first} if(false) { await fm.history.undo({}); } return 2;", "switch")?, "grant_required")?
+        let _ = agt_err(agt_code("${first} return await fm.inputs.get({});", "switch")?, "missing_field")?
+        assert DtDaemon.counts() == (0, 0)
+        let second = r#"return await fm.switcher.cut({project:s.project,log:s.log,revision:s.revision,retryKey:'b.2'});"#
+        let error = agt_err(agt_code("${first}${second}", "switch")?, "revision_conflict")?
+        let completed = error.get("completed")?
+        assert completed.len() == 1 && agent_text(completed.at(0)?, "method")? == "switcher.preview"
+        assert agent_text(completed.at(0)?, "retryKey")? == "b.1" && agent_text(error, "path")? == "switcher.cut"
+        assert DtDaemon.revision() == 6 && DtDaemon.counts() == (3, 3)
+    }
+}
+
+test "agent session: a receipt can guard the next command and readback confirms the actual cut" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let run = agt_ok(agt_code(r#"const {project,log,revision} = await fm.show.get({});
+            const p = await fm.switcher.preview({project,log,revision,input:'4',retryKey:'run.preview'});
+            await fm.switcher.cut({project,log,revision:p.revision,retryKey:'run.cut'});
+            const after = await fm.show.get({});
+            return [after.program,after.preview];"#, "switch")?)?
+        assert run.get("calls")?.as_u64() == .Some(4)
+        assert run.get("completed")?.len() == 2 && run.get("result")?.encode() == r#"["4","1"]"#
+        assert DtDaemon.revision() == 7 && DtDaemon.counts() == (4, 4)
+    }
+}
+
+test "agent session: private read replies are correlated and sensitive material is withheld" {
+    let show = dt_show()
+    show.inputs[0].name = "contains ${OPERATOR}"
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(show) } {
+        let _ = agt_err(agt_call("inputs.list")?, "withheld")?
+        let cues = agt_ok(agt_call("cues.get", r#"{"list":"1"}"#)?)?
+        assert !cues.encode().contains("SECRET") && cues.get("cues")?.len() == 3
+        let buses = agt_ok(agt_call("mixer.buses")?)?
+        assert DtDaemon.role() == .Audio && buses.get("buses")?.len() == 1
+        DtDaemon.set(.Foreign(true))
+        assert agt_call("cues.list")?.exit_code == 1u8
+        assert agt_call("mixer.buses")?.exit_code == 1u8
+        assert DtDaemon.counts() == (5, 5) && DtDaemon.commands().is_empty()
+    }
+    let refused = agent_refusal(OPERATOR, .None, .Some(19), false)
+    assert refused.code == "refused" && !std.json.encode(refused).contains(OPERATOR)
+}
+
+test "agent session: MCP uses the same catalogue, grants and Code Mode over captured stdio" {
+    let input = r#"{"jsonrpc":"2.0","id":"hello","method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"client","version":"1"},"capabilities":{}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"freemix_search","arguments":{"query":"show.get"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"freemix_execute","arguments":{"code":"const s = await fm.show.get({}); return s.program;"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"freemix_call","arguments":{"method":"switcher.cut","args":{}}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"freemix_call","arguments":{"method":"show.get"}}}
+"#
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let out = agt_run(["mcp", "--control", AGT_LOCAL], input)?
+        assert out.exit_code == 0u8 && out.stderr == "" && !out.stdout.contains(OPERATOR)
+        let lines = out.stdout.trim().split("\n")
+        assert lines.len() == 6
+        let tools = asw_json(lines[1])?.get("result")?.get("tools")?
+        assert tools.len() == 3
+        for i in 0..tools.len() { assert agent_bool(tools.at(i)?.get("annotations")?, "readOnlyHint")? }
+        let rows = asw_json(lines[2])?.get("result")?.get("structuredContent")?.get("items")?
+        assert rows.len() == 1 && agent_text(rows.at(0)?, "method")? == "show.get"
+        let result = asw_json(lines[3])?.get("result")?.get("structuredContent")?
+        assert agent_text(result, "result")? == "1"
+        assert agent_bool(asw_json(lines[4])?.get("result")?, "isError")? && lines[4].contains("grant_required")
+        let modern = asw_json(lines[5])?.get("result")?
+        assert agent_text(modern, "resultType")? == "complete" && agent_text(modern.get("structuredContent")?, "preview")? == "2"
+        assert DtDaemon.counts() == (2, 2) && DtDaemon.commands().is_empty()
+    }
+}

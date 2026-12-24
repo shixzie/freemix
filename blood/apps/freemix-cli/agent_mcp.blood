@@ -1,0 +1,467 @@
+namespace freemix_cli_main
+
+// Model Context Protocol over standard input and output: one JSON-RPC message
+// per line. A request that carries its own protocol version is answered without
+// any session. Older clients open with `initialize` instead. Both reach the
+// same tools, and only `AgentTools` decides what a tool may do. The streams and
+// cancellation are in agent_mcp_wire.blood.
+
+priv const MCP_MODERN: str = "2026-07-28"
+priv const MCP_HANDSHAKE: str = "2025-11-25"
+priv const MCP_HANDSHAKE_OLD: str = "2025-06-18"
+
+priv const MCP_VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const MCP_CLIENT_KEY: str = "io.modelcontextprotocol/clientInfo"
+priv const MCP_CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+priv const MCP_LOG_KEY: str = "io.modelcontextprotocol/logLevel"
+priv const MCP_SERVER: str = "{\"name\":\"freemix\",\"title\":\"FreeMix\",\"version\":\"0.1.0\"}"
+
+priv const MCP_LINE_BYTES: u64 = 1048576
+priv const MCP_RESULT_BYTES: u64 = 1048576
+priv const MCP_DEPTH: u64 = 64
+priv const MCP_ID_BYTES: u64 = 256
+priv const MCP_VERSION_BYTES: u64 = 64
+
+priv const MCP_PARSE: i64 = -32700
+priv const MCP_REQUEST: i64 = -32600
+priv const MCP_METHOD: i64 = -32601
+priv const MCP_PARAMS: i64 = -32602
+priv const MCP_INTERNAL: i64 = -32603
+priv const MCP_UNSUPPORTED: i64 = -32022
+/// Only for the older versions. 2026-07-28 uses MCP_PARAMS.
+priv const MCP_NO_RESOURCE: i64 = -32002
+
+/// Nothing changes while the server runs, so no list or resource offers updates.
+priv const MCP_ABILITIES: str = "{\"tools\":{},\"resources\":{},\"prompts\":{}}"
+
+@derive(Copy, Eq)
+priv enum McpStage { New, Starting, Ready }
+
+priv struct McpSession {
+    /// Only clients that open with `initialize` have a stage. A request that
+    /// names its own protocol version never reads or changes it.
+    stage: McpStage = .New
+    access: AgentAccess = AgentAccess {}
+    catalogue: Vec<AgentSpec> = []
+    /// What the tool call that just ended did.
+    done: Option<McpDone> = .None
+    /// Reports of cancelled tool calls, as JSON.
+    reports: Vec<str> = []
+}
+
+/// One line from the client, read but not acted on.
+priv enum McpLine {
+    /// Needs no work and no answer.
+    Silent
+    /// Broken. This is the answer.
+    Reply(str)
+    Initialized
+    /// The id as JSON.
+    Cancel(str)
+    Request { id: str, method: str, params: std.json.Value }
+}
+
+/// A protocol error. Its text is fixed here and never quotes the request.
+priv struct McpFault {
+    code: i64
+    message: str
+    data: str = ""
+}
+
+priv fn mcp_fault(code: i64, message: str) -> McpFault { McpFault { code, message: message.clone() } }
+
+/// `id` is already JSON. MCP leaves it out when the request's own id could not be read.
+priv fn mcp_error(id: str, fault: McpFault) -> str {
+    let head = if id == "" { "" } else { "\"id\":${id}," }
+    let data = if fault.data == "" { "" } else { ",\"data\":${fault.data}" }
+    "{\"jsonrpc\":\"2.0\",${head}\"error\":{\"code\":${fault.code},\"message\":${std.json.encode(fault.message)}${data}}}"
+}
+
+/// `fields` is the inside of a JSON object. `cached` marks the results that must carry caching hints.
+priv fn mcp_result(id: str, modern: bool, cached: bool, fields: str) -> str {
+    let body = fields.clone()
+    if modern {
+        let comma = if fields == "" { "" } else { "," }
+        // The tools depend on this user's grant, so nothing may share or keep them.
+        let hints = if cached { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }
+        body = "\"resultType\":\"complete\"${comma}${fields}${hints},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${MCP_SERVER}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{${body}}}"
+}
+
+/// Whether one object names a member twice. Sorting keeps hostile keys from
+/// turning this into a slow search.
+priv fn mcp_repeats(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values: _ } => {
+            let names: Vec<str> = []
+            for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+            names.sort()
+            for i in 0..names.len() {
+                if i > 0 && names[i] == names[i - 1] { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn mcp_repeats_inside(value: std.json.Value) -> bool {
+    if mcp_repeats(value) { return true }
+    match value {
+        .Object { keys: _, values } => {
+            for i in 0..values.len() {
+                if mcp_repeats_inside(values.get(i)) { return true }
+            }
+            false
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                if mcp_repeats_inside(items.get(i)) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn mcp_count(value: std.json.Value, key: str) -> u64 {
+    let count: u64 = 0
+    if value is .Object { keys, values: _ } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn mcp_text(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn mcp_is_object(value: std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .Some(found) => found.is_object(),
+        .None => false,
+    }
+}
+
+/// An id or token as JSON, or "" unless it is a short string or a plain 64-bit integer.
+priv fn mcp_id(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(.Str { value }) => if value.len() <= MCP_ID_BYTES { std.json.encode(value) } else { "" },
+        .Some(.Number { value }) => {
+            let number = std.num.parse_i64(value.text) ?? 0
+            if "${number}" == value.text { value.text.clone() } else { "" }
+        },
+        _ => "",
+    }
+}
+
+/// The progress token as JSON, or "" without a usable one.
+priv fn mcp_token(params: std.json.Value) -> str {
+    match params.get_view("_meta") {
+        .Some(meta) => mcp_id(meta, "progressToken"),
+        .None => "",
+    }
+}
+
+priv fn mcp_client_named(client: std.json.Value) -> bool {
+    mcp_text(client, "name").is_some() && mcp_text(client, "version").is_some()
+}
+
+/// True for a request that carries its own protocol version. `server/discover`
+/// exists only in that form.
+priv fn mcp_modern(method: str, params: std.json.Value) -> bool fails { McpFault } {
+    let meta = params.get("_meta") ?? std.json.object().finish()
+    if !meta.is_object() { fail mcp_fault(MCP_PARAMS, "_meta must be an object.") }
+    if meta.get_view("progressToken").is_some() && mcp_token(params) == "" {
+        fail mcp_fault(MCP_PARAMS, "progressToken must be one integer, or one string of up to ${MCP_ID_BYTES} bytes.")
+    }
+    let tagged = meta.get_view(MCP_VERSION_KEY).is_some() || meta.get_view(MCP_CAPABILITIES_KEY).is_some()
+    if !tagged && method != "server/discover" { return false }
+    let version = mcp_text(meta, MCP_VERSION_KEY) ?? ""
+    if version == "" || version.len() > MCP_VERSION_BYTES {
+        fail mcp_fault(MCP_PARAMS, "_meta must include ${MCP_VERSION_KEY} as a version string.")
+    }
+    if version != MCP_MODERN {
+        // The older versions need `initialize`, so do not offer one back to a
+        // client that just named it here.
+        let older = version == MCP_HANDSHAKE || version == MCP_HANDSHAKE_OLD
+        let supported = if older { "\"${MCP_MODERN}\"" } else {
+            "\"${MCP_MODERN}\",\"${MCP_HANDSHAKE}\",\"${MCP_HANDSHAKE_OLD}\""
+        }
+        fail McpFault {
+            code: MCP_UNSUPPORTED, message: "Unsupported protocol version",
+            data: "{\"supported\":[${supported}],\"requested\":${std.json.encode(version)}}",
+        }
+    }
+    if !mcp_is_object(meta, MCP_CAPABILITIES_KEY) {
+        fail mcp_fault(MCP_PARAMS, "_meta must include ${MCP_CAPABILITIES_KEY} as an object.")
+    }
+    if meta.get_view(MCP_CLIENT_KEY) is .Some(client) {
+        if !mcp_client_named(client) {
+            fail mcp_fault(MCP_PARAMS, "${MCP_CLIENT_KEY} must have a name and a version.")
+        }
+    }
+    if meta.get_view(MCP_LOG_KEY) is .Some(level) {
+        if !level.is_str() { fail mcp_fault(MCP_PARAMS, "${MCP_LOG_KEY} must be a string.") }
+    }
+    true
+}
+
+priv fn mcp_instructions() -> str needs { AgentTools } {
+    let text = AgentTools.instructions()
+    if text == "" { "" } else { ",\"instructions\":${std.json.encode(text)}" }
+}
+
+priv fn mcp_initialize(params: std.json.Value) -> str needs { AgentTools } fails { McpFault } {
+    let asked = mcp_text(params, "protocolVersion") ?? ""
+    let named = match params.get_view("clientInfo") {
+        .Some(client) => mcp_client_named(client),
+        .None => false,
+    }
+    if asked == "" || !named || !mcp_is_object(params, "capabilities") {
+        fail mcp_fault(MCP_PARAMS, "initialize needs protocolVersion, capabilities and clientInfo with a name and a version.")
+    }
+    // An unknown version is answered with the newest one this handshake supports.
+    let version = if asked == MCP_HANDSHAKE_OLD { MCP_HANDSHAKE_OLD } else { MCP_HANDSHAKE }
+    "\"protocolVersion\":\"${version}\",\"capabilities\":${MCP_ABILITIES},\"serverInfo\":${MCP_SERVER}${mcp_instructions()}"
+}
+
+/// Before 2026-07-28 a tool could only describe an object as its result.
+priv fn mcp_older_tool(tool: std.json.Value) -> std.json.Value {
+    let plain = match tool.get_view("outputSchema") {
+        .Some(schema) => mcp_text(schema, "type") == .Some("object"),
+        .None => true,
+    }
+    if plain { return tool.clone() }
+    let kept = std.json.object()
+    if tool is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "outputSchema" { kept.push(keys.get(i), values.get(i)) }
+        }
+    }
+    kept.finish()
+}
+
+/// Every list fits on one page, so no cursor was ever handed out.
+priv fn mcp_one_page(params: std.json.Value) fails { McpFault } {
+    if params.get_view("cursor").is_some() { fail mcp_fault(MCP_PARAMS, "Unknown cursor. Ask for the list without one.") }
+}
+
+priv fn mcp_list(params: std.json.Value, modern: bool) -> str needs { AgentTools } fails { McpFault } {
+    mcp_one_page(params)?
+    let tools = ""
+    for tool in AgentTools.list() {
+        if tools != "" { tools.push(",") }
+        tools.push(if modern { tool.encode() } else { mcp_older_tool(tool).encode() })
+    }
+    "\"tools\":[${tools}]"
+}
+
+priv fn mcp_content(text: str, failed: bool, structured: str) -> str {
+    "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]${structured},\"isError\":${failed}"
+}
+
+/// The error object as text and as structured content. The tools promise no more
+/// than an object as their result, so it fits their schema.
+priv fn mcp_tool_error(error: AgentError) -> str {
+    let text = std.json.encode(error)
+    if text.len() > MCP_RESULT_BYTES {
+        text = std.json.encode(AgentError {
+            code: "error_too_large", message: "The tool failed and its report is too large to return. Changes may have been made; read the current state first.",
+            unknown: true,
+        })
+    }
+    mcp_content(text, true, ",\"structuredContent\":${text}")
+}
+
+priv fn mcp_call(mut s: McpSession, params: std.json.Value, modern: bool) -> str needs { AgentTools } fails { McpFault } {
+    let name = mcp_text(params, "name") ?? ""
+    if name == "" { fail mcp_fault(MCP_PARAMS, "tools/call needs the tool's name.") }
+    let args = params.get("arguments") ?? std.json.object().finish()
+    if !args.is_object() { fail mcp_fault(MCP_PARAMS, "arguments must be an object.") }
+    let known = false
+    for tool in AgentTools.list() {
+        if (mcp_text(tool, "name") ?? "") == name { known = true }
+    }
+    if !known { fail mcp_fault(MCP_PARAMS, "Unknown tool. Call tools/list for the available tools.") }
+    match (try AgentTools.call(name, args)) {
+        .Ok(value) => {
+            s.done = .Some(mcp_done(name, value))
+            let text = value.encode()
+            if text.len() > MCP_RESULT_BYTES {
+                return mcp_tool_error(AgentError {
+                    code: "result_too_large", message: "The tool finished, but its result is too large to return. Do not repeat a change; ask for less data.",
+                    unknown: true,
+                })
+            }
+            let structured = if modern || value.is_object() { ",\"structuredContent\":${text}" } else { "" }
+            mcp_content(text, false, structured)
+        },
+        .Err(error) => {
+            s.done = .Some(McpDone { tool: name.clone(), completed: error.completed.clone(), error: .Some(error.clone()) })
+            mcp_tool_error(error)
+        },
+    }
+}
+
+/// Nothing here ever changes on its own, so the acknowledged list is empty and
+/// the subscription stays silent until the client cancels it or leaves.
+priv fn mcp_listen(id: str, params: std.json.Value) -> str fails { McpFault } {
+    if !mcp_is_object(params, "notifications") {
+        fail mcp_fault(MCP_PARAMS, "subscriptions/listen needs a notifications object.")
+    }
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${id}},\"notifications\":{}}}"
+}
+
+/// The lists, resources and prompts are the same for every version.
+priv fn mcp_library(s: McpSession, id: str, method: str, params: std.json.Value, modern: bool) -> Option<str> fails { McpFault } {
+    match method {
+        "resources/list" => .Some(mcp_result(id, modern, true, mcp_resources(s, params)?)),
+        "resources/templates/list" => .Some(mcp_result(id, modern, true, mcp_templates(params)?)),
+        "resources/read" => .Some(mcp_result(id, modern, true, mcp_read_resource(s, params, modern)?)),
+        "prompts/list" => .Some(mcp_result(id, modern, true, mcp_prompts(params)?)),
+        "prompts/get" => .Some(mcp_result(id, modern, false, mcp_get_prompt(s, params)?)),
+        _ => .None,
+    }
+}
+
+priv fn mcp_no_method() -> McpFault { mcp_fault(MCP_METHOD, "Method not found") }
+
+priv fn mcp_answer(mut s: McpSession, id: str, method: str, params: std.json.Value) -> str needs { AgentTools } fails { McpFault } {
+    if mcp_modern(method, params)? {
+        if method == "server/discover" {
+            // Only versions that work the way this request was sent.
+            return mcp_result(id, true, true, "\"supportedVersions\":[\"${MCP_MODERN}\"],\"capabilities\":${MCP_ABILITIES}${mcp_instructions()}")
+        }
+        if method == "tools/list" { return mcp_result(id, true, true, mcp_list(params, true)?) }
+        if method == "tools/call" { return mcp_result(id, true, false, mcp_call(mut s, params, true)?) }
+        if method == "subscriptions/listen" { return mcp_listen(id, params)? }
+        if mcp_library(s, id, method, params, true)? is .Some(reply) { return reply }
+        fail mcp_no_method()
+    }
+    if method == "initialize" {
+        if s.stage != .New { fail mcp_fault(MCP_REQUEST, "This connection is already initialized.") }
+        let fields = mcp_initialize(params)?
+        s.stage = .Starting
+        return mcp_result(id, false, false, fields)
+    }
+    if method == "ping" { return mcp_result(id, false, false, "") }
+    match s.stage {
+        .New => fail mcp_fault(MCP_PARAMS, "Send protocol version ${MCP_MODERN} and client capabilities in _meta, or call initialize first."),
+        .Starting => fail mcp_fault(MCP_REQUEST, "Send notifications/initialized first."),
+        .Ready => {},
+    }
+    if method == "tools/list" { return mcp_result(id, false, false, mcp_list(params, false)?) }
+    if method == "tools/call" { return mcp_result(id, false, false, mcp_call(mut s, params, false)?) }
+    if mcp_library(s, id, method, params, false)? is .Some(reply) { return reply }
+    fail mcp_no_method()
+}
+
+priv fn mcp_too_long() -> str { mcp_error("", mcp_fault(MCP_REQUEST, "The message is longer than ${MCP_LINE_BYTES} bytes.")) }
+
+priv fn mcp_unreadable() -> str { mcp_error("", mcp_fault(MCP_PARSE, "The message is not valid JSON, or is nested more than ${MCP_DEPTH} deep.")) }
+
+/// Reads one line without acting on it.
+priv fn mcp_read(line: str) -> McpLine {
+    if line.len() > MCP_LINE_BYTES { return .Reply(mcp_too_long()) }
+    if line.trim() == "" { return .Silent }
+    let bytes = std.bytes.of_str(line)
+    let message = try { std.json.decode_value_bytes(bytes.view_of(), MCP_DEPTH)? } catch {
+        std.json.Bad { .. } => return .Reply(mcp_unreadable())
+    }
+    if !message.is_object() {
+        return .Reply(mcp_error("", mcp_fault(MCP_REQUEST, "Send one JSON-RPC object per line. Batches are not supported.")))
+    }
+    let ids = mcp_count(message, "id")
+    let id = if ids == 1 { mcp_id(message, "id") } else { "" }
+    let answer = message.get_view("result").is_some() || message.get_view("error").is_some()
+    // This server asks its client nothing. Replying to a stray answer could be
+    // taken for the reply to a request with the same id.
+    if answer && message.get_view("method").is_none() { return .Silent }
+    let method = mcp_text(message, "method")
+    let sound = !answer && !mcp_repeats(message) && mcp_text(message, "jsonrpc") == .Some("2.0")
+    let params = message.get("params") ?? std.json.object().finish()
+    let clean = params.is_object() && !mcp_repeats_inside(params)
+    if ids == 0 && method is .Some(name) {
+        // A notification is never answered, not even a broken one.
+        if !sound || !clean { return .Silent }
+        if name == "notifications/initialized" { return .Initialized }
+        if name == "notifications/cancelled" {
+            let named = mcp_id(params, "requestId")
+            if named != "" { return .Cancel(named) }
+        }
+        return .Silent
+    }
+    let .Some(name) = method else {
+        return .Reply(mcp_error(id, mcp_fault(MCP_REQUEST, "The request has no method.")))
+    }
+    if id == "" {
+        return .Reply(mcp_error("", mcp_fault(MCP_REQUEST, "The id must be one integer, or one string of up to ${MCP_ID_BYTES} bytes.")))
+    }
+    if !sound {
+        return .Reply(mcp_error(id, mcp_fault(MCP_REQUEST, "The request must have jsonrpc \"2.0\" and no repeated members.")))
+    }
+    if !clean {
+        return .Reply(mcp_error(id, mcp_fault(MCP_PARAMS, "params must be an object with no repeated members.")))
+    }
+    .Request { id, method: name.clone(), params }
+}
+
+priv fn mcp_read_bytes(line: std.bytes.Bytes) -> McpLine {
+    match (try line.to_str()) {
+        .Ok(text) => mcp_read(text),
+        .Err(_) => .Reply(mcp_unreadable()),
+    }
+}
+
+/// Whether a cancellation of `id` means this line.
+priv fn mcp_cancels(line: McpLine, id: str) -> bool {
+    match line {
+        .Request { id: own, method, params: _ } => own == id && method != "initialize",
+        _ => false,
+    }
+}
+
+/// Acts on one line. The answer has no newline; `None` means there is none.
+priv fn mcp_serve(mut s: McpSession, line: McpLine) -> Option<str> needs { AgentTools } {
+    s.done = .None
+    match line {
+        .Silent | .Cancel(_) => .None,
+        .Reply(text) => .Some(text.clone()),
+        .Initialized => {
+            if s.stage == .Starting { s.stage = .Ready }
+            .None
+        },
+        .Request { id, method, params } => match (try mcp_answer(mut s, id, method, params)) {
+            .Ok(reply) => .Some(reply),
+            .Err(fault) => .Some(mcp_error(id, fault)),
+        },
+    }
+}
+
+/// Reads one line and acts on it at once.
+priv fn mcp_line(mut s: McpSession, line: str) -> Option<str> needs { AgentTools } { mcp_serve(mut s, mcp_read(line)) }
+
+/// Serves one client until it closes standard input.
+priv fn agent_mcp(access: AgentAccess = AgentAccess {}, catalogue: Vec<AgentSpec> = []) -> u8 needs { AgentTools, McpWire, std.sys.Stdio } {
+    let session = McpSession { access: access.clone(), catalogue: catalogue.clone() }
+    loop {
+        let line = match McpWire.next() {
+            .Line(line) => line,
+            .Stop(code) => return code,
+        }
+        let reply = mcp_serve(mut session, line)
+        if McpWire.finish() {
+            // No answer may follow a cancellation. What was done is kept to be read.
+            if line is .Request { id, .. } { std.sys.Stdio.eprintln(mcp_keep_report(mut session, id)) }
+            continue
+        }
+        if reply is .Some(text) && McpWire.send(text) is .Some(code) { return code }
+    }
+}

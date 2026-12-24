@@ -151,6 +151,7 @@ pub fn parse_cli(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
     }
     let command = args[0].clone()
     if command == VIRTUAL_SET_WORD { return .VirtualSet { call: parse_virtual_set_cli(args.view_of())? } }
+    if command == SETTINGS_WORD { return .Settings { call: parse_settings_cli(args.view_of())? } }
     if is_artwork(command) { return .Artwork { call: artwork_args(args.view_of())? } }
     if routing_words(command) is .Some(words) {
         let path = require_arg(args, 1, "project path")?
@@ -227,6 +228,7 @@ pub fn help_text() -> str {
     out.push(desk_local_help())
     out.push(artwork_help())
     out.push(virtual_set_help())
+    out.push(settings_help())
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")
@@ -243,6 +245,7 @@ pub fn help_text() -> str {
     out.push("  freemix-cli fade studio.freemix 30\n")
     out.push("  freemix-cli render studio.freemix program.ppm --width 1280 --height 720\n")
     out.push("  freemix-cli demo demo.freemix program.ppm\n")
+    out.push(AGENT_HELP)
     out.push(remote_help())
     out
 }

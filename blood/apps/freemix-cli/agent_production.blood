@@ -1,0 +1,261 @@
+namespace freemix_cli_main
+
+// Cues, production clocks, data feeds, scripts and ISO recordings for agents.
+// Feeds, scripts and ISO recordings are read only. A feed or ISO change is not
+// a revisioned command, and script text never reaches an agent.
+// `agent_production_reply.blood` reads the answers.
+
+/// Cues in one `cues.get` answer. The daemon sends the whole list.
+priv const AGENT_CUE_PAGE: u64 = 16
+priv const AGENT_CUE_AIR: str = "This can change what is on air at once: pictures, titles, sound, media and streams."
+
+priv fn agent_production_read(path: str, about: str, role: freemix.protocol.Role, params: Vec<AgentParam> = []) -> AgentSpec {
+    agent_spec(path, about, role, "inspect", false, params)
+}
+
+priv fn agent_cue_write(path: str, about: str, more: Vec<AgentParam> = []) -> AgentSpec {
+    let params: Vec<AgentParam> = [agent_param("list", .Id, "Cue list ID from cues.list.")]
+    for param in more { params.push(param.clone()) }
+    agent_spec(path, about, .Operator, "automation", true, params)
+}
+
+/// The two that name a clock as it was read.
+priv fn agent_clock_target() -> Vec<AgentParam> {
+    [agent_param("clock", .Id, "Clock ID from clocks.list."),
+        agent_param("fingerprint", .Counter, "The clock's fingerprint from clocks.list. A clock edited since is refused.")]
+}
+
+priv fn agent_clock_write(path: str, about: str, more: Vec<AgentParam> = []) -> AgentSpec {
+    let params = agent_clock_target()
+    for param in more { params.push(param.clone()) }
+    agent_spec(path, about, .Operator, "clocks", true, params)
+}
+
+priv fn agent_clock_definition(replace: bool) -> Vec<AgentParam> {
+    let most = freemix.protocol.MAX_CLOCK_DESK_MS
+    let params = if replace { agent_clock_target() } else { [agent_param("clock", .Id, "An ID that no clock in clocks.list has.")] }
+    params.push(agent_param("name", .Text { bytes: freemix.protocol.MAX_CLOCK_DESK_NAME_BYTES }, "Name without outer spaces."))
+    params.push(agent_param("kind", .Choice(["count_up", "count_down", "time_of_day", "media_remaining"]), "What the clock shows."))
+    params.push(agent_param("format", .Choice(["hms", "hms.t", "ms", "hm", "12h"]),
+        "Default hms. time_of_day takes hms, hm or 12h; the others take hms, hms.t or ms.", true))
+    params.push(agent_param("preset_ms", .Int { low: 0, high: most }, "Start value. count_down needs it, above 0; count_up starts at 0 without it.", true))
+    params.push(agent_param("limit_ms", .Int { low: 1, high: most }, "count_up only: where it expires, above preset_ms.", true))
+    params.push(agent_param("overrun", .Flag, "count_up with limit_ms, or count_down: keep running after it expires.", true))
+    params.push(agent_param("utc_offset_minutes", .Int { low: -720, high: 840 }, "time_of_day only, and needed there: minutes east of UTC, without daylight saving.", true))
+    params.push(agent_param("input", .Id, "media_remaining only: the input to follow. Without it, the clock follows Program.", true))
+    params
+}
+
+priv fn agent_production_specs(mut out: Vec<AgentSpec>) {
+    let cue = agent_param("cue", .Id, "Cue ID from cues.get.")
+    let fire_cue = agent_param("cue", .Id, "Cue ID from cues.get. Without it, the cue on standby.", true)
+    let selected = agent_param("selected", .Id, "Input ID to use where the cue acts on the selected input. Needed when needs.selection is true.", true)
+    let rights = "A cue with needs.edit also needs project editing rights and is refused without them."
+
+    out.push(agent_production_read("cues.list", "Read every cue list: standby, live and played cues, timers and faults.", .Viewer))
+    out.push(agent_production_read("cues.get", "Read one cue list with up to ${AGENT_CUE_PAGE} of its cues, their kinds of step and what each needs. Title text is left out.", .Viewer, [
+        agent_param("list", .Id, "Cue list ID from cues.list."),
+        agent_param("offset", .Int { low: 0, high: freemix.protocol.MAX_CUES.to_i64() }, "Position of the first cue, from next_offset. Default 0.", true),
+    ]))
+    out.push(agent_cue_write("cues.go", "Fire a cue now, with every cue that follows on. ${AGENT_CUE_AIR} ${rights}", [fire_cue.clone(), selected.clone()]))
+    out.push(agent_cue_write("cues.arm", "Fire a cue after a delay. ${AGENT_CUE_AIR} cues.stop cancels it. ${rights}", [
+        agent_param("in_ms", .Int { low: 1, high: freemix.protocol.MAX_CUE_ARM_MS.to_i64() }, "Milliseconds from when the daemon runs the command."),
+        fire_cue, selected,
+    ]))
+    out.push(agent_cue_write("cues.standby", "Put a cue on standby. It fires nothing, but changes what the next GO of any operator fires.", [cue]))
+    out.push(agent_cue_write("cues.back", "Move standby to the cue before. It fires nothing, but changes what the next GO fires."))
+    out.push(agent_cue_write("cues.skip", "Move standby past the current cue. It fires nothing, but changes what the next GO fires."))
+    out.push(agent_cue_write("cues.stop", "Drop the waiting steps, the armed cue and any held timer of a list. What has already run stays on air."))
+    out.push(agent_cue_write("cues.reset", "Return a cue list to its start, for example to clear invalid_cursor. Its running automation ends."))
+    out.push(agent_cue_write("cues.confirm", "Start the timers that a daemon restart put on hold, shown as confirm in cues.list. ${AGENT_CUE_AIR} ${rights}"))
+
+    out.push(agent_production_read("clocks.list", "Read up to ${freemix.protocol.MAX_CLOCK_DESK_PAGE} production clocks with their values and the fingerprints that clock changes need.", .Viewer, [
+        agent_param("offset", .Int { low: 0, high: freemix.protocol.MAX_CLOCK_DESK_CLOCKS.to_i64() }, "Position of the first clock, from next_offset. Default 0. Start again when the revision changes between pages.", true),
+    ]))
+    let live = "Titles and triggers that use the clock follow at once."
+    let far = freemix.protocol.MAX_CLOCK_DESK_MS
+    out.push(agent_clock_write("clocks.start", "Start or continue a timer. ${live}"))
+    out.push(agent_clock_write("clocks.pause", "Pause a timer. ${live}"))
+    out.push(agent_clock_write("clocks.reset", "Return a timer to its preset. ${live}"))
+    out.push(agent_clock_write("clocks.set", "Set the value of a timer. ${live}", [
+        agent_param("value_ms", .Int { low: -far, high: far }, "New value in milliseconds. Negative is past the target.")]))
+    out.push(agent_clock_write("clocks.adjust", "Add time to a timer or take it away. ${live}", [
+        agent_param("delta_ms", .Int { low: -2 * far, high: 2 * far }, "Milliseconds to add. Negative takes time away.")]))
+    out.push(agent_spec("clocks.create", "Add a production clock to the project.", .Graphics, "edit", true, agent_clock_definition(false)))
+    out.push(agent_spec("clocks.replace", "Replace every setting of a production clock. A setting left out returns to its default. ${live}",
+        .Graphics, "edit", true, agent_clock_definition(true)))
+    out.push(agent_spec("clocks.remove", "Remove a production clock from the project. Titles and triggers that use it lose it.",
+        .Graphics, "edit", true, agent_clock_target()))
+
+    out.push(agent_production_read("feeds.mappings", "Read up to ${freemix.protocol.FEED_DESK_PAGE} title data mappings and how each stands. Cell values are left out. detail is null for sessions that may not edit.", .Operator, [
+        agent_param("start", .Int { low: 0, high: freemix.protocol.MAX_FEED_MAPPINGS.to_i64() - 1 }, "Position of the first mapping, from next_start. Default 0.", true),
+    ]))
+    out.push(agent_production_read("feeds.sources", "Read up to ${freemix.protocol.FEED_DESK_PAGE} title data sources and their health. Paths and addresses are left out. detail is null for sessions that may not edit.", .Operator, [
+        agent_param("start", .Int { low: 0, high: freemix.protocol.MAX_FEED_SOURCES.to_i64() - 1 }, "Position of the first source, from next_start. Default 0.", true),
+    ]))
+    out.push(agent_production_read("scripts.list", "Read every script with its run, held run and faults. Script text is left out.", .Operator))
+    out.push(agent_production_read("scripts.get", "Read how one script stands. Script text and variables are left out.", .Operator,
+        [agent_param("script", .Id, "Script ID from scripts.list.")]))
+    out.push(agent_production_read("iso.status", "Read the state of the ISO (clean camera) recordings and each camera's file. No file names are included.", .Viewer))
+}
+
+// ------------------------------- arguments -------------------------------
+
+priv fn agent_optional_id(args: std.json.Value, name: str) -> Option<u64> fails { AgentError } {
+    if !agent_has(args, name) { return .None }
+    .Some(agent_id(args, name)?)
+}
+
+priv fn agent_optional_input(args: std.json.Value, name: str) -> Option<freemix.protocol.WireInputId> fails { AgentError } {
+    if agent_optional_id(args, name)? is .Some(value) { return .Some(freemix.protocol.WireInputId { value }) }
+    .None
+}
+
+/// Checks the range again, so no value can trap in a conversion.
+priv fn agent_ranged(args: std.json.Value, name: str, low: i64, high: i64) -> i64 fails { AgentError } {
+    let n = agent_int(args, name)?
+    if n < low || n > high { fail agent_bad(name) }
+    n
+}
+
+priv fn agent_page_start(args: std.json.Value, name: str, high: u64) -> u64 fails { AgentError } {
+    if !agent_has(args, name) { return 0 }
+    agent_ranged(args, name, 0, high.to_i64())?.to_u64()
+}
+
+priv fn agent_fingerprint(args: std.json.Value) -> u32 fails { AgentError } {
+    let n = agent_counter(args, "fingerprint")?
+    if n > 4_294_967_295 { fail agent_bad("fingerprint") }
+    n.to_u32()
+}
+
+/// Names the field only. The rest of a wire error may repeat a value.
+priv fn agent_wire_bad(error: freemix.protocol.WireError) -> AgentError {
+    match error {
+        .InvalidField { field, .. } => agent_bad(field),
+        _ => agent_error("invalid_argument", "The arguments do not make a valid request."),
+    }
+}
+
+priv fn agent_clock_kind(args: std.json.Value) -> freemix.protocol.ClockDeskKind fails { AgentError } {
+    let word = agent_text(args, "kind")?
+    let takes: Vec<str> = match word {
+        "count_up" => ["preset_ms", "limit_ms", "overrun"],
+        "count_down" => ["preset_ms", "overrun"],
+        "time_of_day" => ["utc_offset_minutes"],
+        "media_remaining" => ["input"],
+        _ => fail agent_bad("kind"),
+    }
+    // A setting the clock would drop is a mistake, not a detail.
+    for name in ["preset_ms", "limit_ms", "overrun", "utc_offset_minutes", "input"] {
+        if agent_has(args, name) && !takes.contains(name) { fail agent_bad(name) }
+    }
+    let most = freemix.protocol.MAX_CLOCK_DESK_MS
+    let overrun = false
+    if agent_has(args, "overrun") { overrun = agent_bool(args, "overrun")? }
+    if word == "time_of_day" {
+        return .TimeOfDay { utc_offset_minutes: agent_ranged(args, "utc_offset_minutes", -720, 840)?.to_i32() }
+    }
+    if word == "media_remaining" { return .MediaRemaining { input: agent_optional_input(args, "input")? } }
+    if word == "count_down" { return .CountDown { preset_ms: agent_ranged(args, "preset_ms", 1, most)?, overrun } }
+    let preset_ms: i64 = 0
+    if agent_has(args, "preset_ms") { preset_ms = agent_ranged(args, "preset_ms", 0, most)? }
+    let limit_ms: Option<i64> = .None
+    if agent_has(args, "limit_ms") { limit_ms = .Some(agent_ranged(args, "limit_ms", 1, most)?) }
+    .CountUp { preset_ms, limit_ms, overrun }
+}
+
+priv fn agent_clock_define(args: std.json.Value) -> freemix.protocol.ClockDeskDefinition fails { AgentError } {
+    let format = freemix.protocol.ClockDeskFormat.HoursMinutesSeconds
+    if agent_has(args, "format") {
+        let .Some(given) = freemix.protocol.ClockDeskFormat.from_token(agent_text(args, "format")?) else { fail agent_bad("format") }
+        format = given
+    }
+    freemix.protocol.ClockDeskDefinition {
+        clock: agent_id(args, "clock")?, name: agent_text(args, "name")?, kind: agent_clock_kind(args)?, format,
+    }
+}
+
+// -------------------------------- requests --------------------------------
+
+priv fn agent_cue_command(path: str, args: std.json.Value) -> freemix.protocol.CueDeskCommand fails { AgentError } {
+    let list = agent_id(args, "list")?
+    match path {
+        "cues.go" => .Go { list, cue: agent_optional_id(args, "cue")?, selected: agent_optional_input(args, "selected")? },
+        "cues.arm" => .Arm {
+            list, cue: agent_optional_id(args, "cue")?,
+            in_ms: agent_ranged(args, "in_ms", 1, freemix.protocol.MAX_CUE_ARM_MS.to_i64())?.to_u32(),
+            selected: agent_optional_input(args, "selected")?,
+        },
+        "cues.standby" => .Standby { list, cue: agent_id(args, "cue")? },
+        "cues.back" => .Back { list },
+        "cues.skip" => .Skip { list },
+        "cues.stop" => .Stop { list },
+        "cues.reset" => .Reset { list },
+        "cues.confirm" => .Confirm { list },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_clock_command(path: str, args: std.json.Value) -> freemix.protocol.ClockDeskCommand fails { AgentError } {
+    let far = freemix.protocol.MAX_CLOCK_DESK_MS
+    if path == "clocks.create" { return .Create { definition: agent_clock_define(args)? } }
+    if path == "clocks.replace" { return .Replace { fingerprint: agent_fingerprint(args)?, definition: agent_clock_define(args)? } }
+    if path == "clocks.remove" { return .Remove { clock: agent_id(args, "clock")?, fingerprint: agent_fingerprint(args)? } }
+    let operation: freemix.protocol.ClockDeskOperation = match path {
+        "clocks.start" => .Start,
+        "clocks.pause" => .Pause,
+        "clocks.reset" => .Reset,
+        "clocks.set" => .Set { value_ms: agent_ranged(args, "value_ms", -far, far)? },
+        "clocks.adjust" => .Adjust { delta_ms: agent_ranged(args, "delta_ms", -2 * far, 2 * far)? },
+        _ => fail agent_unsupported(),
+    }
+    .Operate { clock: agent_id(args, "clock")?, fingerprint: agent_fingerprint(args)?, operation }
+}
+
+priv fn agent_feed_request(path: str, args: std.json.Value, id: str) -> freemix.protocol.FeedDeskRequest fails { AgentError } {
+    let ask: freemix.protocol.FeedDeskAsk = if path == "feeds.sources" {
+        .Sources { start: agent_page_start(args, "start", freemix.protocol.MAX_FEED_SOURCES - 1)?.to_u32() }
+    } else {
+        .Mappings { start: agent_page_start(args, "start", freemix.protocol.MAX_FEED_MAPPINGS - 1)?.to_u32() }
+    }
+    freemix.protocol.FeedDeskRequest { request_id: id.clone(), ask }
+}
+
+/// `Ask` only for reads. Every change is a command, which the daemon applies
+/// once for its key and only at the revision it names.
+priv fn agent_production_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    match path {
+        "cues.list" | "cues.get" => {
+            let query = freemix.protocol.CueDeskQuery.Index
+            if path == "cues.get" {
+                let _ = agent_page_start(args, "offset", freemix.protocol.MAX_CUES)?
+                query = .List { list: agent_id(args, "list")? }
+            }
+            .Ask(.CueDeskRequest(freemix.protocol.CueDeskRequest { request_id: id.clone(), query }))
+        }
+        "clocks.list" => .Ask(.ClockDeskRequest(freemix.protocol.ClockDeskRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(),
+            offset: agent_page_start(args, "offset", freemix.protocol.MAX_CLOCK_DESK_CLOCKS)?,
+        })),
+        "feeds.mappings" | "feeds.sources" => .Ask(.FeedDeskRequest(agent_feed_request(path, args, id)?)),
+        "scripts.list" => .Ask(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: id.clone() })),
+        "scripts.get" => .Ask(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
+            request_id: id.clone(), script: .Some(agent_id(args, "script")?),
+        })),
+        "iso.status" => .Ask(.IsoDeskRequest(freemix.protocol.IsoDeskRequest { request_id: id.clone() })),
+        _ => {
+            if path.starts_with("cues.") {
+                let operation = agent_cue_command(path, args)?
+                operation.validate() catch { e => fail agent_wire_bad(e) }
+                return .Change(.Cue { operation })
+            }
+            if path.starts_with("clocks.") {
+                let operation = agent_clock_command(path, args)?
+                operation.validate() catch { e => fail agent_wire_bad(e) }
+                return .Change(.ProductionClock { operation })
+            }
+            fail agent_unsupported()
+        }
+    }
+}

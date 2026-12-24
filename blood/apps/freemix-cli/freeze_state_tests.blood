@@ -1,0 +1,25 @@
+namespace freemix_cli_main
+
+test "freeze state: agents and the listing can tell a freeze that took from one that did not" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    let ids = s.inputs.map { row => row.input }
+    s.frozen_inputs = [ids[0], ids[1], ids[2]]
+    s.freeze_states = [freemix.protocol.InputFreezeStatus { input: ids[0] },
+        freemix.protocol.InputFreezeStatus { input: ids[1], refusal: .Some(.Revoked) }]
+    let p = freemix.protocol.PlaylistStatus {}
+    let items = agent_snapshot_data("inputs.list", asw_json("{}")?, s, p)?.get("items")?
+    let want: Vec<(bool, str, Option<str>)> = [(true, "held", .None), (true, "declined", .Some("revoked")),
+        (true, "requested", .None), (false, "live", .None)]
+    for i in 0..want.len() {
+        let one = agent_snapshot_data("inputs.get", asw_json("{\"input\":\"${ids[i].value}\"}")?, s, p)?
+        for row in [items.at(i)?, one] {
+            assert agent_bool(row, "frozen")? == want[i].0 && agent_text(row, "freeze")? == want[i].1
+            if want[i].2 is .Some(reason) { assert agent_text(row, "freezeReason")? == reason }
+            else { assert row.get("freezeReason")? is .Null }
+        }
+    }
+    assert input_list(s, false).contains(" freeze=revoked")
+    assert std.json.decode<InputList>(input_list(s, true))?.freeze_states == s.freeze_states
+    for spec in asw_specs() { if spec.path == "inputs.freeze" { assert spec.about.contains("inputs.get") } }
+}

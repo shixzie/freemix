@@ -1,0 +1,297 @@
+namespace freemix_cli_main
+
+// Virtual sets. Building one is a project edit. Moving its camera is a live
+// operation, which has another daemon role and another grant.
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxCorners {
+    top_left: freemix.protocol.VirtualDeskCorner
+    top_right: freemix.protocol.VirtualDeskCorner
+    bottom_right: freemix.protocol.VirtualDeskCorner
+    bottom_left: freemix.protocol.VirtualDeskCorner
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxPlaced {
+    layer: str
+    role: str
+    parallax: u32
+    corners: Option<GxCorners> = .None
+    reflection: Option<freemix.protocol.VirtualDeskReflection> = .None
+    shadow: Option<freemix.protocol.VirtualDeskShadow> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxPreset {
+    preset: str
+    name: str
+    pose: freemix.protocol.VirtualDeskPose
+    move_frames: u32
+    easing: str
+    curve: Vec<freemix.protocol.VirtualDeskEase> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxSetRow {
+    scene: str
+    name: str
+    enabled: bool
+    camera: str
+    motion: Option<str> = .None
+    pose: Option<freemix.protocol.VirtualDeskPose> = .None
+    layers: u32
+    presets: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxCameraRow {
+    preset: str
+    name: str
+    move_frames: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxSetLayer {
+    layer: str
+    name: str
+    keyed: bool
+    placed: Option<GxPlaced>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxSets {
+    offset: u32
+    total: u32
+    next: Option<u32>
+    sets: Vec<GxSetRow>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxCameras {
+    scene: str
+    camera: str
+    offset: u32
+    total: u32
+    next: Option<u32>
+    cameras: Vec<GxCameraRow>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxSetLayers {
+    scene: str
+    offset: u32
+    total: u32
+    next: Option<u32>
+    layers: Vec<GxSetLayer>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxPresets {
+    scene: str
+    offset: u32
+    total: u32
+    next: Option<u32>
+    presets: Vec<GxPreset>
+}
+
+priv fn gx_set_edit_spec(path: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    let params: Vec<AgentParam> = [gx_scene_param()]
+    for p in more { params.push(p.clone()) }
+    agent_spec(path, about, .Graphics, GX_EDIT, true, params)
+}
+
+priv fn gx_set_specs(mut out: Vec<AgentSpec>) {
+    let preset = agent_param("preset", .Id, "Camera preset ID.")
+    out.push(agent_spec("sets.list", "Lists virtual sets with where their cameras are.", .Graphics, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("sets.layers", "Reads every layer of a scene and its place in the set. Also works before there is a set.",
+        .Graphics, GX_READ, false, gx_page_params([gx_scene_param()])))
+    out.push(agent_spec("sets.presets", "Reads a set's camera presets with their design.",
+        .Graphics, GX_READ, false, gx_page_params([gx_scene_param()])))
+    out.push(agent_spec("sets.live", "Lists virtual sets for an operator who may move their cameras.",
+        .Operator, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("sets.cameras", "Lists the presets an operator can recall in one set.",
+        .Operator, GX_READ, false, gx_page_params([gx_scene_param()])))
+    out.push(gx_set_edit_spec("sets.create", "Makes a set of a scene, with preset 1 \"Wide\" and no placed layers.", []))
+    out.push(gx_set_edit_spec("sets.setEnabled", "Turns a set on or off.", [agent_param("enabled", .Flag, "Whether the set is used.")]))
+    out.push(gx_set_edit_spec("sets.placeLayers", "Adds layers to the set or replaces how it treats them.", [
+        agent_param("layers", .Array { limit: freemix.protocol.MAX_VIRTUAL_DESK_LAYERS },
+            "Rows {layer: ID, role: background|talent|foreground, parallax 0-1000, corners?: {topLeft, topRight, bottomRight, bottomLeft} of {x, y} 0-10000, reflection?: {floor, opacity, fade}, shadow?: {x, y, blur, opacity}}. A row replaces the old one whole."),
+    ]))
+    out.push(gx_set_edit_spec("sets.unplaceLayers", "Takes layers out of the set. They stay in the scene.", [
+        agent_param("layers", .Array { limit: freemix.protocol.MAX_VIRTUAL_DESK_LAYERS }, "Layer IDs."),
+    ]))
+    out.push(gx_set_edit_spec("sets.savePresets", "Adds camera presets or replaces them whole.", [
+        agent_param("presets", .Array { limit: freemix.protocol.MAX_VIRTUAL_DESK_PRESETS },
+            "Rows {preset: ID, name, pose: {x, y 0-1000, zoom 1000-8000}, moveFrames, easing: linear|smooth|curve, curve?: [{time, value}] from 0,0 to 1000,1000}."),
+    ]))
+    out.push(gx_set_edit_spec("sets.removePresets", "Removes camera presets, but never the one in use.", [
+        agent_param("presets", .Array { limit: freemix.protocol.MAX_VIRTUAL_DESK_PRESETS }, "Preset IDs."),
+    ]))
+    out.push(gx_set_edit_spec("sets.remove", "Removes the set and keeps its scene.", []))
+    out.push(agent_spec("sets.recall", "Moves a set's camera to a preset.", .Operator, GX_SWITCH, true, [
+        gx_scene_param(), preset, agent_param("cut", .Flag, "Arrive at once instead of travelling. Default false.", true),
+    ]))
+    out.push(agent_spec("sets.hold", "Stops a set's camera where it is.", .Operator, GX_SWITCH, true, [gx_scene_param()]))
+}
+
+priv fn gx_set_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let operation: freemix.protocol.VirtualDeskOperation = match path {
+        "sets.list" | "sets.live" => return gx_set_ask(id, args, .Sets)?,
+        "sets.cameras" => return gx_set_ask(id, args, .Cameras { scene: agent_id(args, "scene")? })?,
+        "sets.layers" => return gx_set_ask(id, args, .Layers { scene: agent_id(args, "scene")? })?,
+        "sets.presets" => return gx_set_ask(id, args, .Presets { scene: agent_id(args, "scene")? })?,
+        "sets.create" => .Create { change: freemix.protocol.VirtualDeskChangeSet {} },
+        "sets.setEnabled" => .Edit { change: freemix.protocol.VirtualDeskChangeSet { enabled: .Some(agent_bool(args, "enabled")?) } },
+        "sets.placeLayers" => {
+            let layers: Vec<freemix.protocol.VirtualDeskLayer> = []
+            for row in gx_rows<GxPlaced>(args, "layers", freemix.protocol.MAX_VIRTUAL_DESK_LAYERS)? { layers.push(gx_wire_placed(row)?) }
+            .Edit { change: freemix.protocol.VirtualDeskChangeSet { layers: move layers } }
+        },
+        "sets.unplaceLayers" => {
+            let gone: Vec<u64> = []
+            for text in gx_rows<str>(args, "layers", freemix.protocol.MAX_VIRTUAL_DESK_LAYERS)? { gone.push(gx_nested_id(text, "layers")?) }
+            .Edit { change: freemix.protocol.VirtualDeskChangeSet { remove_layers: move gone } }
+        },
+        "sets.savePresets" => {
+            let presets: Vec<freemix.protocol.VirtualDeskPreset> = []
+            for row in gx_rows<GxPreset>(args, "presets", freemix.protocol.MAX_VIRTUAL_DESK_PRESETS)? { presets.push(gx_wire_preset(row)?) }
+            .Edit { change: freemix.protocol.VirtualDeskChangeSet { presets: move presets } }
+        },
+        "sets.removePresets" => {
+            let gone: Vec<u32> = []
+            for text in gx_rows<str>(args, "presets", freemix.protocol.MAX_VIRTUAL_DESK_PRESETS)? { gone.push(gx_nested_id32(text, "presets")?) }
+            .Edit { change: freemix.protocol.VirtualDeskChangeSet { remove_presets: move gone } }
+        },
+        "sets.remove" => .Remove,
+        "sets.recall" => .Recall { preset: gx_id32(args, "preset")?, cut: agent_has(args, "cut") && agent_bool(args, "cut")? },
+        "sets.hold" => .Hold,
+        _ => fail agent_unsupported(),
+    }
+    let command = freemix.protocol.VirtualDeskCommand { scene: agent_id(args, "scene")?, operation }
+    command.validate() catch { e => fail gx_wire(e) }
+    .Change(.VirtualSet { operation: command })
+}
+
+priv fn gx_set_ask(id: str, args: std.json.Value, part: freemix.protocol.VirtualDeskPart) -> AgentPlan fails { AgentError } {
+    let request = freemix.protocol.VirtualDeskRequest {
+        request_id: id.clone(), query: freemix.protocol.VirtualDeskQuery { part, offset: gx_offset(args)?, at: gx_at(args)? },
+    }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.VirtualDeskRequest(request))
+}
+
+priv fn gx_wire_placed(row: GxPlaced) -> freemix.protocol.VirtualDeskLayer fails { AgentError } {
+    let out = freemix.protocol.VirtualDeskLayer {
+        layer: gx_nested_id(row.layer, "layers")?, parallax: row.parallax,
+        role: match row.role {
+            "background" => .Background,
+            "talent" => .Talent,
+            "foreground" => .Foreground,
+            _ => fail agent_bad("layers"),
+        },
+        reflection: row.reflection, shadow: row.shadow,
+    }
+    if row.corners is .Some(c) {
+        out.corners = .Some(freemix.protocol.VirtualDeskCorners {
+            top_left: c.top_left, top_right: c.top_right, bottom_right: c.bottom_right, bottom_left: c.bottom_left,
+        })
+    }
+    out
+}
+
+priv fn gx_placed(row: freemix.protocol.VirtualDeskLayer) -> GxPlaced {
+    let out = GxPlaced {
+        layer: "${row.layer}", parallax: row.parallax,
+        role: match row.role { .Background => "background", .Talent => "talent", .Foreground => "foreground" },
+        reflection: row.reflection, shadow: row.shadow,
+    }
+    if row.corners is .Some(c) {
+        out.corners = .Some(GxCorners {
+            top_left: c.top_left, top_right: c.top_right, bottom_right: c.bottom_right, bottom_left: c.bottom_left,
+        })
+    }
+    out
+}
+
+priv fn gx_wire_preset(row: GxPreset) -> freemix.protocol.VirtualDeskPreset fails { AgentError } {
+    if row.easing != "curve" && !row.curve.is_empty() { fail agent_bad("presets") }
+    freemix.protocol.VirtualDeskPreset {
+        preset: gx_nested_id32(row.preset, "presets")?, name: row.name.clone(), pose: row.pose, move_frames: row.move_frames,
+        easing: match row.easing {
+            "linear" => .Linear,
+            "smooth" => .Smooth,
+            "curve" => .Curve { points: row.curve.clone() },
+            _ => fail agent_bad("presets"),
+        },
+    }
+}
+
+priv fn gx_preset(row: freemix.protocol.VirtualDeskPreset) -> GxPreset {
+    let out = GxPreset {
+        preset: "${row.preset}", name: row.name.clone(), pose: row.pose, move_frames: row.move_frames, easing: "linear",
+    }
+    match row.easing {
+        .Linear => {},
+        .Smooth => { out.easing = "smooth" },
+        .Curve { points } => {
+            out.easing = "curve"
+            out.curve = points.clone()
+        },
+    }
+    out
+}
+
+/// The caller has checked that `m` answers its request at its revision.
+priv fn gx_set_data(m: freemix.protocol.VirtualDeskMessage) -> std.json.Value fails { AgentError } {
+    match m.reply {
+        .UnknownScene { .. } => fail gx_missing("scene"),
+        .NoSet { .. } => fail agent_error("not_found", "This scene has no virtual set."),
+        .Sets { offset, total, sets } => {
+            let rows: Vec<GxSetRow> = []
+            for s in sets {
+                let row = GxSetRow {
+                    scene: "${s.scene}", name: s.name.clone(), enabled: s.enabled, camera: "${s.camera}",
+                    layers: s.layers, presets: s.presets,
+                }
+                if s.live is .Some(live) {
+                    row.motion = .Some(match live.motion { .Moving => "moving", .Resting => "resting", .Held => "held" })
+                    row.pose = .Some(live.pose)
+                }
+                rows.push(move row)
+            }
+            agent_value(GxSets { offset, total, next: gx_next(offset, sets.len(), total), sets: move rows })?
+        },
+        .Cameras { scene, offset, total, camera, cameras } => {
+            let rows: Vec<GxCameraRow> = []
+            for c in cameras { rows.push(GxCameraRow { preset: "${c.preset}", name: c.name.clone(), move_frames: c.move_frames }) }
+            agent_value(GxCameras {
+                scene: "${scene}", camera: "${camera}", offset, total, next: gx_next(offset, cameras.len(), total), cameras: move rows,
+            })?
+        },
+        .Layers { scene, offset, total, layers } => {
+            let rows: Vec<GxSetLayer> = []
+            for l in layers {
+                rows.push(GxSetLayer {
+                    layer: "${l.layer}", name: l.name.clone(), keyed: l.keyed,
+                    placed: if l.placed is .Some(p) { .Some(gx_placed(p)) } else { .None },
+                })
+            }
+            agent_value(GxSetLayers { scene: "${scene}", offset, total, next: gx_next(offset, layers.len(), total), layers: move rows })?
+        },
+        .Presets { scene, offset, total, presets } => {
+            let rows: Vec<GxPreset> = []
+            for p in presets { rows.push(gx_preset(p)) }
+            agent_value(GxPresets { scene: "${scene}", offset, total, next: gx_next(offset, presets.len(), total), presets: move rows })?
+        },
+    }
+}

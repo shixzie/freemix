@@ -1,0 +1,470 @@
+namespace freemix_cli_main
+
+// Everything here runs in memory. The tools are a script, and standard input
+// and output are the captured kind.
+
+priv service MtLog {
+    fn calls() -> Vec<str>
+}
+
+priv fn mt_json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+priv layer MtTools: AgentTools, MtLog {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn list() -> Vec<std.json.Value> {
+        [
+            mt_json("{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"type\":\"object\"}}"),
+            mt_json("{\"name\":\"count\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"type\":\"array\"}}"),
+            mt_json("{\"name\":\"refuse\",\"inputSchema\":{\"type\":\"object\"}}"),
+            mt_json("{\"name\":\"huge\",\"inputSchema\":{\"type\":\"object\"}}"),
+            mt_json("{\"name\":\"huge_refuse\",\"inputSchema\":{\"type\":\"object\"}}"),
+        ]
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        seen.with { mut all => all.push("${name} ${args.encode()}") }
+        if name == "refuse" {
+            fail AgentError {
+                code: "conflict", message: "Line one\nsays \"no\"", unknown: true, path: "cut",
+                completed: [mt_json("{\"receipt\":7}")],
+            }
+        }
+        if name == "huge" { return .Str { value: std.text.repeat("a", MCP_RESULT_BYTES) } }
+        if name == "huge_refuse" { fail agent_error("big", std.text.repeat("a", MCP_RESULT_BYTES)) }
+        if name == "count" { return mt_json("[1,2]") }
+        args.clone()
+    }
+    fn instructions() -> str { "Use \"run\".\nThen stop." }
+    fn calls() -> Vec<str> { seen.with { mut all => all.clone() } }
+}
+
+priv const MT_ABILITIES: str = "{\"tools\":{},\"resources\":{},\"prompts\":{}}"
+
+/// The captured input has something left. Unlike the end of a real stream, its
+/// end is only seen by reading.
+priv layer MtInput: McpInput needs { std.sys.Stdio.CaptureControl } {
+    fn waiting() -> bool { std.sys.Stdio.Capture.stdin_left() > 0 }
+}
+
+priv fn mt_serve() -> u8 needs { AgentTools, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    provide { MtInput, McpDesk } { agent_mcp() }
+}
+
+priv const MT_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+/// A request in the 2026-07-28 form. `more` is extra params, with its leading comma.
+priv fn mt_modern(id: str, method: str, more: str = "") -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":{${MT_META}${more}}}"
+}
+
+priv fn mt_plain(id: str, method: str, params: str = "{}") -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}"
+}
+
+priv fn mt_hello(version: str) -> str {
+    mt_plain("0", "initialize", "{\"protocolVersion\":\"${version}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}")
+}
+
+priv fn mt_version(version: str) -> str { mt_modern("1", "tools/list").replace("2026-07-28", version) }
+
+priv fn mt_nest(depth: u64) -> str {
+    mt_modern("1", "tools/call", ",\"name\":\"echo\",\"arguments\":{\"a\":${std.text.repeat("[", depth)}${std.text.repeat("]", depth)}}")
+}
+
+/// One line in a fresh session. "" means no answer.
+priv fn mt_once(line: str) -> str needs { AgentTools } {
+    let s = McpSession {}
+    mt_say(mut s, line)
+}
+
+priv fn mt_say(mut s: McpSession, line: str) -> str needs { AgentTools } { mcp_line(mut s, line) ?? "" }
+
+/// The answer is one JSON-RPC error with this code, and this id or none.
+priv fn mt_fails(reply: str, code: i64, id: str) -> bool {
+    let value = mt_json(reply)
+    let seen = match value.get_view("id") { .Some(found) => found.encode(), .None => "" }
+    let error = value.get("error") ?? .Null
+    let number: Option<i64> = match error.get_view("code") { .Some(found) => found.as_i64(), .None => .None }
+    seen == id && number == .Some(code) && mcp_text(error, "message").is_some() && value.get_view("result").is_none() && !reply.contains("\n")
+}
+
+priv fn mt_result(reply: str) -> std.json.Value { mt_json(reply).get("result") ?? .Null }
+
+priv fn mt_member(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) { .Some(found) => found.encode(), .None => "" }
+}
+
+/// The text of a tool result, and whether it is an error.
+priv fn mt_content(reply: str) -> (str, bool) {
+    let result = mt_result(reply)
+    let content = result.get("content") ?? .Null
+    let item = content.at(0) ?? .Null
+    (mcp_text(item, "text") ?? "", mt_member(result, "isError") == "true")
+}
+
+test "agent mcp: discover describes the server without a session" {
+    provide { MtTools } {
+        let reply = mt_once(mt_modern("\"d-1\"", "server/discover"))
+        assert mt_member(mt_json(reply), "id") == "\"d-1\""
+        let result = mt_result(reply)
+        assert mt_member(result, "supportedVersions") == "[\"2026-07-28\"]"
+        assert mt_member(result, "capabilities") == MT_ABILITIES
+        assert mt_member(result, "resultType") == "\"complete\""
+        assert mt_member(result, "ttlMs") == "0" && mt_member(result, "cacheScope") == "\"private\""
+        assert mcp_text(result, "instructions") == .Some("Use \"run\".\nThen stop.")
+        assert mt_member(result, "_meta").contains("\"io.modelcontextprotocol/serverInfo\":{\"name\":\"freemix\"")
+        assert !reply.contains("\n")
+    }
+}
+
+test "agent mcp: an unsupported version names the versions to use" {
+    provide { MtTools } {
+        let reply = mt_once(mt_version("1900-01-01"))
+        assert mt_fails(reply, -32022, "1")
+        assert reply.contains("\"data\":{\"supported\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\"],\"requested\":\"1900-01-01\"}")
+        // A handshake version is real, but not in this form.
+        assert mt_once(mt_version("2025-11-25")).contains("\"supported\":[\"2026-07-28\"],\"requested\":\"2025-11-25\"")
+        assert mt_fails(mt_once(mt_version("")), -32602, "1")
+        assert mt_fails(mt_once(mt_version(std.text.repeat("9", 65))), -32602, "1")
+    }
+}
+
+test "agent mcp: a request must carry all its required metadata" {
+    provide { MtTools } {
+        let version = "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\""
+        let able = "\"io.modelcontextprotocol/clientCapabilities\":{}"
+        for meta in [
+            "{${version}}", "{${able}}", "{${version},\"io.modelcontextprotocol/clientCapabilities\":[]}", "[]", "null",
+            "{\"io.modelcontextprotocol/protocolVersion\":20260728,${able}}",
+            "{${version},${able},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"x\"}}",
+            "{${version},${able},\"io.modelcontextprotocol/clientInfo\":\"x\"}",
+            "{${version},${able},\"io.modelcontextprotocol/logLevel\":3}",
+        ] {
+            assert mt_fails(mt_once(mt_plain("1", "tools/call", "{\"name\":\"echo\",\"_meta\":${meta}}")), -32602, "1")
+        }
+        assert mt_fails(mt_once(mt_plain("1", "server/discover")), -32602, "1")
+        assert mt_fails(mt_once("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"), -32602, "1")
+        assert MtLog.calls().is_empty()
+        let full = "{${version},${able},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"x\",\"version\":\"1\"},\"progressToken\":4}"
+        assert mt_result(mt_once(mt_plain("1", "tools/list", "{\"_meta\":${full}}"))).is_object()
+    }
+}
+
+test "agent mcp: metadata requests never depend on the handshake" {
+    provide { MtTools } {
+        let s = McpSession {}
+        assert mt_result(mt_say(mut s, mt_modern("1", "tools/list"))).is_object()
+        assert s.stage == .New
+        // Those methods left the protocol, and none of them opens a session.
+        for method in ["initialize", "ping", "resources/subscribe", "notifications/initialized", "TOOLS/LIST", ""] {
+            assert mt_fails(mt_say(mut s, mt_modern("2", method)), -32601, "2")
+        }
+        assert s.stage == .New
+        let _ = mt_say(mut s, mt_hello("2025-11-25"))
+        assert mt_result(mt_say(mut s, mt_modern("3", "tools/list"))).is_object() && s.stage == .Starting
+    }
+}
+
+test "agent mcp: the older handshake runs in order" {
+    provide { MtTools } {
+        for (asked, given) in [("2025-11-25", "2025-11-25"), ("2025-06-18", "2025-06-18"), ("2024-11-05", "2025-11-25"), ("2026-07-28", "2025-11-25")] {
+            let s = McpSession {}
+            assert mt_say(mut s, mt_plain("9", "ping")) == "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}"
+            assert mt_fails(mt_say(mut s, mt_plain("1", "tools/list")), -32602, "1")
+            // Too early: there is nothing to confirm yet.
+            assert mt_say(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == "" && s.stage == .New
+
+            let hello = mt_result(mt_say(mut s, mt_hello(asked)))
+            assert (mcp_text(hello, "protocolVersion") ?? "") == given
+            assert mt_member(hello, "capabilities") == MT_ABILITIES && mt_member(hello, "serverInfo").contains("freemix")
+            assert mcp_text(hello, "instructions").is_some() && mt_member(hello, "resultType") == ""
+            assert mt_fails(mt_say(mut s, mt_plain("1", "tools/call", "{\"name\":\"echo\"}")), -32600, "1")
+            assert mt_result(mt_say(mut s, mt_plain("2", "ping"))).is_object()
+
+            assert mt_say(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+            let list = mt_result(mt_say(mut s, mt_plain("3", "tools/list")))
+            assert mt_member(list, "tools").contains("\"echo\"") && mt_member(list, "ttlMs") == "" && mt_member(list, "_meta") == ""
+            assert mt_fails(mt_say(mut s, mt_hello(asked)), -32600, "0") && s.stage == .Ready
+            assert mt_fails(mt_say(mut s, mt_plain("4", "resources/subscribe")), -32601, "4")
+        }
+        assert MtLog.calls().is_empty()
+    }
+}
+
+test "agent mcp: a broken initialize does not open the session" {
+    provide { MtTools } {
+        let s = McpSession {}
+        for params in [
+            "{}", "{\"protocolVersion\":\"2025-11-25\"}",
+            "{\"protocolVersion\":3,\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}",
+            "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":[],\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}",
+            "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\"}}",
+        ] {
+            assert mt_fails(mt_say(mut s, mt_plain("5", "initialize", params)), -32602, "5") && s.stage == .New
+        }
+        assert mt_result(mt_say(mut s, mt_hello("2025-11-25"))).is_object()
+        // Only a well-formed confirmation counts.
+        for line in [
+            "{\"jsonrpc\":\"1.0\",\"method\":\"notifications/initialized\"}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":[]}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{\"a\":1,\"a\":2}}",
+        ] {
+            assert mt_say(mut s, line) == "" && s.stage == .Starting
+        }
+    }
+}
+
+test "agent mcp: the tool list matches each protocol's rules" {
+    provide { MtTools } {
+        let list = mt_result(mt_once(mt_modern("1", "tools/list")))
+        assert mt_member(list, "tools") == std.json.encode(AgentTools.list())
+        assert mt_member(list, "nextCursor") == ""
+        for cursor in ["\"x\"", "\"\"", "null", "1"] {
+            assert mt_fails(mt_once(mt_modern("1", "tools/list", ",\"cursor\":${cursor}")), -32602, "1")
+        }
+        let s = McpSession { stage: .Ready }
+        let older = mt_member(mt_result(mt_say(mut s, mt_plain("1", "tools/list"))), "tools")
+        assert older.contains("\"outputSchema\":{\"type\":\"object\"}") && !older.contains("\"array\"") && older.contains("\"count\"")
+    }
+}
+
+test "agent mcp: a call returns structured content and the same text" {
+    provide { MtTools } {
+        let args = "{\"code\":\"a\\n\\\"b\\\"\",\"n\":12345678901234567890,\"x\":1.50}"
+        let reply = mt_once(mt_modern("7", "tools/call", ",\"name\":\"echo\",\"arguments\":${args}"))
+        let (text, failed) = mt_content(reply)
+        assert text == args && !failed && mt_member(mt_result(reply), "structuredContent") == args
+        assert mt_member(mt_result(reply), "resultType") == "\"complete\"" && mt_member(mt_result(reply), "ttlMs") == ""
+        assert !reply.contains("\n")
+        let _ = mt_once(mt_modern("8", "tools/call", ",\"name\":\"echo\""))
+        assert MtLog.calls() == ["echo ${args}", "echo {}"]
+
+        // Older clients accept only an object there.
+        assert mt_member(mt_result(mt_once(mt_modern("9", "tools/call", ",\"name\":\"count\""))), "structuredContent") == "[1,2]"
+        let s = McpSession { stage: .Ready }
+        let older = mt_say(mut s, mt_plain("9", "tools/call", "{\"name\":\"count\"}"))
+        let (list, _) = mt_content(older)
+        assert list == "[1,2]" && mt_member(mt_result(older), "structuredContent") == ""
+        assert mt_member(mt_result(mt_say(mut s, mt_plain("9", "tools/call", "{\"name\":\"echo\"}"))), "structuredContent") == "{}"
+    }
+}
+
+test "agent mcp: a tool's own failure is a result, not a protocol error" {
+    provide { MtTools } {
+        let reply = mt_once(mt_modern("1", "tools/call", ",\"name\":\"refuse\",\"arguments\":{}"))
+        let (text, failed) = mt_content(reply)
+        assert failed && mt_json(reply).get_view("error").is_none() && !reply.contains("\n")
+        assert mt_member(mt_result(reply), "structuredContent") == text
+        let error = std.json.decode<AgentError>(text)?
+        assert error.code == "conflict" && error.unknown && !error.retryable && error.path == "cut"
+        assert error.message == "Line one\nsays \"no\"" && error.completed.len() == 1
+    }
+}
+
+test "agent mcp: broken calls never reach a tool" {
+    provide { MtTools } {
+        for more in [
+            "", ",\"name\":3", ",\"name\":\"\"", ",\"name\":\"ghost\"", ",\"name\":\"ECHO\"", ",\"name\":\"echo\",\"arguments\":[]",
+            ",\"name\":\"echo\",\"arguments\":null", ",\"name\":\"echo\",\"arguments\":\"{}\"", ",\"name\":\"refuse\",\"name\":\"echo\"",
+            ",\"name\":\"echo\",\"arguments\":{\"a\":1,\"a\":2}", ",\"name\":\"echo\",\"arguments\":{\"a\":1,\"\\u0061\":2}",
+            ",\"name\":\"echo\",\"arguments\":{\"list\":[{\"b\":{\"c\":1,\"c\":1}}]}",
+        ] {
+            assert mt_fails(mt_once(mt_modern("1", "tools/call", more)), -32602, "1")
+        }
+        // The error does not quote what was sent.
+        assert !mt_once(mt_modern("1", "tools/call", ",\"name\":\"secret-name\"")).contains("secret-name")
+        assert MtLog.calls().is_empty()
+    }
+}
+
+test "agent mcp: oversized results do not invite a repeat" {
+    provide { MtTools } {
+        for (name, code) in [("huge", "result_too_large"), ("huge_refuse", "error_too_large")] {
+            let reply = mt_once(mt_modern("1", "tools/call", ",\"name\":\"${name}\""))
+            let (text, failed) = mt_content(reply)
+            let error = std.json.decode<AgentError>(text)?
+            assert failed && error.code == code && error.unknown && !error.retryable && reply.len() < 2000
+        }
+    }
+}
+
+test "agent mcp: ids are echoed exactly or refused" {
+    provide { MtTools } {
+        let longest = "\"${std.text.repeat("a", MCP_ID_BYTES)}\""
+        for id in ["0", "-7", "9007199254740993", "9223372036854775807", "\"\"", "\"1\"", "\"a\\\"b\\n\"", longest] {
+            assert mt_member(mt_json(mt_once(mt_plain(id, "ping"))), "id") == id
+        }
+        let long = "\"${std.text.repeat("a", MCP_ID_BYTES + 1)}\""
+        for id in ["null", "1.5", "1.0", "1e3", "-0", "9223372036854775808", "true", "[]", "{}", long] {
+            assert mt_fails(mt_once(mt_plain(id, "ping")), -32600, "")
+        }
+        // Two ids: neither can be trusted.
+        assert mt_fails(mt_once("{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"ping\"}"), -32600, "")
+        assert mt_fails(mt_once("{\"jsonrpc\":\"2.0\",\"id\":1,\"\\u0069d\":1,\"method\":\"ping\"}"), -32600, "")
+    }
+}
+
+test "agent mcp: broken messages get the right error" {
+    provide { MtTools } {
+        for line in ["{", "nope", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} x", "{'id':1}", "{\"id\":01}", "{\"a\":\"\\ud80\"}", "{\"a\":\"\t\"}"] {
+            assert mt_fails(mt_once(line), -32700, "")
+        }
+        for line in ["[]", "1", "null", "\"ping\"", "[${mt_plain("1", "ping")}]", "{}", "{\"jsonrpc\":\"2.0\",\"method\":1}"] {
+            assert mt_fails(mt_once(line), -32600, "")
+        }
+        for line in [
+            "{\"id\":4,\"method\":\"ping\"}", "{\"jsonrpc\":\"1.0\",\"id\":4,\"method\":\"ping\"}", "{\"jsonrpc\":2.0,\"id\":4,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4}", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":null}", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"result\":{}}",
+        ] {
+            assert mt_fails(mt_once(line), -32600, "4")
+        }
+        for params in ["[]", "null", "\"x\"", "{\"a\":{\"b\":1,\"b\":2}}"] {
+            assert mt_fails(mt_once(mt_plain("4", "ping", params)), -32602, "4")
+        }
+        assert MtLog.calls().is_empty()
+    }
+}
+
+test "agent mcp: notifications and stray answers stay silent" {
+    provide { MtTools } {
+        for line in [
+            "", "   ", "\r", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",${MT_META}}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"unknown\",\"params\":7}", "{\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1,\"message\":\"x\"}}",
+        ] {
+            assert mt_once(line) == ""
+        }
+        assert MtLog.calls().is_empty()
+    }
+}
+
+test "agent mcp: a subscription is acknowledged with nothing to send" {
+    provide { MtTools } {
+        let reply = mt_json(mt_once(mt_modern("\"s\"", "subscriptions/listen", ",\"notifications\":{\"toolsListChanged\":true}")))
+        assert mcp_text(reply, "method") == .Some("notifications/subscriptions/acknowledged") && reply.get_view("id").is_none()
+        assert mt_member(reply, "params") == "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"s\"},\"notifications\":{}}"
+        assert mt_fails(mt_once(mt_modern("1", "subscriptions/listen")), -32602, "1")
+    }
+}
+
+test "agent mcp: depth and length are bounded" {
+    provide { MtTools } {
+        assert mt_result(mt_once(mt_nest(MCP_DEPTH - 3))).is_object()
+        assert mt_fails(mt_once(mt_nest(MCP_DEPTH - 2)), -32700, "")
+        assert mt_fails(mt_once(std.text.repeat("[", 100000)), -32700, "")
+        let ping = mt_plain("1", "ping")
+        let pad = std.text.repeat(" ", MCP_LINE_BYTES - ping.len())
+        assert mt_result(mt_once("${ping}${pad}")).is_object()
+        assert mt_fails(mt_once("${ping}${pad} "), -32600, "")
+    }
+}
+
+test "agent mcp: many distinct members are checked quickly" {
+    provide { MtTools } {
+        let members = std.bytes.Bytes.new()
+        for i in 0..40000u64 { members.push_str("\"k${i}\":0,") }
+        let args = members.to_str()?
+        assert mt_result(mt_once(mt_modern("1", "tools/call", ",\"name\":\"echo\",\"arguments\":{${args}\"end\":0}"))).is_object()
+        assert mt_fails(mt_once(mt_modern("1", "tools/call", ",\"name\":\"echo\",\"arguments\":{${args}\"k7\":0}")), -32602, "1")
+    }
+}
+
+test "agent mcp: random damage never breaks the framing" {
+    provide { MtTools } {
+        let whole = std.bytes.of_str(mt_modern("1", "tools/call", ",\"name\":\"echo\",\"arguments\":{\"a\":[1,\"b\"]}"))
+        // A fixed sequence: the scripted tools cannot run on the engine that random tapes need.
+        let state: u64 = 494
+        for _ in 0..500 {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(whole.view_of())
+            for _ in 0..3 {
+                state = (state * 1103515245 + 12345) % 2147483648
+                bytes.set((state / 65536) % bytes.len(), (32 + (state / 256) % 95).to_u8())
+            }
+            let reply = mt_once(bytes.to_str()?)
+            assert !reply.contains("\n")
+            if reply != "" { assert mcp_text(mt_json(reply), "jsonrpc") == .Some("2.0") }
+        }
+    }
+}
+
+/// Hands out one byte per read, so every line and character is split.
+priv layer MtDrip: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in_max(mut into, 1u64)? }
+    ..
+}
+
+/// Standard input fails once the captured input has run out.
+priv layer MtTorn: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Stdio.read_in(mut into)?
+        if count == 0 { fail std.sys.io_of(std.os.EIO, "<stdin>") }
+        count
+    }
+    ..
+}
+
+priv layer MtClosed(kind: i32): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(kind, "<stdout>") }
+    ..
+}
+
+priv fn mt_lines() -> Vec<str> needs { std.sys.Stdio.CaptureControl } {
+    let text = std.sys.Stdio.Capture.stdout_text() ?? "bad"
+    let lines = text.split("\n")
+    // Every answer ends its line.
+    if lines.len() > 0 && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+test "agent mcp: the loop answers in order and ends cleanly" {
+    provide { MtTools, std.sys.Stdio.Capture } {
+        assert mt_serve() == 0u8 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        std.sys.Stdio.Capture.feed_text("${mt_hello("2025-06-18")}\r\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\n")
+        std.sys.Stdio.Capture.feed_text("{broken\n${mt_plain("2", "tools/call", "{\"name\":\"echo\",\"arguments\":{\"t\":\"é😀\"}}")}\n")
+        // The last line has no newline.
+        std.sys.Stdio.Capture.feed_text(mt_plain("3", "ping"))
+        provide { MtDrip } { assert mt_serve() == 0u8 }
+        let lines = mt_lines()
+        assert lines.len() == 4 && mcp_text(mt_result(lines[0]), "protocolVersion") == .Some("2025-06-18")
+        assert mt_fails(lines[1], -32700, "") && mt_member(mt_result(lines[2]), "structuredContent") == "{\"t\":\"é😀\"}"
+        assert mt_member(mt_json(lines[3]), "id") == "3"
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "agent mcp: an overlong or unreadable line does not cost the next one" {
+    provide { MtTools, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("${mt_plain("1", "ping")}${std.text.repeat(" ", MCP_LINE_BYTES * 2)}\n${mt_plain("2", "ping")}\n")
+        std.sys.Stdio.Capture.feed([255u8, 254u8, 10u8])
+        std.sys.Stdio.Capture.feed_text("${mt_plain("3", "ping")}\n{\"cut\":")
+        assert mt_serve() == 0u8
+        let lines = mt_lines()
+        assert lines.len() == 5 && mt_fails(lines[0], -32600, "") && mt_fails(lines[2], -32700, "") && mt_fails(lines[4], -32700, "")
+        assert mt_member(mt_json(lines[1]), "id") == "2" && mt_member(mt_json(lines[3]), "id") == "3"
+    }
+    provide { MtTools, std.sys.Stdio.Capture } {
+        // The input ends inside the long line: one answer, then a clean end.
+        std.sys.Stdio.Capture.feed_text(std.text.repeat("x", MCP_LINE_BYTES + 1))
+        assert mt_serve() == 0u8 && mt_lines().len() == 1
+    }
+}
+
+test "agent mcp: lost streams end the loop without another call" {
+    provide { MtTools, std.sys.Stdio.Capture } {
+        let call = mt_modern("1", "tools/call", ",\"name\":\"echo\"")
+        std.sys.Stdio.Capture.feed_text("${call}\n${call}\n")
+        provide { MtClosed(std.os.EPIPE) } { assert mt_serve() == 0u8 }
+        assert MtLog.calls().len() == 1 && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        std.sys.Stdio.Capture.feed_text("${call}\n")
+        provide { MtClosed(std.os.ENOSPC) } { assert mt_serve() == 1u8 }
+        assert MtLog.calls().len() == 2 && std.sys.Stdio.Capture.stderr_text()?.contains("standard output")
+        std.sys.Stdio.Capture.clear_stderr()
+        // Half a request before a read error is not run.
+        std.sys.Stdio.Capture.feed_text(call)
+        provide { MtTorn } { assert mt_serve() == 1u8 }
+        assert MtLog.calls().len() == 2 && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("standard input")
+    }
+}

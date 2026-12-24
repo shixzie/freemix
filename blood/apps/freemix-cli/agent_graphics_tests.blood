@@ -1,0 +1,345 @@
+namespace freemix_cli_main
+
+// Everything here runs in memory: arguments in, messages out, answers in.
+
+priv fn gxt_json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+/// Test arguments are written with ' for ".
+priv fn gxt_args(text: str) -> std.json.Value { gxt_json(text.replace("'", "\"")) }
+
+priv fn gxt_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+/// The code a plan fails with, or "" if it does not fail.
+priv fn gxt_refusal(path: str, args: str) -> str {
+    match (try agent_graphics_plan(path, gxt_args(args), "r1")) {
+        .Ok(_) => "",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv fn gxt_change(path: str, args: str) -> Option<freemix.protocol.CommandPayload> {
+    match (try agent_graphics_plan(path, gxt_args(args), "r1")) {
+        .Ok(.Change(payload)) => .Some(payload.clone()),
+        _ => .None,
+    }
+}
+
+/// "none", the failure's code, or the data as JSON.
+priv fn gxt_reply(path: str, args: str, msg: freemix.protocol.ServerMessage) -> str {
+    match (try agent_graphics_reply(path, gxt_args(args), "r1", gxt_server(), msg)) {
+        .Ok(.None) => "none",
+        .Ok(.Some(reply)) => if reply.revision == 7 { reply.data.encode() } else { "revision" },
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv const GXT_GEOMETRY: str = "'geometry':{'x':-5,'y':6,'width':640,'height':360,'quarterTurns':1,'tiltMillidegrees':0,'anchorX':5000,'anchorY':5000}"
+
+/// One valid call of every method.
+priv fn gxt_calls() -> Vec<(str, str)> {
+    [
+        ("titles.list", "{}"),
+        ("titles.get", "{'title':'3','offset':2,'at':'7'}"),
+        ("titles.takeable", "{}"),
+        ("titles.setFields", "{'title':'3','titleRevision':'0','fields':[{'field':'1','text':'Ada'}]}"),
+        ("titles.take", "{'title':'3','titleRevision':'4','channel':2}"),
+        ("titles.takeOff", "{'title':'3'}"),
+        ("scenes.list", "{}"),
+        ("scenes.layers", "{'scene':'9'}"),
+        ("scenes.setFlatten", "{'scene':'9','mode':'precompose'}"),
+        ("scenes.setGeometry", "{'scene':'9','layer':'1',${GXT_GEOMETRY}}"),
+        ("scenes.setAppearance", "{'scene':'9','layer':'1','enabled':true,'opacity':128}"),
+        ("scenes.setCrop", "{'scene':'9','layer':'1','crop':{'x':0,'y':0,'width':10,'height':10}}"),
+        ("scenes.setMask", "{'scene':'9','layer':'1','mask':{'x':0,'y':0,'width':10,'height':10,'invert':false}}"),
+        ("scenes.setKey", "{'scene':'9','layer':'1','layerKey':{'kind':'luma','low':1,'high':9,'softness':0,'invert':false}}"),
+        ("scenes.setMatte", "{'scene':'9','layer':'1','matte':{'points':[{'x':0,'y':0},{'x':1000,'y':0},{'x':0,'y':1000}],'invert':false,'feather':2}}"),
+        ("scenes.setEffects", "{'scene':'9','layer':'1','effects':[{'name':'blur','parameters':[4]}]}"),
+        ("scenes.clearLayer", "{'scene':'9','layer':'1','property':'key'}"),
+        ("scenes.setOrder", "{'scene':'9','layer':'1','zOrder':-3}"),
+        ("scenes.moveLayer", "{'scene':'9','layer':'1','index':0}"),
+        ("scenes.addLayer", "{'scene':'9','layer':'8','index':0,'name':'Bug','input':'3','enabled':false,'zOrder':1,${GXT_GEOMETRY}}"),
+        ("scenes.removeLayer", "{'scene':'9','layer':'1'}"),
+        ("scenes.addInput", "{'scene':'9','input':'12','name':'Main scene'}"),
+        ("animation.tracks", "{'owner':'scene','id':'9'}"),
+        ("animation.targets", "{'owner':'title','id':'3','at':'7'}"),
+        ("animation.setTracks", "{'owner':'scene','id':'9','tracks':[{'target':'1','property':'x','keys':[[0,-5,0],[30,100,0]]}]}"),
+        ("animation.removeTracks", "{'owner':'scene','id':'9','tracks':[{'target':'1','property':'x'}]}"),
+        ("animation.setTitleTimes", "{'title':'3','inMs':300,'outMs':200,'staggerMs':0}"),
+        ("sets.list", "{}"),
+        ("sets.layers", "{'scene':'9'}"),
+        ("sets.presets", "{'scene':'9'}"),
+        ("sets.live", "{}"),
+        ("sets.cameras", "{'scene':'9'}"),
+        ("sets.create", "{'scene':'9'}"),
+        ("sets.setEnabled", "{'scene':'9','enabled':false}"),
+        ("sets.placeLayers", "{'scene':'9','layers':[{'layer':'1','role':'talent','parallax':500,'shadow':{'x':5,'y':-5,'blur':8,'opacity':400}}]}"),
+        ("sets.unplaceLayers", "{'scene':'9','layers':['1','2']}"),
+        ("sets.savePresets", "{'scene':'9','presets':[{'preset':'2','name':'Close','pose':{'x':500,'y':400,'zoom':2000},'moveFrames':60,'easing':'smooth'}]}"),
+        ("sets.removePresets", "{'scene':'9','presets':['2']}"),
+        ("sets.remove", "{'scene':'9'}"),
+        ("sets.recall", "{'scene':'9','preset':'2'}"),
+        ("sets.hold", "{'scene':'9'}"),
+    ]
+}
+
+test "agent graphics: every method is described once and plans what it describes" {
+    let specs: Vec<AgentSpec> = []
+    agent_graphics_specs(mut specs)
+    let calls = gxt_calls()
+    assert specs.len() == calls.len()
+    let seen: Vec<str> = []
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let (path, text) = calls[i].clone()
+        assert s.path == path
+        assert !seen.contains(path)
+        seen.push(path.clone())
+        let words = path.split(".")
+        assert words.len() == 2
+        for c in words[1].chars() { assert (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+        let args = gxt_args(text)
+        assert args.is_object()
+        for p in s.params {
+            assert p.name != "show" && p.name != "revision" && p.name != "key" && p.name != "retryKey" && p.name != "project" && p.name != "log"
+            assert p.optional || agent_has(args, p.name)
+        }
+        if args is .Object { keys, values: _ } {
+            for k in 0..keys.len() {
+                let name = keys.get(k).clone()
+                assert s.params.any { p => p.name == name }
+            }
+        }
+        let plan = agent_graphics_plan(path, args, "r1")?
+        match plan {
+            .Ask(_) => { assert !s.write && s.grant == GX_READ },
+            .Change(payload) => {
+                assert s.write
+                let live = payload is .Title { operation: .Take { .. } } | .Title { operation: .OffAir { .. } } ||
+                    (payload is .VirtualSet { operation } && operation.operation.is_live())
+                assert s.grant == (if live { GX_SWITCH } else { GX_EDIT })
+                assert s.role == (if live { freemix.protocol.Role.Operator } else { freemix.protocol.Role.Graphics })
+            },
+            _ => { assert false },
+        }
+    }
+    assert gxt_refusal("titles.nothing", "{}") == "unknown_method"
+    assert gxt_refusal("scenes.nothing", "{'scene':'9','layer':'1'}") == "unknown_method"
+    assert gxt_refusal("audio.list", "{}") == "unknown_method"
+}
+
+test "agent graphics: title edits keep their guard and put fields in order" {
+    let args = "{'title':'3','titleRevision':'18446744073709551615','onAir':true,'fields':[{'field':'20','number':'-9007199254740993'},{'field':'4','color':{'red':1,'green':2,'blue':3,'alpha':255}},{'field':'5','text':''}]}"
+    let .Some(.Title { operation: .Fields { input, base_revision, require, fields } }) = gxt_change("titles.setFields", args) else {
+        assert false
+        return
+    }
+    assert input.value == 3 && base_revision == 18_446_744_073_709_551_615 && require == .OnAir
+    assert fields.len() == 3 && fields[0].field.value == 4 && fields[1].field.value == 5 && fields[2].field.value == 20
+    assert fields[0].value == (.Color { red: 1, green: 2, blue: 3, alpha: 255 })
+    assert fields[2].value == (.Number { value: -9_007_199_254_740_993 })
+    let .Some(.Title { operation: .Fields { require: rest, .. } }) =
+        gxt_change("titles.setFields", "{'title':'3','titleRevision':'1','fields':[{'field':'1','text':'a'}]}") else {
+        assert false
+        return
+    }
+    assert rest == .OffAir
+    for fields in [
+        "[]", "{}", "[{'field':'1'}]", "[{'field':'0','text':'a'}]", "[{'field':1,'text':'a'}]", "[{'field':'01','text':'a'}]",
+        "[{'field':'1','text':'a','number':'1'}]", "[{'field':'1','number':'1.5'}]", "[{'field':'1','number':'-0'}]",
+        "[{'field':'1','text':'a'},{'field':'1','text':'b'}]", "[{'field':'1','image':'asset://a.png'}]",
+        "[{'field':'1','color':{'red':256,'green':0,'blue':0,'alpha':0}}]",
+    ] {
+        assert gxt_refusal("titles.setFields", "{'title':'3','titleRevision':'1','fields':${fields}}") == "invalid_argument"
+    }
+    assert gxt_refusal("titles.setFields", "{'title':'3','fields':[{'field':'1','text':'a'}]}") == "invalid_argument"
+    assert gxt_refusal("titles.take", "{'title':'3','titleRevision':'1','channel':9}") == "invalid_argument"
+    assert gxt_refusal("titles.get", "{'title':'3','offset':4}") == "invalid_argument"
+}
+
+test "agent graphics: layer edits refuse values that do not fit" {
+    let .Some(.Scene { edit }) = gxt_change("scenes.addLayer",
+        "{'scene':'9','layer':'8','index':2,'name':'Inset','sourceScene':'5','enabled':true,'zOrder':1,${GXT_GEOMETRY}}") else {
+        assert false
+        return
+    }
+    let .Layer { layer: id, change: .Add { index, layer: added }, continues, gesture } = edit.operation else {
+        assert false
+        return
+    }
+    assert edit.scene.value == 9 && id.value == 8 && added.id == id && index == 2 && !continues && gesture == 0
+    assert added.source == (.Scene { scene: freemix.protocol.WireSceneId { value: 5 } })
+    assert added.geometry.x == -5 && added.geometry.anchor_y == 5_000 && added.opacity == 255
+    let both = "{'scene':'9','layer':'8','index':2,'name':'I','input':'1','sourceScene':'5','enabled':true,'zOrder':1,${GXT_GEOMETRY}}"
+    assert gxt_refusal("scenes.addLayer", both) == "invalid_argument"
+    assert gxt_refusal("scenes.removeLayer", "{'scene':'9','layer':'4294967296'}") == "invalid_argument"
+    assert gxt_refusal("scenes.setGeometry", "{'scene':'9','layer':'1','geometry':{'x':1,'y':1,'width':5,'height':5}}") == "invalid_argument"
+    assert gxt_refusal("scenes.setAppearance", "{'scene':'9','layer':'1','enabled':true,'opacity':256}") == "invalid_argument"
+    for key in [
+        "{'kind':'luma','low':9,'high':1,'softness':0,'invert':false}",
+        "{'kind':'luma','low':1,'high':9,'softness':0}",
+        "{'kind':'luma','low':1,'high':9,'softness':0,'invert':false,'red':1}",
+        "{'kind':'fill','low':1,'high':9,'softness':0,'invert':false,'channel':'luma'}",
+        "{'kind':'magic'}",
+        "{'kind':'luma','low':1,'high':9,'softness':0,'invert':false,'extra':1}",
+    ] {
+        assert gxt_refusal("scenes.setKey", "{'scene':'9','layer':'1','layerKey':${key}}") == "invalid_argument"
+    }
+    assert gxt_refusal("scenes.setEffects", "{'scene':'9','layer':'1','effects':[{'name':'blur','parameters':[17]}]}") == "invalid_argument"
+    assert gxt_change("scenes.setEffects", "{'scene':'9','layer':'1','effects':[]}").is_some()
+}
+
+test "scene input: an agent adds one as a new input and cannot name a bad scene, input or name" {
+    let .Some(.Inputs { operation }) = gxt_change("scenes.addInput", "{'scene':'9007199254740993','input':'12','name':'Main scene'}") else {
+        assert false
+        return
+    }
+    assert operation == .Create { input: freemix.protocol.WireInputId { value: 12 }, name: "Main scene",
+        source: .Scene { scene: freemix.protocol.WireSceneId { value: 9_007_199_254_740_993 } } }
+    for args in ["{'input':'12','name':'A'}", "{'scene':'9','name':'A'}", "{'scene':'9','input':'12'}",
+        "{'scene':'0','input':'12','name':'A'}", "{'scene':'9','input':'0','name':'A'}", "{'scene':9,'input':'12','name':'A'}",
+        "{'scene':'9','input':'12','name':' '}", "{'scene':'9','input':'12','name':'${"x".repeat(129)}'}"] {
+        assert gxt_refusal("scenes.addInput", args) == "invalid_argument"
+    }
+}
+
+test "agent graphics: keyframes and sets are checked before they are sent" {
+    let .Some(.Animation { change }) = gxt_change("animation.setTracks",
+        "{'owner':'title','id':'3','tracks':[{'target':'2','property':'OffsetX','keys':[[0,-50,0],[250,0,19]]}]}") else {
+        assert false
+        return
+    }
+    assert change.owner == (.Title { input: 3 }) && change.times.is_none() && change.tracks[0].keys == "0,-50,0;250,0,19"
+    for keys in ["[]", "[[0,1]]", "[[5,1,0],[5,2,0]]", "[[0,1,20]]", "[[-1,1,0]]", "[[0,2147483648,0]]", "[[0,1.5,0]]"] {
+        let args = "{'owner':'title','id':'3','tracks':[{'target':'2','property':'OffsetX','keys':${keys}}]}"
+        assert gxt_refusal("animation.setTracks", args) == "invalid_argument"
+    }
+    assert gxt_refusal("animation.targets", "{'owner':'scene','id':'9'}") == "invalid_argument"
+    let .Some(.VirtualSet { operation }) = gxt_change("sets.recall", "{'scene':'9','preset':'2','cut':true}") else {
+        assert false
+        return
+    }
+    assert operation.scene == 9 && operation.operation == (.Recall { preset: 2, cut: true })
+    let curve = "{'preset':'2','name':'Close','pose':{'x':500,'y':400,'zoom':2000},'moveFrames':60,'easing':'smooth','curve':[{'time':0,'value':0}]}"
+    assert gxt_refusal("sets.savePresets", "{'scene':'9','presets':[${curve}]}") == "invalid_argument"
+    assert gxt_refusal("sets.unplaceLayers", "{'scene':'9','layers':['1','1']}") == "invalid_argument"
+    assert gxt_refusal("sets.placeLayers", "{'scene':'9','layers':[{'layer':'1','role':'background','parallax':0,'shadow':{'x':0,'y':0,'blur':1,'opacity':1}}]}") == "invalid_argument"
+}
+
+priv fn gxt_title(id: str, server: freemix.protocol.ServerIdentity, input: u64) -> freemix.protocol.ServerMessage {
+    let fields: Vec<freemix.protocol.TitleFieldState> = [
+        freemix.protocol.TitleFieldState { field: freemix.protocol.WireTitleFieldId { value: 9_007_199_254_740_993 }, name: "Score",
+            exposed: true, revision: 4, value: .Number { value: 12 } },
+        freemix.protocol.TitleFieldState { field: freemix.protocol.WireTitleFieldId { value: 9_007_199_254_740_994 }, name: "Logo",
+            exposed: false, revision: 0, value: .Image { asset: .Some("asset://private/logo.png") } },
+    ]
+    .TitleDesk(freemix.protocol.TitleDeskMessage {
+        request_id: id.clone(), server: server.clone(), revision: 7,
+        reply: .Title { state: freemix.protocol.TitleState {
+            input: freemix.protocol.WireInputId { value: input }, name: "Lower third", field_revision: 4, offset: 0, total: 3, fields,
+        } },
+    })
+}
+
+test "agent graphics: only the answer to this request is read" {
+    let other = gxt_server()
+    other.state_epoch = 2
+    let text = gxt_reply("titles.get", "{'title':'3'}", gxt_title("r1", gxt_server(), 3))
+    let data = gxt_json(text)
+    assert agent_text(data, "title")? == "3" && agent_text(data, "titleRevision")? == "4" && agent_int(data, "next")? == 2
+    assert text.contains("\"9007199254740993\"") && text.contains("\"number\":\"12\"") && text.contains("\"kind\":\"image\"")
+    assert !text.contains("asset://") && !text.contains("logo.png")
+    assert gxt_reply("titles.get", "{'title':'3'}", gxt_title("r2", other, 5)) == "none"
+    assert gxt_reply("titles.get", "{'title':'3'}", gxt_title("r1", other, 3)) == "bad_answer"
+    assert gxt_reply("titles.get", "{'title':'3'}", gxt_title("r1", gxt_server(), 5)) == "bad_answer"
+    assert gxt_reply("titles.list", "{}", gxt_title("r1", gxt_server(), 3)) == "bad_answer"
+    assert gxt_reply("sets.list", "{}", gxt_title("r1", gxt_server(), 3)) == "bad_answer"
+    assert gxt_reply("titles.get", "{'title':'3','at':'6'}", gxt_title("r1", gxt_server(), 3)) == "stale_page"
+    let refused = freemix.protocol.ErrorMessage {
+        request_id: .Some("r1"), current_revision: .None,
+        error: freemix.protocol.StructuredError.new("permission_denied", "secret /Users/x", false),
+    }
+    match (try agent_graphics_reply("titles.list", gxt_args("{}"), "r1", gxt_server(), .Error(refused.clone()))) {
+        .Err(e) => { assert e.code == "permission_denied" && !e.message.contains("secret") },
+        .Ok(_) => { assert false },
+    }
+    refused.request_id = .Some("r2")
+    assert gxt_reply("titles.list", "{}", .Error(refused.clone())) == "none"
+    refused.request_id = .None
+    assert gxt_reply("titles.list", "{}", .Error(refused)) == "none"
+}
+
+priv fn gxt_layer(id: u32) -> freemix.protocol.WireSceneLayer {
+    freemix.protocol.WireSceneLayer {
+        id: freemix.protocol.WireSceneLayerId { value: id }, name: "Layer ${id}",
+        source: .Input { input: freemix.protocol.WireInputId { value: 3 } }, enabled: true, opacity: 200, z_order: 0,
+        geometry: freemix.protocol.WireLayerGeometry { x: 0, y: 0, width: 640, height: 360, quarter_turns: 0,
+            tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 },
+        crop: .None, mask: .None, effects: [],
+        key: .Some(.Fill { input: freemix.protocol.WireInputId { value: 4 }, channel: .Alpha, low: 1, high: 200, softness: 3,
+            invert: true, refinement: freemix.protocol.WireKeyRefinement { clip_black: 1, clip_white: 250, choke: -2,
+                edge_softness: 1, despill: .Green { strength: 9 }, light_wrap: 0, light_wrap_width: 0 } }),
+    }
+}
+
+test "agent graphics: a large scene is read in pages and its key can be sent back" {
+    let layers: Vec<freemix.protocol.WireSceneLayer> = []
+    for i in 0..40 { layers.push(gxt_layer((i + 1).to_u32())) }
+    let layout = freemix.protocol.SceneLayout.pack(freemix.protocol.WireSceneId { value: 9 }, 1_920, 1_080, .Auto, layers)?
+    let msg: freemix.protocol.ServerMessage = .SceneLayout(freemix.protocol.SceneLayoutMessage {
+        request_id: "r1", server: gxt_server(), revision: 7, reply: .Layout { layout },
+    })
+    let first = gxt_json(gxt_reply("scenes.layers", "{'scene':'9'}", msg))
+    let rows = first.get("layers")?
+    assert rows.len() == 32 && agent_int(first, "next")? == 32 && agent_int(first, "total")? == 40
+    let last = gxt_json(gxt_reply("scenes.layers", "{'scene':'9','offset':32,'at':'7'}", msg))
+    let end = last.get("layers")?
+    assert end.len() == 8 && last.get("next")?.is_null() && agent_text(end.at(7)?, "layer")? == "40"
+    assert gxt_reply("scenes.layers", "{'scene':'9','offset':32,'at':'6'}", msg) == "stale_page"
+    assert gxt_reply("scenes.layers", "{'scene':'8'}", msg) == "bad_answer"
+    // What was read is what the method that sets it takes, nulls included.
+    let key = rows.at(0)?.get("key")?.encode()
+    let .Some(.Scene { edit }) = gxt_change("scenes.setKey", "{'scene':'9','layer':'1','layerKey':${key}}") else {
+        assert false
+        return
+    }
+    assert edit.operation is .Layer { change: .Key { key: sent }, .. } && sent == gxt_layer(1).key
+}
+
+test "agent graphics: animation and set answers carry decimal ids" {
+    let owner: freemix.protocol.AnimationOwner = .Scene { scene: 9 }
+    let tracks: freemix.protocol.ServerMessage = .Animation(freemix.protocol.AnimationMessage {
+        request_id: "r1", server: gxt_server(), owner, revision: 7,
+        reply: .Tracks { width: 1_920, height: 1_080, times: freemix.protocol.AnimationTimes { in_ms: 0, out_ms: 0, stagger_ms: 0 },
+            offset: 0, total: 1, tracks: [freemix.protocol.AnimationTrack { target: 1, property: "x", keys: "0,-5,0;30,100,0" }] },
+    })
+    let read = gxt_reply("animation.tracks", "{'owner':'scene','id':'9'}", tracks)
+    assert read.contains("\"target\":\"1\"") && read.contains("[[0,-5,0],[30,100,0]]")
+    // The daemon answers a stale request for targets with tracks.
+    assert gxt_reply("animation.targets", "{'owner':'scene','id':'9','at':'6'}", tracks) == "stale_page"
+    assert gxt_reply("animation.targets", "{'owner':'scene','id':'9','at':'7'}", tracks) == "bad_answer"
+    assert gxt_reply("animation.tracks", "{'owner':'title','id':'9'}", tracks) == "bad_answer"
+    let pose = freemix.protocol.VirtualDeskPose { x: 500, y: 500, zoom: 1_000 }
+    let presets = freemix.protocol.VirtualDeskMessage {
+        request_id: "r1", server: gxt_server(), revision: 7,
+        reply: .Presets { scene: 9, offset: 0, total: 2, presets: [freemix.protocol.VirtualDeskPreset {
+            preset: 1, name: "Wide", pose, move_frames: 30, easing: .Curve { points: [
+                freemix.protocol.VirtualDeskEase { time: 0, value: 0 }, freemix.protocol.VirtualDeskEase { time: 1_000, value: 1_000 },
+            ] },
+        }] },
+    }
+    let page = gxt_json(gxt_reply("sets.presets", "{'scene':'9'}", .VirtualDesk(presets.clone())))
+    assert agent_int(page, "next")? == 1
+    let row = page.get("presets")?.at(0)?.encode()
+    let .Some(.VirtualSet { operation }) = gxt_change("sets.savePresets", "{'scene':'9','presets':[${row}]}") else {
+        assert false
+        return
+    }
+    assert presets.reply is .Presets { presets: sent, .. } &&
+        operation.operation == (.Edit { change: freemix.protocol.VirtualDeskChangeSet { presets: sent.clone() } })
+    assert gxt_reply("sets.presets", "{'scene':'9','offset':1,'at':'6'}", .VirtualDesk(presets.clone())) == "stale_page"
+    assert gxt_reply("sets.presets", "{'scene':'9','offset':1,'at':'7'}", .VirtualDesk(presets.clone())) == "bad_answer"
+    presets.reply = .NoSet { scene: 9 }
+    assert gxt_reply("sets.cameras", "{'scene':'9'}", .VirtualDesk(presets)) == "not_found"
+}

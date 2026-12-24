@@ -1,0 +1,18 @@
+namespace freemix_cli_main
+
+test "input freeze: the roster shows a held input in text and JSON" {
+    let engine = freemix.protocol.EngineIdentity { engine_id: "eng", state_epoch: 1, log_id: "log" }
+    let snapshot = freemix.control.snapshot_from_show(freemix.engine.ShowState.demo(), 0, engine)
+    assert !input_list(snapshot, false).contains("frozen=")
+    snapshot.frozen_inputs = [freemix.protocol.WireInputId { value: 3 }]
+    let marked = 0u64
+    for line in input_list(snapshot, false).split("\n") {
+        if line.contains(" frozen=true") {
+            marked += 1
+            assert line.starts_with("input id=3 ")
+        }
+    }
+    assert marked == 1
+    let list = std.json.decode<InputList>(input_list(snapshot, true))?
+    assert list.frozen_inputs == snapshot.frozen_inputs && list.inputs.len() == 4
+}

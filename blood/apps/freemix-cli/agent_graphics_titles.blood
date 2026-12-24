@@ -1,0 +1,214 @@
+namespace freemix_cli_main
+
+// Title fields and overlays. A field edit names the title revision it was made
+// from, so it cannot overwrite a value that someone changed since.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxTitleEdit {
+    field: str
+    text: Option<str> = .None
+    number: Option<str> = .None
+    color: Option<GxColor> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxColor {
+    red: u8
+    green: u8
+    blue: u8
+    alpha: u8
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxTitleRow {
+    title: str
+    name: str
+    ready: bool
+    title_revision: str
+    fields: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxTitles {
+    offset: u32
+    total: u32
+    next: Option<u32>
+    titles: Vec<GxTitleRow>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxTitleField {
+    field: str
+    name: str
+    kind: str
+    exposed: bool
+    changed_at: str
+    text: Option<str> = .None
+    number: Option<str> = .None
+    color: Option<GxColor> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxTitle {
+    title: str
+    name: str
+    title_revision: str
+    offset: u32
+    total: u32
+    next: Option<u32>
+    fields: Vec<GxTitleField>
+}
+
+priv fn gx_title_param() -> AgentParam { agent_param("title", .Id, "Input ID of the title.") }
+
+priv fn gx_title_specs(mut out: Vec<AgentSpec>) {
+    let base = agent_param("titleRevision", .Counter, "The titleRevision these values were read at.")
+    out.push(agent_spec("titles.list", "Lists titles with their title revisions.", .Graphics, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("titles.get", "Reads a title's fields and values. An image is named but its asset is not shown.",
+        .Graphics, GX_READ, false, gx_page_params([gx_title_param()])))
+    out.push(agent_spec("titles.takeable", "Lists titles for an operator who may take them; counts only exposed fields.",
+        .Operator, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("titles.setFields",
+        "Sets fields as one edit. Refused if a named field changed since titleRevision, or if the title is not where onAir says.",
+        .Graphics, GX_EDIT, true, [
+            gx_title_param(), base.clone(),
+            agent_param("fields", .Array { limit: freemix.protocol.MAX_TITLE_FIELDS },
+                "Rows {field: ID, and one of text: string, number: decimal string, color: {red, green, blue, alpha} 0-255}."),
+            agent_param("onAir", .Flag, "True only to change a title that is on an overlay now. Default false.", true),
+        ]))
+    out.push(agent_spec("titles.take", "Puts a title on air on an overlay channel with its saved values.", .Operator, GX_SWITCH, true, [
+        gx_title_param(), base, agent_param("channel", .Int { low: 1, high: 8 }, "Overlay channel."),
+    ]))
+    out.push(agent_spec("titles.takeOff", "Takes a title off air.", .Operator, GX_SWITCH, true, [gx_title_param()]))
+}
+
+priv fn gx_title_input(args: std.json.Value) -> freemix.protocol.WireInputId fails { AgentError } {
+    freemix.protocol.WireInputId { value: agent_id(args, "title")? }
+}
+
+priv fn gx_title_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    match path {
+        "titles.list" | "titles.takeable" => gx_title_ask(id, .Index { offset: gx_offset(args)? })?,
+        "titles.get" => gx_title_ask(id, .Title { input: gx_title_input(args)?, offset: gx_offset(args)? })?,
+        "titles.setFields" => {
+            let live = agent_has(args, "onAir") && agent_bool(args, "onAir")?
+            gx_title_change(.Fields {
+                input: gx_title_input(args)?, base_revision: agent_counter(args, "titleRevision")?,
+                require: if live { .OnAir } else { .OffAir }, fields: gx_title_edits(args)?,
+            })?
+        },
+        "titles.take" => gx_title_change(.Take {
+            input: gx_title_input(args)?, channel: gx_int(args, "channel", 1, 8)?.to_u8(),
+            base_revision: agent_counter(args, "titleRevision")?, fields: [],
+        })?,
+        "titles.takeOff" => gx_title_change(.OffAir { input: gx_title_input(args)? })?,
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn gx_title_ask(id: str, query: freemix.protocol.TitleQuery) -> AgentPlan fails { AgentError } {
+    let request = freemix.protocol.TitleDeskRequest { request_id: id.clone(), query }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.TitleDeskRequest(request))
+}
+
+priv fn gx_title_change(operation: freemix.protocol.TitleCommand) -> AgentPlan fails { AgentError } {
+    operation.validate() catch { e => fail gx_wire(e) }
+    .Change(.Title { operation: operation.clone() })
+}
+
+priv fn gx_title_value(row: GxTitleEdit) -> freemix.protocol.WireTitleValue fails { AgentError } {
+    match (row.text, row.number, row.color) {
+        (.Some(text), .None, .None) => .Text { text: text.clone() },
+        (.None, .Some(number), .None) => {
+            let .Some(value) = freemix.protocol.parse_canonical_i64(number) else { fail agent_bad("fields") }
+            .Number { value }
+        },
+        (.None, .None, .Some(c)) => .Color { red: c.red, green: c.green, blue: c.blue, alpha: c.alpha },
+        _ => fail agent_bad("fields"),
+    }
+}
+
+/// The wire wants ascending field IDs; an agent may name them in any order.
+priv fn gx_title_edits(args: std.json.Value) -> Vec<freemix.protocol.WireTitleField> fails { AgentError } {
+    let rows = gx_rows<GxTitleEdit>(args, "fields", freemix.protocol.MAX_TITLE_FIELDS)?
+    let ids: Vec<u64> = []
+    for row in rows { ids.push(gx_nested_id(row.field, "fields")?) }
+    let order = ids.clone()
+    order.sort()
+    let out: Vec<freemix.protocol.WireTitleField> = []
+    for i in 0..order.len() {
+        if i > 0 && order[i] == order[i - 1] { fail agent_bad("fields") }
+        for j in 0..ids.len() {
+            if ids[j] != order[i] { continue }
+            out.push(freemix.protocol.WireTitleField {
+                field: freemix.protocol.WireTitleFieldId { value: ids[j] }, value: gx_title_value(rows[j])?,
+            })
+        }
+    }
+    out
+}
+
+priv fn gx_title_field(f: freemix.protocol.TitleFieldState) -> GxTitleField {
+    let row = GxTitleField {
+        field: "${f.field.value}", name: f.name.clone(), kind: "image", exposed: f.exposed, changed_at: "${f.revision}",
+    }
+    match f.value {
+        .Text { text } => {
+            row.kind = "text"
+            row.text = .Some(text.clone())
+        },
+        .Number { value } => {
+            row.kind = "number"
+            row.number = .Some("${value}")
+        },
+        .Color { red, green, blue, alpha } => {
+            row.kind = "color"
+            row.color = .Some(GxColor { red, green, blue, alpha })
+        },
+        .Image { .. } => {},
+    }
+    row
+}
+
+priv fn gx_title_data(asked: freemix.protocol.TitleQuery, at: Option<u64>, m: freemix.protocol.TitleDeskMessage)
+    -> std.json.Value fails { AgentError } {
+    match (asked, m.reply) {
+        (.Index { offset: first }, .Index { offset, total, titles }) => {
+            gx_same_revision(at, m.revision)?
+            if offset != std.num.min(first, total) { fail gx_mismatch() }
+            let rows: Vec<GxTitleRow> = []
+            for t in titles {
+                rows.push(GxTitleRow {
+                    title: "${t.input.value}", name: t.name.clone(), ready: t.ready,
+                    title_revision: "${t.field_revision}", fields: t.fields,
+                })
+            }
+            agent_value(GxTitles { offset, total, next: gx_next(offset, titles.len(), total), titles: move rows })?
+        },
+        (.Title { input, offset: first }, .Title { state }) => {
+            if state.input != input { fail gx_mismatch() }
+            gx_same_revision(at, m.revision)?
+            if state.offset != std.num.min(first, state.total) { fail gx_mismatch() }
+            let fields: Vec<GxTitleField> = []
+            for f in state.fields { fields.push(gx_title_field(f)) }
+            agent_value(GxTitle {
+                title: "${input.value}", name: state.name.clone(), title_revision: "${state.field_revision}",
+                offset: state.offset, total: state.total, next: gx_next(state.offset, state.fields.len(), state.total),
+                fields: move fields,
+            })?
+        },
+        (.Title { input, .. }, .Unavailable { input: other, fault }) => {
+            if other != input { fail gx_mismatch() }
+            if fault is .UnknownTitle { fail gx_missing("title") }
+            fail AgentError { retryable: true, ..agent_error("not_ready", "The title is still loading.") }
+        },
+        _ => fail gx_mismatch(),
+    }
+}

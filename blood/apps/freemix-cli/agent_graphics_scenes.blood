@@ -1,0 +1,396 @@
+namespace freemix_cli_main
+
+// Scene layers. What `scenes.layers` returns for a property is what the method
+// that sets the property takes.
+
+/// Rows of one page. A layout has at most 192 layers.
+priv const GX_LAYER_PAGE: u64 = 32
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxGeometry {
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+    quarter_turns: u8
+    tilt_millidegrees: i32
+    anchor_x: u16
+    anchor_y: u16
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxRefinement {
+    clip_black: u8
+    clip_white: u8
+    choke: i32
+    edge_softness: u8
+    despill: str
+    despill_strength: u8 = 0
+    light_wrap: u8
+    light_wrap_width: u8
+}
+
+/// `kind` says which of the other members apply.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct GxKey {
+    kind: str
+    red: Option<u8> = .None
+    green: Option<u8> = .None
+    blue: Option<u8> = .None
+    similarity: Option<u8> = .None
+    smoothness: Option<u8> = .None
+    spill: Option<u8> = .None
+    input: Option<str> = .None
+    channel: Option<str> = .None
+    low: Option<u8> = .None
+    high: Option<u8> = .None
+    softness: Option<u8> = .None
+    invert: Option<bool> = .None
+    refinement: Option<GxRefinement> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxLayer {
+    layer: str
+    index: u64
+    name: str
+    input: Option<str> = .None
+    source_scene: Option<str> = .None
+    enabled: bool
+    opacity: u8
+    z_order: i32
+    geometry: GxGeometry
+    crop: Option<freemix.protocol.WireLayerCrop>
+    mask: Option<freemix.protocol.WireLayerMask>
+    key: Option<GxKey> = .None
+    matte: Option<freemix.protocol.WireLayerMatte>
+    effects: Vec<freemix.protocol.WireLayerEffect>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxLayers {
+    scene: str
+    width: u32
+    height: u32
+    flatten: str
+    offset: u32
+    total: u32
+    next: Option<u32>
+    layers: Vec<GxLayer>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxSceneRow {
+    scene: str
+    name: str
+    layers: u32
+    inputs: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GxScenes {
+    offset: u32
+    total: u32
+    next: Option<u32>
+    scenes: Vec<GxSceneRow>
+}
+
+priv fn gx_scene_param() -> AgentParam { agent_param("scene", .Id, "Scene ID.") }
+
+/// Every layer edit names the scene and the layer first.
+priv fn gx_layer_spec(path: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    let params: Vec<AgentParam> = [gx_scene_param(), agent_param("layer", .Id, "Layer ID in the scene.")]
+    for p in more { params.push(p.clone()) }
+    agent_spec(path, about, .Graphics, GX_EDIT, true, params)
+}
+
+priv fn gx_scene_specs(mut out: Vec<AgentSpec>) {
+    let geometry = agent_param("geometry", .Object,
+        "All of {x, y, width, height, quarterTurns 0-3, tiltMillidegrees -45000..44999, anchorX, anchorY 0-10000}.")
+    let index = agent_param("index", .Int { low: 0, high: 191 }, "Place in the scene's layer list, from 0.")
+    let z = agent_param("zOrder", .Int { low: -2_147_483_648, high: 2_147_483_647 }, "Stacking order.")
+    out.push(agent_spec("scenes.list", "Lists scenes, their layer counts and the inputs that show them.",
+        .Graphics, GX_READ, false, gx_page_params([])))
+    out.push(agent_spec("scenes.layers", "Reads a scene's layers with their full design, 32 at a time.",
+        .Graphics, GX_READ, false, gx_page_params([gx_scene_param()])))
+    out.push(agent_spec("scenes.setFlatten", "Chooses how the scene is composed.", .Graphics, GX_EDIT, true, [
+        gx_scene_param(), agent_param("mode", .Choice(["auto", "precompose"]), "Composition mode."),
+    ]))
+    out.push(gx_layer_spec("scenes.setGeometry", "Moves, sizes or turns a layer.", [geometry.clone()]))
+    out.push(gx_layer_spec("scenes.setAppearance", "Shows or hides a layer and sets its opacity.", [
+        agent_param("enabled", .Flag, "Whether it is shown."), agent_param("opacity", .Int { low: 0, high: 255 }, "255 is opaque."),
+    ]))
+    out.push(gx_layer_spec("scenes.setCrop", "Crops a layer's source.", [agent_param("crop", .Object, "{x, y, width, height} in pixels.")]))
+    out.push(gx_layer_spec("scenes.setMask", "Masks a layer with a rectangle.", [
+        agent_param("mask", .Object, "{x, y, width, height, invert} in pixels of the cropped source."),
+    ]))
+    out.push(gx_layer_spec("scenes.setKey", "Sets a layer's key.", [agent_param("layerKey", .Object,
+        "{kind: chroma, red, green, blue, similarity, smoothness, spill}, {kind: luma, low, high, softness, invert} or {kind: fill, input: ID, channel: luma|alpha, low, high, softness, invert}. All take an optional refinement {clipBlack, clipWhite, choke, edgeSoftness, despill: off|green|blue, despillStrength, lightWrap, lightWrapWidth}; without it there is none.")]))
+    out.push(gx_layer_spec("scenes.setMatte", "Sets a layer's garbage matte.", [
+        agent_param("matte", .Object, "{points: 3 to 8 of {x, y} in 0-1000, invert, feather 0-64}."),
+    ]))
+    out.push(gx_layer_spec("scenes.setEffects", "Replaces a layer's effects.", [
+        agent_param("effects", .Array { limit: freemix.protocol.MAX_SCENE_LAYER_EFFECTS },
+            "Rows {name, parameters: [int]}: levels 2, brightness_contrast 2, saturation 1, sharpen 1, flip 2, deinterlace 1, blur 1. May be empty."),
+    ]))
+    out.push(gx_layer_spec("scenes.clearLayer", "Removes one property of a layer.", [
+        agent_param("property", .Choice(["crop", "mask", "key", "matte"]), "What to remove."),
+    ]))
+    out.push(gx_layer_spec("scenes.setOrder", "Sets a layer's stacking order.", [z.clone()]))
+    out.push(gx_layer_spec("scenes.moveLayer", "Moves a layer in the scene's layer list.", [index.clone()]))
+    out.push(gx_layer_spec("scenes.addLayer", "Adds an opaque layer with an unused layer ID, showing one input or scene.", [
+        index, agent_param("name", .Text { bytes: freemix.protocol.MAX_SCENE_LAYER_NAME_BYTES }, "Layer name."),
+        agent_param("input", .Id, "Input to show. Give this or sourceScene.", true),
+        agent_param("sourceScene", .Id, "Scene to show. Give this or input.", true),
+        agent_param("enabled", .Flag, "Whether it is shown at once."), z, geometry,
+    ]))
+    out.push(gx_layer_spec("scenes.removeLayer", "Removes a layer.", []))
+    out.push(agent_spec("scenes.addInput", "Adds a silent input that shows a scene. An existing input cannot be turned into one.",
+        .Graphics, GX_EDIT, true, [
+            gx_scene_param(), agent_param("input", .Id, "Unused input ID."),
+            agent_param("name", .Text { bytes: 128 }, "Unused nonblank input name."),
+        ]))
+}
+
+priv fn gx_scene_input(args: std.json.Value) -> freemix.protocol.InputCommand fails { AgentError } {
+    let name = agent_text(args, "name")?
+    if name.trim().is_empty() || name != remote_clean(name) { fail agent_bad("name") }
+    let operation: freemix.protocol.InputCommand = .Create {
+        input: freemix.protocol.WireInputId { value: agent_id(args, "input")? }, name, source: .Scene { scene: gx_scene_id(args)? },
+    }
+    // The IDs are good by now, so only the name can be wrong.
+    operation.validate() catch { _ => fail agent_bad("name") }
+    move operation
+}
+
+priv fn gx_scene_id(args: std.json.Value) -> freemix.protocol.WireSceneId fails { AgentError } {
+    freemix.protocol.WireSceneId { value: agent_id(args, "scene")? }
+}
+
+priv fn gx_scene_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    match path {
+        "scenes.list" => return gx_scene_ask(id, .Index { offset: gx_offset(args)? })?,
+        "scenes.layers" => {
+            let _ = gx_offset(args)?
+            return gx_scene_ask(id, .Layout { scene: gx_scene_id(args)? })?
+        },
+        "scenes.addInput" => return .Change(.Inputs { operation: gx_scene_input(args)? }),
+        _ => {},
+    }
+    let operation: freemix.protocol.SceneOperation = if path == "scenes.setFlatten" {
+        .Flatten { mode: match agent_text(args, "mode")? {
+            "auto" => .Auto,
+            "precompose" => .Precompose,
+            _ => fail agent_bad("mode"),
+        } }
+    } else {
+        // An unknown method is refused before its arguments are read.
+        let change = gx_layer_change(path, args)?
+        .Layer { layer: freemix.protocol.WireSceneLayerId { value: gx_id32(args, "layer")? }, change, continues: false, gesture: 0 }
+    }
+    let edit = freemix.protocol.SceneEdit { scene: gx_scene_id(args)?, operation }
+    edit.validate() catch { e => fail gx_wire(e) }
+    .Change(.Scene { edit })
+}
+
+priv fn gx_scene_ask(id: str, query: freemix.protocol.SceneQuery) -> AgentPlan fails { AgentError } {
+    let request = freemix.protocol.SceneLayoutRequest { request_id: id.clone(), query }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.SceneLayoutRequest(request))
+}
+
+priv fn gx_layer_change(path: str, args: std.json.Value) -> freemix.protocol.WireLayerChange fails { AgentError } {
+    match path {
+        "scenes.setGeometry" => .Geometry { geometry: gx_geometry(args)? },
+        "scenes.setAppearance" => .Appearance {
+            enabled: agent_bool(args, "enabled")?, opacity: gx_int(args, "opacity", 0, 255)?.to_u8(),
+        },
+        "scenes.setCrop" => .Crop { crop: .Some(gx_record<freemix.protocol.WireLayerCrop>(args, "crop")?) },
+        "scenes.setMask" => .Mask { mask: .Some(gx_record<freemix.protocol.WireLayerMask>(args, "mask")?) },
+        "scenes.setKey" => .Key { key: .Some(gx_wire_key(gx_record<GxKey>(args, "layerKey")?)?) },
+        "scenes.setMatte" => .Matte { matte: .Some(gx_record<freemix.protocol.WireLayerMatte>(args, "matte")?) },
+        "scenes.setEffects" => {
+            let .Some(list) = args.get_view("effects") else { fail agent_bad("effects") }
+            if !list.is_array() || list.len() > freemix.protocol.MAX_SCENE_LAYER_EFFECTS { fail agent_bad("effects") }
+            .Effects { effects: gx_record<Vec<freemix.protocol.WireLayerEffect>>(args, "effects")? }
+        },
+        "scenes.clearLayer" => match agent_text(args, "property")? {
+            "crop" => .Crop { crop: .None },
+            "mask" => .Mask { mask: .None },
+            "key" => .Key { key: .None },
+            "matte" => .Matte { matte: .None },
+            _ => fail agent_bad("property"),
+        },
+        "scenes.setOrder" => .ZOrder { z_order: gx_z(args)? },
+        "scenes.moveLayer" => .Move { index: gx_int(args, "index", 0, 191)?.to_u32() },
+        "scenes.removeLayer" => .Remove,
+        "scenes.addLayer" => .Add { index: gx_int(args, "index", 0, 191)?.to_u32(), layer: gx_new_layer(args)? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn gx_z(args: std.json.Value) -> i32 fails { AgentError } {
+    gx_int(args, "zOrder", -2_147_483_648, 2_147_483_647)?.to_i32()
+}
+
+priv fn gx_geometry(args: std.json.Value) -> freemix.protocol.WireLayerGeometry fails { AgentError } {
+    let g = gx_record<GxGeometry>(args, "geometry")?
+    freemix.protocol.WireLayerGeometry {
+        x: g.x, y: g.y, width: g.width, height: g.height, quarter_turns: g.quarter_turns,
+        tilt_millidegrees: g.tilt_millidegrees, anchor_x: g.anchor_x, anchor_y: g.anchor_y,
+    }
+}
+
+priv fn gx_new_layer(args: std.json.Value) -> freemix.protocol.WireSceneLayer fails { AgentError } {
+    if agent_has(args, "input") == agent_has(args, "sourceScene") { fail agent_bad("input") }
+    let source: freemix.protocol.WireLayerSource = if agent_has(args, "input") {
+        .Input { input: freemix.protocol.WireInputId { value: agent_id(args, "input")? } }
+    } else {
+        .Scene { scene: freemix.protocol.WireSceneId { value: agent_id(args, "sourceScene")? } }
+    }
+    freemix.protocol.WireSceneLayer {
+        id: freemix.protocol.WireSceneLayerId { value: gx_id32(args, "layer")? }, name: agent_text(args, "name")?, source,
+        enabled: agent_bool(args, "enabled")?, opacity: 255, z_order: gx_z(args)?, geometry: gx_geometry(args)?,
+        crop: .None, mask: .None, key: .None, matte: .None, effects: [],
+    }
+}
+
+// ---- Keys ----------------------------------------------------------------
+
+priv fn gx_need<T: Copy>(value: Option<T>) -> T fails { AgentError } {
+    if value is .Some(v) { return v.clone() }
+    fail agent_bad("layerKey")
+}
+
+priv fn gx_wire_refinement(saved: Option<GxRefinement>) -> freemix.protocol.WireKeyRefinement fails { AgentError } {
+    let .Some(r) = saved else { return freemix.protocol.WireKeyRefinement.identity() }
+    if r.despill == "off" && r.despill_strength != 0 { fail agent_bad("layerKey") }
+    freemix.protocol.WireKeyRefinement {
+        clip_black: r.clip_black, clip_white: r.clip_white, choke: r.choke, edge_softness: r.edge_softness,
+        despill: match r.despill {
+            "off" => .Off,
+            "green" => .Green { strength: r.despill_strength },
+            "blue" => .Blue { strength: r.despill_strength },
+            _ => fail agent_bad("layerKey"),
+        },
+        light_wrap: r.light_wrap, light_wrap_width: r.light_wrap_width,
+    }
+}
+
+/// Members of another kind of key are refused rather than dropped.
+priv fn gx_wire_key(k: GxKey) -> freemix.protocol.WireLayerKey fails { AgentError } {
+    let chroma = k.red.is_some() || k.green.is_some() || k.blue.is_some() || k.similarity.is_some() ||
+        k.smoothness.is_some() || k.spill.is_some()
+    let band = k.low.is_some() || k.high.is_some() || k.softness.is_some() || k.invert.is_some()
+    let fill = k.input.is_some() || k.channel.is_some()
+    let refinement = gx_wire_refinement(k.refinement)?
+    match k.kind {
+        "chroma" if !band && !fill => .Chroma {
+            red: gx_need(k.red)?, green: gx_need(k.green)?, blue: gx_need(k.blue)?, similarity: gx_need(k.similarity)?,
+            smoothness: gx_need(k.smoothness)?, spill: gx_need(k.spill)?, refinement,
+        },
+        "luma" if !chroma && !fill => .Luma {
+            low: gx_need(k.low)?, high: gx_need(k.high)?, softness: gx_need(k.softness)?, invert: gx_need(k.invert)?, refinement,
+        },
+        "fill" if !chroma => .Fill {
+            input: freemix.protocol.WireInputId { value: gx_nested_id(k.input ?? "", "layerKey")? },
+            channel: match (k.channel ?? "") { "luma" => .Luma, "alpha" => .Alpha, _ => fail agent_bad("layerKey") },
+            low: gx_need(k.low)?, high: gx_need(k.high)?, softness: gx_need(k.softness)?, invert: gx_need(k.invert)?, refinement,
+        },
+        _ => fail agent_bad("layerKey"),
+    }
+}
+
+priv fn gx_refinement(r: freemix.protocol.WireKeyRefinement) -> GxRefinement {
+    let (despill, strength): (str, u8) = match r.despill {
+        .Off => ("off", 0),
+        .Green { strength } => ("green", strength),
+        .Blue { strength } => ("blue", strength),
+    }
+    GxRefinement {
+        clip_black: r.clip_black, clip_white: r.clip_white, choke: r.choke, edge_softness: r.edge_softness,
+        despill, despill_strength: strength, light_wrap: r.light_wrap, light_wrap_width: r.light_wrap_width,
+    }
+}
+
+priv fn gx_key(key: freemix.protocol.WireLayerKey) -> GxKey {
+    match key {
+        .Chroma { red, green, blue, similarity, smoothness, spill, refinement } => GxKey {
+            kind: "chroma", red: .Some(red), green: .Some(green), blue: .Some(blue), similarity: .Some(similarity),
+            smoothness: .Some(smoothness), spill: .Some(spill), refinement: .Some(gx_refinement(refinement)),
+        },
+        .Luma { low, high, softness, invert, refinement } => GxKey {
+            kind: "luma", low: .Some(low), high: .Some(high), softness: .Some(softness), invert: .Some(invert),
+            refinement: .Some(gx_refinement(refinement)),
+        },
+        .Fill { input, channel, low, high, softness, invert, refinement } => GxKey {
+            kind: "fill", input: .Some("${input.value}"), channel: .Some(match channel { .Luma => "luma", .Alpha => "alpha" }),
+            low: .Some(low), high: .Some(high), softness: .Some(softness), invert: .Some(invert),
+            refinement: .Some(gx_refinement(refinement)),
+        },
+    }
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn gx_layer(l: freemix.protocol.WireSceneLayer, index: u64) -> GxLayer {
+    let g = l.geometry
+    let row = GxLayer {
+        layer: "${l.id.value}", index, name: l.name.clone(), enabled: l.enabled, opacity: l.opacity, z_order: l.z_order,
+        geometry: GxGeometry {
+            x: g.x, y: g.y, width: g.width, height: g.height, quarter_turns: g.quarter_turns,
+            tilt_millidegrees: g.tilt_millidegrees, anchor_x: g.anchor_x, anchor_y: g.anchor_y,
+        },
+        crop: l.crop, mask: l.mask, matte: l.matte.clone(), effects: l.effects.clone(),
+    }
+    match l.source {
+        .Input { input } => { row.input = .Some("${input.value}") },
+        .Scene { scene } => { row.source_scene = .Some("${scene.value}") },
+    }
+    if l.key is .Some(key) { row.key = .Some(gx_key(key)) }
+    row
+}
+
+priv fn gx_scene_data(asked: freemix.protocol.SceneQuery, args: std.json.Value, m: freemix.protocol.SceneLayoutMessage)
+    -> std.json.Value fails { AgentError } {
+    match (asked, m.reply) {
+        (.Index { offset: first }, .Index { offset, total, scenes }) => {
+            gx_same_revision(gx_at(args)?, m.revision)?
+            if offset != std.num.min(first, total) { fail gx_mismatch() }
+            let rows: Vec<GxSceneRow> = []
+            for s in scenes {
+                let inputs: Vec<str> = []
+                for input in s.inputs { inputs.push("${input.value}") }
+                rows.push(GxSceneRow { scene: "${s.scene.value}", name: s.name.clone(), layers: s.layers, inputs: move inputs })
+            }
+            agent_value(GxScenes { offset, total, next: gx_next(offset, scenes.len(), total), scenes: move rows })?
+        },
+        (.Layout { scene }, .Layout { layout }) => {
+            if layout.scene != scene { fail gx_mismatch() }
+            gx_same_revision(gx_at(args)?, m.revision)?
+            let all = layout.layers() catch { _ => fail gx_mismatch() }
+            let first = std.num.min(gx_offset(args)?.to_u64(), all.len())
+            let rows: Vec<GxLayer> = []
+            for i in first..std.num.min(all.len(), first + GX_LAYER_PAGE) { rows.push(gx_layer(all[i], i)) }
+            let count = rows.len()
+            agent_value(GxLayers {
+                scene: "${scene.value}", width: layout.width, height: layout.height, flatten: layout.flatten.token(),
+                offset: first.to_u32(), total: all.len().to_u32(), next: gx_next(first.to_u32(), count, all.len().to_u32()),
+                layers: move rows,
+            })?
+        },
+        (.Layout { scene }, .Unavailable { scene: other, fault }) => {
+            if other != scene { fail gx_mismatch() }
+            if fault is .UnknownScene { fail gx_missing("scene") }
+            fail agent_error("unsupported", "This scene holds a value that cannot be edited here.")
+        },
+        _ => fail gx_mismatch(),
+    }
+}

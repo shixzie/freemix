@@ -1,0 +1,303 @@
+namespace freemix_cli_main
+
+// Reading material for an agent. Methods appear here only if the launch grants
+// allow them, exactly as in `agent search` without --all. The guides are the
+// same for everyone. Nothing here opens a connection or shows live show data.
+
+priv const MCP_URI_METHODS: str = "freemix://methods"
+priv const MCP_URI_CODE: str = "freemix://code-mode"
+priv const MCP_URI_GRANTS: str = "freemix://grants"
+priv const MCP_URI_ERRORS: str = "freemix://errors"
+priv const MCP_URI_CANCELLED: str = "freemix://cancelled"
+
+priv const MCP_JSON: str = "application/json"
+priv const MCP_MARKDOWN: str = "text/markdown"
+
+/// Reports of cancelled requests that are kept, and the bytes they may take.
+priv const MCP_REPORTS: u64 = 16
+priv const MCP_REPORT_BYTES: u64 = 262144
+
+/// Every code an agent can be given, with what to do about it.
+priv const MCP_ERROR_CODES: [(str, str); 45] = [
+    ("outcome_unknown", "The change may or may not have been made. Read the state before anything else. Never repeat it with a new retryKey."),
+    ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
+    ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
+    ("identity_mismatch", "The daemon is not the one you read: project or log differ, for example after a restart. Start again at show.get."),
+    ("project_mismatch", "The connected show or the project argument is not the project this launch is for."),
+    ("grant_required", "The method needs a launch grant. Only the operator can add it, by starting freemix-cli again."),
+    ("permission_denied", "The daemon does not allow this for the access token."),
+    ("not_found", "The object does not exist. List the objects again."),
+    ("unknown_method", "There is no such method. Search for it."),
+    ("unknown_field", "The method has no such argument."),
+    ("missing_field", "A required argument is missing."),
+    ("duplicate_field", "An argument is written twice."),
+    ("invalid_argument", "An argument does not fit the input schema."),
+    ("invalid_command", "The daemon refused the arguments."),
+    ("too_deep", "The arguments are nested too deeply."),
+    ("too_large", "The input is too large."),
+    ("result_too_large", "The answer is too large. Ask for fewer rows. If the method was a change, it may have been made: read the state."),
+    ("error_too_large", "The failure report is too large. Changes may have been made: read the state."),
+    ("stale_page", "The show changed between two pages. Read again from offset 0."),
+    ("stale_reply", "The answer is older than this session. Read again."),
+    ("unsupported", "This object holds something that cannot be edited here."),
+    ("not_ready", "The object is still loading. Try again shortly."),
+    ("withheld", "The answer held protected data and was not passed on."),
+    ("deadline_exceeded", "The daemon did not accept the change in time. It was not made."),
+    ("resource_exhausted", "The daemon cannot take more work now."),
+    ("timeout", "A read was not answered in time."),
+    ("unavailable", "The daemon, or the part of it that was asked, cannot be reached."),
+    ("connection_failed", "The control session failed before a change was sent."),
+    ("credential", "The launching process has no access token. The operator must set it."),
+    ("endpoint", "The launch option --control is not usable."),
+    ("refused", "The daemon refused for another reason."),
+    ("unsupported_protocol_version", "This freemix-cli and the daemon do not speak the same protocol version."),
+    ("bad_answer", "The daemon's answer did not fit the request."),
+    ("invalid_reply", "The daemon's answer did not fit the request."),
+    ("invalid_response", "The daemon's answer did not fit the request."),
+    ("internal", "FreeMix failed. Report it."),
+    ("invalid_code", "The program was refused as a whole. Nothing was called."),
+    ("code_failed", "The program failed at the line given. completed lists the changes made before."),
+    ("code_limit", "The program did too much work or held too much data. completed lists the changes made before."),
+    ("code_stopped", "The program stopped itself with throw. completed lists the changes made before."),
+    ("cancelled", "The client cancelled the request before its next call. completed lists the changes made before."),
+    ("client_gone", "The client stopped reading before the next call was sent."),
+    ("unknown_tool", "Use freemix_search, freemix_call or freemix_execute."),
+    ("usage", "A launch option is wrong. Seen only on the command line."),
+    ("io", "Standard input could not be read. Seen only on the command line."),
+]
+
+priv const MCP_ERRORS_HEAD: str = r#"# FreeMix errors
+
+A failed tool result has `isError: true` and this object, as structured content and as text:
+
+- `code`: one of the codes below. Decide on this, not on `message`.
+- `unknown`: true if a change may have been made. Read the state; do not send the change with a new `retryKey`.
+- `retryable`: true if the same request may be sent again unchanged.
+- `path`: the method that failed, if there is one.
+- `currentRevision`: the show's revision, if the daemon gave it.
+- `completed`: receipts of changes accepted before the failure. They stand. Do not send them again.
+
+A request that breaks the MCP protocol gets a JSON-RPC error instead, and no tool runs.
+
+| Code | Meaning |
+| --- | --- |
+"#
+
+priv const MCP_GRANTS_HEAD: str = r#"# FreeMix access
+
+Access is fixed when `freemix-cli mcp` starts. No tool, argument or program can change it, or choose the
+project, the daemon or the access token. Only the operator can start it again with other options.
+
+- Without grants only reads work.
+- `--project ID` pins the show, using the ID from `show.get`. Every grant that allows changes needs it.
+- `--grant NAME[,NAME...]` allows one area each. There is no wildcard.
+- The access token must also allow the role that a method needs. If not, the error is `permission_denied`.
+- A method without its grant fails with `grant_required`, and nothing is sent.
+- Every change needs `project`, `log` and `revision` from a read, and a fresh `retryKey`. The same key with
+  the same arguments returns the first receipt. The same key with other arguments is a `conflict`.
+
+"#
+
+priv fn mcp_domain(spec: AgentSpec) -> str {
+    let parts = spec.path.split(".")
+    parts[0].clone()
+}
+
+/// The domains with at least one method this launch may use, in catalogue order.
+priv fn mcp_domains(s: McpSession) -> Vec<str> {
+    let found: Vec<str> = []
+    for spec in s.catalogue {
+        if !agent_enabled(s.access, spec) { continue }
+        let name = mcp_domain(spec)
+        if !found.contains(name) { found.push(name) }
+    }
+    move found
+}
+
+priv fn mcp_resource(uri: str, name: str, title: str, about: str, kind: str) -> str {
+    "{\"uri\":${std.json.encode(uri)},\"name\":${std.json.encode(name)},\"title\":${std.json.encode(title)},\"description\":${std.json.encode(about)},\"mimeType\":\"${kind}\"}"
+}
+
+priv fn mcp_resources(s: McpSession, params: std.json.Value) -> str fails { McpFault } {
+    mcp_one_page(params)?
+    let rows: Vec<str> = [
+        mcp_resource(MCP_URI_METHODS, "methods", "FreeMix methods", "Every method this launch may use, by domain, without input schemas.", MCP_JSON),
+        mcp_resource(MCP_URI_CODE, "code-mode", "Code Mode", "The language of freemix_execute, with an example and its limits.", "text/plain"),
+        mcp_resource(MCP_URI_GRANTS, "grants", "Access and grants", "What limits a launch, and which grants this one has.", MCP_MARKDOWN),
+        mcp_resource(MCP_URI_ERRORS, "errors", "Error codes", "Every error code, and what to do about it.", MCP_MARKDOWN),
+        mcp_resource(MCP_URI_CANCELLED, "cancelled", "Cancelled requests", "What the latest cancelled tool calls had already done. They are not answered, so read this after cancelling.", MCP_JSON),
+    ]
+    for name in mcp_domains(s) {
+        rows.push(mcp_resource("${MCP_URI_METHODS}/${name}", "methods/${name}", "FreeMix ${name} methods", "The ${name} methods this launch may use, with input schemas.", MCP_JSON))
+    }
+    "\"resources\":[${std.text.join(rows, ",")}]"
+}
+
+priv fn mcp_templates(params: std.json.Value) -> str fails { McpFault } {
+    mcp_one_page(params)?
+    "\"resourceTemplates\":[{\"uriTemplate\":\"${MCP_URI_METHODS}/{domain}\",\"name\":\"methods-by-domain\",\"title\":\"FreeMix methods of one domain\",\"description\":\"The methods of one domain with input schemas. The domain is the part of a method before the dot.\",\"mimeType\":\"${MCP_JSON}\"}]"
+}
+
+@derive(std.Json)
+priv struct McpMethodRow { method: str, description: str, grant: str, role: str, write: bool }
+
+@derive(std.Json)
+priv struct McpDomainRow { domain: str, uri: str, methods: Vec<McpMethodRow> }
+
+@derive(std.Json)
+priv struct McpIndex { readOnly: bool, total: u64, domains: Vec<McpDomainRow> }
+
+@derive(std.Json)
+priv struct McpDomainPage { domain: str, readOnly: bool, methods: Vec<AgentListing> }
+
+priv fn mcp_index(s: McpSession) -> str {
+    let total: u64 = 0
+    let domains: Vec<McpDomainRow> = []
+    for name in mcp_domains(s) {
+        let methods: Vec<McpMethodRow> = []
+        for spec in s.catalogue {
+            if mcp_domain(spec) != name || !agent_enabled(s.access, spec) { continue }
+            methods.push(McpMethodRow {
+                method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(),
+                role: spec.role.token(), write: spec.write,
+            })
+        }
+        total += methods.len()
+        domains.push(McpDomainRow { domain: name.clone(), uri: "${MCP_URI_METHODS}/${name}", methods })
+    }
+    std.json.encode(McpIndex { readOnly: !agent_writable(s.access), total, domains })
+}
+
+/// `None` if the domain does not exist or this launch may use none of it.
+priv fn mcp_domain_page(s: McpSession, name: str) -> Option<str> {
+    let methods: Vec<AgentListing> = []
+    for spec in s.catalogue {
+        if mcp_domain(spec) != name || !agent_enabled(s.access, spec) { continue }
+        methods.push(AgentListing {
+            method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
+            enabled: true, write: spec.write, inputSchema: agent_schema(agent_parameters(spec)),
+        })
+    }
+    if methods.is_empty() { return .None }
+    .Some(std.json.encode(McpDomainPage { domain: name.clone(), readOnly: !agent_writable(s.access), methods }))
+}
+
+/// The table comes from the catalogue, so it cannot drift from what a grant does.
+priv fn mcp_grants_text(s: McpSession) -> str {
+    let out = MCP_GRANTS_HEAD.clone()
+    out.push(if agent_writable(s.access) { "This launch can change project `${s.access.project}`.\n\n" } else { "This launch is read-only.\n\n" })
+    out.push("| Grant | In this launch | Methods | Domains |\n| --- | --- | --- | --- |\n")
+    let names: Vec<str> = ["inspect"]
+    for grant in AGENT_GRANTS { names.push(grant.clone()) }
+    for grant in names {
+        let count: u64 = 0
+        let domains: Vec<str> = []
+        for spec in s.catalogue {
+            if spec.grant != grant { continue }
+            count += 1
+            let name = mcp_domain(spec)
+            if !domains.contains(name) { domains.push(name) }
+        }
+        let held = if grant == "inspect" { "always" } else if s.access.grants.contains(grant) { "yes" } else { "no" }
+        out.push("| ${grant} | ${held} | ${count} | ${std.text.join(domains, ", ")} |\n")
+    }
+    move out
+}
+
+priv fn mcp_errors_text() -> str {
+    let out = MCP_ERRORS_HEAD.clone()
+    for row in MCP_ERROR_CODES { out.push("| `${row.0}` | ${row.1} |\n") }
+    move out
+}
+
+/// Newest last.
+priv fn mcp_reports_text(s: McpSession) -> str { "{\"cancelled\":[${std.text.join(s.reports, ",")}]}" }
+
+priv fn mcp_read_resource(s: McpSession, params: std.json.Value, modern: bool) -> str fails { McpFault } {
+    let uri = mcp_text(params, "uri") ?? ""
+    if uri == "" { fail mcp_fault(MCP_PARAMS, "resources/read needs the resource's uri.") }
+    let found: Option<(str, str)> = match uri {
+        "freemix://methods" => .Some((MCP_JSON.clone(), mcp_index(s))),
+        "freemix://code-mode" => .Some(("text/plain", agent_code_help())),
+        "freemix://grants" => .Some((MCP_MARKDOWN.clone(), mcp_grants_text(s))),
+        "freemix://errors" => .Some((MCP_MARKDOWN.clone(), mcp_errors_text())),
+        "freemix://cancelled" => .Some((MCP_JSON.clone(), mcp_reports_text(s))),
+        _ => {
+            let page: Option<str> = if uri.starts_with("freemix://methods/") {
+                mcp_domain_page(s, uri[18..].clone())
+            } else { .None }
+            match page {
+                .Some(text) => .Some((MCP_JSON.clone(), text)),
+                .None => .None,
+            }
+        },
+    }
+    // Older clients know this failure by a code of its own.
+    let .Some((kind, text)) = found else {
+        fail mcp_fault(if modern { MCP_PARAMS } else { MCP_NO_RESOURCE }, "Unknown resource. Call resources/list for the available ones.")
+    }
+    if text.len() > MCP_RESULT_BYTES { fail mcp_fault(MCP_INTERNAL, "The resource is too large to return.") }
+    "\"contents\":[{\"uri\":${std.json.encode(uri)},\"mimeType\":\"${kind}\",\"text\":${std.json.encode(text)}}]"
+}
+
+/// What a finished or stopped tool call did, for a client that cancelled it.
+priv struct McpDone {
+    tool: str
+    completed: Vec<std.json.Value> = []
+    error: Option<AgentError> = .None
+}
+
+@derive(std.Json)
+priv struct McpReport {
+    requestId: std.json.Value
+    tool: str
+    outcome: str
+    completed: Vec<std.json.Value>
+    error: Option<AgentError>
+}
+
+/// The changes a tool's own answer reports as accepted.
+priv fn mcp_done(tool: str, result: std.json.Value) -> McpDone {
+    let done = McpDone { tool: tool.clone() }
+    if tool == AGENT_EXECUTE {
+        if result.get_view("completed") is .Some(.List { items }) {
+            for i in 0..items.len() { done.completed.push(items.get(i).clone()) }
+        }
+    } else if mcp_true(result, "accepted") {
+        done.completed.push(code_receipt(mcp_text(result, "method") ?? "", result))
+    }
+    move done
+}
+
+priv fn mcp_true(value: std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .Some(found) => found.as_bool() == .Some(true),
+        .None => false,
+    }
+}
+
+/// Keeps the report of a cancelled tool call. Says what happened, for the log.
+priv fn mcp_keep_report(mut s: McpSession, id: str) -> str {
+    let .Some(done) = s.done.clone() else { return "cancelled ${id}: it changed nothing" }
+    s.done = .None
+    let outcome: str = "finished"
+    let error: Option<AgentError> = .None
+    if done.error is .Some(e) {
+        outcome = if e.code == "cancelled" { "stopped" } else { "failed" }
+        // Its receipts are listed once, beside it.
+        error = .Some(AgentError { completed: [], ..e.clone() })
+    }
+    let report = std.json.encode(McpReport {
+        requestId: std.json.Value.parse(id) ?? .Null, tool: done.tool.clone(), outcome: outcome.clone(),
+        completed: done.completed.clone(), error,
+    })
+    let size = report.len()
+    s.reports.push(report)
+    for text in s.reports[0..s.reports.len() - 1] { size += text.len() }
+    // The newest one always stays.
+    while s.reports.len() > 1 && (s.reports.len() > MCP_REPORTS || size > MCP_REPORT_BYTES) {
+        size -= s.reports[0].len()
+        let _ = try s.reports.remove(0)
+    }
+    "cancelled ${id}: ${outcome}, ${done.completed.len()} changes accepted; read ${MCP_URI_CANCELLED}"
+}

@@ -1,0 +1,305 @@
+namespace freemix_cli_main
+
+// The processing rack of one strip. `mixer.dsp_*` plays switches live; these
+// methods edit what the project saves. Each names the generation and the
+// fingerprint that `dsp.get` returned. One list of parameters describes a
+// stage, whether it is set alone or inside a whole rack.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuDelay { enabled: bool, delay_us: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuHighPass { enabled: bool, frequency_hz: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuBand { enabled: bool, kind: str, frequency_hz: u32, gain_millidb: i32, q_milli: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuGate { enabled: bool, threshold_millidb: i32, range_millidb: u32, attack_us: u32, hold_us: u32, release_us: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuExpander { enabled: bool, threshold_millidb: i32, ratio_milli: u32, attack_us: u32, release_us: u32, range_millidb: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuCompressor {
+    enabled: bool
+    threshold_millidb: i32
+    ratio_milli: u32
+    attack_us: u32
+    release_us: u32
+    knee_millidb: u32
+    makeup_millidb: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuLimiter { enabled: bool, ceiling_millidb: i32, release_us: u32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuRack {
+    bypass: bool
+    delay: AuDelay
+    inverted: bool
+    high_pass: AuHighPass
+    eq_enabled: bool
+    bands: Vec<AuBand>
+    gate: AuGate
+    expander: AuExpander
+    compressor: AuCompressor
+    limiter: AuLimiter
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuDsp {
+    input: str
+    name: str
+    generation: str
+    fingerprint: str
+    locked: bool
+    /// Live switches differ from the saved rack. The next edit saves them too.
+    switched_live: bool
+    rack: AuRack
+}
+
+// ---- Parameters ----------------------------------------------------------
+
+priv fn au_on() -> AgentParam { agent_param("enabled", .Flag, "True turns it on, false off.") }
+
+priv fn au_amount(name: str, low: u32, high: u32, about: str) -> AgentParam {
+    agent_param(name, .Int { low: low.to_i64(), high: high.to_i64() }, about)
+}
+
+/// A level at or below 0 dB.
+priv fn au_level(name: str, low: i32) -> AgentParam {
+    agent_param(name, .Int { low: low.to_i64(), high: 0 }, "Thousandths of a dB.")
+}
+
+priv fn au_time(name: str, low: u32 = freemix.protocol.MIN_DSP_DESK_TIME_US, high: u32 = freemix.protocol.MAX_DSP_DESK_TIME_US) -> AgentParam {
+    au_amount(name, low, high, "Microseconds.")
+}
+
+priv fn au_ratio() -> AgentParam {
+    au_amount("ratioMilli", freemix.protocol.MIN_DSP_DESK_RATIO_MILLI, freemix.protocol.MAX_DSP_DESK_RATIO_MILLI, "Thousandths. 2000 is 2:1.")
+}
+
+priv fn au_range() -> AgentParam {
+    au_amount("rangeMillidb", 0, freemix.protocol.MAX_DSP_DESK_RANGE_MILLIDB, "Most reduction, in thousandths of a dB.")
+}
+
+priv fn au_bypass_params() -> Vec<AgentParam> { [agent_param("bypass", .Flag, "True skips the whole rack.")] }
+
+priv fn au_delay_params() -> Vec<AgentParam> { [au_on(), au_time("delayUs", 0, freemix.protocol.MAX_MIXER_DSP_DELAY_US)] }
+
+priv fn au_polarity_params() -> Vec<AgentParam> { [agent_param("inverted", .Flag, "True inverts the polarity.")] }
+
+priv fn au_high_pass_params() -> Vec<AgentParam> {
+    [au_on(), au_amount("frequencyHz", freemix.protocol.MIN_MIXER_HIGH_PASS_HZ, freemix.protocol.MAX_MIXER_HIGH_PASS_HZ, "Cutoff in Hz.")]
+}
+
+priv fn au_band_params() -> Vec<AgentParam> {
+    let gain = freemix.protocol.MAX_DSP_DESK_BAND_MILLIDB.to_i64()
+    [au_on(), agent_param("kind", .Choice(["low_shelf", "peak", "high_shelf"]), "Shape of the band."),
+        au_amount("frequencyHz", freemix.protocol.MIN_DSP_DESK_BAND_HZ, freemix.protocol.MAX_DSP_DESK_BAND_HZ, "Hz."),
+        agent_param("gainMillidb", .Int { low: -gain, high: gain }, "Thousandths of a dB. 0 is flat."),
+        au_amount("qMilli", freemix.protocol.MIN_DSP_DESK_Q_MILLI, freemix.protocol.MAX_DSP_DESK_Q_MILLI, "Q in thousandths.")]
+}
+
+priv fn au_gate_params() -> Vec<AgentParam> {
+    [au_on(), au_level("thresholdMillidb", freemix.protocol.MIN_MIXER_GATE_MILLIDB), au_range(), au_time("attackUs"), au_time("holdUs", 0),
+        au_time("releaseUs", freemix.protocol.MIN_DSP_DESK_TIME_US, freemix.protocol.MAX_DSP_DESK_GATE_RELEASE_US)]
+}
+
+priv fn au_expander_params() -> Vec<AgentParam> {
+    [au_on(), au_level("thresholdMillidb", freemix.protocol.MIN_MIXER_GATE_MILLIDB), au_ratio(), au_time("attackUs"),
+        au_time("releaseUs", freemix.protocol.MIN_DSP_DESK_TIME_US, freemix.protocol.MAX_DSP_DESK_GATE_RELEASE_US), au_range()]
+}
+
+priv fn au_compressor_params() -> Vec<AgentParam> {
+    let knee = freemix.protocol.MAX_DSP_DESK_KNEE_MILLIDB
+    [au_on(), au_level("thresholdMillidb", freemix.protocol.MIN_DSP_DESK_COMPRESSOR_MILLIDB), au_ratio(), au_time("attackUs"), au_time("releaseUs"),
+        au_amount("kneeMillidb", 0, knee, "Thousandths of a dB."), au_amount("makeupMillidb", 0, knee, "Make-up gain in thousandths of a dB.")]
+}
+
+priv fn au_limiter_params() -> Vec<AgentParam> {
+    [au_on(), au_level("ceilingMillidb", freemix.protocol.MIN_MIXER_CEILING_MILLIDB), au_time("releaseUs")]
+}
+
+/// The members of a rack, as `dsp.get` returns it.
+priv fn au_rack_params() -> Vec<AgentParam> {
+    [agent_param("bypass", .Flag, ""), agent_param("delay", .Object, ""), agent_param("inverted", .Flag, ""),
+        agent_param("highPass", .Object, ""), agent_param("eqEnabled", .Flag, ""),
+        agent_param("bands", .Array { limit: freemix.protocol.DSP_DESK_BANDS }, ""), agent_param("gate", .Object, ""),
+        agent_param("expander", .Object, ""), agent_param("compressor", .Object, ""), agent_param("limiter", .Object, "")]
+}
+
+priv fn au_dsp_write(name: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    let guards: Vec<AgentParam> = [agent_param("input", .Id, "Input ID."),
+        agent_param("generation", .Counter, "The input's generation from dsp.get. Refused if the input was replaced or reopened since."),
+        agent_param("fingerprint", .Counter, "The rack's fingerprint from dsp.get. Refused if it changed since, also by a live switch.")]
+    agent_spec("dsp.${name}", "${about} A project edit that is heard at once.", .Audio, GX_EDIT, true, au_with(guards, more))
+}
+
+priv fn au_dsp_specs(mut out: Vec<AgentSpec>) {
+    out.push(agent_spec("dsp.get", "Reads the whole processing rack of an input strip, live switches included, with the guards that changes need.",
+        .Audio, "inspect", false, [agent_param("input", .Id, "Input ID.")]))
+    out.push(au_dsp_write("setBypass", "Bypasses the whole rack or uses it again.", au_bypass_params()))
+    out.push(au_dsp_write("setDelay", "Sets the delay.", au_delay_params()))
+    out.push(au_dsp_write("setPolarity", "Sets the polarity.", au_polarity_params()))
+    out.push(au_dsp_write("setHighPass", "Sets the high-pass filter.", au_high_pass_params()))
+    out.push(au_dsp_write("setEq", "Turns the whole EQ on or off. Each band has its own switch too.", [au_on()]))
+    out.push(au_dsp_write("setBand", "Replaces one EQ band.",
+        au_with([agent_param("band", .Int { low: 0, high: freemix.protocol.DSP_DESK_BANDS.to_i64() - 1 }, "Index in rack.bands, from 0.")], au_band_params())))
+    out.push(au_dsp_write("setGate", "Replaces the gate.", au_gate_params()))
+    out.push(au_dsp_write("setExpander", "Replaces the expander.", au_expander_params()))
+    out.push(au_dsp_write("setCompressor", "Replaces the compressor.", au_compressor_params()))
+    out.push(au_dsp_write("setLimiter", "Replaces the limiter.", au_limiter_params()))
+    out.push(au_dsp_write("setRack", "Replaces the whole rack as one undo step, for example with that of another strip.",
+        [agent_param("rack", .Object, "A complete rack as dsp.get returns it, with all five bands.")]))
+    out.push(au_dsp_write("reset", "Returns the whole rack to a new strip's: everything off and flat.", []))
+}
+
+// ---- Arguments -----------------------------------------------------------
+
+/// Each reads a stage from checked arguments or from a checked rack member.
+priv fn au_band(v: std.json.Value) -> freemix.protocol.DspDeskBand fails { AgentError } {
+    freemix.protocol.DspDeskBand {
+        enabled: agent_bool(v, "enabled")?,
+        kind: match agent_text(v, "kind")? {
+            "low_shelf" => .LowShelf, "peak" => .Peak, "high_shelf" => .HighShelf, _ => fail agent_bad("kind"),
+        },
+        frequency_hz: au_u32(v, "frequencyHz")?, gain_millidb: au_i32(v, "gainMillidb")?, q_milli: au_u32(v, "qMilli")?,
+    }
+}
+
+priv fn au_gate(v: std.json.Value) -> freemix.protocol.DspDeskGate fails { AgentError } {
+    freemix.protocol.DspDeskGate {
+        enabled: agent_bool(v, "enabled")?, threshold_millidb: au_i32(v, "thresholdMillidb")?, range_millidb: au_u32(v, "rangeMillidb")?,
+        attack_us: au_u32(v, "attackUs")?, hold_us: au_u32(v, "holdUs")?, release_us: au_u32(v, "releaseUs")?,
+    }
+}
+
+priv fn au_expander(v: std.json.Value) -> freemix.protocol.DspDeskExpander fails { AgentError } {
+    freemix.protocol.DspDeskExpander {
+        enabled: agent_bool(v, "enabled")?, threshold_millidb: au_i32(v, "thresholdMillidb")?, ratio_milli: au_u32(v, "ratioMilli")?,
+        attack_us: au_u32(v, "attackUs")?, release_us: au_u32(v, "releaseUs")?, range_millidb: au_u32(v, "rangeMillidb")?,
+    }
+}
+
+priv fn au_compressor(v: std.json.Value) -> freemix.protocol.DspDeskCompressor fails { AgentError } {
+    freemix.protocol.DspDeskCompressor {
+        enabled: agent_bool(v, "enabled")?, threshold_millidb: au_i32(v, "thresholdMillidb")?, ratio_milli: au_u32(v, "ratioMilli")?,
+        attack_us: au_u32(v, "attackUs")?, release_us: au_u32(v, "releaseUs")?, knee_millidb: au_u32(v, "kneeMillidb")?,
+        makeup_millidb: au_u32(v, "makeupMillidb")?,
+    }
+}
+
+priv fn au_limiter(v: std.json.Value) -> freemix.protocol.DspDeskLimiter fails { AgentError } {
+    freemix.protocol.DspDeskLimiter {
+        enabled: agent_bool(v, "enabled")?, ceiling_millidb: au_i32(v, "ceilingMillidb")?, release_us: au_u32(v, "releaseUs")?,
+    }
+}
+
+/// A nested object with exactly these members, each in its range.
+priv fn au_member(args: std.json.Value, name: str, params: Vec<AgentParam>) -> std.json.Value fails { AgentError } {
+    let .Some(found) = args.get_view(name) else { fail agent_bad(name) }
+    let member = found.to_owned()
+    agent_validate(params, member)?
+    move member
+}
+
+priv fn au_rack(args: std.json.Value) -> freemix.protocol.DspDeskRack fails { AgentError } {
+    let r = au_member(args, "rack", au_rack_params())?
+    let delay = au_member(r, "delay", au_delay_params())?
+    let high_pass = au_member(r, "highPass", au_high_pass_params())?
+    let .Some(list) = r.get_view("bands") else { fail agent_bad("bands") }
+    if list.len() != freemix.protocol.DSP_DESK_BANDS { fail agent_bad("bands") }
+    let bands: Vec<freemix.protocol.DspDeskBand> = []
+    for i in 0..list.len() {
+        let .Some(found) = list.at_view(i) else { fail agent_bad("bands") }
+        let row = found.to_owned()
+        agent_validate(au_band_params(), row)?
+        bands.push(au_band(row)?)
+    }
+    freemix.protocol.DspDeskRack {
+        bypass: agent_bool(r, "bypass")?, delay_enabled: agent_bool(delay, "enabled")?, delay_us: au_u32(delay, "delayUs")?,
+        invert_polarity: agent_bool(r, "inverted")?, high_pass_enabled: agent_bool(high_pass, "enabled")?,
+        high_pass_hz: au_u32(high_pass, "frequencyHz")?, eq_enabled: agent_bool(r, "eqEnabled")?, bands: move bands,
+        gate: au_gate(au_member(r, "gate", au_gate_params())?)?,
+        expander: au_expander(au_member(r, "expander", au_expander_params())?)?,
+        compressor: au_compressor(au_member(r, "compressor", au_compressor_params())?)?,
+        limiter: au_limiter(au_member(r, "limiter", au_limiter_params())?)?,
+    }
+}
+
+priv fn au_dsp_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "dsp.get" {
+        let request = freemix.protocol.DspDeskRequest { request_id: id.clone(), query: freemix.protocol.DspDeskQuery { input: au_input(args)? } }
+        request.validate() catch { e => fail gx_wire(e) }
+        return .Ask(.DspDeskRequest(request))
+    }
+    let operation: freemix.protocol.DspDeskOperation = match path {
+        "dsp.setBypass" => .Bypass { bypass: agent_bool(args, "bypass")? },
+        "dsp.setDelay" => .Delay { enabled: agent_bool(args, "enabled")?, delay_us: au_u32(args, "delayUs")? },
+        "dsp.setPolarity" => .Polarity { inverted: agent_bool(args, "inverted")? },
+        "dsp.setHighPass" => .HighPass { enabled: agent_bool(args, "enabled")?, frequency_hz: au_u32(args, "frequencyHz")? },
+        "dsp.setEq" => .Eq { enabled: agent_bool(args, "enabled")? },
+        "dsp.setBand" => .Band { band: au_u32(args, "band")?, settings: au_band(args)? },
+        "dsp.setGate" => .Gate { settings: au_gate(args)? },
+        "dsp.setExpander" => .Expander { settings: au_expander(args)? },
+        "dsp.setCompressor" => .Compressor { settings: au_compressor(args)? },
+        "dsp.setLimiter" => .Limiter { settings: au_limiter(args)? },
+        "dsp.setRack" => .Rack { rack: au_rack(args)? },
+        "dsp.reset" => .Rack { rack: freemix.protocol.DspDeskRack.neutral() },
+        _ => fail agent_unsupported(),
+    }
+    let command = freemix.protocol.DspDeskCommand {
+        input: au_input(args)?, generation: agent_counter(args, "generation")?, fingerprint: agent_fingerprint(args)?, operation,
+    }
+    command.validate() catch { e => fail gx_wire(e) }
+    .Change(.Dsp { operation: command })
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn au_rack_shown(r: freemix.protocol.DspDeskRack) -> AuRack {
+    let bands: Vec<AuBand> = []
+    for b in r.bands {
+        bands.push(AuBand {
+            enabled: b.enabled, kind: match b.kind { .LowShelf => "low_shelf", .Peak => "peak", .HighShelf => "high_shelf" },
+            frequency_hz: b.frequency_hz, gain_millidb: b.gain_millidb, q_milli: b.q_milli,
+        })
+    }
+    AuRack {
+        bypass: r.bypass, delay: AuDelay { enabled: r.delay_enabled, delay_us: r.delay_us }, inverted: r.invert_polarity,
+        high_pass: AuHighPass { enabled: r.high_pass_enabled, frequency_hz: r.high_pass_hz }, eq_enabled: r.eq_enabled, bands: move bands,
+        gate: AuGate {
+            enabled: r.gate.enabled, threshold_millidb: r.gate.threshold_millidb, range_millidb: r.gate.range_millidb,
+            attack_us: r.gate.attack_us, hold_us: r.gate.hold_us, release_us: r.gate.release_us,
+        },
+        expander: AuExpander {
+            enabled: r.expander.enabled, threshold_millidb: r.expander.threshold_millidb, ratio_milli: r.expander.ratio_milli,
+            attack_us: r.expander.attack_us, release_us: r.expander.release_us, range_millidb: r.expander.range_millidb,
+        },
+        compressor: AuCompressor {
+            enabled: r.compressor.enabled, threshold_millidb: r.compressor.threshold_millidb, ratio_milli: r.compressor.ratio_milli,
+            attack_us: r.compressor.attack_us, release_us: r.compressor.release_us, knee_millidb: r.compressor.knee_millidb,
+            makeup_millidb: r.compressor.makeup_millidb,
+        },
+        limiter: AuLimiter { enabled: r.limiter.enabled, ceiling_millidb: r.limiter.ceiling_millidb, release_us: r.limiter.release_us },
+    }
+}
+
+priv fn au_dsp_data(s: freemix.protocol.DspDeskState) -> std.json.Value fails { AgentError } {
+    agent_value(AuDsp {
+        input: "${s.input.value}", name: au_label(s.name, "Input ${s.input.value}"), generation: "${s.generation}",
+        fingerprint: "${s.fingerprint}", locked: s.locked, switched_live: s.switched_live, rack: au_rack_shown(s.rack),
+    })?
+}

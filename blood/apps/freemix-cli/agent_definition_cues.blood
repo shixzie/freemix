@@ -1,0 +1,340 @@
+namespace freemix_cli_main
+
+// Cue list definitions. A cue is written the way it is read. Saving a step
+// fires nothing, and the daemon checks the rights of every step again when
+// somebody fires it. Script and page steps are named but cannot be written.
+
+/// `kind` says which of the other members apply.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdStep {
+    kind: str
+    input: Option<str> = .None
+    field: Option<str> = .None
+    text: Option<str> = .None
+    set: Option<str> = .None
+    add: Option<str> = .None
+    action: Option<str> = .None
+    frame: Option<str> = .None
+    frames: Option<u32> = .None
+    millis: Option<u32> = .None
+    target: Option<str> = .None
+    on: Option<bool> = .None
+    channel: Option<u8> = .None
+    muted: Option<bool> = .None
+    gain_millidb: Option<i64> = .None
+    list: Option<str> = .None
+    cue: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdCue {
+    cue: str
+    name: str
+    auto_follow: bool
+    steps: Vec<AdStep>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdCueSheet {
+    list: str
+    name: str
+    unavailable: Option<str>
+    /// The list whose timer has to be stopped before this one is edited.
+    busy_list: Option<str>
+    offset: u32
+    total: u32
+    next: Option<u32>
+    cues: Vec<std.json.Value>
+}
+
+priv const AD_STEPS: str = "Rows {kind, ...}: cut; take, title_on or title_off {input}; fade {input, frames}; title_text {input, field, text}; title_number {input, field, set or add: decimal string}; media {input, action: play|pause|stop|restart|next|previous|seek, frame for seek: decimal string}; stream {target, on}; overlay {input, channel}; audio_mute {input, muted}; audio_gain {input, gainMillidb}; wait {frames}; delay {millis}; cue {list, cue}. IDs are strings; input also takes preview, program or selected."
+
+priv fn ad_cue_write(path: str, about: str, more: Vec<AgentParam> = []) -> AgentSpec {
+    let params: Vec<AgentParam> = [agent_param("list", .Id, "Cue list ID from cues.list.")]
+    for p in more { params.push(p.clone()) }
+    agent_spec(path, about, .Graphics, GX_EDIT, true, params)
+}
+
+priv fn ad_cue_specs(mut out: Vec<AgentSpec>) {
+    let name = agent_param("name", .Text { bytes: freemix.protocol.MAX_CUE_NAME_BYTES }, "Nonblank name.")
+    let cue = agent_param("cue", .Id, "Cue ID from cuesheets.get.")
+    let place = agent_param("index", .Int { low: 0, high: freemix.protocol.MAX_CUES.to_i64() - 1 }, "Place in the list, from 0. At the end without it.", true)
+    let follow = agent_param("autoFollow", .Flag, "Whether the next cue fires after this one.")
+    let steps = agent_param("steps", .Array { limit: freemix.protocol.MAX_CUE_ACTIONS }, AD_STEPS)
+    let cues = "Rows {cue: ID, name, autoFollow, steps}, as cuesheets.get returns them."
+    let busy = "Refused while a timer can still reach the list."
+
+    out.push(agent_spec("cuesheets.get", "Reads what a cue list's cues do, with their title texts. cues.list has the list IDs. busyList is the list to stop before editing.",
+        .Graphics, GX_READ, false, gx_page_params([agent_param("list", .Id, "Cue list ID from cues.list.")])))
+    out.push(agent_spec("cuesheets.create", "Adds a cue list. Nothing fires.", .Graphics, GX_EDIT, true, [
+        agent_param("list", .Id, "An ID that no cue list in cues.list has."), name.clone(),
+        agent_param("cues", .Array { limit: freemix.protocol.MAX_CUES }, "${cues} Empty without it.", true),
+        agent_param("index", .Int { low: 0, high: freemix.protocol.MAX_CUE_LISTS.to_i64() - 1 }, "Place among the lists, from 0. Last without it.", true),
+    ]))
+    out.push(ad_cue_write("cuesheets.rename", "Renames a cue list.", [name.clone()]))
+    out.push(ad_cue_write("cuesheets.replace", "Replaces a cue list whole: cues left out are removed. ${busy}", [name.clone(),
+        agent_param("cues", .Array { limit: freemix.protocol.MAX_CUES }, "Every cue in order. ${cues}")]))
+    out.push(ad_cue_write("cuesheets.addCue", "Adds a cue. ${busy}", [
+        agent_param("cue", .Id, "An ID that no cue of the list has."), name.clone(), follow.clone(), steps.clone(), place]))
+    out.push(ad_cue_write("cuesheets.replaceCue", "Replaces a cue whole, where it stands. ${busy}", [cue.clone(), name, follow, steps]))
+    out.push(ad_cue_write("cuesheets.moveCue", "Moves a cue in its list, which changes what GO fires next. ${busy}", [cue.clone(),
+        agent_param("index", .Int { low: 0, high: freemix.protocol.MAX_CUES.to_i64() - 1 }, "Place afterwards, from 0.")]))
+    out.push(ad_cue_write("cuesheets.removeCue", "Removes a cue. Refused while another cue or a shortcut fires it. ${busy}", [cue]))
+    out.push(ad_cue_write("cuesheets.remove", "Removes a cue list. Refused while a cue or shortcut uses it. ${busy}"))
+    out.push(agent_spec("cuesheets.reorder", "Puts the cue lists in another order.", .Graphics, GX_EDIT, true, [
+        agent_param("lists", .Array { limit: freemix.protocol.MAX_CUE_LISTS }, "Every cue list ID once, in the new order."),
+    ]))
+}
+
+// ---- Steps ---------------------------------------------------------------
+
+/// The members a step has, in the order they are declared.
+priv fn ad_step_members(s: AdStep) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.input.is_some() { out.push("input") }
+    if s.field.is_some() { out.push("field") }
+    if s.text.is_some() { out.push("text") }
+    if s.set.is_some() { out.push("set") }
+    if s.add.is_some() { out.push("add") }
+    if s.action.is_some() { out.push("action") }
+    if s.frame.is_some() { out.push("frame") }
+    if s.frames.is_some() { out.push("frames") }
+    if s.millis.is_some() { out.push("millis") }
+    if s.target.is_some() { out.push("target") }
+    if s.on.is_some() { out.push("on") }
+    if s.channel.is_some() { out.push("channel") }
+    if s.muted.is_some() { out.push("muted") }
+    if s.gain_millidb.is_some() { out.push("gainMillidb") }
+    if s.list.is_some() { out.push("list") }
+    if s.cue.is_some() { out.push("cue") }
+    out
+}
+
+/// Exactly the members its kind takes, so that none is dropped unnoticed.
+priv fn ad_step_needs(s: AdStep) -> Vec<str> fails { AgentError } {
+    match s.kind {
+        "cut" => [],
+        "take" | "title_on" | "title_off" => ["input"],
+        "fade" => ["input", "frames"],
+        "title_text" => ["input", "field", "text"],
+        "title_number" => if s.add.is_some() { ["input", "field", "add"] } else { ["input", "field", "set"] },
+        "media" => if (s.action ?? "") == "seek" { ["input", "action", "frame"] } else { ["input", "action"] },
+        "stream" => ["target", "on"],
+        "overlay" => ["input", "channel"],
+        "audio_mute" => ["input", "muted"],
+        "audio_gain" => ["input", "gainMillidb"],
+        "wait" => ["frames"],
+        "delay" => ["millis"],
+        "cue" => ["list", "cue"],
+        "script" | "page" => fail ad_unsupported("A cue with a script or page step"),
+        _ => fail agent_bad("steps"),
+    }
+}
+
+priv fn ad_step_input(s: AdStep) -> freemix.protocol.WireInputTarget fails { AgentError } {
+    freemix.protocol.WireInputTarget.from_token(s.input ?? "") ?? fail agent_bad("steps")
+}
+
+priv fn ad_step_id(text: Option<str>) -> u64 fails { AgentError } { gx_nested_id(text ?? "", "steps")? }
+
+priv fn ad_step_number(text: Option<str>) -> i64 fails { AgentError } {
+    freemix.protocol.parse_canonical_i64(text ?? "") ?? fail agent_bad("steps")
+}
+
+priv fn ad_step_media(s: AdStep) -> freemix.protocol.CueEditMedia fails { AgentError } {
+    match (s.action ?? "") {
+        "play" => .Play,
+        "pause" => .Pause,
+        "stop" => .Stop,
+        "restart" => .Restart,
+        "next" => .Next,
+        "previous" => .Previous,
+        "seek" => .Seek { frame: freemix.protocol.parse_canonical_u64(s.frame ?? "") ?? fail agent_bad("steps") },
+        _ => fail agent_bad("steps"),
+    }
+}
+
+/// The defaults below are never used: the members were just counted.
+priv fn ad_wire_step(s: AdStep) -> freemix.protocol.CueEditStep fails { AgentError } {
+    if ad_step_members(s) != ad_step_needs(s)? { fail agent_bad("steps") }
+    match s.kind {
+        "cut" => .Cut,
+        "take" => .Take { input: ad_step_input(s)? },
+        "title_on" => .TitleOn { input: ad_step_input(s)? },
+        "title_off" => .TitleOff { input: ad_step_input(s)? },
+        "fade" => .Fade { input: ad_step_input(s)?, duration_frames: s.frames ?? 0 },
+        "title_text" => .TitleText { input: ad_step_input(s)?, field: ad_step_id(s.field)?, text: s.text.clone() ?? "" },
+        "title_number" => {
+            let update: freemix.protocol.CueEditNumber = if s.add.is_some() { .Add { delta: ad_step_number(s.add)? } }
+                else { .Set { value: ad_step_number(s.set)? } }
+            .TitleNumber { input: ad_step_input(s)?, field: ad_step_id(s.field)?, update }
+        },
+        "media" => .Media { input: ad_step_input(s)?, operation: ad_step_media(s)? },
+        "stream" => .Stream { target: ad_step_id(s.target)?, on: s.on ?? false },
+        "overlay" => .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: s.channel ?? 0 }, input: ad_step_input(s)? },
+        "audio_mute" => .AudioMute { input: ad_step_input(s)?, muted: s.muted ?? false },
+        "audio_gain" => .AudioGain { input: ad_step_input(s)?, gain_millidb: s.gain_millidb ?? 0 },
+        "wait" => .Wait { frames: s.frames ?? 0 },
+        "delay" => .Delay { millis: s.millis ?? 0 },
+        "cue" => .Cue { list: ad_step_id(s.list)?, cue: ad_step_id(s.cue)? },
+        _ => fail agent_bad("steps"),
+    }
+}
+
+priv fn ad_step(step: freemix.protocol.CueEditStep) -> AdStep {
+    let out = AdStep { kind: "cut" }
+    if step.target() is .Some(target) { out.input = .Some(target.token()) }
+    match step {
+        .Cut => {},
+        .Take { .. } => { out.kind = "take" },
+        .TitleOn { .. } => { out.kind = "title_on" },
+        .TitleOff { .. } => { out.kind = "title_off" },
+        .Fade { duration_frames, .. } => {
+            out.kind = "fade"
+            out.frames = .Some(duration_frames)
+        },
+        .TitleText { field, text, .. } => {
+            out.kind = "title_text"
+            out.field = .Some("${field}")
+            out.text = .Some(text.clone())
+        },
+        .TitleNumber { field, update, .. } => {
+            out.kind = "title_number"
+            out.field = .Some("${field}")
+            match update {
+                .Set { value } => { out.set = .Some("${value}") },
+                .Add { delta } => { out.add = .Some("${delta}") },
+            }
+        },
+        .Media { operation, .. } => {
+            out.kind = "media"
+            if operation is .Seek { frame } { out.frame = .Some("${frame}") }
+            out.action = .Some(match operation {
+                .Play => "play", .Pause => "pause", .Stop => "stop", .Restart => "restart",
+                .Next => "next", .Previous => "previous", .Seek { .. } => "seek",
+            })
+        },
+        .Stream { target, on } => {
+            out.kind = "stream"
+            out.target = .Some("${target}")
+            out.on = .Some(on)
+        },
+        .Overlay { channel, .. } => {
+            out.kind = "overlay"
+            out.channel = .Some(channel.number)
+        },
+        .AudioMute { muted, .. } => {
+            out.kind = "audio_mute"
+            out.muted = .Some(muted)
+        },
+        .AudioGain { gain_millidb, .. } => {
+            out.kind = "audio_gain"
+            out.gain_millidb = .Some(gain_millidb)
+        },
+        .Wait { frames } => {
+            out.kind = "wait"
+            out.frames = .Some(frames)
+        },
+        .Delay { millis } => {
+            out.kind = "delay"
+            out.millis = .Some(millis)
+        },
+        .Cue { list, cue } => {
+            out.kind = "cue"
+            out.list = .Some("${list}")
+            out.cue = .Some("${cue}")
+        },
+        .Script { .. } => { out.kind = "script" },
+        .Page { .. } => { out.kind = "page" },
+    }
+    out
+}
+
+// ---- Requests ------------------------------------------------------------
+
+priv fn ad_wire_steps(rows: Vec<AdStep>) -> Vec<freemix.protocol.CueEditStep> fails { AgentError } {
+    let out: Vec<freemix.protocol.CueEditStep> = []
+    for row in rows { out.push(ad_wire_step(row)?) }
+    out
+}
+
+/// A cue whose members are the method's own arguments.
+priv fn ad_cue(args: std.json.Value) -> freemix.protocol.CueEditCue fails { AgentError } {
+    freemix.protocol.CueEditCue {
+        id: agent_id(args, "cue")?, name: agent_text(args, "name")?, auto_follow: agent_bool(args, "autoFollow")?,
+        steps: ad_wire_steps(ad_rows<AdStep>(args, "steps", freemix.protocol.MAX_CUE_ACTIONS)?)?,
+    }
+}
+
+priv fn ad_cue_list(args: std.json.Value) -> freemix.protocol.CueEditList fails { AgentError } {
+    let cues: Vec<freemix.protocol.CueEditCue> = []
+    for row in ad_rows<AdCue>(args, "cues", freemix.protocol.MAX_CUES)? {
+        cues.push(freemix.protocol.CueEditCue {
+            id: gx_nested_id(row.cue, "cues")?, name: row.name.clone(), auto_follow: row.auto_follow, steps: ad_wire_steps(row.steps)?,
+        })
+    }
+    freemix.protocol.CueEditList { list: agent_id(args, "list")?, name: agent_text(args, "name")?, cues }
+}
+
+priv fn ad_cue_command(path: str, args: std.json.Value) -> freemix.protocol.CueEditCommand fails { AgentError } {
+    match path {
+        "cuesheets.create" => .Create { definition: ad_cue_list(args)?, index: ad_index(args, freemix.protocol.MAX_CUE_LISTS)? },
+        "cuesheets.rename" => .Rename { list: agent_id(args, "list")?, name: agent_text(args, "name")? },
+        "cuesheets.replace" => {
+            // Left out, it would empty the list.
+            if !agent_has(args, "cues") { fail agent_bad("cues") }
+            .Replace { definition: ad_cue_list(args)? }
+        },
+        "cuesheets.addCue" => .AddCue { list: agent_id(args, "list")?, cue: ad_cue(args)?, index: ad_index(args, freemix.protocol.MAX_CUES)? },
+        "cuesheets.replaceCue" => .ReplaceCue { list: agent_id(args, "list")?, cue: ad_cue(args)? },
+        "cuesheets.moveCue" => .MoveCue {
+            list: agent_id(args, "list")?, cue: agent_id(args, "cue")?,
+            index: gx_int(args, "index", 0, freemix.protocol.MAX_CUES.to_i64() - 1)?.to_u32(),
+        },
+        "cuesheets.removeCue" => .RemoveCue { list: agent_id(args, "list")?, cue: agent_id(args, "cue")? },
+        "cuesheets.remove" => .Remove { list: agent_id(args, "list")? },
+        "cuesheets.reorder" => .Reorder { lists: ad_ids(args, "lists", freemix.protocol.MAX_CUE_LISTS)? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn ad_cue_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "cuesheets.get" {
+        let request = freemix.protocol.CueEditRequest { request_id: id.clone(), list: agent_id(args, "list")?, first: gx_offset(args)? }
+        request.validate() catch { e => fail gx_wire(e) }
+        return .Ask(.CueEditRequest(request))
+    }
+    let operation = ad_cue_command(path, args)?
+    operation.validate() catch { e => fail gx_wire(e) }
+    .Change(.CueEdit { operation })
+}
+
+// ---- Answers -------------------------------------------------------------
+
+/// The request has no place for a revision, so the page's own is compared.
+priv fn ad_cue_data(asked: freemix.protocol.CueEditRequest, at: Option<u64>, m: freemix.protocol.CueEditMessage)
+    -> std.json.Value fails { AgentError } {
+    match m.reply {
+        .Unknown { list } => {
+            if list != asked.list { fail gx_mismatch() }
+            fail gx_missing("cue list")
+        },
+        .Sheet { sheet } => {
+            if sheet.list != asked.list || sheet.first != asked.first { fail gx_mismatch() }
+            gx_same_revision(at, m.revision)?
+            let cues: Vec<std.json.Value> = []
+            for cue in sheet.cues {
+                let steps: Vec<AdStep> = []
+                for step in cue.steps { steps.push(ad_step(step)) }
+                cues.push(ad_lean(agent_value(AdCue { cue: "${cue.id}", name: cue.name.clone(), auto_follow: cue.auto_follow, steps })?))
+            }
+            agent_value(AdCueSheet {
+                list: "${sheet.list}", name: sheet.name.clone(), unavailable: sheet.unavailable.clone(), busy_list: agent_wide(sheet.busy),
+                offset: sheet.first, total: sheet.total, next: m.next_first(), cues: move cues,
+            })?
+        },
+    }
+}

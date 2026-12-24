@@ -1,0 +1,263 @@
+namespace freemix_cli_main
+
+// The two streams of one MCP client. Requests run one at a time, in order.
+//
+// Cancellation. Whatever the client has already sent is read before a request
+// starts, before each call it makes, and once more before it is answered.
+// - A request that has not started is dropped. Nothing runs or is answered.
+// - A running request stops before its next call. A call that was already sent
+//   is finished, never undone.
+// - A cancelled request gets no answer and no more progress, as the protocol
+//   demands. What it did is kept for the resource `freemix://cancelled`.
+// - A cancellation that comes too late, or names no such request, is ignored.
+
+/// Input held for requests that wait their turn. Past this, nothing more is
+/// read until a request has been taken, and a cancellation is not seen either.
+priv const MCP_HELD_BYTES: u64 = 1048576
+
+/// Whether reading standard input would return at once.
+priv service McpInput {
+    fn waiting() -> bool
+}
+
+/// Asks how many bytes standard input holds. That works for a pipe and for a
+/// socket. The end of input counts as nothing; the next read finds it.
+priv layer McpStdin: McpInput needs { std.sys.Net } {
+    fn waiting() -> bool {
+        // A Windows pipe has no such question. There, a cancellation is only
+        // seen when it arrives together with earlier input.
+        if std.os.target() is .Windows { return false }
+        let input = std.os.from_raw(0)
+        let count = (try std.sys.Net.readable(input)).ok() ?? 0u64
+        let _ = std.os.into_raw(move input)
+        count > 0
+    }
+}
+
+priv enum McpNext {
+    Line(McpLine)
+    /// The exit status.
+    Stop(u8)
+}
+
+priv service McpWire {
+    /// The next line that needs work, waiting for one if need be. If it is a
+    /// request, it is running from now on.
+    fn next() -> McpNext
+    /// Ends the running request. True if the client cancelled it.
+    fn finish() -> bool
+    /// Writes one message. `Some` is the exit status once the client is gone.
+    fn send(text: str) -> Option<u8>
+    /// Asked before each call of the running request.
+    fn before() fails { AgentError }
+    /// Told after each call that succeeded.
+    fn after(path: str)
+}
+
+priv struct McpHeld {
+    line: std.bytes.Bytes
+    /// Set while dropping the rest of a line that was too long.
+    dropping: bool = false
+    /// Each line with the bytes it came from.
+    queue: std.VecDeque<(McpLine, u64)>
+    held: u64 = 0
+    ended: bool = false
+    failed: bool = false
+    lost: Option<u8> = .None
+    /// The id of the running request as JSON, or "".
+    running: str = ""
+    cancelled: bool = false
+    /// The progress token of the running request as JSON, or "".
+    token: str = ""
+    calls: u64 = 0
+}
+
+priv fn mcp_held() -> std.sync.Mutex<McpHeld> {
+    let queue: std.VecDeque<(McpLine, u64)> = std.VecDeque.new()
+    std.sync.Mutex.new(McpHeld { line: std.bytes.Bytes.new(), queue: move queue })
+}
+
+/// Drops the waiting requests with this id, or marks the running one.
+priv fn mcp_cancel(mut h: McpHeld, id: str) {
+    if h.running == id { h.cancelled = true }
+    let found = false
+    for i in 0..h.queue.len() {
+        if h.queue.get(i) is .Some(item) {
+            if mcp_cancels(item.0, id) { found = true }
+        }
+    }
+    if !found { return }
+    let kept: std.VecDeque<(McpLine, u64)> = std.VecDeque.new()
+    while h.queue.pop_front() is .Some(item) {
+        if mcp_cancels(item.0, id) { h.held -= item.1 } else { kept.push_back(move item) }
+    }
+    h.queue = move kept
+}
+
+priv fn mcp_arrive(mut h: McpHeld, move line: McpLine, size: u64) {
+    if line is .Silent { return }
+    if line is .Cancel(id) {
+        let named = id.clone()
+        mcp_cancel(mut h, named)
+        return
+    }
+    h.held += size
+    h.queue.push_back((move line, size))
+}
+
+priv fn mcp_arrive_line(mut h: McpHeld) {
+    let size = h.line.len()
+    let read = mcp_read_bytes(h.line)
+    h.line.clear()
+    mcp_arrive(mut h, move read, size)
+}
+
+/// Splits what was read into lines. No more than one line's limit is kept.
+priv fn mcp_hear(mut h: McpHeld, chunk: std.bytes.Bytes) {
+    let from: u64 = 0
+    while from < chunk.len() {
+        let end = std.bytes.find_byte(chunk.view_of(), from, chunk.len(), '\n')
+        if !h.dropping && h.line.len() + (end - from) > MCP_LINE_BYTES {
+            h.dropping = true
+            h.line = std.bytes.Bytes.new()
+            mcp_arrive(mut h, .Reply(mcp_too_long()), 1)
+        }
+        if !h.dropping { h.line.push_bytes(chunk.view_of()[from..end]) }
+        if end < chunk.len() {
+            if !h.dropping { mcp_arrive_line(mut h) }
+            h.line.clear()
+            h.dropping = false
+        }
+        from = end + 1
+    }
+}
+
+/// Reads once, waiting for the client if it has sent nothing.
+priv fn mcp_pull(state: std.sync.Mutex<McpHeld>) needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.new()
+    match (try std.sys.Stdio.read_in(mut chunk)) {
+        .Ok(count) => state.with { mut h =>
+            if count > 0 {
+                mcp_hear(mut h, chunk)
+            } else {
+                h.ended = true
+                // A whole JSON object proves the last line is complete without its newline.
+                if h.line.len() > 0 { mcp_arrive_line(mut h) }
+            }
+        },
+        .Err(_) => state.with { mut h => h.failed = true },
+    }
+}
+
+/// Takes in what the client has already sent, without waiting for more.
+priv fn mcp_catch_up(state: std.sync.Mutex<McpHeld>) needs { std.sys.Stdio, McpInput } {
+    loop {
+        let open = state.with { h => !h.ended && !h.failed && h.held < MCP_HELD_BYTES }
+        if !open || !McpInput.waiting() { return }
+        mcp_pull(state)
+    }
+}
+
+/// Writes one line. A lost client is reported once and never written to again.
+priv fn mcp_put(state: std.sync.Mutex<McpHeld>, text: str) -> Option<u8> needs { std.sys.Stdio } {
+    let lost = state.with { h => h.lost }
+    if lost.is_some() { return lost }
+    let bytes = std.bytes.of_str("${text}\n")
+    let code: Option<u8> = match (try std.sys.Stdio.write_out_or_broken_pipe(bytes.view_of())) {
+        .Ok(true) => .None,
+        .Ok(false) => .Some(0u8),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: cannot write to standard output")
+            .Some(1u8)
+        },
+    }
+    state.with { mut h => h.lost = code }
+    code
+}
+
+/// Starts the request in `line`, if it is one.
+priv fn mcp_begin(mut h: McpHeld, line: McpLine) {
+    h.running = ""
+    h.token = ""
+    h.cancelled = false
+    h.calls = 0
+    if line is .Request { id, method, params } {
+        // The protocol does not let a client cancel this one.
+        if method != "initialize" { h.running = id.clone() }
+        if method == "tools/call" && mcp_text(params, "name") == .Some(AGENT_EXECUTE) { h.token = mcp_token(params) }
+    }
+}
+
+/// The streams of one client. It holds them until the client leaves.
+priv layer McpDesk: McpWire needs { std.sys.Stdio, McpInput } {
+    let state: std.sync.Mutex<McpHeld> = mcp_held()
+
+    fn next() -> McpNext {
+        loop {
+            mcp_catch_up(state)
+            let found: Option<McpNext> = state.with { mut h =>
+                match h.queue.pop_front() {
+                    .Some((line, size)) => {
+                        h.held -= size
+                        mcp_begin(mut h, line)
+                        .Some(.Line(move line))
+                    },
+                    .None => if h.failed { .Some(.Stop(1u8)) } else if h.ended { .Some(.Stop(0u8)) } else { .None },
+                }
+            }
+            match found {
+                .Some(.Stop(code)) => {
+                    if code != 0 { std.sys.Stdio.eprintln("error: cannot read standard input") }
+                    return .Stop(code)
+                },
+                .Some(step) => return step,
+                .None => mcp_pull(state),
+            }
+        }
+    }
+
+    fn finish() -> bool {
+        mcp_catch_up(state)
+        state.with { mut h =>
+            h.running = ""
+            h.token = ""
+            let cancelled = h.cancelled
+            h.cancelled = false
+            cancelled
+        }
+    }
+
+    fn send(text: str) -> Option<u8> { mcp_put(state, text) }
+
+    fn before() fails { AgentError } {
+        mcp_catch_up(state)
+        let (cancelled, lost) = state.with { h => (h.cancelled, h.lost.is_some()) }
+        if cancelled {
+            fail agent_error("cancelled", "The client cancelled the request before this call was sent. Changes in completed were accepted and are not undone.")
+        }
+        if lost { fail agent_error("client_gone", "The client stopped reading before this call was sent.") }
+    }
+
+    fn after(path: str) {
+        mcp_catch_up(state)
+        let note = state.with { mut h =>
+            if h.token == "" || h.cancelled { "" } else {
+                h.calls += 1
+                // There is no total: a program may skip calls that it contains.
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${h.token},\"progress\":${h.calls},\"message\":${std.json.encode("${path} finished")}}}"
+            }
+        }
+        if note != "" { let _ = mcp_put(state, note) }
+    }
+}
+
+/// The same methods, but each call first asks whether the request still stands.
+priv layer McpWatched: AgentMethods needs { AgentMethods, McpWire } {
+    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } { AgentMethods.check(path, fields)? }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        McpWire.before()?
+        let result = AgentMethods.invoke(path, args)?
+        McpWire.after(path)
+        result
+    }
+}

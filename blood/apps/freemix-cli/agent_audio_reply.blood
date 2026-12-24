@@ -1,0 +1,357 @@
+namespace freemix_cli_main
+
+// What an agent sees of the mixer, the microphone groups and the plugins. Each
+// answer is copied field by field, so a new wire field stays private until it
+// is added here. IDs, generations and fingerprints are decimal strings.
+
+@derive(std.Json)
+priv struct AgentAudioFader { gain_millidb: i32, muted: bool }
+
+@derive(std.Json)
+priv struct AgentAudioAux { aux: str, name: str, gain_millidb: i32, muted: bool }
+
+@derive(std.Json)
+priv struct AgentAudioSend { aux: str, enabled: bool, level_millidb: i32, pre_fader: bool }
+
+@derive(std.Json)
+priv struct AgentAudioDsp {
+    bypass: bool
+    delay_us: u32
+    inverted: bool
+    high_pass_enabled: bool
+    high_pass_hz: u32
+    eq_enabled: bool
+    gate_enabled: bool
+    gate_threshold_millidb: i32
+    compressor_enabled: bool
+    limiter_enabled: bool
+    limiter_ceiling_millidb: i32
+}
+
+@derive(std.Json)
+priv struct AgentAudioStrip {
+    input: str
+    name: str
+    label: str
+    group: Option<u8>
+    gain_millidb: i32
+    muted: bool
+    soloed: bool
+    follow_video: bool
+    pan_bp: i32
+    balance_bp: i32
+    delay_samples: u32
+    master_send: bool
+    sends: Vec<AgentAudioSend>
+    dsp: AgentAudioDsp
+    /// For people, such as `ch 1+2 of 8`. `mixer.patch` has the routes.
+    patch: str
+}
+
+@derive(std.Json)
+priv struct AgentAudioBus { bus: str, name: str, gain_millidb: i32, muted: bool }
+
+@derive(std.Json)
+priv struct AgentAudioStrips {
+    offset: u32
+    total: u32
+    next_offset: Option<u64>
+    /// On all pages.
+    soloed: u32
+    strips: Vec<AgentAudioStrip>
+    master: AgentAudioFader
+    aux: Vec<AgentAudioAux>
+}
+
+@derive(std.Json)
+priv struct AgentAudioBuses {
+    offset: u32
+    total: u32
+    next_offset: Option<u64>
+    buses: Vec<AgentAudioBus>
+    master: AgentAudioFader
+    aux: Vec<AgentAudioAux>
+}
+
+@derive(std.Json)
+priv struct AgentAudioRoute { channel: u32, side: str, gain_millidb: i32, inverted: bool }
+
+@derive(std.Json)
+priv struct AgentAudioPatch {
+    input: str
+    /// False: the strip follows the source's own layout.
+    mapped: bool
+    channels: Option<u8>
+    routes: Vec<AgentAudioRoute>
+}
+
+@derive(std.Json)
+priv struct AgentAudioMember { input: str, weight_milli: u64, priority: u64, enabled: bool }
+
+@derive(std.Json)
+priv struct AgentAudioGroup {
+    group: u64
+    name: str
+    enabled: bool
+    response_us: u64
+    hold_us: u64
+    threshold_millidb: i64
+    priority_duck_millidb: i64
+    hold_last: bool
+    members: Vec<AgentAudioMember>
+}
+
+@derive(std.Json)
+priv struct AgentAudioGroupLive { group: u64, eligible: u32, open: u32, held: bool }
+
+@derive(std.Json)
+priv struct AgentAudioMicLive {
+    input: str
+    group: u64
+    level_millionths: u32
+    eligible: bool
+    open: bool
+    ducked: bool
+    share_millionths: u32
+    gain_millionths: u32
+}
+
+@derive(std.Json)
+priv struct AgentAudioShares { frame: str, groups: Vec<AgentAudioGroupLive>, microphones: Vec<AgentAudioMicLive> }
+
+@derive(std.Json)
+priv struct AgentAudioMics { fingerprint: str, groups: Vec<AgentAudioGroup>, live: Option<AgentAudioShares> }
+
+@derive(std.Json)
+priv struct AgentAudioPluginLive {
+    phase: str
+    fault: Option<str>
+    edit_refused: bool
+    latency_frames: str
+    starts: str
+    dropped_blocks: str
+}
+
+@derive(std.Json)
+priv struct AgentAudioSlot {
+    slot: u64
+    label: str
+    bypassed: bool
+    saved_parameters: u32
+    has_state: bool
+    live: Option<AgentAudioPluginLive>
+}
+
+@derive(std.Json)
+priv struct AgentAudioChain { input: str, name: str, generation: str, fingerprint: str, slots: Vec<AgentAudioSlot> }
+
+@derive(std.Json)
+priv struct AgentAudioChains { offset: u32, total: u32, next_offset: Option<u64>, inputs: Vec<AgentAudioChain> }
+
+@derive(std.Json)
+priv struct AgentAudioParameter {
+    name: str
+    /// Null for a saved value that is not a number.
+    value: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentAudioParameters { input: str, slot: u32, generation: str, fingerprint: str, parameters: Vec<AgentAudioParameter> }
+
+priv fn agent_audio_mismatch() -> AgentError {
+    agent_error("invalid_response", "The daemon's answer does not fit this request. Nothing was changed.")
+}
+
+/// Rows to show of `count`, and where the next page starts.
+priv fn agent_audio_cut(offset: u32, total: u32, count: u64, limit: u64) -> (u64, Option<u64>) {
+    let shown = std.num.min<u64>(count, limit)
+    let end = offset.to_u64() + shown
+    (shown, if end < total.to_u64() { .Some(end) } else { .None })
+}
+
+priv fn agent_audio_letter(aux: u64) -> str {
+    let letters = agent_audio_letters()
+    if aux < 1 || aux > letters.len() { return "?" }
+    letters[aux - 1].clone()
+}
+
+priv fn agent_audio_auxes(rows: [freemix.protocol.MixerAuxState]) -> Vec<AgentAudioAux> {
+    let out: Vec<AgentAudioAux> = []
+    for a in rows { out.push(AgentAudioAux { aux: agent_audio_letter(a.aux.to_u64()), name: a.name.clone(), gain_millidb: a.gain_millidb, muted: a.muted }) }
+    move out
+}
+
+priv fn agent_audio_strip(s: freemix.protocol.MixerStripState) -> AgentAudioStrip {
+    let sends: Vec<AgentAudioSend> = []
+    for i in 0..s.sends.len() {
+        let send = s.sends[i]
+        sends.push(AgentAudioSend { aux: agent_audio_letter(i + 1), enabled: send.enabled, level_millidb: send.level_millidb, pre_fader: send.pre_fader })
+    }
+    let d = s.dsp
+    AgentAudioStrip {
+        input: "${s.input.value}", name: s.name.clone(), label: s.label.clone(), group: s.group, gain_millidb: s.gain_millidb,
+        muted: s.muted, soloed: s.soloed, follow_video: s.follow_video, pan_bp: s.pan_bp, balance_bp: s.balance_bp,
+        delay_samples: s.delay_samples, master_send: s.master_send, sends: move sends,
+        dsp: AgentAudioDsp {
+            bypass: d.bypass, delay_us: d.delay_us, inverted: d.invert_polarity, high_pass_enabled: d.high_pass_enabled,
+            high_pass_hz: d.high_pass_hz, eq_enabled: d.eq_enabled, gate_enabled: d.gate_enabled,
+            gate_threshold_millidb: d.gate_threshold_millidb, compressor_enabled: d.compressor_enabled,
+            limiter_enabled: d.limiter_enabled, limiter_ceiling_millidb: d.limiter_ceiling_millidb,
+        },
+        patch: freemix.protocol.channel_patch_label(s.patch),
+    }
+}
+
+priv fn agent_audio_mixer_data(query: freemix.protocol.MixerQuery, msg: freemix.protocol.MixerDeskMessage, limit: u64)
+    -> std.json.Value fails { AgentError } {
+    let master = AgentAudioFader { gain_millidb: msg.master.gain_millidb, muted: msg.master.muted }
+    match msg.reply {
+        .Strips { offset, total, soloed, strips } => {
+            let .Strips { offset: asked } = query else { fail agent_audio_mismatch() }
+            if offset != std.num.min<u32>(asked, total) { fail agent_audio_mismatch() }
+            let (shown, next_offset) = agent_audio_cut(offset, total, strips.len(), limit)
+            let rows: Vec<AgentAudioStrip> = []
+            for i in 0..shown { rows.push(agent_audio_strip(strips[i])) }
+            agent_value(AgentAudioStrips { offset, total, next_offset, soloed, strips: move rows, master, aux: agent_audio_auxes(msg.auxiliary) })?
+        }
+        .Buses { offset, total, buses } => {
+            let .Buses { offset: asked } = query else { fail agent_audio_mismatch() }
+            if offset != std.num.min<u32>(asked, total) { fail agent_audio_mismatch() }
+            let (shown, next_offset) = agent_audio_cut(offset, total, buses.len(), limit)
+            let rows: Vec<AgentAudioBus> = []
+            for i in 0..shown {
+                let b = buses[i]
+                rows.push(AgentAudioBus { bus: "${b.bus.value}", name: b.name.clone(), gain_millidb: b.gain_millidb, muted: b.muted })
+            }
+            agent_value(AgentAudioBuses { offset, total, next_offset, buses: move rows, master, aux: agent_audio_auxes(msg.auxiliary) })?
+        }
+        // Master is blank beside a patch for some roles, so it is not shown.
+        .Patch { state } => {
+            if !(query is .Patch { input } && input == state.input) { fail agent_audio_mismatch() }
+            let routes: Vec<AgentAudioRoute> = []
+            let channels: Option<u8> = .None
+            if state.map is .Some(map) {
+                channels = .Some(map.channels)
+                for r in map.routes {
+                    routes.push(AgentAudioRoute {
+                        channel: r.source.to_u32() + 1, side: if r.side is .Left { "left" } else { "right" }, gain_millidb: r.gain_millidb, inverted: r.inverted,
+                    })
+                }
+            }
+            agent_value(AgentAudioPatch { input: "${state.input.value}", mapped: state.map.is_some(), channels, routes: move routes })?
+        }
+    }
+}
+
+priv fn agent_audio_mic_data(msg: freemix.protocol.MicDeskMessage) -> std.json.Value fails { AgentError } {
+    let groups: Vec<AgentAudioGroup> = []
+    for g in msg.config.groups {
+        let members: Vec<AgentAudioMember> = []
+        for m in g.members {
+            members.push(AgentAudioMember { input: "${m.input.value}", weight_milli: m.weight_milli, priority: m.priority, enabled: m.enabled })
+        }
+        groups.push(AgentAudioGroup {
+            group: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, hold_us: g.hold_us,
+            threshold_millidb: g.threshold_millidb, priority_duck_millidb: g.priority_duck_millidb, hold_last: g.hold_last, members: move members,
+        })
+    }
+    let live: Option<AgentAudioShares> = .None
+    if msg.live is .Some(now) {
+        let shares: Vec<AgentAudioGroupLive> = []
+        for g in now.groups { shares.push(AgentAudioGroupLive { group: g.number, eligible: g.eligible, open: g.open, held: g.held }) }
+        let microphones: Vec<AgentAudioMicLive> = []
+        for s in now.strips {
+            microphones.push(AgentAudioMicLive {
+                input: "${s.input.value}", group: s.number, level_millionths: s.level_millionths, eligible: s.eligible, open: s.open,
+                ducked: s.ducked, share_millionths: s.share_millionths, gain_millionths: s.gain_millionths,
+            })
+        }
+        live = .Some(AgentAudioShares { frame: "${now.frame}", groups: move shares, microphones: move microphones })
+    }
+    agent_value(AgentAudioMics { fingerprint: "${msg.config.fingerprint()}", groups: move groups, live: move live })?
+}
+
+priv fn agent_audio_phase(phase: freemix.protocol.PluginDeskPhase) -> str {
+    match phase {
+        .BuiltIn => "built_in", .NotGranted => "not_granted", .Starting => "starting", .Running => "running",
+        .Restarting => "restarting", .Quarantined => "quarantined", .Refused => "refused",
+    }
+}
+
+priv fn agent_audio_chain(chain: freemix.protocol.PluginDeskChain) -> AgentAudioChain {
+    let slots: Vec<AgentAudioSlot> = []
+    for i in 0..chain.slots.len() {
+        let s = chain.slots[i]
+        let live: Option<AgentAudioPluginLive> = .None
+        if s.live is .Some(now) {
+            live = .Some(AgentAudioPluginLive {
+                phase: agent_audio_phase(now.phase), fault: now.fault.clone(), edit_refused: now.edit_refused,
+                latency_frames: "${now.latency_frames}", starts: "${now.starts}", dropped_blocks: "${now.dropped_blocks}",
+            })
+        }
+        // The daemon already leaves out paths. Another one might not.
+        let path = s.label.contains("/") || s.label.contains("\\")
+        slots.push(AgentAudioSlot {
+            slot: i + 1, label: if path { "Plugin ${i + 1}" } else { s.label.clone() }, bypassed: s.bypassed,
+            saved_parameters: s.parameters, has_state: s.has_state, live: move live,
+        })
+    }
+    AgentAudioChain {
+        input: "${chain.input.value}", name: chain.name.clone(), generation: "${chain.generation}", fingerprint: "${chain.fingerprint}", slots: move slots,
+    }
+}
+
+priv fn agent_audio_plugin_data(query: freemix.protocol.PluginDeskQuery, msg: freemix.protocol.PluginDeskMessage, limit: u64)
+    -> std.json.Value fails { AgentError } {
+    match msg.reply {
+        .Chains { offset, total, chains } => {
+            let .Chains { offset: asked } = query else { fail agent_audio_mismatch() }
+            if offset != std.num.min<u32>(asked, total) { fail agent_audio_mismatch() }
+            let (shown, next_offset) = agent_audio_cut(offset, total, chains.len(), limit)
+            let rows: Vec<AgentAudioChain> = []
+            for i in 0..shown { rows.push(agent_audio_chain(chains[i])) }
+            agent_value(AgentAudioChains { offset, total, next_offset, inputs: move rows })?
+        }
+        .Parameters { input, slot, generation, fingerprint, parameters } => {
+            if !(query is .Parameters { input: asked, slot: place } && asked == input && place == slot) { fail agent_audio_mismatch() }
+            let rows: Vec<AgentAudioParameter> = []
+            for p in parameters {
+                let number = std.f32.from_bits(p.value_bits)
+                let value: Option<str> = if std.f32.is_finite(number) { .Some("${number}") } else { .None }
+                rows.push(AgentAudioParameter { name: p.name.clone(), value })
+            }
+            agent_value(AgentAudioParameters {
+                input: "${input.value}", slot: slot + 1, generation: "${generation}", fingerprint: "${fingerprint}", parameters: move rows,
+            })?
+        }
+    }
+}
+
+/// `None` for a frame that is not the answer to `id`. An answer to `id` from
+/// another show, for another target or out of bounds is an error.
+priv fn agent_audio_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    let ours = match msg {
+        .MixerDesk(m) => m.request_id == id, .MicDesk(m) => m.request_id == id, .PluginDesk(m) => m.request_id == id,
+        _ => false,
+    }
+    if !ours { return .None }
+    let .Some(asked) = agent_audio_question(path, args, id)? else { return .None }
+    match msg {
+        .MixerDesk(m) => {
+            let .MixerDeskRequest(request) = asked else { fail agent_audio_mismatch() }
+            if m.server != server || (try m.validate()).is_err() { fail agent_audio_mismatch() }
+            .Some(AgentReply { revision: m.revision, data: agent_audio_mixer_data(request.query, m, agent_audio_limit(args)?)? })
+        }
+        .MicDesk(m) => {
+            if !(asked is .MicDeskRequest(_)) || m.server != server || (try m.validate()).is_err() { fail agent_audio_mismatch() }
+            .Some(AgentReply { revision: m.revision, data: agent_audio_mic_data(m)? })
+        }
+        .PluginDesk(m) => {
+            let .PluginDeskRequest(request) = asked else { fail agent_audio_mismatch() }
+            if m.server != server || (try m.validate()).is_err() { fail agent_audio_mismatch() }
+            .Some(AgentReply { revision: m.revision, data: agent_audio_plugin_data(request.query, m, agent_audio_limit(args)?)? })
+        }
+        _ => .None,
+    }
+}

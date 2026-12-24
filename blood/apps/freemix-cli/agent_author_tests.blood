@@ -1,0 +1,390 @@
+namespace freemix_cli_main
+
+// Everything here runs in memory: arguments in, messages out, answers in.
+
+priv const AUT_WIDE: str = "18446744073709551615"
+
+/// Test arguments are written with ' for ".
+priv fn aut_args(text: str) -> std.json.Value { std.json.Value.parse(text.replace("'", "\"")) ?? .Null }
+
+priv fn aut_server(epoch: u64 = 1) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: epoch, log_id: "log-1" }
+}
+
+priv fn aut_input(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
+
+/// The code a plan fails with, or "" if it does not fail.
+priv fn aut_refusal(path: str, args: str) -> str {
+    match (try agent_author_plan(path, aut_args(args), "r1")) { .Ok(_) => "", .Err(e) => e.code.clone() }
+}
+
+priv fn aut_change(path: str, args: str) -> Option<freemix.protocol.CommandPayload> {
+    match (try agent_author_plan(path, aut_args(args), "r1")) { .Ok(.Change(payload)) => .Some(payload.clone()), _ => .None }
+}
+
+/// "none", the failure's code, or the data as JSON.
+priv fn aut_reply(path: str, args: str, msg: freemix.protocol.ServerMessage) -> str {
+    match (try agent_author_reply(path, aut_args(args), "r1", aut_server(), msg)) {
+        .Ok(.None) => "none",
+        .Ok(.Some(reply)) => if reply.revision == 7 { reply.data.encode() } else { "revision" },
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv const AUT_VALUES: str = "'exposure':-500,'contrast':1100,'saturation':0,'temperature':5600,'tint':20"
+priv const AUT_GUARD: str = "'input':'4','generation':'18446744073709551615','fingerprint':'4294967295'"
+
+/// One valid call of every method, in the order of the specs.
+priv fn aut_calls() -> Vec<(str, str)> {
+    [
+        ("scenes.create", "{}"),
+        ("scenes.rename", "{'scene':'9','name':'Wide'}"),
+        ("scenes.duplicate", "{'scene':'9','name':'Copy'}"),
+        ("scenes.remove", "{'scene':'9'}"),
+        ("grades.targets", "{}"),
+        ("grades.layers", "{'scene':'9','offset':2,'at':'7'}"),
+        ("grades.library", "{}"),
+        ("grades.luts", "{}"),
+        ("grades.set", "{'target':'layer','scene':'9','layer':'2',${AUT_VALUES}}"),
+        ("grades.applyPreset", "{'target':'input','input':'3','preset':'bw'}"),
+        ("grades.use", "{'target':'program','grade':'5'}"),
+        ("grades.clear", "{'target':'program'}"),
+        ("grades.addLibrary", "{'name':'Night',${AUT_VALUES}}"),
+        ("grades.editLibrary", "{'grade':'5','name':'Dusk'}"),
+        ("grades.removeLibrary", "{'grade':'5'}"),
+        ("overlayDesk.channels", "{}"),
+        ("overlayDesk.queue", "{'channel':3}"),
+        ("overlayDesk.sources", "{}"),
+        ("overlayDesk.outputs", "{}"),
+        ("overlayDesk.take", "{'channel':3,'input':'4','generation':'0','cut':true}"),
+        ("overlayDesk.update", "{'channel':3,'input':'4','generation':'18446744073709551615'}"),
+        ("overlayDesk.off", "{'channel':3}"),
+        ("overlayDesk.next", "{'channel':3,'input':'4'}"),
+        ("overlayDesk.enqueue", "{'channel':3,'input':'4','generation':'1'}"),
+        ("overlayDesk.dequeue", "{'channel':3,'index':0,'input':'4'}"),
+        ("overlayDesk.moveQueued", "{'channel':3,'index':0,'input':'4','to':63}"),
+        ("overlayDesk.clearQueue", "{'channel':8}"),
+        ("overlayDesk.setTransition", "{'channel':1,'transition':'cube_zoom','frames':3600}"),
+        ("overlayDesk.setAppearance", "{'channel':1,'position':'bottom_left','border':'none'}"),
+        ("overlayDesk.setOutput", "{'channel':1,'output':'18446744073709551615','included':false}"),
+        ("dsp.get", "{'input':'4'}"),
+        ("dsp.setBypass", "{${AUT_GUARD},'bypass':true}"),
+        ("dsp.setDelay", "{${AUT_GUARD},'enabled':true,'delayUs':500000}"),
+        ("dsp.setPolarity", "{${AUT_GUARD},'inverted':true}"),
+        ("dsp.setHighPass", "{${AUT_GUARD},'enabled':true,'frequencyHz':80}"),
+        ("dsp.setEq", "{${AUT_GUARD},'enabled':true}"),
+        ("dsp.setBand", "{${AUT_GUARD},'band':4,'enabled':true,'kind':'high_shelf','frequencyHz':9000,'gainMillidb':-3500,'qMilli':707}"),
+        ("dsp.setGate", "{${AUT_GUARD},'enabled':true,'thresholdMillidb':-50000,'rangeMillidb':40000,'attackUs':1000,'holdUs':0,'releaseUs':5000000}"),
+        ("dsp.setExpander", "{${AUT_GUARD},'enabled':true,'thresholdMillidb':-50000,'ratioMilli':2000,'attackUs':1000,'releaseUs':100000,'rangeMillidb':0}"),
+        ("dsp.setCompressor", "{${AUT_GUARD},'enabled':true,'thresholdMillidb':-18000,'ratioMilli':3000,'attackUs':1000,'releaseUs':100000,'kneeMillidb':6000,'makeupMillidb':0}"),
+        ("dsp.setLimiter", "{${AUT_GUARD},'enabled':true,'ceilingMillidb':-1000,'releaseUs':50000}"),
+        ("dsp.setRack", "{${AUT_GUARD},'rack':${aut_rack_text(freemix.protocol.DspDeskRack.neutral())}}"),
+        ("dsp.reset", "{${AUT_GUARD}}"),
+    ]
+}
+
+priv fn aut_rack_text(rack: freemix.protocol.DspDeskRack) -> str { std.json.encode(au_rack_shown(rack)) }
+
+/// The role and grant that a payload must be offered with.
+priv fn aut_scope(payload: freemix.protocol.CommandPayload) -> (freemix.protocol.Role, str) {
+    match payload {
+        .OverlayDesk { operation } => if operation.operation.is_live() { (.Operator, "switch") } else { (.Graphics, "edit") },
+        .Dsp { .. } => (.Audio, "edit"),
+        _ => (.Graphics, "edit"),
+    }
+}
+
+test "agent author: every method is described once and plans what it describes" {
+    let specs: Vec<AgentSpec> = []
+    agent_author_specs(mut specs)
+    let calls = aut_calls()
+    assert specs.len() == calls.len()
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let (path, text) = calls[i].clone()
+        assert s.path == path && agent_author_owns(path) && path.split(".").len() == 2
+        for j in 0..i { assert specs[j].path != s.path }
+        for p in s.params { assert !(p.name is "project" | "log" | "revision" | "retryKey") && !p.about.is_empty() }
+        let args = aut_args(text)
+        agent_validate(s.params, args)?
+        match agent_author_plan(path, args, "r1")? {
+            .Ask(message) => {
+                assert !s.write && s.grant == (if path.starts_with("grades.") { "graphics-read" } else { "inspect" })
+                assert freemix.protocol.decode_client_line(freemix.protocol.encode_client_line(message)?)? == message
+            },
+            .Change(payload) => {
+                let (role, grant) = aut_scope(payload)
+                assert s.write && s.role == role && s.grant == grant && payload.needs_revision()
+                let command: freemix.protocol.ClientMessage = .Command(freemix.protocol.CommandMessage {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: .Some(4),
+                    deadline_ms: .None, payload: payload.clone(),
+                })
+                assert freemix.protocol.decode_client_line(freemix.protocol.encode_client_line(command)?)? == command
+            },
+            _ => { assert false },
+        }
+    }
+}
+
+test "agent author: only its own paths are taken" {
+    for path in ["scenes.list", "scenes.layers", "scenes.removeLayer", "overlays.take", "mixer.dsp_eq", "grades", "dsp", ""] {
+        assert !agent_author_owns(path)
+    }
+    for path in ["scenes.list", "scenes.nothing", "grades.nothing", "overlayDesk.", "dsp.dsp_eq", "Dsp.get"] {
+        assert aut_refusal(path, "{'scene':'9','input':'4','channel':1}") == "unknown_method"
+    }
+}
+
+test "agent author: a missing, mistyped or out of range argument is refused" {
+    let specs: Vec<AgentSpec> = []
+    agent_author_specs(mut specs)
+    let calls = aut_calls()
+    for i in 0..specs.len() {
+        let good = aut_args(calls[i].1)
+        let .Object { keys, values } = good else { assert false; return }
+        for p in specs[i].params {
+            let wrong: Vec<str> = match p.kind {
+                .Id => ["1", "'0'", "'01'", "'-1'", "'18446744073709551616'", "null"],
+                .Counter => ["0", "''", "'00'", "'-1'", "null"],
+                .Int { low, high } => ["${low - 1}", "${high + 1}", "'1'", "0.5", "null"],
+                .Text { bytes } => ["1", "null", "''", "'${std.text.repeat("n", bytes + 1)}'"],
+                .Flag => ["0", "'true'", "null"],
+                .Choice(_) => ["'z'", "1", "null"],
+                _ => ["[]", "null", "1"],
+            }
+            for bad in wrong {
+                let parts: Vec<str> = ["\"${p.name}\":${bad}"]
+                for k in 0..keys.len() {
+                    if keys.get(k) != p.name { parts.push("\"${keys.get(k)}\":${values.get(k).encode()}") }
+                }
+                assert aut_refusal(specs[i].path, "{${std.text.join(parts, ",")}}") == "invalid_argument"
+            }
+            if p.optional { continue }
+            let rest: Vec<str> = []
+            for k in 0..keys.len() { if keys.get(k) != p.name { rest.push("\"${keys.get(k)}\":${values.get(k).encode()}") } }
+            assert aut_refusal(specs[i].path, "{${std.text.join(rest, ",")}}") == "invalid_argument"
+        }
+    }
+    assert aut_refusal("dsp.setEq", "{'input':'4','generation':'0','fingerprint':'4294967296','enabled':true}") == "invalid_argument"
+}
+
+test "agent author: scene edits carry what was asked and nothing else" {
+    let scene = freemix.protocol.WireSceneId { value: 18_446_744_073_709_551_615 }
+    assert aut_change("scenes.create", "{}") == .Some(.SceneLifecycle { request: .Create { name: .None } })
+    assert aut_change("scenes.create", "{'name':'Wide'}") == .Some(.SceneLifecycle { request: .Create { name: .Some("Wide") } })
+    assert aut_change("scenes.duplicate", "{'scene':'${AUT_WIDE}'}") == .Some(.SceneLifecycle { request: .Duplicate { scene, name: .None } })
+    assert aut_change("scenes.remove", "{'scene':'${AUT_WIDE}'}") == .Some(.SceneLifecycle { request: .Remove { scene } })
+    for name in ["  ", "a\\nb"] { assert aut_refusal("scenes.rename", "{'scene':'9','name':'${name}'}") == "invalid_argument" }
+}
+
+test "agent author: a grade names one complete target and all of its values" {
+    let values = freemix.protocol.GradeDeskValues { exposure: -500, contrast: 1_100, saturation: 0, temperature: 5_600, tint: 20 }
+    assert aut_change("grades.set", "{'target':'layer','scene':'9','layer':'2',${AUT_VALUES}}") ==
+        .Some(.Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Set { target: .Layer { scene: 9, layer: 2 }, values } } })
+    assert aut_change("grades.editLibrary", "{'grade':'5',${AUT_VALUES}}") ==
+        .Some(.Grade { operation: freemix.protocol.GradeDeskCommand { operation: .LibraryEdit { grade: 5, name: .None, values: .Some(values) } } })
+    for target in ["'target':'program','input':'3'", "'target':'input'", "'target':'input','input':'3','scene':'9'",
+        "'target':'layer','scene':'9'", "'target':'layer','layer':'2'", "'target':'layer','scene':'9','layer':'2','input':'3'"] {
+        assert aut_refusal("grades.clear", "{${target}}") == "invalid_argument"
+    }
+    assert aut_refusal("grades.editLibrary", "{'grade':'5'}") == "invalid_argument"
+    assert aut_refusal("grades.editLibrary", "{'grade':'5','exposure':0}") == "invalid_argument"
+    assert aut_refusal("grades.addLibrary", "{'name':' Night',${AUT_VALUES}}") == "invalid_argument"
+    assert aut_refusal("grades.targets", "{'offset':2}") == "invalid_argument"
+}
+
+test "agent author: overlay changes name the generation or place that was read" {
+    let channel = freemix.protocol.WireOverlayChannelId { number: 3 }
+    let source = freemix.protocol.OverlayDeskSource { input: aut_input(4), generation: 18_446_744_073_709_551_615 }
+    let place = freemix.protocol.OverlayDeskPlace { at: 2, input: aut_input(4) }
+    let base = "'channel':3,'input':'4'"
+    let rows: Vec<(str, str, freemix.protocol.OverlayDeskOperation)> = [
+        ("take", ",'generation':'${AUT_WIDE}'", .Take { source, cut: false }),
+        ("enqueue", ",'generation':'${AUT_WIDE}'", .Enqueue { source, at: .None }),
+        ("enqueue", ",'generation':'${AUT_WIDE}','index':0", .Enqueue { source, at: .Some(0) }),
+        ("dequeue", ",'index':2", .Dequeue { place }),
+        ("moveQueued", ",'index':2,'to':0", .Move { place, to: 0 }),
+    ]
+    for (name, more, operation) in rows {
+        assert aut_change("overlayDesk.${name}", "{${base}${more}}") ==
+            .Some(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation } })
+    }
+}
+
+// -------------------------------- answers --------------------------------
+
+priv fn aut_grades(reply: freemix.protocol.GradeDeskReply, id: str = "r1", epoch: u64 = 1) -> freemix.protocol.ServerMessage {
+    .GradeDesk(freemix.protocol.GradeDeskMessage { request_id: id.clone(), server: aut_server(epoch), revision: 7, reply: reply.clone() })
+}
+
+priv fn aut_grade_row(target: freemix.protocol.GradeDeskTarget, name: str) -> freemix.protocol.GradeDeskRow {
+    freemix.protocol.GradeDeskRow { target, name: name.clone(), locked: false }
+}
+
+test "agent author: only the answer to this request is read" {
+    let page = freemix.protocol.GradeDeskReply.Targets { offset: 0, total: 2, rows: [aut_grade_row(.Program, "Program")] }
+    assert aut_reply("grades.targets", "{}", aut_grades(page, "r2", 2)) == "none"
+    assert aut_reply("grades.targets", "{}", aut_grades(page, "r1", 2)) == "bad_answer"
+    assert aut_reply("grades.library", "{}", aut_grades(page)) == "bad_answer"
+    assert aut_reply("dsp.get", "{'input':'4'}", aut_grades(page)) == "bad_answer"
+    assert aut_reply("grades.targets", "{'offset':1,'at':'6'}", aut_grades(page)) == "stale_page"
+    assert aut_reply("grades.targets", "{'offset':1,'at':'7'}", aut_grades(page)) == "bad_answer"
+    assert aut_reply("grades.layers", "{'scene':'9'}", aut_grades(.UnknownScene { scene: 9 })) == "not_found"
+    assert aut_reply("grades.layers", "{'scene':'9'}", aut_grades(.UnknownScene { scene: 8 })) == "bad_answer"
+    let refused = freemix.protocol.ErrorMessage {
+        request_id: .Some("r1"), current_revision: .None,
+        error: freemix.protocol.StructuredError.new("permission_denied", "secret /Users/x", false),
+    }
+    match (try agent_author_reply("grades.targets", aut_args("{}"), "r1", aut_server(), .Error(refused.clone()))) {
+        .Err(e) => { assert e.code == "permission_denied" && !e.message.contains("secret") },
+        .Ok(_) => { assert false },
+    }
+    refused.request_id = .Some("r2")
+    assert aut_reply("grades.targets", "{}", .Error(refused)) == "none"
+}
+
+test "agent author: grades have decimal ids and no file locations" {
+    let values = freemix.protocol.GradeDeskValues { exposure: -500, contrast: 1_100, saturation: 0, temperature: 5_600, tint: 20 }
+    let own = aut_grade_row(.Input { input: 18_446_744_073_709_551_615 }, "/Users/me/clip.mov")
+    own.state = .Some(freemix.protocol.GradeDeskState { values: .Some(values) })
+    let tied = aut_grade_row(.Input { input: 3 }, "Cam")
+    tied.state = .Some(freemix.protocol.GradeDeskState { library: .Some(9_007_199_254_740_993) })
+    let text = aut_reply("grades.targets", "{}", aut_grades(.Targets { offset: 0, total: 4, rows: [aut_grade_row(.Program, "Program"), own, tied] }))
+    let data = aut_args(text)
+    assert agent_int(data, "next")? == 3 && !text.contains("Users")
+    let rows = data.get("targets")?
+    assert !agent_bool(rows.at(0)?, "graded")? && agent_text(rows.at(1)?, "input")? == AUT_WIDE
+    assert agent_text(rows.at(2)?, "grade")? == "9007199254740993" && rows.at(2)?.get("values")?.is_null()
+    // What was read is what the method that sets it takes.
+    let shown = rows.at(1)?.get("values")?.encode()
+    let again = "{\"target\":\"input\",\"input\":\"3\",${shown[1..]}"
+    assert aut_change("grades.set", again) ==
+        .Some(.Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Set { target: .Input { input: 3 }, values } } })
+    let luts = aut_reply("grades.luts", "{}", aut_grades(.Luts { offset: 0, total: 1,
+        luts: [freemix.protocol.GradeDeskLut { lut: 6, name: "file:///private/look.cube", cube: true, size: 33 }] }))
+    assert luts.contains("\"lut\":\"6\",\"name\":\"LUT 6\",\"kind\":\"cube\",\"size\":33") && !luts.contains("private")
+    let library = aut_reply("grades.library", "{}", aut_grades(.Library { offset: 0, total: 1,
+        grades: [freemix.protocol.GradeDeskGrade { grade: 5, name: "Night", values, uses: 2, locked: true }] }))
+    assert library.contains("\"grade\":\"5\",\"name\":\"Night\"") && library.contains("\"uses\":2,\"locked\":true")
+}
+
+priv fn aut_overlays(reply: freemix.protocol.OverlayDeskReply) -> freemix.protocol.ServerMessage {
+    .OverlayDesk(freemix.protocol.OverlayDeskMessage { request_id: "r1", server: aut_server(), revision: 7, reply: reply.clone() })
+}
+
+test "agent author: overlay answers give the guards their changes take" {
+    let cam = freemix.protocol.OverlayDeskInput { input: aut_input(4), generation: 18_446_744_073_709_551_615, name: "rtmp://host/key", closed: false }
+    let rows: Vec<freemix.protocol.OverlayDeskChannel> = []
+    for n in 1..=8u8 {
+        rows.push(freemix.protocol.OverlayDeskChannel { channel: freemix.protocol.WireOverlayChannelId { number: n }, air: .Off,
+            transition: .CubeZoom, duration_frames: 30, position: .TopLeft, border: .ThinWhite, queued: 0, locked: n == 8 })
+    }
+    rows[0].source = .Some(cam.clone())
+    rows[0].air = .Entering
+    let channels = aut_reply("overlayDesk.channels", "{}", aut_overlays(.Channels { offset: 0, total: 8, channels: rows }))
+    assert channels.contains("\"channel\":1,\"air\":\"entering\",\"source\":{\"input\":\"4\",\"generation\":\"${AUT_WIDE}\",\"name\":\"Input 4\"")
+    assert channels.contains("\"transition\":\"cube_zoom\",\"frames\":30,\"position\":\"top_left\",\"border\":\"thin_white\"")
+    assert !channels.contains("rtmp") && aut_args(channels).get("next")?.is_null()
+
+    // The same input may wait twice, and places go on counting on a later page.
+    let channel = freemix.protocol.WireOverlayChannelId { number: 3 }
+    let queue = aut_overlays(.Queue { channel, offset: 5, total: 7, inputs: [cam.clone(), cam.clone()] })
+    let waiting = aut_args(aut_reply("overlayDesk.queue", "{'channel':3,'offset':5,'at':'7'}", queue)).get("queue")?
+    assert waiting.len() == 2 && agent_int(waiting.at(1)?, "index")? == 6
+    assert aut_reply("overlayDesk.queue", "{'channel':4,'offset':5,'at':'7'}", queue) == "bad_answer"
+
+    let sources = aut_args(aut_reply("overlayDesk.sources", "{}", aut_overlays(.Sources { offset: 0, total: 1, inputs: [cam] })))
+    let generation = agent_text(sources.get("inputs")?.at(0)?, "generation")?
+    assert aut_change("overlayDesk.update", "{'channel':3,'input':'4','generation':'${generation}'}") is .Some(.OverlayDesk { operation }) &&
+        operation.operation is .Update { source } && source.generation == 18_446_744_073_709_551_615
+}
+
+test "agent author: a channel's outputs read back as the ids that setOutput takes" {
+    let rows: Vec<freemix.protocol.OverlayDeskChannel> = []
+    for n in 1..=8u8 {
+        rows.push(freemix.protocol.OverlayDeskChannel { channel: freemix.protocol.WireOverlayChannelId { number: n }, air: .Off,
+            transition: .Fade, duration_frames: 30, position: .TopLeft, border: .None, queued: 0, locked: false })
+    }
+    let wide = freemix.protocol.WireOutputId { value: 18_446_744_073_709_551_615 }
+    rows[2].outputs = [freemix.protocol.WireOutputId { value: 4 }, wide]
+    let channels = aut_args(aut_reply("overlayDesk.channels", "{}", aut_overlays(.Channels { offset: 0, total: 8, channels: rows }))).get("channels")?
+    assert channels.at(2)?.get("outputs")?.encode() == "[\"4\",\"${AUT_WIDE}\"]" && channels.at(1)?.get("outputs")?.len() == 0
+
+    let text = aut_reply("overlayDesk.outputs", "{}", aut_overlays(.Outputs { offset: 0, total: 3, outputs: [
+        freemix.protocol.OverlayDeskOutput { output: wide, name: "Venue", routed: true },
+        freemix.protocol.OverlayDeskOutput { output: freemix.protocol.WireOutputId { value: 4 }, name: "/Users/me/x.mov", routed: false }] }))
+    assert text.contains("{\"output\":\"${AUT_WIDE}\",\"name\":\"Venue\",\"followsChannels\":true}") && text.contains("\"name\":\"Output 4\",\"followsChannels\":false")
+    assert !text.contains("Users") && agent_int(aut_args(text), "next")? == 2
+
+    let channel = freemix.protocol.WireOverlayChannelId { number: 3 }
+    for included in [true, false] {
+        assert aut_change("overlayDesk.setOutput", "{'channel':3,'output':'${AUT_WIDE}','included':${included}}") ==
+            .Some(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation: .Output { output: wide, included } } })
+    }
+    assert aut_refusal("overlayDesk.setOutput", "{'channel':3,'output':'0','included':true}") == "invalid_argument"
+}
+
+/// Differs from a neutral rack in every stage.
+priv fn aut_rack() -> freemix.protocol.DspDeskRack {
+    let r = freemix.protocol.DspDeskRack.neutral()
+    r.bypass = true
+    r.delay_enabled = true
+    r.delay_us = 20_000
+    r.invert_polarity = true
+    r.high_pass_enabled = true
+    r.high_pass_hz = 120
+    r.eq_enabled = true
+    for band in mut r.bands { band.gain_millidb = -3_500 }
+    r.bands[2].kind = .HighShelf
+    r.gate.hold_us = 0
+    r.expander.ratio_milli = 4_000
+    r.compressor.makeup_millidb = 6_000
+    r.limiter.enabled = true
+    r
+}
+
+priv fn aut_dsp(rack: freemix.protocol.DspDeskRack, input: u64 = 4) -> freemix.protocol.ServerMessage {
+    .DspDesk(freemix.protocol.DspDeskMessage { request_id: "r1", server: aut_server(), revision: 7, state: freemix.protocol.DspDeskState {
+        input: aut_input(input), name: "Desk", generation: 18_446_744_073_709_551_615, fingerprint: 4_294_967_295,
+        locked: false, switched_live: true, rack: rack.clone(),
+    } })
+}
+
+test "agent author: a rack that was read can be written back whole" {
+    let rack = aut_rack()
+    let data = aut_args(aut_reply("dsp.get", "{'input':'4'}", aut_dsp(rack)))
+    assert agent_text(data, "generation")? == AUT_WIDE && agent_text(data, "fingerprint")? == "4294967295" && agent_bool(data, "switchedLive")?
+    assert aut_reply("dsp.get", "{'input':'5'}", aut_dsp(rack)) == "bad_answer"
+    let text = data.get("rack")?.encode()
+    let expected = freemix.protocol.DspDeskCommand {
+        input: aut_input(4), generation: 18_446_744_073_709_551_615, fingerprint: 4_294_967_295, operation: .Rack { rack: rack.clone() },
+    }
+    assert aut_change("dsp.setRack", "{${AUT_GUARD},'rack':${text}}") == .Some(.Dsp { operation: expected.clone() })
+    expected.operation = .Rack { rack: freemix.protocol.DspDeskRack.neutral() }
+    assert aut_change("dsp.reset", "{${AUT_GUARD}}") == .Some(.Dsp { operation: expected.clone() })
+    expected.operation = .Band { band: 2, settings: rack.bands[2] }
+    let band = data.get("rack")?.get("bands")?.at(2)?.encode()
+    assert aut_change("dsp.setBand", "{${AUT_GUARD},'band':2,${band[1..]}") == .Some(.Dsp { operation: expected.clone() })
+}
+
+test "agent author: a rack must be complete, known and in range" {
+    let text = aut_rack_text(aut_rack())
+    // A member too many is counted before it is named.
+    let rows: Vec<(str, str, str)> = [
+        ("\"bypass\":true", "\"bypass\":1", "invalid_argument"),
+        ("\"bypass\":true,", "", "missing_field"),
+        ("\"bypass\":true", "\"extra\":true", "unknown_field"),
+        ("\"bypass\":true", "\"bypass\":true,\"extra\":1", "invalid_argument"),
+        ("\"delayUs\":20000", "\"delayUs\":500001", "invalid_argument"),
+        ("\"ratioMilli\":4000", "\"ratioMilli\":999", "invalid_argument"),
+        ("\"makeupMillidb\":6000", "\"extra\":6000", "unknown_field"),
+        ("\"high_shelf\"", "\"notch\"", "invalid_argument"),
+    ]
+    for (from, to, code) in rows {
+        assert text.contains(from)
+        assert aut_refusal("dsp.setRack", "{${AUT_GUARD},'rack':${text.replace(from, to)}}") == code
+    }
+    let short = aut_rack()
+    short.bands.truncate(4)
+    assert aut_refusal("dsp.setRack", "{${AUT_GUARD},'rack':${aut_rack_text(short)}}") == "invalid_argument"
+}

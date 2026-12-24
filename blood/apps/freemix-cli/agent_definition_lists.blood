@@ -1,0 +1,260 @@
+namespace freemix_cli_main
+
+// Media lists. Only what needs no file address is offered: order, marks,
+// titles, options and which item is cued. Adding or replacing files and M3U
+// playlists stay in Studio. An editor's session is sent addresses, so they
+// are dropped here, and only an operator's session may search: its daemon
+// view has none that a search could reveal.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdListRow {
+    input: str
+    name: str
+    items: u32
+    locked: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdLists {
+    offset: u32
+    total: u32
+    next: Option<u32>
+    lists: Vec<AdListRow>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdListItem {
+    item: str
+    index: u32
+    /// Place in the order of this cycle.
+    order: u32
+    label: str
+    has_title: bool
+    mark_in: u64
+    mark_out: Option<u64>
+    file_frames: Option<u64>
+    file_rate: Option<str>
+    played_ms: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdListOptions {
+    auto_next: bool
+    auto_first: bool
+    loop_list: bool
+    shuffle_seed: Option<str>
+    transition: str
+    transition_frames: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdListSheet {
+    input: str
+    name: str
+    items: u32
+    /// `items` that match the search; pages count these.
+    total: u32
+    offset: u32
+    next: Option<u32>
+    rows: Vec<AdListItem>
+    options: AdListOptions
+    active: str
+    cycle: str
+    playing: bool
+    ended: bool
+    ready: bool
+    on_air: bool
+    locked: bool
+    position_ms: Option<str>
+    duration_ms: Option<str>
+    known_ms: str
+    unknown: u32
+}
+
+priv fn ad_list_write(path: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    let params: Vec<AgentParam> = [agent_param("input", .Id, "Input ID from medialists.list.")]
+    for p in more { params.push(p.clone()) }
+    agent_spec(path, about, .Graphics, GX_EDIT, true, params)
+}
+
+priv fn ad_list_specs(mut out: Vec<AgentSpec>) {
+    let input = agent_param("input", .Id, "Input ID from medialists.list.")
+    let item = agent_param("item", .Id, "Item ID from medialists.get.")
+    let items: AgentKind = .Array { limit: freemix.protocol.MAX_MEDIA_LIST_ITEMS }
+    let last = freemix.protocol.MAX_MEDIA_FRAME.to_i64()
+    let live = "Refused if it would restart an item on air."
+
+    out.push(agent_spec("medialists.list", "Lists the media lists of the show.", .Graphics, "inspect", false, gx_page_params([])))
+    out.push(agent_spec("medialists.get", "Reads a media list for editing: items, marks, times, options and what plays. File addresses are left out.",
+        .Graphics, "inspect", false, gx_page_params([input.clone()])))
+    out.push(agent_spec("medialists.live", "Reads media lists for an operator who may cue items. Without input, lists them.",
+        .Operator, "inspect", false, gx_page_params([
+            agent_param("input", .Id, "Input ID of one list.", true),
+            agent_param("search", .Text { bytes: freemix.protocol.MAX_LIST_EDIT_SEARCH_BYTES }, "Only items whose number or title holds every word. Needs input.", true),
+        ])))
+    out.push(ad_list_write("medialists.remove", "Removes items from a list. The files stay. ${live}", [agent_param("items", items.clone(), "Item IDs.")]))
+    out.push(ad_list_write("medialists.reorder", "Puts the items in another order.", [agent_param("items", items, "Every item ID once, in the new order.")]))
+    out.push(ad_list_write("medialists.trim", "Sets both marks of an item. ${live}", [item.clone(),
+        agent_param("markIn", .Int { low: 0, high: last }, "First frame."),
+        agent_param("markOut", .Int { low: 1, high: last }, "Out point, after markIn. Without it, plays to the end.", true)]))
+    out.push(ad_list_write("medialists.rename", "Sets the title of an item or clears it. Give title or clear.", [item.clone(),
+        agent_param("title", .Text { bytes: freemix.protocol.MAX_MEDIA_LIST_TITLE_BYTES }, "Nonblank title.", true),
+        agent_param("clear", .Flag, "True goes back to the file's name.", true)]))
+    out.push(ad_list_write("medialists.setOptions", "Replaces every playback option of a list.", [
+        agent_param("autoNext", .Flag, "Play on after each item."),
+        agent_param("autoFirst", .Flag, "With autoNext, cue the first item after the last one and stop there."),
+        agent_param("loopList", .Flag, "Start over after the last item."),
+        agent_param("shuffleSeed", .Counter, "Shuffles with this seed. Without it, items play in order.", true),
+        agent_param("transition", .Choice(["cut", "fade", "dip", "wipe"]), "Between items."),
+        agent_param("transitionFrames", .Int { low: 1, high: freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES.to_i64() }, "Transition length in frames."),
+    ]))
+    out.push(agent_spec("medialists.select", "Cues an item now, or starts the active one over. Changes the picture if the list is on air. No undo.",
+        .Operator, "media", true, [input, item]))
+}
+
+// ---- Requests ------------------------------------------------------------
+
+priv fn ad_list_part(path: str, args: std.json.Value) -> Option<freemix.protocol.ListEditPart> fails { AgentError } {
+    match path {
+        "medialists.list" => .Some(.Lists),
+        "medialists.get" => .Some(.Items { input: agent_id(args, "input")?, search: "" }),
+        "medialists.live" => {
+            let search = if agent_has(args, "search") { agent_text(args, "search")? } else { "" }
+            if !agent_has(args, "input") {
+                if agent_has(args, "search") { fail agent_bad("search") }
+                return .Some(.Lists)
+            }
+            .Some(.Items { input: agent_id(args, "input")?, search })
+        },
+        _ => .None,
+    }
+}
+
+priv fn ad_list_items(args: std.json.Value) -> Vec<u32> fails { AgentError } {
+    let out: Vec<u32> = []
+    for text in gx_rows<str>(args, "items", freemix.protocol.MAX_MEDIA_LIST_ITEMS)? { out.push(gx_nested_id32(text, "items")?) }
+    out
+}
+
+priv fn ad_list_options(args: std.json.Value) -> freemix.protocol.MediaListOptionsSpec fails { AgentError } {
+    let seed: Option<u64> = .None
+    if agent_has(args, "shuffleSeed") { seed = .Some(agent_counter(args, "shuffleSeed")?) }
+    let kind: freemix.protocol.MediaListTransitionKind = match agent_text(args, "transition")? {
+        "cut" => .Cut,
+        "fade" => .Fade,
+        "dip" => .Dip,
+        "wipe" => .Wipe,
+        _ => fail agent_bad("transition"),
+    }
+    freemix.protocol.MediaListOptionsSpec {
+        auto_next: agent_bool(args, "autoNext")?, auto_first: agent_bool(args, "autoFirst")?, loop_list: agent_bool(args, "loopList")?,
+        shuffle_seed: seed,
+        transition: freemix.protocol.MediaListTransitionSpec {
+            kind, duration_frames: gx_int(args, "transitionFrames", 1, freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES.to_i64())?.to_u32(),
+        },
+    }
+}
+
+priv fn ad_list_operation(path: str, args: std.json.Value) -> freemix.protocol.ListEditOperation fails { AgentError } {
+    let last = freemix.protocol.MAX_MEDIA_FRAME.to_i64()
+    match path {
+        "medialists.remove" => .Remove { items: ad_list_items(args)? },
+        "medialists.reorder" => .Reorder { items: ad_list_items(args)? },
+        "medialists.trim" => {
+            let mark_out: Option<u64> = .None
+            if agent_has(args, "markOut") { mark_out = .Some(gx_int(args, "markOut", 1, last)?.to_u64()) }
+            .Trim { item: gx_id32(args, "item")?, mark_in: gx_int(args, "markIn", 0, last)?.to_u64(), mark_out }
+        },
+        "medialists.rename" => {
+            if ad_flag(args, "clear")? == agent_has(args, "title") { fail agent_bad("title") }
+            let title: Option<str> = .None
+            if agent_has(args, "title") { title = .Some(agent_text(args, "title")?) }
+            .Rename { item: gx_id32(args, "item")?, title }
+        },
+        "medialists.setOptions" => .Options { options: ad_list_options(args)? },
+        "medialists.select" => .Select { item: gx_id32(args, "item")? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn ad_list_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if ad_list_part(path, args)? is .Some(part) {
+        let request = freemix.protocol.ListEditRequest { request_id: id.clone(), part: part.clone(), offset: gx_offset(args)?, at: gx_at(args)? }
+        request.validate() catch { e => fail gx_wire(e) }
+        return .Ask(.ListEditRequest(request))
+    }
+    // An unknown method is refused before its arguments are read.
+    let change = ad_list_operation(path, args)?
+    let operation = freemix.protocol.ListEditCommand { input: agent_id(args, "input")?, operation: change }
+    operation.validate() catch { e => fail gx_wire(e) }
+    .Change(.ListEdit { operation })
+}
+
+// ---- Answers -------------------------------------------------------------
+
+/// An imported title can be a path. "Home / Away" is a title, "a/b.mov" not.
+priv fn ad_path_like(text: str) -> bool {
+    text.replace(" / ", " ").contains("/") || text.contains("\\")
+}
+
+priv fn ad_list_item(row: freemix.protocol.ListEditRow) -> AdListItem {
+    let out = AdListItem {
+        item: "${row.item}", index: row.index, order: row.order, label: "Item ${row.item}", has_title: row.title.is_some(),
+        mark_in: row.mark_in, mark_out: row.mark_out, file_frames: .None, file_rate: .None, played_ms: agent_wide(row.played_ms),
+    }
+    // `row.label` of an untitled item may be the file's name.
+    if row.title is .Some(title) && !ad_path_like(title) { out.label = title.clone() }
+    if row.length is .Some(length) {
+        out.file_frames = .Some(length.frames)
+        out.file_rate = .Some("${length.rate.num}/${length.rate.den}")
+    }
+    out
+}
+
+priv fn ad_list_data(asked: freemix.protocol.ListEditRequest, m: freemix.protocol.ListEditMessage) -> std.json.Value fails { AgentError } {
+    match (asked.part, m.reply) {
+        (.Lists, .Lists { offset, total, lists }) => {
+            // At another revision the daemon answers with the first page.
+            gx_same_revision(asked.at, m.revision)?
+            if offset != asked.offset { fail gx_mismatch() }
+            let rows: Vec<AdListRow> = []
+            for row in lists { rows.push(AdListRow { input: "${row.input}", name: row.name.clone(), items: row.items, locked: row.locked }) }
+            agent_value(AdLists { offset, total, next: m.next_offset(), lists: move rows })?
+        },
+        (.Items { input, .. }, .Items { sheet }) => {
+            if sheet.input != input { fail gx_mismatch() }
+            gx_same_revision(asked.at, m.revision)?
+            if sheet.offset != asked.offset { fail gx_mismatch() }
+            let rows: Vec<AdListItem> = []
+            for row in sheet.rows { rows.push(ad_list_item(row)) }
+            let options = sheet.options
+            let out = AdListSheet {
+                input: "${sheet.input}", name: sheet.name.clone(), items: sheet.total, total: sheet.matches, offset: sheet.offset,
+                next: m.next_offset(), rows: move rows,
+                options: AdListOptions {
+                    auto_next: options.auto_next, auto_first: options.auto_first, loop_list: options.loop_list,
+                    shuffle_seed: agent_wide(options.shuffle_seed), transition: options.transition.kind.token(),
+                    transition_frames: options.transition.duration_frames,
+                },
+                active: "${sheet.active}", cycle: "${sheet.cycle}", playing: sheet.playing, ended: sheet.ended, ready: sheet.ready,
+                on_air: sheet.on_air, locked: sheet.locked, position_ms: .None, duration_ms: .None,
+                known_ms: "${sheet.known_ms}", unknown: sheet.unknown,
+            }
+            if sheet.clock is .Some(clock) {
+                out.position_ms = .Some("${clock.position_ms}")
+                out.duration_ms = agent_wide(clock.duration_ms)
+            }
+            agent_value(out)?
+        },
+        (.Items { input, .. }, .NoList { input: other }) => {
+            if other != input { fail gx_mismatch() }
+            fail gx_missing("media list")
+        },
+        _ => fail gx_mismatch(),
+    }
+}

@@ -1,0 +1,172 @@
+namespace freemix_cli_main
+
+// Titles, scene layers, keyframes and virtual sets for agents. Each method is
+// one typed request or one durable command. Everything here is pure: it plans
+// messages and reads answers, and the dispatcher sends them.
+//
+// A page after the first names the revision of the first, so that pages of two
+// revisions are never joined.
+
+priv const GX_READ: str = "graphics-read"
+priv const GX_EDIT: str = "edit"
+priv const GX_SWITCH: str = "switch"
+
+priv fn agent_graphics_specs(mut out: Vec<AgentSpec>) {
+    gx_title_specs(mut out)
+    gx_scene_specs(mut out)
+    gx_animation_specs(mut out)
+    gx_set_specs(mut out)
+}
+
+priv fn agent_graphics_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path.starts_with("titles.") { return gx_title_plan(path, args, id)? }
+    if path.starts_with("scenes.") { return gx_scene_plan(path, args, id)? }
+    if path.starts_with("animation.") { return gx_animation_plan(path, args, id)? }
+    if path.starts_with("sets.") { return gx_set_plan(path, args, id)? }
+    fail agent_unsupported()
+}
+
+/// `None` for a frame that is not about this request. A frame with this
+/// request's id that does not answer it is an error.
+priv fn agent_graphics_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    match msg {
+        .TitleDesk(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.TitleDeskRequest(asked)) = agent_graphics_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() { fail gx_mismatch() }
+            let data = gx_title_data(asked.query, gx_at(args)?, m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .SceneLayout(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.SceneLayoutRequest(asked)) = agent_graphics_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() { fail gx_mismatch() }
+            let data = gx_scene_data(asked.query, args, m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .Animation(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.AnimationRequest(asked)) = agent_graphics_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || m.owner != asked.query.owner || (try m.validate()).is_err() { fail gx_mismatch() }
+            let data = gx_animation_data(asked.query, m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .VirtualDesk(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.VirtualDeskRequest(asked)) = agent_graphics_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() || !m.answers(asked) { fail gx_mismatch() }
+            gx_same_revision(asked.query.at, m.revision)?
+            let data = gx_set_data(m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .Error(e) => {
+            if e.request_id != .Some(id.clone()) { return .None }
+            // Another namespace's request is not ours to report.
+            let _ = agent_graphics_plan(path, args, id)?
+            fail gx_refused(e.error)
+        },
+        _ => .None,
+    }
+}
+
+// ---- Failures ------------------------------------------------------------
+
+priv fn gx_mismatch() -> AgentError {
+    agent_error("bad_answer", "The daemon's answer does not match this request.")
+}
+
+priv fn gx_missing(what: str) -> AgentError { agent_error("not_found", "There is no such ${what}.") }
+
+/// The daemon's own text may name private things, so it is never repeated.
+priv fn gx_refused(error: freemix.protocol.StructuredError) -> AgentError {
+    let known = freemix.protocol.RefusalCode.from_token(error.code)
+    let text = match known {
+        .Some(.PermissionDenied) => "The daemon session's role may not read this.",
+        .Some(.NotFound) => "The daemon has no such item.",
+        .Some(.Unavailable) => "The daemon cannot answer this now.",
+        _ => "The daemon refused this request.",
+    }
+    let code = if known is .Some(reason) { reason.token() } else { "refused" }
+    AgentError { retryable: error.retryable, ..agent_error(code, text) }
+}
+
+priv fn gx_same_revision(at: Option<u64>, revision: u64) fails { AgentError } {
+    if at is .Some(known) && known != revision {
+        fail agent_error("stale_page", "The show changed between pages. Read again from offset 0.")
+    }
+}
+
+/// Protocol field names are fixed words. The offending value stays out.
+priv fn gx_wire(e: freemix.protocol.WireError) -> AgentError {
+    match e {
+        .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. }
+        | .OutOfBounds { field, .. } => agent_bad(field),
+        _ => agent_error("invalid_argument", "These arguments do not make a valid request."),
+    }
+}
+
+// ---- Arguments -----------------------------------------------------------
+
+priv fn gx_int(args: std.json.Value, name: str, low: i64, high: i64) -> i64 fails { AgentError } {
+    let n = agent_int(args, name)?
+    if n < low || n > high { fail agent_bad(name) }
+    n
+}
+
+/// Layer and preset numbers have 32 bits on the wire.
+priv fn gx_id32(args: std.json.Value, name: str) -> u32 fails { AgentError } {
+    let n = agent_id(args, name)?
+    if n > 4_294_967_295 { fail agent_bad(name) }
+    n.to_u32()
+}
+
+/// An ID inside a nested value, with the same spelling as `agent_id`.
+priv fn gx_nested_id(text: str, name: str) -> u64 fails { AgentError } {
+    if freemix.protocol.parse_canonical_u64(text) is .Some(n) && n != 0 { return n }
+    fail agent_bad(name)
+}
+
+priv fn gx_nested_id32(text: str, name: str) -> u32 fails { AgentError } {
+    let n = gx_nested_id(text, name)?
+    if n > 4_294_967_295 { fail agent_bad(name) }
+    n.to_u32()
+}
+
+priv fn gx_offset(args: std.json.Value) -> u32 fails { AgentError } {
+    if !agent_has(args, "offset") { return 0 }
+    let offset = gx_int(args, "offset", 0, GX_MAX_OFFSET)?.to_u32()
+    if offset != 0 && !agent_has(args, "at") { fail agent_bad("at") }
+    offset
+}
+
+priv fn gx_at(args: std.json.Value) -> Option<u64> fails { AgentError } {
+    if agent_has(args, "at") { .Some(agent_counter(args, "at")?) } else { .None }
+}
+
+/// A structured argument. Its record refuses unknown and missing members.
+priv fn gx_record<T: std.Json>(args: std.json.Value, name: str) -> T fails { AgentError } {
+    let .Some(value) = args.get_view(name) else { fail agent_bad(name) }
+    std.json.decode<T>(value.encode()) catch { _ => fail agent_bad(name) }
+}
+
+priv fn gx_rows<T: std.Json>(args: std.json.Value, name: str, limit: u64) -> Vec<T> fails { AgentError } {
+    let .Some(value) = args.get_view(name) else { fail agent_bad(name) }
+    if !value.is_array() || value.len() == 0 || value.len() > limit { fail agent_bad(name) }
+    std.json.decode<Vec<T>>(value.encode()) catch { _ => fail agent_bad(name) }
+}
+
+priv const GX_MAX_OFFSET: i64 = 1_000_000
+
+priv fn gx_page_params(params: Vec<AgentParam>) -> Vec<AgentParam> {
+    let out = params.clone()
+    out.push(agent_param("offset", .Int { low: 0, high: GX_MAX_OFFSET }, "First row to return; use the previous page's next.", true))
+    out.push(agent_param("at", .Counter, "Revision of the first page. Required when offset is not 0.", true))
+    out
+}
+
+/// Where the next page starts, or null after the last.
+priv fn gx_next(offset: u32, count: u64, total: u32) -> Option<u32> {
+    let end = offset.to_u64() + count
+    if count == 0 || end >= total.to_u64() { .None } else { .Some(end.to_u32()) }
+}

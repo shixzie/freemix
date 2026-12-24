@@ -1,0 +1,456 @@
+namespace freemix_cli_main
+
+// What an agent sees of the cue, clock, feed, script and ISO desks. IDs,
+// revisions, frames and other counters without a small limit are decimal
+// strings. Script text, variables and resume tickets are dropped here even
+// when the session was allowed to receive them.
+
+priv fn agent_decimal(n: Option<u64>) -> Option<str> { if n is .Some(value) { .Some("${value}") } else { .None } }
+
+priv fn agent_input_text(id: Option<freemix.protocol.WireInputId>) -> Option<str> {
+    if id is .Some(input) { .Some("${input.value}") } else { .None }
+}
+
+/// The answer has our request ID but does not fit the request.
+priv fn agent_wrong_reply() -> AgentError {
+    agent_error("invalid_reply", "The daemon's answer does not match the request.")
+}
+
+// ---------------------------------- cues ----------------------------------
+
+@derive(std.Json)
+priv struct AgentCueTimer {
+    cue: str
+    /// 0 for an armed cue.
+    step: u32
+    due_frame: Option<str>
+    /// On hold since a restart until `cues.confirm`.
+    held_frames_left: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentCueTargets { preview: Option<str>, program: Option<str>, selected: Option<str> }
+
+@derive(std.Json)
+priv struct AgentCueFault { cue: str, step: u32, issue: Option<str> }
+
+@derive(std.Json)
+priv struct AgentCueStatus {
+    list: str
+    name: str
+    cues: u32
+    unavailable: Option<str>
+    standby: Option<str>
+    live: Option<str>
+    played: Vec<str>
+    waiting: Option<AgentCueTimer>
+    armed: Option<AgentCueTimer>
+    targets: Option<AgentCueTargets>
+    armed_targets: Option<AgentCueTargets>
+    fault: Option<AgentCueFault>
+    confirm: Option<freemix.protocol.CueDeskNeeds>
+}
+
+@derive(std.Json)
+priv struct AgentCue {
+    cue: str
+    name: str
+    auto_follow: bool
+    enabled: bool
+    steps: Vec<str>
+    needs: freemix.protocol.CueDeskNeeds
+}
+
+@derive(std.Json)
+priv struct AgentCueIndex { frame: str, lists: Vec<AgentCueStatus> }
+
+@derive(std.Json)
+priv struct AgentCueSheet {
+    frame: str
+    status: AgentCueStatus
+    offset: u64
+    next_offset: Option<u64>
+    cues: Vec<AgentCue>
+}
+
+priv fn agent_cue_timer(timer: Option<freemix.protocol.CueDeskTimer>) -> Option<AgentCueTimer> {
+    let .Some(t) = timer else { return .None }
+    let out = AgentCueTimer { cue: "${t.cue}", step: t.step, due_frame: .None, held_frames_left: .None }
+    match t.due {
+        .Frame { frame } => out.due_frame = .Some("${frame}"),
+        .Held { frames_left } => out.held_frames_left = .Some("${frames_left}"),
+    }
+    .Some(out)
+}
+
+priv fn agent_cue_targets(targets: Option<freemix.protocol.CueDeskTargets>) -> Option<AgentCueTargets> {
+    let .Some(t) = targets else { return .None }
+    .Some(AgentCueTargets {
+        preview: agent_input_text(t.preview), program: agent_input_text(t.program), selected: agent_input_text(t.selected),
+    })
+}
+
+priv fn agent_cue_status(s: freemix.protocol.CueDeskStatus) -> AgentCueStatus {
+    let played: Vec<str> = []
+    for cue in s.played { played.push("${cue}") }
+    let fault: Option<AgentCueFault> = .None
+    if s.fault is .Some(f) { fault = .Some(AgentCueFault { cue: "${f.cue}", step: f.step, issue: f.issue.clone() }) }
+    AgentCueStatus {
+        list: "${s.list}", name: s.name.clone(), cues: s.cues, unavailable: s.unavailable.clone(),
+        standby: agent_decimal(s.standby), live: agent_decimal(s.live), played,
+        waiting: agent_cue_timer(s.waiting), armed: agent_cue_timer(s.armed),
+        targets: agent_cue_targets(s.targets), armed_targets: agent_cue_targets(s.armed_targets),
+        fault, confirm: s.confirm.clone(),
+    }
+}
+
+priv fn agent_cue_reply(path: str, args: std.json.Value, msg: freemix.protocol.CueDeskMessage) -> AgentReply fails { AgentError } {
+    if path == "cues.list" {
+        let .Index { lists } = msg.reply else { fail agent_wrong_reply() }
+        let out = AgentCueIndex { frame: "${msg.frame}", lists: [] }
+        for status in lists { out.lists.push(agent_cue_status(status)) }
+        return AgentReply { revision: msg.revision, data: agent_value(out)? }
+    }
+    let list = agent_id(args, "list")?
+    if msg.reply is .UnknownList { list: other } && other == list { fail agent_error("not_found", "There is no cue list with this ID.") }
+    let .List { status, cues } = msg.reply else { fail agent_wrong_reply() }
+    if status.list != list { fail agent_wrong_reply() }
+    let offset = agent_page_start(args, "offset", freemix.protocol.MAX_CUES)?
+    let end = std.num.min(offset + AGENT_CUE_PAGE, cues.len())
+    let out = AgentCueSheet {
+        frame: "${msg.frame}", status: agent_cue_status(status), offset,
+        next_offset: if end < cues.len() { .Some(end) } else { .None }, cues: [],
+    }
+    let at = offset
+    while at < end {
+        let steps: Vec<str> = []
+        for step in cues[at].steps { steps.push(step.token()) }
+        out.cues.push(AgentCue {
+            cue: "${cues[at].id}", name: cues[at].name.clone(), auto_follow: cues[at].auto_follow, enabled: cues[at].enabled,
+            steps, needs: cues[at].needs.clone(),
+        })
+        at += 1
+    }
+    AgentReply { revision: msg.revision, data: agent_value(out)? }
+}
+
+// --------------------------------- clocks ---------------------------------
+
+@derive(std.Json)
+priv struct AgentClock {
+    clock: str
+    fingerprint: str
+    name: str
+    kind: str
+    format: str
+    preset_ms: Option<i64> = .None
+    limit_ms: Option<i64> = .None
+    overrun: Option<bool> = .None
+    utc_offset_minutes: Option<i32> = .None
+    input: Option<str> = .None
+    state: str
+    value_ms: Option<i64>
+    text: str
+    expired: bool
+}
+
+@derive(std.Json)
+priv struct AgentClockPage { frame: str, offset: u64, total: u64, next_offset: Option<u64>, clocks: Vec<AgentClock> }
+
+priv fn agent_clock_row(row: freemix.protocol.ClockDeskRow) -> AgentClock {
+    let d = row.definition
+    let out = AgentClock {
+        clock: "${d.clock}", fingerprint: "${row.fingerprint}", name: d.name.clone(), kind: "", format: d.format.token(),
+        state: row.state.token(), value_ms: row.value_ms, text: row.text.clone(), expired: row.expired,
+    }
+    match d.kind {
+        .CountUp { preset_ms, limit_ms, overrun } => {
+            out.kind = "count_up"
+            out.preset_ms = .Some(preset_ms)
+            out.limit_ms = limit_ms
+            out.overrun = .Some(overrun)
+        }
+        .CountDown { preset_ms, overrun } => {
+            out.kind = "count_down"
+            out.preset_ms = .Some(preset_ms)
+            out.overrun = .Some(overrun)
+        }
+        .TimeOfDay { utc_offset_minutes } => {
+            out.kind = "time_of_day"
+            out.utc_offset_minutes = .Some(utc_offset_minutes)
+        }
+        .MediaRemaining { input } => {
+            out.kind = "media_remaining"
+            out.input = agent_input_text(input)
+        }
+    }
+    out
+}
+
+priv fn agent_clock_reply(args: std.json.Value, msg: freemix.protocol.ClockDeskResponse) -> AgentReply fails { AgentError } {
+    if msg.offset != agent_page_start(args, "offset", freemix.protocol.MAX_CLOCK_DESK_CLOCKS)? { fail agent_wrong_reply() }
+    let out = AgentClockPage { frame: "${msg.frame}", offset: msg.offset, total: msg.total, next_offset: msg.next_offset(), clocks: [] }
+    for row in msg.clocks { out.clocks.push(agent_clock_row(row)) }
+    AgentReply { revision: msg.current_revision, data: agent_value(out)? }
+}
+
+// ---------------------------------- feeds ----------------------------------
+
+@derive(std.Json)
+priv struct AgentFeedProblem { field: str, status: str }
+
+@derive(std.Json)
+priv struct AgentFeedDetail {
+    /// A change by an operator is still running.
+    waiting: bool
+    last_result: Option<str>
+    title_revision: Option<str>
+    mapped_revision: Option<str>
+    by_key: bool
+    row: Option<str>
+    problems: Vec<AgentFeedProblem>
+    more_problems: u32
+}
+
+@derive(std.Json)
+priv struct AgentFeedMapping {
+    mapping: str
+    source: str
+    input: str
+    state: str
+    /// Waits for an operator to resume it.
+    held: bool
+    detail: Option<AgentFeedDetail>
+}
+
+@derive(std.Json)
+priv struct AgentFeedHealth {
+    fault: Option<str>
+    revision: str
+    rows: str
+    columns: str
+    age_ms: Option<str>
+    reads: str
+    failures: str
+    refused_pushes: str
+    reading: bool
+    next_read_ms: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentFeedSource { source: str, kind: str, status: str, detail: Option<AgentFeedHealth> }
+
+@derive(std.Json)
+priv struct AgentFeedMappings { run: str, start: u32, total: u32, next_start: Option<u32>, mappings: Vec<AgentFeedMapping> }
+
+@derive(std.Json)
+priv struct AgentFeedSources { run: str, start: u32, total: u32, next_start: Option<u32>, sources: Vec<AgentFeedSource> }
+
+priv fn agent_feed_mapping(row: freemix.protocol.FeedDeskMapping) -> AgentFeedMapping {
+    let detail: Option<AgentFeedDetail> = .None
+    if row.detail is .Some(d) {
+        let problems: Vec<AgentFeedProblem> = []
+        for p in d.problems { problems.push(AgentFeedProblem { field: "${p.field}", status: p.status.clone() }) }
+        let last_result: Option<str> = .None
+        if d.last is .Some(last) { last_result = .Some(last.result.token()) }
+        detail = .Some(AgentFeedDetail {
+            waiting: d.waiting, last_result, title_revision: agent_decimal(d.title_revision),
+            mapped_revision: agent_decimal(d.mapped_revision), by_key: d.by_key, row: agent_decimal(d.row),
+            problems, more_problems: d.more_problems,
+        })
+    }
+    AgentFeedMapping {
+        mapping: row.id.clone(), source: row.source.clone(), input: "${row.input.value}", state: row.state.token(),
+        held: row.state.held(), detail,
+    }
+}
+
+priv fn agent_feed_source(row: freemix.protocol.FeedDeskSource) -> AgentFeedSource {
+    let detail: Option<AgentFeedHealth> = .None
+    if row.detail is .Some(d) {
+        detail = .Some(AgentFeedHealth {
+            fault: d.fault.clone(), revision: "${d.revision}", rows: "${d.rows}", columns: "${d.columns}",
+            age_ms: agent_decimal(d.age_ms), reads: "${d.reads}", failures: "${d.failures}",
+            refused_pushes: "${d.refused_pushes}", reading: d.reading, next_read_ms: agent_decimal(d.next_read_ms),
+        })
+    }
+    AgentFeedSource { source: row.id.clone(), kind: row.kind.clone(), status: row.status.clone(), detail }
+}
+
+priv fn agent_feed_reply(path: str, args: std.json.Value, id: str, msg: freemix.protocol.FeedDeskMessage) -> AgentReply fails { AgentError } {
+    if !msg.answers(agent_feed_request(path, args, id)?) { fail agent_wrong_reply() }
+    match msg.reply {
+        .Mappings { start, total, rows } => {
+            let out = AgentFeedMappings { run: "${msg.run}", start, total, next_start: msg.next_start(), mappings: [] }
+            for row in rows { out.mappings.push(agent_feed_mapping(row)) }
+            AgentReply { revision: msg.revision, data: agent_value(out)? }
+        }
+        .Sources { start, total, rows } => {
+            let out = AgentFeedSources { run: "${msg.run}", start, total, next_start: msg.next_start(), sources: [] }
+            for row in rows { out.sources.push(agent_feed_source(row)) }
+            AgentReply { revision: msg.revision, data: agent_value(out)? }
+        }
+        .Refused { fault } => fail agent_error(fault.code().token(), "The daemon refused: ${fault.message()}."),
+        .Taken { .. } => fail agent_wrong_reply(),
+    }
+}
+
+// --------------------------------- scripts ---------------------------------
+
+@derive(std.Json)
+priv struct AgentScriptRun {
+    /// `idle`, `waiting` or `faulted`.
+    state: str
+    run: Option<str> = .None
+    line: Option<u32> = .None
+    due_frame: Option<str> = .None
+    failure: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct AgentScriptHeld { line: u32, waits: u32, frames_left: u32, actions_used: u32 }
+
+@derive(std.Json)
+priv struct AgentScript {
+    script: str
+    name: str
+    missing: bool
+    run: AgentScriptRun
+    /// Stopped by a restart. An operator resumes or discards it.
+    held: Option<AgentScriptHeld>
+    issue: Option<str>
+    syntax: Option<freemix.protocol.ScriptDeskPlace>
+    verbs: Vec<str>
+    needs_edit: bool
+    needs_audio: bool
+}
+
+@derive(std.Json)
+priv struct AgentScripts { frame: str, scripts: Vec<AgentScript> }
+
+@derive(std.Json)
+priv struct AgentScriptDetail { frame: str, script: AgentScript }
+
+priv fn agent_script_row(row: freemix.protocol.ScriptDeskRow) -> AgentScript {
+    let run = AgentScriptRun { state: "idle" }
+    match row.run {
+        .Idle => {}
+        .Waiting { run: number, due_frame, line, .. } => {
+            run = AgentScriptRun { state: "waiting", run: .Some("${number}"), line: .Some(line), due_frame: .Some("${due_frame}") }
+        }
+        .Faulted { run: number, failure, line, .. } => {
+            run = AgentScriptRun { state: "faulted", run: .Some("${number}"), line: .Some(line), failure: .Some(failure.token()) }
+        }
+    }
+    let held: Option<AgentScriptHeld> = .None
+    if row.held is .Some(h) {
+        held = .Some(AgentScriptHeld { line: h.line, waits: h.waits, frames_left: h.frames_left, actions_used: h.actions_used })
+    }
+    AgentScript {
+        script: "${row.script}", name: row.name.clone(), missing: row.missing, run, held, issue: row.issue.clone(),
+        syntax: row.syntax, verbs: row.verbs.clone(), needs_edit: row.needs_edit, needs_audio: row.needs_audio,
+    }
+}
+
+priv fn agent_script_reply(path: str, args: std.json.Value, msg: freemix.protocol.ScriptDeskMessage) -> AgentReply fails { AgentError } {
+    if path == "scripts.list" {
+        let .List { rows } = msg.reply else { fail agent_wrong_reply() }
+        let out = AgentScripts { frame: "${msg.frame}", scripts: [] }
+        for row in rows { out.scripts.push(agent_script_row(row)) }
+        return AgentReply { revision: msg.revision, data: agent_value(out)? }
+    }
+    let script = agent_id(args, "script")?
+    if msg.reply is .Unknown { script: other } && other == script { fail agent_error("not_found", "There is no script with this ID.") }
+    let .Detail { detail } = msg.reply else { fail agent_wrong_reply() }
+    if detail.row.script != script || detail.page != 0 { fail agent_wrong_reply() }
+    AgentReply { revision: msg.revision, data: agent_value(AgentScriptDetail { frame: "${msg.frame}", script: agent_script_row(detail.row) })? }
+}
+
+// ----------------------------------- ISO -----------------------------------
+
+@derive(std.Json)
+priv struct AgentIsoLane {
+    input: str
+    sound: Option<str>
+    state: str
+    reason: Option<str>
+    complete: bool
+    ticks: str
+    gaps: str
+    silent: str
+    committed_frames: str
+    muxed_bytes: str
+    backup: bool
+    needed_bytes: Option<str>
+    free_bytes: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentIso {
+    run: str
+    take: str
+    pending: bool
+    closing: bool
+    state: str
+    first_frame: Option<str>
+    skipped: str
+    lanes: Vec<AgentIsoLane>
+}
+
+priv fn agent_iso_reply(s: freemix.protocol.IsoDeskStatus) -> AgentReply fails { AgentError } {
+    let out = AgentIso {
+        run: "${s.run}", take: "${s.take}", pending: s.pending, closing: s.closing, state: s.state.token(),
+        first_frame: agent_decimal(s.first_frame), skipped: "${s.skipped}", lanes: [],
+    }
+    for lane in s.lanes {
+        let needed_bytes: Option<str> = .None
+        let free_bytes: Option<str> = .None
+        if lane.space is .Some(space) {
+            needed_bytes = .Some("${space.needed_bytes}")
+            free_bytes = agent_decimal(space.free_bytes)
+        }
+        out.lanes.push(AgentIsoLane {
+            input: "${lane.input.value}", sound: agent_input_text(lane.sound), state: lane.state.token(), reason: lane.reason.clone(),
+            complete: lane.complete, ticks: "${lane.ticks}", gaps: "${lane.gaps}", silent: "${lane.silent}",
+            committed_frames: "${lane.committed_frames}", muxed_bytes: "${lane.muxed_bytes}", backup: lane.backup,
+            needed_bytes, free_bytes,
+        })
+    }
+    AgentReply { revision: s.revision, data: agent_value(out)? }
+}
+
+// --------------------------------- dispatch ---------------------------------
+
+/// `None` for a frame that does not answer this request, including an error
+/// frame. An answer with our ID from another server or to another question
+/// fails. A clock answer does not name its server, so only its ID is checked.
+priv fn agent_production_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    match msg {
+        .CueDesk(m) if path is "cues.list" | "cues.get" && m.request_id == id => {
+            m.validate() catch { _ => fail agent_wrong_reply() }
+            if m.server != server { fail agent_wrong_reply() }
+            .Some(agent_cue_reply(path, args, m)?)
+        }
+        .ClockDesk(m) if path == "clocks.list" && m.request_id == id => {
+            m.validate() catch { _ => fail agent_wrong_reply() }
+            .Some(agent_clock_reply(args, m)?)
+        }
+        .FeedDesk(m) if path is "feeds.mappings" | "feeds.sources" && m.request_id == id => {
+            m.validate() catch { _ => fail agent_wrong_reply() }
+            if m.server != server { fail agent_wrong_reply() }
+            .Some(agent_feed_reply(path, args, id, m)?)
+        }
+        .ScriptDesk(m) if path is "scripts.list" | "scripts.get" && m.request_id == id => {
+            m.validate() catch { _ => fail agent_wrong_reply() }
+            if m.server != server { fail agent_wrong_reply() }
+            .Some(agent_script_reply(path, args, m)?)
+        }
+        .IsoDesk(m) if path == "iso.status" && m.request_id == id => {
+            m.validate() catch { _ => fail agent_wrong_reply() }
+            if m.server != server { fail agent_wrong_reply() }
+            .Some(agent_iso_reply(m)?)
+        }
+        _ => .None,
+    }
+}

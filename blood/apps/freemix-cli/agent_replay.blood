@@ -1,0 +1,664 @@
+namespace freemix_cli_main
+
+// Replay decks and highlight reels for agents. Every change is one typed
+// command. Exports, deletion and recording settings are not offered, and no
+// path of the daemon's machine is in a reply.
+
+/// Rows in one page of events, lists or list entries.
+priv const AGENT_REPLAY_PAGE: u64 = 64
+
+@derive(std.Json)
+priv struct AgentReplaySource {
+    input: str
+    segments: str
+    bytes: str
+    first_frame: Option<str>
+    last_frame: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentReplayStorage {
+    level: str
+    free_bytes: str
+    bytes_per_second: str
+    remaining_seconds: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentReplayStatus {
+    feed: str
+    sources: Vec<str>
+    retention_seconds: u32
+    live_frame: Option<str>
+    mark_in: Option<str>
+    mark_out: Option<str>
+    recorded: Vec<AgentReplaySource>
+    events: u64
+    lists: u64
+    decks: u64
+    storage: Option<AgentReplayStorage>
+}
+
+@derive(std.Json)
+priv struct AgentReplayEntry {
+    event: str
+    angle: Option<str>
+    speed: u8
+}
+
+@derive(std.Json)
+priv struct AgentReplayDeck {
+    deck: str
+    name: str
+    event: Option<str>
+    angle: Option<str>
+    speed: u8
+    rate_milli: i32
+    shuttling: bool
+    playing: bool
+    live: bool
+    frame: Option<str>
+    linked: Option<str>
+    playlist: Vec<AgentReplayEntry>
+    playlist_index: Option<u32>
+}
+
+@derive(std.Json)
+priv struct AgentReplayDecks { decks: Vec<AgentReplayDeck> }
+
+@derive(std.Json)
+priv struct AgentReplayEvent {
+    event: str
+    name: str
+    in_frame: str
+    out_frame: str
+    angles: Vec<str>
+    complete: bool
+}
+
+@derive(std.Json)
+priv struct AgentReplayEvents {
+    events: Vec<AgentReplayEvent>
+    total: u64
+    next: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentReplayList {
+    list: str
+    name: str
+    entries: u64
+}
+
+@derive(std.Json)
+priv struct AgentReplayLists {
+    lists: Vec<AgentReplayList>
+    total: u64
+    next: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentReplayListEntry {
+    event: str
+    angle: Option<str>
+    in_frame: Option<str>
+    out_frame: Option<str>
+    speed: Option<u8>
+}
+
+@derive(std.Json)
+priv struct AgentReplayListPage {
+    list: str
+    name: str
+    entries: Vec<AgentReplayListEntry>
+    total: u64
+    next: Option<u64>
+}
+
+@derive(std.Json)
+priv struct AgentReelRow {
+    reel: str
+    name: str
+    clips: u64
+    music: bool
+    /// Names exactly this version of the reel, for `reels.set`.
+    fingerprint: str
+    total_frames: Option<str>
+    error: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentReelRows {
+    reels: Vec<AgentReelRow>
+    /// An unused ID for a new reel, absent when the show is full.
+    next_id: Option<str>
+}
+
+/// The same fields that `reels.set` takes.
+@derive(std.Json)
+priv struct AgentReelClip {
+    event: str
+    angle: str
+    trim_in: u32
+    trim_out: u32
+    speed: u8
+    reverse: bool
+    dissolve: u32
+}
+
+@derive(std.Json)
+priv struct AgentReelDetail {
+    reel: str
+    name: str
+    clips: Vec<AgentReelClip>
+    music: bool
+    fingerprint: str
+    total_frames: Option<str>
+    error: Option<str>
+}
+
+priv fn agent_replay_deck_param() -> AgentParam {
+    agent_param("deck", .Id, "Input ID of deck A or B, from replay.decks.")
+}
+
+priv fn agent_replay_page_params(mut out: Vec<AgentParam>, after: str) {
+    out.push(agent_param("after", .Counter, after, true))
+    out.push(agent_param("limit", .Int { low: 1, high: AGENT_REPLAY_PAGE.to_i64() }, "Rows to return, 64 by default.", true))
+}
+
+priv fn agent_replay_specs(mut out: Vec<AgentSpec>) {
+    let deck = agent_replay_deck_param()
+    let event = agent_param("event", .Id, "Event ID from replay.events.")
+
+    out.push(agent_spec("replay.status", "Recording sources, marks, live frame, storage and counts. Frames count the show since 1970.",
+        .Viewer, "inspect", false))
+    out.push(agent_spec("replay.decks", "Decks A and B: cued event, angle, position, link and playlist.", .Viewer, "inspect", false))
+    let events: Vec<AgentParam> = []
+    agent_replay_page_params(mut events, "Return events with a higher ID. Pass 'next' from the last page.")
+    out.push(agent_spec("replay.events", "Captured events by ID. The daemon reports only its newest 64.", .Viewer, "inspect", false, events))
+    let lists: Vec<AgentParam> = []
+    agent_replay_page_params(mut lists, "Return lists with a higher ID. Pass 'next' from the last page.")
+    out.push(agent_spec("replay.lists", "Named event lists by ID.", .Viewer, "inspect", false, lists))
+    out.push(agent_spec("replay.list", "One event list's entries, in order.", .Viewer, "inspect", false, [
+        agent_param("list", .Id, "List ID from replay.lists."),
+        agent_param("offset", .Int { low: 0, high: 100_000 }, "First entry to return, 0 by default.", true),
+        agent_param("limit", .Int { low: 1, high: AGENT_REPLAY_PAGE.to_i64() }, "Rows to return, 64 by default.", true),
+    ]))
+
+    out.push(agent_spec("replay.markIn", "Set the in mark at the live point.", .Replay, "replay", true))
+    out.push(agent_spec("replay.markOut", "Set the out mark at the live point.", .Replay, "replay", true))
+    out.push(agent_spec("replay.captureMarks", "Save the marked range as an event.", .Replay, "replay", true, [
+        agent_param("name", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "Event name. The daemon picks one if omitted.", true),
+    ]))
+    out.push(agent_spec("replay.captureLast", "Save the last seconds as an event.", .Replay, "replay", true, [
+        agent_param("seconds", .Int { low: 5, high: 20 }, "5, 10 or 20."),
+    ]))
+    out.push(agent_spec("replay.renameEvent", "Rename an event.", .Replay, "replay", true, [
+        event.clone(), agent_param("name", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "New event name."),
+    ]))
+    out.push(agent_spec("replay.cue", "Cue an event on a deck.", .Replay, "replay", true, [
+        deck.clone(), event.clone(), agent_param("angle", .Id, "Input ID of the camera to show.", true),
+    ]))
+    out.push(agent_spec("replay.angle", "Switch a deck to another recorded camera.", .Replay, "replay", true, [
+        deck.clone(), agent_param("angle", .Id, "Input ID of the camera."),
+    ]))
+    out.push(agent_spec("replay.play", "Play the cued event.", .Replay, "replay", true, [
+        deck.clone(), agent_param("speed", .Int { low: 25, high: 100 }, "Percent: 25, 50, 75 or 100. 100 by default.", true),
+    ]))
+    out.push(agent_spec("replay.pause", "Pause a deck.", .Replay, "replay", true, [deck.clone()]))
+    let step = freemix.protocol.MAX_REPLAY_STEP_FRAMES.to_i64()
+    out.push(agent_spec("replay.step", "Move a deck by frames.", .Replay, "replay", true, [
+        deck.clone(), agent_param("frames", .Int { low: 0 - step, high: step }, "Frames to move, negative for back. Not 0."),
+    ]))
+    out.push(agent_spec("replay.link", "Make the other deck follow this one.", .Replay, "replay", true, [
+        deck.clone(), agent_param("other", .Id, "Input ID of the other deck."),
+    ]))
+    out.push(agent_spec("replay.unlink", "Let the decks move on their own.", .Replay, "replay", true, [deck.clone()]))
+    out.push(agent_spec("replay.showLive", "Show the live camera on a deck, or go back to its event.", .Replay, "replay", true, [
+        deck.clone(), agent_param("live", .Flag, "True for live."),
+    ]))
+    out.push(agent_spec("replay.setPlaylist", "Replace a deck's playlist. An empty array clears it.", .Replay, "replay", true, [
+        deck.clone(), agent_param("entries", .Array { limit: freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES },
+            "Objects with 'event' (ID), optional 'angle' (input ID) and optional 'speed' (25, 50, 75 or 100)."),
+    ]))
+    out.push(agent_spec("replay.loadList", "Fill a deck's playlist from an event list.", .Replay, "replay", true, [
+        deck.clone(), agent_param("list", .Id, "List ID from replay.lists."),
+    ]))
+    out.push(agent_spec("replay.next", "Go to the next playlist entry.", .Replay, "replay", true, [deck.clone()]))
+    out.push(agent_spec("replay.previous", "Go to the previous playlist entry.", .Replay, "replay", true, [deck.clone()]))
+    out.push(agent_spec("replay.returnTo", "Return Program from a replay deck to a live input. This changes what is on air.",
+        .Operator, "switch", true, [deck.clone(), agent_param("to", .Id, "Input ID to put on Program.")]))
+
+    out.push(agent_spec("reels.list", "Highlight reels with their fingerprints, and an unused ID for a new one.", .Viewer, "inspect", false))
+    let reel = agent_param("reel", .Id, "Reel ID from reels.list.")
+    out.push(agent_spec("reels.get", "One reel with its clips and fingerprint, in the form reels.set takes.", .Viewer, "inspect", false, [reel]))
+    out.push(agent_spec("reels.set", "Create a reel, or give one a new name and clips. Refused if the reel changed since it was read. Its music, fades and clip sound stay. After an edit or a refusal, read the reel again.",
+        .Graphics, "replay", true, [
+            agent_param("reel", .Id, "An existing reel's ID, or 'next_id' from reels.list to create one."),
+            agent_param("fingerprint", .Text { bytes: 20 }, "The reel's fingerprint from the reels.get that this edit is based on, or 'new' to create a reel."),
+            agent_param("name", .Text { bytes: freemix.protocol.MAX_REEL_NAME_BYTES }, "Reel name."),
+            agent_param("clips", .Array { limit: freemix.protocol.MAX_REEL_CLIPS },
+                "Objects with 'event' and 'angle' IDs, and optional 'trim_in', 'trim_out' and 'dissolve' (frames), 'speed' (25, 50, 75 or 100) and 'reverse'. The first clip cannot dissolve."),
+        ]))
+}
+
+priv fn agent_replay_u32(args: std.json.Value, name: str) -> u32 fails { AgentError } {
+    let n = agent_id(args, name)?
+    if n > 4_294_967_295 { fail agent_bad(name) }
+    n.to_u32()
+}
+
+priv fn agent_replay_input(args: std.json.Value, name: str) -> freemix.protocol.WireInputId fails { AgentError } {
+    freemix.protocol.WireInputId { value: agent_id(args, name)? }
+}
+
+priv fn agent_replay_input_option(args: std.json.Value, name: str) -> Option<freemix.protocol.WireInputId> fails { AgentError } {
+    if !agent_has(args, name) { return .None }
+    .Some(agent_replay_input(args, name)?)
+}
+
+/// An optional number, kept inside `low..=high` here as well as in the schema.
+priv fn agent_replay_number(args: std.json.Value, name: str, low: i64, high: i64, otherwise: i64) -> i64 fails { AgentError } {
+    if !agent_has(args, name) { return otherwise }
+    let n = agent_int(args, name)?
+    if n < low || n > high { fail agent_bad(name) }
+    n
+}
+
+priv fn agent_replay_speed(args: std.json.Value) -> freemix.protocol.ReplaySpeed fails { AgentError } {
+    let n = agent_replay_number(args, "speed", 25, 100, 100)?
+    let .Some(speed) = freemix.protocol.ReplaySpeed.from_percent(n.to_u8()) else { fail agent_bad("speed") }
+    speed
+}
+
+/// The dispatcher checks top-level names. Rows inside an array are checked here.
+priv fn agent_replay_fields(row: std.json.Value, allowed: Vec<str>) fails { AgentError } {
+    let .Object { keys, .. } = row else { fail agent_error("invalid_argument", "expected an object") }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys[i]) { fail agent_error("invalid_argument", "an object has an unknown field") }
+        for j in 0..i { if keys[i] == keys[j] { fail agent_bad(keys[i]) } }
+    }
+}
+
+priv fn agent_replay_rows(args: std.json.Value, name: str, limit: u64) -> u64 fails { AgentError } {
+    if args.get_view(name) is .Some(v) && v.is_array() && v.len() <= limit { return v.len() }
+    fail agent_bad(name)
+}
+
+priv fn agent_replay_row(args: std.json.Value, name: str, i: u64) -> std.json.Value fails { AgentError } {
+    if args.get_view(name) is .Some(v) && v.at_view(i) is .Some(row) { return row.to_owned() }
+    fail agent_bad(name)
+}
+
+priv fn agent_replay_entry(row: std.json.Value) -> freemix.protocol.ReplayPlaylistEntry fails { AgentError } {
+    agent_replay_fields(row, ["event", "angle", "speed"])?
+    freemix.protocol.ReplayPlaylistEntry {
+        event: agent_replay_u32(row, "event")?, angle: agent_replay_input_option(row, "angle")?, speed: agent_replay_speed(row)?,
+    }
+}
+
+priv fn agent_reel_clip(row: std.json.Value) -> freemix.protocol.ReelClip fails { AgentError } {
+    agent_replay_fields(row, ["event", "angle", "trim_in", "trim_out", "speed", "reverse", "dissolve"])?
+    let trim = freemix.protocol.MAX_REEL_TRIM_FRAMES.to_i64()
+    freemix.protocol.ReelClip {
+        event: agent_replay_u32(row, "event")?
+        angle: agent_replay_input(row, "angle")?
+        trim_in_frames: agent_replay_number(row, "trim_in", 0, trim, 0)?.to_u32()
+        trim_out_frames: agent_replay_number(row, "trim_out", 0, trim, 0)?.to_u32()
+        speed_percent: agent_replay_speed(row)?.percent()
+        reverse: if agent_has(row, "reverse") { agent_bool(row, "reverse")? } else { false }
+        dissolve_frames: agent_replay_number(row, "dissolve", 0, freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64(), 0)?.to_u32()
+    }
+}
+
+/// Creating is asked for by name, so a forgotten fingerprint never replaces a reel.
+priv fn agent_reel_base(args: std.json.Value) -> freemix.protocol.ReelEditBase fails { AgentError } {
+    if agent_text(args, "fingerprint")? == "new" { return .New }
+    .Read { fingerprint: agent_counter(args, "fingerprint")? }
+}
+
+priv fn agent_replay_row_error(name: str, i: u64, e: AgentError) -> AgentError {
+    agent_error("invalid_argument", "${name}[${i}]: ${e.message}")
+}
+
+priv fn agent_replay_operation(path: str, args: std.json.Value) -> freemix.protocol.ReplayOperation fails { AgentError } {
+    match path {
+        "replay.markIn" => .MarkIn,
+        "replay.markOut" => .MarkOut,
+        "replay.captureMarks" => {
+            let name: Option<str> = .None
+            if agent_has(args, "name") { name = .Some(agent_text(args, "name")?) }
+            .CaptureMarks { name }
+        }
+        "replay.captureLast" => {
+            let n = agent_int(args, "seconds")?
+            if n != 5 && n != 10 && n != 20 { fail agent_bad("seconds") }
+            .CaptureLast { seconds: n.to_u8() }
+        }
+        "replay.renameEvent" => .RenameEvent { event: agent_replay_u32(args, "event")?, name: agent_text(args, "name")? },
+        "replay.cue" => .Cue {
+            input: agent_replay_input(args, "deck")?, event: agent_replay_u32(args, "event")?
+            angle: agent_replay_input_option(args, "angle")?
+        },
+        "replay.angle" => .Angle { input: agent_replay_input(args, "deck")?, angle: agent_replay_input(args, "angle")? },
+        "replay.play" => .Play { input: agent_replay_input(args, "deck")?, speed: agent_replay_speed(args)? },
+        "replay.pause" => .Pause { input: agent_replay_input(args, "deck")? },
+        "replay.step" => {
+            let most = freemix.protocol.MAX_REPLAY_STEP_FRAMES.to_i64()
+            let n = agent_int(args, "frames")?
+            if n == 0 || n > most || n < 0 - most { fail agent_bad("frames") }
+            .Step { input: agent_replay_input(args, "deck")?, frames: n.to_i32() }
+        }
+        "replay.link" => .Link { input: agent_replay_input(args, "deck")?, linked: .Some(agent_replay_input(args, "other")?) },
+        "replay.unlink" => .Link { input: agent_replay_input(args, "deck")?, linked: .None },
+        "replay.showLive" => .Live { input: agent_replay_input(args, "deck")?, live: agent_bool(args, "live")? },
+        "replay.setPlaylist" => {
+            let entries: Vec<freemix.protocol.ReplayPlaylistEntry> = []
+            for i in 0..agent_replay_rows(args, "entries", freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES)? {
+                let row = agent_replay_row(args, "entries", i)?
+                entries.push(agent_replay_entry(row) catch { e => fail agent_replay_row_error("entries", i, e) })
+            }
+            .PlaylistSet { input: agent_replay_input(args, "deck")?, entries }
+        }
+        "replay.loadList" => .PlaylistFromList { input: agent_replay_input(args, "deck")?, list: agent_replay_u32(args, "list")? },
+        "replay.next" => .PlaylistNext { input: agent_replay_input(args, "deck")? },
+        "replay.previous" => .PlaylistPrev { input: agent_replay_input(args, "deck")? },
+        "replay.returnTo" => .Return { input: agent_replay_input(args, "deck")?, to: agent_replay_input(args, "to")? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+/// Values a read needs once its status arrives, refused before anything is sent.
+priv fn agent_replay_check_read(path: str, args: std.json.Value) fails { AgentError } {
+    match path {
+        "replay.status" | "replay.decks" | "reels.list" => (),
+        "replay.events" | "replay.lists" => {
+            let _ = agent_replay_after(args)?
+            let _ = agent_replay_limit(args)?
+        }
+        "replay.list" => {
+            let _ = agent_replay_u32(args, "list")?
+            let _ = agent_replay_number(args, "offset", 0, 100_000, 0)?
+            let _ = agent_replay_limit(args)?
+        }
+        "reels.get" => {
+            let _ = agent_id(args, "reel")?
+        }
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_replay_after(args: std.json.Value) -> u64 fails { AgentError } {
+    if agent_has(args, "after") { agent_counter(args, "after")? } else { 0 }
+}
+
+priv fn agent_replay_limit(args: std.json.Value) -> u64 fails { AgentError } {
+    let most = AGENT_REPLAY_PAGE.to_i64()
+    agent_replay_number(args, "limit", 1, most, most)?.to_u64()
+}
+
+priv fn agent_replay_is_read(path: str) -> bool {
+    match path {
+        "replay.status" | "replay.decks" | "replay.events" | "replay.lists" | "replay.list" | "reels.list" | "reels.get" => true,
+        _ => false,
+    }
+}
+
+priv fn agent_replay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if agent_replay_is_read(path) {
+        agent_replay_check_read(path, args)?
+        if (try freemix.protocol.validate_request_id(id)).is_err() { fail agent_error("internal", "Could not prepare this request.") }
+        if path.starts_with("reels.") {
+            return .Ask(.ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: id.clone() }))
+        }
+        return .Ask(.ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: id.clone() }))
+    }
+    if path == "reels.set" {
+        let clips: Vec<freemix.protocol.ReelClip> = []
+        for i in 0..agent_replay_rows(args, "clips", freemix.protocol.MAX_REEL_CLIPS)? {
+            let row = agent_replay_row(args, "clips", i)?
+            clips.push(agent_reel_clip(row) catch { e => fail agent_replay_row_error("clips", i, e) })
+        }
+        if clips.is_empty() { fail agent_bad("clips") }
+        if clips[0].dissolve_frames != 0 { fail agent_error("invalid_argument", "clips[0]: The first clip cannot dissolve.") }
+        let name = agent_text(args, "name")?
+        if !freemix.protocol.reel_name_is_valid(name) { fail agent_bad("name") }
+        let operation: freemix.protocol.ReelOperation = .Edit {
+            edit: freemix.protocol.ReelEdit { reel: agent_id(args, "reel")?, base: agent_reel_base(args)?, name, clips }
+        }
+        if !operation.is_valid() { fail agent_bad("clips") }
+        return .Change(.Reel { operation })
+    }
+    let operation = agent_replay_operation(path, args)?
+    if operation is .CaptureMarks { name: .Some(n) } && !freemix.protocol.replay_event_name_is_valid(n) { fail agent_bad("name") }
+    if operation is .RenameEvent { name, .. } && !freemix.protocol.replay_event_name_is_valid(name) { fail agent_bad("name") }
+    if !operation.is_valid() {
+        fail agent_error("invalid_argument", "These arguments do not fit together. A deck cannot be linked or returned to itself.")
+    }
+    .Change(.Replay { operation })
+}
+
+priv fn agent_replay_text(n: Option<u64>) -> Option<str> {
+    let .Some(x) = n else { return .None }
+    .Some("${x}")
+}
+
+priv fn agent_replay_id(n: Option<u32>) -> Option<str> {
+    let .Some(x) = n else { return .None }
+    .Some("${x}")
+}
+
+priv fn agent_replay_input_text(id: Option<freemix.protocol.WireInputId>) -> Option<str> {
+    let .Some(x) = id else { return .None }
+    .Some("${x.value}")
+}
+
+priv fn agent_replay_inputs(ids: Vec<freemix.protocol.WireInputId>) -> Vec<str> { ids.map { id => "${id.value}" } }
+
+/// The daemon already keeps paths out of reel errors. Withhold one that slips through.
+priv fn agent_reel_error(text: Option<str>) -> Option<str> {
+    let .Some(x) = text else { return .None }
+    .Some(if remote_names_path(x) { "details withheld" } else { remote_clean(x) })
+}
+
+priv fn agent_replay_bad_reply() -> AgentError {
+    agent_error("invalid_response", "The daemon's answer did not match this request.")
+}
+
+priv fn agent_replay_missing(what: str) -> AgentError {
+    agent_error("not_found", "There is no such ${what}. List them again.")
+}
+
+priv fn agent_replay_status_data(s: freemix.protocol.ReplayStatusMessage) -> std.json.Value fails { AgentError } {
+    let recorded: Vec<AgentReplaySource> = []
+    for x in s.recorded {
+        recorded.push(AgentReplaySource {
+            input: "${x.input.value}", segments: "${x.segments}", bytes: "${x.bytes}"
+            first_frame: agent_replay_text(x.first_frame), last_frame: agent_replay_text(x.last_frame)
+        })
+    }
+    let storage: Option<AgentReplayStorage> = .None
+    if s.storage is .Some(x) {
+        storage = .Some(AgentReplayStorage {
+            level: x.level.token(), free_bytes: "${x.free_bytes}", bytes_per_second: "${x.bytes_per_second}"
+            remaining_seconds: agent_replay_text(x.remaining_seconds)
+        })
+    }
+    agent_value(AgentReplayStatus {
+        feed: s.feed.token(), sources: agent_replay_inputs(s.settings.sources), retention_seconds: s.settings.retention_seconds
+        live_frame: agent_replay_text(s.live_frame), mark_in: agent_replay_text(s.mark_in), mark_out: agent_replay_text(s.mark_out)
+        recorded, events: s.events.len(), lists: s.lists.len(), decks: s.players.len(), storage
+    })?
+}
+
+/// The daemon lists deck A first.
+priv fn agent_replay_decks_data(s: freemix.protocol.ReplayStatusMessage) -> std.json.Value fails { AgentError } {
+    let decks: Vec<AgentReplayDeck> = []
+    for i in 0..s.players.len() {
+        let p = s.players[i].clone()
+        let playlist: Vec<AgentReplayEntry> = []
+        for x in p.playlist {
+            playlist.push(AgentReplayEntry { event: "${x.event}", angle: agent_replay_input_text(x.angle), speed: x.speed.percent() })
+        }
+        decks.push(AgentReplayDeck {
+            deck: "${p.input.value}", name: if i == 0 { "A" } else { "B" }, event: agent_replay_id(p.event)
+            angle: agent_replay_input_text(p.angle), speed: p.speed.percent(), rate_milli: p.rate_milli, shuttling: p.shuttling
+            playing: p.playing, live: p.live, frame: agent_replay_text(p.frame), linked: agent_replay_input_text(p.linked)
+            playlist, playlist_index: p.playlist_index
+        })
+    }
+    agent_value(AgentReplayDecks { decks })?
+}
+
+/// Positions of the next page in ID order, and whether more follow.
+priv fn agent_replay_page(ids: Vec<u32>, after: u64, limit: u64) -> (Vec<u64>, bool) {
+    let page: Vec<u64> = []
+    let last = after
+    while true {
+        let best: Option<u64> = .None
+        for i in 0..ids.len() {
+            if ids[i].to_u64() <= last { continue }
+            if best is .Some(b) && ids[b] <= ids[i] { continue }
+            best = .Some(i)
+        }
+        let .Some(found) = best else { return (page, false) }
+        if page.len() >= limit { return (page, true) }
+        page.push(found)
+        last = ids[found].to_u64()
+    }
+    (page, false)
+}
+
+priv fn agent_replay_events_data(s: freemix.protocol.ReplayStatusMessage, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    let ids: Vec<u32> = []
+    for e in s.events { ids.push(e.id) }
+    let (page, more) = agent_replay_page(ids, agent_replay_after(args)?, agent_replay_limit(args)?)
+    let events: Vec<AgentReplayEvent> = []
+    let next: Option<str> = .None
+    for i in page {
+        let e = s.events[i].clone()
+        if more { next = .Some("${e.id}") }
+        events.push(AgentReplayEvent {
+            event: "${e.id}", name: remote_clean(e.name), in_frame: "${e.in_frame}", out_frame: "${e.out_frame}"
+            angles: agent_replay_inputs(e.angles), complete: e.complete
+        })
+    }
+    agent_value(AgentReplayEvents { events, total: s.events.len(), next })?
+}
+
+priv fn agent_replay_lists_data(s: freemix.protocol.ReplayStatusMessage, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    let ids: Vec<u32> = []
+    for l in s.lists { ids.push(l.id) }
+    let (page, more) = agent_replay_page(ids, agent_replay_after(args)?, agent_replay_limit(args)?)
+    let lists: Vec<AgentReplayList> = []
+    let next: Option<str> = .None
+    for i in page {
+        let l = s.lists[i].clone()
+        if more { next = .Some("${l.id}") }
+        lists.push(AgentReplayList { list: "${l.id}", name: remote_clean(l.name), entries: l.entries.len() })
+    }
+    agent_value(AgentReplayLists { lists, total: s.lists.len(), next })?
+}
+
+priv fn agent_replay_list_data(s: freemix.protocol.ReplayStatusMessage, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    let wanted = agent_replay_u32(args, "list")?
+    let offset = agent_replay_number(args, "offset", 0, 100_000, 0)?.to_u64()
+    let limit = agent_replay_limit(args)?
+    for l in s.lists {
+        if l.id != wanted { continue }
+        let total = l.entries.len()
+        let start = std.num.min<u64>(offset, total)
+        let end = std.num.min<u64>(start + limit, total)
+        let entries: Vec<AgentReplayListEntry> = []
+        for i in start..end {
+            let x = l.entries[i]
+            let row = AgentReplayListEntry {
+                event: "${x.event}", angle: agent_replay_input_text(x.angle), in_frame: .None, out_frame: .None, speed: .None
+            }
+            if x.marks is .Some(m) {
+                row.in_frame = .Some("${m.in_frame}")
+                row.out_frame = .Some("${m.out_frame}")
+            }
+            if x.speed is .Some(speed) { row.speed = .Some(speed.percent()) }
+            entries.push(row)
+        }
+        let next: Option<u64> = if end < total { .Some(end) } else { .None }
+        return agent_value(AgentReplayListPage { list: "${l.id}", name: remote_clean(l.name), entries, total, next })?
+    }
+    fail agent_replay_missing("event list")
+}
+
+priv fn agent_reels_data(s: freemix.protocol.ReelStatusMessage) -> std.json.Value fails { AgentError } {
+    let reels: Vec<AgentReelRow> = []
+    let most: u64 = 0
+    for r in s.reels {
+        most = std.num.max<u64>(most, r.id)
+        reels.push(AgentReelRow {
+            reel: "${r.id}", name: remote_clean(r.spec.name), clips: r.spec.clips.len(), music: r.spec.music.is_some()
+            fingerprint: "${r.spec.fingerprint()}"
+            total_frames: agent_replay_text(r.total_frames), error: agent_reel_error(r.error)
+        })
+    }
+    let next_id: Option<str> = .None
+    if s.reels.len() < freemix.protocol.MAX_REELS && most < std.u64.MAX { next_id = .Some("${most + 1}") }
+    agent_value(AgentReelRows { reels, next_id })?
+}
+
+priv fn agent_reel_data(s: freemix.protocol.ReelStatusMessage, args: std.json.Value) -> std.json.Value fails { AgentError } {
+    let wanted = agent_id(args, "reel")?
+    for r in s.reels {
+        if r.id != wanted { continue }
+        let clips: Vec<AgentReelClip> = []
+        for c in r.spec.clips {
+            clips.push(AgentReelClip {
+                event: "${c.event}", angle: "${c.angle.value}", trim_in: c.trim_in_frames, trim_out: c.trim_out_frames
+                speed: c.speed_percent, reverse: c.reverse, dissolve: c.dissolve_frames
+            })
+        }
+        return agent_value(AgentReelDetail {
+            reel: "${r.id}", name: remote_clean(r.spec.name), clips, music: r.spec.music.is_some()
+            fingerprint: "${r.spec.fingerprint()}"
+            total_frames: agent_replay_text(r.total_frames), error: agent_reel_error(r.error)
+        })?
+    }
+    fail agent_replay_missing("reel")
+}
+
+/// `.None` for a frame that answers something else. These statuses have no
+/// show revision, so `revision` is 0: take the revision for a guarded change
+/// from a snapshot read before the status.
+priv fn agent_replay_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    if !agent_replay_is_read(path) { fail agent_unsupported() }
+    let reels = path.starts_with("reels.")
+    match msg {
+        .ReplayStatus(s) => {
+            if s.request_id != .Some(id.clone()) { return .None }
+            if reels || s.server != server || (try s.validate()).is_err() { fail agent_replay_bad_reply() }
+            let data = match path {
+                "replay.status" => agent_replay_status_data(s)?,
+                "replay.decks" => agent_replay_decks_data(s)?,
+                "replay.events" => agent_replay_events_data(s, args)?,
+                "replay.lists" => agent_replay_lists_data(s, args)?,
+                "replay.list" => agent_replay_list_data(s, args)?,
+                _ => fail agent_unsupported(),
+            }
+            .Some(AgentReply { revision: 0, data })
+        }
+        .ReelStatus(s) => {
+            if s.request_id != .Some(id.clone()) { return .None }
+            if !reels || s.server != server || (try s.validate()).is_err() { fail agent_replay_bad_reply() }
+            for r in s.reels { if r.id == 0 || r.id != r.spec.id { fail agent_replay_bad_reply() } }
+            let data = if path == "reels.get" { agent_reel_data(s, args)? } else { agent_reels_data(s)? }
+            .Some(AgentReply { revision: 0, data })
+        }
+        .Error(e) => {
+            if e.request_id != .Some(id.clone()) { return .None }
+            // The daemon's own text may name things an agent should not see.
+            let failure = agent_error("unavailable", "The daemon could not report replay. Check that replay is running.")
+            failure.retryable = e.error.retryable
+            fail failure
+        }
+        _ => .None,
+    }
+}

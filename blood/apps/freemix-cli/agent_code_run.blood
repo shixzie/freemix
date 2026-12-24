@@ -1,0 +1,762 @@
+namespace freemix_cli_main
+
+// Runs a plan. Values never change once made, so they are shared by number
+// instead of copied. Every limit is checked before the memory is taken.
+
+/// Expressions and list items one program may go through.
+priv const CODE_MAX_WORK: u64 = 250_000
+priv const CODE_MAX_CELLS: u64 = 100_000
+/// Text, names and digits held by all values together.
+priv const CODE_MAX_DATA: u64 = 2_097_152
+priv const CODE_MAX_VALUE_DEEP: u64 = 48
+priv const CODE_MAX_ARGS: u64 = 65_536
+priv const CODE_MAX_RESULT: u64 = 262_144
+priv const CODE_MAX_RECEIPT: u64 = 8_192
+priv const CODE_MAX_REASON: u64 = 1_024
+
+priv enum CodeData {
+    Undefined
+    Null
+    Bool(bool)
+    /// A number keeps the exact digits it came with.
+    Number(str)
+    Text(str)
+    List(Vec<u64>)
+    Object { keys: Vec<str>, values: Vec<u64> }
+}
+
+priv struct CodeCell {
+    data: CodeData
+    deep: u64
+}
+
+priv struct CodeMachine {
+    cells: Vec<CodeCell>
+    slots: Vec<u64>
+    work: u64 = 0
+    data: u64 = 0
+    /// A `?.` found nothing. The rest of its chain is skipped.
+    broken: bool = false
+    /// Inside a call's arguments, where a missing value is an error.
+    strict: bool = false
+    calls: u64 = 0
+    completed: Vec<std.json.Value> = []
+}
+
+priv fn code_limit(message: str) -> AgentError { agent_error("code_limit", message) }
+
+priv fn code_fault(plan: CodePlan, id: u64, message: str) -> AgentError {
+    let line: u64 = 1
+    for i in 0..std.num.min<u64>(plan.nodes[id].at, plan.code.len()) {
+        if plan.code.byte(i) == '\n' { line += 1 }
+    }
+    agent_error("code_failed", "line ${line}: ${message}")
+}
+
+priv fn code_spend(mut m: CodeMachine, work: u64) fails { AgentError } {
+    m.work += work
+    if m.work > CODE_MAX_WORK { fail code_limit("the program does too much work; ask for fewer items") }
+}
+
+/// `cost` is the text this value holds itself. `under` is its deepest member.
+priv fn code_cell(mut m: CodeMachine, move data: CodeData, cost: u64, under: u64) -> u64 fails { AgentError } {
+    m.data += cost
+    if m.data > CODE_MAX_DATA || m.cells.len() >= CODE_MAX_CELLS {
+        fail code_limit("the program holds too much data; ask for fewer items")
+    }
+    if under >= CODE_MAX_VALUE_DEEP { fail code_limit("a value is nested too deeply") }
+    m.cells.push(CodeCell { data: move data, deep: under + 1 })
+    m.cells.len() - 1
+}
+
+priv fn code_text_cell(mut m: CodeMachine, move text: str) -> u64 fails { AgentError } {
+    let cost = text.len()
+    code_cell(mut m, .Text(move text), cost, 0)?
+}
+
+priv fn code_list_cell(mut m: CodeMachine, move items: Vec<u64>) -> u64 fails { AgentError } {
+    let under: u64 = 0
+    for item in items { under = std.num.max<u64>(under, m.cells[item].deep) }
+    code_cell(mut m, .List(move items), 0, under)?
+}
+
+priv fn code_bool_cell(value: bool) -> u64 { if value { CODE_TRUE } else { CODE_FALSE } }
+
+// ---- Numbers and text ----------------------------------------------------
+
+priv fn code_float(text: str) -> Option<f64> {
+    if text.len() > CODE_MAX_NAME { return .None }
+    let value = std.num.parse_f64(text) ?? std.f64.INFINITY
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// A number as JavaScript writes it.
+priv fn code_float_text(value: f64) -> str {
+    if std.f64.trunc(value) == value && value <= CODE_SAFE_INTEGER && value >= -CODE_SAFE_INTEGER {
+        let whole = value.to_i64()
+        return "${whole}"
+    }
+    std.json.encode(value)
+}
+
+priv fn code_whole(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) && !(i == 0 && text.byte(i) == '-') { return false }
+    }
+    true
+}
+
+/// Whole numbers compare digit for digit, so ids past 2^53 stay apart.
+priv fn code_order(a: str, b: str) -> Option<Ordering> {
+    if a == b { return .Some(.Equal) }
+    if code_whole(a) && code_whole(b) {
+        if (try std.num.parse_i64(a)).ok() is .Some(x) && (try std.num.parse_i64(b)).ok() is .Some(y) { return .Some(x.cmp(y)) }
+        if (try std.num.parse_u64(a)).ok() is .Some(x) && (try std.num.parse_u64(b)).ok() is .Some(y) { return .Some(x.cmp(y)) }
+    }
+    let .Some(x) = code_float(a) else { return .None }
+    let .Some(y) = code_float(b) else { return .None }
+    .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal })
+}
+
+priv fn code_kind(m: CodeMachine, cell: u64) -> str {
+    match m.cells[cell].data {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(_) => "true or false",
+        .Number(_) => "a number",
+        .Text(_) => "text",
+        .List(_) => "a list",
+        .Object { .. } => "an object",
+    }
+}
+
+priv fn code_empty(cell: u64) -> bool { cell == CODE_UNDEFINED || cell == CODE_NULL }
+
+priv fn code_truth(m: CodeMachine, cell: u64) -> bool {
+    match m.cells[cell].data {
+        .Undefined | .Null => false,
+        .Bool(value) => value,
+        .Number(text) => if text == "0" { false } else { code_float(text) != .Some(0.0) },
+        .Text(text) => !text.is_empty(),
+        .List(_) | .Object { .. } => true,
+    }
+}
+
+/// Lists and objects are equal only to themselves, as in JavaScript.
+priv fn code_same(mut m: CodeMachine, a: u64, b: u64) -> bool fails { AgentError } {
+    if a == b { return true }
+    let work: u64 = 1
+    let same = match m.cells[a].data {
+        .Number(x) => if m.cells[b].data is .Number(y) { code_order(x, y) == .Some(.Equal) } else { false },
+        .Text(x) => if m.cells[b].data is .Text(y) {
+            if x.len() == y.len() {
+                work += x.len() / 64
+                x == y
+            } else { false }
+        } else { false },
+        _ => false,
+    }
+    code_spend(mut m, work)?
+    same
+}
+
+priv fn code_append(mut out: str, text: str) fails { AgentError } {
+    if out.len() + text.len() > CODE_MAX_DATA { fail code_limit("the program builds too much text") }
+    out.push(text)
+}
+
+/// Adds a value to text the way JavaScript does, except that a list or an
+/// object is refused instead of turning into a useless word.
+priv fn code_write(plan: CodePlan, mut m: CodeMachine, id: u64, mut out: str, cell: u64) fails { AgentError } {
+    let work: u64 = 1
+    match m.cells[cell].data {
+        .Undefined => code_append(mut out, "undefined")?,
+        .Null => code_append(mut out, "null")?,
+        .Bool(value) => code_append(mut out, if value { "true" } else { "false" })?,
+        .Number(text) => {
+            if text == "-0" {
+                code_append(mut out, "0")?
+            } else if code_whole(text) {
+                code_append(mut out, text)?
+            } else {
+                match code_float(text) {
+                    .Some(value) => code_append(mut out, code_float_text(value))?,
+                    .None => code_append(mut out, text)?,
+                }
+            }
+        }
+        .Text(text) => {
+            work += text.len() / 64
+            code_append(mut out, text)?
+        }
+        .List(_) | .Object { .. } => fail code_fault(plan, id, "${code_kind(m, cell)} cannot be put into text; choose a member"),
+    }
+    code_spend(mut m, work)?
+}
+
+/// The length JavaScript reports, in UTF-16 units.
+priv fn code_units(text: str) -> u64 {
+    let units: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 { units += if b >= 240 { 2 } else { 1 } }
+    }
+    units
+}
+
+// ---- JSON ----------------------------------------------------------------
+
+priv fn code_import(mut m: CodeMachine, value: std.json.Value, deep: u64) -> u64 fails { AgentError } {
+    if deep > CODE_MAX_VALUE_DEEP { fail code_limit("a call returned data that is nested too deeply") }
+    match value {
+        .Null => CODE_NULL,
+        .Bool { value: on } => code_bool_cell(on),
+        .Number { value: number } => code_cell(mut m, .Number(number.text.clone()), number.text.len(), 0)?,
+        .Str { value: text } => code_cell(mut m, .Text(text.clone()), text.len(), 0)?,
+        .List { items } => {
+            let cells: Vec<u64> = []
+            for i in 0..items.len() { cells.push(code_import(mut m, items.get(i), deep + 1)?) }
+            code_list_cell(mut m, move cells)?
+        }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let cells: Vec<u64> = []
+            let cost: u64 = 0
+            let under: u64 = 0
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                let cell = code_import(mut m, values.get(i), deep + 1)?
+                under = std.num.max<u64>(under, m.cells[cell].deep)
+                cost += keys.get(i).len()
+                names.push(keys.get(i).clone())
+                cells.push(cell)
+            }
+            code_cell(mut m, .Object { keys: move names, values: move cells }, cost, under)?
+        }
+    }
+}
+
+priv fn code_take(mut left: u64, cost: u64, what: str) fails { AgentError } {
+    if cost > left { fail code_limit("${what} is too large; choose fewer items or members") }
+    left -= cost
+}
+
+/// Writes a value out in full. Shared parts are written each time, so `left`
+/// counts the JSON bytes and stops before they are made.
+priv fn code_export(m: CodeMachine, cell: u64, mut left: u64, what: str) -> std.json.Value fails { AgentError } {
+    code_take(mut left, 1, what)?
+    match m.cells[cell].data {
+        .Undefined => {
+            if m.strict { fail agent_error("code_failed", "${what} has a list item that is undefined") }
+            code_take(mut left, 4, what)?
+            .Null
+        }
+        .Null => {
+            code_take(mut left, 4, what)?
+            .Null
+        }
+        .Bool(value) => {
+            code_take(mut left, 5, what)?
+            .Bool { value }
+        }
+        .Number(text) => {
+            code_take(mut left, text.len(), what)?
+            .Number { value: std.json.Number { text: text.clone() } }
+        }
+        .Text(text) => {
+            code_take(mut left, std.json.bytes_encoded_len(text), what)?
+            .Str { value: text.clone() }
+        }
+        .List(cells) => {
+            code_take(mut left, 2, what)?
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for item in cells { items.push(code_export(m, item, mut left, what)?) }
+            .List { items: move items }
+        }
+        .Object { keys, values } => {
+            code_take(mut left, 2, what)?
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                code_take(mut left, std.json.bytes_encoded_len(keys[i]) + 1, what)?
+                out.keys.push(keys[i].clone())
+                out.values.push(code_export(m, values[i], mut left, what)?)
+            }
+            out.finish()
+        }
+    }
+}
+
+// ---- Expressions ---------------------------------------------------------
+
+/// The last member wins, as when JavaScript reads JSON.
+priv fn code_member(mut m: CodeMachine, cell: u64, key: str) -> u64 fails { AgentError } {
+    let work: u64 = 0
+    let found = CODE_UNDEFINED
+    if m.cells[cell].data is .Object { keys, values } {
+        work = keys.len() / 8
+        let i = keys.len()
+        while i > 0 {
+            i -= 1
+            if keys[i] == key {
+                found = values[i]
+                break
+            }
+        }
+    }
+    code_spend(mut m, work)?
+    found
+}
+
+priv fn code_eval(plan: CodePlan, mut m: CodeMachine, id: u64) -> u64 needs { AgentMethods } fails { AgentError } {
+    code_spend(mut m, 1)?
+    match plan.nodes[id].expr {
+        .Cell(cell) => cell,
+        .Slot(slot) => m.slots[slot],
+        .Member { base, key, maybe } => {
+            let cell = code_eval(plan, mut m, base)?
+            if code_skips(plan, mut m, id, cell, maybe, key)? { return CODE_UNDEFINED }
+            code_read(plan, mut m, id, cell, key)?
+        }
+        .Index { base, key, maybe } => {
+            let cell = code_eval(plan, mut m, base)?
+            if code_skips(plan, mut m, id, cell, maybe, "an item")? { return CODE_UNDEFINED }
+            let at = code_eval(plan, mut m, key)?
+            code_index(plan, mut m, id, cell, at)?
+        }
+        .Method { base, method, args, maybe } => {
+            let cell = code_eval(plan, mut m, base)?
+            if code_skips(plan, mut m, id, cell, maybe, "a method")? { return CODE_UNDEFINED }
+            let given: Vec<u64> = []
+            for arg in args { given.push(code_eval(plan, mut m, arg)?) }
+            code_apply(plan, mut m, id, cell, method, given)?
+        }
+        .Each { base, each, item, place, body, maybe } => {
+            let cell = code_eval(plan, mut m, base)?
+            if code_skips(plan, mut m, id, cell, maybe, "a method")? { return CODE_UNDEFINED }
+            code_each(plan, mut m, id, cell, each, item, place, body)?
+        }
+        .Chain(inner) => {
+            let cell = code_eval(plan, mut m, inner)?
+            m.broken = false
+            cell
+        }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let cells: Vec<u64> = []
+            let cost: u64 = 0
+            let under: u64 = 0
+            for i in 0..keys.len() {
+                let cell = code_eval(plan, mut m, values[i])?
+                // JSON has no undefined, so such a member is left out.
+                if cell == CODE_UNDEFINED {
+                    if m.strict { fail code_fault(plan, values[i], "${keys[i]} is undefined") }
+                    continue
+                }
+                under = std.num.max<u64>(under, m.cells[cell].deep)
+                cost += keys[i].len()
+                names.push(keys[i].clone())
+                cells.push(cell)
+            }
+            code_cell(mut m, .Object { keys: move names, values: move cells }, cost, under)?
+        }
+        .List(items) => {
+            let cells: Vec<u64> = []
+            for item in items { cells.push(code_eval(plan, mut m, item)?) }
+            code_list_cell(mut m, move cells)?
+        }
+        .Template(parts) => {
+            let text: str = ""
+            for part in parts {
+                let cell = code_eval(plan, mut m, part)?
+                code_write(plan, mut m, part, mut text, cell)?
+            }
+            code_text_cell(mut m, move text)?
+        }
+        .Not(inner) => {
+            let cell = code_eval(plan, mut m, inner)?
+            code_bool_cell(!code_truth(m, cell))
+        }
+        .Negate(inner) => {
+            let cell = code_eval(plan, mut m, inner)?
+            let digits: str = match m.cells[cell].data {
+                .Number(text) => text.clone(),
+                _ => fail code_fault(plan, id, "- needs a number, not ${code_kind(m, cell)}"),
+            }
+            // Only the sign changes, so every digit stays exact.
+            let text: str = if code_float(digits) == .Some(0.0) { "0" }
+                else if digits.starts_with("-") { digits[1..].clone() }
+                else { "-${digits}" }
+            let cost = text.len()
+            code_cell(mut m, .Number(move text), cost, 0)?
+        }
+        .Binary { op, left, right } => {
+            let a = code_eval(plan, mut m, left)?
+            let b = code_eval(plan, mut m, right)?
+            code_combine(plan, mut m, id, op, a, b)?
+        }
+        .Both { left, right } => {
+            let cell = code_eval(plan, mut m, left)?
+            if code_truth(m, cell) { code_eval(plan, mut m, right)? } else { cell }
+        }
+        .Either { left, right } => {
+            let cell = code_eval(plan, mut m, left)?
+            if code_truth(m, cell) { cell } else { code_eval(plan, mut m, right)? }
+        }
+        .Fallback { left, right } => {
+            let cell = code_eval(plan, mut m, left)?
+            if code_empty(cell) { code_eval(plan, mut m, right)? } else { cell }
+        }
+        .Choose { when, yes, no } => {
+            let cell = code_eval(plan, mut m, when)?
+            code_eval(plan, mut m, if code_truth(m, cell) { yes } else { no })?
+        }
+        .Call(call) => code_invoke(plan, mut m, call)?,
+    }
+}
+
+/// Whether the rest of a `?.` chain is skipped. Without `?.`, reading from
+/// nothing is an error.
+priv fn code_skips(plan: CodePlan, mut m: CodeMachine, id: u64, cell: u64, maybe: bool, what: str) -> bool fails { AgentError } {
+    if m.broken { return true }
+    if !code_empty(cell) { return false }
+    if !maybe { fail code_fault(plan, id, "cannot read ${what} of ${code_kind(m, cell)}; use ?. if it may be missing") }
+    m.broken = true
+    true
+}
+
+priv fn code_read(plan: CodePlan, mut m: CodeMachine, id: u64, cell: u64, key: str) -> u64 fails { AgentError } {
+    let length: Option<u64> = match m.cells[cell].data {
+        .Object { .. } => .None,
+        .List(items) if key == "length" => .Some(items.len()),
+        .Text(text) if key == "length" => .Some(code_units(text)),
+        _ => fail code_fault(plan, id, "${code_kind(m, cell)} has no member ${key}"),
+    }
+    match length {
+        .Some(n) => {
+            code_spend(mut m, n / 64)?
+            code_cell(mut m, .Number("${n}"), 8, 0)?
+        }
+        .None => code_member(mut m, cell, key)?,
+    }
+}
+
+priv fn code_index(plan: CodePlan, mut m: CodeMachine, id: u64, cell: u64, at: u64) -> u64 fails { AgentError } {
+    let key: Option<str> = match m.cells[at].data {
+        .Text(text) => .Some(text.clone()),
+        _ => .None,
+    }
+    if key is .Some(name) {
+        if m.cells[cell].data is .Object { .. } { return code_member(mut m, cell, name)? }
+        fail code_fault(plan, id, "${code_kind(m, cell)} has no named members")
+    }
+    let place = code_position(plan, m, id, at)?
+    match m.cells[cell].data {
+        .List(items) => if place >= 0 && place.to_u64() < items.len() { items[place.to_u64()] } else { CODE_UNDEFINED },
+        _ => fail code_fault(plan, id, "only a list has numbered items, not ${code_kind(m, cell)}"),
+    }
+}
+
+/// A whole number that can name a place in a list.
+priv fn code_position(plan: CodePlan, m: CodeMachine, id: u64, cell: u64) -> i64 fails { AgentError } {
+    if m.cells[cell].data is .Number(text) {
+        if code_float(text) is .Some(value) {
+            if std.f64.trunc(value) == value && value <= CODE_SAFE_INTEGER && value >= -CODE_SAFE_INTEGER { return value.to_i64() }
+        }
+    }
+    fail code_fault(plan, id, "a place in a list is a whole number")
+}
+
+priv fn code_number_in(plan: CodePlan, m: CodeMachine, id: u64, cell: u64) -> f64 fails { AgentError } {
+    let text: str = match m.cells[cell].data {
+        .Number(digits) => digits.clone(),
+        _ => fail code_fault(plan, id, "expected a number, not ${code_kind(m, cell)}"),
+    }
+    let .Some(value) = code_float(text) else { fail code_fault(plan, id, "this number is too large to calculate with") }
+    if code_whole(text) && (value > CODE_SAFE_INTEGER || value < -CODE_SAFE_INTEGER) {
+        fail code_fault(plan, id, "this whole number is too large to calculate with exactly; pass it on unchanged")
+    }
+    value
+}
+
+priv fn code_is_text(m: CodeMachine, cell: u64) -> bool { m.cells[cell].data is .Text(_) }
+
+priv fn code_combine(plan: CodePlan, mut m: CodeMachine, id: u64, op: CodeOp, a: u64, b: u64) -> u64 fails { AgentError } {
+    match op {
+        .Same => return code_bool_cell(code_same(mut m, a, b)?),
+        .Differs => return code_bool_cell(!code_same(mut m, a, b)?),
+        // The parser allows these only next to null or undefined.
+        .Absent => return code_bool_cell(code_empty(a) && code_empty(b)),
+        .Present => return code_bool_cell(!code_empty(a) || !code_empty(b)),
+        .Less | .More | .AtMost | .AtLeast => {
+            let order = code_compare(plan, mut m, id, a, b)?
+            return code_bool_cell(match op {
+                .Less => order == .Less,
+                .More => order == .Greater,
+                .AtMost => order != .Greater,
+                _ => order != .Less,
+            })
+        }
+        .Add if code_is_text(m, a) || code_is_text(m, b) => {
+            let text: str = ""
+            code_write(plan, mut m, id, mut text, a)?
+            code_write(plan, mut m, id, mut text, b)?
+            return code_text_cell(mut m, move text)?
+        }
+        _ => {}
+    }
+    let x = code_number_in(plan, m, id, a)?
+    let y = code_number_in(plan, m, id, b)?
+    if y == 0.0 && (op == .Divide || op == .Remainder) { fail code_fault(plan, id, "cannot divide by zero") }
+    let value: f64 = match op {
+        .Add => x + y,
+        .Subtract => x - y,
+        .Multiply => x * y,
+        .Divide => x / y,
+        _ => x % y,
+    }
+    if !std.f64.is_finite(value) { fail code_fault(plan, id, "the result is too large") }
+    let text = code_float_text(value)
+    let cost = text.len()
+    code_cell(mut m, .Number(move text), cost, 0)?
+}
+
+priv fn code_compare(plan: CodePlan, mut m: CodeMachine, id: u64, a: u64, b: u64) -> Ordering fails { AgentError } {
+    let work: u64 = 0
+    let order: Option<Ordering> = match m.cells[a].data {
+        .Number(x) => if m.cells[b].data is .Number(y) { code_order(x, y) } else { .None },
+        .Text(x) => if m.cells[b].data is .Text(y) {
+            work = std.num.min<u64>(x.len(), y.len()) / 64
+            .Some(std.text.cmp(x, y))
+        } else { .None },
+        _ => .None,
+    }
+    code_spend(mut m, work)?
+    let .Some(found) = order else {
+        fail code_fault(plan, id, "cannot order ${code_kind(m, a)} and ${code_kind(m, b)}")
+    }
+    found
+}
+
+priv fn code_items(plan: CodePlan, mut m: CodeMachine, id: u64, cell: u64) -> Vec<u64> fails { AgentError } {
+    let count: u64 = match m.cells[cell].data {
+        .List(items) => items.len(),
+        _ => fail code_fault(plan, id, "this method needs a list, not ${code_kind(m, cell)}"),
+    }
+    code_spend(mut m, count)?
+    match m.cells[cell].data {
+        .List(items) => items.clone(),
+        _ => [],
+    }
+}
+
+priv fn code_each(
+    plan: CodePlan, mut m: CodeMachine, id: u64, cell: u64, each: CodeEach, item: u64, place: Option<u64>, body: u64,
+) -> u64 needs { AgentMethods } fails { AgentError } {
+    let items = code_items(plan, mut m, id, cell)?
+    let kept: Vec<u64> = []
+    for i in 0..items.len() {
+        m.slots[item] = items[i]
+        if place is .Some(slot) {
+            let number = code_cell(mut m, .Number("${i}"), 8, 0)?
+            m.slots[slot] = number
+        }
+        let got = code_eval(plan, mut m, body)?
+        let yes = code_truth(m, got)
+        match each {
+            .Map => kept.push(got),
+            .Filter => if yes { kept.push(items[i]) },
+            .Find => if yes { return items[i] },
+            .FindIndex => if yes { return code_cell(mut m, .Number("${i}"), 8, 0)? },
+            .Any => if yes { return CODE_TRUE },
+            .Every => if !yes { return CODE_FALSE },
+        }
+    }
+    match each {
+        .Map | .Filter => code_list_cell(mut m, move kept)?,
+        .Find => CODE_UNDEFINED,
+        .FindIndex => code_cell(mut m, .Number("-1"), 8, 0)?,
+        .Any => CODE_FALSE,
+        .Every => CODE_TRUE,
+    }
+}
+
+priv fn code_text_in(plan: CodePlan, m: CodeMachine, id: u64, cell: u64) -> view str from { m } fails { AgentError } {
+    match m.cells[cell].data {
+        .Text(text) => text,
+        _ => fail code_fault(plan, id, "this method needs text, not ${code_kind(m, cell)}"),
+    }
+}
+
+/// Counts from the end when negative, and stays inside the list.
+priv fn code_edge(at: i64, len: u64) -> u64 {
+    if at >= 0 { return std.num.min<u64>(at.to_u64(), len) }
+    let back = (- at).to_u64()
+    if back > len { 0 } else { len - back }
+}
+
+priv fn code_apply(
+    plan: CodePlan, mut m: CodeMachine, id: u64, cell: u64, method: CodeMethod, args: Vec<u64>,
+) -> u64 fails { AgentError } {
+    match method {
+        .Includes if !code_is_text(m, cell) => {
+            for item in code_items(plan, mut m, id, cell)? {
+                if code_same(mut m, item, args[0])? { return CODE_TRUE }
+            }
+            CODE_FALSE
+        }
+        .Includes | .StartsWith | .EndsWith => {
+            let text = code_text_in(plan, m, id, cell)?
+            let part = code_text_in(plan, m, id, args[0])?
+            let work = 1 + text.len() / 64 * (1 + part.len() / 16)
+            let found = false
+            if method == .StartsWith { found = text.starts_with(part) }
+            else if method == .EndsWith { found = text.ends_with(part) }
+            else {
+                // Settled before the search, which is the slow part.
+                if m.work + work > CODE_MAX_WORK { fail code_limit("this text is too long to search") }
+                found = text.contains(part)
+            }
+            code_spend(mut m, work)?
+            code_bool_cell(found)
+        }
+        .Lower | .Upper | .Trim => {
+            let text = code_text_in(plan, m, id, cell)?
+            let changed: str = if method == .Lower { std.text.lower(text) }
+                else if method == .Upper { std.text.upper(text) }
+                else { text.trim() }
+            code_spend(mut m, changed.len() / 64)?
+            code_text_cell(mut m, move changed)?
+        }
+        .At => {
+            let place = code_position(plan, m, id, args[0])?
+            let count: u64 = match m.cells[cell].data {
+                .List(items) => items.len(),
+                _ => fail code_fault(plan, id, "at needs a list, not ${code_kind(m, cell)}"),
+            }
+            if place < 0 && (- place).to_u64() > count { return CODE_UNDEFINED }
+            let at = code_edge(place, count)
+            match m.cells[cell].data {
+                .List(items) => if at < count { items[at] } else { CODE_UNDEFINED },
+                _ => CODE_UNDEFINED,
+            }
+        }
+        .Slice => {
+            let items = code_items(plan, mut m, id, cell)?
+            let from: u64 = 0
+            let end = items.len()
+            if args.len() > 0 && args[0] != CODE_UNDEFINED { from = code_edge(code_position(plan, m, id, args[0])?, items.len()) }
+            if args.len() > 1 && args[1] != CODE_UNDEFINED { end = code_edge(code_position(plan, m, id, args[1])?, items.len()) }
+            let kept: Vec<u64> = []
+            for i in from..std.num.max<u64>(from, end) { kept.push(items[i]) }
+            code_list_cell(mut m, move kept)?
+        }
+        .Join => {
+            let items = code_items(plan, mut m, id, cell)?
+            let between: str = ","
+            if args.len() > 0 && args[0] != CODE_UNDEFINED { between = code_text_in(plan, m, id, args[0])?.to_owned() }
+            let text: str = ""
+            for i in 0..items.len() {
+                if i > 0 {
+                    code_spend(mut m, between.len() / 64)?
+                    code_append(mut text, between)?
+                }
+                // JavaScript joins null and undefined as nothing.
+                if !code_empty(items[i]) { code_write(plan, mut m, id, mut text, items[i])? }
+            }
+            code_text_cell(mut m, move text)?
+        }
+    }
+}
+
+// ---- Calls ---------------------------------------------------------------
+
+/// What an accepted change is remembered by. A long receipt is shortened, so
+/// 16 of them always fit in the answer.
+priv fn code_receipt(path: str, result: std.json.Value) -> std.json.Value {
+    if result.encode().len() <= CODE_MAX_RECEIPT { return result.clone() }
+    let short = std.json.object()
+    short.push("path", .Str { value: path.clone() })
+    short.push("accepted", .Bool { value: true })
+    short.push("receipt_omitted", .Bool { value: true })
+    short.finish()
+}
+
+/// Sends one call, once.
+priv fn code_invoke(plan: CodePlan, mut m: CodeMachine, call: u64) -> u64 needs { AgentMethods } fails { AgentError } {
+    let site: view CodeCall = plan.calls[call]
+    let outer = m.strict
+    m.strict = true
+    let args = std.json.object()
+    let left = CODE_MAX_ARGS
+    for i in 0..site.fields.len() {
+        let cell = code_eval(plan, mut m, site.values[i])?
+        if cell == CODE_UNDEFINED { fail code_fault(plan, site.values[i], "${site.fields[i]} is undefined; ${site.path} was not called") }
+        code_take(mut left, site.fields[i].len() + 1, "the call to ${site.path}")?
+        args.keys.push(site.fields[i].clone())
+        args.values.push(code_export(m, cell, mut left, "the call to ${site.path}")?)
+    }
+    m.strict = outer
+    m.calls += 1
+    let result = AgentMethods.invoke(site.path, args.finish()) catch { e => fail code_named(e, site.path) }
+    // Kept before anything else can fail.
+    if site.write { m.completed.push(code_receipt(site.path, result)) }
+    code_import(mut m, result, 0)?
+}
+
+priv fn code_named(e: AgentError, path: str) -> AgentError {
+    let named = e.clone()
+    if named.path == "" { named.path = path.clone() }
+    named
+}
+
+// ---- Statements ----------------------------------------------------------
+
+/// The value of the `return` that was reached, if any.
+priv fn code_steps(plan: CodePlan, mut m: CodeMachine, steps: Vec<u64>) -> Option<u64> needs { AgentMethods } fails { AgentError } {
+    for id in steps {
+        code_spend(mut m, 1)?
+        let done: Option<u64> = match plan.steps[id] {
+            .Set { slot, value } => {
+                let cell = code_eval(plan, mut m, value)?
+                m.slots[slot] = cell
+                .None
+            }
+            .Pick { keys, slots, value } => {
+                let cell = code_eval(plan, mut m, value)?
+                if !(m.cells[cell].data is .Object { .. }) {
+                    fail code_fault(plan, value, "cannot take members from ${code_kind(m, cell)}")
+                }
+                for i in 0..keys.len() {
+                    let found = code_member(mut m, cell, keys[i])?
+                    m.slots[slots[i]] = found
+                }
+                .None
+            }
+            .Run(value) => {
+                let _ = code_eval(plan, mut m, value)?
+                .None
+            }
+            .When { test_of, yes, no } => {
+                let cell = code_eval(plan, mut m, test_of)?
+                if code_truth(m, cell) { code_steps(plan, mut m, yes)? } else { code_steps(plan, mut m, no)? }
+            }
+            .Block(inner) => code_steps(plan, mut m, inner)?,
+            .Return(value) => .Some(code_eval(plan, mut m, value)?),
+            .Stop(value) => {
+                let cell = code_eval(plan, mut m, value)?
+                let text: str = ""
+                code_write(plan, mut m, value, mut text, cell)?
+                let end = text.floor_char_boundary(std.num.min<u64>(text.len(), CODE_MAX_REASON))
+                fail agent_error("code_stopped", text[..end].clone())
+            }
+        }
+        if done.is_some() { return done }
+    }
+    .None
+}
+
+priv fn code_run(plan: CodePlan, mut m: CodeMachine) -> std.json.Value needs { AgentMethods } fails { AgentError } {
+    let returned = code_steps(plan, mut m, plan.root)?
+    let cell = returned ?? CODE_NULL
+    let left = CODE_MAX_RESULT
+    code_export(m, cell, mut left, "the result")?
+}

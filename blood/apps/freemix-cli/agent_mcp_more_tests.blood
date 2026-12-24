@@ -1,0 +1,447 @@
+namespace freemix_cli_main
+
+// Cancellation, progress, resources and prompts. The client is the captured
+// standard input, and it can speak up in the middle of a call.
+
+priv service MwLog {
+    fn sent() -> Vec<str>
+}
+
+/// Every method exists, and those named mix. are changes. `says` is what the
+/// client sends while the call with that number, from 1, is under way.
+priv layer MwMethods(says: Vec<(u64, str)>): AgentMethods, MwLog needs { std.sys.Stdio.CaptureControl } {
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn check(path: str, _fields: Vec<str>) -> bool fails { AgentError } { path.starts_with("mix.") }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        let count = calls.with { mut all =>
+            all.push(path.clone())
+            all.len()
+        }
+        for row in says {
+            if row.0 == count { std.sys.Stdio.Capture.feed_text("${row.1}\n") }
+        }
+        if path == "mix.lose" { fail AgentError { code: "outcome_unknown", message: "lost", unknown: true } }
+        if !path.starts_with("mix.") { return mt_json("{\"method\":\"${path}\",\"program\":\"1\"}") }
+        mt_json("{\"method\":\"${path}\",\"accepted\":true,\"retryKey\":${(args.get("retryKey") ?? .Null).encode()},\"revision\":\"${count}\"}")
+    }
+    fn sent() -> Vec<str> { calls.with { all => all.clone() } }
+}
+
+priv struct MwRun { lines: Vec<str>, sent: Vec<str>, log: str, code: u8 }
+
+/// The whole server over the methods at hand and the captured streams.
+priv fn mw_serve(access: AgentAccess, specs: Vec<AgentSpec>) -> u8 needs { AgentMethods, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    provide { MtInput, McpDesk } {
+        provide { McpWatched } {
+            provide { LocalAgentTools(access, specs) } { agent_mcp(access, specs) }
+        }
+    }
+}
+
+/// Serves `input`, one message per line, to the real tools over scripted methods.
+priv fn mw_run(input: Vec<str>, says: Vec<(u64, str)> = []) -> MwRun fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("${std.text.join(input, "\n")}\n")
+        provide { MwMethods(says) } {
+            let code = mw_serve(AgentAccess {}, [])
+            MwRun { lines: mt_lines(), sent: MwLog.sent(), log: std.sys.Stdio.Capture.stderr_text()?, code }
+        }
+    }
+}
+
+priv fn mw_cancel(id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${id},\"reason\":\"secret reason\"}}"
+}
+
+priv fn mw_execute(id: str, code: str, token: str = "") -> str {
+    let line = mt_modern(id, "tools/call", ",\"name\":\"freemix_execute\",\"arguments\":{\"code\":${std.json.encode(code)}}")
+    if token == "" { line } else { line.replace("\"_meta\":{", "\"_meta\":{\"progressToken\":${token},") }
+}
+
+priv fn mw_call(id: str, method: str) -> str {
+    mt_modern(id, "tools/call", ",\"name\":\"freemix_call\",\"arguments\":{\"method\":\"${method}\"}")
+}
+
+priv fn mw_read(id: str, uri: str) -> str { mt_modern(id, "resources/read", ",\"uri\":${std.json.encode(uri)}") }
+
+/// The text of the one resource in an answer.
+priv fn mw_text(reply: str) -> str {
+    let contents = mt_result(reply).get("contents") ?? .Null
+    if contents.len() != 1 { return "" }
+    mcp_text(contents.at(0) ?? .Null, "text") ?? ""
+}
+
+priv fn mw_id(reply: str) -> str { mt_member(mt_json(reply), "id") }
+
+priv const MW_THREE: str = "await fm.mix.cut({retryKey:'a'}); await fm.mix.cut({retryKey:'b'}); await fm.mix.cut({retryKey:'c'}); return 1"
+
+test "agent mcp: a request cancelled while it waits never runs and is never answered" {
+    let run = mw_run([
+        mw_call("1", "show.get"), mw_call("\"two\"", "mix.cut"), mw_execute("3", MW_THREE), mt_modern("4", "tools/list"),
+        mw_cancel("\"two\""), mw_cancel("3"), mw_cancel("4"), mt_modern("5", "tools/list"),
+    ])?
+    assert run.code == 0u8 && run.sent == ["show.get"] && run.log == ""
+    assert run.lines.len() == 2 && mw_id(run.lines[0]) == "1" && mw_id(run.lines[1]) == "5"
+    // The string "1" is not the number 1, and an escaped slash is the same method.
+    let ids = mw_run([mw_call("0", "show.get"), mw_call("1", "a.b"), mw_call("\"1\"", "c.d"), mw_cancel("\"1\"").replace("s/c", "s\\/c")])?
+    assert ids.sent == ["show.get", "a.b"] && ids.lines.len() == 2
+}
+
+test "agent mcp: a cancelled program stops before its next call and keeps its receipts" {
+    // The cancellation arrives while the second change is being made.
+    let run = mw_run([mw_execute("\"p\"", MW_THREE, "7")], [
+        (2, "${mw_cancel("\"p\"")}\n${mw_read("9", "freemix://cancelled")}"),
+    ])?
+    assert run.code == 0u8 && run.sent == ["mix.cut", "mix.cut"]
+    // One progress note, then nothing more for that request.
+    assert run.lines.len() == 2 && run.lines[0].contains("notifications/progress") && mw_id(run.lines[1]) == "9"
+    let reports = mt_json(mw_text(run.lines[1])).get("cancelled")?
+    assert reports.len() == 1
+    let report = reports.at(0)?
+    assert mt_member(report, "requestId") == "\"p\"" && mcp_text(report, "outcome") == .Some("stopped")
+    let done = report.get("completed")?
+    assert done.len() == 2 && mcp_text(done.at(0)?, "retryKey") == .Some("a") && mcp_text(done.at(1)?, "retryKey") == .Some("b")
+    let error = report.get("error")?
+    assert mcp_text(error, "code") == .Some("cancelled") && mcp_text(error, "path") == .Some("mix.cut")
+    assert mt_member(error, "unknown") == "false" && mt_member(error, "completed") == "[]"
+    assert run.log.contains("cancelled \"p\": stopped, 2 changes accepted") && !run.log.contains("secret")
+}
+
+test "agent mcp: a call that was already sent is finished and reported, not answered" {
+    let read = mw_read("9", "freemix://cancelled")
+    let one = mw_run([mw_call("1", "mix.cut")], [(1, "${mw_cancel("1")}\n${read}")])?
+    assert one.sent == ["mix.cut"] && one.lines.len() == 1 && mw_id(one.lines[0]) == "9"
+    let text = mw_text(one.lines[0])
+    assert text.contains("\"outcome\":\"finished\"") && text.contains("\"accepted\":true") && text.contains("\"error\":null")
+    // An unknown outcome stays unknown.
+    let lost = mw_run([mw_execute("1", "await fm.mix.cut({}); await fm.mix.lose({})")], [(2, "${mw_cancel("1")}\n${read}")])?
+    let report = mw_text(lost.lines[0])
+    assert lost.lines.len() == 1 && report.contains("\"outcome\":\"failed\"") && report.contains("\"unknown\":true")
+    assert mt_json(report).get("cancelled")?.at(0)?.get("completed")?.len() == 1
+    // A cancelled read changed nothing.
+    let safe = mw_run([mw_call("1", "show.get")], [(1, "${mw_cancel("1")}\n${read}")])?
+    assert safe.lines.len() == 1 && mw_text(safe.lines[0]).contains("\"completed\":[]")
+}
+
+test "agent mcp: a cancellation for another, finished or unreadable request changes nothing" {
+    let bad = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"requestId\":1}}"
+    let run = mw_run([mw_cancel("1"), mw_execute("1", MW_THREE)], [
+        (1, mw_cancel("2")), (2, "${bad}\n${mw_cancel("null")}\n${mw_cancel("[1]")}\n${mw_cancel("1").replace("requestId", "id")}\n${mw_cancel("\"1\"")}"),
+    ])?
+    assert run.sent.len() == 3 && run.lines.len() == 1 && mt_member(mt_result(run.lines[0]).get("structuredContent")?, "calls") == "3"
+    let late = mw_run([mw_call("1", "mix.cut"), mt_modern("2", "tools/list"), mw_read("3", "freemix://cancelled")], [(9, "")])?
+    assert late.lines.len() == 3 && mw_text(late.lines[2]) == "{\"cancelled\":[]}"
+    // `initialize` cannot be cancelled.
+    let hello = mw_run([mt_hello("2025-11-25"), mw_cancel("0")])?
+    assert hello.lines.len() == 1 && mt_result(hello.lines[0]).is_object()
+}
+
+test "agent mcp: old reports make room for new ones" {
+    let s = McpSession {}
+    for i in 0..20u64 {
+        s.done = .Some(McpDone { tool: AGENT_CALL, completed: [.Str { value: "n${i}" }] })
+        assert mcp_keep_report(mut s, "${i}").contains("finished, 1 changes")
+    }
+    assert s.reports.len() == MCP_REPORTS && s.reports[15].contains("\"n19\"") && s.reports[0].contains("\"n4\"")
+    for i in 0..4u64 {
+        s.done = .Some(McpDone { tool: AGENT_CALL, completed: [.Str { value: std.text.repeat("x", 100000) }] })
+        let _ = mcp_keep_report(mut s, "${i}")
+    }
+    assert s.reports.len() == 2 && mcp_reports_text(s).len() < MCP_RESULT_BYTES
+    assert mcp_keep_report(mut s, "5").contains("changed nothing") && s.reports.len() == 2
+}
+
+test "agent mcp: progress is told once per completed call, and only when asked for" {
+    let code = "const s = await fm.show.get({}); if (s.program === '2') { await fm.mix.cut({}) } await fm.mix.cut({}); return 1"
+    for token in ["\"t\\n\"", "0", "-5"] {
+        let run = mw_run([mw_execute("1", code, token)])?
+        assert run.sent == ["show.get", "mix.cut"] && run.lines.len() == 3
+        assert run.lines[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":${token},\"progress\":1,\"message\":\"show.get finished\"}}"
+        assert run.lines[1].contains("\"progress\":2,\"message\":\"mix.cut finished\"") && mw_id(run.lines[2]) == "1"
+    }
+    assert mw_run([mw_execute("1", code)])?.lines.len() == 1
+    // A failed call is not progress, and the token ends with its request.
+    let failed = mw_run([mw_execute("1", "await fm.mix.lose({})", "1"), mw_execute("2", code)])?
+    assert failed.lines.len() == 2 && mw_id(failed.lines[0]) == "1"
+    // The older versions carry the token in the same place.
+    let old = mw_run([
+        mt_hello("2025-06-18"), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        mt_plain("1", "tools/call", "{\"_meta\":{\"progressToken\":\"k\"},\"name\":\"freemix_execute\",\"arguments\":{\"code\":\"await fm.show.get({})\"}}"),
+    ])?
+    assert old.lines.len() == 3 && old.lines[1].contains("\"progressToken\":\"k\"")
+}
+
+test "agent mcp: an unusable progress token is refused before anything runs" {
+    for token in ["null", "1.5", "{}", "[]", "true", "\"${std.text.repeat("a", MCP_ID_BYTES + 1)}\""] {
+        let run = mw_run([mw_execute("1", MW_THREE, token)])?
+        assert run.sent.is_empty() && run.lines.len() == 1 && mt_fails(run.lines[0], -32602, "1")
+    }
+}
+
+test "agent mcp: a program stops when its client is gone" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("${mw_execute("1", MW_THREE, "1")}\n")
+        let says: Vec<(u64, str)> = []
+        provide { MwMethods(says) } {
+            provide { MtClosed(std.os.EPIPE) } { assert mw_serve(AgentAccess {}, []) == 0u8 }
+            assert MwLog.sent() == ["mix.cut"]
+        }
+    }
+}
+
+test "agent mcp: what waits is bounded and still answered in order" {
+    let ping = mt_plain("1", "ping")
+    let count = MCP_HELD_BYTES / ping.len() + 5000
+    let line = "${ping}\n"
+    let run = mw_run([std.text.repeat(line, count).trim(), mt_plain("2", "ping")])?
+    assert run.code == 0u8 && run.lines.len() == count + 1 && mw_id(run.lines[count]) == "2" && mw_id(run.lines[count - 1]) == "1"
+}
+
+priv fn mw_all() -> AgentAccess { AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() } }
+
+priv fn mw_session(access: AgentAccess) -> McpSession { McpSession { access: access.clone(), catalogue: agent_catalogue() } }
+
+test "agent mcp: resources show exactly what this launch may search" {
+    provide { MtTools } {
+        let some = AgentAccess { project: "1", grants: ["switch"] }
+        for access in [AgentAccess {}, some, mw_all()] {
+            let s = mw_session(access)
+            let list = mt_result(mt_say(mut s, mt_modern("1", "resources/list")))
+            assert mt_member(list, "ttlMs") == "0" && mt_member(list, "cacheScope") == "\"private\""
+            let rows = list.get("resources")?
+            let seen: Vec<str> = []
+            let methods: u64 = 0
+            for i in 0..rows.len() {
+                let row = rows.at(i)?
+                let uri = mcp_text(row, "uri") ?? ""
+                assert !seen.contains(uri) && mcp_text(row, "name").is_some() && mcp_text(row, "description").is_some()
+                seen.push(uri.clone())
+                let reply = mt_say(mut s, mw_read("2", uri))
+                let text = mw_text(reply)
+                let item = mt_result(reply).get("contents")?.at(0)?
+                assert text != "" && mcp_text(item, "uri") == .Some(uri.clone()) && mt_member(item, "mimeType") == mt_member(row, "mimeType")
+                assert reply.len() < MCP_RESULT_BYTES && !reply.contains("\n") && mt_member(mt_result(reply), "ttlMs") == "0"
+                if !uri.starts_with("freemix://methods/") { continue }
+                let page = mt_json(text).get("methods")?
+                for k in 0..page.len() {
+                    let path = mcp_text(page.at(k)?, "method") ?? ""
+                    let found = agent_search(s.catalogue, access, mt_json("{\"query\":\"${path}\"}"))?
+                    assert found.get("total")?.as_u64() == .Some(1) && found.get("items")?.at(0)?.encode() == page.at(k)?.encode()
+                }
+                methods += page.len()
+            }
+            let total = agent_search(s.catalogue, access, mt_json("{}"))?.get("total")?.as_u64() ?? 0
+            assert total > 0 && methods == total
+            let index = mt_json(mw_text(mt_say(mut s, mw_read("3", "freemix://methods"))))
+            assert index.get("total")?.as_u64() == .Some(total) && mt_member(index, "readOnly") == "${!agent_writable(access)}"
+        }
+        // A domain without an allowed method looks like one that does not exist.
+        let s = mw_session(AgentAccess {})
+        let hidden = mt_say(mut s, mw_read("1", "freemix://methods/switcher"))
+        assert hidden == mt_say(mut s, mw_read("1", "freemix://methods/nothing")) && mt_fails(hidden, -32602, "1")
+        assert MtLog.calls().is_empty()
+    }
+}
+
+test "agent mcp: the guides state the grants and the error codes" {
+    let s = mw_session(AgentAccess { project: "show-7", grants: ["switch"] })
+    let grants = mcp_grants_text(s)
+    assert grants.contains("project `show-7`") && grants.contains("| switch | yes | ") && grants.contains("| audio | no | ")
+    for grant in AGENT_GRANTS { assert grants.contains("| ${grant} | ") && !grants.contains("| ${grant} | no | 0 |") }
+    assert mcp_grants_text(mw_session(AgentAccess {})).contains("read-only")
+    let errors = mcp_errors_text()
+    let seen: Vec<str> = []
+    for row in MCP_ERROR_CODES {
+        assert !seen.contains(row.0)
+        seen.push(row.0.clone())
+    }
+    for code in [
+        agent_unknown().code, agent_foreign().code, agent_unsupported().code, agent_bad("x").code, code_limit("x").code,
+        "permission_denied", "deadline_exceeded", "revision_conflict", "invalid_command", "not_found", "conflict", "unavailable",
+        "resource_exhausted", "internal", "unsupported_protocol_version", "refused", "cancelled", "grant_required",
+    ] { assert errors.contains("| `${code}` | ") }
+    assert mw_text(mt_say_plain(s, "freemix://code-mode")) == agent_code_help()
+}
+
+priv fn mt_say_plain(s: McpSession, uri: str) -> str {
+    let own = McpSession { access: s.access.clone(), catalogue: s.catalogue.clone() }
+    provide { MtTools } { mt_say(mut own, mw_read("1", uri)) }
+}
+
+test "agent mcp: broken resource and prompt requests are refused" {
+    provide { MtTools } {
+        let s = mw_session(AgentAccess {})
+        let long = std.text.repeat("a", 100000)
+        for more in [
+            "", ",\"uri\":3", ",\"uri\":\"\"", ",\"uri\":null", ",\"uri\":\"freemix://\"", ",\"uri\":\"freemix://methods/\"",
+            ",\"uri\":\"FREEMIX://methods\"", ",\"uri\":\"file:///etc/passwd\"", ",\"uri\":\"freemix://methods/../grants\"",
+            ",\"uri\":\"freemix://methods/${long}\"", ",\"uri\":\"freemix://methods\",\"uri\":\"freemix://grants\"",
+        ] {
+            let reply = mt_say(mut s, mt_modern("1", "resources/read", more))
+            assert mt_fails(reply, -32602, "1") && !reply.contains("passwd") && reply.len() < 1000
+        }
+        for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+            assert mt_result(mt_say(mut s, mt_modern("1", method))).is_object()
+            assert mt_fails(mt_say(mut s, mt_modern("1", method, ",\"cursor\":\"x\"")), -32602, "1")
+        }
+        for more in [
+            "", ",\"name\":4", ",\"name\":\"nothing\"", ",\"name\":\"plan-change\"", ",\"name\":\"plan-change\",\"arguments\":[]",
+            ",\"name\":\"plan-change\",\"arguments\":{\"goal\":\"  \"}", ",\"name\":\"plan-change\",\"arguments\":{\"goal\":7}",
+            ",\"name\":\"plan-change\",\"arguments\":{\"goal\":\"x\",\"other\":\"y\"}",
+            ",\"name\":\"plan-change\",\"arguments\":{\"goal\":\"${std.text.repeat("g", 2049)}\"}",
+            ",\"name\":\"plan-change\",\"arguments\":{\"goal\":\"x\",\"method\":\"a b\"}",
+            ",\"name\":\"recover-unknown\",\"arguments\":{\"method\":\"switcher.cut\"}",
+            ",\"name\":\"recover-unknown\",\"arguments\":{\"method\":\"switcher.cut\",\"retryKey\":\"a\\nb\"}",
+        ] {
+            assert mt_fails(mt_say(mut s, mt_modern("1", "prompts/get", more)), -32602, "1")
+        }
+        for method in ["resources/subscribe", "resources/unsubscribe", "resources", "prompts/set", "completion/complete", "logging/setLevel", "Resources/list"] {
+            assert mt_fails(mt_say(mut s, mt_modern("1", method)), -32601, "1")
+        }
+        // The line limit and the depth limit hold for the new methods too.
+        let wide = mt_modern("1", "resources/read", ",\"uri\":\"${std.text.repeat("a", MCP_LINE_BYTES)}\"")
+        assert mt_fails(mt_say(mut s, wide), -32600, "")
+        let deep = mt_modern("1", "prompts/get", ",\"name\":${std.text.repeat("[", 70)}${std.text.repeat("]", 70)}")
+        assert mt_fails(mt_say(mut s, deep), -32700, "")
+        assert MtLog.calls().is_empty()
+    }
+}
+
+test "agent mcp: the older versions get the same resources and prompts" {
+    provide { MtTools } {
+        let s = mw_session(AgentAccess {})
+        assert mt_fails(mt_say(mut s, mt_plain("1", "resources/list")), -32602, "1")
+        s.stage = .Ready
+        let list = mt_result(mt_say(mut s, mt_plain("1", "resources/list")))
+        assert list.get("resources")?.len() > 5 && mt_member(list, "ttlMs") == "" && mt_member(list, "resultType") == ""
+        assert mt_member(mt_result(mt_say(mut s, mt_plain("1", "resources/templates/list"))), "resourceTemplates").contains("freemix://methods/{domain}")
+        assert mw_text(mt_say(mut s, mt_plain("1", "resources/read", "{\"uri\":\"freemix://errors\"}"))) == mcp_errors_text()
+        // These versions have their own code for a resource that is not there.
+        assert mt_fails(mt_say(mut s, mt_plain("1", "resources/read", "{\"uri\":\"freemix://none\"}")), -32002, "1")
+        assert mt_fails(mt_say(mut s, mt_plain("1", "resources/read")), -32602, "1")
+        let got = mt_result(mt_say(mut s, mt_plain("1", "prompts/get", "{\"name\":\"inspect-show\"}")))
+        assert got.get("messages")?.len() == 1 && mt_member(got, "_meta") == ""
+    }
+}
+
+/// The method paths written in a text, without `fm.`.
+priv fn mw_paths(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let word: str = ""
+    for i in 0..text.len() + 1 {
+        let b: u8 = if i < text.len() { text.byte(i) } else { ' ' }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '_' {
+            word.push(text[i..i + 1])
+            continue
+        }
+        while word.ends_with(".") { word = word[0..word.len() - 1].clone() }
+        if word.starts_with("fm.") { word = word[3..].clone() }
+        if word.contains(".") { found.push(word.clone()) }
+        word = ""
+    }
+    move found
+}
+
+test "agent mcp: every prompt names only real methods, prompts and resources" {
+    provide { MtTools } {
+        for access in [AgentAccess {}, mw_all()] {
+            let s = mw_session(access)
+            let list = mt_result(mt_say(mut s, mt_modern("1", "prompts/list"))).get("prompts")?
+            assert list.len() == 4
+            for i in 0..list.len() {
+                let name = mcp_text(list.at(i)?, "name") ?? ""
+                let given: str = match name {
+                    "inspect-show" => "{\"focus\":\"audio\"}",
+                    "plan-change" => "{\"goal\":\"Say \\\"hi\\\"\\nthen stop\",\"method\":\"switcher.preview\"}",
+                    "recover-unknown" => "{\"method\":\"switcher.cut\",\"retryKey\":\"take-3\"}",
+                    _ => "{\"task\":\"list the cameras\"}",
+                }
+                let reply = mt_say(mut s, mt_modern("2", "prompts/get", ",\"name\":\"${name}\",\"arguments\":${given}"))
+                let message = mt_result(reply).get("messages")?.at(0)?
+                let text = mcp_text(message.get("content")?, "text") ?? ""
+                assert mcp_text(message, "role") == .Some("user") && text.len() > 400 && mt_member(mt_result(reply), "ttlMs") == ""
+                let paths = mw_paths(text)
+                assert paths.contains("show.get") || name == "write-program"
+                for path in paths { assert (s.catalogue.any { spec => spec.path == path }) }
+                for part in text.split("freemix://") {
+                    if part == text.split("freemix://")[0] { continue }
+                    assert part.starts_with("errors") || part.starts_with("code-mode")
+                }
+                if name == "plan-change" {
+                    // The user's words stay one quoted string.
+                    assert text.contains("\"Say \\\"hi\\\"\\nthen stop\"")
+                    assert text.contains("read-only") == !agent_writable(access)
+                }
+                if name == "recover-unknown" { assert text.contains("switcher.cut") && text.contains("take-3") }
+            }
+        }
+    }
+}
+
+test "agent mcp: a failed tool gives the same error as text and as structured content" {
+    let run = mw_run([
+        mw_call("1", "mix.lose"), mw_execute("2", "return ("), mt_modern("3", "tools/call", ",\"name\":\"freemix_search\",\"arguments\":{\"limit\":99}"),
+        mw_call("4", "show.get"),
+    ])?
+    for (i, code) in [(0u64, "outcome_unknown"), (1u64, "invalid_code"), (2u64, "invalid_argument")] {
+        let (text, failed) = mt_content(run.lines[i])
+        let structured = mt_result(run.lines[i]).get("structuredContent")?
+        assert failed && structured.encode() == text && mt_member(structured, "code") == std.json.encode(code)
+    }
+    let (text, failed) = mt_content(run.lines[3])
+    assert !failed && mt_member(mt_result(run.lines[3]), "structuredContent") == text
+}
+
+/// Sends a cancellation as soon as the daemon has accepted the first change.
+priv layer MwCancels(line: str): AgentMethods needs { AgentMethods, std.sys.Stdio.CaptureControl } {
+    let told: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } { AgentMethods.check(path, fields)? }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        let result = AgentMethods.invoke(path, args)?
+        if path.starts_with("switcher.") && !(told.with { t => t }) {
+            told.with { mut t => t = true }
+            std.sys.Stdio.Capture.feed_text("${line}\n")
+        }
+        result
+    }
+}
+
+test "agent mcp: cancelling a real program leaves the accepted change and sends no other" {
+    let code = r#"const {project,log,revision} = await fm.show.get({});
+        const p = await fm.switcher.preview({project,log,revision,input:'4',retryKey:'run.preview'});
+        await fm.switcher.cut({project,log,revision:p.revision,retryKey:'run.cut'});"#
+    let access = AgentAccess { endpoint: AGT_LOCAL, project: "1", grants: ["switch"] }
+    let specs = agent_catalogue()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, OPERATOR), (REMOTE_PIN_ENV, PIN)])?
+        provide { DtNet, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+            std.sys.Stdio.Capture.feed_text("${mw_execute("1", code)}\n")
+            let line = "${mw_cancel("1")}\n${mw_read("2", "freemix://cancelled")}"
+            provide { NativeAgentMethods(access, specs) } {
+                provide { MwCancels(line) } { assert mw_serve(access, specs) == 0u8 }
+            }
+            let lines = mt_lines()
+            assert lines.len() == 1 && mw_id(lines[0]) == "2"
+            let report = mt_json(mw_text(lines[0])).get("cancelled")?.at(0)?
+            assert mcp_text(report, "outcome") == .Some("stopped") && report.get("completed")?.len() == 1
+            assert mcp_text(report.get("completed")?.at(0)?, "retryKey") == .Some("run.preview")
+            assert DtDaemon.commands().len() == 1 && DtDaemon.revision() == 6
+        }
+    }
+}
+
+test "agent mcp: the launched server offers resources, prompts and progress over a daemon" {
+    let input = std.text.join([
+        mt_modern("1", "server/discover"), mw_read("2", "freemix://methods/show"), mt_modern("3", "prompts/list"),
+        mw_execute("4", "const s = await fm.show.get({}); return s.program", "\"t\""), mw_execute("5", "await fm.show.get({})"), mw_cancel("5"),
+    ], "\n")
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let out = agt_run(["mcp", "--control", AGT_LOCAL], "${input}\n")?
+        let lines = out.stdout.trim().split("\n")
+        assert out.exit_code == 0u8 && out.stderr == "" && lines.len() == 5 && !out.stdout.contains(OPERATOR)
+        assert mt_member(mt_result(lines[0]), "capabilities") == MT_ABILITIES
+        assert mw_text(lines[1]).contains("\"method\":\"show.get\"") && lines[3].contains("notifications/progress")
+        assert mt_member(mt_result(lines[4]).get("structuredContent")?, "result") == "\"1\""
+        assert DtDaemon.counts() == (1, 1)
+    }
+}

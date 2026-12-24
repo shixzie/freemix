@@ -1,0 +1,101 @@
+namespace freemix_cli_main
+
+// Both entry points resolve exactly the same methods. A method's declaration
+// supplies the role and grant; arguments cannot select either of them.
+priv fn agent_catalogue() -> Vec<AgentSpec> {
+    let specs: Vec<AgentSpec> = []
+    agent_switch_specs(mut specs)
+    agent_production_specs(mut specs)
+    agent_graphics_specs(mut specs)
+    agent_audio_specs(mut specs)
+    agent_replay_specs(mut specs)
+    agent_author_specs(mut specs)
+    agent_definition_specs(mut specs)
+    move specs
+}
+
+@derive(Copy, Eq, Show)
+priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition }
+
+priv fn agent_family(path: str) -> AgentFamily {
+    // Asked first: four `scenes.` methods are the author's, not the layers'.
+    if agent_author_owns(path) { return .Author }
+    if agent_definition_owns(path) { return .Definition }
+    if path.starts_with("mixer.") || path.starts_with("plugins.") || path.starts_with("mic.") { return .Audio }
+    if path.starts_with("titles.") || path.starts_with("scenes.") || path.starts_with("animation.") ||
+        path.starts_with("sets.") { return .Graphics }
+    if path.starts_with("cues.") || path.starts_with("clocks.") || path.starts_with("feeds.") ||
+        path.starts_with("scripts.") || path.starts_with("iso.") { return .Production }
+    if path.starts_with("replay.") || path.starts_with("reels.") { return .Replay }
+    .Switch
+}
+
+priv fn agent_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    match agent_family(path) {
+        .Switch => agent_switch_plan(path, args)?,
+        .Production => agent_production_plan(path, args, id)?,
+        .Graphics => agent_graphics_plan(path, args, id)?,
+        .Audio => agent_audio_plan(path, args, id)?,
+        .Replay => agent_replay_plan(path, args, id)?,
+        .Author => agent_author_plan(path, args, id)?,
+        .Definition => agent_definition_plan(path, args, id)?,
+    }
+}
+
+priv fn agent_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    match agent_family(path) {
+        .Switch => fail agent_unsupported(),
+        .Production => agent_production_reply(path, args, id, server, msg)?,
+        .Graphics => agent_graphics_reply(path, args, id, server, msg)?,
+        .Audio => agent_audio_reply(path, args, id, server, msg)?,
+        .Replay => agent_replay_reply(path, args, id, server, msg)?,
+        .Author => agent_author_reply(path, args, id, server, msg)?,
+        .Definition => agent_definition_reply(path, args, id, server, msg)?,
+    }
+}
+
+priv fn agent_resolve(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str, fields: Vec<str>)
+    -> u64 fails { AgentError } {
+    for i in 0..catalogue.len() {
+        let spec = catalogue[i]
+        if spec.path != path { continue }
+        if !agent_enabled(access, spec) {
+            fail agent_error("grant_required", "This method needs the '${spec.grant}' launch grant. Ask the operator before changing access.")
+        }
+        agent_validate_names(agent_parameters(spec), fields)?
+        return i
+    }
+    fail agent_unsupported()
+}
+
+priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
+    agent_validate_values(agent_parameters(spec), args)?
+    if !spec.write { return }
+    if agent_text(args, "project")? != access.project {
+        fail agent_error("project_mismatch", "This change is for another project. Read show.get before proceeding.")
+    }
+    if !agent_identifier(agent_text(args, "log")?) { fail agent_bad("log") }
+    if !agent_identifier(agent_text(args, "retryKey")?) { fail agent_bad("retryKey") }
+}
+
+/// The only layer with access to credentials and the control connection.
+/// Each invocation opens and closes one session at the least role it needs.
+priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): AgentMethods
+    needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } {
+        let at = agent_resolve(catalogue, access, path, fields)?
+        catalogue[at].write
+    }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        let at = agent_resolve(catalogue, access, path, agent_argument_names(args)?)?
+        let spec = catalogue[at]
+        agent_guards(access, spec, args)?
+        let id = remote_id() catch { _ => fail agent_error("unavailable", "No request ID available.") }
+        let plan = agent_plan(path, args, id)?
+        if spec.write != (plan is .Change(_)) {
+            fail agent_error("internal", "The method does not match its declared permissions.")
+        }
+        agent_session(access, spec, args, id, plan)?
+    }
+}

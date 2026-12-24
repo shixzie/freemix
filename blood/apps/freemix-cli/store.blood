@@ -181,6 +181,7 @@ pub fn project_with_switcher(
         desired_program: program
         desired_preview: preview
     })
+    updated.overlay_channels = freemix.engine.saved_overlay_channels(show)
     updated
 }
 
@@ -277,7 +278,8 @@ pub fn apply_engine_command(
                     // Project edits must preserve unrelated model fields, including
                     // an absent main_mix on a bundle created without a switcher.
                     let updated_project = match command {
-                        .Catalogue { .. } | .SetInputLifecycle { .. } | .ReorderInputs { .. } | .RenameInput { .. } =>
+                        .Catalogue { .. } | .SetInputLifecycle { .. } | .ReorderInputs { .. } | .RenameInput { .. }
+                        | .CreateDesignedTitle { .. } =>
                             catalogue_project(session.project, staged_show),
                         .SetShortcut { .. } | .RemoveShortcut { .. } => {
                             let next = session.project.clone()
@@ -320,6 +322,16 @@ pub fn apply_engine_command(
                             }
                             move next
                         }
+                        .PutTitleDesign { input, .. } => {
+                            // The design, field values and motion change together.
+                            let held: Option<freemix.model.InputKind> = if staged_show.input_by_id(input) is .Some(row) { row.saved_kind.clone() } else { .None }
+                            let .Some(.Title { title }) = held else { fail CliFailure.domain("the title input has changed") }
+                            let next = session.project.clone()
+                            for row in mut next.inputs {
+                                if row.id == input { row.kind = .Title { title: title.clone() } }
+                            }
+                            move next
+                        }
                         .SetSecondaryMix { .. } => {
                             let next = session.project.clone()
                             next.secondary_mixes = staged_show.secondary_mixes.clone()
@@ -352,7 +364,8 @@ pub fn apply_engine_command(
                     updated_project.playlist = staged_show.playlist.clone()
                     updated_project.playlist.movie = staged_show.playlist_movie_position()
                     let imported: Option<ImportReport> = .None
-                    if command is .Catalogue { .. } | .SetInputLifecycle { .. } | .ReorderInputs { .. } | .RenameInput { .. } {
+                    if command is .Catalogue { .. } | .SetInputLifecycle { .. } | .ReorderInputs { .. } | .RenameInput { .. }
+                        | .CreateDesignedTitle { .. } {
                         let batch = match freemix.control.catalogue_admission(session.project, updated_project, staged_show,
                             freemix.control.ControlConfig.demo().server, new_revision, prepared.events()) {
                             .Ok(value) => move value,

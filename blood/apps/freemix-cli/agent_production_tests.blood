@@ -1,0 +1,275 @@
+namespace freemix_cli_main
+
+// Everything here runs in memory: arguments to typed wire lines, and typed
+// wire lines to answers.
+
+priv const APT_BIG: u64 = 18_446_744_073_709_551_000
+
+priv fn apt_json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+priv fn apt_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+}
+
+priv fn apt_specs() -> Vec<AgentSpec> {
+    let out: Vec<AgentSpec> = []
+    agent_production_specs(mut out)
+    out
+}
+
+/// The request after a trip over the wire. `None` unless it is a read.
+priv fn apt_ask(path: str, args: str) -> Option<freemix.protocol.ClientMessage> {
+    let plan = agent_production_plan(path, apt_json(args), "q") catch { _ => return .None }
+    let .Ask(msg) = plan else { return .None }
+    let line = freemix.protocol.encode_client_line(msg) catch { _ => return .None }
+    let back = freemix.protocol.decode_client_line(line) catch { _ => return .None }
+    if back == msg { .Some(back) } else { .None }
+}
+
+/// The payload after a trip over the wire. `None` unless it is a command.
+priv fn apt_change(path: str, args: str) -> Option<freemix.protocol.CommandPayload> {
+    let plan = agent_production_plan(path, apt_json(args), "q") catch { _ => return .None }
+    let .Change(payload) = plan else { return .None }
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "q", idempotency_key: "k", expected_revision: .Some(7),
+        deadline_ms: .None, payload,
+    }
+    let line = freemix.protocol.encode_client_line(.Command(command.clone())) catch { _ => return .None }
+    let back = freemix.protocol.decode_client_line(line) catch { _ => return .None }
+    if back is .Command(got) && got == command { return .Some(got.payload.clone()) }
+    .None
+}
+
+/// The error code of a plan, or "" when it was accepted.
+priv fn apt_refused(path: str, args: str) -> str {
+    let _ = agent_production_plan(path, apt_json(args), "q") catch { e => return "${e.code}:${e.message}" }
+    ""
+}
+
+/// "none", "error CODE", or the revision and data of the answer.
+priv fn apt_read(path: str, args: str, msg: freemix.protocol.ServerMessage, id: str = "q",
+    server: freemix.protocol.ServerIdentity = apt_server()) -> str {
+    let line = freemix.protocol.encode_server_line(msg) catch { _ => return "not encoded" }
+    let back = freemix.protocol.decode_server_line(line) catch { _ => return "not decoded" }
+    let reply = agent_production_reply(path, apt_json(args), id, server, back) catch { e => return "error ${e.code}" }
+    let .Some(got) = reply else { return "none" }
+    "${got.revision} ${got.data.encode()}"
+}
+
+priv fn apt_other() -> freemix.protocol.ServerIdentity { freemix.protocol.ServerIdentity { state_epoch: 2, ..apt_server() } }
+
+priv fn apt_status(list: u64, cues: u32) -> freemix.protocol.CueDeskStatus {
+    freemix.protocol.CueDeskStatus {
+        list, name: "Show", cues, unavailable: .None, standby: .Some(1), live: .None, played: [], waiting: .None,
+        armed: .Some(freemix.protocol.CueDeskTimer { cue: 1, step: 0, due: .Held { frames_left: APT_BIG } }),
+        targets: .None, armed_targets: .None, fault: .None, confirm: .Some(freemix.protocol.CueDeskNeeds { audio: true }),
+    }
+}
+
+priv fn apt_cues(reply: freemix.protocol.CueDeskReply) -> freemix.protocol.ServerMessage {
+    .CueDesk(freemix.protocol.CueDeskMessage { request_id: "q", server: apt_server(), revision: APT_BIG, frame: 5, reply: reply.clone() })
+}
+
+priv fn apt_cue_list(list: u64, count: u64) -> freemix.protocol.ServerMessage {
+    let cues: Vec<freemix.protocol.CueDeskCue> = []
+    for i in 0..count {
+        cues.push(freemix.protocol.CueDeskCue { id: i + 1, name: "Cue", auto_follow: false, enabled: true, steps: [.Take, .TitleText],
+            needs: freemix.protocol.CueDeskNeeds {} })
+    }
+    apt_cues(.List { status: apt_status(list, count.to_u32()), cues })
+}
+
+priv fn apt_clocks(offset: u64, total: u64) -> freemix.protocol.ServerMessage {
+    let definition = freemix.protocol.ClockDeskDefinition { clock: APT_BIG, name: "Break", kind: .CountDown { preset_ms: 60_000 }, format: .MinutesSeconds }
+    let row = freemix.protocol.ClockDeskRow { fingerprint: definition.fingerprint(), definition, state: .Running, value_ms: .Some(1_500), text: "00:01" }
+    .ClockDesk(freemix.protocol.ClockDeskResponse { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "q",
+        current_revision: 7, frame: 5, offset, total, clocks: [row] })
+}
+
+priv fn apt_feeds(reply: freemix.protocol.FeedDeskReply) -> freemix.protocol.ServerMessage {
+    .FeedDesk(freemix.protocol.FeedDeskMessage { request_id: "q", server: apt_server(), revision: 7, run: APT_BIG, reply: reply.clone() })
+}
+
+priv fn apt_mapping() -> freemix.protocol.FeedDeskMapping {
+    let detail = freemix.protocol.FeedDeskDetail { generation: .Some(4), serial: 1, waiting: false,
+        last: .Some(freemix.protocol.FeedDeskOutcome { serial: 1, result: .NoRow }), title_revision: .Some(APT_BIG), mapped_revision: .None,
+        by_key: false, row: .Some(3), problems: [freemix.protocol.FeedDeskProblem { field: 2, status: "coercion" }], more_problems: 0 }
+    freemix.protocol.FeedDeskMapping { id: "lower", source: "scores", input: freemix.protocol.WireInputId { value: 7 }, state: .Conflict,
+        detail: .Some(detail) }
+}
+
+priv fn apt_script_row() -> freemix.protocol.ScriptDeskRow {
+    freemix.protocol.ScriptDeskRow { script: 4, name: "Opening", run: .Idle, verbs: ["cut"], needs_edit: false, needs_audio: false,
+        held: .Some(freemix.protocol.ScriptDeskHeld { line: 2, waits: 1, wait_frames: 50, frames_left: 20, actions_used: 3, public_only: true }) }
+}
+
+priv fn apt_scripts(reply: freemix.protocol.ScriptDeskReply) -> freemix.protocol.ServerMessage {
+    .ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: "q", server: apt_server(), revision: 7, frame: 5, reply: reply.clone() })
+}
+
+priv fn apt_iso() -> freemix.protocol.IsoDeskStatus {
+    let lane = freemix.protocol.IsoDeskLane { input: freemix.protocol.WireInputId { value: 3 }, sound: .None, state: .Failed, reason: .Some("no_space"),
+        complete: false, ticks: 9, gaps: 1, silent: 0, committed_frames: 8, muxed_bytes: APT_BIG, backup: true,
+        space: .Some(freemix.protocol.IsoLaneSpace { needed_bytes: 5, free_bytes: .Some(4) }) }
+    freemix.protocol.IsoDeskStatus { request_id: "q", server: apt_server(), revision: 7, run: APT_BIG, take: 2, pending: false, closing: false,
+        state: .Failed, first_frame: .Some(1), skipped: 0, lanes: [lane] }
+}
+
+test "agent production: methods have least grants and unique valid names" {
+    let specs = apt_specs()
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let parts = spec.path.split(".")
+        assert parts.len() == 2 && parts[0] is "cues" | "clocks" | "feeds" | "scripts" | "iso"
+        assert !parts[1].is_empty()
+        for at in 0..parts[1].len() { assert parts[1].byte(at) >= 'a' && parts[1].byte(at) <= 'z' }
+        assert spec.role != .Admin && !spec.about.is_empty()
+        assert spec.write == (spec.grant != "inspect")
+        if spec.write { assert parts[0] == "cues" || parts[0] == "clocks" }
+        for j in 0..i { assert specs[j].path != spec.path }
+        for a in 0..spec.params.len() {
+            assert !(spec.params[a].name is "show" | "revision" | "key")
+            for b in 0..a { assert spec.params[b].name != spec.params[a].name }
+        }
+        // Every method in the catalogue has a plan of the kind it declares.
+        let args = "{\"list\":\"1\",\"cue\":\"2\",\"in_ms\":5,\"clock\":\"3\",\"fingerprint\":\"4\",\"value_ms\":1,\"delta_ms\":-1,\"name\":\"A\",\"kind\":\"count_up\",\"script\":\"5\"}"
+        if spec.write { assert apt_change(spec.path, args).is_some() } else { assert apt_ask(spec.path, args).is_some() }
+    }
+    for path in ["cues.fire", "clocks.list2", "feeds.resume", "scripts.run", "scripts.stop", "iso.start", "mixer.list", ""] {
+        assert apt_refused(path, "{\"list\":\"1\",\"clock\":\"1\",\"fingerprint\":\"1\"}").starts_with("unknown_method:")
+    }
+}
+
+test "agent production: reads become typed requests" {
+    assert apt_ask("cues.list", "{}") == .Some(.CueDeskRequest(freemix.protocol.CueDeskRequest { request_id: "q", query: .Index }))
+    assert apt_ask("cues.get", "{\"list\":\"${APT_BIG}\",\"offset\":16}") ==
+        .Some(.CueDeskRequest(freemix.protocol.CueDeskRequest { request_id: "q", query: .List { list: APT_BIG } }))
+    assert apt_ask("clocks.list", "{\"offset\":64}") == .Some(.ClockDeskRequest(freemix.protocol.ClockDeskRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "q", offset: 64 }))
+    assert apt_ask("feeds.sources", "{\"start\":16}") ==
+        .Some(.FeedDeskRequest(freemix.protocol.FeedDeskRequest { request_id: "q", ask: .Sources { start: 16 } }))
+    assert apt_ask("scripts.get", "{\"script\":\"4\"}") ==
+        .Some(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: "q", script: .Some(4) }))
+    assert apt_ask("iso.status", "{}") == .Some(.IsoDeskRequest(freemix.protocol.IsoDeskRequest { request_id: "q" }))
+    for args in ["{}", "{\"list\":\"0\"}", "{\"list\":1}", "{\"list\":\"01\"}", "{\"list\":\"1\",\"offset\":-1}", "{\"list\":\"1\",\"offset\":65}"] {
+        assert apt_refused("cues.get", args).starts_with("invalid_argument:")
+    }
+    assert apt_refused("feeds.sources", "{\"start\":32}").starts_with("invalid_argument:")
+    assert apt_refused("clocks.list", "{\"offset\":257}").starts_with("invalid_argument:")
+}
+
+test "agent production: cue changes become typed commands" {
+    assert apt_change("cues.go", "{\"list\":\"1\"}") == .Some(.Cue { operation: .Go { list: 1, cue: .None, selected: .None } })
+    assert apt_change("cues.arm", "{\"list\":\"1\",\"cue\":\"2\",\"in_ms\":500,\"selected\":\"9\"}") == .Some(.Cue { operation:
+        .Arm { list: 1, cue: .Some(2), in_ms: 500, selected: .Some(freemix.protocol.WireInputId { value: 9 }) } })
+    assert apt_change("cues.standby", "{\"list\":\"1\",\"cue\":\"2\"}") == .Some(.Cue { operation: .Standby { list: 1, cue: 2 } })
+    assert apt_change("cues.stop", "{\"list\":\"1\"}") == .Some(.Cue { operation: .Stop { list: 1 } })
+    assert apt_change("cues.confirm", "{\"list\":\"1\"}") == .Some(.Cue { operation: .Confirm { list: 1 } })
+    assert apt_refused("cues.arm", "{\"list\":\"1\"}").contains("'in_ms'")
+    assert apt_refused("cues.arm", "{\"list\":\"1\",\"in_ms\":0}").contains("'in_ms'")
+    assert apt_refused("cues.arm", "{\"list\":\"1\",\"in_ms\":86400001}").contains("'in_ms'")
+    assert apt_refused("cues.go", "{\"list\":\"1\",\"cue\":\"0\"}").contains("'cue'")
+    assert apt_refused("cues.go", "{\"list\":\"1\",\"selected\":null}").contains("'selected'")
+}
+
+test "agent production: clock changes become typed commands" {
+    let target = "\"clock\":\"3\",\"fingerprint\":\"4294967295\""
+    assert apt_change("clocks.start", "{${target}}") ==
+        .Some(.ProductionClock { operation: .Operate { clock: 3, fingerprint: 4_294_967_295, operation: .Start } })
+    assert apt_change("clocks.adjust", "{${target},\"delta_ms\":-720000000}") ==
+        .Some(.ProductionClock { operation: .Operate { clock: 3, fingerprint: 4_294_967_295, operation: .Adjust { delta_ms: -720_000_000 } } })
+    assert apt_change("clocks.remove", "{${target}}") == .Some(.ProductionClock { operation: .Remove { clock: 3, fingerprint: 4_294_967_295 } })
+    assert apt_change("clocks.replace", "{${target},\"name\":\"Local\",\"kind\":\"time_of_day\",\"utc_offset_minutes\":-210,\"format\":\"12h\"}") ==
+        .Some(.ProductionClock { operation: .Replace { fingerprint: 4_294_967_295, definition: freemix.protocol.ClockDeskDefinition {
+            clock: 3, name: "Local", kind: .TimeOfDay { utc_offset_minutes: -210 }, format: .TwelveHour } } })
+    assert apt_change("clocks.create", "{\"clock\":\"3\",\"name\":\"Up\",\"kind\":\"count_up\",\"limit_ms\":5000,\"overrun\":true}") ==
+        .Some(.ProductionClock { operation: .Create { definition: freemix.protocol.ClockDeskDefinition {
+            clock: 3, name: "Up", kind: .CountUp { preset_ms: 0, limit_ms: .Some(5_000), overrun: true } } } })
+    assert apt_change("clocks.create", "{\"clock\":\"3\",\"name\":\"Clip\",\"kind\":\"media_remaining\",\"input\":\"8\"}") ==
+        .Some(.ProductionClock { operation: .Create { definition: freemix.protocol.ClockDeskDefinition {
+            clock: 3, name: "Clip", kind: .MediaRemaining { input: .Some(freemix.protocol.WireInputId { value: 8 }) } } } })
+    assert apt_refused("clocks.start", "{\"clock\":\"3\"}").contains("'fingerprint'")
+    assert apt_refused("clocks.start", "{\"clock\":\"3\",\"fingerprint\":\"4294967296\"}").contains("'fingerprint'")
+    assert apt_refused("clocks.set", "{${target},\"value_ms\":360000001}").contains("'value_ms'")
+    let made = "\"clock\":\"3\",\"name\":\"A\""
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"count_down\"}").contains("'preset_ms'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"count_down\",\"preset_ms\":5,\"limit_ms\":9}").contains("'limit_ms'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"count_up\",\"preset_ms\":5,\"limit_ms\":5}").contains("'limit_ms'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"count_up\",\"overrun\":true}").contains("'overrun'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"time_of_day\",\"utc_offset_minutes\":0,\"format\":\"ms\"}").contains("'format'")
+    assert apt_refused("clocks.create", "{\"clock\":\"3\",\"name\":\" A\",\"kind\":\"count_up\"}").contains("'name'")
+}
+
+test "agent production: cue answers are paged and keep exact numbers" {
+    let index = apt_read("cues.list", "{}", apt_cues(.Index { lists: [apt_status(1, 2)] }))
+    assert index.starts_with("${APT_BIG} ") && index.contains("\"list\":\"1\"") && index.contains("\"held_frames_left\":\"${APT_BIG}\"")
+    let first = apt_read("cues.get", "{\"list\":\"1\"}", apt_cue_list(1, 20))
+    assert first.contains("\"next_offset\":16") && first.contains("\"cue\":\"16\"") && !first.contains("\"cue\":\"17\"")
+    assert first.contains("[\"take\",\"title-text\"]")
+    let last = apt_read("cues.get", "{\"list\":\"1\",\"offset\":16}", apt_cue_list(1, 20))
+    assert last.contains("\"cue\":\"20\"") && !last.contains("\"cue\":\"16\"") && !last.contains("\"next_offset\":2")
+    assert apt_read("cues.get", "{\"list\":\"1\",\"offset\":64}", apt_cue_list(1, 20)).contains("\"cues\":[]")
+    assert apt_read("cues.get", "{\"list\":\"2\"}", apt_cue_list(1, 2)) == "error invalid_reply"
+    assert apt_read("cues.list", "{}", apt_cue_list(1, 2)) == "error invalid_reply"
+    assert apt_read("cues.get", "{\"list\":\"9\"}", apt_cues(.UnknownList { list: 9 })) == "error not_found"
+    assert apt_read("cues.get", "{\"list\":\"8\"}", apt_cues(.UnknownList { list: 9 })) == "error invalid_reply"
+}
+
+test "agent production: clock answers carry what a change needs" {
+    let page = apt_read("clocks.list", "{}", apt_clocks(0, 2))
+    assert page.starts_with("7 ") && page.contains("\"clock\":\"${APT_BIG}\"") && page.contains("\"next_offset\":1")
+    assert page.contains("\"kind\":\"count_down\"") && page.contains("\"format\":\"ms\"") && page.contains("\"value_ms\":1500")
+    let .ClockDesk(msg) = apt_clocks(0, 2) else { return }
+    assert page.contains("\"fingerprint\":\"${msg.clocks[0].fingerprint}\"")
+    assert apt_read("clocks.list", "{\"offset\":1}", apt_clocks(0, 2)) == "error invalid_reply"
+}
+
+test "agent production: feed answers follow the page that was asked for" {
+    let rows = apt_feeds(.Mappings { start: 0, total: 1, rows: [apt_mapping()] })
+    let page = apt_read("feeds.mappings", "{}", rows)
+    assert page.contains("\"run\":\"${APT_BIG}\"") && page.contains("\"held\":true") && page.contains("\"last_result\":\"no_row\"")
+    assert page.contains("\"title_revision\":\"${APT_BIG}\"") && page.contains("\"row\":\"3\"")
+    assert apt_read("feeds.mappings", "{\"start\":1}", rows) == "error invalid_reply"
+    assert apt_read("feeds.sources", "{}", rows) == "error invalid_reply"
+    let source = freemix.protocol.FeedDeskSource { id: "scores", kind: "https", status: "stale", detail: .None }
+    assert apt_read("feeds.sources", "{}", apt_feeds(.Sources { start: 0, total: 1, rows: [source] })).contains("\"status\":\"stale\"")
+    assert apt_read("feeds.sources", "{}", apt_feeds(.Refused { fault: .Denied })) == "error permission_denied"
+    assert apt_read("feeds.sources", "{}", apt_feeds(.Taken { mapping: "lower", serial: 1 })) == "error invalid_reply"
+}
+
+test "agent production: script answers never hold text, variables or tickets" {
+    let text = freemix.protocol.ScriptDeskText { source: "secret_source", variables: [
+        freemix.protocol.ScriptDeskVariable { name: "secret_name", value: .Text { value: "secret_value" } }] }
+    let detail = freemix.protocol.ScriptDeskDetail { row: apt_script_row(), ticket: .Some("secret-ticket"), page: 0, pages: 2, text: .Some(text) }
+    let got = apt_read("scripts.get", "{\"script\":\"4\"}", apt_scripts(.Detail { detail: detail.clone() }))
+    assert got.contains("\"script\":\"4\"") && got.contains("\"frames_left\":20") && !got.contains("secret") && !got.contains("ticket")
+    assert apt_read("scripts.list", "{}", apt_scripts(.List { rows: [apt_script_row()] })).contains("\"name\":\"Opening\"")
+    assert apt_read("scripts.get", "{\"script\":\"5\"}", apt_scripts(.Detail { detail: detail.clone() })) == "error invalid_reply"
+    detail.page = 1
+    assert apt_read("scripts.get", "{\"script\":\"4\"}", apt_scripts(.Detail { detail })) == "error invalid_reply"
+    assert apt_read("scripts.get", "{\"script\":\"4\"}", apt_scripts(.Unknown { script: 4 })) == "error not_found"
+    assert apt_read("scripts.list", "{}", apt_scripts(.Unknown { script: 4 })) == "error invalid_reply"
+}
+
+test "agent production: ISO answers keep exact counters" {
+    let got = apt_read("iso.status", "{}", .IsoDesk(apt_iso()))
+    assert got.contains("\"run\":\"${APT_BIG}\"") && got.contains("\"muxed_bytes\":\"${APT_BIG}\"") && got.contains("\"free_bytes\":\"4\"")
+    assert got.contains("\"reason\":\"no_space\"") && got.contains("\"take\":\"2\"")
+}
+
+test "agent production: other servers are refused and unrelated frames are ignored" {
+    let answers: Vec<(str, str, freemix.protocol.ServerMessage)> = [
+        ("cues.list", "{}", apt_cues(.Index { lists: [] })), ("cues.get", "{\"list\":\"1\"}", apt_cue_list(1, 2)),
+        ("feeds.mappings", "{}", apt_feeds(.Mappings { start: 0, total: 0, rows: [] })),
+        ("scripts.list", "{}", apt_scripts(.List { rows: [] })), ("iso.status", "{}", .IsoDesk(apt_iso())),
+    ]
+    for (path, args, msg) in answers {
+        assert !apt_read(path, args, msg).starts_with("error") && apt_read(path, args, msg) != "none"
+        assert apt_read(path, args, msg, "q", apt_other()) == "error invalid_reply"
+        assert apt_read(path, args, msg, "other") == "none"
+        assert apt_read(path, args, apt_clocks(0, 1)) == "none"
+        assert apt_read("cues.go", "{\"list\":\"1\"}", msg) == "none"
+    }
+    assert apt_read("clocks.list", "{}", apt_clocks(0, 1), "other") == "none"
+    assert apt_read("clocks.list", "{}", .IsoDesk(apt_iso())) == "none"
+}

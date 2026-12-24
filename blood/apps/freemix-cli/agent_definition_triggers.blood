@@ -1,0 +1,231 @@
+namespace freemix_cli_main
+
+// Saved input triggers. An agent writes rules; an operator arms them in
+// Studio. Arming and disarming are not durable commands: a lost answer would
+// leave it unknown whether rules run, so neither is offered.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdTriggerInput {
+    input: str
+    rules: u32
+    armed: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdTriggerInputs {
+    inputs: Vec<AdTriggerInput>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdTrigger {
+    rule: str
+    event: str
+    frames: Option<u32> = .None
+    clock: Option<str> = .None
+    value_ms: Option<i64> = .None
+    shortcut: str
+    enabled: bool
+    delay_frames: u32
+    cooldown_frames: u32
+    while_active: bool
+    /// `disabled`, `held` until an operator arms it, `armed` or `stopped`.
+    state: str
+    /// Why it cannot be armed.
+    issue: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AdTriggerSheet {
+    input: str
+    generation: str
+    fingerprint: str
+    locked: bool
+    /// Null when the project can hold no more rules.
+    next_rule: Option<str>
+    rules: Vec<std.json.Value>
+}
+
+priv fn ad_trigger_write(path: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    let params: Vec<AgentParam> = [
+        agent_param("input", .Id, "Input ID the rules belong to."),
+        agent_param("generation", .Counter, "The input's generation from triggers.get."),
+        agent_param("fingerprint", .Counter, "The rules' fingerprint from triggers.get. It changes with every edit."),
+    ]
+    for p in more { params.push(p.clone()) }
+    agent_spec(path, about, .Graphics, GX_EDIT, true, params)
+}
+
+priv fn ad_trigger_rule_params() -> Vec<AgentParam> {
+    let far = freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_MS
+    let most = freemix.protocol.MAX_TRIGGER_EDIT_FRAMES.to_i64()
+    [
+        agent_param("event", .Choice([
+            "transition_in", "transition_out", "overlay_in", "overlay_out", "completed", "replay_completed", "playback_time",
+            "playback_remaining", "countdown_completed", "countdown_time", "countdown_remaining",
+        ]), "What sets it off."),
+        agent_param("frames", .Int { low: 1, high: 4_294_967_295 }, "Only and always with playback_time and playback_remaining.", true),
+        agent_param("clock", .Text { bytes: freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_BYTES }, "Clock name from clocks.list. Only and always with the countdown events.", true),
+        agent_param("valueMs", .Int { low: -far, high: far }, "Only and always with countdown_time, and with countdown_remaining, where it is above 0.", true),
+        agent_param("shortcut", .Id, "ID of the project shortcut it fires. The operator knows these."),
+        agent_param("enabled", .Flag, "Whether arming the input includes this rule."),
+        agent_param("delayFrames", .Int { low: 0, high: most }, "Wait before firing. Default 0.", true),
+        agent_param("cooldownFrames", .Int { low: 0, high: most }, "Ignore further events for this long. Default 0.", true),
+        agent_param("whileActive", .Flag, "Drop a waiting action when the input leaves. Only with transition_in and overlay_in. Default false.", true),
+    ]
+}
+
+priv fn ad_trigger_specs(mut out: Vec<AgentSpec>) {
+    let rule = agent_param("rule", .Id, "Rule ID from triggers.get.")
+    let most = freemix.protocol.MAX_TRIGGER_EDIT_RULES.to_i64()
+    let held = "The rule does nothing until an operator arms the input in Studio."
+
+    out.push(agent_spec("triggers.list", "Lists the inputs with saved trigger rules and how many are armed.", .Graphics, "inspect", false))
+    out.push(agent_spec("triggers.get", "Reads an input's trigger rules with the generation, fingerprint and nextRule that edits need.",
+        .Graphics, "inspect", false, [agent_param("input", .Id, "Input ID. It may have no rules yet.")]))
+    let add: Vec<AgentParam> = [agent_param("rule", .Id, "nextRule from triggers.get.")]
+    for p in ad_trigger_rule_params() { add.push(p.clone()) }
+    add.push(agent_param("index", .Int { low: 0, high: most - 1 }, "Place among the input's rules, from 0. Last without it.", true))
+    out.push(ad_trigger_write("triggers.add", "Saves a new trigger rule. ${held}", add))
+    let replace: Vec<AgentParam> = [rule.clone()]
+    for p in ad_trigger_rule_params() { replace.push(p.clone()) }
+    out.push(ad_trigger_write("triggers.replace", "Replaces a rule whole, where it stands, and disarms it if it changed. ${held}", replace))
+    out.push(ad_trigger_write("triggers.move", "Moves a rule, which changes the order in which rules run.", [rule.clone(),
+        agent_param("index", .Int { low: 0, high: most - 1 }, "Place afterwards, from 0.")]))
+    out.push(ad_trigger_write("triggers.remove", "Removes a rule. If it was armed, it stops acting.", [rule]))
+}
+
+// ---- Requests ------------------------------------------------------------
+
+priv fn ad_trigger_clock(args: std.json.Value) -> str fails { AgentError } { agent_text(args, "clock")? }
+
+priv fn ad_trigger_event(args: std.json.Value) -> freemix.protocol.TriggerEditEvent fails { AgentError } {
+    let event = agent_text(args, "event")?
+    let takes: Vec<str> = match event {
+        "playback_time" | "playback_remaining" => ["frames"],
+        "countdown_completed" => ["clock"],
+        "countdown_time" | "countdown_remaining" => ["clock", "valueMs"],
+        _ => [],
+    }
+    // A value the event would drop is a mistake, not a detail.
+    for name in ["frames", "clock", "valueMs"] { if agent_has(args, name) != takes.contains(name) { fail agent_bad(name) } }
+    let far = freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_MS
+    match event {
+        "transition_in" => .TransitionIn,
+        "transition_out" => .TransitionOut,
+        "overlay_in" => .OverlayIn,
+        "overlay_out" => .OverlayOut,
+        "completed" => .Completed,
+        "replay_completed" => .ReplayCompleted,
+        "playback_time" => .PlaybackTime { frames: gx_int(args, "frames", 1, 4_294_967_295)?.to_u32() },
+        "playback_remaining" => .PlaybackRemaining { frames: gx_int(args, "frames", 1, 4_294_967_295)?.to_u32() },
+        "countdown_completed" => .CountdownCompleted { clock: ad_trigger_clock(args)? },
+        "countdown_time" => .CountdownTime { clock: ad_trigger_clock(args)?, value_ms: gx_int(args, "valueMs", -far, far)? },
+        "countdown_remaining" => .CountdownRemaining { clock: ad_trigger_clock(args)?, remaining_ms: gx_int(args, "valueMs", 1, far)? },
+        _ => fail agent_bad("event"),
+    }
+}
+
+priv fn ad_trigger_frames(args: std.json.Value, name: str) -> u32 fails { AgentError } {
+    if !agent_has(args, name) { return 0 }
+    gx_int(args, name, 0, freemix.protocol.MAX_TRIGGER_EDIT_FRAMES.to_i64())?.to_u32()
+}
+
+priv fn ad_trigger_rule(args: std.json.Value) -> freemix.protocol.TriggerEditRule fails { AgentError } {
+    freemix.protocol.TriggerEditRule {
+        rule: agent_id(args, "rule")?, event: ad_trigger_event(args)?, shortcut: agent_id(args, "shortcut")?,
+        enabled: agent_bool(args, "enabled")?, delay_frames: ad_trigger_frames(args, "delayFrames")?,
+        cooldown_frames: ad_trigger_frames(args, "cooldownFrames")?, while_active: ad_flag(args, "whileActive")?,
+    }
+}
+
+priv fn ad_trigger_ask(id: str, action: freemix.protocol.TriggerEditAction) -> AgentPlan fails { AgentError } {
+    let request = freemix.protocol.TriggerEditRequest { request_id: id.clone(), action: action.clone() }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.TriggerEditRequest(request))
+}
+
+priv fn ad_trigger_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let most = freemix.protocol.MAX_TRIGGER_EDIT_RULES
+    let change: freemix.protocol.TriggerEditOperation = match path {
+        "triggers.list" => return ad_trigger_ask(id, .Overview)?,
+        "triggers.get" => return ad_trigger_ask(id, .Input { input: agent_id(args, "input")? })?,
+        "triggers.add" => .Add { rule: ad_trigger_rule(args)?, index: ad_index(args, most)? },
+        "triggers.replace" => .Replace { rule: ad_trigger_rule(args)? },
+        "triggers.move" => .Move { rule: agent_id(args, "rule")?, index: gx_int(args, "index", 0, most.to_i64() - 1)?.to_u32() },
+        "triggers.remove" => .Remove { rule: agent_id(args, "rule")? },
+        _ => fail agent_unsupported(),
+    }
+    let operation = freemix.protocol.TriggerEditCommand {
+        input: agent_id(args, "input")?, generation: agent_counter(args, "generation")?, fingerprint: agent_fingerprint(args)?,
+        operation: change,
+    }
+    operation.validate() catch { e => fail gx_wire(e) }
+    .Change(.TriggerEdit { operation })
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn ad_trigger_row(row: freemix.protocol.TriggerEditRow) -> AdTrigger {
+    let r = row.rule
+    let out = AdTrigger {
+        rule: "${r.rule}", event: "", shortcut: "${r.shortcut}", enabled: r.enabled, delay_frames: r.delay_frames,
+        cooldown_frames: r.cooldown_frames, while_active: r.while_active, issue: row.issue.clone(),
+        state: match row.state { .Disabled => "disabled", .Held => "held", .Armed => "armed", .Stopped => "stopped" },
+    }
+    match r.event {
+        .TransitionIn => { out.event = "transition_in" },
+        .TransitionOut => { out.event = "transition_out" },
+        .OverlayIn => { out.event = "overlay_in" },
+        .OverlayOut => { out.event = "overlay_out" },
+        .Completed => { out.event = "completed" },
+        .ReplayCompleted => { out.event = "replay_completed" },
+        .PlaybackTime { frames } => {
+            out.event = "playback_time"
+            out.frames = .Some(frames)
+        },
+        .PlaybackRemaining { frames } => {
+            out.event = "playback_remaining"
+            out.frames = .Some(frames)
+        },
+        .CountdownCompleted { clock } => {
+            out.event = "countdown_completed"
+            out.clock = .Some(clock.clone())
+        },
+        .CountdownTime { clock, value_ms } => {
+            out.event = "countdown_time"
+            out.clock = .Some(clock.clone())
+            out.value_ms = .Some(value_ms)
+        },
+        .CountdownRemaining { clock, remaining_ms } => {
+            out.event = "countdown_remaining"
+            out.clock = .Some(clock.clone())
+            out.value_ms = .Some(remaining_ms)
+        },
+    }
+    out
+}
+
+/// `answers` has already matched the reply to the request.
+priv fn ad_trigger_data(m: freemix.protocol.TriggerEditMessage) -> std.json.Value fails { AgentError } {
+    match m.reply {
+        .Overview { inputs } => {
+            let rows: Vec<AdTriggerInput> = []
+            for row in inputs { rows.push(AdTriggerInput { input: "${row.input}", rules: row.rules, armed: row.armed }) }
+            agent_value(AdTriggerInputs { inputs: move rows })?
+        },
+        .Sheet { sheet } => {
+            let rules: Vec<std.json.Value> = []
+            for row in sheet.rows { rules.push(ad_lean(agent_value(ad_trigger_row(row))?)) }
+            agent_value(AdTriggerSheet {
+                input: "${sheet.input}", generation: "${sheet.generation}", fingerprint: "${sheet.fingerprint}", locked: sheet.locked,
+                next_rule: if sheet.next_rule == 0 { .None } else { .Some("${sheet.next_rule}") }, rules: move rules,
+            })?
+        },
+        .UnknownInput { .. } => fail gx_missing("input"),
+        .Refused { .. } => fail gx_mismatch(),
+    }
+}

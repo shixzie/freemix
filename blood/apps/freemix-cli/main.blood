@@ -5,6 +5,9 @@ namespace freemix_cli_main
 pub fn main() -> u8 needs { std.sys.Host } {
     // `std.os.args()` already excludes the program name.
     let args = std.os.args()
+    if is_agent_command(args) {
+        return provide { std.tasks.PoolTasks } { agent_cli(args) }
+    }
     let outcome = if remote_command_line(args) is .Some(remote) {
         provide { std.tasks.PoolTasks } { run_remote_files(remote) }
     } else { run_cli(args) }

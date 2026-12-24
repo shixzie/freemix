@@ -1,0 +1,122 @@
+namespace freemix_cli_main
+
+// Saved definitions for agents: cue lists, media lists, input triggers and
+// title designs. Each method is one typed request or one revisioned project
+// edit. Arming a trigger is no command and has no receipt, so it stays with
+// people. File addresses are neither taken nor shown.
+//
+// `agent_graphics.blood` has the paging and refusal helpers used here.
+
+priv fn agent_definition_owns(path: str) -> bool {
+    path.starts_with("cuesheets.") || path.starts_with("medialists.") || path.starts_with("triggers.") || path.starts_with("designs.")
+}
+
+priv fn agent_definition_specs(mut out: Vec<AgentSpec>) {
+    ad_cue_specs(mut out)
+    ad_list_specs(mut out)
+    ad_trigger_specs(mut out)
+    ad_design_specs(mut out)
+}
+
+/// `Ask` only for reads. Every change is a command, which the daemon applies
+/// once for its key and only at the revision it names.
+priv fn agent_definition_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path.starts_with("cuesheets.") { return ad_cue_plan(path, args, id)? }
+    if path.starts_with("medialists.") { return ad_list_plan(path, args, id)? }
+    if path.starts_with("triggers.") { return ad_trigger_plan(path, args, id)? }
+    if path.starts_with("designs.") { return ad_design_plan(path, args, id)? }
+    fail agent_unsupported()
+}
+
+/// `None` for a frame that is not about this request. A frame with this
+/// request's id that does not answer it is an error.
+priv fn agent_definition_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    match msg {
+        .CueEdit(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.CueEditRequest(asked)) = agent_definition_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() { fail gx_mismatch() }
+            let data = ad_cue_data(asked, gx_at(args)?, m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .ListEdit(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.ListEditRequest(asked)) = agent_definition_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() { fail gx_mismatch() }
+            let data = ad_list_data(asked, m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .TriggerEdit(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.TriggerEditRequest(asked)) = agent_definition_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() || !m.answers(asked) { fail gx_mismatch() }
+            let data = ad_trigger_data(m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .TitleDesign(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.TitleDesignRequest(asked)) = agent_definition_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || m.input != asked.query.input || (try m.validate()).is_err() { fail gx_mismatch() }
+            let data = ad_design_data(asked.query, m)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .Error(e) => {
+            if e.request_id != .Some(id.clone()) { return .None }
+            // Another family's request is not ours to report.
+            let _ = agent_definition_plan(path, args, id)?
+            fail gx_refused(e.error)
+        },
+        _ => .None,
+    }
+}
+
+// ---- Shared --------------------------------------------------------------
+
+priv fn ad_unsupported(what: str) -> AgentError {
+    agent_error("unsupported", "${what} cannot be written here. An operator can edit it in Studio.")
+}
+
+/// A place in a list, counted from 0. `None` when it was left out.
+priv fn ad_index(args: std.json.Value, limit: u64) -> Option<u32> fails { AgentError } {
+    if !agent_has(args, "index") { return .None }
+    .Some(gx_int(args, "index", 0, limit.to_i64() - 1)?.to_u32())
+}
+
+priv fn ad_flag(args: std.json.Value, name: str) -> bool fails { AgentError } {
+    agent_has(args, name) && agent_bool(args, name)?
+}
+
+/// Typed rows that may be none at all. Each record refuses unknown members.
+priv fn ad_rows<T: std.Json>(args: std.json.Value, name: str, limit: u64) -> Vec<T> fails { AgentError } {
+    let .Some(value) = args.get_view(name) else { return [] }
+    if !value.is_array() || value.len() > limit { fail agent_bad(name) }
+    std.json.decode<Vec<T>>(value.encode()) catch { _ => fail agent_bad(name) }
+}
+
+priv fn ad_ids(args: std.json.Value, name: str, limit: u64) -> Vec<u64> fails { AgentError } {
+    let out: Vec<u64> = []
+    for text in ad_rows<str>(args, name, limit)? { out.push(gx_nested_id(text, name)?) }
+    out
+}
+
+/// Without the members that are null. Rows with many kinds of member would
+/// otherwise be mostly nulls and outgrow one answer.
+priv fn ad_lean(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if values.get(i).is_null() { continue }
+                out.push(keys.get(i), ad_lean(values.get(i)))
+            }
+            out.finish()
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(ad_lean(items.get(i))) }
+            .List { items: move out }
+        },
+        _ => value.clone(),
+    }
+}

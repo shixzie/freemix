@@ -1,0 +1,368 @@
+namespace freemix_cli_main
+
+// Every call here goes to a simulated show. Nothing reaches a daemon.
+
+priv struct CtState {
+    checks: Vec<str> = []
+    sent: Vec<str> = []
+}
+
+priv service CtLog {
+    fn checked(line: str)
+    fn sent(line: str)
+    fn seen() -> (Vec<str>, Vec<str>)
+}
+
+priv layer CtLog.Memory: CtLog {
+    let state: std.sync.Mutex<CtState> = std.sync.Mutex.new(CtState {})
+    fn checked(line: str) { state.with { mut s => s.checks.push(line.clone()) } }
+    fn sent(line: str) { state.with { mut s => s.sent.push(line.clone()) } }
+    fn seen() -> (Vec<str>, Vec<str>) { state.with { s => (s.checks.clone(), s.sent.clone()) } }
+}
+
+priv fn ct_json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+/// Digits past 2^53, a trailing zero, and a name outside ASCII.
+priv const CT_INPUTS: str = r#"{"items":[{"id":1,"name":"Wide","live":true,"gain":-3.50,"tag":null},{"id":9007199254740993,"name":"Close é😀","live":false,"gain":0,"tag":"b"},{"id":3,"name":"Slides","live":true,"gain":1.25}],"total":3}"#
+
+priv layer CtMethods: AgentMethods needs { CtLog } {
+    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError } {
+        CtLog.checked("${path}(${std.text.join(fields, ",")})")
+        let (known, write): (Vec<str>, bool) = match path {
+            "show.get" => ([], false),
+            "inputs.list" => (["limit", "ids"], false),
+            "data.big" => (["bytes"], false),
+            "data.items" => (["count"], false),
+            "mix.cut" => (["input", "revision", "note"], true),
+            "mix.lose" | "mix.clash" | "mix.partly" | "mix.long" => ([], true),
+            _ => fail agent_error("unknown_method", "there is no such method"),
+        }
+        for field in fields {
+            if !known.contains(field) { fail agent_error("unknown_field", "there is no field ${field}") }
+        }
+        write
+    }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError } {
+        CtLog.sent("${path} ${args.encode()}")
+        match path {
+            "show.get" => ct_json(r#"{"program":2,"preview":null,"revision":7,"length":"wide","name":"Late \"Show\""}"#),
+            "inputs.list" => ct_json(CT_INPUTS),
+            "data.big" => {
+                let n = match args.get_view("bytes") {
+                    .Some(v) => v.as_u64() ?? 0,
+                    .None => 0,
+                }
+                let out = std.json.object()
+                out.push("text", .Str { value: std.text.repeat("x", n) })
+                out.finish()
+            }
+            "data.items" => {
+                let n = match args.get_view("count") {
+                    .Some(v) => v.as_u64() ?? 0,
+                    .None => 0,
+                }
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..n { items.push(std.json.Value.from_u64(i)) }
+                let out = std.json.object()
+                out.push("items", .List { items: move items })
+                out.finish()
+            }
+            "mix.cut" => ct_json("{\"revision\":8}"),
+            "mix.long" => ct_json("{\"revision\":9,\"text\":\"${std.text.repeat("y", 9000)}\"}"),
+            "mix.lose" => fail AgentError { code: "lost", message: "no answer", unknown: true },
+            "mix.clash" => fail AgentError { code: "stale", message: "the show changed", retryable: true },
+            _ => fail AgentError { code: "partly", message: "half done", path: "mix.partly.second", completed: [ct_json("{\"half\":1}")] },
+        }
+    }
+}
+
+/// The JSON a program returns, or its error code and message.
+priv fn ct_run(code: str) -> str {
+    provide { CtLog.Memory, CtMethods } {
+        try {
+            let answer = agent_code(code)?
+            match answer.get_view("result") {
+                .Some(result) => result.encode(),
+                .None => "no result",
+            }
+        } catch { e => "${e.code}: ${e.message}" }
+    }
+}
+
+priv struct CtReport {
+    answer: str
+    failed: bool
+    unknown: bool
+    retryable: bool
+    path: str
+    completed: str
+    checks: Vec<str>
+    sent: Vec<str>
+}
+
+priv fn ct_report(code: str) -> CtReport {
+    provide { CtLog.Memory, CtMethods } {
+        let report = CtReport {
+            answer: "", failed: false, unknown: false, retryable: false, path: "", completed: "", checks: [], sent: [],
+        }
+        try { report.answer = agent_code(code)?.encode() } catch {
+            e => {
+                report.failed = true
+                report.answer = "${e.code}: ${e.message}"
+                report.unknown = e.unknown
+                report.retryable = e.retryable
+                report.path = e.path.clone()
+                report.completed = std.json.encode(e.completed)
+            }
+        }
+        let (checks, sent) = CtLog.seen()
+        report.checks = move checks
+        report.sent = move sent
+        report
+    }
+}
+
+priv fn ct_is(code: str, want: str) needs { std.r#test.Asserts } { std.r#test.assert_eq(code, ct_run(code), want) }
+
+/// The program is refused, and nothing was even looked up.
+priv fn ct_refused(code: str, part: str) needs { std.r#test.Asserts } {
+    let report = ct_report(code)
+    let named = report.answer.starts_with("invalid_code: ") && report.answer.contains(part)
+    std.r#test.assert_eq(code, if named { part } else { report.answer }, part)
+    assert report.failed && report.checks.is_empty() && report.sent.is_empty()
+}
+
+priv fn ct_fails(code: str, part: str) needs { std.r#test.Asserts } {
+    let report = ct_report(code)
+    std.r#test.assert_eq(code, if report.failed && report.answer.contains(part) { part } else { report.answer }, part)
+}
+
+test "agent code: the example reads, decides and returns only what was asked for" {
+    let report = ct_report("const s = await fm.show.get({}); const inputs = await fm.inputs.list({limit:5}); return {program:s.program,first:inputs.items[0].name};")
+    assert report.answer == "{\"result\":{\"program\":2,\"first\":\"Wide\"},\"completed\":[],\"calls\":2}"
+    assert report.checks == ["show.get()", "inputs.list(limit)"]
+    assert report.sent == ["show.get {}", "inputs.list {\"limit\":5}"]
+}
+
+test "agent code: a change is sent once with exact values and its receipt comes back" {
+    let report = ct_report("const s = await fm.show.get()\nconst { items } = await fm.inputs.list({})\nawait fm.mix.cut({ input: items[1].id, revision: s.revision + 1 })\nreturn s.name")
+    assert report.answer == "{\"result\":\"Late \\\"Show\\\"\",\"completed\":[{\"revision\":8}],\"calls\":3}"
+    assert report.sent[2] == "mix.cut {\"input\":9007199254740993,\"revision\":8}"
+}
+
+test "agent code: literals and text" {
+    ct_is("return [1, 1.50, 1e3, 0, -2, 1_000, 9007199254740993, -9007199254740993]", "[1,1.5,1000,0,-2,1000,9007199254740993,-9007199254740993]")
+    ct_is("return ['a\\'b', \"\\u00e9\\u{1F600}\\uD83D\\uDE00\\x41\\n\", null, undefined, true, false]", "[\"a'b\",\"é😀😀A\\n\",null,null,true,false]")
+    ct_is(r"return `a${1 + 1}b${`<${'c'}>`}${ {k: 'v'}.k }\${`", "\"a2b<c>v$${\"")
+    ct_is("return ``", "\"\"")
+    ct_is("return `one\r\ntwo`", "\"one\\ntwo\"")
+    ct_is("return {a: 1, 'b c': 2, if: 3, d: undefined,}", "{\"a\":1,\"b c\":2,\"if\":3}")
+    ct_is("return", "null")
+    ct_is("", "null")
+    ct_is("// nothing\n/* at\nall */", "null")
+}
+
+test "agent code: operators follow JavaScript" {
+    ct_is("return [1 + 2 * 3, (1 + 2) * 3, 7 % 4, -7 % 4, 1 / 4, 10 - 2 - 3, 0.1 + 0.2, 5.5 % 2]", "[7,9,3,-3,0.25,5,0.30000000000000004,1.5]")
+    ct_is("return ['a' + 1, 1 + '1', 'x' + null + undefined + true, '' + 1.50]", "[\"a1\",\"11\",\"xnullundefinedtrue\",\"1.5\"]")
+    ct_is("return [1 === 1.0, 1 === '1', 'a' !== 'b', null === undefined, null == undefined, 0 == null, 'a' != null]", "[true,false,true,false,true,false,true]")
+    ct_is("return [1 < 2, 2 <= 2, 'a' < 'b', 3 > 10, 'b' >= 'c', 9007199254740993 > 9007199254740992]", "[true,true,true,false,false,true]")
+    ct_is("return [0 || 'x', '' ?? 'x', null ?? 'x', 1 && 2, 0 && 2, !'' , !!'a', false || null || 3]", "[\"x\",\"\",\"x\",2,0,true,true,3]")
+    ct_is("return [1 ? 2 : 3, 0 ? 1 : 0 ? 2 : 3, true || false && false, (null ?? 0) || 5]", "[2,3,true,5]")
+    ct_is("const a = {}; const b = a; return [a === b, a === {}, [] === [], a ? 1 : 2, [] ? 1 : 2]", "[true,false,false,1,1]")
+}
+
+test "agent code: members, chains and names" {
+    let lead = "const s = await fm.show.get({}); const {items: rows, total} = await fm.inputs.list({}); "
+    ct_is("${lead}return [s.length, s['program'], rows.length, rows[9], rows[-1], rows.at(-1).id, rows[1].name.length, total]", "[\"wide\",2,3,null,null,3,9,3]")
+    ct_is("${lead}return [s.preview?.id, s.preview?.a.b[0].c.map(x => x.y), s?.program, (s.preview?.id) ?? 4, s.none?.[0]]", "[null,null,2,4,null]")
+    ct_is("${lead}return rows[0].gain", "-3.50")
+    ct_is("let x; if (x === undefined) { x = 1; { const y = x + 1; x = y } } else x = 9; return x", "2")
+    ct_is("let a = 1; if (a > 1) return 'big'; else if (a === 1) return 'one'\nreturn 'small'", "\"one\"")
+    ct_is("const n: number = 1; let list: string[] = ['a']; return list[n - 1]", "\"a\"")
+    ct_is("const item = [1, 2].find(item => item === 2); return item", "2")
+    ct_is("const a = 1\nconst b = a\n  + 2\nreturn b", "3")
+}
+
+test "agent code: list and text methods" {
+    let lead = "const {items} = await fm.inputs.list({}); "
+    ct_is("${lead}return items.filter(i => i.live && i.gain > 0).map((i, n) => ({n, name: i.name}))", "[{\"n\":0,\"name\":\"Slides\"}]")
+    ct_is("${lead}return [items.find(i => i.id === 3).name, items.find(i => i.id === 4), items.findIndex(i => !i.live), items.findIndex(i => i.id === 0)]", "[\"Slides\",null,1,-1]")
+    ct_is("${lead}return [items.some(i => i.tag === 'b'), items.every(i => i.live), [].every(x => x), [].some(x => x)]", "[true,false,true,false]")
+    ct_is("return [[1,2,3].includes(2), ['a'].includes('b'), [1,2,3,4].slice(1, -1), [1,2].slice(-1), [1,2].slice(), [1,2].slice(5), [1,2].slice(1, 0)]", "[true,false,[2,3],[2],[1,2],[],[]]")
+    ct_is("return [[1,null,'b',undefined].join(), [1,2].join(' + '), [].join('x')]", "[\"1,,b,\",\"1 + 2\",\"\"]")
+    ct_is("return ['Camera 1'.includes('era'), 'ab'.startsWith('a'), 'ab'.endsWith('a'), ' Ab '.trim().toLowerCase(), 'é'.toUpperCase()]", "[true,true,false,\"ab\",\"É\"]")
+    ct_is("return [1,2].map(a => [10,20].map(b => a * b))", "[[10,20],[20,40]]")
+}
+
+test "agent code: what is not in the language is refused before anything is called" {
+    let call = "await fm.mix.cut({}); "
+    ct_refused("${call}for (const x of [1]) x", "loops are not available")
+    ct_refused("${call}while (true) {}", "loops are not available")
+    ct_refused("${call}[1].map(x => { return x })", "one expression")
+    ct_refused("${call}[1].map(async x => x)", "cannot be async")
+    ct_refused("${call}[1].map(x => await fm.mix.cut({}))", "write out each call")
+    ct_refused("${call}const f = x => x", "x is not defined")
+    ct_refused("${call}fetch('x')", "fetch is not available")
+    ct_refused("${call}eval('1')", "eval is not available")
+    ct_refused("${call}process.exit()", "process is not available")
+    ct_refused("${call}const a = 1; a()", "can be called")
+    ct_refused("${call}'x'.constructor('y')", "the method constructor is not available")
+    ct_refused("${call}[1].map(String)", "expected a callback")
+    ct_refused("${call}return {...{a: 1}}", "spread")
+    ct_refused("${call}return fm.show.get({})", "write await")
+    ct_refused("${call}return await fm['show'].get({})", "expected .")
+    ct_refused("${call}return await fm.show.get({}).program", "put brackets around the await")
+    ct_refused("${call}const a = {}; return await fm.show.get(a)", "written in place")
+    ct_refused("${call}return await fm.show.get({[1]: 2})", "expected a member name")
+    ct_refused("${call}try { } catch { }", "errors cannot be caught")
+    ct_refused("${call}function f() {}", "functions and classes")
+    ct_refused("${call}return 1 == 1", "use ===")
+    ct_refused("${call}return 1 ?? 2 || 3", "put brackets around ??")
+    ct_refused("${call}return 1 || 2 ?? 3", "put brackets around ??")
+}
+
+test "agent code: broken programs say where" {
+    ct_refused("const a = 1;\n  const a = 2", "line 2, column 9: a is already a name")
+    ct_refused("return 'é' 1", "line 1, column 12: expected ; or a new line")
+    ct_refused("return {a: 1, a: 2}", "written twice")
+    ct_refused("return {'__proto__': 1}", "not available")
+    ct_refused("return b", "b is not defined")
+    ct_refused("const a = a", "used before it has a value")
+    ct_refused("let a = 1; { return a; const a = 2 }", "already a name")
+    ct_refused("{ const a = 1 } return a", "a is not defined")
+    ct_refused("const a = 1; a = 2", "const and cannot change")
+    ct_refused("const a = {}; a.b = 2", "only a name declared with let")
+    ct_refused("const a", "expected = and a value")
+    ct_refused("if (true) const a = 1", "put braces around")
+    ct_refused("return\n1", "same line as return")
+    ct_refused("const fm = 1", "cannot be used as a name")
+    ct_refused("if (true) { return 1", "expected } before the end")
+    ct_refused("return (1", "expected )")
+    ct_refused("return 'a\nb'", "not closed on its line")
+    ct_refused(r"return `a${1", "not closed")
+    ct_refused(r"return `a${}b`", "expected a value inside")
+    ct_refused("return `a", "not closed")
+    ct_refused("/* a", "comment is not closed")
+    ct_refused("return '\\uD800'", "not a character")
+    ct_refused("return '\\q'", "escape is not available")
+    ct_refused("return '\\u12'", "escape is cut short")
+    ct_refused("return '\\u12zz'", "hexadecimal digit")
+    ct_refused("return 012", "cannot start with 0")
+    ct_refused("return 0x10", "plain decimal")
+    ct_refused("return 1n", "plain decimal")
+    ct_refused("return 1e999", "too large")
+    ct_refused("return é", "only allowed inside a string")
+    ct_refused("return [1,,2]", "expected a value before ,")
+    ct_refused("return 1 +", "expected a value before the end")
+    ct_refused("return [1].map((a, a) => a)", "already a name")
+}
+
+test "agent code: every method and field is checked before the first call" {
+    let path = ct_report("await fm.mix.cut({input: 1}); if (false) { await fm.mix.fly({}) }")
+    assert path.failed && path.answer == "unknown_method: there is no such method" && path.path == "mix.fly"
+    assert path.sent.is_empty() && path.completed == "[]"
+    let field = ct_report("await fm.mix.cut({input: 1}); return 1; await fm.show.get({limit: 1})")
+    assert field.failed && field.answer.starts_with("unknown_field: ") && field.path == "show.get" && field.sent.is_empty()
+}
+
+test "agent code: only the calls that are reached are made" {
+    let report = ct_report("const s = await fm.show.get({}); if (s.program !== 2) { await fm.mix.cut({input: 1}) } const x = s.program === 2 || (await fm.mix.lose({})); return x")
+    assert report.answer == "{\"result\":true,\"completed\":[],\"calls\":1}"
+    assert report.sent.len() == 1 && report.checks.len() == 3
+}
+
+test "agent code: a failure keeps earlier receipts and an unknown outcome" {
+    let lost = ct_report("await fm.mix.cut({input: 1}); await fm.show.get({}); await fm.mix.lose({}); await fm.mix.cut({input: 2})")
+    assert lost.failed && lost.unknown && lost.path == "mix.lose" && lost.completed == "[{\"revision\":8}]"
+    assert lost.sent.len() == 3
+    let partly = ct_report("await fm.mix.cut({input: 1}); await fm.mix.partly({})")
+    assert partly.path == "mix.partly.second" && partly.completed == "[{\"revision\":8},{\"half\":1}]" && !partly.unknown
+    // The whole program is safe to send again only while nothing was accepted.
+    let clash = ct_report("await fm.mix.clash({})")
+    assert clash.retryable && clash.completed == "[]" && clash.sent.len() == 1
+    assert !ct_report("await fm.mix.cut({input: 1}); await fm.mix.clash({})").retryable
+}
+
+test "agent code: a program that stops itself still reports its changes" {
+    let thrown = ct_report("await fm.mix.cut({input: 1}); throw new Error(`no $${'signal'}`); await fm.mix.cut({input: 2})")
+    assert thrown.answer == "code_stopped: no signal" && thrown.completed == "[{\"revision\":8}]" && thrown.sent.len() == 1
+    let wrong = ct_report("await fm.mix.cut({input: 1});\nconst s = null;\nreturn s.name")
+    assert wrong.answer.starts_with("code_failed: line 3: cannot read name of null") && wrong.completed == "[{\"revision\":8}]"
+    let large = ct_report("await fm.mix.cut({input: 1}); const d = await fm.data.big({bytes: 300000}); return d")
+    assert large.answer.starts_with("code_limit: the result is too large") && large.completed == "[{\"revision\":8}]"
+    let long = ct_report("await fm.mix.long({}); throw 'x'")
+    assert long.completed == "[{\"path\":\"mix.long\",\"accepted\":true,\"receipt_omitted\":true}]"
+    // A change that was accepted counts even when its answer cannot be used.
+    assert ct_report("return (await fm.mix.long({})).text.length").answer.starts_with("{\"result\":9000,")
+}
+
+test "agent code: a missing value never reaches a call" {
+    let top = ct_report("const s = await fm.show.get({}); await fm.mix.cut({input: s.progam})")
+    assert top.failed && top.answer.contains("input is undefined; mix.cut was not called") && top.sent.len() == 1
+    let inner = ct_report("const s = await fm.show.get({}); await fm.mix.cut({note: {id: s.progam}})")
+    assert inner.failed && inner.answer.contains("id is undefined") && inner.sent.len() == 1
+    let item = ct_report("const a = [undefined]; await fm.mix.cut({note: a})")
+    assert item.failed && item.answer.contains("undefined") && item.sent.is_empty()
+    let after = ct_report("await fm.mix.cut({note: [1]}); return {a: undefined}")
+    assert after.answer.starts_with("{\"result\":{},")
+}
+
+test "agent code: values that do not fit an operation stop the program" {
+    ct_fails("return 1 - 'a'", "expected a number, not text")
+    ct_fails("return 1 / 0", "divide by zero")
+    ct_fails("return 9007199254740993 + 1", "too large to calculate with exactly")
+    ct_fails("return 1 < 'a'", "cannot order")
+    ct_fails(r"return `${[1]}`", "a list cannot be put into text")
+    ct_fails("return [1].name", "a list has no member name")
+    ct_fails("return {}.a.b", "cannot read b of undefined")
+    ct_fails("return 'a'.map(x => x)", "needs a list, not text")
+    ct_fails("return [1][0.5]", "whole number")
+    ct_fails("return -'a'", "- needs a number")
+    ct_fails("const {a} = null; return a", "cannot take members from null")
+}
+
+test "agent code: size, depth and calls are bounded" {
+    ct_refused("return '${std.text.repeat("a", 16_384)}'", "at most 16384 bytes")
+    ct_refused("return ${std.text.repeat("(", 5000)}", "nested too deeply")
+    ct_refused("return ${std.text.repeat("[", 5000)}", "nested too deeply")
+    ct_refused("return ${std.text.repeat("!", 5000)}1", "nested too deeply")
+    ct_refused("${std.text.repeat("{", 5000)}", "nested too deeply")
+    ct_refused("${std.text.repeat("if (1) ", 2000)}", "nested too deeply")
+    ct_refused("return ${std.text.repeat("1?1:", 3000)}1", "nested too deeply")
+    ct_refused("return ${std.text.repeat("1+", 5000)}1", "too long")
+    ct_refused("return a${std.text.repeat(".a", 5000)}", "a is not defined")
+    ct_refused("const a = {}; return a${std.text.repeat(".a", 5000)}", "too long")
+    ct_refused(std.text.repeat("await fm.mix.cut({});", 17), "at most 16 calls")
+    ct_refused("return ${std.text.repeat("a", 65)}", "at most 64 characters")
+    let all_calls = ct_report(std.text.repeat("await fm.mix.cut({});", 16))
+    assert !all_calls.failed && all_calls.sent.len() == 16
+    // The deepest programs that are accepted also run.
+    ct_is("return ${std.text.repeat("1+", 62)}1", "63")
+    ct_is("return ${std.text.repeat("(", 46)}1${std.text.repeat(")", 46)}", "1")
+}
+
+test "agent code: work and memory are bounded while running" {
+    let rows = "const {items} = await fm.data.items({count: 1000}); "
+    ct_is("${rows}return items.filter(i => i % 100 === 0).length", "10")
+    ct_fails("${rows}return items.map(a => items.map(b => a))", "too much work")
+    ct_fails("const {items} = await fm.data.items({count: 100001}); return 1", "too much data")
+    ct_fails("const d = await fm.data.big({bytes: 2100000}); return 1", "too much data")
+    let twice = "let a = 'aaaaaaaaaaaaaaaa'; ${std.text.repeat("a = a + a; ", 40)}return a.length"
+    ct_fails(twice, "too much")
+    // Shared values are small in memory but not once written out.
+    ct_fails("let a = [1]; ${std.text.repeat("a = [a, a]; ", 40)}return a", "the result is too large")
+    ct_fails("let a = [1]; ${std.text.repeat("a = [a, a]; ", 40)}await fm.mix.cut({note: a})", "the call to mix.cut is too large")
+    ct_fails("let a = [1]; ${std.text.repeat("a = [a]; ", 60)}return a", "nested too deeply")
+    ct_fails("${rows}const d = await fm.data.big({bytes: 100000}); return items.map(i => d.text).join('')", "too much text")
+    ct_fails("const d = await fm.data.big({bytes: 70000}); await fm.mix.cut({note: d.text})", "the call to mix.cut is too large")
+}
+
+test "agent code: the help names the whole call shape and its example runs" {
+    let help = agent_code_help()
+    assert help.contains("await fm.domain.method") && help.contains("completed") && help.len() < 4096
+    let start = help.find("const show")?
+    let end = help.find("statement   ")?
+    let example = help[start..end].clone()
+    ct_is(example, "{\"program\":2,\"live\":[\"Wide\",\"Slides\"]}")
+}

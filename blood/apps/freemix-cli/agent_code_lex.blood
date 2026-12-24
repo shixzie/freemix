@@ -1,0 +1,316 @@
+namespace freemix_cli_main
+
+// Words and signs of an agent's program. Every byte is read once, and a
+// token holds only its own text.
+
+priv const CODE_MAX_BYTES: u64 = 16_384
+priv const CODE_MAX_NAME: u64 = 64
+/// JavaScript keeps whole numbers exactly up to here.
+priv const CODE_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv enum CodeTok {
+    Word(str)
+    Number(str)
+    Text(str)
+    /// Text of a template from its start when `first`, up to `${` or, when
+    /// `last`, up to its end.
+    Piece { text: str, first: bool, last: bool }
+    Sign(str)
+    End
+}
+
+priv struct CodeToken {
+    tok: CodeTok
+    at: u64
+    /// A line ended before this token.
+    fresh: bool
+}
+
+priv struct CodeReader {
+    at: u64 = 0
+    fresh: bool = false
+    /// Open braces inside each `${`, innermost last.
+    holes: Vec<u64> = []
+    tokens: Vec<CodeToken> = []
+}
+
+/// Where a program is wrong, counted from 1.
+priv fn code_syntax(code: str, at: u64, message: str) -> AgentError {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min<u64>(at, code.len()) {
+        let b = code.byte(i)
+        if b == '\n' {
+            line += 1
+            column = 1
+        } else if b < 128 || b >= 192 {
+            column += 1
+        }
+    }
+    agent_error("invalid_code", "line ${line}, column ${column}: ${message}")
+}
+
+priv fn code_peek(code: str, at: u64) -> u8 {
+    if at < code.len() { code.byte(at) } else { 0 }
+}
+
+priv fn code_name_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b == '$' }
+priv fn code_name_byte(b: u8) -> bool { code_name_start(b) || std.text.is_ascii_digit(b) }
+
+priv fn code_push(mut r: CodeReader, move tok: CodeTok, at: u64) {
+    r.tokens.push(CodeToken { tok: move tok, at, fresh: r.fresh })
+    r.fresh = false
+}
+
+priv fn code_hex(code: str, at: u64, digits: u64) -> u32 fails { AgentError } {
+    if at + digits > code.len() { fail code_syntax(code, at, "this escape is cut short") }
+    let value: u32 = 0
+    for i in at..at + digits {
+        let b = code.byte(i)
+        if !std.text.is_ascii_hexdigit(b) { fail code_syntax(code, i, "expected a hexadecimal digit") }
+        value = value * 16 + std.num.digit_value(b).to_u32()
+    }
+    value
+}
+
+/// Reads `\uXXXX` or `\u{X}` with `at` on what follows the `u`.
+priv fn code_unicode(code: str, mut at: u64) -> u32 fails { AgentError } {
+    let start = at
+    if code_peek(code, at) != '{' {
+        let unit = code_hex(code, at, 4)?
+        at += 4
+        return unit
+    }
+    at += 1
+    let digits: u64 = 0
+    while std.text.is_ascii_hexdigit(code_peek(code, at + digits)) && digits < 7 { digits += 1 }
+    if digits == 0 || digits > 6 || code_peek(code, at + digits) != '}' {
+        fail code_syntax(code, start, "write a code point as \\u{1F600}")
+    }
+    let point = code_hex(code, at, digits)?
+    at += digits + 1
+    point
+}
+
+/// Reads one escape with `at` on the backslash.
+priv fn code_escape(code: str, mut at: u64, mut out: str) fails { AgentError } {
+    let start = at
+    let b = code_peek(code, at + 1)
+    at += 2
+    if b == 'u' {
+        let point = code_unicode(code, mut at)?
+        if point >= 0xD800 && point <= 0xDBFF && code_peek(code, at) == '\\' && code_peek(code, at + 1) == 'u' {
+            at += 2
+            let low = code_unicode(code, mut at)?
+            if low < 0xDC00 || low > 0xDFFF { fail code_syntax(code, start, "half of a surrogate pair is missing") }
+            point = 0x10000 + (point - 0xD800) * 1024 + (low - 0xDC00)
+        }
+        if point > 0x10FFFF || (point >= 0xD800 && point <= 0xDFFF) { fail code_syntax(code, start, "this is not a character") }
+        out.push_scalar(point)
+        return
+    }
+    if b == 'x' {
+        out.push_scalar(code_hex(code, at, 2)?)
+        at += 2
+        return
+    }
+    let point: u32 = if b == 'n' { 10 }
+        else if b == 't' { 9 }
+        else if b == 'r' { 13 }
+        else if b == 'b' { 8 }
+        else if b == 'f' { 12 }
+        else if b == '\\' || b == '\'' || b == '"' || b == '`' || b == '$' || b == '/' { b.to_u32() }
+        else { fail code_syntax(code, start, "this escape is not available") }
+    out.push_scalar(point)
+}
+
+priv fn code_quoted(code: str, mut r: CodeReader) fails { AgentError } {
+    let start = r.at
+    let quote = code.byte(start)
+    let at = start + 1
+    let text: str = ""
+    let run = at
+    loop {
+        let b = code_peek(code, at)
+        if at >= code.len() || b == '\n' || b == '\r' { fail code_syntax(code, start, "this string is not closed on its line") }
+        if b == quote || b == '\\' {
+            text.push(code[run..at])
+            if b == quote { break }
+            code_escape(code, mut at, mut text)?
+            run = at
+        } else {
+            at += 1
+        }
+    }
+    r.at = at + 1
+    code_push(mut r, .Text(move text), start)
+}
+
+/// Reads template text with `r.at` just inside it.
+priv fn code_piece(code: str, mut r: CodeReader, first: bool) fails { AgentError } {
+    let start = r.at
+    let at = start
+    let text: str = ""
+    let run = at
+    let last = true
+    loop {
+        if at >= code.len() { fail code_syntax(code, start, "this template is not closed") }
+        let b = code.byte(at)
+        let hole = b == '$' && code_peek(code, at + 1) == '{'
+        if b != '`' && b != '\\' && b != '\r' && !hole {
+            at += 1
+            continue
+        }
+        text.push(code[run..at])
+        if b == '`' {
+            at += 1
+            break
+        }
+        if hole {
+            at += 2
+            last = false
+            break
+        }
+        if b == '\\' {
+            code_escape(code, mut at, mut text)?
+        } else {
+            // A template reads every line ending as a line feed.
+            at += if code_peek(code, at + 1) == '\n' { 2 } else { 1 }
+            text.push("\n")
+        }
+        run = at
+    }
+    r.at = at
+    if !last { r.holes.push(0) }
+    code_push(mut r, .Piece { text: move text, first, last }, start)
+}
+
+priv fn code_digits(code: str, mut at: u64) -> u64 {
+    let start = at
+    loop {
+        // One _ may stand between two digits.
+        let parted = at > start && code_peek(code, at) == '_' && std.text.is_ascii_digit(code_peek(code, at + 1))
+        if !parted && !std.text.is_ascii_digit(code_peek(code, at)) { break }
+        at += 1
+    }
+    at - start
+}
+
+priv fn code_number(code: str, mut r: CodeReader) fails { AgentError } {
+    let start = r.at
+    let at = start
+    let whole = code_digits(code, mut at)
+    if whole > 1 && code.byte(start) == '0' { fail code_syntax(code, start, "a number cannot start with 0") }
+    if code_peek(code, at) == '.' {
+        at += 1
+        if code_digits(code, mut at) == 0 { fail code_syntax(code, start, "write a digit after the decimal point") }
+    }
+    if code_peek(code, at) == 'e' || code_peek(code, at) == 'E' {
+        at += 1
+        if code_peek(code, at) == '+' || code_peek(code, at) == '-' { at += 1 }
+        if code_digits(code, mut at) == 0 { fail code_syntax(code, start, "this exponent has no digits") }
+    }
+    if code_name_byte(code_peek(code, at)) { fail code_syntax(code, start, "write numbers in plain decimal") }
+    let text: str = ""
+    for i in start..at {
+        if code.byte(i) != '_' { text.push_byte(code.byte(i)) }
+    }
+    if text.len() > 40 || !std.f64.is_finite(std.num.parse_f64(text) ?? std.f64.INFINITY) {
+        fail code_syntax(code, start, "this number is too large")
+    }
+    r.at = at
+    code_push(mut r, .Number(move text), start)
+}
+
+/// Longest first.
+priv const CODE_SIGNS: [str; 35] = [
+    "===", "!==", "...", "**=", "&&=", "||=", "??=",
+    "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "**",
+    "{", "}", "(", ")", "[", "]", ".", ",", ";", ":", "?", "=",
+]
+priv const CODE_OPERATORS: str = "<>+-*/%!&|^~@#"
+
+priv fn code_sign(code: str, mut r: CodeReader) fails { AgentError } {
+    let at = r.at
+    let b = code.byte(at)
+    for sign in CODE_SIGNS {
+        if !std.text.matches_at(code, at, sign) { continue }
+        // `a?.5:b` is a choice between numbers.
+        if sign == "?." && std.text.is_ascii_digit(code_peek(code, at + 2)) { continue }
+        if !r.holes.is_empty() {
+            let inner = r.holes.len() - 1
+            if sign == "{" { r.holes[inner] += 1 }
+            if sign == "}" {
+                if r.holes[inner] == 0 {
+                    r.holes.truncate(inner)
+                    r.at = at + 1
+                    return code_piece(code, mut r, false)?
+                }
+                r.holes[inner] -= 1
+            }
+        }
+        r.at = at + sign.len()
+        return code_push(mut r, .Sign(sign.clone()), at)
+    }
+    for i in 0..CODE_OPERATORS.len() {
+        if CODE_OPERATORS.byte(i) == b {
+            r.at = at + 1
+            return code_push(mut r, .Sign(CODE_OPERATORS[i..i + 1].clone()), at)
+        }
+    }
+    fail code_syntax(code, at, "this character is only allowed inside a string")
+}
+
+/// Skips blanks and comments. True when something is left to read.
+priv fn code_skip(code: str, mut r: CodeReader) -> bool fails { AgentError } {
+    while r.at < code.len() {
+        let b = code.byte(r.at)
+        let next = code_peek(code, r.at + 1)
+        if b == '\n' || b == '\r' {
+            r.fresh = true
+            r.at += 1
+        } else if b == ' ' || b == '\t' {
+            r.at += 1
+        } else if b == '/' && next == '/' {
+            while r.at < code.len() && code.byte(r.at) != '\n' && code.byte(r.at) != '\r' { r.at += 1 }
+        } else if b == '/' && next == '*' {
+            let start = r.at
+            r.at += 2
+            while !(code_peek(code, r.at) == '*' && code_peek(code, r.at + 1) == '/') {
+                if r.at >= code.len() { fail code_syntax(code, start, "this comment is not closed") }
+                if code.byte(r.at) == '\n' { r.fresh = true }
+                r.at += 1
+            }
+            r.at += 2
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn code_tokens(code: str) -> Vec<CodeToken> fails { AgentError } {
+    if code.len() > CODE_MAX_BYTES { fail agent_error("invalid_code", "a program has at most ${CODE_MAX_BYTES} bytes") }
+    let r = CodeReader {}
+    while code_skip(code, mut r)? {
+        let start = r.at
+        let b = code.byte(start)
+        if code_name_start(b) {
+            while code_name_byte(code_peek(code, r.at)) { r.at += 1 }
+            if r.at - start > CODE_MAX_NAME { fail code_syntax(code, start, "a name has at most ${CODE_MAX_NAME} characters") }
+            code_push(mut r, .Word(code[start..r.at].clone()), start)
+        } else if std.text.is_ascii_digit(b) {
+            code_number(code, mut r)?
+        } else if b == '"' || b == '\'' {
+            code_quoted(code, mut r)?
+        } else if b == '`' {
+            r.at += 1
+            code_piece(code, mut r, true)?
+        } else {
+            code_sign(code, mut r)?
+        }
+    }
+    if !r.holes.is_empty() { fail code_syntax(code, code.len(), "this template is not closed") }
+    code_push(mut r, .End, code.len())
+    r.tokens
+}

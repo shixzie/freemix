@@ -1,0 +1,226 @@
+namespace freemix_cli_main
+
+// The protocol client owns the socket and all secrets. Errors crossing this
+// boundary contain fixed text, public codes and numeric revisions only.
+priv fn agent_unknown() -> AgentError {
+    AgentError {
+        code: "outcome_unknown", unknown: true,
+        message: "No conclusive receipt. Inspect current state. Never issue a new key to repeat this change.",
+    }
+}
+
+priv fn agent_link_error(fault: CliFailure) -> AgentError {
+    if fault.code == 3 { return agent_unknown() }
+    if fault.role_denied { return agent_error("permission_denied", "The token does not grant this method's role.") }
+    AgentError { code: "connection_failed", retryable: true,
+        message: "The control session failed before a change was sent. Check daemon readiness, endpoint and access." }
+}
+
+priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, revision: Option<u64>, retryable: bool)
+    -> AgentError {
+    let kind = if reason is .Some(known) { known.token() }
+        else if freemix.protocol.RefusalCode.from_token(code) is .Some(recognized) { recognized.token() }
+        else { "refused" }
+    let message = match kind {
+        "revision_conflict" => "The show changed. Refresh the relevant reads before planning another change.",
+        "conflict" => "The change conflicts with current state or a previous use of this retry key.",
+        "permission_denied" => "This operation is not allowed for this session.",
+        "not_found" => "The requested object is absent. Refresh the relevant list.",
+        "invalid_command" => "Check the arguments and guards against the method schema.",
+        "deadline_exceeded" => "The deadline passed before the daemon could accept the command.",
+        "resource_exhausted" => "The daemon cannot accept more work right now.",
+        "unavailable" => "The requested service is unavailable.",
+        _ => "The daemon refused this request.",
+    }
+    let safe_retry = retryable && !(kind is "conflict" | "revision_conflict" | "permission_denied" | "invalid_command")
+    AgentError { code: kind, message, currentRevision: agent_wide(revision), retryable: safe_retry }
+}
+
+priv fn agent_foreign() -> AgentError {
+    agent_error("identity_mismatch", "The daemon identity changed. Read show.get again and check the project.")
+}
+
+priv fn agent_check_server(access: AgentAccess, server: freemix.protocol.ServerIdentity, token: str) fails { AgentError } {
+    for label in [server.engine_id.clone(), server.project_id.clone(), server.log_id.clone()] {
+        if label.len() > 128 || !agent_identifier(label) || label.contains(token) { fail agent_foreign() }
+    }
+    if !access.project.is_empty() && access.project != server.project_id {
+        fail agent_error("project_mismatch", "The connected project does not match the launch grant.")
+    }
+}
+
+priv fn agent_contains_secret(data: std.json.Value, token: str) -> bool {
+    match data {
+        .Str { value } => value.contains(token),
+        .List { items } => {
+            for i in 0..items.len() { if agent_contains_secret(items.get(i), token) { return true } }
+            false
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i).contains(token) || agent_contains_secret(values.get(i), token) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Method data and guard fields are siblings, so Code Mode can use
+/// `s.program` and `s.revision` from the same `fm.show.get({})` result.
+priv fn agent_annotate(path: str, server: freemix.protocol.ServerIdentity, revision: u64,
+    data: std.json.Value) -> std.json.Value fails { AgentError } {
+    let .Object { keys, values } = data else { fail agent_error("internal", "Invalid result shape.") }
+    let out = std.json.object()
+    out.push("method", agent_string(path))
+    out.push("engine", agent_string(server.engine_id))
+    out.push("project", agent_string(server.project_id))
+    out.push("log", agent_string(server.log_id))
+    out.push("epoch", agent_string("${server.state_epoch}"))
+    out.push("revision", agent_string("${revision}"))
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        if name is "method" | "engine" | "project" | "log" | "epoch" | "revision" {
+            fail agent_error("internal", "A result would replace its identity.")
+        }
+        out.push(name, values.get(i))
+    }
+    let value = out.finish()
+    if value.encode().len() > AGENT_OUTPUT_BYTES {
+        fail agent_error("result_too_large", "This response exceeds 128 KiB. Ask for fewer rows.")
+    }
+    move value
+}
+
+priv fn agent_sample(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity, until: u64)
+    -> RemoteReports needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let reports = RemoteReports { live_lan: .None, recorders: [], streams: [], seen: false }
+    let end = std.num.min<u64>(until, remote_now() + REMOTE_SAMPLE_MS)
+    loop {
+        let next = remote_next(fd, mut wire, end) catch { e => fail agent_link_error(e) }
+        let .Some(frame) = next else { break }
+        match frame {
+            .Server(.RecorderStatus(r)) => {
+                if r.server != server { fail agent_foreign() }
+                reports.recorders = r.samples.clone()
+            }
+            .Server(.StreamStatus(r)) => {
+                if r.server != server { fail agent_foreign() }
+                reports.streams = r.samples.clone()
+            }
+            _ => continue,
+        }
+        if !reports.seen {
+            reports.seen = true
+            end = std.num.min<u64>(end, remote_now() + 150)
+        }
+    }
+    move reports
+}
+
+priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
+    path: str, args: std.json.Value, id: str, request: freemix.protocol.ClientMessage, basis: u64, until: u64)
+    -> AgentReply needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let line = freemix.protocol.encode_client_line(request) catch { _ => fail agent_bad("request") }
+    remote_write(fd, wire, line, until) catch { e => fail agent_link_error(e) }
+    loop {
+        let next = remote_next(fd, mut wire, until) catch { e => fail agent_link_error(e) }
+        let .Some(frame) = next else { break }
+        let .Server(msg) = frame else { continue }
+        if msg is .Error(error) && (error.request_id == .Some(id.clone()) || error.request_id.is_none()) {
+            fail agent_refusal(error.error.code, .None, error.current_revision, error.error.retryable)
+        }
+        if agent_reply(path, args, id, server, msg)? is .Some(reply) {
+            let page = reply.clone()
+            // Replay observations carry no show revision. Retain the earlier
+            // handshake revision, never a later one the caller did not see.
+            if agent_family(path) == .Replay { page.revision = basis }
+            if page.revision < basis { fail agent_error("stale_reply", "The reply predates this session.") }
+            return move page
+        }
+    }
+    fail AgentError { code: "timeout", message: "The desk did not reply in time.", retryable: true }
+}
+
+/// Stable across reconnects. A changed payload reuses its key but cannot
+/// match the original command id; the authority also checks its fingerprint.
+priv fn agent_command(payload: freemix.protocol.CommandPayload, args: std.json.Value)
+    -> freemix.protocol.CommandMessage fails { AgentError } {
+    let key = agent_text(args, "retryKey")?
+    let digest = freemix.persistence.sha256_text(key)
+    let id = freemix.persistence.sha256_text("${digest}:${routing_id(payload)}")
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "agent-${id}", idempotency_key: "agent-key-${digest}",
+        expected_revision: .Some(agent_counter(args, "revision")?), deadline_ms: .None, payload: payload.clone(),
+    }
+}
+
+priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
+    path: str, args: std.json.Value, payload: freemix.protocol.CommandPayload, basis: u64, until: u64)
+    -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    if agent_text(args, "project")? != server.project_id || agent_text(args, "log")? != server.log_id { fail agent_foreign() }
+    let expected = agent_counter(args, "revision")?
+    // An older revision can only retrieve a receipt or receive a conflict.
+    // A future revision could match by accident before the daemon checks it.
+    if expected > basis { fail agent_refusal("revision_conflict", .None, .Some(basis), false) }
+    let command = agent_command(payload, args)?
+    let line = freemix.protocol.encode_client_line(.Command(command.clone())) catch { _ => fail agent_bad("command") }
+    if remote_now() >= until { fail agent_refusal("deadline_exceeded", .None, .Some(basis), true) }
+    wire.sent = true
+    remote_write(fd, wire, line, until) catch { _ => fail agent_unknown() }
+    loop {
+        let next = remote_next(fd, mut wire, until) catch { _ => fail agent_unknown() }
+        let .Some(frame) = next else { fail agent_unknown() }
+        match frame {
+            .CommandResult(.Accepted { id, revision, scheduled_frame }) => {
+                if id != command.id { fail agent_unknown() }
+                wire.sent = false
+                let receipt = std.json.object()
+                receipt.push("accepted", .Bool { value: true })
+                receipt.push("command", agent_string(id))
+                receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
+                if scheduled_frame is .Some(frame_no) { receipt.push("scheduledFrame", agent_string("${frame_no}")) }
+                else { receipt.push("scheduledFrame", .Null) }
+                return agent_annotate(path, server, revision, receipt.finish())?
+            }
+            .CommandResult(.Rejected { id, code, message, current_revision, retryable, reason, .. }) => {
+                if id != command.id || remote_outcome_unknown(payload, code, retryable, message) { fail agent_unknown() }
+                wire.sent = false
+                fail agent_refusal(code, reason, .Some(current_revision), retryable)
+            }
+            .Server(.Error(_)) | .Server(.HandshakeResponse(_)) | .Server(.Snapshot(_)) => fail agent_unknown(),
+            _ => (),
+        }
+    }
+}
+
+priv fn agent_session(access: AgentAccess, spec: AgentSpec, args: std.json.Value, id: str, plan: AgentPlan)
+    -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { AgentError } {
+    let addr = remote_address(access.endpoint) catch { _ => fail agent_error("endpoint", "A loopback control endpoint is required.") }
+    let token = remote_token() catch { _ => fail agent_error("credential", "Set ${REMOTE_TOKEN_ENV} in the launching process.") }
+    let until = remote_now() + access.timeout_ms
+    let limit = std.os.Timespec {
+        sec: (access.timeout_ms / 1_000).to_i64(), nsec: (access.timeout_ms % 1_000 * 1_000_000).to_i64(),
+    }
+    let fd = std.sys.Net.connect(addr, .Some(limit)) catch {
+        _ => fail AgentError { code: "unavailable", message: "Cannot reach the control listener.", retryable: true }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let wire = RemoteWire {
+        rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [token.clone()],
+    }
+    let snapshot = remote_hello(fd, mut wire, token, spec.role, until) catch { e => fail agent_link_error(e) }
+    let .Some(server) = wire.server.clone() else { fail agent_foreign() }
+    agent_check_server(access, server, token)?
+    let page = match plan {
+        .Snapshot => AgentReply { revision: snapshot.revision, data: agent_snapshot_data(spec.path, args, snapshot, wire.playlist)? },
+        .Outputs => {
+            let reports = agent_sample(fd, mut wire, server, until)?
+            AgentReply { revision: snapshot.revision, data: agent_output_data(snapshot, reports)? }
+        },
+        .Ask(request) => agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?,
+        .Change(payload) => return agent_change(fd, mut wire, server, spec.path, args, payload, snapshot.revision, until)?,
+    }
+    if agent_contains_secret(page.data, token) { fail agent_error("withheld", "The answer contained protected data.") }
+    agent_annotate(spec.path, server, page.revision, page.data)?
+}

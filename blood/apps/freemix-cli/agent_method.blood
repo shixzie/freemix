@@ -1,0 +1,104 @@
+namespace freemix_cli_main
+
+// One description drives search, validation, the tool schema and Code Mode.
+// Keep stable IDs and revisions as decimal strings, including when a client
+// uses a floating point JSON parser.
+@derive(Eq, Show)
+priv enum AgentKind {
+    Id
+    Counter
+    Int { low: i64, high: i64 }
+    Text { bytes: u64 }
+    Flag
+    Choice(Vec<str>)
+    Object
+    Array { limit: u64 }
+}
+
+@derive(Eq, Show)
+priv struct AgentParam {
+    name: str
+    kind: AgentKind
+    about: str
+    optional: bool = false
+}
+
+priv fn agent_param(name: str, kind: AgentKind, about: str, optional: bool = false) -> AgentParam {
+    AgentParam { name: name.clone(), kind: kind.clone(), about: about.clone(), optional }
+}
+
+@derive(Eq, Show)
+priv struct AgentSpec {
+    path: str
+    about: str
+    role: freemix.protocol.Role
+    grant: str
+    write: bool
+    params: Vec<AgentParam>
+}
+
+/// The dispatcher supplies the show identity, revision and retry key for writes.
+priv fn agent_spec(path: str, about: str, role: freemix.protocol.Role, grant: str, write: bool,
+    params: Vec<AgentParam> = []) -> AgentSpec {
+    AgentSpec { path: path.clone(), about: about.clone(), role, grant: grant.clone(), write, params: params.clone() }
+}
+
+priv enum AgentPlan {
+    Snapshot
+    Outputs
+    Ask(freemix.protocol.ClientMessage)
+    Change(freemix.protocol.CommandPayload)
+}
+
+/// A read response before the dispatcher attaches identity and revision.
+priv struct AgentReply {
+    revision: u64
+    data: std.json.Value
+}
+
+priv fn agent_bad(name: str) -> AgentError {
+    agent_error("invalid_argument", "Check '${name}' against the method's input schema.")
+}
+
+priv fn agent_has(args: std.json.Value, name: str) -> bool { args.get_view(name).is_some() }
+
+priv fn agent_text(args: std.json.Value, name: str) -> str fails { AgentError } {
+    if args.get_view(name) is .Some(v) && v.as_str() is .Some(text) { return text }
+    fail agent_bad(name)
+}
+
+/// Accept only the canonical decimal representation, with no signs or padding.
+priv fn agent_counter(args: std.json.Value, name: str) -> u64 fails { AgentError } {
+    let text = agent_text(args, name)?
+    if text.len() > 20 { fail agent_bad(name) }
+    let n = std.num.parse_u64(text) catch { _ => fail agent_bad(name) }
+    if "${n}" != text { fail agent_bad(name) }
+    n
+}
+
+priv fn agent_id(args: std.json.Value, name: str) -> u64 fails { AgentError } {
+    let n = agent_counter(args, name)?
+    if n == 0 { fail agent_bad(name) }
+    n
+}
+
+priv fn agent_int(args: std.json.Value, name: str) -> i64 fails { AgentError } {
+    if args.get_view(name) is .Some(v) && v.as_i64() is .Some(n) { return n }
+    fail agent_bad(name)
+}
+
+priv fn agent_bool(args: std.json.Value, name: str) -> bool fails { AgentError } {
+    if args.get_view(name) is .Some(v) && v.as_bool() is .Some(b) { return b }
+    fail agent_bad(name)
+}
+
+/// For typed projections, never an unchecked fragment of caller input.
+priv fn agent_value<T: std.Json>(record: T) -> std.json.Value fails { AgentError } {
+    std.json.Value.parse(std.json.encode(record)) catch { _ => fail agent_error("internal", "Could not prepare this response.") }
+}
+
+priv fn agent_string(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn agent_unsupported() -> AgentError {
+    agent_error("unknown_method", "Search the method catalogue for a supported path.")
+}

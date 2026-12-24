@@ -1,0 +1,176 @@
+namespace freemix_cli_main
+
+// Runs `settings` on a closed project (RC-013, RC-004). The report goes to
+// stdout and may name the show's shortcuts. Errors name no path, shortcut or
+// text from a file.
+
+// Errors from below quote what they refuse, and some hold paths.
+priv fn settings_quiet(message: str, path: str) -> str {
+    let text = if path.is_empty() { message.clone() } else { message.replace(path, "the project") }
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '"' && b != '`' { continue }
+        if from.is_none() { from = .Some(i) }
+        to = i + 1
+    }
+    if from is .Some(at) {
+        let head: str = text[0..at].clone()
+        let tail: str = text[to..].clone()
+        text = "${head}(hidden)${tail}"
+    }
+    if text.contains("/") || text.contains("\\") { "a file or folder could not be used" } else { text }
+}
+
+priv fn settings_failure(message: str, path: str) -> CliFailure { CliFailure.domain(settings_quiet(message, path)) }
+
+/// What is true after edit `done + 1` failed. It can be in the journal
+/// although its last write failed.
+priv fn settings_partial(done: u64, total: u64, revision: u64, why: str) -> str {
+    let rest = total - done - 1
+    "${why}. ${done} of ${total} shortcut edits were saved, up to revision ${revision}; edit ${done + 1} may have been; ${rest} were not tried. Run plan to see what is left"
+}
+
+/// Counts that the planner's report does not have.
+priv fn settings_pending(edits: u64, revision: u64) -> str {
+    if edits == 0 { "Nothing is pending at revision ${revision}.\n" }
+    else { "${edits} shortcut edits pending at revision ${revision}. All passed a rehearsal; nothing is saved yet.\n" }
+}
+
+priv fn settings_console_note(count: u64) -> str {
+    if count == 0 { "" } else { "${count} console settings in this file are ignored here. Import the file in Studio to use them.\n" }
+}
+
+// A project folder holds only what FreeMix writes there.
+priv fn settings_in_bundle(folder: str) -> bool {
+    for part in folder.split("/") {
+        if part.len() < 8 { continue }
+        let end = part[part.len() - 8..].clone()
+        let same = true
+        for i in 0..8 {
+            let b = end.byte(i)
+            let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if low != ".freemix".byte(i) { same = false }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// The folder and everything above it.
+priv fn settings_folders(folder: str) -> Vec<str> {
+    let out: Vec<str> = ["/"]
+    let at = ""
+    for part in folder.split("/") {
+        if part.is_empty() { continue }
+        at.push("/")
+        at.push(part)
+        out.push(at.clone())
+    }
+    out
+}
+
+/// The real place of an export. Links are followed first, so none can lead
+/// into a project.
+priv fn settings_destination(file: str, replace: bool) -> str needs { std.sys.Fs } fails { CliFailure } {
+    if !freemix.studio.settings_path_is_valid(file) { fail CliFailure.domain("the exported file's name must end in .fmsettings") }
+    let parent = freemix.persistence.path_parent(file)
+    let folder = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent }) catch {
+        _ => fail CliFailure.domain("the folder for the exported file cannot be used")
+    }
+    if settings_in_bundle(folder) { fail CliFailure.domain("a settings file cannot go inside a project") }
+    for above in settings_folders(folder) {
+        let held = std.sys.Fs.exists(std.path.join(above, "project.json")) catch {
+            _ => fail CliFailure.domain("the folder for the exported file cannot be checked")
+        }
+        if held { fail CliFailure.domain("a settings file cannot go inside a project") }
+    }
+    let target = std.path.join(folder, freemix.persistence.path_leaf(file))
+    let there = std.sys.Fs.exists(target) catch { _ => fail CliFailure.domain("the folder for the exported file cannot be checked") }
+    if there {
+        let info = std.sys.Fs.stat(target) catch { _ => fail CliFailure.domain("the existing file cannot be checked") }
+        if !(info.kind is .File) { fail CliFailure.domain("the destination exists and is not an ordinary file") }
+        if !replace { fail CliFailure.domain("the destination exists; add --replace to replace it") }
+    }
+    target
+}
+
+/// The plan for this show, and its edits after they passed on a copy. No
+/// edits are given while there are conflicts.
+priv fn settings_plan(session: CliSession, source: freemix.studio.SettingsSource, merge: str)
+    -> (freemix.studio.SettingsImport, Vec<freemix.engine.EngineCommand>) fails { CliFailure } {
+    let inputs = session.project.inputs.map { input => input.id.value }
+    let plan = match source.plan(merge, settings_rows(session.show), .None, inputs) {
+        .Ok(made) => made,
+        .Err(why) => fail settings_failure(why, ""),
+    }
+    let steps: Vec<freemix.engine.EngineCommand> = if plan.ready { settings_steps(session.show, plan.commands)? } else { [] }
+    (plan, steps)
+}
+
+priv fn settings_load_session(path: str, heal: bool) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+    load_session(path, heal) catch { e => fail settings_failure(e.message, path) }
+}
+
+priv fn settings_import_on(session: CliSession, call: SettingsCli, read: Option<freemix.studio.SettingsSource>, starter: str, merge: str, apply: bool)
+    -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    settings_expect(session, call.expected)?
+    let source = match read {
+        .Some(found) => found.clone(),
+        .None => match freemix.studio.settings_starter(starter, session.project.inputs.map { input => input.id.value }) {
+            .Ok(made) => made,
+            .Err(why) => fail settings_failure(why, ""),
+        },
+    }
+    let (plan, steps) = settings_plan(session, source, merge)?
+    let report = plan.text()
+    report.push(settings_console_note(source.file.console.len()))
+    if !plan.ready {
+        return CliOutcome { exit_code: 1, stdout: report, stderr: "error: the import has conflicts; nothing was changed" }
+    }
+    if !apply || steps.is_empty() {
+        report.push(settings_pending(steps.len(), session.revision))
+        return CliOutcome.success(report)
+    }
+    let after = settings_commit(call.path, session, steps)?
+    report.push("Saved ${steps.len()} of ${steps.len()} shortcut edits; 0 pending. The show is at revision ${after.revision}.\n")
+    CliOutcome.success(report)
+}
+
+pub fn run_settings(call: SettingsCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    if (try freemix.persistence.require_bundle_root(call.path)).is_err() { fail CliFailure.domain("the project must be a .freemix folder") }
+    match call.action {
+        .Export { file, name, replace } => {
+            let session = settings_load_session(call.path, false)?
+            settings_expect(session, call.expected)?
+            let (text, left) = match freemix.studio.settings_export_lines(name, .None, settings_export_rows(session.show)) {
+                .Ok(made) => made,
+                .Err(why) => fail settings_failure(why, ""),
+            }
+            let target = settings_destination(file, replace)?
+            if freemix.studio.settings_write(target, text, replace) is .Err(why) { fail settings_failure(why, target) }
+            let out: str = "Exported ${session.show.shortcuts.len() - left.len()} of ${session.show.shortcuts.len()} shortcuts at revision ${session.revision}.\n"
+            for line in left { out.push("  ${line}\n") }
+            out.push("Console settings are not exported here. Export them in Studio.\n")
+            CliOutcome.success(out)
+        }
+        .Import { source, merge, apply } => {
+            // A bad file is refused before the project is opened or locked.
+            let read: Option<freemix.studio.SettingsSource> = .None
+            let starter = ""
+            match source {
+                .File(file) => match freemix.studio.settings_open(file) {
+                    .Ok(found) => read = .Some(found),
+                    .Err(why) => fail settings_failure(why, file),
+                },
+                .Starter(word) => starter = word.clone(),
+            }
+            if !apply { return settings_import_on(settings_load_session(call.path, false)?, call, read, starter, merge, false)? }
+            // Held from before the load until the last edit is saved.
+            let writer = begin_local(call.path, false) catch { e => fail settings_failure(e.message, call.path) }
+            defer std.sys.Fs.close_quiet(move writer)
+            settings_import_on(settings_load_session(call.path, true)?, call, read, starter, merge, true)?
+        }
+    }
+}

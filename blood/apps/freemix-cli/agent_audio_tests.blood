@@ -1,0 +1,362 @@
+namespace freemix_cli_main
+
+// Plans and answers of the audio methods, all in memory.
+
+priv const AA_ID: str = "ask-1"
+
+priv fn aa_json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn aa_specs() -> Vec<AgentSpec> {
+    let out: Vec<AgentSpec> = []
+    agent_audio_specs(mut out)
+    move out
+}
+
+priv fn aa_server(project: str = "p") -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "e", project_id: project.clone(), state_epoch: 1, log_id: "l" }
+}
+
+priv fn aa_input(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
+
+/// The error code, or "" when the call has a plan.
+priv fn aa_refused(path: str, args: str) -> str {
+    match (try agent_audio_plan(path, aa_json(args), AA_ID)) { .Ok(_) => "", .Err(e) => e.code.clone() }
+}
+
+priv fn aa_message(path: str, args: str) -> str {
+    match (try agent_audio_plan(path, aa_json(args), AA_ID)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+priv fn aa_change(path: str, args: str) -> Option<freemix.protocol.CommandPayload> {
+    match (try agent_audio_plan(path, aa_json(args), AA_ID)) { .Ok(.Change(payload)) => .Some(payload.clone()), _ => .None }
+}
+
+priv fn aa_mixer(path: str, args: str) -> Option<freemix.protocol.MixerCommand> {
+    if aa_change(path, args) is .Some(.Mixer { operation }) { .Some(operation.clone()) } else { .None }
+}
+
+/// A value of the kind at one end of its range, as JSON.
+priv fn aa_sample(p: AgentParam, high: bool) -> str {
+    match p.kind {
+        .Id => if high { "\"18446744073709551615\"" } else { "\"1\"" },
+        .Counter => if high { "\"4294967295\"" } else { "\"0\"" },
+        .Int { low, high: top } => if high { "${top}" } else { "${low}" },
+        .Text { bytes } => if p.name == "value" { "\"-3.5\"" } else { "\"${std.text.repeat("n", if high { bytes } else { 1 })}\"" },
+        .Flag => "${high}",
+        .Choice(words) => std.json.encode(words[if high { words.len() - 1 } else { 0 }]),
+        .Object => "{}",
+        .Array { .. } => "[]",
+    }
+}
+
+priv fn aa_args(spec: AgentSpec, high: bool, skip: str = "", swap: str = "", value: str = "") -> str {
+    let parts: Vec<str> = []
+    for p in spec.params {
+        if p.name == skip { continue }
+        parts.push("\"${p.name}\":${if p.name == swap { value.clone() } else { aa_sample(p, high) }}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+test "agent audio: the catalogue is unique, granted and callable from a script" {
+    let specs = aa_specs()
+    let spaces: Vec<str> = ["mixer", "mic", "plugins"]
+    let grants: Vec<str> = ["inspect", "audio", "edit", "plugins"]
+    let reserved: Vec<str> = ["show", "revision", "key"]
+    assert specs.len() == 48
+    for i in 0..specs.len() {
+        let s = specs[i]
+        for j in 0..i { assert specs[j].path != s.path }
+        let parts = s.path.split(".")
+        assert parts.len() == 2 && spaces.contains(parts[0])
+        for k in 0..parts[1].len() {
+            let b = parts[1].byte(k)
+            assert (b >= 'a' && b <= 'z') || b == '_'
+        }
+        assert s.about.len() > 20 && s.about.len() < 320 && s.role is .Audio | .Graphics
+        assert grants.contains(s.grant) && s.write == (s.grant != "inspect")
+        if parts[0] == "plugins" && s.write { assert s.grant == "plugins" }
+        for a in 0..s.params.len() {
+            let p = s.params[a]
+            assert !p.about.is_empty() && !reserved.contains(p.name)
+            for b in 0..a { assert s.params[b].name != p.name }
+        }
+    }
+}
+
+test "agent audio: every method takes both ends of its ranges and makes a valid message" {
+    for s in aa_specs() {
+        for high in [false, true] {
+            match agent_audio_plan(s.path, aa_json(aa_args(s, high)), AA_ID)? {
+                .Ask(message) => {
+                    assert !s.write
+                    let _ = freemix.protocol.encode_client_line(message)?
+                }
+                .Change(payload) => {
+                    assert s.write
+                    let command = freemix.protocol.CommandMessage {
+                        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: .Some(4),
+                        deadline_ms: .None, payload: payload.clone(),
+                    }
+                    let _ = freemix.protocol.encode_client_line(.Command(command))?
+                    if payload is .Mixer { operation } {
+                        assert s.role == (if operation.edits_project() { freemix.protocol.Role.Graphics } else { freemix.protocol.Role.Audio })
+                        assert s.grant == (if operation.edits_project() { "edit" } else { "audio" })
+                    } else { assert s.role is .Audio }
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "agent audio: a missing, mistyped or out of range argument is refused by name" {
+    for s in aa_specs() {
+        for p in s.params {
+            if !p.optional { assert aa_refused(s.path, aa_args(s, false, p.name)) == "invalid_argument" }
+            let wrong: Vec<str> = match p.kind {
+                .Id => ["1", "\"0\"", "\"01\"", "\"+1\"", "\"-1\"", "\"18446744073709551616\"", "null"],
+                .Counter => ["0", "\"\"", "\"00\"", "\"-1\"", "null"],
+                .Int { low, high } => ["${low - 1}", "${high + 1}", "\"1\"", "0.5", "null", "9223372036854775808"],
+                .Text { .. } => ["1", "null", "\"\""],
+                .Flag => ["0", "\"true\"", "null"],
+                .Choice(_) => ["\"z\"", "1", "null"],
+                _ => ["{}", "null", "[1]", "[{}]"],
+            }
+            for bad in wrong {
+                let args = aa_args(s, false, "", p.name, bad)
+                assert aa_refused(s.path, args) == "invalid_argument"
+                assert aa_message(s.path, args).contains("'${p.name}'")
+            }
+        }
+    }
+    assert aa_refused("plugins.bypass", "{\"input\":\"1\",\"generation\":\"0\",\"fingerprint\":\"4294967296\",\"slot\":1,\"bypassed\":true}") == "invalid_argument"
+}
+
+test "agent audio: other paths are not supported" {
+    for path in ["", "mixer", "mixer.", "mixer.nothing", "mic.show", "mic.", "plugins.restart", "plugins.state", "plugins.", "cues.go", "Mixer.get"] {
+        assert aa_refused(path, "{\"input\":\"1\",\"fingerprint\":\"1\",\"generation\":\"1\",\"slot\":1}") == "unknown_method"
+    }
+}
+
+test "agent audio: mixer changes reach the control they name" {
+    assert aa_mixer("mixer.gain", "{\"input\":\"7\",\"gain_millidb\":-6000}") ==
+        .Some(.Strip { input: aa_input(7), change: .Gain { gain_millidb: -6_000 } })
+    assert aa_mixer("mixer.mute", "{\"input\":\"7\",\"muted\":false}") == .Some(.Strip { input: aa_input(7), change: .Mute { muted: false } })
+    assert aa_mixer("mixer.aux_level", "{\"input\":\"7\",\"aux\":\"G\",\"level_millidb\":24000}") ==
+        .Some(.Strip { input: aa_input(7), change: .AuxSend { aux: 7, change: .Level { level_millidb: 24_000 } } })
+    assert aa_mixer("mixer.dsp_high_pass", "{\"input\":\"7\",\"enabled\":true,\"frequency_hz\":80}") ==
+        .Some(.Strip { input: aa_input(7), change: .Dsp { change: .HighPass { enabled: true, frequency_hz: 80 } } })
+    assert aa_mixer("mixer.master_mute", "{\"muted\":true}") == .Some(.Master { change: .Mute { muted: true } })
+    assert aa_mixer("mixer.bus_gain", "{\"bus\":\"3\",\"gain_millidb\":0}") ==
+        .Some(.Bus { bus: freemix.protocol.WireBusId { value: 3 }, change: .Gain { gain_millidb: 0 } })
+    assert aa_mixer("mixer.aux_name", "{\"aux\":\"B\",\"name\":\"Stage\"}") == .Some(.Aux { aux: 2, change: .Name { name: "Stage" } })
+    assert aa_mixer("mixer.clear_solo", "{}") == .Some(.ClearSolo)
+    assert aa_refused("mixer.aux_name", "{\"aux\":\"B\",\"name\":\"a\\nb\"}") == "invalid_argument"
+}
+
+test "agent audio: channel maps count from one and their rows are exact" {
+    let row = "{\"channel\":8,\"side\":\"right\",\"gain_millidb\":-3010,\"inverted\":true}"
+    let route = freemix.protocol.ChannelPatchRoute { source: 7, side: .Right, gain_millidb: -3_010, inverted: true }
+    assert aa_mixer("mixer.set_patch", "{\"input\":\"2\",\"channels\":8,\"routes\":[${row}]}") == .Some(.Patch {
+        command: freemix.protocol.ChannelPatchCommand { input: aa_input(2), change: .Set { map: freemix.protocol.ChannelPatchMap { channels: 8, routes: [route] } } },
+    })
+    assert aa_mixer("mixer.unroute", "{\"input\":\"2\",\"channels\":2,\"channel\":1,\"side\":\"left\"}") == .Some(.Patch {
+        command: freemix.protocol.ChannelPatchCommand { input: aa_input(2), change: .Unroute { channels: 2, source: 0, side: .Left } },
+    })
+    // A channel the source does not have, the same route twice, and rows that are not exact.
+    let many: Vec<str> = []
+    for _ in 0..33 { many.push(row.clone()) }
+    for routes in ["${row},${row}", "{\"channel\":9,\"side\":\"left\",\"gain_millidb\":0,\"inverted\":false}", std.text.join(many, ","),
+        "{\"channel\":1,\"side\":\"left\",\"gain_millidb\":0}", "{\"channel\":1,\"side\":\"left\",\"gain_millidb\":0,\"inverted\":false,\"extra\":1}",
+        "{\"channel\":1,\"channel\":2,\"side\":\"left\",\"gain_millidb\":0}", "[]"] {
+        assert aa_refused("mixer.set_patch", "{\"input\":\"2\",\"channels\":8,\"routes\":[${routes}]}") == "invalid_argument"
+    }
+}
+
+test "agent audio: microphone changes carry the fingerprint that was read" {
+    let member = "{\"input\":\"5\",\"weight_milli\":1500,\"priority\":2,\"enabled\":true}"
+    let group = "{\"fingerprint\":\"77\",\"group\":2,\"name\":\"Panel\",\"enabled\":true,\"response_us\":30000,\"hold_us\":300000,\"threshold_millidb\":-50000,\"priority_duck_millidb\":-20000,\"hold_last\":false,\"members\":[MEMBERS]}"
+    let wire = freemix.protocol.MicDeskMember { input: aa_input(5), weight_milli: 1_500, priority: 2 }
+    let expected = freemix.protocol.MicDeskGroup { number: 2, name: "Panel", hold_last: false, members: [wire] }
+    assert aa_change("mic.set_group", group.replace("MEMBERS", member)) ==
+        .Some(.MicAutomix { operation: freemix.protocol.MicDeskCommand { fingerprint: 77, operation: .SetGroup { group: expected } } })
+    assert aa_refused("mic.set_group", group.replace("MEMBERS", "${member},${member}")) == "invalid_argument"
+    assert aa_refused("mic.set_group", group.replace("MEMBERS", member.replace("\"5\"", "5"))) == "invalid_argument"
+    assert aa_change("mic.assign", "{\"fingerprint\":\"0\",\"input\":\"5\",\"group\":2,\"weight_milli\":1500,\"priority\":2,\"enabled\":true}") ==
+        .Some(.MicAutomix { operation: freemix.protocol.MicDeskCommand { fingerprint: 0, operation: .SetMember { number: 2, member: wire } } })
+    assert aa_change("mic.clear", "{\"fingerprint\":\"9\"}") ==
+        .Some(.MicAutomix { operation: freemix.protocol.MicDeskCommand { fingerprint: 9, operation: .Clear } })
+}
+
+priv fn aa_plugin(name: str, more: str) -> Option<freemix.protocol.PluginDeskCommand> {
+    let args = "{\"input\":\"4\",\"generation\":\"18446744073709551615\",\"fingerprint\":\"6\",\"slot\":3${more}}"
+    if aa_change("plugins.${name}", args) is .Some(.Plugins { operation }) { .Some(operation.clone()) } else { .None }
+}
+
+test "agent audio: plugin changes name the chain that was read" {
+    let base = freemix.protocol.PluginDeskCommand {
+        input: aa_input(4), generation: 18_446_744_073_709_551_615, fingerprint: 6, slot: 2, operation: .Move { to: 0 },
+    }
+    assert aa_plugin("move", ",\"to\":1") == .Some(base.clone())
+    base.operation = .SetState { state: freemix.protocol.PluginStateCode { code: "" } }
+    assert aa_plugin("reset_state", "") == .Some(base.clone())
+    base.operation = .SetParameter { name: "Mix", value_bits: std.f32.to_bits(-3.5) }
+    assert aa_plugin("set_parameter", ",\"name\":\"Mix\",\"value\":\"-3.5\"") == .Some(base.clone())
+    for bad in ["nan", "inf", "1e99", "0x10", " 1", "1 ", "--1", "1,5", ".", "e"] {
+        assert aa_plugin("set_parameter", ",\"name\":\"Mix\",\"value\":\"${bad}\"").is_none()
+    }
+    assert aa_plugin("reset_parameter", ",\"name\":\"  \"").is_none()
+}
+
+// -------------------------------- answers --------------------------------
+
+priv fn aa_strip(id: u64) -> freemix.protocol.MixerStripState {
+    let sends: Vec<freemix.protocol.MixerSendState> = []
+    for _ in 0..7 { sends.push(freemix.protocol.MixerSendState { enabled: false, level_millidb: 0, pre_fader: false }) }
+    freemix.protocol.MixerStripState {
+        input: aa_input(id), name: "Cam \"${id}\"", label: "", group: .None, gain_millidb: -1_000, muted: true, soloed: false,
+        follow_video: true, pan_bp: 0, balance_bp: 0, delay_samples: 0, master_send: true, sends,
+        dsp: freemix.protocol.MixerDspState {
+            bypass: false, delay_us: 0, invert_polarity: false, high_pass_enabled: false, high_pass_hz: 80, eq_enabled: false,
+            gate_enabled: false, gate_threshold_millidb: -50_000, compressor_enabled: false, limiter_enabled: false, limiter_ceiling_millidb: -1_000,
+        },
+    }
+}
+
+priv fn aa_desk(reply: freemix.protocol.MixerReply, id: str = AA_ID, project: str = "p") -> freemix.protocol.ServerMessage {
+    .MixerDesk(freemix.protocol.MixerDeskMessage {
+        request_id: id.clone(), server: aa_server(project), revision: 9_007_199_254_740_993,
+        master: freemix.protocol.MixerMasterState { gain_millidb: -500, muted: false }, reply: reply.clone(),
+    })
+}
+
+priv fn aa_strips(offset: u32, count: u64, total: u32) -> freemix.protocol.MixerReply {
+    let strips: Vec<freemix.protocol.MixerStripState> = []
+    for i in 0..count { strips.push(aa_strip(offset.to_u64() + i + 1)) }
+    .Strips { offset, total, soloed: 0, strips }
+}
+
+/// "none" when the frame was passed over, an error code, or the data as JSON.
+priv fn aa_read(path: str, args: str, msg: freemix.protocol.ServerMessage) -> str {
+    match (try agent_audio_reply(path, aa_json(args), AA_ID, aa_server(), msg)) {
+        .Ok(.Some(reply)) => reply.data.encode(),
+        .Ok(.None) => "none",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+priv fn aa_field(text: str, name: str) -> str {
+    match aa_json(text).get_view(name) { .Some(v) => v.encode(), .None => "missing" }
+}
+
+test "agent audio: strips come in bounded pages" {
+    let first = aa_read("mixer.get", "{}", aa_desk(aa_strips(0, 40, 50)))
+    assert aa_json(first).get("strips")?.len() == 32 && aa_field(first, "next_offset") == "32" && aa_field(first, "total") == "50"
+    assert first.contains("\"input\":\"32\"") && !first.contains("\"input\":\"33\"") && first.contains("Cam \\\"1\\\"")
+    assert aa_field(first, "master") == "{\"gain_millidb\":-500,\"muted\":false}"
+    let last = aa_read("mixer.get", "{\"offset\":40,\"limit\":64}", aa_desk(aa_strips(40, 10, 50)))
+    assert aa_json(last).get("strips")?.len() == 10 && aa_field(last, "next_offset") == "null"
+    // The page ended early because it was full.
+    assert aa_field(aa_read("mixer.get", "{\"limit\":64}", aa_desk(aa_strips(0, 5, 50))), "next_offset") == "5"
+    // Past the end is empty, not an error.
+    let past = aa_read("mixer.get", "{\"offset\":60}", aa_desk(aa_strips(50, 0, 50)))
+    assert aa_field(past, "strips") == "[]" && aa_field(past, "next_offset") == "null"
+    let reply = agent_audio_reply("mixer.get", aa_json("{}"), AA_ID, aa_server(), aa_desk(aa_strips(0, 1, 1)))?
+    assert reply is .Some(r) && r.revision == 9_007_199_254_740_993
+}
+
+test "agent audio: only the answer to this request is taken" {
+    let page = aa_strips(0, 1, 1)
+    assert aa_read("mixer.get", "{}", aa_desk(page, "ask-2")) == "none"
+    assert aa_read("mixer.get", "{}", aa_desk(page, "ask-2", "other")) == "none"
+    assert aa_read("mixer.gain", "{\"input\":\"1\",\"gain_millidb\":0}", aa_desk(page)) == "none"
+    assert aa_read("mixer.get", "{}", aa_desk(page, AA_ID, "other")) == "invalid_response"
+    assert aa_read("mixer.buses", "{}", aa_desk(page)) == "invalid_response"
+    assert aa_read("mic.get", "{}", aa_desk(page)) == "invalid_response"
+    assert aa_read("plugins.get", "{}", aa_desk(page)) == "invalid_response"
+    assert aa_read("mixer.get", "{\"offset\":1}", aa_desk(aa_strips(0, 1, 5))) == "invalid_response"
+    // Two strips of one input, and a page that claims more than there is.
+    assert aa_read("mixer.get", "{}", aa_desk(.Strips { offset: 0, total: 2, soloed: 0, strips: [aa_strip(1), aa_strip(1)] })) == "invalid_response"
+    assert aa_read("mixer.get", "{}", aa_desk(aa_strips(0, 2, 1))) == "invalid_response"
+}
+
+test "agent audio: buses and channel maps" {
+    let bus = freemix.protocol.MixerBusState { bus: freemix.protocol.WireBusId { value: 9 }, name: "Music", gain_millidb: 0, muted: false }
+    let buses = aa_read("mixer.buses", "{}", aa_desk(.Buses { offset: 0, total: 1, buses: [bus] }))
+    assert aa_field(buses, "buses") == "[{\"bus\":\"9\",\"name\":\"Music\",\"gain_millidb\":0,\"muted\":false}]"
+    let map = freemix.protocol.ChannelPatchMap.pair(8, 2, 3)?
+    let patch = aa_desk(.Patch { state: freemix.protocol.ChannelPatchState { input: aa_input(7), map: .Some(map.clone()) } })
+    let text = aa_read("mixer.patch", "{\"input\":\"7\"}", patch)
+    assert text == "{\"input\":\"7\",\"mapped\":true,\"channels\":8,\"routes\":[{\"channel\":3,\"side\":\"left\",\"gain_millidb\":0,\"inverted\":false},{\"channel\":4,\"side\":\"right\",\"gain_millidb\":0,\"inverted\":false}]}"
+    assert aa_read("mixer.patch", "{\"input\":\"8\"}", patch) == "invalid_response"
+    // What was read can be written back as it is.
+    assert aa_mixer("mixer.set_patch", "{\"input\":\"7\",\"channels\":8,\"routes\":${aa_field(text, "routes")}}") ==
+        .Some(.Patch { command: freemix.protocol.ChannelPatchCommand { input: aa_input(7), change: .Set { map } } })
+    let plain = aa_desk(.Patch { state: freemix.protocol.ChannelPatchState { input: aa_input(7), map: .None } })
+    assert aa_read("mixer.patch", "{\"input\":\"7\"}", plain) == "{\"input\":\"7\",\"mapped\":false,\"channels\":null,\"routes\":[]}"
+}
+
+test "agent audio: microphone groups with their live shares" {
+    let config = freemix.protocol.MicDeskConfig { groups: [freemix.protocol.MicDeskGroup { members: [freemix.protocol.MicDeskMember { input: aa_input(3) }] }] }
+    let live = freemix.protocol.MicDeskStatus {
+        fingerprint: config.fingerprint(), frame: 12, groups: [freemix.protocol.MicDeskGroupStatus { number: 1, eligible: 1, open: 1, held: false }],
+        strips: [freemix.protocol.MicDeskStripStatus {
+            input: aa_input(3), number: 1, level_millionths: 500, eligible: true, open: true, ducked: false, share_millionths: 1_000_000, gain_millionths: 1_000_000,
+        }],
+    }
+    let msg = freemix.protocol.MicDeskMessage { request_id: AA_ID, server: aa_server(), revision: 4, config: config.clone(), live: .Some(live.clone()) }
+    let text = aa_read("mic.get", "{}", .MicDesk(msg.clone()))
+    assert aa_field(text, "fingerprint") == "\"${config.fingerprint()}\""
+    assert text.contains("\"members\":[{\"input\":\"3\",\"weight_milli\":1000,\"priority\":0,\"enabled\":true}]") && text.contains("\"frame\":\"12\"")
+    assert text.contains("\"microphones\":[{\"input\":\"3\",\"group\":1,")
+    msg.live = .None
+    assert aa_field(aa_read("mic.get", "{}", .MicDesk(msg.clone())), "live") == "null"
+    // Shares of other groups are never shown beside these.
+    live.fingerprint = live.fingerprint ^ 1
+    msg.live = .Some(live.clone())
+    assert aa_read("mic.get", "{}", .MicDesk(msg.clone())) == "invalid_response"
+    msg.live = .None
+    msg.server = aa_server("other")
+    assert aa_read("mic.get", "{}", .MicDesk(msg.clone())) == "invalid_response"
+}
+
+priv fn aa_plugins(reply: freemix.protocol.PluginDeskReply, project: str = "p") -> freemix.protocol.ServerMessage {
+    .PluginDesk(freemix.protocol.PluginDeskMessage { request_id: AA_ID, server: aa_server(project), revision: 4, reply: reply.clone() })
+}
+
+test "agent audio: plugin chains without paths or state" {
+    let live = freemix.protocol.PluginDeskLive { phase: .Quarantined, fault: .Some("crashed"), starts: 4 }
+    let slots: Vec<freemix.protocol.PluginDeskSlot> = [
+        freemix.protocol.PluginDeskSlot { label: "/Users/me/x.vst3", bypassed: false, parameters: 2, has_state: true, live: .Some(live) },
+        freemix.protocol.PluginDeskSlot { label: "Gain", bypassed: true, parameters: 0, has_state: false },
+    ]
+    let chain = freemix.protocol.PluginDeskChain { input: aa_input(4), name: "Voice", generation: 18_446_744_073_709_551_615, fingerprint: 6, slots }
+    let reply = freemix.protocol.PluginDeskReply.Chains { offset: 0, total: 1, chains: [chain] }
+    let text = aa_read("plugins.get", "{}", aa_plugins(reply))
+    assert !text.contains("Users") && text.contains("\"slot\":1,\"label\":\"Plugin 1\"") && text.contains("\"slot\":2,\"label\":\"Gain\"")
+    assert text.contains("\"generation\":\"18446744073709551615\"") && text.contains("\"phase\":\"quarantined\",\"fault\":\"crashed\"")
+    assert aa_field(text, "next_offset") == "null"
+    assert aa_read("plugins.get", "{}", aa_plugins(reply, "other")) == "invalid_response"
+    assert aa_read("plugins.parameters", "{\"input\":\"4\",\"slot\":1}", aa_plugins(reply)) == "invalid_response"
+}
+
+test "agent audio: a parameter value read as text sets the same value" {
+    let numbers: Vec<f32> = [0.0, -0.0, 0.1, -3.5, 16777217.0, 1.0e-38, 3.4028235e38]
+    let parameters: Vec<freemix.protocol.PluginDeskParameter> = []
+    for n in numbers { parameters.push(freemix.protocol.PluginDeskParameter { name: "p", value_bits: std.f32.to_bits(n) }) }
+    parameters.push(freemix.protocol.PluginDeskParameter { name: "odd", value_bits: 0x7fc0_0000 })
+    let reply = freemix.protocol.PluginDeskReply.Parameters { input: aa_input(4), slot: 2, generation: 1, fingerprint: 6, parameters }
+    let text = aa_read("plugins.parameters", "{\"input\":\"4\",\"slot\":3}", aa_plugins(reply))
+    let rows = aa_json(text).get("parameters")?
+    assert rows.len() == 8 && aa_field(text, "slot") == "3"
+    for i in 0..numbers.len() {
+        let value = rows.at(i)?.get("value")?.encode()
+        assert aa_plugin("set_parameter", ",\"name\":\"p\",\"value\":${value}") is .Some(cmd) &&
+            cmd.operation == .SetParameter { name: "p", value_bits: std.f32.to_bits(numbers[i]) }
+    }
+    assert rows.at(7)?.get("value")?.is_null()
+    for args in ["{\"input\":\"4\",\"slot\":2}", "{\"input\":\"5\",\"slot\":3}"] {
+        assert aa_read("plugins.parameters", args, aa_plugins(reply)) == "invalid_response"
+    }
+}

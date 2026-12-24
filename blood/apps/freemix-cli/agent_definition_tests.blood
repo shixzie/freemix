@@ -1,0 +1,387 @@
+namespace freemix_cli_main
+
+// Everything here runs in memory: arguments to typed wire lines, and typed
+// wire lines to answers.
+
+priv const ADT_BIG: u64 = 18_446_744_073_709_551_000
+
+priv fn adt_json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+/// Test arguments are written with ' for ".
+priv fn adt_args(text: str) -> std.json.Value { adt_json(text.replace("'", "\"")) }
+
+priv fn adt_server(epoch: u64 = 1) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: epoch, log_id: "l" }
+}
+
+/// The payload after a trip over the wire. `None` unless it is a command.
+priv fn adt_change(path: str, args: str) -> Option<freemix.protocol.CommandPayload> {
+    let plan = agent_definition_plan(path, adt_args(args), "q") catch { _ => return .None }
+    let .Change(payload) = plan else { return .None }
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "q", idempotency_key: "k", expected_revision: .Some(7),
+        deadline_ms: .None, payload,
+    }
+    let line = freemix.protocol.encode_client_line(.Command(command.clone())) catch { _ => return .None }
+    let back = freemix.protocol.decode_client_line(line) catch { _ => return .None }
+    if back is .Command(got) && got == command { return .Some(got.payload.clone()) }
+    .None
+}
+
+/// The code a plan fails with, or "" if it does not fail.
+priv fn adt_refusal(path: str, args: str) -> str {
+    match (try agent_definition_plan(path, adt_args(args), "q")) {
+        .Ok(_) => "",
+        .Err(e) => e.code.clone(),
+    }
+}
+
+/// "none", "error CODE", or the data of the answer.
+priv fn adt_read(path: str, args: str, msg: freemix.protocol.ServerMessage, id: str = "q", epoch: u64 = 1) -> str {
+    let line = freemix.protocol.encode_server_line(msg) catch { _ => return "not encoded" }
+    let back = freemix.protocol.decode_server_line(line) catch { _ => return "not decoded" }
+    let reply = agent_definition_reply(path, adt_args(args), id, adt_server(epoch), back) catch { e => return "error ${e.code}" }
+    let .Some(got) = reply else { return "none" }
+    if got.revision == 7 { got.data.encode() } else { "revision" }
+}
+
+priv const ADT_RULE: str = "'input':'2','generation':'4','fingerprint':'9','rule':'1','event':'transition_in','shortcut':'3','enabled':true"
+priv const ADT_ELEMENT: str = "{'element':'1','name':'Box','x':0,'y':-5,'width':10,'height':10,'z':0,'visible':true,'opacity':255,'style':{'family':'Sans','weight':'bold','size':20,'color':{'red':1,'green':2,'blue':3,'alpha':4},'spacing':0,'lineHeight':0,'horizontal':'start','vertical':'center','fitMin':0,'widthPermille':1000,'maxLines':1,'ellipsis':''},'content':{'kind':'text','field':'1'}}"
+
+/// One valid call of every method, and the command it becomes.
+priv fn adt_calls() -> Vec<(str, str, str)> {
+    [
+        ("cuesheets.get", "{'list':'1','offset':2,'at':'7'}", ""),
+        ("cuesheets.create", "{'list':'1','name':'Main','cues':[{'cue':'1','name':'Go','autoFollow':false,'steps':[{'kind':'cut'}]}],'index':0}", "cue_list_create"),
+        ("cuesheets.rename", "{'list':'1','name':'Main'}", "cue_list_rename"),
+        ("cuesheets.replace", "{'list':'1','name':'Main','cues':[]}", "cue_list_replace"),
+        ("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':true,'steps':[]}", "cue_add"),
+        ("cuesheets.replaceCue", "{'list':'1','cue':'2','name':'Go','autoFollow':true,'steps':[]}", "cue_replace"),
+        ("cuesheets.moveCue", "{'list':'1','cue':'2','index':0}", "cue_move"),
+        ("cuesheets.removeCue", "{'list':'1','cue':'2'}", "cue_remove"),
+        ("cuesheets.remove", "{'list':'1'}", "cue_list_remove"),
+        ("cuesheets.reorder", "{'lists':['2','1']}", "cue_list_reorder"),
+        ("medialists.list", "{}", ""),
+        ("medialists.get", "{'input':'5'}", ""),
+        ("medialists.live", "{'input':'5','search':'ana'}", ""),
+        ("medialists.remove", "{'input':'5','items':['1']}", "media_list_remove"),
+        ("medialists.reorder", "{'input':'5','items':['2','1']}", "media_list_reorder"),
+        ("medialists.trim", "{'input':'5','item':'1','markIn':2,'markOut':9}", "media_list_trim"),
+        ("medialists.rename", "{'input':'5','item':'1','title':'Ana'}", "media_list_rename"),
+        ("medialists.setOptions", "{'input':'5','autoNext':true,'autoFirst':false,'loopList':true,'transition':'fade','transitionFrames':25}", "media_list_options"),
+        ("medialists.select", "{'input':'5','item':'1'}", "media_list_select"),
+        ("triggers.list", "{}", ""),
+        ("triggers.get", "{'input':'2'}", ""),
+        ("triggers.add", "{${ADT_RULE},'index':0}", "trigger_add"),
+        ("triggers.replace", "{${ADT_RULE}}", "trigger_replace"),
+        ("triggers.move", "{'input':'2','generation':'4','fingerprint':'9','rule':'1','index':3}", "trigger_move"),
+        ("triggers.remove", "{'input':'2','generation':'4','fingerprint':'9','rule':'1'}", "trigger_remove"),
+        ("designs.get", "{'title':'3'}", ""),
+        ("designs.elements", "{'title':'3','at':'7'}", ""),
+        ("designs.fields", "{'title':'3','at':'7','offset':1}", ""),
+        ("designs.groups", "{'title':'3','at':'7'}", ""),
+        ("designs.create", "{'title':'3','name':'Lower','preset':'lower_third','width':1920,'height':1080}", "title_design_create"),
+        ("designs.rename", "{'title':'3','name':'Lower'}", "title_design_edit"),
+        ("designs.setCanvas", "{'title':'3','width':1920,'height':1080,'background':{'red':0,'green':0,'blue':0,'alpha':0}}", "title_design_edit"),
+        ("designs.putElement", "{'title':'3','definition':${ADT_ELEMENT}}", "title_design_edit"),
+        ("designs.copyElement", "{'title':'3','element':'1','newElement':'2'}", "title_design_edit"),
+        ("designs.removeElement", "{'title':'3','element':'1'}", "title_design_edit"),
+        ("designs.putField", "{'title':'3','field':'1','name':'Name','exposed':true,'text':'Ana'}", "title_design_edit"),
+        ("designs.removeField", "{'title':'3','field':'1'}", "title_design_edit"),
+        ("designs.putGroup", "{'title':'3','group':'1','name':'All','elements':['1','2'],'visible':true,'opacity':255}", "title_design_edit"),
+        ("designs.moveGroup", "{'title':'3','group':'1','dx':-20,'dy':4}", "title_design_edit"),
+        ("designs.fitGroup", "{'title':'3','group':'1','x':0,'y':0,'width':100,'height':50}", "title_design_edit"),
+        ("designs.removeGroup", "{'title':'3','group':'1','withContents':false}", "title_design_edit"),
+    ]
+}
+
+priv fn adt_role(payload: freemix.protocol.CommandPayload) -> Option<freemix.protocol.Role> {
+    match payload {
+        .CueEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. } => .Some(.Graphics),
+        .ListEdit { operation } => .Some(if operation.operation.is_live() { .Operator } else { .Graphics }),
+        _ => .None,
+    }
+}
+
+test "agent definition: every method is described once and plans what it describes" {
+    let specs: Vec<AgentSpec> = []
+    agent_definition_specs(mut specs)
+    let calls = adt_calls()
+    assert specs.len() == calls.len()
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let (path, text, token) = calls[i].clone()
+        assert s.path == path && agent_definition_owns(path)
+        for k in 0..i { assert specs[k].path != path }
+        let args = adt_args(text)
+        agent_validate(s.params, args)?
+        for p in s.params { assert !(p.name is "project" | "log" | "revision" | "retryKey") }
+        let plan = agent_definition_plan(path, args, "q")?
+        match plan {
+            .Ask(asked) => {
+                assert !s.write && token.is_empty() && s.grant is "inspect" | "graphics-read"
+                let line = freemix.protocol.encode_client_line(asked)?
+                assert freemix.protocol.decode_client_line(line)? == asked
+                match asked {
+                    .CueEditRequest(_) => { assert freemix.protocol.cue_edit_allows(s.role, false) },
+                    .ListEditRequest(r) => { assert r.part.allowed(s.role, false) && !(r.part is .M3u { .. }) },
+                    // Reading only: arming has no receipt.
+                    .TriggerEditRequest(r) => { assert r.action.allowed(s.role, false) && r.action is .Overview | .Input { .. } },
+                    .TitleDesignRequest(_) => { assert s.role == .Graphics },
+                    _ => { assert false },
+                }
+            },
+            .Change(payload) => {
+                assert s.write && payload.token() == token && adt_role(payload) == .Some(s.role)
+                assert s.grant == (if path == "medialists.select" { "media" } else { "edit" })
+                assert adt_change(path, text) == .Some(payload.clone())
+            },
+            _ => { assert false },
+        }
+    }
+    for path in ["cuesheets.fire", "medialists.insert", "medialists.importM3u", "triggers.arm", "triggers.disarm", "designs.setFonts", "cues.go"] {
+        assert adt_refusal(path, "{'input':'5','title':'3','list':'1'}") == "unknown_method"
+    }
+    assert !agent_definition_owns("cues.go") && !agent_definition_owns("titles.get")
+}
+
+priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
+    let input: freemix.protocol.WireInputTarget = .Input(freemix.protocol.WireInputId { value: ADT_BIG })
+    [
+        .Cut, .Take { input: .Preview }, .Fade { input, duration_frames: 25 }, .TitleOn { input: .Selected }, .TitleOff { input: .Program },
+        .TitleText { input, field: ADT_BIG, text: "Ana \"A\"" }, .TitleNumber { input, field: 1, update: .Set { value: 0 } },
+        .TitleNumber { input, field: 1, update: .Add { delta: -3 } }, .Media { input, operation: .Seek { frame: ADT_BIG } },
+        .Media { input, operation: .Play }, .Stream { target: 4, on: false },
+        .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 8 }, input }, .AudioMute { input, muted: false },
+        .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG },
+    ]
+}
+
+priv fn adt_sheet(steps: Vec<freemix.protocol.CueEditStep>, first: u32 = 0) -> freemix.protocol.ServerMessage {
+    .CueEdit(freemix.protocol.CueEditMessage { request_id: "q", server: adt_server(), revision: 7, reply: .Sheet { sheet: freemix.protocol.CueEditSheet {
+        list: 1, name: "Main", total: 3, first, unavailable: .None, busy: .Some(ADT_BIG),
+        cues: [freemix.protocol.CueEditCue { id: 9, name: "Go", auto_follow: true, steps: steps.clone() }],
+    } } })
+}
+
+test "agent definition: cue steps can be sent back as they were read" {
+    let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet(adt_steps()))
+    let page = adt_json(text)
+    assert agent_int(page, "next")? == 1 && agent_int(page, "total")? == 3 && agent_text(page, "busyList")? == "${ADT_BIG}"
+    let row = page.get("cues")?.at(0)?
+    assert !row.encode().contains("null")
+    let args = "{'list':'1','cue':'9','name':'Go','autoFollow':true,'steps':${row.get("steps")?.encode()}}"
+    let .Some(.CueEdit { operation: .ReplaceCue { cue, .. } }) = adt_change("cuesheets.replaceCue", args) else {
+        assert false
+        return
+    }
+    assert cue.steps == adt_steps()
+}
+
+test "agent definition: cue steps refuse what their kind does not take" {
+    for step in [
+        "{'kind':'cut','input':'1'}", "{'kind':'take'}", "{'kind':'take','input':'0'}", "{'kind':'take','input':'01'}", "{'kind':'take','input':1}",
+        "{'kind':'take','input':'live'}", "{'kind':'fade','input':'1','frames':0}", "{'kind':'fade','input':'1','millis':5}",
+        "{'kind':'title_number','input':'1','field':'1','set':'1','add':'1'}", "{'kind':'title_number','input':'1','field':'1','set':'1.5'}",
+        "{'kind':'media','input':'1','action':'play','frame':'3'}", "{'kind':'media','input':'1','action':'seek'}",
+        "{'kind':'media','input':'1','action':'load'}", "{'kind':'overlay','input':'1','channel':9}", "{'kind':'wait','frames':0}",
+        "{'kind':'cue','list':'1'}", "{'kind':'cut','extra':1}", "{'kind':'run'}", "'cut'",
+    ] {
+        assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "invalid_argument"
+    }
+    for step in ["{'kind':'script'}", "{'kind':'page','input':'1'}"] {
+        assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "unsupported"
+    }
+    let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet([.Script { script: 77 }]))
+    assert text.contains("\"kind\":\"script\"") && !text.contains("77")
+    assert adt_refusal("cuesheets.replace", "{'list':'1','name':'Main'}") == "invalid_argument"
+    assert adt_refusal("cuesheets.reorder", "{'lists':['1','1']}") == "invalid_argument"
+    assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':' ','autoFollow':false,'steps':[]}") == "invalid_argument"
+}
+
+priv fn adt_list(uri: Option<str>) -> freemix.protocol.ServerMessage {
+    let row = freemix.protocol.ListEditRow { item: 1, index: 0, order: 1, label: "secret.mov", title: .None, uri: uri.clone(), mark_in: 2,
+        mark_out: .Some(9), length: .Some(freemix.protocol.MediaListItemLength { frames: 300, rate: freemix.types.FrameRate { num: 30_000, den: 1_001 } }),
+        played_ms: .Some(233) }
+    let options = freemix.protocol.MediaListOptionsSpec { auto_next: true, auto_first: false, loop_list: false, shuffle_seed: .Some(ADT_BIG),
+        transition: freemix.protocol.MediaListTransitionSpec { kind: .Dip, duration_frames: 10 } }
+    let titled = freemix.protocol.ListEditRow { item: 2, index: 1, order: 0, title: .Some("Home / Away"), label: "Home / Away", ..row.clone() }
+    let path = freemix.protocol.ListEditRow { item: 3, index: 2, order: 2, title: .Some("/Users/secret/b.mov"), label: "b", ..row.clone() }
+    .ListEdit(freemix.protocol.ListEditMessage { request_id: "q", server: adt_server(), revision: 7, reply: .Items { sheet: freemix.protocol.ListEditSheet {
+        input: 5, name: "Reel", total: 4, matches: 4, offset: 0, rows: [row, titled, path], options, active: 1, cycle: ADT_BIG, playing: true, ended: false,
+        ready: true, on_air: true, locked: false, clock: .Some(freemix.protocol.ListEditClock { position_ms: 5, duration_ms: .None }),
+        known_ms: ADT_BIG, unknown: 1,
+    } } })
+}
+
+test "agent definition: media lists never name a file" {
+    let text = adt_read("medialists.get", "{'input':'5'}", adt_list(.Some("asset://secret.mov")))
+    assert !text.contains("secret") && !text.contains("asset:") && !text.contains("uri") && text.contains("Home / Away")
+    let page = adt_json(text)
+    assert agent_int(page, "next")? == 3 && agent_text(page, "knownMs")? == "${ADT_BIG}" && page.get("durationMs")?.is_null()
+    let row = page.get("rows")?.at(0)?
+    assert agent_text(row, "label")? == "Item 1" && !agent_bool(row, "hasTitle")? && agent_text(row, "fileRate")? == "30000/1001"
+    assert agent_text(page.get("rows")?.at(2)?, "label")? == "Item 3"
+    assert agent_text(page.get("options")?, "shuffleSeed")? == "${ADT_BIG}" && agent_text(page.get("options")?, "transition")? == "dip"
+    assert adt_read("medialists.get", "{'input':'6'}", adt_list(.None)) == "error bad_answer"
+    assert adt_read("medialists.list", "{}", adt_list(.None)) == "error bad_answer"
+    assert adt_read("medialists.get", "{'input':'5','offset':3,'at':'6'}", adt_list(.None)) == "error stale_page"
+    // A search by an editor would match addresses.
+    let specs: Vec<AgentSpec> = []
+    ad_list_specs(mut specs)
+    for s in specs { for p in s.params { assert p.name != "uri" && p.name != "folder" && (p.name != "search" || s.role == .Operator) } }
+}
+
+test "agent definition: media list edits refuse unclear arguments" {
+    let .Some(.ListEdit { operation }) = adt_change("medialists.rename", "{'input':'5','item':'1','clear':true}") else {
+        assert false
+        return
+    }
+    assert operation.operation == (.Rename { item: 1, title: .None })
+    for text in ["{'input':'5','item':'1'}", "{'input':'5','item':'1','clear':true,'title':'a'}", "{'input':'5','item':'1','title':' '}"] {
+        assert adt_refusal("medialists.rename", text) == "invalid_argument"
+    }
+    assert adt_refusal("medialists.trim", "{'input':'5','item':'1','markIn':9,'markOut':9}") == "invalid_argument"
+    assert adt_refusal("medialists.remove", "{'input':'5','items':[]}") == "invalid_argument"
+    assert adt_refusal("medialists.reorder", "{'input':'5','items':['1','1']}") == "invalid_argument"
+    assert adt_refusal("medialists.select", "{'input':'5','item':'4294967296'}") == "invalid_argument"
+    assert adt_refusal("medialists.live", "{'search':'a'}") == "invalid_argument"
+    assert adt_refusal("medialists.get", "{'input':'5','offset':3}") == "invalid_argument"
+}
+
+priv fn adt_rules(rules: Vec<freemix.protocol.TriggerEditRule>) -> freemix.protocol.ServerMessage {
+    .TriggerEdit(freemix.protocol.TriggerEditMessage { request_id: "q", server: adt_server(), revision: 7, reply: .Sheet { sheet: freemix.protocol.TriggerEditSheet {
+        input: 2, generation: ADT_BIG, fingerprint: freemix.protocol.trigger_edit_fingerprint(rules.view_of()), locked: false, next_rule: 0,
+        rows: rules.map { rule => freemix.protocol.TriggerEditRow { rule: rule.clone(), state: .Held, issue: .Some("shortcut_disabled") } },
+    } } })
+}
+
+test "agent definition: trigger rules keep their guards and every event" {
+    let cases: Vec<(str, freemix.protocol.TriggerEditEvent)> = [
+        ("'event':'transition_in'", .TransitionIn), ("'event':'transition_out'", .TransitionOut), ("'event':'overlay_in'", .OverlayIn),
+        ("'event':'overlay_out'", .OverlayOut), ("'event':'completed'", .Completed), ("'event':'replay_completed'", .ReplayCompleted),
+        ("'event':'playback_time','frames':4", .PlaybackTime { frames: 4 }), ("'event':'playback_remaining','frames':4", .PlaybackRemaining { frames: 4 }),
+        ("'event':'countdown_completed','clock':'Break'", .CountdownCompleted { clock: "Break" }),
+        ("'event':'countdown_time','clock':'Break','valueMs':-5", .CountdownTime { clock: "Break", value_ms: -5 }),
+        ("'event':'countdown_remaining','clock':'Break','valueMs':5", .CountdownRemaining { clock: "Break", remaining_ms: 5 }),
+    ]
+    let head = "'input':'2','generation':'${ADT_BIG}','fingerprint':'9','rule':'${ADT_BIG}','shortcut':'3','enabled':false"
+    for (text, event) in cases {
+        let .Some(.TriggerEdit { operation }) = adt_change("triggers.replace", "{${head},${text},'delayFrames':2}") else {
+            assert false
+            return
+        }
+        assert operation.input == 2 && operation.generation == ADT_BIG && operation.fingerprint == 9
+        let .Replace { rule } = operation.operation else {
+            assert false
+            return
+        }
+        assert rule == (freemix.protocol.TriggerEditRule { rule: ADT_BIG, event: event.clone(), shortcut: 3, enabled: false, delay_frames: 2 })
+        let shown = freemix.protocol.TriggerEditRule { enabled: true, ..rule.clone() }
+        let sheet = adt_read("triggers.get", "{'input':'2'}", adt_rules([shown]))
+        let words = text.replace("'", "\"").split(",")
+        assert sheet.contains(words[0]) && sheet.contains("\"state\":\"held\"") && sheet.contains("\"nextRule\":null")
+        assert sheet.contains("\"generation\":\"${ADT_BIG}\"") && sheet.contains("\"issue\":\"shortcut_disabled\"")
+    }
+    for text in [
+        "'event':'completed','frames':4", "'event':'playback_time'", "'event':'playback_time','frames':0", "'event':'countdown_time','clock':'a'",
+        "'event':'countdown_remaining','clock':'a','valueMs':0", "'event':'completed','whileActive':true", "'event':'started'",
+        "'event':'completed','delayFrames':90001",
+    ] {
+        assert adt_refusal("triggers.add", "{${head},${text}}") == "invalid_argument"
+    }
+    assert adt_refusal("triggers.remove", "{'input':'2','generation':'4','fingerprint':'4294967296','rule':'1'}") == "invalid_argument"
+    assert adt_read("triggers.get", "{'input':'3'}", adt_rules([])) == "error bad_answer"
+    assert adt_read("triggers.list", "{}", adt_rules([])) == "error bad_answer"
+}
+
+priv fn adt_design(reply: freemix.protocol.TitleDesignReply) -> freemix.protocol.ServerMessage {
+    .TitleDesign(freemix.protocol.TitleDesignMessage { request_id: "q", server: adt_server(), input: freemix.protocol.WireInputId { value: 3 },
+        revision: 7, reply: reply.clone() })
+}
+
+priv fn adt_element(id: u64, kind: freemix.protocol.WireDesignKind) -> freemix.protocol.WireDesignElement {
+    let ink = freemix.protocol.WireDesignColor { red: 1, green: 2, blue: 3, alpha: 4 }
+    freemix.protocol.WireDesignElement { id, name: "Box ${id}", x: -4, y: 5, width: 10, height: 20, z: -1, visible: true, opacity: 9, color_field: .Some(ADT_BIG),
+        style: freemix.protocol.WireDesignStyle { family: "Sans", weight: .Medium, size: 20, color: ink, spacing: -1, line_height: 0, horizontal: .End,
+            vertical: .Center, background: .Some(ink), outline: .Some(freemix.protocol.WireDesignOutline { color: ink, width: 2 }),
+            shadow: .Some(freemix.protocol.WireDesignShadow { color: ink, x: -2, y: 3 }), fit_min: 8, width_permille: 1_000, max_lines: 1, ellipsis: "..." },
+        kind: kind.clone() }
+}
+
+test "agent definition: a title element can be sent back as it was read" {
+    let ink = freemix.protocol.WireDesignColor { red: 1, green: 2, blue: 3, alpha: 4 }
+    let kinds: Vec<freemix.protocol.WireDesignKind> = [
+        .Text { field: .Some(ADT_BIG), runs: [] }, .Image { field: 2, fit: .None, placeholder: ink },
+        .Shape { shape: .Ellipse, fill: ink, stroke: ink, stroke_width: 1, radius: 2 },
+        .Clock { production: .None, down: true, start_ms: ADT_BIG, at_ms: 0, format: .MinutesSecondsTenths },
+        .Clock { production: .Some("Break"), down: false, start_ms: 0, at_ms: 1, format: .MinutesSeconds },
+        .Ticker { field: 2, right: true, speed: 90, gap: 4, at_ms: ADT_BIG },
+    ]
+    let rows: Vec<freemix.protocol.WireDesignElement> = []
+    for i in 0..kinds.len() { rows.push(adt_element(i + 1, kinds[i])) }
+    let page = adt_json(adt_read("designs.elements", "{'title':'3','at':'7'}", adt_design(.Elements { offset: 0, rows: rows.clone() })))
+    assert agent_int(page, "next")? == 6
+    for i in 0..rows.len() {
+        let text = page.get("rows")?.at(i)?.encode()
+        assert !text.contains("null")
+        let .Some(.TitleDesign { operation: .Edit { input, edits } }) = adt_change("designs.putElement", "{'title':'3','definition':${text}}") else {
+            assert false
+            return
+        }
+        assert input.value == 3 && edits.len() == 1 && edits[0] == (.PutElement { element: rows[i].clone() })
+    }
+    let run = freemix.protocol.WireDesignRun { text: "Styled", family: "Sans", weight: .Bold, size: 9, color: ink, spacing: 0, line_height: 0 }
+    let styled = adt_json(adt_read("designs.elements", "{'title':'3','at':'7'}", adt_design(.Elements { offset: 0,
+        rows: [adt_element(1, .Text { field: .None, runs: [run] })] }))).get("rows")?.at(0)?.encode()
+    assert styled.contains("\"runs\":[\"Styled\"]") && adt_refusal("designs.putElement", "{'title':'3','definition':${styled}}") == "unsupported"
+    for (from, to) in [("'kind':'text'", "'kind':'image'"), ("'field':'1'", "'field':'1','speed':3"), ("'weight':'bold'", "'weight':'heavy'"),
+        ("'element':'1'", "'element':'0'"), ("'z':0,", ""), ("'x':0", "'x':0,'asset':'asset://a.png'")] {
+        assert adt_refusal("designs.putElement", "{'title':'3','definition':${ADT_ELEMENT.replace(from, to)}}") == "invalid_argument"
+    }
+}
+
+test "agent definition: designs hide assets and pages keep to one revision" {
+    let ink = freemix.protocol.WireDesignColor { red: 0, green: 0, blue: 0, alpha: 0 }
+    let overview = adt_design(.Overview { overview: freemix.protocol.TitleDesignOverview { name: "Lower", width: 1_920, height: 1_080, background: ink,
+        fonts: [freemix.protocol.WireDesignFont { family: "House", weight: .Black, asset: "asset://private/house.ttf" }], elements: 2, fields: 1, groups: 0 } })
+    let text = adt_read("designs.get", "{'title':'3'}", overview)
+    assert text.contains("\"family\":\"House\"") && text.contains("\"weight\":\"black\"") && !text.contains("private")
+    // A page asked for at an older revision is answered with the overview.
+    assert adt_read("designs.elements", "{'title':'3','at':'6'}", overview) == "error stale_page"
+    assert adt_read("designs.elements", "{'title':'3','at':'7'}", overview) == "error bad_answer"
+    let fields = adt_design(.Fields { offset: 0, rows: [
+        freemix.protocol.WireDesignField { id: ADT_BIG, name: "Logo", exposed: true, value: .Image { asset: .Some("asset://private/logo.png") } },
+        freemix.protocol.WireDesignField { id: 2, name: "Score", exposed: false, value: .Number { value: -9_007_199_254_740_993 } },
+    ] })
+    let shown = adt_read("designs.fields", "{'title':'3','at':'7'}", fields)
+    assert shown.contains("\"field\":\"${ADT_BIG}\"") && shown.contains("\"number\":\"-9007199254740993\"") && !shown.contains("private")
+    assert adt_read("designs.fields", "{'title':'3','at':'7','offset':1}", fields) == "error bad_answer"
+    assert adt_read("designs.get", "{'title':'4'}", overview) == "error bad_answer"
+    assert adt_read("designs.get", "{'title':'3'}", adt_design(.NotDesigned)) == "error unsupported"
+    assert adt_read("designs.get", "{'title':'3'}", adt_design(.UnknownTitle)) == "error not_found"
+    for value in ["", ",'text':'a','number':'1'", ",'number':'1.5'", ",'color':{'red':1}"] {
+        assert adt_refusal("designs.putField", "{'title':'3','field':'1','name':'Name','exposed':true${value}}") == "invalid_argument"
+    }
+    assert adt_refusal("designs.create", "{'title':'3','name':'A','preset':'sports','width':1920,'height':1080}") == "invalid_argument"
+    assert adt_refusal("designs.create", "{'title':'3','name':'A','preset':'blank','width':63,'height':1080}") == "invalid_argument"
+    assert adt_refusal("designs.putGroup", "{'title':'3','group':'1','name':'A','parent':'1','elements':[],'visible':true,'opacity':1}") == "invalid_argument"
+}
+
+test "agent definition: other servers are refused and unrelated frames are ignored" {
+    let answers: Vec<(str, str, freemix.protocol.ServerMessage)> = [
+        ("cuesheets.get", "{'list':'1'}", adt_sheet([])), ("medialists.get", "{'input':'5'}", adt_list(.None)),
+        ("triggers.get", "{'input':'2'}", adt_rules([])), ("designs.groups", "{'title':'3','at':'7'}", adt_design(.Groups { offset: 0, rows: [] })),
+    ]
+    for (path, args, msg) in answers {
+        let good = adt_read(path, args, msg)
+        assert good.starts_with("{") && adt_read(path, args, msg, "q", 2) == "error bad_answer" && adt_read(path, args, msg, "other") == "none"
+        for (other, more, _) in answers { if other != path { assert adt_read(other, more, msg) == "error bad_answer" } }
+    }
+    assert adt_read("cuesheets.get", "{'list':'2'}", adt_sheet([])) == "error bad_answer"
+    assert adt_read("cuesheets.get", "{'list':'1','offset':1,'at':'6'}", adt_sheet([], 1)) == "error stale_page"
+    let refused = freemix.protocol.ErrorMessage { request_id: .Some("q"), current_revision: .None,
+        error: freemix.protocol.StructuredError.new("permission_denied", "secret /Users/x", false) }
+    assert adt_read("designs.get", "{'title':'3'}", .Error(refused.clone())) == "error permission_denied"
+    assert adt_read("designs.get", "{'title':'3'}", .Error(refused), "other") == "none"
+}

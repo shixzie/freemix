@@ -15,6 +15,7 @@ Package {
         Dep { name: "freemix.client" }
         Dep { name: "freemix.routing" }
         Dep { name: "freemix.control" }
+        Dep { name: "freemix.studio" }
         Dep { name: "freemix.transport" }
         Dep { name: "freemix.titles" }
     ]

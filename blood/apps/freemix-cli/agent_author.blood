@@ -1,0 +1,134 @@
+namespace freemix_cli_main
+
+// Authoring for agents: scenes as project members, colour grades, the overlay
+// desk and the processing racks. Each method is one typed request or one
+// durable command that names the revision it was planned against. Everything
+// here is pure, as in `agent_graphics.blood`, whose page rules it shares.
+
+priv fn agent_author_specs(mut out: Vec<AgentSpec>) {
+    au_scene_specs(mut out)
+    au_grade_specs(mut out)
+    au_overlay_specs(mut out)
+    au_dsp_specs(mut out)
+}
+
+/// Asked before the other families: `scenes.` belongs to the layer methods,
+/// apart from these four.
+priv fn agent_author_owns(path: str) -> bool {
+    path is "scenes.create" | "scenes.rename" | "scenes.duplicate" | "scenes.remove" ||
+        path.starts_with("grades.") || path.starts_with("overlayDesk.") || path.starts_with("dsp.")
+}
+
+/// The ranges in the specs are checked first, so no conversion below can trap.
+priv fn agent_author_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    au_check(path, args)?
+    if path.starts_with("scenes.") { return au_scene_plan(path, args)? }
+    if path.starts_with("grades.") { return au_grade_plan(path, args, id)? }
+    if path.starts_with("overlayDesk.") { return au_overlay_plan(path, args, id)? }
+    if path.starts_with("dsp.") { return au_dsp_plan(path, args, id)? }
+    fail agent_unsupported()
+}
+
+/// `None` for a frame that is not about this request. A frame with this
+/// request's id that does not answer it is an error.
+priv fn agent_author_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
+    msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    match msg {
+        .GradeDesk(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.GradeDeskRequest(asked)) = agent_author_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() || !m.answers(asked) { fail gx_mismatch() }
+            gx_same_revision(asked.query.at, m.revision)?
+            let data = au_grade_data(m.reply)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .OverlayDesk(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.OverlayDeskRequest(asked)) = agent_author_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() || !m.answers(asked) { fail gx_mismatch() }
+            gx_same_revision(asked.query.at, m.revision)?
+            let data = au_overlay_data(m.reply)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .DspDesk(m) => {
+            if m.request_id != id { return .None }
+            let .Ask(.DspDeskRequest(asked)) = agent_author_plan(path, args, id)? else { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() || m.state.input != asked.query.input { fail gx_mismatch() }
+            let data = au_dsp_data(m.state)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .Error(e) => {
+            if e.request_id != .Some(id.clone()) { return .None }
+            // Another family's request is not ours to report.
+            let _ = agent_author_plan(path, args, id)?
+            fail gx_refused(e.error)
+        },
+        _ => .None,
+    }
+}
+
+// ---- Shared --------------------------------------------------------------
+
+priv fn au_check(path: str, args: std.json.Value) fails { AgentError } {
+    let specs: Vec<AgentSpec> = []
+    agent_author_specs(mut specs)
+    for spec in specs {
+        if spec.path != path { continue }
+        agent_validate_values(spec.params, args)?
+        return
+    }
+    fail agent_unsupported()
+}
+
+priv fn au_with(first: Vec<AgentParam>, more: Vec<AgentParam>) -> Vec<AgentParam> {
+    let out = first.clone()
+    for p in more { out.push(p.clone()) }
+    move out
+}
+
+priv fn au_u32(args: std.json.Value, name: str) -> u32 fails { AgentError } { agent_int(args, name)?.to_u32() }
+priv fn au_i32(args: std.json.Value, name: str) -> i32 fails { AgentError } { agent_int(args, name)?.to_i32() }
+
+/// An optional switch that is off when it is left out.
+priv fn au_flag(args: std.json.Value, name: str) -> bool fails { AgentError } {
+    if !agent_has(args, name) { return false }
+    agent_bool(args, name)?
+}
+
+priv fn au_optional_text(args: std.json.Value, name: str) -> Option<str> fails { AgentError } {
+    if !agent_has(args, name) { return .None }
+    .Some(agent_text(args, name)?)
+}
+
+/// The daemon already leaves out paths and addresses. Another one might not.
+priv fn au_label(name: str, fallback: str) -> str {
+    let private = name.contains("://") || name.contains("\\") || name.starts_with("/") || name.starts_with("~/")
+    if private { fallback.clone() } else { name.clone() }
+}
+
+// ---- Scenes --------------------------------------------------------------
+
+priv fn au_scene_specs(mut out: Vec<AgentSpec>) {
+    let scene = agent_param("scene", .Id, "Scene ID from scenes.list.")
+    let limit = AgentKind.Text { bytes: freemix.protocol.MAX_SCENE_NAME_BYTES }
+    out.push(agent_spec("scenes.create", "Creates an empty scene. The receipt has no scene ID: read scenes.list again to find it.",
+        .Graphics, GX_EDIT, true, [agent_param("name", limit, "Unused scene name. Without it the show picks one.", true)]))
+    out.push(agent_spec("scenes.rename", "Renames a scene.", .Graphics, GX_EDIT, true,
+        [scene.clone(), agent_param("name", limit, "Unused scene name.")]))
+    out.push(agent_spec("scenes.duplicate", "Copies a scene with its layers, keyframes, virtual set and layer grades. Read scenes.list again for the new ID.",
+        .Graphics, GX_EDIT, true, [scene.clone(), agent_param("name", limit, "Unused name of the copy. Without it the show picks one.", true)]))
+    out.push(agent_spec("scenes.remove", "Removes a scene. Refused while an input, layer, output, cue or shortcut needs it, or while it is animated, graded or a virtual set.",
+        .Graphics, GX_EDIT, true, [scene]))
+}
+
+priv fn au_scene_plan(path: str, args: std.json.Value) -> AgentPlan fails { AgentError } {
+    let request: freemix.protocol.SceneLifecycleRequest = match path {
+        "scenes.create" => .Create { name: au_optional_text(args, "name")? },
+        "scenes.rename" => .Rename { scene: gx_scene_id(args)?, name: agent_text(args, "name")? },
+        "scenes.duplicate" => .Duplicate { scene: gx_scene_id(args)?, name: au_optional_text(args, "name")? },
+        "scenes.remove" => .Remove { scene: gx_scene_id(args)? },
+        _ => fail agent_unsupported(),
+    }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Change(.SceneLifecycle { request })
+}

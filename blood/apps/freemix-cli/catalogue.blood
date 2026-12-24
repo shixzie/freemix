@@ -5,14 +5,17 @@ priv struct InputList {
     revision: u64
     inputs: Vec<freemix.protocol.InputStatus>
     input_categories: Vec<freemix.protocol.InputCategoryStatus>
+    frozen_inputs: Vec<freemix.protocol.WireInputId> = []
+    freeze_states: Vec<freemix.protocol.InputFreezeStatus> = []
 }
 
 priv fn input_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
     if json {
-        let list = InputList { revision: s.revision, inputs: s.inputs.clone(), input_categories: s.input_categories.clone() }
+        let list = InputList { revision: s.revision, inputs: s.inputs.clone(), input_categories: s.input_categories.clone(),
+            frozen_inputs: s.frozen_inputs.clone(), freeze_states: s.freeze_states.clone() }
         return "${std.json.encode(list)}\n"
     }
-    "revision=${s.revision}\n${freemix.routing.catalogue_text(s.inputs, s.input_categories)}"
+    "revision=${s.revision}\n${freemix.routing.catalogue_text(s.inputs, s.input_categories, s.frozen_inputs, s.freeze_states)}"
 }
 
 /// Keep project settings the offline engine cannot realize byte-for-byte.

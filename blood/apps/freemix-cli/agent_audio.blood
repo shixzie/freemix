@@ -1,0 +1,470 @@
+namespace freemix_cli_main
+
+// The mixer, microphone gain sharing and audio plugins for agents. Every
+// change sets a control to an absolute value and is a revisioned command.
+// Channels and plugin slots count from 1 here, as on the desks, and from 0 on
+// the wire. `agent_audio_reply.blood` reads the answers.
+
+/// Rows in one answer unless `limit` says otherwise, and at most.
+priv const AGENT_AUDIO_ROWS: i64 = 32
+priv const AGENT_AUDIO_MAX_ROWS: i64 = 64
+priv const AGENT_AUDIO_VALUE_BYTES: u64 = 48
+
+priv fn agent_audio_letters() -> Vec<str> { ["A", "B", "C", "D", "E", "F", "G"] }
+
+priv fn agent_audio_page(what: str) -> Vec<AgentParam> {
+    [agent_param("offset", .Int { low: 0, high: freemix.protocol.MAX_MIXER_STRIPS.to_i64() },
+        "Position of the first ${what}, from next_offset. Default 0. Start again if the revision changes between pages.", true),
+        agent_param("limit", .Int { low: 1, high: AGENT_AUDIO_MAX_ROWS }, "Most rows to return. Default ${AGENT_AUDIO_ROWS}.", true)]
+}
+
+priv fn agent_audio_gain_param(name: str, about: str, high: i32 = freemix.protocol.MAX_MIXER_GAIN_MILLIDB) -> AgentParam {
+    agent_param(name, .Int { low: freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_i64(), high: high.to_i64() }, about)
+}
+
+priv fn agent_audio_strip_spec(name: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
+    let params: Vec<AgentParam> = [agent_param("input", .Id, "Input ID from mixer.get.")]
+    for param in more { params.push(param.clone()) }
+    agent_spec("mixer.${name}", about, .Audio, "audio", true, params)
+}
+
+priv fn agent_audio_patch_spec(name: str, about: str, more: Vec<AgentParam> = []) -> AgentSpec {
+    let params: Vec<AgentParam> = [agent_param("input", .Id, "Input ID from mixer.get.")]
+    for param in more { params.push(param.clone()) }
+    agent_spec("mixer.${name}", "${about} A project edit.", .Graphics, "edit", true, params)
+}
+
+priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
+    let gain = agent_audio_gain_param("gain_millidb", "Fader in thousandths of a dB: 0 is unity, -6000 is -6 dB, -96000 is silent.")
+    let muted = agent_param("muted", .Flag, "true silences it, false lets it be heard.")
+    let enabled = agent_param("enabled", .Flag, "true turns it on, false off.")
+    let aux = agent_param("aux", .Choice(agent_audio_letters()), "Aux bus.")
+    let bus = agent_param("bus", .Id, "Bus ID from mixer.buses.")
+    let side = freemix.protocol.MAX_MIXER_PAN_BP.to_i64()
+    let sides = "Hundredths of a percent: -${side} is left, 0 the centre, ${side} right."
+    let restarts = "Restarts the strip's filters and plugins, so avoid it while the strip is audible."
+
+    out.push(agent_spec("mixer.get", "Read input strips with faders, mutes, solos, aux sends and processing switches, and the Master and aux bus faders.",
+        .Audio, "inspect", false, agent_audio_page("strip")))
+    out.push(agent_spec("mixer.buses", "Read the project's audio buses with their faders and mutes, and the Master and aux bus faders.",
+        .Audio, "inspect", false, agent_audio_page("bus")))
+    out.push(agent_spec("mixer.patch", "Read which source channels one strip hears on its left and right side.",
+        .Graphics, "inspect", false, [agent_param("input", .Id, "Input ID.")]))
+
+    out.push(agent_audio_strip_spec("gain", "Set the fader of an input strip. Heard at once.", [gain.clone()]))
+    out.push(agent_audio_strip_spec("mute", "Mute or unmute an input strip. Heard at once.", [muted.clone()]))
+    out.push(agent_audio_strip_spec("solo", "Solo an input strip or end its solo. If the project solos in place, this silences the other strips on Program.",
+        [agent_param("soloed", .Flag, "true solos it, false ends it.")]))
+    out.push(agent_spec("mixer.clear_solo", "End the solo of every input strip. Group solos stay.", .Audio, "audio", true))
+    out.push(agent_audio_strip_spec("follow_video", "Choose whether a strip is only heard while its input is on air.",
+        [agent_param("follow_video", .Flag, "true follows the picture, false is always open.")]))
+    out.push(agent_audio_strip_spec("pan", "Set the pan of an input strip.", [agent_param("pan_bp", .Int { low: -side, high: side }, sides)]))
+    out.push(agent_audio_strip_spec("balance", "Set the left and right balance of an input strip.",
+        [agent_param("balance_bp", .Int { low: -side, high: side }, sides)]))
+    out.push(agent_audio_strip_spec("delay", "Set the delay of an input strip. The change is briefly audible.",
+        [agent_param("delay_samples", .Int { low: 0, high: freemix.protocol.MAX_MIXER_DELAY_SAMPLES.to_i64() }, "Samples at 48 kHz: 48 are one millisecond.")]))
+    out.push(agent_audio_strip_spec("master_send", "Send an input strip to Master, or stop sending it there.", [enabled.clone()]))
+    out.push(agent_audio_strip_spec("aux_send", "Turn the send from an input strip to an aux bus on or off.", [aux.clone(), enabled.clone()]))
+    out.push(agent_audio_strip_spec("aux_level", "Set the level of the send from an input strip to an aux bus.", [aux.clone(),
+        agent_audio_gain_param("level_millidb", "Level in thousandths of a dB. 0 is unity.", freemix.protocol.MAX_MIXER_SEND_MILLIDB)]))
+    out.push(agent_audio_strip_spec("aux_pre_fader", "Take the send from an input strip to an aux bus before or after the strip's fader.",
+        [aux.clone(), agent_param("pre_fader", .Flag, "true is before the fader, false after it.")]))
+
+    out.push(agent_audio_strip_spec("dsp_bypass", "Bypass all processing of an input strip. ${restarts}",
+        [agent_param("bypass", .Flag, "true skips the processing, false uses it.")]))
+    out.push(agent_audio_strip_spec("dsp_delay", "Set the processing delay of an input strip. ${restarts}",
+        [agent_param("delay_us", .Int { low: 0, high: freemix.protocol.MAX_MIXER_DSP_DELAY_US.to_i64() }, "Microseconds. 0 turns it off.")]))
+    out.push(agent_audio_strip_spec("dsp_invert", "Invert the polarity of an input strip. ${restarts}",
+        [agent_param("inverted", .Flag, "true inverts it.")]))
+    out.push(agent_audio_strip_spec("dsp_high_pass", "Set the high-pass filter of an input strip. ${restarts}", [enabled.clone(),
+        agent_param("frequency_hz", .Int { low: freemix.protocol.MIN_MIXER_HIGH_PASS_HZ.to_i64(), high: freemix.protocol.MAX_MIXER_HIGH_PASS_HZ.to_i64() }, "Cutoff in Hz.")]))
+    out.push(agent_audio_strip_spec("dsp_eq", "Turn the saved EQ of an input strip on or off. ${restarts}", [enabled.clone()]))
+    out.push(agent_audio_strip_spec("dsp_gate", "Set the noise gate of an input strip. ${restarts}", [enabled.clone(),
+        agent_param("threshold_millidb", .Int { low: freemix.protocol.MIN_MIXER_GATE_MILLIDB.to_i64(), high: 0 }, "Threshold in thousandths of a dB.")]))
+    out.push(agent_audio_strip_spec("dsp_compressor", "Turn the saved compressor of an input strip on or off. ${restarts}", [enabled.clone()]))
+    out.push(agent_audio_strip_spec("dsp_limiter", "Set the limiter of an input strip. ${restarts}", [enabled,
+        agent_param("ceiling_millidb", .Int { low: freemix.protocol.MIN_MIXER_CEILING_MILLIDB.to_i64(), high: 0 }, "Ceiling in thousandths of a dB.")]))
+
+    out.push(agent_spec("mixer.bus_gain", "Set the fader of a project audio bus. Heard at once.", .Audio, "audio", true, [bus.clone(), gain.clone()]))
+    out.push(agent_spec("mixer.bus_mute", "Mute or unmute a project audio bus. Heard at once.", .Audio, "audio", true, [bus, muted.clone()]))
+    out.push(agent_spec("mixer.master_gain", "Set the Master fader: the level of the whole Program sound.", .Audio, "audio", true, [gain.clone()]))
+    out.push(agent_spec("mixer.master_mute", "Mute or unmute Master: the whole Program sound.", .Audio, "audio", true, [muted.clone()]))
+    out.push(agent_spec("mixer.aux_gain", "Set the fader of an aux bus.", .Audio, "audio", true, [aux.clone(), gain]))
+    out.push(agent_spec("mixer.aux_mute", "Mute or unmute an aux bus.", .Audio, "audio", true, [aux.clone(), muted]))
+    out.push(agent_spec("mixer.aux_name", "Rename an aux bus. A project edit.", .Graphics, "edit", true, [aux,
+        agent_param("name", .Text { bytes: freemix.protocol.MAX_MIXER_AUX_NAME_BYTES }, "New name, without control characters.")]))
+
+    let most = freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_i64()
+    let channels = agent_param("channels", .Int { low: 1, high: most },
+        "The source's exact channel count, as in mixer.patch. With another count the strip has no sound, so never guess it.")
+    let channel = agent_param("channel", .Int { low: 1, high: most }, "Source channel, counted from 1.")
+    let to = agent_param("side", .Choice(["left", "right"]), "Side of the strip.")
+    out.push(agent_audio_patch_spec("set_patch", "Replace the whole channel map of an input strip.", [channels.clone(),
+        agent_param("routes", .Array { limit: 2 * freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_u64() },
+            "Every route as {channel, side, gain_millidb, inverted}, as mixer.patch returns them. A side without routes is silent.")]))
+    out.push(agent_audio_patch_spec("route", "Add or change one route in the channel map of an input strip.", [channels.clone(), channel.clone(), to.clone(),
+        agent_audio_gain_param("gain_millidb", "Level in thousandths of a dB. 0 is unity.", freemix.protocol.MAX_CHANNEL_PATCH_GAIN_MILLIDB),
+        agent_param("inverted", .Flag, "true inverts the polarity.")]))
+    out.push(agent_audio_patch_spec("unroute", "Remove one route from the channel map of an input strip.", [channels, channel, to]))
+    out.push(agent_audio_patch_spec("reset_patch", "Remove the channel map, so the strip follows the source's own layout."))
+}
+
+priv fn agent_audio_mic_spec(name: str, about: str, more: Vec<AgentParam> = []) -> AgentSpec {
+    let params: Vec<AgentParam> = [agent_param("fingerprint", .Counter, "From mic.get. Refused if the groups changed since; it changes with every edit.")]
+    for param in more { params.push(param.clone()) }
+    agent_spec("mic.${name}", "${about} A project edit that is heard at once.", .Audio, "edit", true, params)
+}
+
+priv fn agent_audio_mic_specs(mut out: Vec<AgentSpec>) {
+    let group = agent_param("group", .Int { low: 1, high: freemix.protocol.MAX_MIC_DESK_GROUPS.to_i64() }, "Group number.")
+    let enabled = agent_param("enabled", .Flag, "true turns it on, false off.")
+    let level = AgentKind.Int { low: freemix.protocol.MIN_MIC_DESK_MILLIDB, high: 0 }
+    out.push(agent_spec("mic.get", "Read the microphone gain sharing groups, their members and live shares. live is null until the mixer runs with these groups.",
+        .Audio, "inspect", false))
+    out.push(agent_audio_mic_spec("enable_group", "Turn a microphone group on or off.", [group.clone(), enabled.clone()]))
+    out.push(agent_audio_mic_spec("set_group", "Add a microphone group, or replace the one with this number and all of its members.", [group.clone(),
+        agent_param("name", .Text { bytes: freemix.protocol.MAX_MIC_DESK_NAME_BYTES }, "Group name."), enabled.clone(),
+        agent_param("response_us", .Int { low: freemix.protocol.MIN_MIC_DESK_RESPONSE_US.to_i64(), high: freemix.protocol.MAX_MIC_DESK_RESPONSE_US.to_i64() },
+            "How quickly shares move, in microseconds. 30000 is usual."),
+        agent_param("hold_us", .Int { low: 0, high: freemix.protocol.MAX_MIC_DESK_HOLD_US.to_i64() }, "How long a microphone stays open, in microseconds. 300000 is usual."),
+        agent_param("threshold_millidb", level, "Level that opens a microphone, in thousandths of a dB. -50000 is usual."),
+        agent_param("priority_duck_millidb", level, "How far lower priorities are turned down, in thousandths of a dB. -20000 is usual, -96000 closes them."),
+        agent_param("hold_last", .Flag, "In silence, true keeps the last shares and false shares evenly."),
+        agent_param("members", .Array { limit: freemix.protocol.MAX_MIC_DESK_MEMBERS },
+            "Every member as {input, weight_milli, priority, enabled}, as mic.get returns them. An input can be in one group only."),
+    ]))
+    out.push(agent_audio_mic_spec("remove_group", "Remove a microphone group. Its members play at their own faders.", [group.clone()]))
+    out.push(agent_audio_mic_spec("assign", "Add an input to a microphone group, move it there, or replace its settings.", [
+        agent_param("input", .Id, "Input ID."), group,
+        agent_param("weight_milli", .Int { low: 1, high: freemix.protocol.MAX_MIC_DESK_WEIGHT_MILLI.to_i64() }, "Share in thousandths. 1000 is neutral."),
+        agent_param("priority", .Int { low: 0, high: freemix.protocol.MAX_MIC_DESK_PRIORITY.to_i64() }, "While a higher one is open, lower ones are turned down. 0 is usual."),
+        enabled,
+    ]))
+    out.push(agent_audio_mic_spec("unassign", "Take an input out of its microphone group.", [agent_param("input", .Id, "Input ID.")]))
+    out.push(agent_audio_mic_spec("clear", "Remove every microphone group. All strips play at their own faders."))
+}
+
+priv fn agent_audio_slot() -> AgentParam {
+    agent_param("slot", .Int { low: 1, high: freemix.protocol.MAX_PLUGIN_DESK_SLOTS.to_i64() }, "Place in the input's plugin chain, counted from 1.")
+}
+
+priv fn agent_audio_plugin_spec(name: str, about: str, more: Vec<AgentParam> = []) -> AgentSpec {
+    let params: Vec<AgentParam> = [agent_param("input", .Id, "Input ID from plugins.get."),
+        agent_param("generation", .Counter, "The input's generation from plugins.get."),
+        agent_param("fingerprint", .Counter, "The chain's fingerprint from plugins.get. Refused if the chain changed since; it changes with every edit."),
+        agent_audio_slot()]
+    for param in more { params.push(param.clone()) }
+    agent_spec("plugins.${name}", "${about} A project edit that is heard at once.", .Audio, "plugins", true, params)
+}
+
+priv fn agent_audio_plugin_specs(mut out: Vec<AgentSpec>) {
+    let name = agent_param("name", .Text { bytes: freemix.protocol.MAX_PLUGIN_DESK_NAME_BYTES }, "Parameter name, exactly as the plugin has it.")
+    out.push(agent_spec("plugins.get", "Read the inputs with audio plugins, their slots and how each one runs. Plugin state is never returned.",
+        .Audio, "inspect", false, agent_audio_page("input")))
+    out.push(agent_spec("plugins.parameters", "Read the saved parameters of one plugin. Parameters not listed are at the plugin's default.",
+        .Audio, "inspect", false, [agent_param("input", .Id, "Input ID from plugins.get."), agent_audio_slot()]))
+    out.push(agent_audio_plugin_spec("bypass", "Bypass a plugin or use it again.", [agent_param("bypassed", .Flag, "true skips the plugin, false uses it.")]))
+    out.push(agent_audio_plugin_spec("set_parameter", "Set one parameter of a plugin. The name is not checked: afterwards, edit_refused in plugins.get shows whether the plugin took it.",
+        [name.clone(), agent_param("value", .Text { bytes: AGENT_AUDIO_VALUE_BYTES }, "A decimal number as text, such as \"-3.5\", in the plugin's own unit.")]))
+    out.push(agent_audio_plugin_spec("reset_parameter", "Return one parameter to the plugin's default.", [name]))
+    out.push(agent_audio_plugin_spec("reset_state", "Forget the plugin's saved state, so it starts from its default."))
+    out.push(agent_audio_plugin_spec("move", "Move a plugin to another place in its chain, which changes the order of processing.",
+        [agent_param("to", .Int { low: 1, high: freemix.protocol.MAX_PLUGIN_DESK_SLOTS.to_i64() }, "New place, counted from 1.")]))
+}
+
+priv fn agent_audio_specs(mut out: Vec<AgentSpec>) {
+    agent_audio_mixer_specs(mut out)
+    agent_audio_mic_specs(mut out)
+    agent_audio_plugin_specs(mut out)
+}
+
+// ------------------------------- arguments -------------------------------
+
+/// Checks the range again, so no value can trap in a conversion.
+priv fn agent_audio_int(args: std.json.Value, name: str, low: i64, high: i64) -> i64 fails { AgentError } {
+    let n = agent_int(args, name)?
+    if n < low || n > high { fail agent_bad(name) }
+    n
+}
+
+priv fn agent_audio_offset(args: std.json.Value) -> u32 fails { AgentError } {
+    if !agent_has(args, "offset") { return 0 }
+    agent_audio_int(args, "offset", 0, freemix.protocol.MAX_MIXER_STRIPS.to_i64())?.to_u32()
+}
+
+priv fn agent_audio_limit(args: std.json.Value) -> u64 fails { AgentError } {
+    if !agent_has(args, "limit") { return AGENT_AUDIO_ROWS.to_u64() }
+    agent_audio_int(args, "limit", 1, AGENT_AUDIO_MAX_ROWS)?.to_u64()
+}
+
+priv fn agent_audio_input(args: std.json.Value) -> freemix.protocol.WireInputId fails { AgentError } {
+    freemix.protocol.WireInputId { value: agent_id(args, "input")? }
+}
+
+priv fn agent_audio_fingerprint(args: std.json.Value) -> u32 fails { AgentError } {
+    let n = agent_counter(args, "fingerprint")?
+    if n > 4_294_967_295 { fail agent_bad("fingerprint") }
+    n.to_u32()
+}
+
+priv fn agent_audio_aux(args: std.json.Value) -> u8 fails { AgentError } {
+    let letter = agent_text(args, "aux")?
+    let letters = agent_audio_letters()
+    for i in 0..letters.len() { if letters[i] == letter { return (i + 1).to_u8() } }
+    fail agent_bad("aux")
+}
+
+priv fn agent_audio_gain(args: std.json.Value, name: str, high: i32) -> i32 fails { AgentError } {
+    agent_audio_int(args, name, freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_i64(), high.to_i64())?.to_i32()
+}
+
+/// Slots and channels count from 1 for an agent.
+priv fn agent_audio_place(args: std.json.Value, name: str, count: u64) -> u32 fails { AgentError } {
+    (agent_audio_int(args, name, 1, count.to_i64())? - 1).to_u32()
+}
+
+/// An array's rows. The dispatcher does not look inside them, so each must be
+/// an object with exactly these members.
+priv fn agent_audio_rows(args: std.json.Value, name: str, limit: u64, fields: [str]) -> Vec<std.json.Value> fails { AgentError } {
+    let .Some(list) = args.get_view(name) else { fail agent_bad(name) }
+    if !list.is_array() || list.len() > limit { fail agent_bad(name) }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { fail agent_bad(name) }
+        if !row.is_object() || row.len() != fields.len() { fail agent_bad(name) }
+        for field in fields { if !agent_has(row, field) { fail agent_bad(name) } }
+        rows.push(row.to_owned())
+    }
+    move rows
+}
+
+/// Decimal digits only: no `nan`, `inf` or padding.
+priv fn agent_audio_value_bits(args: std.json.Value) -> u32 fails { AgentError } {
+    let text = agent_text(args, "value")?
+    if text.is_empty() || text.len() > AGENT_AUDIO_VALUE_BYTES { fail agent_bad("value") }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= '0' && b <= '9') && b != '-' && b != '+' && b != '.' && b != 'e' && b != 'E' { fail agent_bad("value") }
+    }
+    let value = std.num.parse_f32(text) catch { _ => fail agent_bad("value") }
+    if !std.f32.is_finite(value) { fail agent_bad("value") }
+    std.f32.to_bits(value)
+}
+
+/// Names the field only. The rest of a wire error may repeat a value.
+priv fn agent_audio_wire_bad(error: freemix.protocol.WireError) -> AgentError {
+    match error {
+        .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => agent_bad(field),
+        _ => agent_error("invalid_argument", "The arguments do not make a valid request."),
+    }
+}
+
+// -------------------------------- commands --------------------------------
+
+priv fn agent_audio_side(args: std.json.Value) -> freemix.protocol.ChannelPatchSide fails { AgentError } {
+    match agent_text(args, "side")? { "left" => .Left, "right" => .Right, _ => fail agent_bad("side") }
+}
+
+priv fn agent_audio_route(args: std.json.Value) -> freemix.protocol.ChannelPatchRoute fails { AgentError } {
+    freemix.protocol.ChannelPatchRoute {
+        source: agent_audio_place(args, "channel", freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_u64())?.to_u8(),
+        side: agent_audio_side(args)?,
+        gain_millidb: agent_audio_gain(args, "gain_millidb", freemix.protocol.MAX_CHANNEL_PATCH_GAIN_MILLIDB)?,
+        inverted: agent_bool(args, "inverted")?,
+    }
+}
+
+priv fn agent_audio_channels(args: std.json.Value) -> u8 fails { AgentError } {
+    agent_audio_int(args, "channels", 1, freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_i64())?.to_u8()
+}
+
+priv fn agent_audio_patch_change(name: str, args: std.json.Value) -> Option<freemix.protocol.ChannelPatchChange> fails { AgentError } {
+    match name {
+        "set_patch" => {
+            let map = freemix.protocol.ChannelPatchMap { channels: agent_audio_channels(args)? }
+            let limit = 2 * freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_u64()
+            for row in agent_audio_rows(args, "routes", limit, ["channel", "side", "gain_millidb", "inverted"])? {
+                map.routes.push(agent_audio_route(row)?)
+            }
+            .Some(.Set { map })
+        }
+        "route" => .Some(.Route { channels: agent_audio_channels(args)?, route: agent_audio_route(args)? }),
+        "unroute" => .Some(.Unroute {
+            channels: agent_audio_channels(args)?,
+            source: agent_audio_place(args, "channel", freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_u64())?.to_u8(),
+            side: agent_audio_side(args)?,
+        }),
+        "reset_patch" => .Some(.Reset),
+        _ => .None,
+    }
+}
+
+priv fn agent_audio_dsp_change(name: str, args: std.json.Value) -> freemix.protocol.MixerDspChange fails { AgentError } {
+    match name {
+        "dsp_bypass" => .Bypass { bypass: agent_bool(args, "bypass")? },
+        "dsp_delay" => .Delay { delay_us: agent_audio_int(args, "delay_us", 0, freemix.protocol.MAX_MIXER_DSP_DELAY_US.to_i64())?.to_u32() },
+        "dsp_invert" => .InvertPolarity { inverted: agent_bool(args, "inverted")? },
+        "dsp_high_pass" => .HighPass {
+            enabled: agent_bool(args, "enabled")?,
+            frequency_hz: agent_audio_int(args, "frequency_hz", freemix.protocol.MIN_MIXER_HIGH_PASS_HZ.to_i64(), freemix.protocol.MAX_MIXER_HIGH_PASS_HZ.to_i64())?.to_u32(),
+        },
+        "dsp_eq" => .Eq { enabled: agent_bool(args, "enabled")? },
+        "dsp_gate" => .Gate {
+            enabled: agent_bool(args, "enabled")?,
+            threshold_millidb: agent_audio_int(args, "threshold_millidb", freemix.protocol.MIN_MIXER_GATE_MILLIDB.to_i64(), 0)?.to_i32(),
+        },
+        "dsp_compressor" => .Compressor { enabled: agent_bool(args, "enabled")? },
+        "dsp_limiter" => .Limiter {
+            enabled: agent_bool(args, "enabled")?,
+            ceiling_millidb: agent_audio_int(args, "ceiling_millidb", freemix.protocol.MIN_MIXER_CEILING_MILLIDB.to_i64(), 0)?.to_i32(),
+        },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_audio_strip_change(name: str, args: std.json.Value) -> freemix.protocol.MixerStripChange fails { AgentError } {
+    let side = freemix.protocol.MAX_MIXER_PAN_BP.to_i64()
+    match name {
+        "gain" => .Gain { gain_millidb: agent_audio_gain(args, "gain_millidb", freemix.protocol.MAX_MIXER_GAIN_MILLIDB)? },
+        "mute" => .Mute { muted: agent_bool(args, "muted")? },
+        "solo" => .Solo { soloed: agent_bool(args, "soloed")? },
+        "follow_video" => .FollowVideo { follow_video: agent_bool(args, "follow_video")? },
+        "pan" => .Pan { pan_bp: agent_audio_int(args, "pan_bp", -side, side)?.to_i32() },
+        "balance" => .Balance { balance_bp: agent_audio_int(args, "balance_bp", -side, side)?.to_i32() },
+        "delay" => .Delay { delay_samples: agent_audio_int(args, "delay_samples", 0, freemix.protocol.MAX_MIXER_DELAY_SAMPLES.to_i64())?.to_u32() },
+        "master_send" => .MasterSend { enabled: agent_bool(args, "enabled")? },
+        "aux_send" => .AuxSend { aux: agent_audio_aux(args)?, change: .Enabled { enabled: agent_bool(args, "enabled")? } },
+        "aux_level" => .AuxSend {
+            aux: agent_audio_aux(args)?,
+            change: .Level { level_millidb: agent_audio_gain(args, "level_millidb", freemix.protocol.MAX_MIXER_SEND_MILLIDB)? },
+        },
+        "aux_pre_fader" => .AuxSend { aux: agent_audio_aux(args)?, change: .PreFader { pre_fader: agent_bool(args, "pre_fader")? } },
+        _ => .Dsp { change: agent_audio_dsp_change(name, args)? },
+    }
+}
+
+priv fn agent_audio_mixer_command(name: str, args: std.json.Value) -> freemix.protocol.MixerCommand fails { AgentError } {
+    let top = freemix.protocol.MAX_MIXER_GAIN_MILLIDB
+    match name {
+        "clear_solo" => return .ClearSolo,
+        "bus_gain" => return .Bus {
+            bus: freemix.protocol.WireBusId { value: agent_id(args, "bus")? }, change: .Gain { gain_millidb: agent_audio_gain(args, "gain_millidb", top)? },
+        },
+        "bus_mute" => return .Bus {
+            bus: freemix.protocol.WireBusId { value: agent_id(args, "bus")? }, change: .Mute { muted: agent_bool(args, "muted")? },
+        },
+        "master_gain" => return .Master { change: .Gain { gain_millidb: agent_audio_gain(args, "gain_millidb", top)? } },
+        "master_mute" => return .Master { change: .Mute { muted: agent_bool(args, "muted")? } },
+        "aux_gain" => return .Aux { aux: agent_audio_aux(args)?, change: .Gain { gain_millidb: agent_audio_gain(args, "gain_millidb", top)? } },
+        "aux_mute" => return .Aux { aux: agent_audio_aux(args)?, change: .Mute { muted: agent_bool(args, "muted")? } },
+        "aux_name" => return .Aux { aux: agent_audio_aux(args)?, change: .Name { name: agent_text(args, "name")? } },
+        _ => {},
+    }
+    if agent_audio_patch_change(name, args)? is .Some(change) {
+        return .Patch { command: freemix.protocol.ChannelPatchCommand { input: agent_audio_input(args)?, change: change.clone() } }
+    }
+    let change = agent_audio_strip_change(name, args)?
+    .Strip { input: agent_audio_input(args)?, change }
+}
+
+priv fn agent_audio_member(args: std.json.Value) -> freemix.protocol.MicDeskMember fails { AgentError } {
+    freemix.protocol.MicDeskMember {
+        input: agent_audio_input(args)?,
+        weight_milli: agent_audio_int(args, "weight_milli", 1, freemix.protocol.MAX_MIC_DESK_WEIGHT_MILLI.to_i64())?.to_u64(),
+        priority: agent_audio_int(args, "priority", 0, freemix.protocol.MAX_MIC_DESK_PRIORITY.to_i64())?.to_u64(),
+        enabled: agent_bool(args, "enabled")?,
+    }
+}
+
+priv fn agent_audio_group(args: std.json.Value) -> u64 fails { AgentError } {
+    agent_audio_int(args, "group", 1, freemix.protocol.MAX_MIC_DESK_GROUPS.to_i64())?.to_u64()
+}
+
+priv fn agent_audio_mic_operation(name: str, args: std.json.Value) -> freemix.protocol.MicDeskOperation fails { AgentError } {
+    let low = freemix.protocol.MIN_MIC_DESK_MILLIDB
+    match name {
+        "enable_group" => .EnableGroup { number: agent_audio_group(args)?, enabled: agent_bool(args, "enabled")? },
+        "remove_group" => .RemoveGroup { number: agent_audio_group(args)? },
+        "assign" => .SetMember { number: agent_audio_group(args)?, member: agent_audio_member(args)? },
+        "unassign" => .RemoveMember { input: agent_audio_input(args)? },
+        "clear" => .Clear,
+        "set_group" => {
+            let members: Vec<freemix.protocol.MicDeskMember> = []
+            for row in agent_audio_rows(args, "members", freemix.protocol.MAX_MIC_DESK_MEMBERS, ["input", "weight_milli", "priority", "enabled"])? {
+                members.push(agent_audio_member(row)?)
+            }
+            .SetGroup { group: freemix.protocol.MicDeskGroup {
+                number: agent_audio_group(args)?, name: agent_text(args, "name")?, enabled: agent_bool(args, "enabled")?,
+                response_us: agent_audio_int(args, "response_us", freemix.protocol.MIN_MIC_DESK_RESPONSE_US.to_i64(), freemix.protocol.MAX_MIC_DESK_RESPONSE_US.to_i64())?.to_u64(),
+                hold_us: agent_audio_int(args, "hold_us", 0, freemix.protocol.MAX_MIC_DESK_HOLD_US.to_i64())?.to_u64(),
+                threshold_millidb: agent_audio_int(args, "threshold_millidb", low, 0)?,
+                priority_duck_millidb: agent_audio_int(args, "priority_duck_millidb", low, 0)?,
+                hold_last: agent_bool(args, "hold_last")?, members: move members,
+            } }
+        }
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_audio_plugin_operation(name: str, args: std.json.Value) -> freemix.protocol.PluginDeskOperation fails { AgentError } {
+    match name {
+        "bypass" => .Bypass { bypassed: agent_bool(args, "bypassed")? },
+        "set_parameter" => .SetParameter { name: agent_text(args, "name")?, value_bits: agent_audio_value_bits(args)? },
+        "reset_parameter" => .ClearParameter { name: agent_text(args, "name")? },
+        "reset_state" => .SetState { state: freemix.protocol.PluginStateCode { code: "" } },
+        "move" => .Move { to: agent_audio_place(args, "to", freemix.protocol.MAX_PLUGIN_DESK_SLOTS)? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+/// `None` for a path that is no read.
+priv fn agent_audio_question(path: str, args: std.json.Value, id: str) -> Option<freemix.protocol.ClientMessage> fails { AgentError } {
+    match path {
+        "mixer.get" | "mixer.buses" => {
+            let _ = agent_audio_limit(args)?
+            let offset = agent_audio_offset(args)?
+            let query: freemix.protocol.MixerQuery = if path == "mixer.get" { .Strips { offset } } else { .Buses { offset } }
+            .Some(.MixerDeskRequest(freemix.protocol.MixerDeskRequest { request_id: id.clone(), query }))
+        }
+        "mixer.patch" => .Some(.MixerDeskRequest(freemix.protocol.MixerDeskRequest {
+            request_id: id.clone(), query: .Patch { input: agent_audio_input(args)? },
+        })),
+        "mic.get" => .Some(.MicDeskRequest(freemix.protocol.MicDeskRequest { request_id: id.clone() })),
+        "plugins.get" => {
+            let _ = agent_audio_limit(args)?
+            .Some(.PluginDeskRequest(freemix.protocol.PluginDeskRequest { request_id: id.clone(), query: .Chains { offset: agent_audio_offset(args)? } }))
+        }
+        "plugins.parameters" => .Some(.PluginDeskRequest(freemix.protocol.PluginDeskRequest {
+            request_id: id.clone(),
+            query: .Parameters { input: agent_audio_input(args)?, slot: agent_audio_place(args, "slot", freemix.protocol.MAX_PLUGIN_DESK_SLOTS)? },
+        })),
+        _ => .None,
+    }
+}
+
+/// `Ask` only for reads. Every change is a command, which the daemon applies
+/// once for its key and only at the revision it names.
+priv fn agent_audio_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if agent_audio_question(path, args, id)? is .Some(message) { return .Ask(message.clone()) }
+    if path.starts_with("mixer.") {
+        let operation = agent_audio_mixer_command(path[6..].clone(), args)?
+        operation.validate() catch { e => fail agent_audio_wire_bad(e) }
+        return .Change(.Mixer { operation })
+    }
+    if path.starts_with("mic.") {
+        let change = agent_audio_mic_operation(path[4..].clone(), args)?
+        let operation = freemix.protocol.MicDeskCommand { fingerprint: agent_audio_fingerprint(args)?, operation: change }
+        operation.validate() catch { e => fail agent_audio_wire_bad(e) }
+        return .Change(.MicAutomix { operation })
+    }
+    if path.starts_with("plugins.") {
+        let change = agent_audio_plugin_operation(path[8..].clone(), args)?
+        let operation = freemix.protocol.PluginDeskCommand {
+            input: agent_audio_input(args)?, generation: agent_counter(args, "generation")?, fingerprint: agent_audio_fingerprint(args)?,
+            slot: agent_audio_place(args, "slot", freemix.protocol.MAX_PLUGIN_DESK_SLOTS)?, operation: change,
+        }
+        operation.validate() catch { e => fail agent_audio_wire_bad(e) }
+        return .Change(.Plugins { operation })
+    }
+    fail agent_unsupported()
+}

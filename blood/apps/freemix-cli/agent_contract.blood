@@ -1,0 +1,36 @@
+namespace freemix_cli_main
+
+// An agent works through the same typed commands as the consoles. Code Mode
+// sees only this call surface. Neither a script nor an MCP request can choose
+// a transport, read a credential, open media, or acquire a host capability.
+
+/// Safe to return to an agent. `unknown` means do not submit a new key.
+/// A stopped program keeps the receipts for changes already accepted.
+@derive(std.Json)
+priv struct AgentError {
+    code: str
+    message: str
+    unknown: bool = false
+    retryable: bool = false
+    path: str = ""
+    currentRevision: Option<str> = .None
+    completed: Vec<std.json.Value> = []
+}
+
+priv fn agent_error(code: str, message: str) -> AgentError {
+    AgentError { code: code.clone(), message: message.clone() }
+}
+
+/// `check` validates a method, grant and argument names before any code runs.
+/// Returns true for a write. `invoke` validates the values and permissions too.
+priv service AgentMethods {
+    fn check(path: str, fields: Vec<str>) -> bool fails { AgentError }
+    fn invoke(path: str, args: std.json.Value) -> std.json.Value fails { AgentError }
+}
+
+/// The only capability needed by the stdio protocol adapter.
+priv service AgentTools {
+    fn list() -> Vec<std.json.Value>
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { AgentError }
+    fn instructions() -> str
+}
