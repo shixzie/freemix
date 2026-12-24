@@ -30,6 +30,24 @@ priv fn listen(id: u64, limit: u64, idle_ms: u64) -> Heard needs { Sources, std.
     out
 }
 
+/// Reads until a growing source has measured `bytes` of its file and played all it may of them.
+priv fn listen_to_edge(id: u64, bytes: u64) -> Heard needs { Sources, std.sys.Clock } fails { SourceError } {
+    let out = Heard {}
+    let until = std.sys.Clock.now() + 10_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        let part = listen(id, 1000, 20)?
+        out.state = part.state
+        for p in part.pictures { out.pictures.push(p.clone()) }
+        for x in part.sound { out.sound.push(x) }
+        let st = Sources.status(id)?
+        let .Some(g) = st.growth else { fail SourceError.InvalidSpec }
+        // Less than one 40 ms frame is left.
+        if g.file_bytes == bytes && g.available_us > 0 && (st.position_ms + 40) * 1000 > g.available_us { break }
+        if part.state is .Ended || part.state is .Failed { .. } { break }
+    }
+    out
+}
+
 /// Appends 1 KiB blocks `from..to` of `whole` to `path` in place, as a recorder would.
 priv fn append(whole: str, path: str, from: u64, to: u64) -> bool
     needs { freemix.process.Processes } fails { freemix.process.ProcError } {
@@ -67,6 +85,15 @@ test "measurements track settled packets, idle refreshes, completion and truncat
     measured(mut w, bigger, g, true, true)?
     measured(mut w, bigger, g, true, true)?
     assert w.complete && w.edge_us == 520_000 && w.refreshes == 5
+}
+
+test "a repeated measurement names both ends of its interval" {
+    let clip = Clip { path: "a.ts" }
+    let later = watch_args(clip, 1_174_000)
+    let at: u64 = 0
+    while at < later.len() && later[at] != "-read_intervals" { at += 1 }
+    assert at + 1 < later.len() && later[at + 1] == "1.174000%1000000000"
+    assert !watch_args(clip, 0).any({ a => a == "-read_intervals" })
 }
 
 test "growth needs one unrepeated clip and sane limits" {
@@ -140,6 +167,9 @@ test "checked clips reject linked parents, same-size edits and longer replacemen
         std.sys.Fs.make_dir_all(assets)?
         let path = std.path.join(assets, "film")
         std.sys.Fs.write_atomic(path, b"01234")?
+        // A second name keeps the original's file number in use. Linux would otherwise give it to a
+        // later replacement, which then looks like the same file having grown.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(std.path.join(root, "kept")))?
         let st = std.sys.Fs.lstat(path)?
         let clip = Clip { path: path.clone(), original: .Some(st), asset_parents: 1 }
         assert check_clip_path(clip, false, .None, 0)? == .Some(st)
@@ -174,9 +204,10 @@ test "a growing file plays every frame once, waits at its edge, completes and re
         Sources.close(plain)?
 
         assert append(whole, path, 0, blocks / 3)?
-        let growth = Growth { idle_refreshes: 10, refresh_ms: 100 }
+        let growth = Growth { idle_refreshes: 30, refresh_ms: 100 }
         let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(SMALL), audio: true, growth: .Some(growth) })?
-        let got = listen(id, 1000, 400)?
+        let got = listen_to_edge(id, blocks / 3 * 1024)?
+        assert listen(id, 1000, 200)?.pictures.len() == 0
         let first = Sources.status(id)?
         assert got.state == .Buffering && first.state == .Buffering
         assert got.pictures.len() > 15 && got.pictures.len() < 50
@@ -186,17 +217,17 @@ test "a growing file plays every frame once, waits at its edge, completes and re
 
         // Growth resumes in the same generation, and resets the idle count.
         assert append(whole, path, blocks / 3, blocks * 2 / 3)?
-        let more = listen(id, 1000, 400)?
+        let more = listen_to_edge(id, blocks * 2 / 3 * 1024)?
         assert more.pictures.len() > 15
         let .Some(after) = Sources.status(id)?.growth else { fail SourceError.InvalidSpec }
         assert after.available_us > before.available_us && !after.complete
         assert append(whole, path, blocks * 2 / 3, blocks)?
-        let rest = listen(id, 1000, 5000)?
+        let rest = listen(id, 1000, 10_000)?
         assert rest.state == .Ended
         let end = Sources.status(id)?
         assert end.generation == first.generation && end.position_ms >= 4000
         let .Some(done) = end.growth else { fail SourceError.InvalidSpec }
-        assert done.complete && done.idle_refreshes == 10 && done.available_us >= 4_000_000
+        assert done.complete && done.idle_refreshes == 30 && done.available_us >= 4_000_000
         for p in more.pictures { got.pictures.push(p.clone()) }
         for p in rest.pictures { got.pictures.push(p.clone()) }
         for x in more.sound { got.sound.push(x) }

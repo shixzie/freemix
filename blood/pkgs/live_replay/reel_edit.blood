@@ -1,0 +1,159 @@
+namespace freemix.live_replay
+
+// Guarded reel edits. Only the worker calls this, between taking the action from its queue and
+// changing the reel, so no other action can come in between. Nothing here reads a file.
+
+priv fn check_reel_room(reels: Vec<freemix.replay.NamedReel>, id: freemix.replay.ReelId, clips: u64) fails { LiveReplayError } {
+    let count: u64 = 1
+    let total = clips
+    for r in reels {
+        if r.id == id { continue }
+        count += 1
+        total += r.timeline.clips.len()
+    }
+    if count > REPLAY_CLIENT_REELS { refuse("there are already ${REPLAY_CLIENT_REELS} reels")? }
+    if total > REPLAY_CLIENT_CLIPS { refuse("all reels together hold at most ${REPLAY_CLIENT_CLIPS} clips")? }
+}
+
+/// The reel to store for an edit made from `base`, or a refusal when `base` is not what `reels`
+/// holds now. The reel is compared as a status shows it.
+priv fn edited_reel(
+    reels: Vec<freemix.replay.NamedReel>, rate: TickRate, id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase,
+    name: str, timeline: freemix.replay.ReelTimeline,
+) -> freemix.replay.NamedReel fails { LiveReplayError } {
+    let found: Option<freemix.replay.NamedReel> = .None
+    for r in reels { if r.id == id { found = .Some(r.clone()) } }
+    let next = timeline.clone()
+    match base {
+        .New => if found.is_some() { refuse("reel ${id.value} already exists; read the reels again")? },
+        .Read { fingerprint } => {
+            let .Some(now) = found else { fail LiveReplayError.Refused { detail: "reel ${id.value} no longer exists; read the reels again" } }
+            // A reel that no status can show cannot have been read either.
+            let same = if reel_spec(rate, now) is .Some(spec) { spec.fingerprint() == fingerprint } else { false }
+            if !same { refuse("reel ${id.value} was changed; read it again")? }
+            next = keep_unseen(now.timeline, next, rate)?
+        }
+    }
+    check_reel_room(reels, id, next.clips.len())?
+    freemix.replay.NamedReel { id, name: name.clone(), timeline: move next }
+}
+
+priv fn same_shot(a: freemix.replay.ReelClipSpec, b: freemix.replay.ReelClipSpec) -> bool {
+    a.event_id == b.event_id && a.angle == b.angle
+}
+
+/// Where the clips of the same event and angle as `like` are, in order.
+priv fn shot_places(t: freemix.replay.ReelTimeline, like: freemix.replay.ReelClipSpec) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.clips.len() { if same_shot(t.clips[i], like) { out.push(i) } }
+    move out
+}
+
+/// Every clip as a status shows it.
+priv fn visible_rows(t: freemix.replay.ReelTimeline, rate: TickRate) -> Vec<Option<freemix.protocol.ReelClip>> {
+    let out: Vec<Option<freemix.protocol.ReelClip>> = []
+    for c in t.clips { out.push(reel_wire_clip(rate, c)) }
+    move out
+}
+
+/// Carries over what a status does not show: fades, whether a clip's own sound plays, and trims
+/// finer than a frame. Refuses where it cannot tell which clip a setting belongs to.
+priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.ReelTimeline, rate: TickRate)
+    -> freemix.replay.ReelTimeline fails { LiveReplayError } {
+    let next = edited.clone()
+    if old.fade_in_frames != 0 || old.fade_out_frames != 0 {
+        if old.frame_rate != edited.frame_rate { refuse("the reel's fades were made for another frame rate; edit it in FreeMix")? }
+        next.fade_in_frames = old.fade_in_frames
+        next.fade_out_frames = old.fade_out_frames
+    }
+    // Both reels were checked to hold at most `freemix.protocol.MAX_REEL_CLIPS` clips.
+    let was = visible_rows(old, rate)
+    let now = visible_rows(edited, rate)
+    for i in 0..edited.clips.len() {
+        let clip = edited.clips[i]
+        // All clips of one event and angle are done together, at the first of them.
+        let done = false
+        for k in 0..i { if same_shot(edited.clips[k], clip) { done = true } }
+        if done { continue }
+        let before = shot_places(old, clip)
+        if before.is_empty() { continue }
+        let after = shot_places(edited, clip)
+        let same = before.len() == after.len()
+        for k in 0..before.len() {
+            if same && was[before[k]] != now[after[k]] { same = false }
+        }
+        if same {
+            // Nothing visible changed here, so each clip is the one it was.
+            for k in 0..after.len() {
+                let from = old.clips[before[k]]
+                next.clips[after[k]].program_audio = from.program_audio
+                next.clips[after[k]].trim_in_nanos = from.trim_in_nanos
+                next.clips[after[k]].trim_out_nanos = from.trim_out_nanos
+            }
+            continue
+        }
+        let sound = old.clips[before[0]].program_audio
+        for b in before {
+            if old.clips[b].program_audio != sound {
+                refuse("clips of event ${clip.event_id.value} have different sound settings; edit them in FreeMix")?
+            }
+        }
+        if sound != clip.program_audio && after.len() > before.len() {
+            refuse("it is unclear which clip of event ${clip.event_id.value} has its sound off; edit them in FreeMix")?
+        }
+        let single = before.len() == 1 && after.len() == 1
+        for a in after {
+            next.clips[a].program_audio = sound
+            let trims = if single { single_trims(old.clips[before[0]], edited.clips[a], rate) }
+                else { repeated_trims(old, was, before, edited.clips[a], now, a, rate)? }
+            next.clips[a].trim_in_nanos = trims.0
+            next.clips[a].trim_out_nanos = trims.1
+        }
+    }
+    move next
+}
+
+/// The only clip of its event and angle keeps each trim whose number of frames stayed.
+priv fn single_trims(from: freemix.replay.ReelClipSpec, clip: freemix.replay.ReelClipSpec, rate: TickRate) -> (u64, u64) {
+    let first = if hides_trim(rate, from.trim_in_nanos, clip.trim_in_nanos) { from.trim_in_nanos } else { clip.trim_in_nanos }
+    let last = if hides_trim(rate, from.trim_out_nanos, clip.trim_out_nanos) { from.trim_out_nanos } else { clip.trim_out_nanos }
+    (first, last)
+}
+
+/// `old` shows as the same number of frames as `wanted` but is another time.
+priv fn hides_trim(rate: TickRate, old: u64, wanted: u64) -> bool {
+    old != wanted && due_tick(rate, old) == due_tick(rate, wanted)
+}
+
+/// The trims of clip `place` when its event and angle are used several times and those clips
+/// changed. A clip that looks like an earlier one is that one, if all that look so have the same
+/// trims and there are not more of them now. Any other clip must not be near a finer trim.
+priv fn repeated_trims(
+    old: freemix.replay.ReelTimeline, was: Vec<Option<freemix.protocol.ReelClip>>, before: Vec<u64>,
+    clip: freemix.replay.ReelClipSpec, now: Vec<Option<freemix.protocol.ReelClip>>, place: u64, rate: TickRate,
+) -> (u64, u64) fails { LiveReplayError } {
+    let trims = (clip.trim_in_nanos, clip.trim_out_nanos)
+    let alike: u64 = 0
+    let unclear = false
+    for b in before {
+        if was[b] != now[place] { continue }
+        let from = old.clips[b]
+        if alike > 0 && (from.trim_in_nanos != trims.0 || from.trim_out_nanos != trims.1) { unclear = true }
+        trims = (from.trim_in_nanos, from.trim_out_nanos)
+        alike += 1
+    }
+    if alike == 0 {
+        for b in before {
+            let from = old.clips[b]
+            if hides_trim(rate, from.trim_in_nanos, clip.trim_in_nanos) || hides_trim(rate, from.trim_out_nanos, clip.trim_out_nanos) {
+                unclear = true
+            }
+        }
+    } else if trims.0 != clip.trim_in_nanos || trims.1 != clip.trim_out_nanos {
+        let count: u64 = 0
+        for row in now { if row == now[place] { count += 1 } }
+        if count > alike { unclear = true }
+    }
+    if unclear { refuse("it is unclear which clip of event ${clip.event_id.value} has a trim finer than a frame; edit them in FreeMix")? }
+    trims
+}

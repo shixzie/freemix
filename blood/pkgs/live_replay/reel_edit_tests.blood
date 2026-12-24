@@ -1,0 +1,210 @@
+namespace freemix.live_replay
+
+// The worker's decision about a guarded edit, on reels made up here. There is no worker, store,
+// file or media. `guard_apply` does what the worker does with each action in its queue.
+
+priv const GUARD_RATE: TickRate = TickRate { num: 10, den: 1 }
+
+priv fn guard_wiring() -> ReplayWiring {
+    let settings = freemix.protocol.ReplaySettings.default()
+    settings.sources = [freemix.protocol.WireInputId { value: 1 }, freemix.protocol.WireInputId { value: 2 }]
+    ReplayWiring { settings, decks: [], fps_num: 10, fps_den: 1, export_dir: "/none" }
+}
+
+priv fn guard_clip(event: u32, angle: u64, trim: u32 = 0) -> freemix.protocol.ReelClip {
+    freemix.protocol.ReelClip {
+        event, angle: freemix.protocol.WireInputId { value: angle }, trim_in_frames: trim, trim_out_frames: 0, speed_percent: 50,
+        reverse: false, dissolve_frames: 0,
+    }
+}
+
+priv fn guard_reel(id: u64, clips: Vec<freemix.protocol.ReelClip>) -> freemix.replay.NamedReel fails { LiveReplayError } {
+    let spec = freemix.protocol.ReelSpec { id, name: "Reel ${id}", clips: clips.clone(), music: .None }
+    freemix.replay.NamedReel { id: freemix.replay.ReelId { value: id }, name: spec.name.clone(), timeline: wire_reel(guard_wiring(), spec)? }
+}
+
+priv fn guard_base(reel: freemix.replay.NamedReel) -> freemix.protocol.ReelEditBase {
+    let .Some(spec) = reel_spec(GUARD_RATE, reel) else { return .New }
+    .Read { fingerprint: spec.fingerprint() }
+}
+
+/// Empty when the edit was made, or why it was refused. A refusal changes nothing.
+priv fn guard_apply(
+    mut reels: Vec<freemix.replay.NamedReel>, id: u64, base: freemix.protocol.ReelEditBase, name: str, clips: Vec<freemix.protocol.ReelClip>,
+) -> str {
+    let spec = freemix.protocol.ReelSpec { id, name: name.clone(), clips: clips.clone(), music: .None }
+    let tried = try {
+        edited_reel(reels, GUARD_RATE, freemix.replay.ReelId { value: id }, base, name, wire_reel(guard_wiring(), spec)?)?
+    }
+    match tried {
+        .Err(e) => replay_error_text(e),
+        .Ok(next) => {
+            for i in 0..reels.len() {
+                if reels[i].id == next.id {
+                    reels[i] = next.clone()
+                    return ""
+                }
+            }
+            reels.push(next.clone())
+            ""
+        }
+    }
+}
+
+test "reel guard: the second of two edits from one read is refused" {
+    let reels = [guard_reel(1, [guard_clip(4, 1)])?, guard_reel(2, [guard_clip(5, 1)])?].to_vec()
+    let read = guard_base(reels[0])
+    // An edit of another reel does not matter.
+    assert guard_apply(mut reels, 2, guard_base(reels[1].clone()), "Other", [guard_clip(6, 2)]) == ""
+    assert guard_apply(mut reels, 1, read, "Mine", [guard_clip(4, 1), guard_clip(6, 2)]) == ""
+    let mine = reels.clone()
+    assert guard_apply(mut reels, 1, read, "Theirs", [guard_clip(7, 1)]).contains("was changed")
+    assert reels == mine && reels[0].name == "Mine"
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "Theirs", [guard_clip(7, 1)]) == ""
+    assert reels[0].name == "Theirs" && reels[1].name == "Other"
+}
+
+test "reel guard: creating never replaces and editing never creates" {
+    let reels = [guard_reel(1, [guard_clip(4, 1)])?].to_vec()
+    let read = guard_base(reels[0])
+    let before = reels.clone()
+    assert guard_apply(mut reels, 1, .New, "New", [guard_clip(5, 1)]).contains("already exists")
+    assert guard_apply(mut reels, 2, read, "Gone", [guard_clip(4, 1)]).contains("no longer exists")
+    assert reels == before
+    assert guard_apply(mut reels, 2, .New, "New", [guard_clip(5, 1)]) == ""
+    // Two agents that were offered the same free ID.
+    assert guard_apply(mut reels, 2, .New, "Also new", [guard_clip(6, 1)]).contains("already exists")
+    assert reels.len() == 2 && reels[1].name == "New"
+}
+
+test "reel guard: a reel that no status can show is never replaced" {
+    let odd = guard_reel(1, [guard_clip(4, 1)])?
+    odd.timeline.clips[0].speed = freemix.replay.ReelSpeed { numerator: 1, denominator: 3 }
+    assert reel_spec(GUARD_RATE, odd).is_none()
+    let reels = [odd].to_vec()
+    assert guard_apply(mut reels, 1, .Read { fingerprint: 0 }, "x", [guard_clip(4, 1)]).contains("was changed")
+    assert guard_apply(mut reels, 1, .New, "x", [guard_clip(4, 1)]).contains("already exists")
+}
+
+test "reel guard: fades, clip sound and fine trims stay" {
+    let reel = guard_reel(1, [guard_clip(4, 1, 2), guard_clip(5, 2)])?
+    reel.timeline.fade_in_frames = 7
+    reel.timeline.fade_out_frames = 9
+    reel.timeline.clips[0].program_audio = false
+    // Two frames and a bit.
+    reel.timeline.clips[0].trim_in_nanos = 250_000_000
+    let reels = [reel].to_vec()
+    // The clips change places, and one is new.
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(5, 2), guard_clip(6, 1), guard_clip(4, 1, 2)]) == ""
+    let t = reels[0].timeline.clone()
+    assert t.fade_in_frames == 7 && t.fade_out_frames == 9
+    assert t.clips[0].program_audio && t.clips[1].program_audio && !t.clips[2].program_audio
+    assert t.clips[2].trim_in_nanos == 250_000_000
+    // A changed trim is the one asked for, and the clip stays silent.
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(4, 1, 3)]) == ""
+    assert reels[0].timeline.clips[0].trim_in_nanos == 300_000_000 && !reels[0].timeline.clips[0].program_audio
+}
+
+test "reel guard: a sound setting is never given to the wrong clip" {
+    let pair = [guard_clip(4, 1), guard_clip(4, 1, 5)].to_vec()
+    let reel = guard_reel(1, pair)?
+    reel.timeline.clips[1].program_audio = false
+    let reels = [reel].to_vec()
+    let before = reels.clone()
+    for clips in [[guard_clip(4, 1)].to_vec(), [guard_clip(4, 1, 5), guard_clip(4, 1)].to_vec(), [guard_clip(4, 1), guard_clip(4, 1, 6)].to_vec()] {
+        assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", clips).contains("different sound settings")
+    }
+    assert reels == before
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(5, 2), guard_clip(4, 1), guard_clip(4, 1, 5)]) == ""
+    let t = reels[0].timeline.clone()
+    assert t.clips[0].program_audio && t.clips[1].program_audio && !t.clips[2].program_audio
+}
+
+/// Two clips that look the same and have different trims within a frame.
+priv fn guard_fine_pair() -> Vec<freemix.replay.NamedReel> fails { LiveReplayError } {
+    let reel = guard_reel(1, [guard_clip(4, 1, 2), guard_clip(4, 1, 2)])?
+    reel.timeline.clips[0].trim_in_nanos = 250_000_000
+    reel.timeline.clips[0].trim_out_nanos = 20_000_000
+    reel.timeline.clips[1].trim_in_nanos = 270_000_000
+    reel.timeline.clips[1].trim_out_nanos = 40_000_000
+    [reel].to_vec()
+}
+
+test "reel guard: clips that look the same keep their own fine trims" {
+    let reels = guard_fine_pair()?
+    let rows = [guard_clip(4, 1, 2), guard_clip(4, 1, 2)].to_vec()
+    let before = reels[0].timeline.clone()
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "Renamed", rows) == ""
+    assert reels[0].name == "Renamed" && reels[0].timeline == before
+    // Another event between them does not matter.
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(4, 1, 2), guard_clip(5, 2), guard_clip(4, 1, 2)]) == ""
+    let t = reels[0].timeline.clone()
+    assert t.clips[0].trim_in_nanos == 250_000_000 && t.clips[0].trim_out_nanos == 20_000_000
+    assert t.clips[1].trim_in_nanos == 0 && t.clips[1].trim_out_nanos == 0
+    assert t.clips[2].trim_in_nanos == 270_000_000 && t.clips[2].trim_out_nanos == 40_000_000
+}
+
+test "reel guard: a changed row of clips with different fine trims is refused" {
+    let reels = guard_fine_pair()?
+    let before = reels.clone()
+    let row = guard_clip(4, 1, 2)
+    for clips in [[row].to_vec(), [row, row, row].to_vec(), [row, guard_clip(4, 1, 3)].to_vec(), [guard_clip(4, 1, 3), row].to_vec()] {
+        assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", clips).contains("finer than a frame")
+    }
+    assert reels == before
+    // Without any of them there is nothing to mix up.
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(5, 1)]) == ""
+}
+
+test "reel guard: clips that look different keep their fine trims when moved" {
+    let reel = guard_reel(1, [guard_clip(4, 1, 2), guard_clip(4, 1, 5)])?
+    reel.timeline.clips[0].trim_in_nanos = 250_000_000
+    reel.timeline.clips[1].trim_in_nanos = 530_000_000
+    let reels = [reel].to_vec()
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(4, 1, 5), guard_clip(4, 1, 7), guard_clip(4, 1, 2)]) == ""
+    let t = reels[0].timeline.clone()
+    assert t.clips[0].trim_in_nanos == 530_000_000 && t.clips[1].trim_in_nanos == 700_000_000 && t.clips[2].trim_in_nanos == 250_000_000
+    // The last clip may be the first one at another speed, or a new one.
+    let faster = guard_clip(4, 1, 2)
+    faster.speed_percent = 100
+    let before = reels.clone()
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(4, 1, 5), faster]).contains("finer than a frame")
+    assert reels == before
+}
+
+test "reel guard: a repeated clip does not copy hidden settings" {
+    let row = guard_clip(4, 1, 2)
+    let fine = guard_reel(1, [row])?
+    fine.timeline.clips[0].trim_in_nanos = 250_000_000
+    let silent = guard_reel(1, [row])?
+    silent.timeline.clips[0].program_audio = false
+    let reels = [fine].to_vec()
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [row, row]).contains("finer than a frame")
+    reels = [silent].to_vec()
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [row, row]).contains("sound off")
+    // A clip with nothing hidden can be repeated.
+    reels = [guard_reel(1, [row])?].to_vec()
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [row, row]) == ""
+    assert reels[0].timeline.clips.len() == 2 && reels[0].timeline.clips[1].trim_in_nanos == 200_000_000
+}
+
+test "reel guard: fades of another frame rate are not guessed" {
+    let reel = guard_reel(1, [guard_clip(4, 1)])?
+    reel.timeline.frame_rate = freemix.replay.ReelFrameRate { numerator: 25, denominator: 1 }
+    let plain = [reel.clone()].to_vec()
+    assert guard_apply(mut plain, 1, guard_base(plain[0].clone()), "x", [guard_clip(5, 1)]) == ""
+    reel.timeline.fade_in_frames = 3
+    let faded = [reel].to_vec()
+    assert guard_apply(mut faded, 1, guard_base(faded[0].clone()), "x", [guard_clip(5, 1)]).contains("another frame rate")
+}
+
+test "reel guard: edits stay within what a status can list" {
+    let reels: Vec<freemix.replay.NamedReel> = []
+    for id in 1..=8 { reels.push(guard_reel(id, [guard_clip(4, 1)])?) }
+    assert guard_apply(mut reels, 9, .New, "x", [guard_clip(4, 1)]).contains("already 8 reels")
+    assert guard_apply(mut reels, 8, guard_base(reels[7].clone()), "x", [guard_clip(5, 1)]) == ""
+    let many: Vec<freemix.protocol.ReelClip> = []
+    for _ in 0..64 { many.push(guard_clip(4, 1)) }
+    for id in 1..=3 { assert guard_apply(mut reels, id, guard_base(reels[id - 1].clone()), "x", many) == "" }
+    assert guard_apply(mut reels, 4, guard_base(reels[3].clone()), "x", many).contains("at most 256 clips")
+}

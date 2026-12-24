@@ -215,10 +215,16 @@ priv fn probe_args(clip: Clip) -> Vec<str> {
     ]
 }
 
+/// An end past any time `micros` accepts, in seconds.
+priv const PROBE_END: str = "1000000000"
+
 /// Also lists packet times from `from_us` on the container's own clock.
+///
+/// The interval always names its end. FFmpeg 7.1's ffprobe leaves `end_is_offset` uninitialised
+/// when there is none, and may then stop before the first packet and still exit with 0.
 priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
-    if from_us > 0 { pair(mut args, "-read_intervals", seconds(from_us)) }
+    if from_us > 0 { pair(mut args, "-read_intervals", "${seconds(from_us)}%${PROBE_END}") }
     pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type,channels,channel_layout:stream_disposition=attached_pic:format=start_time,size,format_name")
     pair(mut args, "-of", "default=nw=1")
     args.push("file:${clip.path}")

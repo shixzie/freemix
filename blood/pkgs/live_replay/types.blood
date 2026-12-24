@@ -126,6 +126,9 @@ pub enum ReplayAction {
     StepPlaylist { deck: freemix.replay.ReplayChannelId, forward: bool }
     /// `ProtectReel` within `REPLAY_CLIENT_REELS` and `REPLAY_CLIENT_CLIPS`.
     SetReel { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline }
+    /// `SetReel` only while the reel is still what `base` says. The worker compares and changes it in
+    /// one step, and keeps what a client cannot see of the reel.
+    EditReel { id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase, name: str, timeline: freemix.replay.ReelTimeline }
     /// `Export` with a job ID that no listed export has, within `REPLAY_CLIENT_EXPORTS`.
     ExportAs { job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId, path: str }
     /// Drops a finished export from the list. Its file stays.

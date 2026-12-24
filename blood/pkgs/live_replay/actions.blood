@@ -419,16 +419,13 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
         .PlaylistFromList { deck, list } => playlist_from_list(mut w, deck, list)?,
         .StepPlaylist { deck, forward } => step_playlist(mut w, deck, forward)?,
         .SetReel { id, name, timeline } => {
-            let reels: u64 = 1
-            let clips = timeline.clips.len()
-            for r in w.store.state.reels {
-                if r.id == id { continue }
-                reels += 1
-                clips += r.timeline.clips.len()
-            }
-            if reels > REPLAY_CLIENT_REELS { refuse("there are already ${REPLAY_CLIENT_REELS} reels")? }
-            if clips > REPLAY_CLIENT_CLIPS { refuse("all reels together hold at most ${REPLAY_CLIENT_CLIPS} clips")? }
+            check_reel_room(w.store.state.reels, id, timeline.clips.len())?
             protect_reel(mut w, .Some(id), name, timeline)?
+        }
+        // Compared and replaced here, so nothing queued before this can be lost.
+        .EditReel { id, base, name, timeline } => {
+            let next = edited_reel(w.store.state.reels, w.rate, id, base, name, timeline)?
+            protect_reel(mut w, .Some(id), next.name, next.timeline)?
         }
         .ExportAs { job, reel, path } => export_reel(mut w, reel, path, .Some(job))?,
         .ForgetExport { job } => {

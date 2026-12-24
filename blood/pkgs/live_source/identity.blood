@@ -10,6 +10,10 @@ pub fn Clip.verify_asset(clip: Clip, growing: bool) needs { std.sys.Fs } fails {
 /// Every child reopens the path. Recheck on each spawn, including a loop
 /// or a delayed seek. A growing file can change length and timestamps but
 /// cannot change volume, identity or shrink below an observed measurement.
+///
+/// Identity is the volume and file number. Linux may give a deleted file's number to a new one, so a
+/// growing file replaced that way by one at least as long is not noticed. A fixed file is still
+/// told apart by its timestamps.
 priv fn check_clip_path(clip: Clip, growing: bool, watched: Option<std.sys.FileId>, floor: u64)
     -> Option<std.sys.Stat> needs { std.sys.Fs } fails { SourceError } {
     if !growing && clip.original.is_none() { return .None }

@@ -202,7 +202,9 @@ pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us:
     let a = taken
     let worked = try {
         let status = sink_status(a.handle)?
-        if !status.ended && a.next < a.reel.total_frames && status.queued_frames < a.queue { e.render(mut s, mut a)? }
+        // A failed encoder that is still being ended takes no more frames; its log tells why it failed.
+        let open = !status.ended && !(status.phase is .Failed { .. })
+        if open && a.next < a.reel.total_frames && status.queued_frames < a.queue { e.render(mut s, mut a)? }
         if (try freemix.live_sink.Sinks.pump(budget_us)) is .Err(x) { fail ReplayIoError.State { detail: "${x}" } }
         Result<freemix.live_sink.SinkStatus, ReplayIoError>.Ok(sink_status(a.handle)?)
     } catch { x => Result<freemix.live_sink.SinkStatus, ReplayIoError>.Err(x) }

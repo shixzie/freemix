@@ -189,6 +189,10 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
         .Set { spec } => .SetReel {
             id: freemix.replay.ReelId { value: spec.id }, name: spec.name.clone(), timeline: wire_reel(w, spec)?
         },
+        // Only the worker can tell whether the reel is still the one that was read.
+        .Edit { edit } => .EditReel {
+            id: freemix.replay.ReelId { value: edit.reel }, base: edit.base, name: edit.name.clone(), timeline: wire_reel(w, edit.spec())?
+        },
         .Delete { reel } => .RemoveReel { reel: freemix.replay.ReelId { value: reel } },
         .Export { job, reel, destination } => {
             if job == 0 { refuse("the export job must not be zero")? }
@@ -400,21 +404,26 @@ pub fn replay_status(
     }
 }
 
+priv fn reel_wire_clip(r: TickRate, c: freemix.replay.ReelClipSpec) -> Option<freemix.protocol.ReelClip> {
+    let percent = c.speed.numerator * 100 / c.speed.denominator
+    let trim_in = due_tick(r, c.trim_in_nanos)
+    let trim_out = due_tick(r, c.trim_out_nanos)
+    let exact = c.speed.numerator * 100 % c.speed.denominator == 0 && percent <= 100
+    if !exact || !fits_u32(c.event_id.value) || !fits_u32(trim_in) || !fits_u32(trim_out) { return .None }
+    .Some(freemix.protocol.ReelClip {
+        event: c.event_id.value.to_u32(), angle: wire_input(c.angle), trim_in_frames: trim_in.to_u32()
+        trim_out_frames: trim_out.to_u32(), speed_percent: percent.to_u8(), reverse: c.reverse
+        dissolve_frames: c.transition_in.frames().to_u32()
+    })
+}
+
 /// Nothing for a reel that the protocol cannot describe, which only other callers of the desk make.
 priv fn reel_spec(r: TickRate, reel: freemix.replay.NamedReel) -> Option<freemix.protocol.ReelSpec> {
     if reel.timeline.clips.len() > freemix.protocol.MAX_REEL_CLIPS { return .None }
     let clips: Vec<freemix.protocol.ReelClip> = []
     for c in reel.timeline.clips {
-        let percent = c.speed.numerator * 100 / c.speed.denominator
-        let trim_in = due_tick(r, c.trim_in_nanos)
-        let trim_out = due_tick(r, c.trim_out_nanos)
-        let exact = c.speed.numerator * 100 % c.speed.denominator == 0 && percent <= 100
-        if !exact || !fits_u32(c.event_id.value) || !fits_u32(trim_in) || !fits_u32(trim_out) { return .None }
-        clips.push(freemix.protocol.ReelClip {
-            event: c.event_id.value.to_u32(), angle: wire_input(c.angle), trim_in_frames: trim_in.to_u32()
-            trim_out_frames: trim_out.to_u32(), speed_percent: percent.to_u8(), reverse: c.reverse
-            dissolve_frames: c.transition_in.frames().to_u32()
-        })
+        let .Some(clip) = reel_wire_clip(r, c) else { return .None }
+        clips.push(clip)
     }
     let spec = freemix.protocol.ReelSpec { id: reel.id.value, name: reel.name.clone(), clips, music: .None }
     if (try freemix.protocol.ReelSpec.validate(spec.clone())) is .Err(_) { return .None }
