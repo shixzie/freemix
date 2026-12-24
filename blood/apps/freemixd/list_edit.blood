@@ -1,0 +1,255 @@
+namespace freemixd_main
+
+// Editing a media list while its reader is open (IN-006). A set holds every
+// clip that was inspected for the reader, found by what it plays and not by
+// where it stands, so an older answer can never end up under a newer item. New
+// clips are inspected one at a time on the input worker; until then the reader
+// plays on, and does not plan an item it cannot open.
+
+priv struct ListClip {
+    uri: str
+    mark_in: u64
+    mark_out: Option<u64>
+    /// None: the file cannot be opened with these marks.
+    clip: Option<freemix.live_source.Clip> = .None
+    length: Option<freemix.protocol.MediaListItemLength> = .None
+    probed: bool = false
+}
+
+priv struct ListClipSet {
+    ticket: InputTicket
+    rows: Vec<ListClip>
+    /// What the reader's clips stand for, in the reader's order.
+    applied: Vec<freemix.model.MediaListItem>
+    options: freemix.model.MediaListOptions
+    /// The one item on the worker.
+    asked: Option<freemix.model.MediaListItem> = .None
+    stale: bool = false
+}
+
+priv fn list_clip_index(rows: [ListClip], item: freemix.model.MediaListItem) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].mark_in == item.mark_in && rows[i].mark_out == item.mark_out && rows[i].uri == item.asset_uri { return .Some(i) }
+    }
+    .None
+}
+
+priv fn list_edit_item(items: [freemix.model.MediaListItem], id: u32) -> Option<freemix.model.MediaListItem> {
+    for item in items { if item.id == id { return .Some(item.clone()) } }
+    .None
+}
+
+/// Call with the clips of a whole list just before its reader is installed.
+priv fn adopt_list_clips(mut sets: Vec<ListClipSet>, ticket: InputTicket, list: freemix.model.MediaList,
+    clips: [freemix.live_source.Clip]) {
+    sets.retain { set => set.ticket.input != ticket.input }
+    if clips.len() != list.items.len() { return }
+    let rows: Vec<ListClip> = []
+    for i in 0..clips.len() {
+        let item = list.items[i]
+        if list_clip_index(rows, item).is_some() { continue }
+        rows.push(ListClip { uri: item.asset_uri.clone(), mark_in: item.mark_in, mark_out: item.mark_out, clip: .Some(clips[i].clone()) })
+    }
+    sets.push(ListClipSet { ticket, rows, applied: list.items.clone(), options: list.options })
+}
+
+/// The next item to plan, or none while its clip is missing. A clip without a
+/// path stands for one that is missing; the decoder refuses it as well.
+priv fn list_edit_next(clips: [freemix.live_source.Clip], list: freemix.model.MediaList) -> Option<freemix.model.MediaListStep> {
+    let .Some(step) = list.forward(true) else { return .None }
+    for i in 0..list.items.len() {
+        if list.items[i].id == step.item { return if i < clips.len() && !clips[i].path.is_empty() { .Some(step) } else { .None } }
+    }
+    .None
+}
+
+priv fn list_edit_owned(feed: Feed, ticket: InputTicket) -> bool {
+    !feed.closed && feed.id == ticket.input && feed.owner == ticket.generation && feed.list.is_some()
+}
+
+/// Whether the reader is on the item and cue that the show wants.
+priv fn list_edit_settled(feed: Feed, reader: ListReader, slot: freemix.engine.ShowMediaList) -> bool {
+    feed.cue == slot.cue_generation && reader.active == slot.list.active && reader.cycle == slot.list.cycle
+}
+
+priv fn follow_list_edit(mut feed: Feed, set: ListClipSet, slot: freemix.engine.ShowMediaList) needs { freemix.live_source.Sources } {
+    let .Some(reader) = feed.list.take() else { return }
+    let list = slot.list
+    let clips: Vec<freemix.live_source.Clip> = []
+    reader.waiting.clear()
+    for item in list.items {
+        let clip = freemix.live_source.Clip { path: "" }
+        if list_clip_index(set.rows, item) is .Some(i) {
+            if set.rows[i].clip is .Some(ready) { clip = ready.clone() }
+        } else {
+            reader.waiting.push(item.id)
+        }
+        clips.push(move clip)
+    }
+    reader.clips = move clips
+    // A decoder opened ahead may play what the item was before the edit. While
+    // fading, the spare one is the item going out, and stays.
+    if reader.next is .Some(step) {
+        let kept = false
+        if list_edit_item(set.applied, step.item) is .Some(a) && list_edit_item(list.items, step.item) is .Some(b) {
+            kept = freemix.engine.same_list_clip(a, b)
+        }
+        if !kept {
+            if !reader.fading { close_spare(mut reader) }
+            reader.next = .None
+        }
+    }
+    // Otherwise `cue_list` plans, and may still use the decoder opened ahead.
+    if list_edit_settled(feed, reader, slot) {
+        reader.position = list.position() ?? reader.position
+        let next = list_edit_next(reader.clips, list)
+        if next != reader.next {
+            if !reader.fading { close_spare(mut reader) }
+            reader.next = next
+        }
+    }
+    feed.list = .Some(move reader)
+}
+
+/// Brings open readers up to the edited lists. Call it every media tick before
+/// anything uses a reader. Without an edit it only compares.
+priv fn sync_list_clips(mut feeds: Vec<Feed>, mut sets: Vec<ListClipSet>, show: freemix.engine.ShowState)
+    needs { freemix.live_source.Sources } {
+    let i: u64 = 0
+    while i < sets.len() {
+        let ticket = sets[i].ticket
+        if owns_input(show, ticket) && show.media_list_index(ticket.input).is_some() && (feeds.any { f => list_edit_owned(f, ticket) }) { i += 1 }
+        else { let _ = sets.try_remove(i) }
+    }
+    for set in mut sets {
+        let .Some(k) = show.media_list_index(set.ticket.input) else { continue }
+        let slot = show.media_lists[k]
+        if !set.stale && slot.list.options == set.options && freemix.engine.same_list_clips(set.applied, slot.list.items) { continue }
+        for feed in mut feeds { if list_edit_owned(feed, set.ticket) { follow_list_edit(mut feed, set, slot) } }
+        set.applied = slot.list.items.clone()
+        set.options = slot.list.options
+        set.stale = false
+        let rows = set.rows.clone()
+        let kept: Vec<ListClip> = []
+        for item in slot.list.items {
+            if list_clip_index(rows, item) is .Some(i) && list_clip_index(kept, item).is_none() { kept.push(rows[i].clone()) }
+        }
+        set.rows = move kept
+    }
+}
+
+/// True while the item the show wants is still being inspected. Skip reading
+/// that feed: its last picture stays up, and the next tick asks again.
+priv fn list_edit_waits(feed: Feed, sets: [ListClipSet], show: freemix.engine.ShowState) -> bool {
+    let .Some(reader) = feed.list else { return false }
+    let .Some(k) = show.media_list_index(feed.id) else { return false }
+    let slot = show.media_lists[k]
+    if list_edit_settled(feed, reader, slot) { return false }
+    for set in sets {
+        if !list_edit_owned(feed, set.ticket) || !owns_input(show, set.ticket) { continue }
+        if slot.list.active_item() is .Some(item) { return list_clip_index(set.rows, item).is_none() }
+    }
+    false
+}
+
+/// What to inspect next: clips that are missing, from the active item on, and
+/// after those the files that nobody has measured yet.
+priv fn list_edit_wanted(set: ListClipSet, list: freemix.model.MediaList) -> Option<freemix.model.MediaListItem> {
+    if set.asked.is_some() { return .None }
+    let order = list.play_order()
+    let from = list.position() ?? 0
+    for measured in [false, true] {
+        for step in 0..order.len() {
+            let .Some(item) = list_edit_item(list.items, order[(from + step) % order.len()]) else { continue }
+            match list_clip_index(set.rows, item) {
+                .None => return .Some(item),
+                .Some(i) => if measured && !set.rows[i].probed { return .Some(item) },
+            }
+        }
+    }
+    .None
+}
+
+/// Offers at most one item, and only when no input waits for the worker. Call
+/// it after `dispatch_input`.
+priv fn dispatch_list_edit(mut sets: Vec<ListClipSet>, roster: InputRoster, show: freemix.engine.ShowState, format: freemix.types.VideoFormat)
+    needs { InputQueue } {
+    let .Some(canvas) = roster.canvas else { return }
+    if !InputQueue.idle() { return }
+    for set in mut sets {
+        let .Some(k) = show.media_list_index(set.ticket.input) else { continue }
+        if !owns_input(show, set.ticket) { continue }
+        let .Some(item) = list_edit_wanted(set, show.media_lists[k].list) else { continue }
+        // A single file, read as the movie it is.
+        let request = InputRequest {
+            ticket: set.ticket, root: roster.root.clone(), canvas, format,
+            source: .Media { asset_uri: item.asset_uri.clone(), playback: freemix.model.MediaPlaybackSettings {} },
+        }
+        if InputQueue.offer(move request) { set.asked = .Some(item) }
+        return
+    }
+}
+
+/// The length of a file in the frames that its marks count.
+priv fn list_file_length(info: freemix.codec.MediaProbe, output: freemix.types.FrameRate) -> Option<freemix.protocol.MediaListItemLength> {
+    let duration = std.num.parse_f64(info.format.duration ?? "") ?? 0.0
+    let rate = list_file_rate(info, output)
+    for stream in info.streams {
+        let seconds = std.num.parse_f64(stream.duration ?? "") ?? 0.0
+        if seconds > duration { duration = seconds }
+    }
+    if !std.f64.is_finite(duration) || duration <= 0.0 || duration > 1.0e6 || rate.den == 0 || rate.den > 100_000 ||
+        rate.num < rate.den || rate.num > rate.den * 1000 { return .None }
+    let length = freemix.protocol.MediaListItemLength { frames: std.num.max<u64>(1, (duration * rate.fps() + 0.5).to_u64()), rate }
+    if length.is_valid() { .Some(length) } else { .None }
+}
+
+priv fn list_file_rate(info: freemix.codec.MediaProbe, output: freemix.types.FrameRate) -> freemix.types.FrameRate {
+    for stream in info.streams { if stream.kind == .Video && !stream.attached_picture { return stream.frame_rate ?? output } }
+    output
+}
+
+/// Takes an answer to `dispatch_list_edit`, or gives back one that is not.
+/// Pass that on to `finish_input`.
+priv fn take_list_clip(mut sets: Vec<ListClipSet>, move answer: InputResult) -> Option<InputResult> {
+    let found: Option<u64> = .None
+    for i in 0..sets.len() { if sets[i].ticket == answer.ticket && sets[i].asked.is_some() { found = .Some(i) } }
+    let .Some(at) = found else { return .Some(move answer) }
+    let .Some(item) = sets[at].asked.take() else { return .Some(move answer) }
+    let made = ListClip { uri: item.asset_uri.clone(), mark_in: item.mark_in, mark_out: item.mark_out, probed: true }
+    if answer.result is .Ok(.Movie { binding, info }) && binding.uri == item.asset_uri {
+        made.length = list_file_length(info, binding.canvas.rate)
+        let starts = if made.length is .Some(length) { item.mark_in < length.frames } else { true }
+        let range = try clip_range(binding.path, list_file_rate(info, binding.canvas.rate), item.mark_in, item.mark_out)
+        if starts && range is .Ok(clip) {
+            let ready = clip.clone()
+            ready.original = binding.original
+            ready.asset_parents = asset_depth(item.asset_uri)
+            made.clip = .Some(move ready)
+        }
+    }
+    if list_clip_index(sets[at].rows, item) is .Some(i) {
+        // Only measured. The clip the reader was admitted with stays pinned,
+        // and the length of another file under the same name is not its length.
+        let same = if made.clip is .Some(a) && sets[at].rows[i].clip is .Some(b) { a.original == b.original && a.path == b.path } else { false }
+        if same { sets[at].rows[i].length = made.length.clone() }
+        sets[at].rows[i].probed = true
+    } else {
+        sets[at].rows.push(move made)
+        sets[at].stale = true
+    }
+    .None
+}
+
+/// For `freemix.control.editor_media_list`.
+priv fn list_edit_lengths(sets: [ListClipSet]) -> Vec<freemix.control.ListEditLength> {
+    let out: Vec<freemix.control.ListEditLength> = []
+    for set in sets {
+        for row in set.rows {
+            if row.length is .Some(length) {
+                out.push(freemix.control.ListEditLength { input: set.ticket.input, uri: row.uri.clone(), length: length.clone() })
+            }
+        }
+    }
+    out
+}

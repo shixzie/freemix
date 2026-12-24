@@ -38,6 +38,7 @@ priv fn retire_input(mut live: MediaState, ticket: InputTicket)
     release_sting_image(mut live.sting_images, mut live.stingers, mut live.video, id)
     retire_camera_binding(mut live.cameras, id)
     release_title_assets(mut live, ticket)
+    live.list_clips.retain { set => set.ticket != ticket }
     clear_picture(mut live.frames, id.value)
     live.inactive_inputs.retain { f => f.input != id.value }
     live.roster.stills.retain { s => s != id }
@@ -93,5 +94,8 @@ priv fn reconcile_inputs(mut live: MediaState, show: freemix.engine.ShowState, p
     let activation: Option<InputActivation> = .None
     if InputQueue.take(false) is .Some(answer) { activation = finish_input(mut live, show, project, move answer) }
     dispatch_input(live, show, project, canvas)
+    dispatch_title_assets(mut live, show, project, canvas)
+    follow_list_edits(mut live, show)
+    dispatch_list_clips(mut live, show, project)
     move activation
 }

@@ -1,0 +1,56 @@
+namespace freemixd_main
+
+// Where list edits meet the running daemon (IN-006). An edit reaches this side
+// only as the show's new list. Its files go through the same worker, bundle
+// check and pinned identity as every movie: control cannot name a path here,
+// and no frame waits for a file.
+
+/// Takes the worker's answer for one edited item, or gives back an answer that
+/// belongs to somebody else. The set already ties it to the ticket and item.
+/// Here it must also come from the bundle and canvas that are open now.
+priv fn accept_list_clip(mut live: MediaState, move answer: InputResult) -> Option<InputResult> {
+    let ticket = answer.ticket
+    if !(live.list_clips.any { set => set.ticket == ticket && set.asked.is_some() }) { return .Some(move answer) }
+    let changed = false
+    if answer.result is .Ok(.Movie { binding, .. }) {
+        changed = binding.root != live.roster.root
+        if live.roster.canvas is .Some(canvas) { if canvas != binding.canvas { changed = true } } else { changed = true }
+    }
+    if changed {
+        return take_list_clip(mut live.list_clips, InputResult { ticket, result: .Err(.SourceChanged) })
+    }
+    take_list_clip(mut live.list_clips, move answer)
+}
+
+/// Call with the very show the readers are about to be read for. Clips are
+/// found by position, so an edit must never fall between the two.
+priv fn follow_list_edits(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
+    if live.list_clips.is_empty() { return }
+    sync_list_clips(mut live.feeds, mut live.list_clips, show)
+}
+
+/// Call it last: new inputs and titles go first on the worker.
+priv fn dispatch_list_clips(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    needs { InputQueue } {
+    if live.list_clips.is_empty() { return }
+    dispatch_list_edit(mut live.list_clips, live.roster, show, project.settings.video)
+}
+
+/// True while the item the show wants is still being inspected. Do not read
+/// the feed then: its last picture stays up in silence, and its clock says
+/// nothing rather than the time of the item before.
+priv fn hold_list_feed(mut feed: Feed, sets: [ListClipSet], show: freemix.engine.ShowState, mut steps: Vec<MediaStep>) -> bool {
+    if !list_edit_waits(feed, sets, show) { return false }
+    let .Some(k) = show.media_list_index(feed.id) else { return false }
+    let slot = show.media_lists[k]
+    if slot.timing.is_some() {
+        steps.push(.ListTimed { ticket: InputTicket { input: feed.id, generation: feed.owner }, timing: .None })
+    }
+    feed.status.state = "buffering"
+    feed.status.fault = .None
+    feed.status.offline = .None
+    feed.status.item = .Some(slot.list.active)
+    feed.status.position_ms = 0
+    feed.status.duration_ms = .None
+    true
+}

@@ -52,6 +52,7 @@ priv const MIDI_MAX_PACKETS: u32 = 1_024
 /// callback is harmless.
 @overflow(wrap)
 priv fn midi_put(queue: std.ffi.MutPtr<u64>, record: [u8; 16]) needs { std.os.Libc, CoreMidiSys } {
+    if !(std.os.target() is .MacOs) { return }
     let fd = (CoreMidiSys.midi_count(0, queue) & MIDI_QUEUE_END).to_i32()
     // Sixteen bytes are far below PIPE_BUF: all of them are written, or none.
     let written = try { std.os.Libc.write(fd, record)? } catch { std.os.Errno { .. } => 0i64 }
@@ -138,6 +139,7 @@ priv fn midi_quiet(fd: i32) -> bool needs { std.os.Libc } {
 }
 
 priv fn midi_queue(mut s: CoreMidiState) -> bool needs { std.os.Libc, CoreMidiSys } {
+    if !(std.os.target() is .MacOs) { return false }
     if !s.queue.is_null() { return true }
     let ends: [i32; 2] = [-1i32, -1]
     if CoreMidiSys.midi_pipe(mut ends) != 0 { return false }
@@ -156,6 +158,7 @@ priv fn midi_queue(mut s: CoreMidiState) -> bool needs { std.os.Libc, CoreMidiSy
 }
 
 priv fn midi_open(mut s: CoreMidiState) -> bool needs { std.os.Libc, CoreMidiSys } {
+    if !(std.os.target() is .MacOs) { return false }
     if s.client != 0 { return false }
     // The texts of kMIDIPropertyDisplayName, kMIDIPropertyOffline and
     // kCFRunLoopDefaultMode. Keys are compared by text.
@@ -185,6 +188,7 @@ priv fn midi_open(mut s: CoreMidiState) -> bool needs { std.os.Libc, CoreMidiSys
 
 /// Ends both ports and every connection with the client.
 priv fn midi_shut(mut s: CoreMidiState) needs { CoreMidiSys } {
+    if !(std.os.target() is .MacOs) { return }
     if s.client != 0 { let _ = CoreMidiSys.midi_client_end(s.client) }
     s.client = 0
     s.input = 0
@@ -205,6 +209,7 @@ priv fn midi_drain(reader: i32) -> Vec<MidiEvent> needs { std.os.Libc } {
 
 /// `None` when the endpoint is unplugged, or has no name that can be read.
 priv fn midi_endpoint(s: CoreMidiState, id: u32, input: bool) -> Option<MidiEndpoint> needs { CoreMidiSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     if id == 0 { return .None }
     let offline: [i32; 1] = [0i32; 1]
     if CoreMidiSys.midi_number(id, s.offline_key, mut offline) == 0 && offline[0] != 0 { return .None }
@@ -236,6 +241,7 @@ pub layer MidiSystem.CoreMidi: MidiSystem needs { CoreMidiSys, std.os.Libc } {
         state.with { mut s => midi_open(mut s) }
     }
     fn pump() {
+        if !(std.os.target() is .MacOs) { return }
         // No time to wait: only what is already there is delivered.
         let mode = state.with { s => if s.client == 0 { 0u64 } else { s.mode } }
         if mode != 0 { let _ = CoreMidiSys.midi_run_loop(mode, 0.0, 0) }
@@ -243,6 +249,7 @@ pub layer MidiSystem.CoreMidi: MidiSystem needs { CoreMidiSys, std.os.Libc } {
     fn endpoints() -> Vec<MidiEndpoint> {
         state.with { s =>
             let out: Vec<MidiEndpoint> = []
+            if !(std.os.target() is .MacOs) { return out }
             if s.client == 0 { return out }
             for i in 0..std.num.min(CoreMidiSys.midi_sources(), MIDI_MAX_ENDPOINTS / 2) {
                 if midi_endpoint(s, CoreMidiSys.midi_source(i), true) is .Some(found) { out.push(found) }
@@ -254,21 +261,21 @@ pub layer MidiSystem.CoreMidi: MidiSystem needs { CoreMidiSys, std.os.Libc } {
         }
     }
     fn connect(source: u32, tag: u64) -> bool {
-        state.with { s => s.client != 0 && CoreMidiSys.midi_connect(s.input, source, tag) == 0 }
+        state.with { s => std.os.target() is .MacOs && s.client != 0 && CoreMidiSys.midi_connect(s.input, source, tag) == 0 }
     }
     fn disconnect(source: u32) {
-        state.with { s => if s.client != 0 { let _ = CoreMidiSys.midi_disconnect(s.input, source) } }
+        state.with { s => if std.os.target() is .MacOs && s.client != 0 { let _ = CoreMidiSys.midi_disconnect(s.input, source) } }
     }
     fn take() -> Vec<MidiEvent> { state.with { s => if s.client == 0 { [] } else { midi_drain(s.reader) } } }
     fn lost() -> u64 {
         state.with { s =>
-            if s.queue.is_null() { return 0 }
+            if !(std.os.target() is .MacOs) || s.queue.is_null() { return 0 }
             (CoreMidiSys.midi_count(0, s.queue) / MIDI_QUEUE_LOST - s.lost_before).to_u64()
         }
     }
     fn send(destination: u32, bytes: [u8]) -> bool {
         let .Some(list) = midi_packet_list(bytes) else { return false }
-        state.with { s => s.client != 0 && CoreMidiSys.midi_send(s.output, destination, list) == 0 }
+        state.with { s => std.os.target() is .MacOs && s.client != 0 && CoreMidiSys.midi_send(s.output, destination, list) == 0 }
     }
     fn close() { state.with { mut s => midi_shut(mut s) } }
 }

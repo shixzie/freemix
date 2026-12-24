@@ -93,7 +93,16 @@ priv fn drop_guest_input(mut g: GuestMount, id: u64, mut frames: Vec<freemix.ren
         if g.pictures.places[k].input != id { k += 1; continue }
         let _ = g.pictures.places.try_remove(k)
         clear_picture(mut frames, id)
+        g.pictures.revoked.push(id)
     }
+}
+
+/// Drops every paused or frozen picture that shows a guest who has left the
+/// slot it was taken from. An empty slot ends such a hold by itself; this is
+/// for a slot that passed to another guest or permission in the same tick.
+priv fn revoke_guest_holds(mut video: freemix.live_video.Cache, mut g: GuestMount) {
+    for id in g.pictures.revoked { video.revoke_holds(freemix.types.InputId { value: id }) }
+    g.pictures.revoked.clear()
 }
 
 /// Call for every change to the show's inputs, before `reconcile_inputs`. A
@@ -101,6 +110,7 @@ priv fn drop_guest_input(mut g: GuestMount, id: u64, mut frames: Vec<freemix.ren
 priv fn retire_guests(mut live: MediaState, show: freemix.engine.ShowState) {
     let .Some(g) = live.guests.take() else { return }
     confirm_guest_inputs(mut g, show, mut live.frames)
+    revoke_guest_holds(mut live.video, mut g)
     live.guests = .Some(move g)
 }
 
@@ -122,6 +132,7 @@ priv fn hear_guests(mut live: MediaState, show: freemix.engine.ShowState, projec
     flush_guest_tracks(mut live, g.talk.stale)
     if live.audio is .Some(mixer) { add_guest_voices(mixer, mut blocks, move voices) }
     guest_pictures_in(mut g.pictures, g.talk, show, project.settings.video, mut live.frames, now_ms)
+    revoke_guest_holds(mut live.video, mut g)
     live.guests = .Some(move g)
 }
 

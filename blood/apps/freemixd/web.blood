@@ -11,7 +11,13 @@ priv struct Gateway {
     advertised_host: Option<str> = .None
     ca: Vec<u8> = []
     chain: Vec<u8> = []
+    /// The first expiry in the chain can precede the leaf's own date.
+    chain_until_ms: Option<u64> = .None
     key_path: str = ""
+}
+
+priv fn gateway_expiry(g: Gateway) -> Option<u64> {
+    if g.chain_until_ms.is_some() { g.chain_until_ms } else { g.reach.cert_not_after_ms }
 }
 
 priv fn allowed_authority(authority: str, names: Vec<str>, port: u16) -> bool {
@@ -139,6 +145,8 @@ priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.
     }
     defer { handle.release() }
     defer { if gateway.reach.tls() { SecureSockets.unmount() } }
+    // Enforce expiry from the first accept, even before the first tick.
+    if gateway.reach.tls() { SecureSockets.expires(gateway_expiry(gateway)) }
     defer {
         let _ = try freemix.web_access.WebAccess.publish(.None)
         if gateway.advertised_host is .Some(_) { withdraw_advert() }

@@ -164,6 +164,8 @@ priv fn bind_pictures(mut live: MediaState, show: freemix.engine.ShowState) {
     live.video.bind_providers(move providers)
     live.roster.aliases = alias_bindings(show)
     live.stingers.aliases = live.roster.aliases.clone()
+    // At launch, and after every change of an input's generation.
+    hold_key_fill(mut live.key_fill, show)
 }
 
 priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
@@ -185,7 +187,9 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
         },
         .List(clips) => {
             let .Some(k) = show.media_list_index(id) else { fail input_error(id, "expected list") }
+            let known = clips.clone()
             install_list(mut live, show.media_lists[k], move clips, paused, canvas, required_sound(show, id))?
+            adopt_list_clips(mut live.list_clips, ticket, show.media_lists[k].list, known)
             .Some(.List { ticket })
         },
         .Image { frame, stamp } => {
@@ -244,12 +248,19 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
 priv fn finish_input(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
     move answer: InputResult) -> Option<InputActivation> needs { freemix.live_source.Sources, std.sys.Fs } {
     let ticket = answer.ticket
+    // An open title asked only for the pictures and fonts of its last edit.
+    if show.title_index(ticket.input).is_some() {
+        finish_title_assets(mut live, show, move answer)
+        return .None
+    }
+    // An open list asked for one clip that an edit brought.
+    let .Some(own) = accept_list_clip(mut live, move answer) else { return .None }
     if !owns_input(show, ticket) || !live.roster.owners.contains(ticket) { return .None }
     let id = ticket.input
     for i in 0..live.inactive_inputs.len() {
         if live.inactive_inputs[i].input != id.value || live.inactive_inputs[i].state != "preparing" { continue }
         let first = live.feeds.len()
-        let reason = match answer.result {
+        let reason = match own.result {
             .Err(error) => error,
             .Ok(prepared) => {
                 match (try install_prepared(mut live, show, project, ticket, move prepared)) {

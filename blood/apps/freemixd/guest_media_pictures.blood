@@ -212,6 +212,9 @@ priv struct GuestPictures {
     /// One for each guest at most.
     decoding: Vec<GuestDecoding> = []
     screens: Vec<GuestScreen> = []
+    /// Inputs a guest's picture was taken out of since `revoke_guest_holds`.
+    /// A frozen or paused picture of one may still show that guest.
+    revoked: Vec<u64> = []
 }
 
 priv fn new_guest_pictures() -> GuestPictures { GuestPictures { rasters: freemix.live_video.Cache.new() } }
@@ -306,6 +309,8 @@ priv fn place_guest_pictures(mut g: GuestPictures, bound: [freemix.guest.GuestRe
         }
         let _ = g.places.try_remove(i)
         clear_picture(mut frames, place.1)
+        // Another guest may take the slot below, in this same call.
+        g.revoked.push(place.1)
     }
     for photo in mut g.photos {
         let .Some(at) = guest_input(bound, show, photo.guest) else { continue }

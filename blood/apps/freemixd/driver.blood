@@ -530,7 +530,9 @@ priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, proje
     omt_receive_tick(mut live.omt, show, samples, mut live.frames, mut blocks)
     srt_receive_tick(mut live.srt, show, samples, now_ms, mut live.frames, mut blocks)
     if live.publishers_started { rtmp_publish_tick(mut live.publishers, show, samples, mut live.frames, mut blocks) }
+    follow_list_edits(mut live, show)
     for feed in mut live.feeds {
+        if hold_list_feed(mut feed, live.list_clips, show, mut delivered) { continue }
         if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
             source_state(mut feed.status, .Failed { error })
             if feed.video && feed.loss_slate {

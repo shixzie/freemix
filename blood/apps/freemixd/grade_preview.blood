@@ -1,0 +1,268 @@
+namespace freemixd_main
+
+// Grade previews for native control sessions (SW-019). The foreground checks
+// the draft and draws one small ungraded still, under the locks that a monitor
+// picture takes. The worker gets that still alone: it holds no lock and reaches
+// neither the show, the media state nor a device. Nothing here writes to the
+// show or to a picture that anybody else is sent.
+
+/// Previews waiting, being drawn or not yet sent.
+priv const MAX_GRADE_PREVIEW_JOBS: u64 = 2
+/// Least time between two stills, whoever asks: they cost the show lock time.
+priv const GRADE_PREVIEW_GAP_MS: u64 = 100
+
+/// A guest whose picture was in the show when the still was taken.
+@derive(Copy, Eq)
+pub struct GradePreviewLoan {
+    guest: u64
+    generation: u64
+    term: u64
+    input: u64
+}
+
+/// What must still hold when the still is sent.
+pub struct GradePreviewTicket {
+    caller: freemix.ingress.CallerContext
+    request: freemix.protocol.GradePreviewRequest
+    revision: u64
+    saved: Option<freemix.protocol.GradeDeskState>
+    input: Option<InputTicket>
+    loans: Vec<GradePreviewLoan>
+}
+
+pub struct GradePreviewWork {
+    ticket: GradePreviewTicket
+    snapshot: freemix.live_video.GradePreviewSnapshot
+}
+
+pub struct GradePreviewDone {
+    ticket: GradePreviewTicket
+    result: Result<freemix.live_video.GradePreview, freemix.live_video.GradePreviewError>
+}
+
+/// One foreground producer and one worker. A session has one place at a time
+/// and keeps it until its answer is taken, so `finish` always has room.
+pub shareable service GradePreviewQueue default GradePreviewQueue.Off {
+    /// Takes the session's place, before any work is done for it.
+    fn reserve(session: u64, now_ms: u64) -> Option<freemix.protocol.GradePreviewFault>
+    /// Gives back a place that got no work.
+    fn release(session: u64)
+    fn offer(move work: GradePreviewWork) -> bool
+    /// Blocks. None once closed, also when work is left.
+    fn next() -> Option<GradePreviewWork>
+    fn finish(move done: GradePreviewDone) -> bool
+    fn take() -> Option<GradePreviewDone>
+    fn close()
+}
+
+pub layer GradePreviewQueue.Off: GradePreviewQueue {
+    fn reserve(session: u64, now_ms: u64) -> Option<freemix.protocol.GradePreviewFault> { .Some(.Unavailable) }
+    fn release(session: u64) {}
+    fn offer(move work: GradePreviewWork) -> bool { false }
+    fn next() -> Option<GradePreviewWork> { .None }
+    fn finish(move done: GradePreviewDone) -> bool { false }
+    fn take() -> Option<GradePreviewDone> { .None }
+    fn close() {}
+}
+
+priv struct GradePreviewPlaces {
+    sessions: Vec<u64> = []
+    due_ms: u64 = 0
+    closed: bool = false
+}
+
+priv fn grade_preview_places() -> std.sync.Mutex<GradePreviewPlaces> { std.sync.Mutex.new(GradePreviewPlaces {}) }
+priv fn grade_preview_jobs() -> std.sync.Channel<GradePreviewWork> { std.sync.Channel.new<GradePreviewWork>(MAX_GRADE_PREVIEW_JOBS) }
+priv fn grade_preview_answers() -> std.sync.Channel<GradePreviewDone> { std.sync.Channel.new<GradePreviewDone>(MAX_GRADE_PREVIEW_JOBS) }
+priv fn release_grade_preview_jobs(move ch: std.sync.Channel<GradePreviewWork>) { std.sync.Channel.release(move ch) }
+priv fn release_grade_preview_answers(move ch: std.sync.Channel<GradePreviewDone>) { std.sync.Channel.release(move ch) }
+
+pub layer GradePreviewQueue.Live: GradePreviewQueue {
+    let places: std.sync.Mutex<GradePreviewPlaces> = grade_preview_places()
+    let jobs: std.sync.Channel<GradePreviewWork> = grade_preview_jobs()
+    let answers: std.sync.Channel<GradePreviewDone> = grade_preview_answers()
+    defer release_grade_preview_jobs(move jobs)
+    defer release_grade_preview_answers(move answers)
+
+    fn reserve(session: u64, now_ms: u64) -> Option<freemix.protocol.GradePreviewFault> {
+        places.with { mut p =>
+            if p.closed { Option<freemix.protocol.GradePreviewFault>.Some(.Unavailable) }
+            else if p.sessions.len() >= MAX_GRADE_PREVIEW_JOBS || p.sessions.contains(session) || now_ms < p.due_ms { .Some(.Busy) }
+            else {
+                p.sessions.push(session)
+                p.due_ms = now_ms.saturating_add(GRADE_PREVIEW_GAP_MS)
+                .None
+            }
+        }
+    }
+    fn release(session: u64) { places.with { mut p => p.sessions.retain { s => s != session } } }
+    fn offer(move work: GradePreviewWork) -> bool { jobs.try_send(move work).is_ok() }
+    fn next() -> Option<GradePreviewWork> {
+        let .Some(work) = (try jobs.recv()).ok() else { return .None }
+        let closed = places.with { p => p.closed }
+        if closed { return .None }
+        .Some(move work)
+    }
+    fn finish(move done: GradePreviewDone) -> bool { answers.try_send(move done).is_ok() }
+    fn take() -> Option<GradePreviewDone> {
+        let .Some(done) = answers.try_recv().ok() else { return .None }
+        let session = done.ticket.caller.session_id
+        places.with { mut p => p.sessions.retain { s => s != session } }
+        .Some(move done)
+    }
+    fn close() {
+        places.with { mut p => { p.closed = true } }
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(answers)
+    }
+}
+
+priv fn grade_preview_fault(why: freemix.live_video.GradePreviewError) -> freemix.protocol.GradePreviewFault {
+    match why {
+        .InvalidSize => .Invalid,
+        .UnknownTarget => .UnknownTarget,
+        .NotReady => .NotReady,
+        .NotDrawable => .NotDrawable,
+        .TooComplex => .TooLarge,
+        .Render | .Encode => .Internal,
+    }
+}
+
+// Every guest who has a picture in an input. Whether the target shows it is
+// not asked: a preview that is taken again costs little.
+priv fn grade_preview_loans(live: MediaState) -> Vec<GradePreviewLoan> {
+    if live.guests is .Some(mount) { guest_grade_loans(mount.pictures) } else { [] }
+}
+
+priv fn guest_grade_loans(pictures: GuestPictures) -> Vec<GradePreviewLoan> {
+    let out: Vec<GradePreviewLoan> = []
+    for place in pictures.places {
+        for photo in pictures.photos {
+            if photo.guest == place.guest {
+                out.push(GradePreviewLoan { guest: photo.guest, generation: photo.generation, term: photo.term, input: place.input })
+            }
+        }
+    }
+    out
+}
+
+priv fn grade_preview_input(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget) -> Option<InputTicket> {
+    let .Input { input } = target else { return .None }
+    let .Some(i) = show.input_index(freemix.types.InputId { value: input }) else { return .None }
+    .Some(input_ticket(show.inputs[i]))
+}
+
+/// Under both locks, for one drawing of at most 480 by 270.
+priv fn take_grade_still(core: freemix.control.ControlCore, mut live: MediaState, move job: freemix.live_video.GradePreviewJob,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest)
+    -> Result<GradePreviewWork, freemix.protocol.GradePreviewFault> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let ticket = GradePreviewTicket {
+        caller, request: request.clone(), revision: core.revision(), saved: freemix.control.grade_preview_saved(show, request.target),
+        input: grade_preview_input(show, request.target), loans: grade_preview_loans(live),
+    }
+    match (try freemix.live_video.snapshot_grade_preview(mut live.video, show, core.project_template, live.frames.view_of(), move job,
+        request.size.width.to_u64(), request.size.height.to_u64())) {
+        .Ok(snapshot) => .Ok(GradePreviewWork { ticket: move ticket, snapshot: move snapshot }),
+        .Err(why) => .Err(grade_preview_fault(why)),
+    }
+}
+
+/// Under the authority lock.
+priv fn prepare_grade_still(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.GradePreviewRequest) -> Result<GradePreviewWork, freemix.protocol.GradePreviewFault> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let draft = match freemix.control.grade_preview_draft(show, caller, request) {
+        .Ok(draft) => draft,
+        .Err(why) => return .Err(why),
+    }
+    let job = match (try freemix.live_video.prepare_grade_preview(show, draft.target, draft.values)) {
+        .Ok(job) => job,
+        .Err(why) => return .Err(grade_preview_fault(why)),
+    }
+    // The order in which a monitor picture takes the two.
+    media.with { mut live => take_grade_still(core, mut live, move job, caller, request) }
+}
+
+/// `GradePreviewHost.begin_grade_preview` of the layer that owns both locks.
+/// None: the worker has it, and `finish_grade_previews` answers exactly once.
+priv fn queue_grade_preview(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
+    -> Option<freemix.protocol.GradePreviewFault> needs { GradePreviewQueue } {
+    // Before the place, so that nobody else can take one.
+    if !freemix.protocol.grade_desk_allowed(caller.role, caller.web) { return .Some(.Denied) }
+    if GradePreviewQueue.reserve(caller.session_id, now_ms) is .Some(why) { return .Some(why) }
+    let taken = state.with { core => prepare_grade_still(core, media, caller, request) }
+    let fault: Option<freemix.protocol.GradePreviewFault> = match move taken {
+        .Ok(work) => if GradePreviewQueue.offer(move work) { .None } else { .Some(.Unavailable) },
+        .Err(why) => .Some(why),
+    }
+    if fault.is_some() { GradePreviewQueue.release(caller.session_id) }
+    fault
+}
+
+/// Whether the still may go out: the same rights, target, saved grade and
+/// guests as when it was taken. Moving pictures may have moved on.
+priv fn grade_still_stands(show: freemix.engine.ShowState, live: MediaState, ticket: GradePreviewTicket)
+    -> Option<freemix.protocol.GradePreviewFault> {
+    if freemix.control.grade_preview_draft(show, ticket.caller, ticket.request) is .Err(why) { return .Some(why) }
+    if freemix.control.grade_preview_saved(show, ticket.request.target) != ticket.saved { return .Some(.Stale) }
+    if ticket.input is .Some(input) && !owns_input(show, input) { return .Some(.Stale) }
+    if grade_loans_stand(ticket.loans, grade_preview_loans(live)) { .None } else { .Some(.Stale) }
+}
+
+/// A guest who came since is no reason to throw a still away.
+priv fn grade_loans_stand(taken: [GradePreviewLoan], now: [GradePreviewLoan]) -> bool {
+    for loan in taken { if !(now.any { held => held == loan }) { return false } }
+    true
+}
+
+priv fn wire_grade_levels(v: freemix.live_video.GradePreviewLevels) -> freemix.protocol.GradePreviewLevels {
+    freemix.protocol.GradePreviewLevels {
+        low: v.low, high: v.high, mean: v.mean, crushed: v.crushed.to_u16(), clipped: v.clipped.to_u16(), samples: v.samples.to_u32(),
+    }
+}
+
+priv fn wire_grade_preview(made: freemix.live_video.GradePreview, ticket: GradePreviewTicket) -> freemix.protocol.GradePreviewPicture {
+    freemix.protocol.GradePreviewPicture {
+        head: freemix.protocol.GradePreviewHead {
+            target: ticket.request.target, values: ticket.request.values, revision: ticket.revision,
+            width: made.width.to_u16(), height: made.height.to_u16(), graded: made.graded, approximate: made.approximate,
+            before: wire_grade_levels(made.before), after: wire_grade_levels(made.after), png_bytes: made.png.len().to_u32(),
+        },
+        png: made.png.clone(), scopes: made.scopes.clone(),
+    }
+}
+
+/// `GradePreviewHost.finished_grade_previews` of the layer that owns both locks.
+priv fn finish_grade_previews(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>)
+    -> Vec<freemix.server.GradePreviewAnswer> needs { GradePreviewQueue } {
+    let out: Vec<freemix.server.GradePreviewAnswer> = []
+    while GradePreviewQueue.take() is .Some(done) {
+        let result: Result<freemix.protocol.GradePreviewPicture, freemix.protocol.GradePreviewFault> = match done.result {
+            .Ok(made) => {
+                let why = state.with { core =>
+                    let show = freemix.engine.authority_show_view(core.engine)
+                    media.with { live => grade_still_stands(show, live, done.ticket) }
+                }
+                if why is .Some(fault) { .Err(fault) } else { .Ok(wire_grade_preview(made, done.ticket)) }
+            },
+            .Err(why) => .Err(grade_preview_fault(why)),
+        }
+        out.push(freemix.server.GradePreviewAnswer { caller: done.ticket.caller, request_id: done.ticket.request.request_id.clone(), result: move result })
+    }
+    move out
+}
+
+/// Draws one preview. False once the queue is closed.
+priv fn grade_preview_step() -> bool needs { GradePreviewQueue } {
+    let .Some(work) = GradePreviewQueue.next() else { return false }
+    let ticket = move work.ticket
+    let result = try freemix.live_video.GradePreviewSnapshot.finish(move work.snapshot)
+    GradePreviewQueue.finish(GradePreviewDone { ticket: move ticket, result: move result })
+}
+
+/// Runs until `GradePreviewQueue.close`, which waits for at most one drawing.
+priv fn grade_preview_worker() needs { GradePreviewQueue } {
+    while grade_preview_step() {}
+}

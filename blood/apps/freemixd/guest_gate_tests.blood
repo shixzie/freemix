@@ -1,0 +1,209 @@
+namespace freemixd_main
+
+// The gate before a guest's body, and the end of a voice in the returns of
+// others. Real routes, lobby, links and mixer with made-up sound, in memory.
+// `gm_*`, `gr_*`, `gc_*` and `tb_*` come from the tests beside this file.
+
+priv fn gg_hosts() -> Vec<str> { ["mix.local"] }
+
+/// Another endpoint that reads its body. The gate must leave it alone.
+priv fn gg_other() -> http.TestReq {
+    http.TestReq.post("/other").header("Host", "elsewhere.example").body_bytes(Vec.filled(9_000, 0u8)).expect_continue()
+}
+
+test "guest gate: a stranger's body is never asked for" {
+    provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { GuestRoutes(true), GuestMediaRoutes(true) } {
+            provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
+                let server = http.TestServer.new()?
+                let made_up = "${freemix.guest.MEDIA_KEY_PREFIX}${GP_HEX}"
+                let load: Vec<u8> = Vec.filled(9_000, 0u8)
+                // No key, a badly formed one, and one that opens nothing.
+                for path in ["sound", "picture"] {
+                    let first = ""
+                    for key in ["", "x", made_up.clone()] {
+                        let answer = server.call(gm_req(path, key, load.clone()).expect_continue())
+                        assert answer.status == 409 && !answer.saw_continue && answer.closed
+                        let text = answer.body_text()?
+                        if first == "" { first = text.clone() }
+                        assert text == first && !text.contains(GP_HEX)
+                    }
+                }
+                for path in ["/v1/guest/link", "/v1/guest/poll", "/v1/guest/act", "/v1/guest/media/open"] {
+                    let none = server.call(gr_post(path, "{}").expect_continue())
+                    let odd = server.call(gr_post(path, "{}").header("Authorization", "Bearer secret-word").expect_continue())
+                    assert none.status == 401 && odd.status == 401 && !none.saw_continue && !odd.saw_continue
+                    let text = odd.body_text()?
+                    assert none.body_text()? == text && !text.contains("secret-word")
+                }
+                // From elsewhere, whatever else is right.
+                for path in GUEST_PATHS {
+                    let far = http.TestReq.post(path).header("Host", "mix.local:8443").header("Origin", "https://evil.example")
+                        .header("Content-Type", "application/json").header("Authorization", "Bearer fms1_${GR_HEX}").body_text("{}")
+                    let answer = server.call(far.expect_continue())
+                    assert answer.status == 403 && !answer.saw_continue
+                    let host = http.TestReq.post(path).header("Host", "evil.example").header("Origin", "https://evil.example")
+                        .header("Content-Type", "application/json").body_text("{}")
+                    let other = server.call(host.expect_continue())
+                    assert other.status == 421 && !other.saw_continue
+                }
+                let bare = http.TestReq.post("/v1/guest/claim").header("Host", "mix.local:8443").header("Content-Type", "application/json")
+                assert server.call(bare.body_text("{}").expect_continue()).status == 403
+                let kind = server.call(gr_post("/v1/guest/media/sound", "{}").expect_continue())
+                assert kind.status == 415 && !kind.saw_continue
+                let rest = server.call(gg_other())
+                assert rest.status == 200 && rest.saw_continue && rest.body_text()? == "9000"
+            }
+        } }
+    } }
+}
+
+test "guest gate: a guest gets through, and the key stops with the connection" {
+    provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { GuestRoutes(true), GuestMediaRoutes(true) } {
+            provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
+                let server = http.TestServer.new()?
+                assert server.call(gr_seat("/v1/guest/link", "{}")).status == 200
+                let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+                let (link, seat) = gm_join(lobby, "Ana")?
+                let ticket = freemix.guest.GuestLobby.ticket(link)?
+                let opened = server.call(gm_open(seat, ticket.token))
+                assert opened.status == 200
+                let key = opened.json<GuestMediaKey>()?
+                let sent = server.call(gm_req("picture", key.token, gm_body(1, gm_jpeg(200)?)).expect_continue())
+                assert sent.status == 200 && sent.saw_continue
+                assert server.call(gm_req("sound", key.token, gm_body(1, [0u8, 0]))).status == 200
+                freemix.guest.MediaLinks.close(key.token)
+                let late = server.call(gm_req("picture", key.token, gm_body(2, gm_jpeg(200)?)).expect_continue())
+                assert late.status == 409 && !late.saw_continue
+                // Closing twice is no error.
+                let done = http.TestReq.post("/v1/guest/media/close").header("Host", "mix.local:8443").header("Origin", "https://mix.local:8443")
+                    .header("Content-Type", "application/json").header("X-FreeMix-Media", key.token).body_text("{}")
+                assert server.call(done).status == 200
+            }
+        } }
+    } }
+}
+
+test "guest gate: without TLS or guests nothing is read" {
+    provide { GuestBodyNeighbour, GuestDeskProbe, freemix.guest.MediaLinks.Off } {
+        provide { GuestRoutes(false), GuestMediaRoutes(false) } { provide { http.Exchange.FromApp, GuestGate(false, gg_hosts(), 8443) } {
+            let server = http.TestServer.new()?
+            for req in [gr_seat("/v1/guest/act", "{}"), gm_req("sound", "x", gm_body(1, []))] {
+                let answer = server.call(req.clone().expect_continue())
+                assert answer.status == 503 && !answer.saw_continue
+            }
+            assert server.call(gg_other()).status == 200
+        } }
+    }
+}
+
+/// The page's own view of one sound answer.
+priv fn gg_mark(sound: freemix.guest.MediaSound) -> u64 {
+    let bytes = freemix.guest.media_sound_answer(sound)
+    bytes[14].to_u64() + bytes[15].to_u64() * 256
+}
+
+test "guest gate: a voice that ends is cut from everybody else's return, wherever it waits" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let keys: Vec<str> = []
+        let guests: Vec<freemix.guest.GuestId> = []
+        for name in ["Ana", "Bo"] {
+            let (link, seat) = gm_join(lobby, name)?
+            keys.push(gc_key(link, seat)?)
+            guests.push(link.guest)
+        }
+        pull_guest_sound(mut rig.t, 960)
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: guests[0], input: .Some(rig.show.inputs[0].id) })?
+        let seq = 0u64
+        let heard = 0.0f32
+        for _ in 0..20 {
+            seq += 1
+            let _ = freemix.guest.MediaLinks.sound(keys[0], seq, Vec.filled(1920, 0.5f32))?
+            for _ in 0..2 {
+                pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+                tb_tick(mut rig)?
+                push_guest_sound(mut rig.t)
+            }
+            let back = freemix.guest.MediaLinks.sound(keys[1], seq, [])?
+            if !back.samples.is_empty() { heard = back.samples[back.samples.len() - 1] }
+            gm_wait(40)
+        }
+        assert tb_near(heard, 0.5)
+
+        // Some of it waits for Bo here, and less than a packet in the mixer's
+        // queue. Bo's page asks before the next tick.
+        pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+        tb_tick(mut rig)?
+        push_guest_sound(mut rig.t)
+        push_talk_out(mut rig.t.paths[1].out, Vec.filled(200, 0.5f32))
+        let own = gg_mark(freemix.guest.MediaLinks.sound(keys[0], seq + 1, [])?)
+        gc_allow(lobby, guests[0], false, true)?
+        let cut = freemix.guest.MediaLinks.sound(keys[1], seq + 1, [])?
+        assert cut.samples.is_empty()
+        let mark = gg_mark(cut)
+        assert mark == 2
+
+        // From the next tick on only what was mixed without the voice.
+        for step in 0..3 {
+            gm_wait(40)
+            pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+            tb_tick(mut rig)?
+            push_guest_sound(mut rig.t)
+            let back = freemix.guest.MediaLinks.sound(keys[1], seq + 2 + step, [])?
+            assert !back.samples.is_empty() && gg_mark(back) == mark
+            for v in back.samples { assert tb_near(v, 0.0) }
+        }
+        // Ana never had her own voice in her return.
+        assert gg_mark(freemix.guest.MediaLinks.sound(keys[0], seq + 2, [])?) == own
+    } } }
+}
+
+test "guest gate: a mix begun before the voice ended is not given to anybody" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, ana_seat) = gm_join(lobby, "Ana")?
+        let (bo, bo_seat) = gm_join(lobby, "Bo")?
+        let _ = gc_key(ana, ana_seat)?
+        let key = gc_key(bo, bo_seat)?
+        let lines = freemix.guest.MediaLinks.lines()
+        let voice = freemix.guest.MediaVoice { guest: ana.guest, generation: lines[0].generation, term: lines[0].audio_term }
+        assert freemix.guest.MediaLinks.air([voice]) == .Same && freemix.guest.MediaLinks.air([voice]) == .Same
+        // Off and on again leaves the permission as it was, but not the sound.
+        gc_blink(lobby, ana.guest)?
+        assert freemix.guest.MediaLinks.air([voice]) == .Nothing
+        let again = freemix.guest.MediaVoice { guest: voice.guest, generation: voice.generation, term: voice.term + 1 }
+        assert freemix.guest.MediaLinks.air([again]) == .Same
+        // A guest who comes to the mix costs nobody anything; one who goes does.
+        assert freemix.guest.MediaLinks.give_sound(bo.guest, lines[1].generation, 1, [0.5f32, 0.5].to_vec())
+        assert freemix.guest.MediaLinks.air([]) == .Newest && freemix.guest.MediaLinks.air([]) == .Same
+        let back = freemix.guest.MediaLinks.sound(key, 1, [])?
+        assert back.samples.is_empty() && back.first_frame == 1
+        // So does another source of the return itself.
+        let mark = gg_mark(back)
+        gc_return(lobby, bo.guest, .Program, .Headphones)?
+        assert gg_mark(freemix.guest.MediaLinks.sound(key, 2, [])?) == mark + 1
+    } } }
+}
+
+test "guest gate: a queue keeps its newest part and its clock" {
+    let q = TalkOut {}
+    push_talk_out(mut q, [0.1f32, 0.1, 0.2, 0.2, 0.3, 0.3])
+    trim_talk_out(mut q, 5)
+    assert q.samples.len() == 6 && q.first_frame == 0
+    trim_talk_out(mut q, 1)
+    assert q.samples == [0.3f32, 0.3].to_vec() && q.first_frame == 2 && q.dropped == 2
+    trim_talk_out(mut q, 0)
+    assert q.samples.is_empty() && q.first_frame == 3
+}
+
+test "guest gate: the page empties its own queue under a new mark" {
+    // Before the piece of the same answer is queued.
+    let parts = GUEST_MEDIA_SCRIPT.split("if(mark!==marks[what]){marks[what]=mark;drain(what);}")
+    assert parts.len() == 2 && parts[0].contains("const mark=data.getUint16(14,true);") && parts[1].contains("out.port.postMessage(piece,[piece]);")
+    assert GUEST_MEDIA_SCRIPT.contains("player.port.postMessage(null)") && GUEST_MEDIA_SCRIPT.contains("player=out;")
+    assert GUEST_MEDIA_SCRIPT.contains("mine===marks.picture")
+    assert GUEST_AUDIO_SCRIPT.contains("if(e.data===null){this.ring.fill(0);this.read=this.write;this.playing=false;return;}")
+}

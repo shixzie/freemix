@@ -9,7 +9,10 @@ namespace freemixd_main
 /// The number stays open until its owner closes it: a TLS failure is reported
 /// through the next read or write, never by closing behind the poller.
 ///
-/// Provide `RealCloser`, `KeepOpen`, `TlsSockets(table)` and
+/// `PeerCloser` also tells where a client comes from, which the limits for each
+/// address need. Under `RealCloser` only the shared ones apply.
+///
+/// Provide `PeerCloser` or `RealCloser`, `KeepOpen`, `TlsSockets(table)` and
 /// then `SecureNet` with `SecurePoll`, each inside the one before, around both
 /// the HTTP server and SessionIo.
 priv shareable service SecureSockets {
@@ -19,6 +22,16 @@ priv shareable service SecureSockets {
     /// had. Forgets the identity and stops waiting for their last bytes.
     /// Session sockets stay with SessionIo, so it may close before or after.
     fn unmount()
+    /// Serves another identity from the next connection on, and answers false
+    /// if no listener is mounted. Handshakes under way finish with the one
+    /// they began with, whose keys are wiped after the last of them. Open
+    /// connections hold only their own traffic keys and notice nothing.
+    ///
+    /// From the wall clock's `until_ms` on, new connections are refused, as
+    /// after `expires`. Open ones and handshakes under way are left alone.
+    fn rotate(move server: tls.TlsServer, until_ms: Option<u64>) -> bool
+    /// The same for the identity that is mounted now. `mount` clears it.
+    fn expires(until_ms: Option<u64>)
 
     // Only for SecureNet and SecurePoll.
     fn guards(listener: i32) -> bool
@@ -60,6 +73,10 @@ priv struct SecureSlot {
     lingering: bool = false
     half_closed: bool = false
     discarded: u64 = 0
+    peer_address: PeerAddress = .Unknown
+    opened: u64 = 0
+    /// When plaintext last went either way.
+    moved: u64 = 0
 }
 
 priv struct SecureState {
@@ -69,6 +86,9 @@ priv struct SecureState {
     slots: Vec<SecureSlot>
     by_fd: Map<i32, u64>
     free: Vec<u64>
+    limits: SecureLimits = SecureLimits {}
+    budgets: Vec<AddressBudget> = []
+    until_ms: Option<u64> = .None
 }
 
 /// Plaintext sealed ahead of the socket. For a session it stays as small as
@@ -77,9 +97,6 @@ priv const SEAL_HTTP: u64 = 65_536
 priv const SEAL_SESSION: u64 = 16_384
 priv const SECURE_LINGER_MS: u64 = 5_000
 priv const SECURE_LINGER_BYTES: u64 = 65_536
-// Includes handshakes, upgraded sessions and sockets flushing their last
-// records. HTTP's active connection count no longer covers the last two.
-priv const MAX_SECURE_CONNECTIONS: u64 = 24
 
 priv enum SecureIo {
     /// Not one of ours.
@@ -92,10 +109,28 @@ priv enum SecureIo {
 }
 
 /// Really closes a descriptor, underneath `KeepOpen`.
-priv shareable service SocketCloser { fn close_now(raw: i32) }
+priv shareable service SocketCloser {
+    fn close_now(raw: i32)
+    /// Where the socket's other end is.
+    fn peer(raw: i32) -> PeerAddress
+}
 
 priv layer RealCloser: SocketCloser needs { std.sys.Net } {
     fn close_now(raw: i32) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    fn peer(_raw: i32) -> PeerAddress { .Unknown }
+}
+
+priv layer PeerCloser: SocketCloser needs { std.sys.Net, std.os.Libc } {
+    fn close_now(raw: i32) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    fn peer(raw: i32) -> PeerAddress {
+        let fd = std.os.from_raw(raw)
+        let found = try std.os.peer_addr(fd)
+        let _ = std.os.into_raw(move fd)
+        match found {
+            .Ok(address) => PeerAddress.At(address),
+            .Err(_) => PeerAddress.Gone,
+        }
+    }
 }
 
 /// Lets TLS give up a socket without closing the number under its owner.
@@ -139,6 +174,23 @@ priv fn secure_ready(s: SecureSlot, now: u64) -> bool {
         .Open(stream) => !stream.peer_closed() && !stream.needs_recv(),
         .Closing(_) => false,
     }
+}
+
+priv fn secure_outlived(s: SecureSlot, limits: SecureLimits, now: u64) -> bool {
+    if s.lingering || !(s.peer is .Open(_)) { return false }
+    outlived(limits, s.handed, s.opened, s.moved, s.at < s.plain.len() || secure_pending(s) > 0, now)
+}
+
+/// A read, or the end of a connection that has nothing to read and has
+/// outlived its use. Bytes that did arrive always come first.
+priv fn secure_read_or_retire(mut s: SecureSlot, max: u64, limits: SecureLimits, now: u64) -> SecureIo needs { std.sys.Net } {
+    let got = secure_read(mut s, max, now)
+    if got is .Data(_) { s.moved = now }
+    if !(got is .Blocked) || !secure_outlived(s, limits, now) { return got }
+    // SessionIo closes a failed socket at once, which sends close_notify.
+    if s.handed { return .Failed }
+    secure_shutdown(mut s)
+    .Ended
 }
 
 priv fn give_plain(mut s: SecureSlot, max: u64) -> SecureIo {
@@ -310,9 +362,28 @@ priv fn reap(mut st: SecureState, i: u64) needs { std.sys.Net, SocketCloser } {
     SocketCloser.close_now(raw)
 }
 
-priv fn admit_secure(mut st: SecureState, raw: i32, seed: [u8; 32], now: u64) -> bool needs { std.sys.Net } {
+/// Whether there is room for one more connection from this address. Costs no
+/// memory beyond the bounded budgets, and nothing cryptographic.
+priv fn room_for(mut st: SecureState, peer: PeerAddress, now: u64, wall: u64) -> bool {
+    if st.server is .None { return false }
+    if st.until_ms is .Some(until) && wall >= until { return false }
+    let total: u64 = 0
+    let open: u64 = 0
+    let shaking: u64 = 0
+    for i in 0..st.slots.len_linear() {
+        if st.slots[i].raw < 0 { continue }
+        total += 1
+        if st.slots[i].peer_address != peer { continue }
+        open += 1
+        if st.slots[i].peer is .Shaking(_) { shaking += 1 }
+    }
+    let limits = st.limits
+    admits_peer(mut st.budgets, limits, peer, total, open, shaking, now)
+}
+
+/// Only after `room_for` agreed.
+priv fn admit_secure(mut st: SecureState, raw: i32, peer: PeerAddress, seed: [u8; 32], now: u64) -> bool needs { std.sys.Net } {
     let .Some(server) = st.server else { return false }
-    if st.free.is_empty() && st.slots.len_linear() >= MAX_SECURE_CONNECTIONS { return false }
     let hs = tls.io.Handshake.server(server, std.os.from_raw(raw), seed, now, st.handshake_ms)
     let i = match (try st.free.pop()) {
         .Ok(old) => old,
@@ -326,6 +397,9 @@ priv fn admit_secure(mut st: SecureState, raw: i32, seed: [u8; 32], now: u64) ->
     st.slots[i].handed = false
     st.slots[i].half_closed = false
     st.slots[i].discarded = 0
+    st.slots[i].peer_address = peer
+    st.slots[i].opened = now
+    st.slots[i].moved = now
     put_secure(mut st.slots[i], .Shaking(move hs))
     let _ = st.by_fd.put(raw, i)
     true
@@ -369,7 +443,7 @@ priv fn plan_wait(mut st: SecureState, now: u64) -> SecurePlan needs { std.sys.N
         let want = if waiting { base.with(.Writable) } else { base }
         if want != st.slots[i].asked { plan.changes.push((st.slots[i].raw, token, want)) }
         if want != base { plan.ours.push((token.raw, base.contains(.Readable))) }
-        if base.contains(.Readable) && secure_ready(st.slots[i], now) { plan.ready.push(token) }
+        if base.contains(.Readable) && (secure_ready(st.slots[i], now) || secure_outlived(st.slots[i], st.limits, now)) { plan.ready.push(token) }
     }
     plan
 }
@@ -377,17 +451,39 @@ priv fn plan_wait(mut st: SecureState, now: u64) -> SecurePlan needs { std.sys.N
 priv fn install_identity(mut st: SecureState, listener: i32, move server: tls.TlsServer, handshake_ms: u64) -> Option<tls.TlsServer> {
     st.listener = listener
     st.handshake_ms = handshake_ms
+    st.until_ms = .None
     std.mem.replace<Option<tls.TlsServer>>(mut st.server, .Some(move server))
+}
+
+priv enum IdentitySwap {
+    /// The one served until now.
+    Replaced(Option<tls.TlsServer>)
+    /// The offered one: nothing is mounted.
+    Refused(tls.TlsServer)
+}
+
+priv fn swap_identity(mut st: SecureState, move server: tls.TlsServer, until_ms: Option<u64>) -> IdentitySwap {
+    if st.listener < 0 || st.server is .None { return IdentitySwap.Refused(move server) }
+    st.until_ms = until_ms
+    IdentitySwap.Replaced(std.mem.replace<Option<tls.TlsServer>>(mut st.server, .Some(move server)))
 }
 
 priv fn secure_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
+/// Milliseconds since 1970, which certificates are dated by.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
 /// The TLS sockets of one gateway. Create it with `secure_table`, and call
 /// `close_secure`, outside all of these layers, once neither the server nor
 /// SessionIo is left.
-priv fn secure_table() -> std.sync.Shared<std.sync.Mutex<SecureState>> {
+priv fn secure_table() -> std.sync.Shared<std.sync.Mutex<SecureState>> { secure_table_with(SecureLimits {}) }
+
+priv fn secure_table_with(limits: SecureLimits) -> std.sync.Shared<std.sync.Mutex<SecureState>> {
     std.sync.Shared.new_mutex<SecureState>(SecureState {
-        server: .None, slots: Vec.new_linear<SecureSlot>(), by_fd: Map.new(), free: [],
+        server: .None, slots: Vec.new_linear<SecureSlot>(), by_fd: Map.new(), free: [], limits,
     })
 }
 
@@ -429,17 +525,37 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
         if move old is .Some(previous) { previous.close() }
     }
 
+    fn expires(until_ms: Option<u64>) { table.with_mutex { mut st => { st.until_ms = until_ms } } }
+
+    fn rotate(move server: tls.TlsServer, until_ms: Option<u64>) -> bool {
+        let swapped = table.with_mutex(|mut st: SecureState| -> IdentitySwap { swap_identity(mut st, move server, until_ms) })
+        match move swapped {
+            .Replaced(old) => {
+                if move old is .Some(previous) { previous.close() }
+                true
+            }
+            .Refused(offered) => {
+                offered.close()
+                false
+            }
+        }
+    }
+
     fn guards(listener: i32) -> bool { table.with_mutex { st => st.listener == listener } }
     fn holds(raw: i32) -> bool { table.with_mutex { st => st.by_fd.get_cloned(raw) is .Some(_) } }
 
     fn admit(raw: i32) -> bool {
+        let peer = SocketCloser.peer(raw)
+        let now = secure_now()
+        let wall = wall_ms()
+        let room = table.with_mutex { mut st => room_for(mut st, peer, now, wall) }
+        if !room { return false }
         let .Ok(random) = (try std.sys.Random.bytes(32)) else { return false }
         if random.len() != 32 { return false }
         let seed: [u8; 32] = [0u8; 32]
         for i in 0..32 { seed[i] = random[i] }
         std.crypto.Wipe.wipe_in_place(mut random)
-        let now = secure_now()
-        let admitted = table.with_mutex { mut st => admit_secure(mut st, raw, seed, now) }
+        let admitted = table.with_mutex { mut st => admit_secure(mut st, raw, peer, seed, now) }
         std.mem.volatile_zero(mut seed)
         admitted
     }
@@ -448,19 +564,25 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
         let now = secure_now()
         table.with_mutex { mut st =>
             match st.by_fd.get_cloned(raw) {
-                .Some(i) => secure_read(mut st.slots[i], max, now),
+                .Some(i) => {
+                    let limits = st.limits
+                    secure_read_or_retire(mut st.slots[i], max, limits, now)
+                }
                 .None => SecureIo.Pass,
             }
         }
     }
 
     fn write(raw: i32, tx: std.bytes.Bytes, from: u64) -> SecureIo {
+        let now = secure_now()
         table.with_mutex { mut st =>
             match st.by_fd.get_cloned(raw) {
                 .Some(i) => {
                     let cap = if st.slots[i].handed { SEAL_SESSION } else { SEAL_HTTP }
                     let end = std.num.min(tx.len(), from.saturating_add(cap))
-                    secure_write(mut st.slots[i], tx.view_range(from, end))
+                    let sent = secure_write(mut st.slots[i], tx.view_range(from, end))
+                    if sent is .Sent(_) { st.slots[i].moved = now }
+                    sent
                 }
                 .None => SecureIo.Pass,
             }
@@ -515,13 +637,15 @@ priv layer SecureNet: std.sys.Net needs { std.sys.Net, SecureSockets, SocketClos
 
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let guarded = SecureSockets.guards(listener.borrow().raw_fd())
-        let fd = std.sys.Net.accept_nonblocking(listener)?
-        // Without a seed or an identity, nothing is served in its place.
-        if guarded && !SecureSockets.admit(fd.borrow().raw_fd()) {
+        // Step over refused clients, so that they do not hold up the others
+        // behind them. Without a seed or an identity, all of them are refused.
+        for _ in 0..REFUSALS_PER_TURN {
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            if !guarded || SecureSockets.admit(fd.borrow().raw_fd()) { return fd }
             SocketCloser.close_now(std.os.into_raw(move fd))
-            fail secure_error(.WouldBlock)
         }
-        fd
+        // The listener stays ready, so the rest have their turn next.
+        fail secure_error(.WouldBlock)
     }
 
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {

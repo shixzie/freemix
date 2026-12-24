@@ -190,10 +190,39 @@ priv fn pull_guest_sound(mut t: Talkback, frames: u64) needs { freemix.guest.Gue
     }
 }
 
+/// Keeps the newest `frames` of a queue.
+priv fn trim_talk_out(mut q: TalkOut, frames: u64) {
+    let late = (q.samples.len() / 2).saturating_sub(frames)
+    if late == 0 { return }
+    q.samples.drop_front(late * 2)
+    q.first_frame += late
+    q.dropped += late
+}
+
+/// Before anything of this tick's mix is given away. A voice that may no
+/// longer be heard is in the queues of all who could hear it.
+priv fn withdraw_guest_voices(mut t: Talkback) needs { freemix.guest.MediaLinks } {
+    let voices: Vec<freemix.guest.MediaVoice> = []
+    for f in t.feeds {
+        voices.push(freemix.guest.MediaVoice { guest: freemix.guest.GuestId { value: f.guest }, generation: f.generation, term: f.term })
+    }
+    let keep = match freemix.guest.MediaLinks.air(voices) {
+        .Same => return,
+        .Newest => t.frames,
+        .Nothing => 0,
+    }
+    for path in mut t.paths { trim_talk_out(mut path.out, keep) }
+    if t.seat.take() is .Some(seat) {
+        trim_talk_out(mut seat.out, keep)
+        t.seat = .Some(move seat)
+    }
+}
+
 /// After `finish_talkback`. Hands every guest their own mix, which is without
 /// their voice. A connection that ended gets nothing, nor does one whose
 /// source changed since this was mixed.
 priv fn push_guest_sound(mut t: Talkback) needs { freemix.guest.MediaLinks } {
+    withdraw_guest_voices(mut t)
     for line in t.desk.lines() {
         let .Some(term) = freemix.guest.guest_return_term(t.desk, line.guest, line.generation) else { continue }
         while take_guest_return(mut t, line.guest.value, line.generation) is .Some(packet) {

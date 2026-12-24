@@ -5,7 +5,7 @@ priv bundle DetachedLiveDesks = {
     GuestStudio.Off, DiscFeeds.Off, TelestratorDesk.Off, SocialDesk.Off, RtmpInlets.Off, RtmpTape.Off,
 }
 priv bundle DetachedWorkers = {
-    TitlePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off, DetachedLiveDesks,
+    TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off, DetachedLiveDesks,
 }
 
 priv fn daemon_options(bundle: str) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {

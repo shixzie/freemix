@@ -203,7 +203,16 @@ test "input preparation: an asynchronous list installs both bounded readers and 
         assert !show.media_lists[1].provider
         show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: false } })
         admit_edits(mut live, mut show, p)
-        let delayed = complete_preparation(pending_request()?)
+        // The open list was being measured. Closing it cancelled that request,
+        // so the worker answers it without effect before the list opens again.
+        let measuring = pending_request()?
+        assert measuring.ticket == request.ticket && measuring.list.is_none() && !InputQueue.current(measuring.ticket)
+        assert InputQueue.finish(complete_preparation(measuring))
+        admit_edits(mut live, mut show, p)
+        assert live.feeds.is_empty() && live.inactive_inputs.len() == 1 && live.inactive_inputs[0].offline.is_none()
+        let reopened = pending_request()?
+        assert reopened.ticket.input == input && reopened.ticket != request.ticket && reopened.list.is_some()
+        let delayed = complete_preparation(reopened)
         std.sys.Fs.write_atomic("show/assets/a.mkv", b"x")?
         assert InputQueue.finish(move delayed)
         admit_edits(mut live, mut show, p)

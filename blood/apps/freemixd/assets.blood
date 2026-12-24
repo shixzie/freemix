@@ -132,7 +132,11 @@ priv struct AssetTemplate {
 }
 
 priv struct AssetSet {
+    /// The design these were loaded for. None when a template file supplied it.
+    design: Option<freemix.model.SavedTitleDesign> = .None
     pictures: Vec<str> = []
+    /// Decoded bytes of each picture.
+    sizes: Vec<u64> = []
     fonts: Vec<FontAsset> = []
     stamps: Vec<AssetStamp> = []
     decoded: freemix.titles.TitleAssets
@@ -145,20 +149,14 @@ priv fn title_asset_bytes(mut assets: AssetSet, root: str, uri: str, id: freemix
     move bytes
 }
 
-priv fn load_title(
+/// A title from its template file, with the fonts that file names.
+priv fn open_title_file(
     mut assets: AssetSet, root: str, id: freemix.types.InputId, spec: freemix.model.TitleInput,
     instance: u64,
-) -> freemix.engine.ShowTitle needs { std.sys.Fs } fails { MediaError } {
+) -> (freemix.engine.ShowTitle, Vec<FontAsset>) needs { std.sys.Fs } fails { MediaError } {
     let bytes = title_asset_bytes(mut assets, root, spec.template_uri, id, 4_194_304)?
     let text = bytes.to_str() catch { _ => fail input_error(id, "title template must be UTF-8") }
-    let document = std.json.decode<AssetTemplate>(text) catch {
-        _ => {
-            let template = std.json.decode<freemix.titles.TitleTemplate>(text) catch {
-                _ => fail input_error(id, "invalid title template document")
-            }
-            AssetTemplate { template }
-        }
-    }
+    let .Some(document) = decode_title_document(text) else { fail input_error(id, "invalid title template document") }
     let runtime = freemix.titles.TitleRuntime.load(document.template, freemix.titles.TitleId.new(instance)) catch {
         _ => fail input_error(id, "invalid title design")
     }
@@ -171,6 +169,21 @@ priv fn load_title(
     if !freemix.engine.restore_title_animation(mut title, spec) {
         fail input_error(id, "saved title animation does not match the design")
     }
+    (move title, document.fonts.clone())
+}
+
+/// Opens the design saved in the project, or else the title's template file,
+/// and loads every picture and font it uses from the bundle.
+priv fn load_title(
+    mut assets: AssetSet, root: str, id: freemix.types.InputId, spec: freemix.model.TitleInput,
+    instance: u64,
+) -> freemix.engine.ShowTitle needs { std.sys.Fs } fails { MediaError } {
+    let (title, faces) = if spec.design is .Some(design) {
+        assets.design = .Some(design.clone())
+        open_title_design(id, instance, design, spec)?
+    } else {
+        open_title_file(mut assets, root, id, spec, instance)?
+    }
     let limits = picture_limits()
     for value in title.runtime.scene.fields.values {
         if value is .Image(uri) && !uri.is_empty() && !assets.pictures.contains(uri) {
@@ -178,14 +191,16 @@ priv fn load_title(
             let image = freemix.video.decode_still(data.view_of(), limits) catch {
                 _ => fail input_error(id, "invalid title image")
             }
+            let size = image.frame.pixels.len()
             let slot = freemix.titles.TitleImage.new(image.frame.width, image.frame.height, move image.frame.pixels) catch {
                 _ => fail input_error(id, "invalid title image layout")
             }
             assets.decoded.add_image(uri, move slot) catch { _ => fail input_error(id, "too many title images") }
             assets.pictures.push(uri.clone())
+            assets.sizes.push(size)
         }
     }
-    for face in document.fonts {
+    for face in faces {
         let existing = false
         for old in assets.fonts {
             if face.family == old.family && face.weight == old.weight {

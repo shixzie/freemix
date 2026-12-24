@@ -1,0 +1,166 @@
+namespace freemixd_main
+
+// No file, process or decoder here: the readers and the worker are scripted.
+
+priv layer ListEditWorker: InputQueue {
+    let asked: std.sync.Mutex<Vec<InputRequest>> = std.sync.Mutex.new([])
+    fn idle() -> bool { asked.with { rows => rows.is_empty() } }
+    fn offer(move item: InputRequest) -> bool {
+        asked.with { mut rows => if rows.is_empty() { rows.push(item.clone()); true } else { false } }
+    }
+    fn next() -> Option<InputRequest> { asked.with { mut rows => if rows.is_empty() { Option.None } else { rows.try_remove(0) } } }
+    fn cancel(ticket: InputTicket) {}
+    fn current(ticket: InputTicket) -> bool { true }
+    fn finish(move item: InputResult) -> bool { false }
+    fn take(wait: bool) -> Option<InputResult> { .None }
+    fn close() {}
+}
+
+priv fn ld_clip(name: str) -> freemix.live_source.Clip { freemix.live_source.Clip { path: "/fake/${name}" } }
+
+priv fn ld_probe(seconds: str) -> freemix.codec.MediaProbe {
+    freemix.codec.MediaProbe {
+        format: freemix.codec.ProbeFormat { name: "matroska", long_name: .None, start_time: .None, duration: .Some(seconds.clone()), bit_rate: .None },
+        streams: [],
+    }
+}
+
+priv fn ld_answer(ticket: InputTicket, uri: str, path: str, canvas: freemix.live_source.Canvas) -> InputResult {
+    InputResult { ticket, result: .Ok(.Movie { binding: MovieBinding { path: path.clone(), canvas, uri: uri.clone() }, info: ld_probe("10.0") }) }
+}
+
+priv struct ListEditRig {
+    show: freemix.engine.ShowState
+    feeds: Vec<Feed>
+    sets: Vec<ListClipSet>
+    roster: InputRoster
+    format: freemix.types.VideoFormat
+    ticket: InputTicket
+}
+
+/// Items 4 (a, active) and 7 (b, next) with an open reader.
+priv fn ld_rig() -> ListEditRig fails { BootError, freemix.engine.EngineLoadError, MediaError } {
+    let p = test_list_project()?
+    let show = freemix.engine.from_project(p)?
+    show.media_lists[0].provider = true
+    let slot = show.media_lists[0].clone()
+    let ticket = input_ticket(show.inputs[0])
+    let canvas = native_canvas(p)?
+    let clips: Vec<freemix.live_source.Clip> = [ld_clip("a"), ld_clip("b")]
+    let reader = ListReader { canvas, clips: clips.clone(), active: 4, cycle: slot.list.cycle, position: 0, next: slot.list.forward(true) }
+    let feed = Feed { id: ticket.input, owner: ticket.generation, list: .Some(reader), handle: 1, cue: slot.cue_generation,
+        status: FeedStatus { input: ticket.input.value, kind: "list" }, video: true, paused: false }
+    let sets: Vec<ListClipSet> = []
+    adopt_list_clips(mut sets, ticket, slot.list, clips)
+    ListEditRig { show, feeds: [move feed], sets, roster: InputRoster { root: "/fake", canvas: .Some(canvas) }, format: p.settings.video, ticket }
+}
+
+priv fn ld_edit(mut show: freemix.engine.ShowState, change: freemix.engine.MediaListChange) {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let edit = freemix.engine.MediaListEdit { input: show.media_lists[0].input, change: change.clone() }
+    assert freemix.engine.apply_media_list_edit(mut show, edit, mut events).is_ok()
+}
+
+priv fn ld_paths(rig: ListEditRig) -> Vec<str> {
+    let .Some(reader) = rig.feeds[0].list else { return [] }
+    reader.clips.map { clip => clip.path.clone() }
+}
+
+priv fn ld_next(rig: ListEditRig) -> Option<u32> {
+    let .Some(reader) = rig.feeds[0].list else { return .None }
+    if reader.next is .Some(step) { .Some(step.item) } else { .None }
+}
+
+test "list edit: a reorder moves the clips with their items while the reader plays on" {
+    let rig = ld_rig()?
+    provide { CountedReader } {
+        ld_edit(mut rig.show, .Reorder { items: [7, 4] })
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        assert ld_paths(rig) == ["/fake/b", "/fake/a"] && rig.feeds[0].handle == 1
+        let .Some(reader) = rig.feeds[0].list else { assert false; return }
+        assert reader.position == 1 && reader.active == 4
+        assert ReaderLog.opened() == 0
+        assert !list_edit_waits(rig.feeds[0], rig.sets, rig.show)
+    }
+}
+
+test "list edit: a new item is inspected, joins its own place and only then becomes next" {
+    let rig = ld_rig()?
+    provide { CountedReader, ListEditWorker } {
+        let .Some(canvas) = rig.roster.canvas else { assert false; return }
+        let format = rig.format
+        ld_edit(mut rig.show, .Insert { items: [freemix.model.MediaListItem { id: 8, asset_uri: "asset://n.mkv" }], index: .Some(1) })
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        assert ld_paths(rig) == ["/fake/a", "", "/fake/b"] && ld_next(rig).is_none()
+        dispatch_list_edit(mut rig.sets, rig.roster, rig.show, format)
+        let .Some(work) = InputQueue.next() else { assert false; return }
+        assert work.source is .Media { asset_uri, .. } && asset_uri == "asset://n.mkv" && work.ticket == rig.ticket
+        // Nothing else is asked for while one is out.
+        dispatch_list_edit(mut rig.sets, rig.roster, rig.show, format)
+        assert InputQueue.idle()
+        // Meanwhile the order changes. The answer still finds its item.
+        ld_edit(mut rig.show, .Reorder { items: [7, 4, 8] })
+        assert take_list_clip(mut rig.sets, ld_answer(rig.ticket, "asset://n.mkv", "/fake/n", canvas)).is_none()
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        assert ld_paths(rig) == ["/fake/b", "/fake/a", "/fake/n"] && ld_next(rig) == .Some(8)
+        let lengths = list_edit_lengths(rig.sets)
+        assert lengths.len() == 1 && lengths[0].uri == "asset://n.mkv" && lengths[0].length.frames > 0
+    }
+}
+
+test "list edit: an answer for a replaced file is never played, and one for another owner is handed on" {
+    let rig = ld_rig()?
+    provide { CountedReader, ListEditWorker } {
+        let .Some(canvas) = rig.roster.canvas else { assert false; return }
+        let format = rig.format
+        ld_edit(mut rig.show, .Replace { item: 7, asset_uri: "asset://x.mkv" })
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        dispatch_list_edit(mut rig.sets, rig.roster, rig.show, format)
+        assert InputQueue.next().is_some()
+        ld_edit(mut rig.show, .Replace { item: 7, asset_uri: "asset://y.mkv" })
+        let other = InputTicket { input: rig.ticket.input, generation: rig.ticket.generation + 1 }
+        assert take_list_clip(mut rig.sets, ld_answer(other, "asset://x.mkv", "/fake/x", canvas)).is_some()
+        assert take_list_clip(mut rig.sets, ld_answer(rig.ticket, "asset://x.mkv", "/fake/x", canvas)).is_none()
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        assert ld_paths(rig) == ["/fake/a", ""]
+        dispatch_list_edit(mut rig.sets, rig.roster, rig.show, format)
+        let .Some(work) = InputQueue.next() else { assert false; return }
+        assert work.source is .Media { asset_uri, .. } && asset_uri == "asset://y.mkv"
+        // A file that cannot be read stays missing and is not asked for again.
+        assert take_list_clip(mut rig.sets, InputResult { ticket: rig.ticket, result: .Err(.DecodeFailed) }).is_none()
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        assert ld_paths(rig) == ["/fake/a", ""] && ld_next(rig).is_none()
+    }
+}
+
+test "list edit: a decoder opened ahead is closed when its item changes, but not one fading out" {
+    for fading in [false, true] {
+        let rig = ld_rig()?
+        provide { CountedReader } {
+            let .Some(open) = rig.feeds[0].list.take() else { assert false; return }
+            open.spare = .Some(2)
+            open.fading = fading
+            rig.feeds[0].list = .Some(move open)
+            ld_edit(mut rig.show, .Trim { item: 7, mark_in: 2, mark_out: .Some(15) })
+            sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+            let .Some(reader) = rig.feeds[0].list else { assert false; return }
+            assert reader.spare.is_some() == fading && reader.next.is_none()
+        }
+    }
+}
+
+test "list edit: a replaced active item waits for its clip, and a new generation drops the ledger" {
+    let rig = ld_rig()?
+    provide { CountedReader } {
+        ld_edit(mut rig.show, .Select { item: 7 })
+        assert !list_edit_waits(rig.feeds[0], rig.sets, rig.show)
+        rig.show.switcher.mixes[0].program = .Input(rig.show.inputs[1].id)
+        rig.show.switcher.mixes[0].preview = .Some(.Input(rig.show.inputs[1].id))
+        ld_edit(mut rig.show, .Replace { item: 7, asset_uri: "asset://y.mkv" })
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        assert list_edit_waits(rig.feeds[0], rig.sets, rig.show)
+        rig.show.inputs[0].generation += 1
+        sync_list_clips(mut rig.feeds, mut rig.sets, rig.show)
+        assert rig.sets.is_empty()
+    }
+}

@@ -93,10 +93,13 @@ priv struct KeyFillDesk {
 }
 
 /// The open input a plan was granted, or `.None` if its ID now holds another.
-priv fn kf_bound(show: freemix.engine.ShowState, p: freemix.model.Project, source: IsoSource) -> Option<u64> {
+priv fn kf_bound(show: freemix.engine.ShowState, p: freemix.model.Project, source: IsoSource, held: Option<u64>) -> Option<u64> {
     let .Some(row) = p.input(source.input) else { return .None }
     if !kf_same_source(row.kind, source.kind) || freemix.live_video.open_source(show, source.input) is .None { return .None }
     let .Some(i) = show.input_index(source.input) else { return .None }
+    // Recheck at the point of use. A new title may reuse both numbers
+    // between reconciliation and the first frame of a take.
+    if source.kind is .Title { title } && title.design.is_some() && held != .Some(show.inputs[i].generation) { return .None }
     .Some(show.inputs[i].generation)
 }
 
@@ -110,7 +113,7 @@ priv fn start_key_fill(mut desk: KeyFillDesk, show: freemix.engine.ShowState, p:
     needs { freemix.live_sink.Sinks } {
     if !desk.requested || desk.closed || desk.latched || desk.sink is .Some(_) || now_ms < desk.retry_ms { return }
     let .Some(plan) = desk.plan else { return }
-    let .Some(generation) = kf_bound(show, p, plan.source) else {
+    let .Some(generation) = kf_bound(show, p, plan.source, plan.source_held) else {
         desk.waiting = true
         return
     }
@@ -180,7 +183,8 @@ priv fn kf_draw(mut desk: KeyFillDesk, mut video: freemix.live_video.Cache, show
     -> freemix.live_video.KeyFillPair needs { KeyFillPictures } fails { freemix.live_video.VideoError } {
     let .Some(plan) = desk.plan else { fail freemix.live_video.VideoError.MissingBus }
     desk.source_fault = .None
-    if plan.matte is .Some(matte) && kf_bound(show, p, matte) is .None { desk.source_fault = .Some("matte_missing") }
+    if kf_bound(show, p, plan.source, plan.source_held) != .Some(desk.generation) { desk.source_fault = .Some("source_missing") }
+    if plan.matte is .Some(matte) && kf_bound(show, p, matte, plan.matte_held) is .None { desk.source_fault = .Some("matte_missing") }
     if desk.source_fault is .None {
         let rasters = desk.rasters.take() ?? freemix.live_video.Cache.new()
         video.swap_rasters(mut rasters)

@@ -1,0 +1,22 @@
+namespace freemixd_main
+
+priv fn freeze_refusal(reason: freemix.live_video.FreezeRefusal) -> freemix.protocol.FreezeRefusal {
+    match reason {
+        .OverBudget => .OverBudget, .SourceMissing => .SourceMissing, .Revoked => .Revoked, .NotDrawn => .NotHeld,
+    }
+}
+
+/// What the media side made of every freeze in the show. Volatile: it changes
+/// without a revision, like the availability it is sent with.
+priv fn read_freezes(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
+    -> Vec<freemix.protocol.InputFreezeStatus> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let out: Vec<freemix.protocol.InputFreezeStatus> = []
+    let states = media.with { live => live.video.freeze_states(show, live.frames) }
+    for row in states {
+        let refusal: Option<freemix.protocol.FreezeRefusal> = if row.refusal is .Some(reason) { .Some(freeze_refusal(reason)) }
+            else { .None }
+        out.push(freemix.protocol.InputFreezeStatus { input: freemix.protocol.WireInputId { value: row.input.value }, refusal })
+    }
+    move out
+}

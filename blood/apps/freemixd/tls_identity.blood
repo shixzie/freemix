@@ -1,0 +1,252 @@
+namespace freemixd_main
+
+// Replaces the served certificate while the daemon runs. A replacement must
+// pass everything the first one did, and keep every name it covered, so the
+// origins, the pairings and the installed root stay valid. Until one does,
+// the current identity stays. Neither the key nor its file's contents ever
+// reach a message.
+
+priv const OUTSIDE_VALIDITY: str = "the new TLS certificate is outside its validity period"
+
+/// What browsers may learn about a certificate.
+@derive(Eq, Show)
+priv struct IdentityFacts {
+    fingerprint: str
+    /// The leaf's own end, which is what browsers show.
+    not_after_ms: u64
+    /// When every certificate of the chain is valid, the end excluded.
+    from_ms: u64
+    until_ms: u64
+}
+
+/// How near the end of a certificate is.
+@derive(Copy, Eq, Show)
+priv enum CertStage { Valid, Expiring, Expired }
+
+priv fn cert_stage(until_ms: Option<u64>, now_ms: u64) -> CertStage {
+    let .Some(until) = until_ms else { return .Valid }
+    if now_ms >= until { return .Expired }
+    if until - now_ms <= freemix.api.CERT_EXPIRY_WARNING_MS { .Expiring } else { .Valid }
+}
+
+/// Checks everything but the key, which is only read after this succeeded.
+/// `hosts` are the names the first certificate covered, `ca` the DER root that
+/// clients were given, or empty for an operator's own certificate.
+priv fn check_replacement(pem: [u8], hosts: Vec<str>, ca: Vec<u8>, now: std.time.Timestamp) -> IdentityFacts fails { WebError } {
+    let bad = WebError { message: "the new TLS certificate chain is invalid" }
+    let chain = tls.cfg_chain_pem(pem) catch { _ => fail bad }
+    if chain.is_empty() { fail bad }
+    let seconds = now.ns / 1_000_000_000
+    let from: i64 = 0
+    let until: i64 = 0
+    for der in chain {
+        let cert = tls.Cert.parse(der.view_of()) catch { _ => fail bad }
+        if seconds < 0 || seconds < cert.not_before || seconds >= cert.not_after {
+            fail WebError { message: OUTSIDE_VALIDITY }
+        }
+        if cert.not_before > from { from = cert.not_before }
+        if until == 0 || cert.not_after < until { until = cert.not_after }
+    }
+    let der = chain[0].view_of()
+    let leaf = tls.Cert.parse(der) catch { _ => fail bad }
+    let .Some(san) = leaf.san else { fail bad }
+    for name in hosts {
+        let covered = covers(der, san, name) catch { _ => fail bad }
+        if !covered { fail WebError { message: "the new TLS certificate does not cover every current host name" } }
+    }
+    if !ca.is_empty() {
+        let foreign = WebError { message: "the new TLS certificate is not from the installed root" }
+        if chain.len() != 1 { fail foreign }
+        let store = tls.TrustStore.new()
+        let span = std.bytes.Span { off: 0, len: der.len().to_u32() }
+        try {
+            store.insert_der(ca.view_of())?
+            for name in hosts { let _ = tls.verify_server_chain(store, der, [span], tls.ServerName.parse(name)?, now)? }
+        } catch { _ => fail foreign }
+    }
+    IdentityFacts {
+        fingerprint: fingerprint(der), not_after_ms: leaf.not_after.to_u64() * 1_000,
+        from_ms: from.to_u64() * 1_000, until_ms: until.to_u64() * 1_000,
+    }
+}
+
+priv const IDENTITY_POLL_MS: u64 = 10_000
+/// An answer that takes longer is no longer wanted.
+priv const IDENTITY_STALL_MS: u64 = 30_000
+priv const IDENTITY_SHOW_MS: u64 = 1_000
+
+/// Whether replacements work. What is served does not depend on it.
+@derive(Copy, Eq, Show)
+priv enum RotationHealth {
+    /// No answer yet.
+    Waiting
+    Good
+    Refused
+    /// The last request got no answer in time. Later ones still may.
+    Stalled
+    /// The worker has left although nobody closed it.
+    Gone
+}
+
+/// The foreground's side of the rotation. It never touches a file.
+priv struct IdentityWatch {
+    started: bool = false
+    next_ms: u64 = 0
+    show_ms: u64 = 0
+    /// The newest request, and since when it waits. Any other answer is stale.
+    id: u64 = 0
+    asked_ms: Option<u64> = .None
+    /// The mounted chain, once it is no longer the gateway's first.
+    chain: Vec<u8> = []
+    facts: Option<IdentityFacts> = .None
+    health: RotationHealth = .Waiting
+    /// The last refusal, so that it is told only once.
+    refused: str = ""
+    stage: CertStage = .Valid
+}
+
+/// One turn on the reactor: takes an answer if there is one, asks for the next
+/// look and keeps the shown status true. It never waits for the worker.
+/// Without `files` only the served certificate's end is followed.
+priv fn follow_identity(mut watch: IdentityWatch, now_ms: u64, gateway: Gateway, files: Option<(str, str)>)
+    needs { std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess } {
+    if !gateway.reach.tls() { return }
+    if !watch.started {
+        watch.started = true
+        SecureSockets.expires(gateway_expiry(gateway))
+    }
+    if files is .Some((cert, key)) {
+        match TlsRotation.take() {
+            .Some(answer) => accept_answer(mut watch, move answer),
+            .None => (),
+        }
+        watch_worker(mut watch, now_ms)
+        if watch.health != .Gone && watch.asked_ms is .None && now_ms >= watch.next_ms {
+            watch.next_ms = now_ms.saturating_add(IDENTITY_POLL_MS)
+            watch.id += 1
+            watch.asked_ms = .Some(now_ms)
+            TlsRotation.ask(RotationTask {
+                id: watch.id, cert_path: cert.clone(), key_path: key.clone(), hosts: gateway.covered.clone(), ca: gateway.ca.clone(),
+                served: if watch.chain.is_empty() { gateway.chain.clone() } else { watch.chain.clone() },
+            })
+        }
+    }
+    if now_ms >= watch.show_ms {
+        watch.show_ms = now_ms.saturating_add(IDENTITY_SHOW_MS)
+        show_identity(mut watch, gateway)
+    }
+}
+
+priv fn accept_answer(mut watch: IdentityWatch, move answer: RotationAnswer)
+    needs { std.sys.Clock, std.sys.Stdio, SecureSockets } {
+    let RotationAnswer { id, outcome } = move answer
+    if id != watch.id || watch.asked_ms is .None {
+        drop_outcome(move outcome)
+        return
+    }
+    watch.asked_ms = .None
+    let fault: str = match move outcome {
+        .Same => "",
+        .Refused(message) => message,
+        .Ready(ready) => install_ready(mut watch, move ready),
+    }
+    if watch.health == .Stalled { std.sys.Stdio.eprintln("freemixd: the TLS certificate files can be read again") }
+    watch.health = if fault.is_empty() { .Good } else { .Refused }
+    if !fault.is_empty() && fault != watch.refused {
+        std.sys.Stdio.eprintln("freemixd: keeping the current TLS certificate: ${fault}")
+    }
+    watch.refused = move fault
+    watch.show_ms = 0
+}
+
+/// The worker checked everything against the time and the listener of its own
+/// turn. Both can have changed, so they are checked again here.
+priv fn install_ready(mut watch: IdentityWatch, move ready: ReadyIdentity) -> str
+    needs { std.sys.Clock, std.sys.Stdio, SecureSockets } {
+    let ReadyIdentity { server, chain, facts } = move ready
+    let now = wall_ms()
+    if now < facts.from_ms || now >= facts.until_ms {
+        server.close()
+        return OUTSIDE_VALIDITY
+    }
+    if !SecureSockets.rotate(move server, .Some(facts.until_ms)) { return "no TLS listener is mounted" }
+    std.sys.Stdio.eprintln("freemixd: TLS certificate replaced; fingerprint ${facts.fingerprint}")
+    watch.chain = move chain
+    watch.facts = .Some(move facts)
+    watch.stage = .Valid
+    ""
+}
+
+priv fn watch_worker(mut watch: IdentityWatch, now_ms: u64) needs { std.sys.Stdio, TlsRotation } {
+    if watch.health == .Gone { return }
+    if TlsRotation.departed() {
+        watch.health = .Gone
+        watch.asked_ms = .None
+        watch.show_ms = 0
+        std.sys.Stdio.eprintln("freemixd: the TLS certificate worker has stopped; restart to replace the certificate")
+        return
+    }
+    let .Some(since) = watch.asked_ms else { return }
+    if now_ms.saturating_sub(since) < IDENTITY_STALL_MS { return }
+    // Whatever still comes was checked too long ago.
+    watch.id += 1
+    watch.asked_ms = .None
+    if watch.health == .Stalled { return }
+    watch.health = .Stalled
+    watch.show_ms = 0
+    std.sys.Stdio.eprintln("freemixd: reading the TLS certificate files takes too long; keeping the current certificate")
+}
+
+/// Tells each stage once, and shows the certificate that is really served.
+/// Discovery publishes the reach it started with when an advert changes, so
+/// this compares what is shown instead of publishing once.
+priv fn show_identity(mut watch: IdentityWatch, gateway: Gateway)
+    needs { std.sys.Clock, std.sys.Stdio, freemix.web_access.WebAccess } {
+    let reach = gateway.reach.clone()
+    let until = gateway_expiry(gateway)
+    if watch.facts is .Some(facts) {
+        reach.fingerprint = .Some(facts.fingerprint.clone())
+        reach.cert_not_after_ms = .Some(facts.not_after_ms)
+        until = .Some(facts.until_ms)
+    }
+    let stage = cert_stage(until, wall_ms())
+    if stage != watch.stage {
+        watch.stage = stage
+        match stage {
+            .Valid => (),
+            .Expiring => std.sys.Stdio.eprintln("freemixd: the TLS certificate expires soon"),
+            .Expired => std.sys.Stdio.eprintln("freemixd: the TLS certificate has expired; new connections are refused until it is replaced"),
+        }
+    }
+    reach.cert_problem = shown_problem(gateway.reach.cert_problem == .Some(.HostMismatch), watch.health, stage)
+    let answer = freemix.web_access.WebAccess.manage(.Status)
+    let .Some(shown) = answer.gateway else { return }
+    if shown.fingerprint == reach.fingerprint && shown.cert_not_after_ms == reach.cert_not_after_ms
+        && shown.cert_problem == reach.cert_problem { return }
+    reach.urls = shown.urls.clone()
+    reach.mdns = shown.mdns.clone()
+    let _ = try freemix.web_access.WebAccess.publish(.Some(move reach))
+}
+
+/// The status has room for one. An expired certificate has no problem of its
+/// own there; its date tells the difference.
+priv fn shown_problem(mismatch: bool, health: RotationHealth, stage: CertStage) -> Option<freemix.protocol.WebCertProblem> {
+    if stage == .Expired { return .Some(.Expiring) }
+    if mismatch { return .Some(.HostMismatch) }
+    if health == .Refused || health == .Stalled || health == .Gone { return .Some(.ReloadFailed) }
+    if stage == .Expiring { .Some(.Expiring) } else { .None }
+}
+
+/// Mount it so that it wraps DiscoveryTicker. `files` are the operator's
+/// certificate and key; with `None` nothing is ever replaced.
+priv layer IdentityTicker(gateway: Gateway, files: Option<(str, str)>): http.Ticker
+    needs { http.Ticker, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess } {
+    let watch: std.sync.Mutex<IdentityWatch> = std.sync.Mutex.new(IdentityWatch {})
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Continue {
+            watch.with { mut state => follow_identity(mut state, now_ms, gateway, files) }
+        }
+        action
+    }
+}

@@ -35,14 +35,16 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
     let status = media.with { live => describe_media(live) }
-    if !status.native { return .None }
+    let freezes = read_freezes(core, media)
+    // Without native media there are no sources to lose, only freezes.
+    if !status.native && freezes.is_empty() { return .None }
     let issues: Vec<freemix.protocol.InputIssue> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
-        server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues,
+        server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes,
     }))
 }
 

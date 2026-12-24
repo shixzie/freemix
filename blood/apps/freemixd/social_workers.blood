@@ -58,7 +58,10 @@ priv fn social_chat_next(mut conn: http.WsConn) -> SocialHeard
 priv fn social_chat_read(mut conn: http.WsConn, mut chat: freemix.social.SocialChat, source: SocialSource, at: u64)
     -> freemix.social.SocialFault
     needs { SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { http.WsConnError } {
-    for line in chat.hello(source.secret) { conn.send_text(source.place.chat_frame(line), social_deadline(5_000))? }
+    for line in chat.hello(source.secret) {
+        if SocialDesk.closed() { return .Unreachable }
+        conn.send_text(source.place.chat_frame(line), social_deadline(5_000))?
+    }
     let started = social_ms()
     let heard = started
     let asked = false
@@ -84,7 +87,10 @@ priv fn social_chat_read(mut conn: http.WsConn, mut chat: freemix.social.SocialC
         let step = chat.receive(text, SocialDesk.stamp(heard))
         SocialDesk.take(at, step.read, heard)
         if !was && chat.joined() { SocialDesk.connected(at) }
-        for reply in step.replies { conn.send_text(source.place.chat_frame(reply), social_deadline(5_000))? }
+        for reply in step.replies {
+            if SocialDesk.closed() { return .Unreachable }
+            conn.send_text(source.place.chat_frame(reply), social_deadline(5_000))?
+        }
         if step.fault is .Some(fault) { return fault }
     }
     .Unreachable
@@ -102,6 +108,7 @@ priv fn social_chat_once(launch: SocialLaunch, at: u64) -> bool
             connect_timeout_ms: freemix.social.SOCIAL_CONNECT_TIMEOUT_MS
             client: http.WsClientConfig { max_frame_bytes: 65_536, max_message_bytes: 131_072 }
         }
+        if SocialDesk.closed() { return false }
         let conn = http.WsConn.connect(url, [], source.place.chat_protocol(), config)?
         let ended: Result<freemix.social.SocialFault, http.WsConnError> = try social_chat_read(mut conn, mut chat, source, at)
         http.WsConn.abort(move conn)

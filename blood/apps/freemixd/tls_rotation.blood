@@ -1,0 +1,175 @@
+namespace freemixd_main
+
+// Reads and checks replacement certificates away from the reactor. The worker
+// reaches files, the clock and this queue, but no socket, session, listener or
+// status. It hands over a finished identity and keeps nothing of it, so the
+// foreground is the only one that ever mounts, serves or closes it.
+//
+// Each direction holds one item, and the newest wins. No lock is held during
+// a file call, so a slow volume delays nobody but the worker.
+
+priv struct RotationTask {
+    id: u64
+    cert_path: str
+    key_path: str
+    /// The names that must stay covered, and the DER root that clients have.
+    hosts: Vec<str>
+    ca: Vec<u8>
+    /// The chain that is served now, as PEM.
+    served: Vec<u8>
+}
+
+/// The key is only in `server`, which wipes it as it closes.
+priv struct ReadyIdentity {
+    server: tls.TlsServer
+    chain: Vec<u8>
+    facts: IdentityFacts
+}
+
+priv enum RotationOutcome {
+    /// The served certificate is still the one in the file.
+    Same
+    Refused(str)
+    Ready(ReadyIdentity)
+}
+
+priv struct RotationAnswer {
+    id: u64
+    outcome: RotationOutcome
+}
+
+priv shareable service TlsRotation {
+    // For the foreground. None of these wait.
+    /// Replaces a request that was not started yet.
+    fn ask(task: RotationTask)
+    fn take() -> Option<RotationAnswer>
+    fn departed() -> bool
+    /// Refuses all further work and wipes an answer nobody took.
+    fn close()
+
+    // For the worker.
+    /// Waits. None once closed.
+    fn next() -> Option<RotationTask>
+    fn closing() -> bool
+    fn answer(move result: RotationAnswer)
+    fn leave()
+}
+
+priv struct RotationState {
+    task: Option<RotationTask> = .None
+    answer: Option<RotationAnswer> = .None
+    closed: bool = false
+    left: bool = false
+}
+
+priv fn drop_outcome(move outcome: RotationOutcome) {
+    match move outcome {
+        .Same => (),
+        .Refused(_) => (),
+        .Ready(ready) => {
+            let ReadyIdentity { server, .. } = move ready
+            server.close()
+        }
+    }
+}
+
+priv fn drop_answer(move answer: Option<RotationAnswer>) {
+    match move answer {
+        .Some(given) => {
+            let RotationAnswer { outcome, .. } = move given
+            drop_outcome(move outcome)
+        }
+        .None => (),
+    }
+}
+
+/// Answers what is not wanted: the older of two, or a new one after the end.
+priv fn keep_answer(mut s: RotationState, move result: RotationAnswer) -> Option<RotationAnswer> {
+    if s.closed { return .Some(move result) }
+    std.mem.replace<Option<RotationAnswer>>(mut s.answer, .Some(move result))
+}
+
+priv fn rotation_state() -> std.sync.Mutex<RotationState> { std.sync.Mutex.new<RotationState>(RotationState {}) }
+
+priv fn release_rotation(move state: std.sync.Mutex<RotationState>) {
+    let RotationState { answer, .. } = std.sync.Mutex.into_inner<RotationState>(move state)
+    drop_answer(move answer)
+}
+
+priv layer RotationQueue: TlsRotation {
+    let state: std.sync.Mutex<RotationState> = rotation_state()
+    let wake: std.sync.Channel<u8> = progress_wake()
+    defer release_rotation(move state)
+    defer release_progress_wake(move wake)
+
+    fn ask(task: RotationTask) {
+        state.with { mut s => if !s.closed { s.task = .Some(task.clone()) } }
+        let _ = wake.try_send(1)
+    }
+    fn take() -> Option<RotationAnswer> {
+        state.with { mut s => std.mem.replace<Option<RotationAnswer>>(mut s.answer, .None) }
+    }
+    fn departed() -> bool { state.with { mut s => s.left } }
+    fn close() {
+        let unread = state.with { mut s =>
+            s.closed = true
+            s.task = .None
+            std.mem.replace<Option<RotationAnswer>>(mut s.answer, .None)
+        }
+        drop_answer(move unread)
+        std.sync.Channel.close(wake)
+    }
+
+    fn next() -> Option<RotationTask> {
+        while (try wake.recv()).is_ok() {
+            let task = state.with { mut s => s.task.take() }
+            if task.is_some() { return move task }
+        }
+        .None
+    }
+    fn closing() -> bool { state.with { mut s => s.closed } }
+    fn answer(move result: RotationAnswer) {
+        let unwanted = state.with(|mut s: RotationState| -> Option<RotationAnswer> { keep_answer(mut s, move result) })
+        drop_answer(move unwanted)
+    }
+    fn leave() { state.with { mut s => { s.left = true } } }
+}
+
+/// None if the file still holds the served chain, or if nobody wants the
+/// answer any more. The key is read last, and only for a chain that passed.
+priv fn read_replacement(task: RotationTask) -> Option<ReadyIdentity>
+    needs { std.sys.Fs, std.sys.Clock, TlsRotation } fails { WebError } {
+    let pem = certificate_chain(task.cert_path)?
+    if pem == task.served || TlsRotation.closing() { return .None }
+    let facts = check_replacement(pem.view_of(), task.hosts, task.ca, std.sys.Clock.wall())?
+    let server = read_identity(pem.view_of(), task.key_path, task.hosts)?
+    .Some(ReadyIdentity { server: move server, chain: move pem, facts: move facts })
+}
+
+priv fn rotation_turn(task: RotationTask) needs { std.sys.Fs, std.sys.Clock, TlsRotation } {
+    let outcome: RotationOutcome = match (try read_replacement(task)) {
+        .Ok(.Some(ready)) => RotationOutcome.Ready(move ready),
+        .Ok(.None) => RotationOutcome.Same,
+        .Err(WebError { message }) => RotationOutcome.Refused(message),
+    }
+    TlsRotation.answer(RotationAnswer { id: task.id, outcome: move outcome })
+}
+
+/// One per process, from before the listener until after everything else has
+/// closed. It has no timer: the foreground says when to look.
+priv fn tls_rotation_worker() needs { std.sys.Fs, std.sys.Clock, TlsRotation } {
+    defer TlsRotation.leave()
+    while TlsRotation.next() is .Some(task) { rotation_turn(task) }
+}
+
+/// A file call that hangs cannot be interrupted, and a task must be joined.
+/// Call this after the project is saved and closed: then a dead volume can
+/// only hold up the end of the process, and the operator learns why.
+priv fn end_rotation() needs { std.sys.Clock, std.sys.Stdio, TlsRotation } {
+    TlsRotation.close()
+    for _ in 0..200 {
+        if TlsRotation.departed() { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.eprintln("freemixd: everything is closed; still waiting for the volume with the TLS certificate files")
+}

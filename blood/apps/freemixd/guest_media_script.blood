@@ -12,6 +12,9 @@ namespace freemixd_main
 // its load was captured. When the number changes, everything captured before is
 // thrown away here. When the guest stops sharing, the next request says so, and
 // nothing is captured again until the studio answered with a new number.
+//
+// The studio's own sound and picture have a mark. When it changes, what still
+// waits to be played or shown here is dropped as well.
 priv const GUEST_MEDIA_SCRIPT: str = r##"
 (()=>{
 'use strict';
@@ -28,6 +31,9 @@ async function start(host){
   // The number of the present permission, 0 before the first answer, and how
   // often sharing stopped without the studio having confirmed it.
   const terms={sound:0,picture:0},cuts={sound:0,picture:0};
+  // The last mark of each return, and the worklet that plays the sound.
+  const marks={sound:0,picture:0};
+  let player=null;
   const audio=new AudioContext();
   // Never shown: the camera as it is, and the small copy that is sent.
   const camera=document.createElement('video'),small=document.createElement('canvas'),big=document.createElement('canvas');
@@ -58,6 +64,12 @@ async function start(host){
     withdraw(what);
     if(what==='sound')stopSound();
     else{turn++;seen=null;camera.srcObject=null;}
+  }
+
+  /// Drops the studio's sound that waits, or the picture on show.
+  function drain(what){
+    if(what==='sound'){if(player)player.port.postMessage(null);}
+    else{host.view.hidden=true;big.width=big.width;}
   }
 
   /// Follows the tracks and the studio's word.
@@ -138,6 +150,9 @@ async function start(host){
       cuts[what]-=said;
       if(term!==terms[what]){restart(what);terms[what]=term;}
       flags=data.getUint8(1);
+      const mark=data.getUint16(14,true);
+      if(mark!==marks[what]){marks[what]=mark;drain(what);}
+      if(!(flags&PICTURE)&&!host.view.hidden)drain('picture');
       apply();
       return data;
     }
@@ -199,10 +214,11 @@ async function start(host){
     if(!(flags&PICTURE)){host.view.hidden=true;return;}
     const n=back.getUint32(4,true);
     if(!n||back.byteLength!==16+n)return;
+    const mine=marks.picture;
     let shot;
     try{shot=await createImageBitmap(new Blob([back.buffer.slice(16)],{type:'image/jpeg'}));}catch(e){return;}
     // The other loop may have learned meanwhile that it is over.
-    if(!over&&(flags&PICTURE)){
+    if(!over&&(flags&PICTURE)&&mine===marks.picture){
       if(big.width!==shot.width||big.height!==shot.height){big.width=shot.width;big.height=shot.height;}
       big.getContext('2d').drawImage(shot,0,0);
       if(!screen){
@@ -222,6 +238,7 @@ async function start(host){
     await audio.audioWorklet.addModule('/guest/audio.js',{credentials:'omit'});
     const out=new AudioWorkletNode(audio,'freemix-return',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2]});
     out.connect(audio.destination);
+    player=out;
     if(over)return {update(){},close};
     const r=await host.fetch(PATH+'open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:host.ticket})});
     const opened=await r.json();
@@ -310,6 +327,8 @@ class Return extends AudioWorkletProcessor{
     this.write=0;this.read=0;this.playing=false;
     this.step=48000/sampleRate;
     this.port.onmessage=e=>{
+      // Nothing from before may be heard.
+      if(e.data===null){this.ring.fill(0);this.read=this.write;this.playing=false;return;}
       const pcm=new Int16Array(e.data);
       for(let i=0;i+1<pcm.length;i+=2){
         const at=(this.write%this.size)*2;

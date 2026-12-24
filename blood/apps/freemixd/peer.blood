@@ -14,7 +14,7 @@ priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
         let result = freemix.control.control_submit_at(mut core, caller, scoped, now)?
         let reply = freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())
         if core.revision() != before {
-            if cmd.payload is .Plugins { .. } | .Undo { .. } | .Redo { .. } {
+            if cmd.payload is .Plugins { .. } | .Dsp { .. } | .Undo { .. } | .Redo { .. } {
                 media.with { mut live => live.rebuild_audio = true }
             }
             let changed = generation != freemix.engine.authority_show_view(core.engine).input_generation

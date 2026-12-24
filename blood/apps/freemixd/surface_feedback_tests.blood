@@ -1,0 +1,139 @@
+namespace freemixd_main
+
+// Encoders, motors, rings and lamps through the real authority, with MIDI,
+// UDP and files in memory. The stage and cables are in surface_tests.blood.
+
+priv const SX_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\"},{\"id\":\"wall\",\"osc\":\"127.0.0.1:9001\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"bend.1\",\"target\":\"master\",\"motor\":true}],\"encoders\":[{\"device\":\"desk\",\"control\":\"cc.1.17\",\"target\":\"master\",\"style\":\"twos-complement\",\"step_millidb\":1000},{\"device\":\"desk\",\"control\":\"cc.1.18\",\"target\":\"strip.1\",\"style\":\"sign-bit\"}],\"lamps\":[{\"device\":\"desk\",\"output\":\"cc.1.17\",\"shows\":\"level.master\"},{\"device\":\"desk\",\"output\":\"note.1.60\",\"shows\":\"program.2\"},{\"device\":\"wall\",\"output\":\"/program/2\",\"shows\":\"program.2\"}]}"
+
+priv fn sx_config() -> SurfaceConfig fails { freemix.automation.SurfacePlanError } {
+    SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SX_FILE)?), run: 78 }
+}
+
+priv fn sx_motor(gain: i32) -> Vec<u8> {
+    let raw = freemix.automation.surface_position(gain, 16_383, -60_000, 12_000)
+    [0xE0u8, (raw & 0x7F).to_u8(), (raw >> 7).to_u8()].to_vec()
+}
+
+priv fn sx_ring(gain: i32) -> Vec<u8> { [0xB0u8, 17, freemix.automation.surface_position(gain, 127, -60_000, 12_000).to_u8()].to_vec() }
+
+test "surface feedback: an encoder makes one revision a frame and motor and ring follow it" {
+    let config = sx_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } {
+            provide { ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 2
+                su_turn(1)
+                let _ = SuMidi.take()
+                assert su_admin(.Mixer { operation: .Master { change: .Gain { gain_millidb: -20_000 } } }, "start")
+                su_turn(2)
+                let _ = SuMidi.take()
+                let before = SuStage.view().revision
+                for _ in 0..5 { SuMidi.play(b"\xB0\x11\x01") }
+                su_turn(20)
+                ControlSurface.poll_once(20 * 33 + 5)
+                assert su_master().gain_millidb == -15_000 && SuStage.view().revision == before + 1
+                let sent = SuMidi.take()
+                assert sent.len() == 2 && sent.contains(sx_motor(-15_000)) && sent.contains(sx_ring(-15_000))
+
+                // The device repeats both messages. Neither is a command.
+                for message in sent { SuMidi.play(message.view_of()) }
+                su_turn(21)
+                assert SuStage.view().revision == before + 1 && SuMidi.take().is_empty()
+                assert ControlSurface.report().turns.suppressed == 1 && ControlSurface.report().input.suppressed == 1
+
+                // The next step starts from another operator's level.
+                assert su_admin(.Mixer { operation: .Master { change: .Gain { gain_millidb: -50_000 } } }, "other")
+                SuMidi.play(b"\xB0\x11\x7F")
+                su_turn(40)
+                assert su_master().gain_millidb == -51_000 && ControlSurface.report().accepted == 2
+            }
+        }
+    }
+}
+
+test "surface feedback: a fader and an encoder in one frame both count" {
+    let config = sx_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } {
+            provide { ControlSurface.Live(config) } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                SuMidi.play(b"\xE0\x00\x40\xB0\x11\x02\x12\x41")
+                su_turn(30)
+                let ridden = freemix.automation.surface_gain(64 * 128, 16_383, -60_000, 12_000)
+                assert su_master().gain_millidb == ridden + 2_000 && ControlSurface.report().accepted == 3
+                assert ControlSurface.report().turns.refused == 0
+            }
+        }
+    }
+}
+
+test "surface feedback: turns before a new connection or a stall do nothing, and state is sent again" {
+    let config = sx_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } {
+            provide { ControlSurface.Live(config) } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                assert SuMidi.take().len() == 3
+                let before = SuStage.view().revision
+                // Read in the same frame, so it waits, and then the cable is out.
+                SuMidi.play(b"\xB0\x11\x01")
+                ControlSurface.poll_once(40)
+                SuMidi.plug(.None)
+                su_turn(2)
+                SuMidi.plug(.Some(2))
+                su_turn(3)
+                assert SuStage.view().revision == before && SuMidi.take().len() == 3
+                SuMidi.play(b"\xB0\x11\x01")
+                su_turn(100)
+                assert SuStage.view().revision == before && ControlSurface.report().turns.dropped == 1
+                // One quiet frame shows that the backlog is gone.
+                su_turn(101)
+                SuMidi.play(b"\xB0\x11\x01")
+                su_turn(102)
+                assert SuStage.view().revision == before + 1
+
+                // A full device is tried once a frame and gets everything later.
+                let _ = SuMidi.take()
+                SuMidi.jam(true)
+                SuMidi.play(b"\xB0\x11\x7F")
+                let unsent = ControlSurface.report().unsent
+                su_turn(103)
+                su_turn(104)
+                assert SuMidi.take().is_empty() && ControlSurface.report().unsent > unsent
+                SuMidi.jam(false)
+                su_turn(120)
+                assert SuMidi.take().contains(sx_motor(su_master().gain_millidb))
+            }
+        }
+    }
+}
+
+test "surface feedback: closing puts the tally lamps out and leaves the motor alone" {
+    let config = sx_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuPostBox, SuAuthority(core) } { provide { SuNet } {
+            provide { ControlSurface.Live(config) } {
+                let _ = ControlSurface.open()?
+                su_turn(1)
+                assert su_admin(.Cut, "cut")
+                su_turn(2)
+                assert SuMidi.take().contains(b"\x90\x3C\x7F".to_vec()) && su_lit()? == ["/program/2"].to_vec()
+                ControlSurface.close()
+                assert SuMidi.take() == [b"\x90\x3C\x00".to_vec()].to_vec() && SuMidi.closed() == 1
+                let last = SuPost.take()
+                assert last.len() == 1 && last[0].0 == std.sys.SocketAddr.localhost(9_001)
+                let packet = freemix.automation.decode_osc_packet(last[0].1.view_of(), freemix.automation.OscLimits.standard())?
+                let .Message(message) = packet else { assert false; return }
+                assert message.address == "/program/2" && message.args == [freemix.automation.OscArg.Float(0.0)].to_vec()
+                ControlSurface.close()
+                assert SuMidi.take().is_empty() && SuPost.take().is_empty()
+            }
+        } }
+    }
+}

@@ -3,9 +3,9 @@ namespace freemixd_main
 // Check the file while the data feed grants still describe the original
 // project. The workers can only claim their first read after we open the desk.
 priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    freemix.live_source.KitFeeds, MidiSystem,
+    freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
-    std.tasks.Tasks, freemix.process.Processes, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
+    std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
@@ -29,12 +29,12 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
     provide { SocialDesk.Live(launch) } {
         SocialDesk.open((wall / 1_000_000).to_u64(), social_ms())
         scope {
-            let poll_a = fork { social_worker(launch, 0) }
-            let poll_b = fork { social_worker(launch, 1) }
-            let chat_a = fork { social_worker(launch, 2) }
-            let chat_b = fork { social_worker(launch, 3) }
-            let chat_c = fork { social_worker(launch, 4) }
-            let chat_d = fork { social_worker(launch, 5) }
+            let poll_a = fork { watch_social(launch, 0) }
+            let poll_b = fork { watch_social(launch, 1) }
+            let chat_a = fork { watch_social(launch, 2) }
+            let chat_b = fork { watch_social(launch, 3) }
+            let chat_c = fork { watch_social(launch, 4) }
+            let chat_d = fork { watch_social(launch, 5) }
             let status = serve_locked(options, delivery)
             SocialDesk.close()
             // Join every worker even if a prior one failed.
@@ -51,4 +51,14 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
             status
         }
     }
+}
+
+priv fn watch_social(launch: SocialLaunch, lane: u64) needs {
+    WorkerWatch, SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+} {
+    if lane < SOCIAL_POLL_LANES {
+        if !(launch.sources.any { s => !s.place.is_chat() }) { return }
+    } else if social_chat_source(launch, lane - SOCIAL_POLL_LANES).is_none() { return }
+    defer WorkerWatch.left(.Social)
+    social_worker(launch, lane)
 }

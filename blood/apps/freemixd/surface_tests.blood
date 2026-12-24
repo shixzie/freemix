@@ -97,7 +97,7 @@ priv shareable service SuPost {
     fn take() -> Vec<(std.sys.SocketAddr, Vec<u8>)>
 }
 
-priv layer SuPost.Memory: SuPost {
+priv layer SuPostBox: SuPost {
     let state: std.sync.Mutex<Vec<(std.sys.SocketAddr, Vec<u8>)>> = std.sync.Mutex.new([])
     fn put(to: std.sys.SocketAddr, bytes: [u8]) { state.with { mut s => s.push((to, bytes.to_vec())) } }
     fn take() -> Vec<(std.sys.SocketAddr, Vec<u8>)> { state.with { mut s => std.mem.replace<Vec<(std.sys.SocketAddr, Vec<u8>)>>(mut s, []) } }
@@ -126,8 +126,8 @@ priv fn su_none() -> Vec<str> { [] }
 
 priv fn su_core() -> freemix.control.ControlCore { freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo()) }
 
-priv fn su_config() -> SurfaceConfig fails { freemix.automation.SurfaceConfigError } {
-    SurfaceConfig { layout: .Some(freemix.automation.parse_surface(SU_FILE)?), run: 77 }
+priv fn su_config() -> SurfaceConfig fails { freemix.automation.SurfacePlanError } {
+    SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SU_FILE)?), run: 77 }
 }
 
 /// One show frame, then one turn of the reactor.
@@ -220,7 +220,7 @@ test "control surface: lamps show outputs that run, only at the granted port" {
     let config = su_config()?
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-        provide { OscNet, SuPost.Memory, SuAuthority(core) } { provide { SuNet } {
+        provide { OscNet, SuPostBox, SuAuthority(core) } { provide { SuNet } {
             provide { ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 assert OscWire.view().0 == .Some(std.sys.SocketAddr.localhost(0)) && OscWire.view().1

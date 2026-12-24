@@ -1,0 +1,173 @@
+namespace freemixd_main
+
+// Scripted readers and worker only, from the `list edit:` tests.
+
+priv fn lm_live(move rig: ListEditRig) -> MediaState {
+    let live = new_media()
+    live.feeds = rig.feeds.clone()
+    live.list_clips = rig.sets.clone()
+    live.roster = rig.roster.clone()
+    live.roster.owners.push(rig.ticket)
+    move live
+}
+
+priv fn lm_answer(ticket: InputTicket, uri: str, path: str, root: str, canvas: freemix.live_source.Canvas) -> InputResult {
+    InputResult { ticket, result: .Ok(.Movie {
+        binding: MovieBinding { path: path.clone(), canvas, uri: uri.clone(), root: root.clone() }, info: ld_probe("10.0"),
+    }) }
+}
+
+priv fn lm_paths(live: MediaState) -> Vec<str> {
+    let .Some(reader) = live.feeds[0].list else { return [] }
+    reader.clips.map { clip => clip.path.clone() }
+}
+
+priv fn lm_new(id: u32, name: str) -> freemix.model.MediaListItem {
+    freemix.model.MediaListItem { id, asset_uri: "asset://${name}.mkv" }
+}
+
+test "list mount: an edited item goes to the worker as one project file and comes back under its own number" {
+    let rig = ld_rig()?
+    let show = rig.show.clone()
+    let ticket = rig.ticket
+    let format = rig.format
+    let live = lm_live(move rig)
+    let .Some(canvas) = live.roster.canvas else { assert false; return }
+    provide { CountedReader, ListEditWorker } {
+        ld_edit(mut show, .Insert { items: [lm_new(8, "n")], index: .Some(0) })
+        follow_list_edits(mut live, show)
+        assert lm_paths(live) == ["", "/fake/a", "/fake/b"]
+        dispatch_list_edit(mut live.list_clips, live.roster, show, format)
+        let .Some(work) = InputQueue.next() else { assert false; return }
+        assert work.root == live.roster.root && work.list.is_none() && work.ticket == ticket
+        assert work.source is .Media { asset_uri, .. } && asset_uri == "asset://n.mkv"
+        assert accept_list_clip(mut live, lm_answer(ticket, "asset://n.mkv", "/fake/n", live.roster.root, canvas)).is_none()
+        follow_list_edits(mut live, show)
+        assert lm_paths(live) == ["/fake/n", "/fake/a", "/fake/b"]
+        // Nothing was opened or closed for it.
+        assert ReaderLog.opened() == 0 && live.feeds[0].handle == 1
+    }
+}
+
+test "list mount: an answer from another project, picture size or file is refused" {
+    for case in 0..3u64 {
+        let rig = ld_rig()?
+        let show = rig.show.clone()
+        let ticket = rig.ticket
+        let format = rig.format
+        let live = lm_live(move rig)
+        let .Some(canvas) = live.roster.canvas else { assert false; return }
+        provide { CountedReader, ListEditWorker } {
+            ld_edit(mut show, .Insert { items: [lm_new(8, "n")] })
+            follow_list_edits(mut live, show)
+            dispatch_list_edit(mut live.list_clips, live.roster, show, format)
+            assert InputQueue.next().is_some()
+            let wide = canvas
+            wide.width += 2
+            let answer = if case == 0 { lm_answer(ticket, "asset://n.mkv", "/fake/n", "/other", canvas) }
+                else if case == 1 { lm_answer(ticket, "asset://n.mkv", "/fake/n", live.roster.root, wide) }
+                else { lm_answer(ticket, "asset://m.mkv", "/fake/m", live.roster.root, canvas) }
+            assert accept_list_clip(mut live, move answer).is_none()
+            follow_list_edits(mut live, show)
+            assert lm_paths(live) == ["/fake/a", "/fake/b", ""]
+            // The refusal is final, so the item is not waited for.
+            let .Some(reader) = live.feeds[0].list else { assert false; return }
+            assert reader.waiting.is_empty()
+        }
+    }
+}
+
+test "list mount: answers nobody asked for and those of an older generation are handed on" {
+    let rig = ld_rig()?
+    let show = rig.show.clone()
+    let ticket = rig.ticket
+    let format = rig.format
+    let live = lm_live(move rig)
+    let .Some(canvas) = live.roster.canvas else { assert false; return }
+    provide { CountedReader, ListEditWorker } {
+        assert accept_list_clip(mut live, lm_answer(ticket, "asset://a.mkv", "/fake/a", live.roster.root, canvas)).is_some()
+        ld_edit(mut show, .Insert { items: [lm_new(8, "n")] })
+        follow_list_edits(mut live, show)
+        dispatch_list_edit(mut live.list_clips, live.roster, show, format)
+        // Closed and reopened while the worker was busy.
+        show.inputs[0].generation += 1
+        follow_list_edits(mut live, show)
+        assert live.list_clips.is_empty()
+        assert accept_list_clip(mut live, lm_answer(ticket, "asset://n.mkv", "/fake/n", live.roster.root, canvas)).is_some()
+        assert lm_paths(live) == ["/fake/a", "/fake/b", ""]
+    }
+}
+
+test "list mount: a file measured under the same name but found elsewhere gives no length" {
+    for path in ["/fake/a", "/fake/moved"] {
+        let rig = ld_rig()?
+        let show = rig.show.clone()
+        let ticket = rig.ticket
+        let format = rig.format
+        let live = lm_live(move rig)
+        let .Some(canvas) = live.roster.canvas else { assert false; return }
+        provide { CountedReader, ListEditWorker } {
+            dispatch_list_edit(mut live.list_clips, live.roster, show, format)
+            let .Some(work) = InputQueue.next() else { assert false; return }
+            assert work.source is .Media { asset_uri, .. } && asset_uri == "asset://a.mkv"
+            assert accept_list_clip(mut live, lm_answer(ticket, "asset://a.mkv", path, live.roster.root, canvas)).is_none()
+            assert list_edit_lengths(live.list_clips).len() == (if path == "/fake/a" { 1 } else { 0 })
+            assert lm_paths(live) == ["/fake/a", "/fake/b"]
+        }
+    }
+}
+
+test "list mount: cueing an item does not open the next one before its clip is here, nor end the list" {
+    let rig = ld_rig()?
+    let show = rig.show.clone()
+    let live = lm_live(move rig)
+    provide { CountedReader, ListEditWorker } {
+        ld_edit(mut show, .Insert { items: [lm_new(8, "n")] })
+        ld_edit(mut show, .Select { item: 7 })
+        follow_list_edits(mut live, show)
+        let slot = show.media_lists[0].clone()
+        let .Some(reader) = live.feeds[0].list.take() else { assert false; return }
+        cue_list(mut reader, mut live.feeds[0], slot, false, [])?
+        assert reader.active == 7 && reader.next.is_none() && ReaderLog.opened() == 1
+        assert list_awaits(reader, slot.list)
+        // Refused rather than late: now the list may end here.
+        reader.waiting.clear()
+        assert !list_awaits(reader, slot.list)
+    }
+}
+
+test "list mount: a feed without its clip is silent, buffering and without a clock until the clip arrives" {
+    let rig = ld_rig()?
+    let show = rig.show.clone()
+    let ticket = rig.ticket
+    let format = rig.format
+    let live = lm_live(move rig)
+    let .Some(canvas) = live.roster.canvas else { assert false; return }
+    provide { CountedReader, ListEditWorker } {
+        let steps: Vec<MediaStep> = []
+        assert !hold_list_feed(mut live.feeds[0], live.list_clips, show, mut steps) && steps.is_empty()
+        ld_edit(mut show, .Insert { items: [lm_new(8, "n")] })
+        ld_edit(mut show, .Select { item: 8 })
+        // As if an observation of the item before had been left behind.
+        show.media_lists[0].timing = .Some(freemix.engine.MediaListTiming {
+            cue: live.feeds[0].cue, item: 4, cycle: 0, position_ms: 900, duration_ms: .Some(1_000),
+        })
+        live.feeds[0].status.position_ms = 900
+        live.feeds[0].status.duration_ms = .Some(1_000)
+        follow_list_edits(mut live, show)
+        assert hold_list_feed(mut live.feeds[0], live.list_clips, show, mut steps)
+        assert steps.len() == 1 && steps[0] is .ListTimed { ticket: owner, timing: .None } && owner == ticket
+        let status = live.feeds[0].status.clone()
+        assert status.state == "buffering" && status.item == .Some(8) && status.position_ms == 0 && status.duration_ms.is_none()
+        // The wanted item is asked for before anything is measured.
+        dispatch_list_edit(mut live.list_clips, live.roster, show, format)
+        let .Some(work) = InputQueue.next() else { assert false; return }
+        assert work.source is .Media { asset_uri, .. } && asset_uri == "asset://n.mkv"
+        assert accept_list_clip(mut live, lm_answer(ticket, "asset://n.mkv", "/fake/n", live.roster.root, canvas)).is_none()
+        follow_list_edits(mut live, show)
+        assert !hold_list_feed(mut live.feeds[0], live.list_clips, show, mut steps)
+        // A feed whose input was reopened is left to its reader to close.
+        show.inputs[0].generation += 1
+        assert !hold_list_feed(mut live.feeds[0], live.list_clips, show, mut steps)
+    }
+}

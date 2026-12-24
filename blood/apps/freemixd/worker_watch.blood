@@ -1,0 +1,61 @@
+namespace freemixd_main
+
+// Join reports a task's result at shutdown. The reactor needs to know sooner:
+// it must not keep accepting work for a queue whose only consumer is gone.
+// Each enabled long-lived worker registers a defer at its entry point. There
+// is one short read per tick, and no heartbeat traffic on the work queues.
+@derive(Copy, Eq, Show)
+priv enum DaemonWorker {
+    Certificate, FeedDesk, FeedReader, Social, Replay, Monitor, Camera, Direct,
+    Publisher, Progress, Input, Image, Preview, Guest, Import
+}
+
+priv const DAEMON_WORKERS: [DaemonWorker; 15] = [
+    .Certificate, .FeedDesk, .FeedReader, .Social, .Replay, .Monitor, .Camera, .Direct,
+    .Publisher, .Progress, .Input, .Image, .Preview, .Guest, .Import
+]
+
+@derive(Copy, Eq)
+priv enum FleetState { Running, Stopping, Failed(DaemonWorker) }
+
+priv shareable service WorkerWatch {
+    fn left(job: DaemonWorker)
+    fn stopping()
+    fn failed() -> bool
+    fn problem() -> str
+}
+
+// Whichever happens first wins permanently: losing a consumer, or deciding
+// to close the queues. A simultaneous departure cannot mask an earlier one.
+// No formatting, I/O or calls to other services while holding this lock.
+priv layer LiveWorkerWatch: WorkerWatch {
+    let first: std.sync.Mutex<FleetState> = std.sync.Mutex.new(FleetState.Running)
+    fn left(job: DaemonWorker) {
+        first.with { mut state => if state == .Running { state = .Failed(job) } }
+    }
+    fn stopping() {
+        first.with { mut state => if state == .Running { state = .Stopping } }
+    }
+    fn failed() -> bool { first.with { mut state => state is .Failed(_) } }
+    fn problem() -> str {
+        let status = first.with { mut state => state }
+        if status is .Failed(job) { "${std.text.show(job)} worker stopped unexpectedly" } else { "" }
+    }
+}
+
+priv layer WorkerTicker: http.Ticker needs { WorkerWatch, http.Ticker } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if WorkerWatch.failed() { return .Stop }
+        http.Ticker.on_tick(now_ms)
+    }
+}
+
+/// Call before signalling or closing the first worker. Even an otherwise
+/// successful listener exit now reports the unexpected stop to its supervisor.
+priv fn end_service(served: Result<(), str>) -> Result<(), str> needs { WorkerWatch } {
+    WorkerWatch.stopping()
+    if !WorkerWatch.failed() { return served.clone() }
+    let why = WorkerWatch.problem()
+    if served is .Err(other) { return .Err("${other}; ${why}") }
+    .Err(why)
+}

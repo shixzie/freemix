@@ -1,0 +1,338 @@
+namespace freemixd_main
+
+priv const SR_DAY_MS: i64 = 86_400_000
+
+/// Holds the worker inside its first file call.
+priv shareable service Hold {
+    fn enter()
+    fn wait_entered()
+    fn release()
+}
+
+priv layer HoldGate: Hold {
+    let entered: std.sync.Channel<u8> = progress_wake()
+    let gate: std.sync.Channel<u8> = progress_wake()
+    defer release_progress_wake(move entered)
+    defer release_progress_wake(move gate)
+    fn enter() {
+        let _ = entered.try_send(1)
+        let _ = try gate.recv()
+    }
+    fn wait_entered() { let _ = try entered.recv() }
+    fn release() { std.sync.Channel.close(gate) }
+}
+
+priv layer HeldFiles: std.sys.Fs needs { std.sys.Fs, Hold } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        Hold.enter()
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn sr_files() -> Option<(str, str)> { .Some(("tls/cert.pem", "tls/key.pem")) }
+
+priv fn sr_save(chain: Vec<u8>, key: u8) needs { std.sys.Fs } fails { std.sys.IoError, tls.CertWriteError } {
+    std.sys.Fs.make_dir_all("tls")?
+    std.sys.Fs.write("tls/cert.pem", chain.clone())?
+    std.sys.Fs.write("tls/key.pem", tls.p256_pkcs8_pem(sa_key(key))?)?
+}
+
+priv fn sr_print(pem: Vec<u8>) -> str fails { tls.ServerConfigError } { fingerprint(tls.cfg_chain_pem(pem.view_of())?[0].view_of()) }
+
+/// A gateway that started with this certificate, valid until `days`.
+priv fn sr_gateway(chain: Vec<u8>, days: u64) -> Gateway fails { tls.ServerConfigError } {
+    Gateway {
+        hosts: ["example.test"].to_vec(), covered: ["example.test"].to_vec(), chain: chain.clone(), key_path: "tls/key.pem",
+        reach: freemix.web_access.WebReach { url: "https://example.test:8443", trust: .Operator,
+            cert_not_after_ms: .Some(days * 86_400_000), fingerprint: .Some(sr_print(chain)?) },
+    }
+}
+
+priv fn sr_mount(gateway: Gateway) needs { std.sys.Fs, SecureSockets, freemix.web_access.WebAccess }
+    fails { WebError, freemix.web_access.InvalidReach } {
+    freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))?
+    SecureSockets.mount(WT_LISTENER, read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?, 500)
+}
+
+/// The worker's part, on this thread. Only after a request.
+priv fn sr_work() needs { std.sys.Fs, std.sys.Clock, TlsRotation } {
+    if TlsRotation.next() is .Some(task) { rotation_turn(task) }
+}
+
+/// One whole look at the files.
+priv fn sr_look(mut watch: IdentityWatch, now: u64, gateway: Gateway)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess } {
+    follow_identity(mut watch, now, gateway, sr_files())
+    sr_work()
+    follow_identity(mut watch, now + 1, gateway, sr_files())
+}
+
+priv fn sr_said(text: str) -> bool needs { std.sys.Stdio.CaptureControl } { (std.sys.Stdio.Capture.stderr_text() ?? "") == text }
+
+test "secure rotation: changed files are served once both are right, and shown without a new origin" {
+    provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
+        std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
+        let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
+        let second = sa_leaf(2, 12, "example.test", 0, 3_000)?
+        let next = sr_print(second)?
+        sr_save(first, 11)?
+        let gateway = sr_gateway(first, 3_000)?
+        let old = gateway.reach.fingerprint.clone()
+        let seed = freemix.web_access.open_web_access(.None)?
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser, freemix.web_access.WebAccess.Live(seed) } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            sr_mount(gateway)?
+            let watch = IdentityWatch {}
+            sr_look(mut watch, 0, gateway)
+            assert watch.health == .Good && sr_said("")
+            // The certificate arrives before its key: told once, not served.
+            std.sys.Fs.write("tls/cert.pem", second.clone())?
+            follow_identity(mut watch, 9_999, gateway, sr_files())
+            assert watch.asked_ms is .None
+            sr_look(mut watch, 10_000, gateway)
+            sr_look(mut watch, 20_000, gateway)
+            let told = "freemixd: keeping the current TLS certificate: invalid TLS certificate chain or private key, or key does not match\n"
+            assert watch.health == .Refused && sr_said(told)
+            let kept = current_gateway()?
+            assert kept.fingerprint == old && kept.cert_problem == .Some(.ReloadFailed)
+            let live = sa_dial(1)?
+            defer sa_hang_up(move live)
+            let .Some(session) = sa_accept() else { assert false; return }
+            assert sa_talks(mut live, session)
+            sr_save(second, 12)?
+            sr_look(mut watch, 30_000, gateway)
+            assert watch.health == .Good && sr_said("${told}freemixd: TLS certificate replaced; fingerprint ${next}\n")
+            let shown = current_gateway()?
+            assert shown.fingerprint == .Some(next.clone()) && shown.url == gateway.reach.url && shown.cert_problem is .None
+            let fresh = sa_dial(2)?
+            defer sa_hang_up(move fresh)
+            let .Some(served) = sa_accept() else { assert false; return }
+            assert sa_talks(mut fresh, served) && sa_talks(mut live, session)
+            // Discovery may show its first reach again, but not for long.
+            freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))?
+            follow_identity(mut watch, 32_000, gateway, sr_files())
+            assert current_gateway()?.fingerprint == .Some(next.clone())
+            // A certificate for another name leaves everything as it is.
+            sr_save(sa_leaf(2, 12, "other.test", 0, 3_000)?, 12)?
+            sr_look(mut watch, 40_000, gateway)
+            assert watch.refused == "the new TLS certificate does not cover every current host name"
+            assert current_gateway()?.fingerprint == .Some(next.clone()) && sa_talks(mut live, session)
+        } } } }
+    } }
+}
+
+test "secure rotation: a late answer is never mounted, and the last good status stays until a newer one" {
+    provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
+        std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
+        let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
+        sr_save(first, 11)?
+        let gateway = sr_gateway(first, 3_000)?
+        let seed = freemix.web_access.open_web_access(.None)?
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser, freemix.web_access.WebAccess.Live(seed) } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            sr_mount(gateway)?
+            let watch = IdentityWatch {}
+            sr_save(sa_leaf(2, 12, "example.test", 0, 3_000)?, 12)?
+            follow_identity(mut watch, 0, gateway, sr_files())
+            let .Some(slow) = TlsRotation.next() else { assert false; return }
+            // One request at a time, however long it takes.
+            follow_identity(mut watch, 29_999, gateway, sr_files())
+            assert watch.id == 1 && watch.health == .Waiting
+            follow_identity(mut watch, 30_000, gateway, sr_files())
+            let told = "freemixd: reading the TLS certificate files takes too long; keeping the current certificate\n"
+            assert watch.health == .Stalled && sr_said(told)
+            let kept = current_gateway()?
+            assert kept.fingerprint == gateway.reach.fingerprint && kept.cert_problem == .Some(.ReloadFailed)
+            // Good as it was, it is too late: nothing changes.
+            rotation_turn(slow)
+            follow_identity(mut watch, 30_500, gateway, sr_files())
+            assert watch.facts is .None && watch.health == .Stalled && sr_said(told)
+            assert current_gateway()?.fingerprint == gateway.reach.fingerprint
+            // The request made meanwhile is answered from what is there now.
+            sr_save(first, 11)?
+            sr_work()
+            follow_identity(mut watch, 30_600, gateway, sr_files())
+            assert watch.health == .Good && current_gateway()?.cert_problem is .None
+            assert sr_said("${told}freemixd: the TLS certificate files can be read again\n")
+        } } } }
+    } }
+}
+
+test "secure rotation: dates are checked again at the mount, and expiry refuses new clients only" {
+    provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
+        std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
+        let first = sa_leaf(1, 11, "example.test", 0, 2_040)?
+        sr_save(first, 11)?
+        let gateway = sr_gateway(first, 2_040)?
+        let seed = freemix.web_access.open_web_access(.None)?
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser, freemix.web_access.WebAccess.Live(seed) } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            sr_mount(gateway)?
+            let watch = IdentityWatch {}
+            sr_look(mut watch, 0, gateway)
+            assert current_gateway()?.cert_problem is .None
+            // Checked in time, but over before it could be mounted.
+            sr_save(sa_leaf(1, 12, "example.test", 0, 2_005)?, 12)?
+            follow_identity(mut watch, 10_000, gateway, sr_files())
+            sr_work()
+            std.sys.Clock.sleep(std.time.millis(5 * SR_DAY_MS))
+            follow_identity(mut watch, 10_001, gateway, sr_files())
+            assert watch.facts is .None && watch.refused == OUTSIDE_VALIDITY
+            sr_save(first, 11)?
+            sr_look(mut watch, 20_000, gateway)
+            assert watch.health == .Good && current_gateway()?.cert_problem is .None
+            std.sys.Clock.sleep(std.time.millis(5 * SR_DAY_MS))
+            follow_identity(mut watch, 21_002, gateway, sr_files())
+            assert watch.stage == .Expiring && current_gateway()?.cert_problem == .Some(.Expiring)
+            // One millisecond before the end a client still gets in.
+            std.sys.Clock.sleep(std.time.millis(30 * SR_DAY_MS - 1))
+            let live = sa_dial(1)?
+            defer sa_hang_up(move live)
+            let .Some(session) = sa_accept() else { assert false; return }
+            assert sa_talks(mut live, session)
+            let slow = sa_dial(1)?
+            defer sa_hang_up(move slow)
+            let .Some(shaking) = sa_accept() else { assert false; return }
+            // No tick is needed for the refusal.
+            std.sys.Clock.sleep(std.time.millis(1))
+            let late = Pipes.dial() - 1
+            assert sa_accept() is .None && Pipes.closed(late)
+            assert sa_talks(mut live, session) && sa_talks(mut slow, shaking)
+            follow_identity(mut watch, 22_002, gateway, sr_files())
+            follow_identity(mut watch, 23_002, gateway, sr_files())
+            assert watch.stage == .Expired
+            let text = std.sys.Stdio.Capture.stderr_text()?
+            assert text.ends_with("freemixd: the TLS certificate expires soon\nfreemixd: the TLS certificate has expired; new connections are refused until it is replaced\n")
+            // A valid one opens the door again, and clears the warning.
+            sr_save(sa_leaf(2, 12, "example.test", 0, 3_000)?, 12)?
+            sr_look(mut watch, 30_000, gateway)
+            assert watch.stage == .Valid && current_gateway()?.cert_problem is .None
+            let fresh = sa_dial(2)?
+            defer sa_hang_up(move fresh)
+            let .Some(served) = sa_accept() else { assert false; return }
+            assert sa_talks(mut fresh, served) && sa_talks(mut live, session)
+        } } } }
+    } }
+}
+
+test "secure rotation: without files the first expiry in the chain still counts, and nothing is asked" {
+    provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
+        std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
+        let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
+        sr_save(first, 11)?
+        let gateway = sr_gateway(first, 3_000)?
+        assert gateway_expiry(gateway) == .Some(3_000 * 86_400_000)
+        gateway.chain_until_ms = .Some(2_001 * 86_400_000)
+        let seed = freemix.web_access.open_web_access(.None)?
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser, freemix.web_access.WebAccess.Live(seed) } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            sr_mount(gateway)?
+            let watch = IdentityWatch {}
+            follow_identity(mut watch, 0, gateway, .None)
+            assert watch.id == 0 && watch.stage == .Expiring
+            assert current_gateway()?.cert_not_after_ms == gateway.reach.cert_not_after_ms
+            let _ = Pipes.dial()
+            assert sa_accept() is .Some(_)
+            std.sys.Clock.sleep(std.time.millis(SR_DAY_MS))
+            let _ = Pipes.dial()
+            assert sa_accept() is .None
+            // A clock that was wrong and is set back refuses nobody for good.
+            SecureSockets.expires(.Some(2_002 * 86_400_000))
+            let _ = Pipes.dial()
+            assert sa_accept() is .Some(_)
+        } } } }
+    } }
+}
+
+test "secure rotation: a lost worker is told once and nothing more is asked of it" {
+    provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
+        std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
+        let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
+        sr_save(first, 11)?
+        let gateway = sr_gateway(first, 3_000)?
+        let seed = freemix.web_access.open_web_access(.None)?
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser, freemix.web_access.WebAccess.Live(seed) } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            sr_mount(gateway)?
+            let watch = IdentityWatch {}
+            sr_look(mut watch, 0, gateway)
+            TlsRotation.leave()
+            follow_identity(mut watch, 10_000, gateway, sr_files())
+            follow_identity(mut watch, 20_000, gateway, sr_files())
+            assert watch.health == .Gone && watch.id == 1
+            assert sr_said("freemixd: the TLS certificate worker has stopped; restart to replace the certificate\n")
+            assert current_gateway()?.cert_problem == .Some(.ReloadFailed)
+            // An answer nobody took is closed with the queue.
+            TlsRotation.ask(RotationTask { id: 9, cert_path: "tls/cert.pem", key_path: "tls/key.pem",
+                hosts: gateway.covered.clone(), ca: [], served: [] })
+            sr_work()
+            TlsRotation.close()
+            let left = TlsRotation.take()
+            let empty = left is .None
+            drop_answer(move left)
+            assert empty
+        } } } }
+    } }
+}
+
+test "secure rotation: a blocked volume holds up neither the reactor nor the close, only the worker" {
+    provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed,
+        std.tasks.PoolTasks, HoldGate, RotationQueue } { provide { PipeNet } {
+        std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
+        let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
+        sr_save(first, 11)?
+        let gateway = sr_gateway(first, 3_000)?
+        let seed = freemix.web_access.open_web_access(.None)?
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser, freemix.web_access.WebAccess.Live(seed) } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            sr_mount(gateway)?
+            let watch = IdentityWatch {}
+            let live = sa_dial(1)?
+            defer sa_hang_up(move live)
+            let .Some(session) = sa_accept() else { assert false; return }
+            sr_save(sa_leaf(2, 12, "example.test", 0, 3_000)?, 12)?
+            // Nothing may stop this scope before the gate opens.
+            let (talked, stalled, early, joined) = scope {
+                let worker = fork { provide { HeldFiles } { tls_rotation_worker() } }
+                follow_identity(mut watch, 0, gateway, sr_files())
+                Hold.wait_entered()
+                let talked = sa_talks(mut live, session)
+                follow_identity(mut watch, 30_000, gateway, sr_files())
+                let stalled = watch.health == .Stalled
+                end_rotation()
+                let early = TlsRotation.departed()
+                Hold.release()
+                (talked, stalled, early, std.tasks.Task.join(move worker).is_ok())
+            }
+            assert talked && stalled && !early && joined && TlsRotation.departed()
+            let text = std.sys.Stdio.Capture.stderr_text()?
+            assert text.ends_with("freemixd: everything is closed; still waiting for the volume with the TLS certificate files\n")
+            // What it read after the close was never offered.
+            let left = TlsRotation.take()
+            let empty = left is .None
+            drop_answer(move left)
+            assert empty && sa_talks(mut live, session)
+        } } } }
+    } }
+}
+
+test "secure rotation: the stages of a certificate and the one problem that is shown" {
+    let month = freemix.api.CERT_EXPIRY_WARNING_MS
+    assert cert_stage(.None, 5) == .Valid && cert_stage(.Some(month + 1), 0) == .Valid
+    assert cert_stage(.Some(month), 0) == .Expiring && cert_stage(.Some(9), 8) == .Expiring
+    assert cert_stage(.Some(9), 9) == .Expired
+    assert shown_problem(true, .Refused, .Expired) == .Some(.Expiring)
+    assert shown_problem(true, .Refused, .Expiring) == .Some(.HostMismatch)
+    for health in [RotationHealth.Refused, .Stalled, .Gone] {
+        assert shown_problem(false, health, .Expiring) == .Some(.ReloadFailed)
+    }
+    assert shown_problem(false, .Good, .Expiring) == .Some(.Expiring)
+    assert shown_problem(false, .Waiting, .Valid) is .None
+}

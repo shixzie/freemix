@@ -1,0 +1,268 @@
+namespace freemixd_main
+
+/// Where each scripted socket comes from: address 1, unless told otherwise.
+priv shareable service Origins {
+    fn place(raw: i32, peer: PeerAddress)
+    fn find(raw: i32) -> PeerAddress
+}
+
+priv layer MemOrigins: Origins {
+    let state: std.sync.Mutex<Map<i32, PeerAddress>> = std.sync.Mutex.new(Map.new())
+    fn place(raw: i32, peer: PeerAddress) { state.with { mut s => s.insert(raw, peer) } }
+    fn find(raw: i32) -> PeerAddress { state.with { s => s.lookup(raw) ?? PeerAddress.At(1) } }
+}
+
+priv layer ScriptedCloser: SocketCloser needs { std.sys.Net, Origins } {
+    fn close_now(raw: i32) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    fn peer(raw: i32) -> PeerAddress { Origins.find(raw) }
+}
+
+/// Certificates made here, in memory, from fixed numbers.
+priv fn sa_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn sa_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80
+    serial[15] = tag
+    serial
+}
+
+priv fn sa_days(from: i64, to: i64) -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: from * 86_400_000_000_000 },
+        not_after: std.time.Timestamp { ns: to * 86_400_000_000_000 },
+    }
+}
+
+priv fn sa_root(tag: u8) -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "secure admission ${tag}", key: sa_key(tag),
+        serial: sa_serial(tag), validity: sa_days(0, 4_000) })?
+}
+
+/// A leaf for `host` under root `ca`, with its key made from `tag`.
+priv fn sa_leaf(ca: u8, tag: u8, host: str, from: i64, to: i64) -> Vec<u8> fails { tls.CertWriteError } {
+    let root = sa_root(ca)?
+    let der = tls.cert_leaf_p256(host, sa_days(from, to), root.view_of(), sa_key(ca), sa_key(tag), sa_serial(tag))?
+    tls.cert_pem(der.view_of())
+}
+
+priv fn sa_server(ca: u8, tag: u8) -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let key = tls.p256_pkcs8_pem(sa_key(tag))?
+    let identity = tls.ServerIdentity.from_pem(sa_leaf(ca, tag, "example.test", 0, 3_000)?.view_of(), key.view_of(), ["example.test"])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+}
+
+/// A browser that trusts one root only, on the far end of a scripted pipe.
+priv fn sa_dial(ca: u8) -> Caller needs { Pipes } fails { tls.CertWriteError, tls.CertRejected } {
+    let raw = Pipes.dial()
+    let roots = tls.TrustStore.new()
+    roots.insert_der(sa_root(ca)?.view_of())?
+    let config = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1"] }
+    let hs = tls.io.Handshake.client_manual(config, std.os.from_raw(raw), [raw.to_u8(); 32],
+        std.time.Timestamp { ns: 2_000 * 86_400_000_000_000 })
+    Caller { raw, line: Dialed.Shaking(move hs), unsent: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new() }
+}
+
+priv fn sa_hang_up(move c: Caller) needs { std.sys.Net } {
+    let Caller { line, .. } = move c
+    drop_line(move line)
+}
+
+/// The server's number for the next waiting client, or None when refused.
+priv fn sa_accept() -> Option<i32> needs { std.sys.Net } {
+    let listener = std.os.from_raw(WT_LISTENER)
+    let got = try std.sys.Net.accept_nonblocking(listener)
+    let _ = std.os.into_raw(move listener)
+    match move got {
+        .Ok(fd) => .Some(std.os.into_raw(move fd)),
+        .Err(_) => .None,
+    }
+}
+
+/// An empty answer is the end, None nothing yet or a failure.
+priv fn sa_read(raw: i32) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let into = std.bytes.Bytes.new()
+    let got = try std.sys.Net.recv_upto(fd, mut into, 1_000)
+    let _ = std.os.into_raw(move fd)
+    if got.is_err() { return .None }
+    .Some(into.view_of().to_vec())
+}
+
+priv fn sa_ended(got: Option<Vec<u8>>) -> bool {
+    match got { .Some(bytes) => bytes.is_empty(), .None => false }
+}
+
+priv fn sa_send(raw: i32, text: str) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let got = try std.sys.Net.send_from(fd, bytes, 0)
+    let _ = std.os.into_raw(move fd)
+    got.is_ok()
+}
+
+/// One message each way, handshake included.
+priv fn sa_talks(mut c: Caller, server: i32) -> bool needs { std.sys.Net } {
+    c.unsent.push_str("ping")
+    c.heard.clear()
+    let asked = false
+    for _ in 0..12 {
+        pump_caller(mut c)
+        if sa_read(server) is .Some(got) && got == std.bytes.of_str("ping").view_of().to_vec() {
+            asked = sa_send(server, "pong")
+        }
+    }
+    asked && c.heard.view_of().to_vec() == std.bytes.of_str("pong").view_of().to_vec()
+}
+
+test "secure admission: refused clients get no handshake, and room returns when one leaves" {
+    provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
+        let table = secure_table_with(SecureLimits { total: 4, per_address: 2, shaking: 2, burst: 4, refill_ms: 1_000 })
+        defer close_secure(move table)
+        provide { ScriptedCloser } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            SecureSockets.mount(WT_LISTENER, sa_server(1, 11)?, 500)
+            for _ in 0..3 { let _ = Pipes.dial() }
+            let .Some(first) = sa_accept() else { assert false; return }
+            assert sa_accept() is .Some(_)
+            // The third is closed at once: no slot, and not a byte for it.
+            assert sa_accept() is .None
+            assert Pipes.closed(first + 4) && !SecureSockets.holds(first + 4)
+            assert sa_ended(Pipes.read(first + 5, 100))
+            // A client without an address is refused, and does not hold up
+            // the one behind it.
+            Origins.place(first + 6, .Gone)
+            Origins.place(first + 8, .At(2))
+            for _ in 0..2 { let _ = Pipes.dial() }
+            let .Some(other) = sa_accept() else { assert false; return }
+            assert other == first + 8 && Pipes.closed(first + 6)
+            // Leaving makes room, until the budget for new ones is spent.
+            for n in 0..3 {
+                let leaving = if n == 0 { first } else { first + 8 + 2 * n.to_i32() }
+                assert SecureSockets.close(leaving)
+                let _ = Pipes.dial()
+                let came = sa_accept()
+                assert came.is_some() == (n < 2)
+            }
+            std.sys.Clock.sleep(std.time.millis(1_000))
+            let _ = Pipes.dial()
+            assert sa_accept() is .Some(_)
+            // Without an identity nobody is let in.
+            SecureSockets.unmount()
+            assert !SecureSockets.admit(first + 4)
+        } } } }
+    } }
+}
+
+test "secure admission: rotation serves the new identity and keeps sessions and handshakes under way" {
+    provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
+        let table = secure_table()
+        defer close_secure(move table)
+        provide { ScriptedCloser } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            // Nothing is mounted yet, so nothing can be replaced.
+            assert !SecureSockets.rotate(sa_server(1, 11)?, .None)
+            assert !SecureSockets.guards(WT_LISTENER)
+            SecureSockets.mount(WT_LISTENER, sa_server(1, 11)?, 500)
+            let live = sa_dial(1)?
+            defer sa_hang_up(move live)
+            let .Some(session) = sa_accept() else { assert false; return }
+            assert sa_talks(mut live, session)
+            // Accepted, but it has not said hello.
+            let slow = sa_dial(1)?
+            defer sa_hang_up(move slow)
+            let .Some(shaking) = sa_accept() else { assert false; return }
+            assert SecureSockets.rotate(sa_server(2, 12)?, .None)
+            assert SecureSockets.guards(WT_LISTENER)
+            assert sa_talks(mut live, session) && sa_talks(mut slow, shaking)
+            // From now on only the new root's clients succeed.
+            let stale = sa_dial(1)?
+            defer sa_hang_up(move stale)
+            let .Some(old) = sa_accept() else { assert false; return }
+            assert !sa_talks(mut stale, old)
+            let fresh = sa_dial(2)?
+            defer sa_hang_up(move fresh)
+            let .Some(served) = sa_accept() else { assert false; return }
+            assert sa_talks(mut fresh, served) && sa_talks(mut live, session)
+            SecureSockets.unmount()
+            assert !SecureSockets.rotate(sa_server(1, 11)?, .None)
+            assert sa_talks(mut live, session)
+        } } } }
+    } }
+}
+
+test "secure admission: an old connection ends cleanly in a pause and a silent session is dropped" {
+    provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
+        let table = secure_table_with(SecureLimits { lifetime_ms: 1_000, quiet_ms: 100, idle_ms: 5_000 })
+        defer close_secure(move table)
+        provide { ScriptedCloser } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            SecureSockets.mount(WT_LISTENER, sa_server(1, 11)?, 500)
+            let page = sa_dial(1)?
+            defer sa_hang_up(move page)
+            let .Some(web) = sa_accept() else { assert false; return }
+            SecureSockets.watch(web, .Some(std.sys.Token { raw: 7 }), std.sys.Interest.of(.Readable))
+            let live = sa_dial(1)?
+            defer sa_hang_up(move live)
+            let .Some(session) = sa_accept() else { assert false; return }
+            // A wait without a token is how a socket shows it went to a session.
+            assert SecureSockets.plan().ready.is_empty()
+            assert sa_talks(mut page, web) && sa_talks(mut live, session)
+            std.sys.Clock.sleep(std.time.millis(950))
+            assert sa_talks(mut page, web)
+            // Past its age, but just used.
+            std.sys.Clock.sleep(std.time.millis(60))
+            assert SecureSockets.plan().ready.is_empty() && sa_read(web) is .None && !page.ended
+            std.sys.Clock.sleep(std.time.millis(60))
+            assert SecureSockets.plan().ready.len() == 1
+            assert sa_ended(sa_read(web))
+            pump_caller(mut page)
+            assert page.ended
+            // Age alone never ends a session, only silence.
+            std.sys.Clock.sleep(std.time.millis(3_800))
+            assert sa_talks(mut live, session)
+            std.sys.Clock.sleep(std.time.millis(4_999))
+            assert SecureSockets.read(session, 100) is .Blocked
+            std.sys.Clock.sleep(std.time.millis(1))
+            assert SecureSockets.read(session, 100) is .Failed
+            assert SecureSockets.close(session) && Pipes.closed(session)
+            pump_caller(mut live)
+            assert live.ended
+        } } } }
+    } }
+}
+
+priv fn sa_refusal(pem: Vec<u8>, hosts: Vec<str>, ca: Vec<u8>) -> str {
+    let now = std.time.Timestamp { ns: 2_000 * 86_400_000_000_000 }
+    try {
+        let _ = check_replacement(pem.view_of(), hosts, ca, now)?
+        ""
+    } catch { WebError { message } => message }
+}
+
+test "secure admission: a replacement must be current, keep every name and come from the same root" {
+    let hosts = ["example.test"].to_vec()
+    let good = sa_leaf(1, 11, "example.test", 0, 3_000)?
+    let root = sa_root(1)?
+    let now = std.time.Timestamp { ns: 2_000 * 86_400_000_000_000 }
+    let facts = check_replacement(good.view_of(), hosts, root, now)?
+    assert facts.not_after_ms == 259_200_000_000 && facts.until_ms == facts.not_after_ms && facts.from_ms == 0
+    assert check_replacement(good.view_of(), hosts, [], now)? == facts
+    // The chain ends with the first of its certificates.
+    let both = sa_leaf(1, 11, "example.test", 10, 3_000)?
+    for b in sa_leaf(1, 12, "example.test", 20, 2_500)? { both.push(b) }
+    let bounds = check_replacement(both.view_of(), hosts, [], now)?
+    assert bounds.from_ms == 1_728_000_000 && bounds.until_ms == 216_000_000_000 && bounds.not_after_ms == 259_200_000_000
+    let late = "the new TLS certificate is outside its validity period"
+    assert sa_refusal(sa_leaf(1, 11, "example.test", 0, 2_000)?, hosts, root) == late
+    assert sa_refusal(sa_leaf(1, 11, "example.test", 2_001, 3_000)?, hosts, root) == late
+    let names = "the new TLS certificate does not cover every current host name"
+    assert sa_refusal(sa_leaf(1, 11, "other.test", 0, 3_000)?, hosts, root) == names
+    assert sa_refusal(good, ["example.test", "booth.test"].to_vec(), root) == names
+    assert sa_refusal(sa_leaf(2, 11, "example.test", 0, 3_000)?, hosts, root) == "the new TLS certificate is not from the installed root"
+    for broken in ["", "not a certificate"] {
+        assert sa_refusal(std.bytes.of_str(broken).view_of().to_vec(), hosts, root) == "the new TLS certificate chain is invalid"
+    }
+}

@@ -18,6 +18,15 @@ priv struct ListReader {
     played: u64 = 0
     generation: u64 = 1
     retry_frame: u64 = 0
+    /// Items whose clip the input worker has not answered for yet.
+    waiting: Vec<u32> = []
+}
+
+/// The list goes on with an item that is still being inspected. Until its
+/// clip is here, reaching the end of the active one is not the list's end.
+priv fn list_awaits(reader: ListReader, list: freemix.model.MediaList) -> bool {
+    if reader.next.is_some() || reader.waiting.is_empty() { return false }
+    if list.forward(true) is .Some(step) { reader.waiting.contains(step.item) } else { false }
 }
 
 /// Paths have already passed the bundle boundary. A change of shuffle
@@ -92,7 +101,8 @@ priv fn cue_list(
     reader.active = list.active
     reader.cycle = list.cycle
     reader.position = position
-    reader.next = list.forward(true)
+    // An item without a clip is not planned; priming it would fail the feed.
+    reader.next = list_edit_next(reader.clips, list)
     reader.played = 0
     reader.retry_frame = 0
     reader.generation = reader.generation.wrapping_add(1)
@@ -198,7 +208,7 @@ priv fn list_block(
             // A failed append leaves the current item active. Avoid retrying
             // every frame when the journal is unavailable.
             reader.retry_frame = show.current_frame.saturating_add(reader.canvas.rate.fps_nominal())
-        } else if status.state == .Ended {
+        } else if status.state == .Ended && !list_awaits(reader, slot.list) {
             feedback.push(.ListEnded(feed.id))
         }
     }

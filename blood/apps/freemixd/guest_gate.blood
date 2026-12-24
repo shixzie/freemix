@@ -1,0 +1,53 @@
+namespace freemixd_main
+
+// Guest requests are judged by their headers before any of the body is kept.
+// The routes check the same again once the body is there, since a permission
+// may end meanwhile. So this only decides how much a stranger can make the
+// daemon hold: nothing.
+
+/// Which secret a path takes in its headers. A claim has none: its invitation
+/// is in the body. Closing always answers "Done", whatever the key.
+priv enum GuestGateKey { Open, Seat, Media }
+
+/// None for a path that is not a guest's request.
+priv fn guest_gate_key(path: str) -> Option<GuestGateKey> {
+    match path {
+        "/v1/guest/claim" | "/v1/guest/media/close" => .Some(.Open),
+        "/v1/guest/link" | "/v1/guest/poll" | "/v1/guest/act" | "/v1/guest/media" | "/v1/guest/media/open" => .Some(.Seat),
+        "/v1/guest/media/sound" | "/v1/guest/media/picture" => .Some(.Media),
+        _ => .None,
+    }
+}
+
+/// The refusal, or None to read the body. Same answers as the routes give, and
+/// none says which secret was wrong or repeats it. `req` has no body yet.
+priv fn guest_gate(req: http.Request, tls: bool, hosts: Vec<str>, port: u16) -> Option<http.Response>
+    needs { freemix.guest.MediaLinks } {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let .Some(key) = guest_gate_key(path) else { return .None }
+    if !allowed_authority(req.header("Host") ?? "", hosts, port) { return .Some(http.Response.status(421)) }
+    if !tls { return .Some(guest_refusal(.Unavailable)) }
+    let blocked = if key is .Media { guest_media_blocked(req, guest_media_most(path)) } else { guest_blocked(req) }
+    if blocked is .Some(_) { return blocked }
+    match key {
+        .Open => .None,
+        .Seat => if (try guest_token(req)).is_err() { .Some(guest_refusal(.BadSeat)) } else { .None },
+        .Media => {
+            let known = match (try guest_media_token(req)) {
+                .Ok(token) => freemix.guest.MediaLinks.known(token),
+                .Err(_) => false,
+            }
+            if known { .None } else { .Some(guest_refusal(.StaleMedia)) }
+        }
+    }
+}
+
+/// Mount it around the exchange that has the guest routes. `hosts` and `port`
+/// are those of `WebBoundary`, and `tls` is what the guest routes got.
+priv layer GuestGate(tls: bool, hosts: Vec<str>, port: u16): http.Exchange needs { http.Exchange, freemix.guest.MediaLinks } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if guest_gate(req, tls, hosts, port) is .Some(answer) { return .Reply(answer.clone()) }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}

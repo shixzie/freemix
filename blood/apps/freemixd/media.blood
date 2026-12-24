@@ -56,6 +56,7 @@ pub struct MediaState {
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []
+    list_clips: Vec<ListClipSet> = []
     inactive_inputs: Vec<FeedStatus> = []
     roster: InputRoster = InputRoster {}
     images: TimedImages = TimedImages {}

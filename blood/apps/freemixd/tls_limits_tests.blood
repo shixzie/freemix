@@ -1,0 +1,46 @@
+namespace freemixd_main
+
+test "secure admission: an address spends its budget, earns it back and is forgotten last" {
+    let limits = SecureLimits { burst: 3, refill_ms: 100, tracked: 2 }
+    let book: Vec<AddressBudget> = []
+    for _ in 0..3 { assert spend_budget(mut book, limits, 1, 1_000) }
+    assert !spend_budget(mut book, limits, 1, 1_099)
+    assert spend_budget(mut book, limits, 1, 1_100)
+    assert !spend_budget(mut book, limits, 1, 1_150)
+    // The half step already waited is not lost.
+    assert spend_budget(mut book, limits, 1, 1_200)
+    // Another address has its own, and a third displaces the longest unseen.
+    assert spend_budget(mut book, limits, 2, 1_210)
+    assert !spend_budget(mut book, limits, 1, 1_220)
+    assert spend_budget(mut book, limits, 3, 1_230)
+    assert book.len() == 2 && !spend_budget(mut book, limits, 1, 1_240)
+    // Never more than the burst, however long it was away.
+    for _ in 0..3 { assert spend_budget(mut book, limits, 1, 900_000) }
+    assert !spend_budget(mut book, limits, 1, 900_000)
+}
+
+test "secure admission: room is shared, bounded per address and refused without a known peer" {
+    let limits = SecureLimits { total: 6, per_address: 4, shaking: 2, burst: 9 }
+    let book: Vec<AddressBudget> = []
+    assert admits_peer(mut book, limits, .At(1), 3, 3, 1, 0)
+    assert !admits_peer(mut book, limits, .At(1), 4, 4, 0, 0)
+    assert !admits_peer(mut book, limits, .At(1), 2, 2, 2, 0)
+    assert admits_peer(mut book, limits, .At(2), 5, 1, 1, 0)
+    assert !admits_peer(mut book, limits, .At(2), 6, 1, 0, 0)
+    assert !admits_peer(mut book, limits, .Gone, 0, 0, 0, 0)
+    assert admits_peer(mut book, limits, .Unknown, 5, 5, 5, 0)
+    assert !admits_peer(mut book, limits, .Unknown, 6, 0, 0, 0)
+    // Refusals for lack of room cost no budget and leave no trace.
+    assert book.len() == 2 && book[0].left == 8 && book[1].left == 8
+}
+
+test "secure admission: old connections end only in a pause, silent sessions after a while" {
+    let limits = SecureLimits { lifetime_ms: 1_000, quiet_ms: 50, idle_ms: 300 }
+    assert !outlived(limits, false, 0, 0, false, 999)
+    assert outlived(limits, false, 0, 950, false, 1_000)
+    assert !outlived(limits, false, 0, 951, false, 1_000)
+    assert !outlived(limits, false, 0, 0, true, 90_000)
+    // A session may be any age while something moves.
+    assert !outlived(limits, true, 0, 89_701, false, 90_000)
+    assert outlived(limits, true, 0, 89_700, true, 90_000)
+}

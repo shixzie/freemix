@@ -50,9 +50,9 @@ pub service DaemonMaintenance {
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
-    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow
+    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.GradePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips } {
+        TitlePreviewQueue, GradePreviewQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let delay_answers: std.sync.Mutex<freemix.control.LiveDelayReceipts> = delay_receipts(initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
@@ -72,6 +72,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             if reply.initial is .Some(.SnapshotData(data)) {
                 let snapshot = data.clone()
                 apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+                snapshot.set_freezes(read_freezes(core, media))
                 reply.initial = .Some(.SnapshotData(move snapshot))
             }
             move reply
@@ -89,6 +90,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core =>
             let snapshot = core.snapshot()
             apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+            snapshot.set_freezes(read_freezes(core, media))
             move snapshot
         }
     }
@@ -175,6 +177,88 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult> {
         state.with { core => .Some(restart_processor_show(media, core, caller, request)) }
+    }
+
+    fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+        -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            match freemix.control.editor_grade_desk(core, caller, request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
+    }
+
+    fn dsp_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
+        -> Option<Result<freemix.protocol.DspDeskMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            match freemix.control.editor_dsp(core, caller, request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
+    }
+
+    fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest)
+        -> Option<freemix.protocol.TriggerEditMessage> {
+        state.with { mut core => freemix.control.editor_trigger(mut core, caller, request) }
+    }
+
+    fn cue_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueEditRequest)
+        -> Option<freemix.protocol.CueEditMessage> {
+        state.with { core => freemix.control.editor_cue_definition(core, caller, request) }
+    }
+
+    fn list_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
+        -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            // Copy lengths for just this reader generation. A replacement
+            // may reuse both its input number and its asset URI.
+            let lengths: Vec<freemix.control.ListEditLength> = []
+            let target = match request.part {
+                .Items { input, .. } => input,
+                .M3u { input } => input,
+                _ => 0u64,
+            }
+            if target != 0 && request.part.allowed(caller.role, caller.web) {
+                let show = freemix.engine.authority_show_view(core.engine)
+                lengths = media.with { live =>
+                    let rows: Vec<freemix.control.ListEditLength> = []
+                    for i in 0..live.list_clips.len() {
+                        let ticket = live.list_clips[i].ticket
+                        if ticket.input.value == target && owns_input(show, ticket) {
+                            rows = list_edit_lengths(live.list_clips[i..i + 1])
+                            break
+                        }
+                    }
+                    move rows
+                }
+            }
+            match freemix.control.editor_media_list(core, lengths.view_of(), caller, request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
+    }
+
+    fn title_design(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
+        -> Option<Result<freemix.protocol.TitleDesignMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            match freemix.control.editor_design(core, caller, request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
+    }
+
+    fn overlay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.OverlayDeskRequest)
+        -> Option<Result<freemix.protocol.OverlayDeskMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            match freemix.control.editor_overlay_desk(core, caller, request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
     }
 
     fn diagnostics(caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
@@ -264,6 +348,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn finished_previews() -> Vec<freemix.server.TitlePreviewAnswer> { finish_title_previews(state) }
+
+    fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
+        -> Option<freemix.protocol.GradePreviewFault> {
+        queue_grade_preview(state, media, caller, request, now_ms)
+    }
+
+    fn finished_grade_previews() -> Vec<freemix.server.GradePreviewAnswer> { finish_grade_previews(state, media) }
 
     fn revision() -> u64 {
         state.with { core => freemix.control.ControlCore.revision(core) }
@@ -516,7 +607,7 @@ priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker n
             if due {
                 let media = DaemonMaintenance.media_status()
                 publish_outputs(server, media, now_ms)
-                if media.native && DaemonMaintenance.availability_sample() is .Some(sample) {
+                if DaemonMaintenance.availability_sample() is .Some(sample) {
                     freemix.session_io.SessionIo.publish_status(sample, now_ms)
                 }
                 if media.replay.is_some() {

@@ -26,7 +26,7 @@ test "production routing: launch grants cannot claim the same picture or share p
 }
 
 test "production routing: a disc, deck and edit cannot execute under one principal's key" {
-    provide { std.sys.MemFs, TimedImageQueue.Live, WireDiscs, GuestStudio.Off, TitlePreviewQueue.Off, DataFeeds.Off, SocialDesk.Off,
+    provide { std.sys.MemFs, TimedImageQueue.Live, WireDiscs, GuestStudio.Off, TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, SocialDesk.Off,
         freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off, freemix.live_replay.ReplayDesk.Off,
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, MediaDriver.Generated } {
         let p = timed_project([.Slideshow { config: deck_settings(["asset://a.png", "asset://b.png"]) }, .Color])?

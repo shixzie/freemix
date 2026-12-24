@@ -1,0 +1,281 @@
+namespace freemixd_main
+
+// In memory only: synthetic designs and one-pixel pictures. No template file.
+
+priv const DTL_COLOR: freemix.titles.Color = freemix.titles.Color { r: 16, g: 32, b: 48, a: 255 }
+
+/// A picture over the whole canvas, held by field 1. Empty without a picture.
+priv fn dtl_design(id: u64, uri: str) -> freemix.titles.TitleDesign {
+    let key = freemix.titles.FieldId.new(1)
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(id), "Logo", 64u32, 32u32, freemix.titles.COLOR_TRANSPARENT)
+    if uri.is_empty() { return freemix.titles.TitleDesign.new(template) }
+    template.fields = [freemix.titles.FieldDefinition.new(key, "Logo", .Image(uri.clone()))]
+    template.elements = [freemix.titles.Element.new_image(freemix.titles.ElementId.new(1), "Logo",
+        freemix.titles.Bounds.new(0, 0, 64, 32), key, freemix.titles.COLOR_GREEN)]
+    freemix.titles.TitleDesign.new(template)
+}
+
+priv fn dtl_spec(design: freemix.titles.TitleDesign) -> freemix.model.TitleInput fails { freemix.model.ModelError } {
+    freemix.model.TitleInput { design: .Some(freemix.engine.save_title_design(design)?) }
+}
+
+/// A one-pixel picture that is told apart by its red channel.
+priv fn dtl_store(name: str, red: u8) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let .Ok(png) = (try image.png_encode(image.Image { w: 1, h: 1, pixels: [red, 1, 1, 255] })) else { assert false; return }
+    std.sys.Fs.make_dir_all("show/assets")?
+    std.sys.Fs.write_atomic("show/assets/${name}", png.view_of())?
+}
+
+priv fn dtl_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    move p
+}
+
+priv fn dtl_input() -> freemix.types.InputId { freemix.types.InputId { value: 77 } }
+
+/// One turn of the worker for a title that is open.
+priv fn dtl_turn(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project)
+    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, std.test.Asserts } fails { MediaError } {
+    dispatch_title_assets(mut live, show, freemix.control.project_from_show(p, show), native_canvas(p)?)
+    assert InputQueue.finish(complete_preparation(pending_request()?))
+    let .Some(answer) = InputQueue.take(false) else { assert false; return }
+    finish_title_assets(mut live, show, move answer)
+}
+
+priv fn dtl_put(design: freemix.titles.TitleDesign) -> freemix.engine.EngineCommand {
+    .PutTitleDesign { input: dtl_input(), put: freemix.engine.TitleDesignPut { design: design.clone() } }
+}
+
+test "designed title mount: a stored template's hex colours and plain IDs open like the typed form" {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(7), "Lower", 64u32, 32u32, DTL_COLOR)
+    template.fields = [freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(7), "Ink", .Color(DTL_COLOR)),
+        freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(8), "Text", .Text("#102030ff"))]
+    let bar = freemix.titles.Element.new_shape(freemix.titles.ElementId.new(7), "#102030ff",
+        freemix.titles.Bounds.new(0, 0, 32u32, 8u32), freemix.titles.ShapeStyle.rect(DTL_COLOR))
+    bar.color_field = .Some(freemix.titles.FieldId.new(7))
+    template.elements = [bar]
+    template.animation = freemix.titles.TitleAnimation { in_duration_ms: 100, out_duration_ms: 0, stagger_ms: 0,
+        tracks: [freemix.titles.AnimationTrack.fade(freemix.titles.ElementId.new(7), 0, 255, 100, .Linear)] }
+    let typed = std.json.encode(template)
+    let hex = typed.replace(std.json.encode(DTL_COLOR), "\"#102030fF\"").replace(std.json.encode(freemix.titles.FieldId.new(7)), "7")
+    assert hex != typed && hex.contains("\"background\":\"#102030fF\"")
+    let stored = "{\"schema_version\":${freemix.persistence.PROJECT_SCHEMA_VERSION},\"template\":${hex},\"fonts\":[],\"clocks\":[]}"
+    // One text now passes the store's check and the loader.
+    assert freemix.persistence.validate_title_template_text(stored)?.name == "Lower"
+    for text in [typed.clone(), hex.clone(), stored.clone()] {
+        let .Some(document) = decode_title_document(text) else { assert false; return }
+        assert document.template == template && document.fonts.is_empty()
+    }
+    for bad in ["#102030", "#102030fg", "102030ff0", "#102030ff0", "red", ""] {
+        assert hex_channels(bad).is_none()
+        assert decode_title_document(stored.replace("#102030fF", bad)).is_none()
+    }
+}
+
+test "designed title mount: a design in the project opens with its picture and without a template file" {
+    provide { std.sys.MemFs } {
+        dtl_store("home.png", 203)?
+        dtl_store("away.png", 37)?
+        let id = dtl_input()
+        let spec = dtl_spec(dtl_design(5, "asset://home.png"))?
+        let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        let title = load_title(mut assets, "show", id, spec, 9)?
+        assert title.input == id && title.template_id == 5 && title.runtime.scene.id.value == 9
+        assert assets.pictures == ["asset://home.png"].to_vec() && assets.stamps.len() == 1 && title_set_current(assets, spec)
+        // An edited field decides which picture is needed.
+        let edited = spec.clone()
+        edited.field_revision = 2
+        edited.fields = [freemix.model.TitleFieldEntry { value: .Image { asset_uri: "asset://away.png" }, revision: 2 }]
+        let other = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        assert load_title(mut other, "show", id, edited, 9)?.runtime.scene.fields.revision == 2
+        assert other.pictures == ["asset://away.png"].to_vec()
+        // A design without files needs no stamp; a set for another design is stale.
+        let blank = dtl_spec(dtl_design(5, ""))?
+        let none = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        let _ = load_title(mut none, "show", id, blank, 9)?
+        assert none.stamps.is_empty() && title_set_current(none, blank) && !title_set_current(none, spec)
+        assert !title_set_current(none, freemix.model.TitleInput { template_uri: "asset://lower.json" })
+    }
+}
+
+test "designed title mount: missing files, bad typefaces and unfit fields keep a design closed" {
+    provide { std.sys.MemFs } {
+        dtl_store("home.png", 203)?
+        let id = dtl_input()
+        let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        match (try load_title(mut set, "show", id, dtl_spec(dtl_design(5, "asset://gone.png"))?, 9)) {
+            .Ok(_) => assert false
+            .Err(error) => assert preparation_reason(error) == .SourceMissing
+        }
+        let lettered = dtl_design(5, "asset://home.png")
+        lettered.fonts = [freemix.titles.DesignFont { family: "House", weight: .Bold, asset_uri: "asset://home.png" }]
+        let two = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        match (try load_title(mut two, "show", id, dtl_spec(lettered)?, 9)) {
+            .Ok(_) => assert false
+            .Err(error) => assert error.message == "input 77: unsupported title typeface"
+        }
+        let unfit = dtl_spec(dtl_design(5, "asset://home.png"))?
+        unfit.field_revision = 1
+        unfit.fields = [freemix.model.TitleFieldEntry { value: .Number { value: 1 }, revision: 1 }]
+        let three = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        assert (try load_title(mut three, "show", id, unfit, 9)).is_err() && three.stamps.is_empty()
+    }
+}
+
+test "designed title mount: key and fill follow one design through its edits" {
+    let one: freemix.model.InputKind = .Title { title: dtl_spec(dtl_design(5, "asset://home.png"))? }
+    let edited: freemix.model.InputKind = .Title { title: dtl_spec(dtl_design(5, ""))? }
+    let two: freemix.model.InputKind = .Title { title: dtl_spec(dtl_design(6, "asset://home.png"))? }
+    let file: freemix.model.InputKind = .Title { title: freemix.model.TitleInput {} }
+    assert one != edited && kf_same_source(one, edited) && !kf_same_source(one, two)
+    assert !kf_same_source(one, file) && !kf_same_source(file, one)
+}
+
+test "designed title mount: a title created and edited on the air gets its pictures and gives them back" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        dtl_store("home.png", 203)?
+        dtl_store("away.png", 37)?
+        let p = dtl_project()?
+        let live = test_roster(p)?
+        let show = freemix.engine.from_project(p)?
+        let design = dtl_design(77, "asset://home.png")
+        show = with_input(show, .CreateDesignedTitle { input: dtl_input(), name: "Logo", design: design.clone() })
+        dtl_turn(mut live, show, p)?
+        assert logo_picture(mut live, show, p, dtl_input())? == 203 && title_assets_due(mut live, show).is_none()
+        let next = design.edited([.PutField { field: freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Logo",
+            .Image("asset://away.png")) }])?
+        show = with_input(show, dtl_put(next))
+        dtl_turn(mut live, show, p)?
+        assert logo_picture(mut live, show, p, dtl_input())? == 37
+        assert live.roster.titles.len() == 1 && live.roster.titles[0].pictures == ["asset://away.png"].to_vec()
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: dtl_input(), closed: true } })
+        admit_edits(mut live, mut show, p)
+        assert live.roster.titles.is_empty() && show.title_index(dtl_input()).is_none()
+    }
+}
+
+test "designed title mount: a late or failed load leaves the open title alone and is not repeated" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        dtl_store("home.png", 203)?
+        let p = dtl_project()?
+        let live = test_roster(p)?
+        let show = freemix.engine.from_project(p)?
+        let design = dtl_design(77, "asset://home.png")
+        show = with_input(show, .CreateDesignedTitle { input: dtl_input(), name: "Logo", design: design.clone() })
+        dtl_turn(mut live, show, p)?
+        // The new picture does not exist: the old one stays loaded.
+        let gone = design.edited([.PutField { field: freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Logo",
+            .Image("asset://gone.png")) }])?
+        show = with_input(show, dtl_put(gone))
+        dtl_turn(mut live, show, p)?
+        assert title_assets_due(mut live, show).is_none()
+        assert live.roster.titles[0].pictures == ["asset://home.png"].to_vec()
+        // Reported by a fixed token, but the input does not count as offline.
+        assert live.inactive_inputs.len() == 1 && live.inactive_inputs[0].state == "degraded"
+        assert live.inactive_inputs[0].fault == .Some("source_missing") && input_issue(live.inactive_inputs, 77).is_none()
+        // Another edit asks again. One more, made before the answer, makes it stale.
+        dtl_store("gone.png", 90)?
+        show = with_input(show, dtl_put(gone.edited([.Rename { name: "Two" }])?))
+        dispatch_title_assets(mut live, show, freemix.control.project_from_show(p, show), native_canvas(p)?)
+        let answer = complete_preparation(pending_request()?)
+        show = with_input(show, dtl_put(gone.edited([.Rename { name: "Three" }])?))
+        assert InputQueue.finish(move answer)
+        let .Some(late) = InputQueue.take(false) else { assert false; return }
+        finish_title_assets(mut live, show, move late)
+        assert title_assets_due(mut live, show).is_some()
+        dtl_turn(mut live, show, p)?
+        assert logo_picture(mut live, show, p, dtl_input())? == 90 && live.inactive_inputs.is_empty()
+    }
+}
+
+test "designed title mount: the running input loop loads an edit's picture and asks once for a missing one" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        dtl_store("home.png", 203)?
+        let p = dtl_project()?
+        let live = test_roster(p)?
+        let show = freemix.engine.from_project(p)?
+        let design = dtl_design(77, "asset://home.png")
+        show = with_input(show, .CreateDesignedTitle { input: dtl_input(), name: "Logo", design: design.clone() })
+        admit_edits(mut live, mut show, p)
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        let playing = show.titles.len()
+        admit_edits(mut live, mut show, p)
+        // The answer brings assets, not a second title.
+        assert show.titles.len() == playing && InputQueue.idle()
+        assert logo_picture(mut live, show, p, dtl_input())? == 203
+        let gone = design.edited([.PutField { field: freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Logo",
+            .Image("asset://gone.png")) }])?
+        show = with_input(show, dtl_put(gone))
+        admit_edits(mut live, mut show, p)
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        for _ in 0..5u64 {
+            admit_edits(mut live, mut show, p)
+            assert InputQueue.idle() && live.roster.titles[0].pictures == ["asset://home.png"].to_vec()
+        }
+        // Back to the picture that is still loaded: nothing to ask for.
+        show = with_input(show, dtl_put(design))
+        admit_edits(mut live, mut show, p)
+        assert InputQueue.idle() && live.inactive_inputs.is_empty()
+        assert logo_picture(mut live, show, p, dtl_input())? == 203
+    }
+}
+
+test "designed title mount: a set over the shared limit is refused and the old picture stays" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        dtl_store("home.png", 203)?
+        dtl_store("away.png", 37)?
+        let p = dtl_project()?
+        let live = test_roster(p)?
+        let show = freemix.engine.from_project(p)?
+        let design = dtl_design(77, "asset://home.png")
+        show = with_input(show, .CreateDesignedTitle { input: dtl_input(), name: "Logo", design: design.clone() })
+        dtl_turn(mut live, show, p)?
+        // Another title that is said to use the whole budget.
+        live.roster.titles.push(TitleLease { ticket: InputTicket { input: freemix.types.InputId { value: 90 }, generation: 1 },
+            pictures: ["asset://large.png"], sizes: [freemix.titles.MAX_TITLE_IMAGE_BYTES], fonts: [], stamps: [] })
+        let next = design.edited([.PutField { field: freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Logo",
+            .Image("asset://away.png")) }])?
+        show = with_input(show, dtl_put(next))
+        dtl_turn(mut live, show, p)?
+        assert title_assets_due(mut live, show).is_none() && live.inactive_inputs[0].state == "degraded"
+        assert live.roster.titles.len() == 2 && live.roster.titles[0].pictures == ["asset://home.png"].to_vec()
+        // Going back proves that the pixels were kept too.
+        show = with_input(show, dtl_put(design))
+        assert title_assets_due(mut live, show).is_none() && logo_picture(mut live, show, p, dtl_input())? == 203
+    }
+}
+
+test "designed title mount: a key and fill grant ends with the exact title it was given for" {
+    let p = dtl_project()?
+    p.inputs[0].kind = .Title { title: dtl_spec(dtl_design(5, "asset://home.png"))? }
+    p.inputs[1].kind = .Title { title: dtl_spec(dtl_design(6, ""))? }
+    let show = freemix.engine.from_project(p)?
+    let launch = kf_files(p)
+    launch.matte = .Some(.Other { input: p.inputs[1].id.value, alpha: false })
+    let desk = kf_desk(p, launch)?
+    hold_key_fill(mut desk, show)
+    // An edit keeps the generation, and with it the grant.
+    let edited = p.clone()
+    edited.inputs[0].kind = .Title { title: dtl_spec(dtl_design(5, ""))? }
+    hold_key_fill(mut desk, show)
+    let .Some(plan) = desk.plan else { assert false; return }
+    let first = show.inputs[0].generation
+    assert plan.source_held == .Some(first) && kf_bound(show, edited, plan.source, plan.source_held) == .Some(first)
+    assert kf_bound(show, p, plan.source, .None).is_none()
+    let other = show.clone()
+    other.inputs[1].generation += 100
+    assert plan.matte is .Some(matte) && kf_bound(other, p, matte, plan.matte_held).is_none()
+    // The same number and design, but another row.
+    show.inputs[0].generation += 100
+    assert kf_bound(show, p, plan.source, plan.source_held).is_none()
+    hold_key_fill(mut desk, show)
+    let .Some(ended) = desk.plan else { assert false; return }
+    assert kf_bound(show, p, ended.source, ended.source_held).is_none()
+    assert ended.matte is .Some(matte) && kf_bound(show, p, matte, ended.matte_held).is_some()
+    // Not even the old number brings it back.
+    show.inputs[0].generation = first
+    hold_key_fill(mut desk, show)
+    let .Some(after) = desk.plan else { assert false; return }
+    assert kf_bound(show, p, after.source, after.source_held).is_none()
+}

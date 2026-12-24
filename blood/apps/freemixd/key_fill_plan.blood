@@ -11,15 +11,45 @@ priv struct KeyFillPlan {
     /// Zero for files and HLS, whose places are used up by one take.
     retries: u64
     delay_ms: u64
+    /// Of a designed source and matte: the generation they had at launch.
+    source_held: Option<u64> = .None
+    matte_held: Option<u64> = .None
 }
 
 priv fn kf_error(reason: str) -> MediaError { MediaError { message: "key/fill output: ${reason}" } }
 
 /// Everyday edits, such as title text or trim points, keep a source the same.
 priv fn kf_same_source(a: freemix.model.InputKind, b: freemix.model.InputKind) -> bool {
-    if a is .Title { title: x } && b is .Title { title: y } { return x.template_uri == y.template_uri }
+    if a is .Title { title: x } && b is .Title { title: y } {
+        // An edit keeps a design's ID, but a new title may get the same one.
+        // Whoever holds a grant must compare generations too: `hold_design`.
+        if x.design is .Some(one) && y.design is .Some(two) { return one.id == two.id }
+        return x.design.is_none() && y.design.is_none() && !x.template_uri.is_empty() && x.template_uri == y.template_uri
+    }
     if a is .Media { asset_uri: x, .. } && b is .Media { asset_uri: y, .. } { return x == y }
     a == b
+}
+
+/// Nothing outside the show tells one designed title from the next under the
+/// same input number. The grant is therefore for the row seen first, at
+/// launch. Once its generation is gone the source matches nothing, for good.
+priv fn hold_design(mut source: IsoSource, mut held: Option<u64>, show: freemix.engine.ShowState) {
+    if !(source.kind is .Title { title } && title.design.is_some()) { return }
+    let now: Option<u64> = if show.input_index(source.input) is .Some(i) { .Some(show.inputs[i].generation) } else { .None }
+    if held.is_none() && now.is_some() { held = now; return }
+    if held.is_some() && held == now { return }
+    source.kind = .Title { title: freemix.model.TitleInput {} }
+}
+
+/// Call at launch and whenever a generation changed, before the next take.
+priv fn hold_key_fill(mut desk: KeyFillDesk, show: freemix.engine.ShowState) {
+    let .Some(plan) = desk.plan.take() else { return }
+    hold_design(mut plan.source, mut plan.source_held, show)
+    if plan.matte.take() is .Some(matte) {
+        hold_design(mut matte, mut plan.matte_held, show)
+        plan.matte = .Some(move matte)
+    }
+    desk.plan = .Some(move plan)
 }
 
 /// Any input with a picture can be the graphic. A device or network one must

@@ -1,0 +1,58 @@
+namespace freemixd_main
+
+priv layer WatchPass: http.Ticker {
+    fn on_tick(now_ms: u64) -> http.TickAction { if now_ms == 9 { .Stop } else { .Continue } }
+}
+
+// The error of a listener result, or "". A unit result cannot be compared.
+priv fn watch_error(result: Result<(), str>) -> str {
+    match result { .Ok(_) => "", .Err(why) => why.clone() }
+}
+
+test "worker watch: the reactor stops before offering another tick to a missing worker" {
+    for job in DAEMON_WORKERS {
+        provide { LiveWorkerWatch, WatchPass } {
+            provide { WorkerTicker } {
+                assert http.Ticker.on_tick(3) is .Continue
+                assert http.Ticker.on_tick(9) is .Stop
+                WorkerWatch.left(job)
+                assert http.Ticker.on_tick(4) is .Stop
+                assert WorkerWatch.failed()
+                let why = "${std.text.show(job)} worker stopped unexpectedly"
+                assert WorkerWatch.problem() == why
+                WorkerWatch.left(.Camera)
+                assert watch_error(end_service(.Ok(()))) == why
+                assert watch_error(end_service(.Err("listener"))) == "listener; ${why}"
+            }
+        }
+    }
+}
+
+test "worker watch: ordered departure is quiet and keeps the listener result" {
+    provide { LiveWorkerWatch } {
+        assert end_service(.Ok(())).is_ok()
+        for job in DAEMON_WORKERS { WorkerWatch.left(job) }
+        assert WorkerWatch.problem().is_empty() && !WorkerWatch.failed()
+        assert watch_error(end_service(.Err("listener"))) == "listener"
+    }
+}
+
+priv fn watch_failed_work() needs { WorkerWatch } fails { WatchEnd } {
+    defer WorkerWatch.left(.Input)
+    fail WatchEnd.Lost
+}
+
+@derive(Copy, Eq, Show)
+priv enum WatchEnd { Lost }
+
+test "worker watch: failing a fork reports its own departure before join" {
+    provide { LiveWorkerWatch, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope {
+            let worker = fork { watch_failed_work()? }
+            std.sys.Clock.sleep(std.time.millis(5))
+            assert WorkerWatch.failed()
+            assert std.tasks.Task.join(move worker) is .Err(.Lost)
+        }
+        assert end_service(.Ok(())).is_err()
+    }
+}

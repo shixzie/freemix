@@ -7,18 +7,30 @@ priv struct TitleLease {
     pictures: Vec<str>
     fonts: Vec<FontAsset>
     stamps: Vec<AssetStamp>
+    /// Decoded bytes of each picture.
+    sizes: Vec<u64> = []
+    /// For designed titles: the field revision last sent to the worker, and
+    /// the last one whose assets are loaded or could not be.
+    asked: Option<u64> = .None
+    seen: Option<u64> = .None
 }
 
-priv fn install_title_assets(mut live: MediaState, ticket: InputTicket, spec: freemix.model.TitleInput,
-    move set: AssetSet) needs { std.sys.Fs } fails { MediaError } {
+/// Whether the worker read the design or template the input still has.
+priv fn title_set_current(set: AssetSet, spec: freemix.model.TitleInput) -> bool {
+    if set.design != spec.design { return false }
+    spec.design.is_some() || (!set.stamps.is_empty() && set.stamps[0].uri == spec.template_uri)
+}
+
+/// The files are unchanged, and no other title uses different pixels or
+/// another typeface under the same name.
+priv fn check_title_set(live: MediaState, ticket: InputTicket, set: AssetSet) needs { std.sys.Fs } fails { MediaError } {
     let id = ticket.input
-    if set.stamps.is_empty() || set.stamps[0].uri != spec.template_uri { fail input_error(id, "title changed") }
     // The worker may have finished several frames ago. Check all files
     // again before publishing any of the prepared pixels, even for a name
     // that's already cached by a different input.
     for stamp in set.stamps { check_asset(live.roster.root, stamp, id)? }
     for other in live.roster.titles {
-        if other.ticket.input == id { fail input_error(id, "title already active") }
+        if other.ticket == ticket { continue }
         for stamp in set.stamps {
             for old in other.stamps {
                 if stamp.uri == old.uri && stamp.original != old.original {
@@ -34,9 +46,19 @@ priv fn install_title_assets(mut live: MediaState, ticket: InputTicket, spec: fr
             }
         }
     }
+}
+
+priv fn install_title_assets(mut live: MediaState, ticket: InputTicket, spec: freemix.model.TitleInput,
+    move set: AssetSet) needs { std.sys.Fs } fails { MediaError } {
+    let id = ticket.input
+    if !title_set_current(set, spec) { fail input_error(id, "title changed") }
+    for other in live.roster.titles {
+        if other.ticket.input == id { fail input_error(id, "title already active") }
+    }
+    check_title_set(live, ticket, set)?
     live.video.extend_assets(move set.decoded) catch { _ => fail input_error(id, "title asset capacity") }
     live.roster.titles.push(TitleLease {
-        ticket, pictures: move set.pictures, fonts: move set.fonts, stamps: move set.stamps,
+        ticket, pictures: move set.pictures, sizes: move set.sizes, fonts: move set.fonts, stamps: move set.stamps,
     })
 }
 

@@ -41,14 +41,18 @@ priv fn load_chain(mut gateway: Gateway, cert_path: str, key_path: str, ca_path:
     let bad = WebError { message: "invalid TLS certificate or subject alternative names" }
     let pem = certificate_chain(cert_path)?
     let chain = tls.cfg_chain_pem(pem.view_of()) catch { _ => fail bad }
+    if chain.is_empty() { fail bad }
     let now = std.sys.Clock.wall()
     let seconds = now.ns / 1_000_000_000
+    let until = std.i64.MAX
     for der in chain {
         let cert = tls.Cert.parse(der.view_of()) catch { _ => fail bad }
         if seconds < cert.not_before || seconds >= cert.not_after || seconds < 0 {
             fail WebError { message: "TLS certificate is outside its validity period" }
         }
+        until = std.num.min(until, cert.not_after)
     }
+    gateway.chain_until_ms = .Some(until.to_u64().saturating_mul(1_000))
     let der = chain[0].view_of()
     let leaf = tls.Cert.parse(der) catch { _ => fail bad }
     let .Some(san) = leaf.san else { fail bad }
@@ -60,7 +64,7 @@ priv fn load_chain(mut gateway: Gateway, cert_path: str, key_path: str, ca_path:
     gateway.reach.trust = .Operator
     if !gateway.covered.contains(gateway.hosts[0]) {
         gateway.reach.cert_problem = .Some(.HostMismatch)
-    } else if (leaf.not_after - seconds).to_u64() * 1_000 <= freemix.api.CERT_EXPIRY_WARNING_MS {
+    } else if (until - seconds).to_u64().saturating_mul(1_000) <= freemix.api.CERT_EXPIRY_WARNING_MS {
         gateway.reach.cert_problem = .Some(.Expiring)
     }
     if ca_path is .Some(path) {

@@ -1,0 +1,132 @@
+namespace freemixd_main
+
+// In memory only: `preview_core` has a synthetic title with a hidden field on
+// input 2. No bundle, device, window or socket.
+
+@derive(Copy, Eq)
+priv enum GradeStageEdit { Grade, Reopen, Remove }
+
+priv service GradeStage {
+    fn begin(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64) -> Option<freemix.protocol.GradePreviewFault>
+    fn finished() -> Vec<freemix.server.GradePreviewAnswer>
+    fn change(edit: GradeStageEdit)
+}
+
+priv layer GradeStage.Rig(core: freemix.control.ControlCore, move initial: MediaState): GradeStage needs { GradePreviewQueue } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = preview_state(core)
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
+
+    fn begin(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64) -> Option<freemix.protocol.GradePreviewFault> {
+        queue_grade_preview(state, media, caller, request, now_ms)
+    }
+    fn finished() -> Vec<freemix.server.GradePreviewAnswer> { finish_grade_previews(state, media) }
+    fn change(edit: GradeStageEdit) {
+        state.with { mut core => core.engine.runtime_update { mut show =>
+            match edit {
+                .Grade => { show.grading.inputs = [freemix.model.InputGradeAssignment { input: freemix.types.InputId { value: 1 },
+                    source: .Inline { values: freemix.model.GradeValues { saturation_milli: 0 } } }] },
+                .Reopen => { show.inputs[0].generation += 1 },
+                .Remove => { show.inputs[0].lifecycle.closed = true },
+            }
+        } }
+    }
+}
+
+priv fn grade_stage_core() -> freemix.control.ControlCore fails { freemix.model.ModelError, freemix.titles.InstantiateError } {
+    let core = preview_core()?
+    core.engine.runtime_update { mut show => { show.inputs[0].source = .Color { r: 180, g: 90, b: 40, a: 255 } } }
+    core
+}
+
+priv fn grade_stage_request(target: freemix.protocol.GradeDeskTarget = .Input { input: 1 }) -> freemix.protocol.GradePreviewRequest {
+    freemix.protocol.GradePreviewRequest { request_id: "g1", target, size: freemix.protocol.GradePreviewBox { width: 64, height: 36 },
+        values: freemix.protocol.GradeDeskValues { exposure: 0, contrast: 1_000, saturation: 0, temperature: 6_500, tint: 0 } }
+}
+
+test "grade preview: a request comes back once as both pictures of the live input" {
+    provide { GradePreviewQueue.Live } {
+        let core = grade_stage_core()?
+        provide { GradeStage.Rig(core, new_media()) } {
+            let caller = preview_caller(7)
+            assert GradeStage.begin(caller, grade_stage_request(), 0) == .None && GradeStage.finished().is_empty()
+            assert grade_preview_step()
+            let answers = GradeStage.finished()
+            assert answers.len() == 1 && answers[0].caller == caller && answers[0].request_id == "g1" && GradeStage.finished().is_empty()
+            let .Ok(picture) = answers[0].result else { assert false; return }
+            let server = freemix.control.ControlConfig.demo().server
+            let join = freemix.protocol.GradePreviewAssembly.new(grade_stage_request(), server)
+            let whole: Option<freemix.protocol.GradePreviewPicture> = .None
+            for part in picture.parts(server, "g1")? { whole = join.add(part)? }
+            let .Some(got) = whole else { assert false; return }
+            let sheet = image.decode(got.png, image.Caps {})?
+            let below = got.head.width.to_u64() * got.head.height.to_u64() * 4
+            assert !got.head.graded && sheet.pixels[0] == 180 && sheet.pixels[1] == 90 && sheet.pixels[2] == 40
+            assert sheet.pixels[below] == sheet.pixels[below + 1] && sheet.pixels[below] == sheet.pixels[below + 2]
+        }
+    }
+}
+
+test "grade preview: a still is not sent once its grade or input is another" {
+    for edit in [GradeStageEdit.Grade, .Reopen, .Remove] {
+        provide { GradePreviewQueue.Live } {
+            let core = grade_stage_core()?
+            provide { GradeStage.Rig(core, new_media()) } {
+                assert GradeStage.begin(preview_caller(7), grade_stage_request(), 0) == .None
+                GradeStage.change(edit)
+                assert grade_preview_step()
+                let answers = GradeStage.finished()
+                assert answers.len() == 1 && answers[0].result is .Err(.Stale)
+            }
+        }
+    }
+}
+
+test "grade preview: rights, places and the time between stills bound the work" {
+    provide { GradePreviewQueue.Live } {
+        let core = grade_stage_core()?
+        provide { GradeStage.Rig(core, new_media()) } {
+            let web = preview_caller(1)
+            web.web = true
+            assert GradeStage.begin(web, grade_stage_request(), 0) == .Some(.Denied)
+            let operator = preview_caller(1)
+            operator.role = .Operator
+            assert GradeStage.begin(operator, grade_stage_request(.Input { input: 2 }), 0) == .Some(.Hidden)
+            // A refusal gives its place back, but not its time.
+            assert GradeStage.begin(operator, grade_stage_request(), 99) == .Some(.Busy)
+            assert GradeStage.begin(operator, grade_stage_request(), 100) == .None
+            assert GradeStage.begin(operator, grade_stage_request(), 500) == .Some(.Busy)
+            assert GradeStage.begin(preview_caller(2), grade_stage_request(), 500) == .None
+            assert GradeStage.begin(preview_caller(3), grade_stage_request(), 900) == .Some(.Busy)
+            assert grade_preview_step() && GradeStage.finished().len() == 1
+            assert GradeStage.begin(preview_caller(3), grade_stage_request(), 900) == .None
+            GradePreviewQueue.close()
+            assert !grade_preview_step() && GradeStage.begin(preview_caller(4), grade_stage_request(), 2_000) == .Some(.Unavailable)
+        }
+    }
+    provide { GradePreviewQueue.Off } {
+        let core = grade_stage_core()?
+        provide { GradeStage.Rig(core, new_media()) } {
+            assert GradeStage.begin(preview_caller(1), grade_stage_request(), 0) == .Some(.Unavailable)
+        }
+    }
+}
+
+test "grade preview: a guest's still falls with their permission, connection or place" {
+    let pictures = new_guest_pictures()
+    let frame = freemix.live_video.render(mut pictures.rasters, freemix.engine.ShowState.demo(), freemix.model.Project {}, [], .Program, 16, 16)?
+    pictures.photos.push(GuestPhoto { guest: 4, generation: 2, term: 1, at_ms: 0, frame })
+    assert guest_grade_loans(pictures).is_empty()
+    pictures.places.push(GuestPlace { guest: 4, input: 3 })
+    let taken = guest_grade_loans(pictures)
+    assert taken.len() == 1 && grade_loans_stand(taken, taken) && grade_loans_stand([], taken)
+    pictures.photos[0].term = 2
+    assert !grade_loans_stand(taken, guest_grade_loans(pictures))
+    pictures.photos[0].term = 1
+    pictures.photos[0].generation = 3
+    assert !grade_loans_stand(taken, guest_grade_loans(pictures))
+    pictures.photos[0].generation = 2
+    pictures.places[0].input = 5
+    assert !grade_loans_stand(taken, guest_grade_loans(pictures))
+    pictures.photos.clear()
+    assert !grade_loans_stand(taken, guest_grade_loans(pictures))
+}

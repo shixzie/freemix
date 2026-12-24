@@ -1,0 +1,241 @@
+namespace freemixd_main
+
+// Titles designed in the show. The project holds the design, so only its
+// pictures and fonts come from the bundle. A design can be edited while its
+// title is open; whatever the edit adds is then loaded by the input worker.
+
+priv fn design_font(font: freemix.model.SavedDesignFont) -> FontAsset {
+    FontAsset { family: font.family.clone(), asset_uri: font.asset_uri.clone(), weight: match font.weight {
+        .Light => .Light, .Regular => .Regular, .Medium => .Medium, .Bold => .Bold, .Black => .Black } }
+}
+
+priv fn open_title_design(id: freemix.types.InputId, instance: u64, design: freemix.model.SavedTitleDesign,
+    spec: freemix.model.TitleInput) -> (freemix.engine.ShowTitle, Vec<FontAsset>) fails { MediaError } {
+    let .Some(title) = freemix.engine.open_designed_title(id, instance, design, spec) else {
+        fail input_error(id, "saved title fields or animation do not match the design")
+    }
+    (move title, design.fonts.map { font => design_font(font) })
+}
+
+// --------------------------- template documents ---------------------------
+
+priv fn hex_nibble(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+/// The channels of exactly `#rrggbbaa`.
+priv fn hex_channels(text: str) -> Option<Vec<u64>> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() != 9 || bytes[0] != '#' { return .None }
+    let out: Vec<u64> = []
+    for i in 0..4u64 { out.push(hex_nibble(bytes[1 + i * 2])? * 16 + hex_nibble(bytes[2 + i * 2])?) }
+    .Some(move out)
+}
+
+/// Stored templates write a colour as `#rrggbbaa` and an ID as a plain
+/// number. The member's name decides, so text that looks like a colour stays
+/// text. Anything else is left for the decoder to accept or refuse.
+priv fn decoder_value(key: str, value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str { value: text } => {
+            let color = key == "background" || key == "color" || key == "Color" || key == "fill" || key == "stroke" ||
+                key == "placeholder_color"
+            if color && hex_channels(text) is .Some(channels) {
+                let keys: buf<str> = std.buf.new<str>()
+                let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for name in ["r", "g", "b", "a"] { keys.push(name.clone()) }
+                for channel in channels { values.push(std.json.Value.from_u64(channel)) }
+                return .Object { keys: move keys, values: move values }
+            }
+            value.clone()
+        },
+        .Number { .. } => {
+            if key != "id" && key != "field" && key != "element" && key != "color_field" { return value.clone() }
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            keys.push("value")
+            values.push(value.clone())
+            .Object { keys: move keys, values: move values }
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(decoder_value(key, items[i])) }
+            .List { items: move out }
+        },
+        .Object { keys, values } => {
+            let names: buf<str> = std.buf.new<str>()
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                names.push(keys[i].clone())
+                // An enum's one unnamed payload sits under "0": `{"Color":{"0":..}}`.
+                // The variant's name still says what it is.
+                out.push(if keys[i] == "0" { decoder_value(key, values[i]) } else { decoder_value(keys[i], values[i]) })
+            }
+            .Object { keys: move names, values: move out }
+        },
+        _ => value.clone(),
+    }
+}
+
+/// With its fonts, or as a template alone.
+priv fn decode_title_text(text: str) -> Option<AssetTemplate> {
+    if (try std.json.decode<AssetTemplate>(text)) is .Ok(document) { return .Some(move document) }
+    if (try std.json.decode<freemix.titles.TitleTemplate>(text)) is .Ok(template) {
+        return .Some(AssetTemplate { template: move template })
+    }
+    .None
+}
+
+/// A template file as `freemix.persistence` stores it, or as the typed
+/// encoder writes it.
+priv fn decode_title_document(text: str) -> Option<AssetTemplate> {
+    if decode_title_text(text) is .Some(document) { return .Some(move document) }
+    let .Ok(value) = (try std.json.Value.parse(text)) else { return .None }
+    decode_title_text(std.json.encode(decoder_value("", value)))
+}
+
+// ------------------------- assets of open titles -------------------------
+
+/// The title's lease. A title created in the show has none until it needs
+/// one. Its ticket joins the owners, so closing the title releases the lease.
+priv fn title_lease(mut live: MediaState, ticket: InputTicket) -> u64 {
+    if !live.roster.owners.contains(ticket) { live.roster.owners.push(ticket) }
+    for i in 0..live.roster.titles.len() {
+        if live.roster.titles[i].ticket == ticket { return i }
+    }
+    live.roster.titles.push(TitleLease { ticket, pictures: [], fonts: [], stamps: [] })
+    live.roster.titles.len() - 1
+}
+
+priv fn title_assets_held(lease: TitleLease, title: freemix.engine.ShowTitle, design: freemix.model.SavedTitleDesign) -> bool {
+    for value in title.runtime.scene.fields.values {
+        if value is .Image(uri) && !uri.is_empty() && !lease.pictures.contains(uri) { return false }
+    }
+    for wanted in design.fonts {
+        let font = design_font(wanted)
+        if !(lease.fonts.any { f => f.family == font.family && f.weight == font.weight && f.asset_uri == font.asset_uri }) {
+            return false
+        }
+    }
+    true
+}
+
+/// An open designed title with pictures or fonts still to load, and its field
+/// revision. Every edit of a design or field moves the revision on, so a
+/// title is looked at once per edit, and a failed load waits for the next.
+priv fn title_assets_due(mut live: MediaState, show: freemix.engine.ShowState) -> Option<(InputTicket, u64)> {
+    for title in show.titles {
+        let .Some(i) = show.input_index(title.input) else { continue }
+        if show.inputs[i].lifecycle.closed { continue }
+        let .Some(.Title { title: spec }) = show.inputs[i].saved_kind else { continue }
+        let .Some(design) = spec.design else { continue }
+        let ticket = input_ticket(show.inputs[i])
+        let revision = title.runtime.scene.fields.revision
+        let at = title_lease(mut live, ticket)
+        if live.roster.titles[at].seen == .Some(revision) { continue }
+        if !title_assets_held(live.roster.titles[at], title, design) { return .Some((ticket, revision)) }
+        live.roster.titles[at].seen = .Some(revision)
+        title_asset_status(mut live, ticket.input, .None)
+    }
+    .None
+}
+
+/// Call after `dispatch_input`: inputs that are not open yet go first.
+priv fn dispatch_title_assets(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    canvas: freemix.live_source.Canvas) needs { InputQueue } {
+    if !InputQueue.idle() { return }
+    let .Some((ticket, revision)) = title_assets_due(mut live, show) else { return }
+    let .Some(row) = project.input(ticket.input) else { return }
+    if !(row.kind is .Title { title: spec } && spec.field_revision == revision) { return }
+    let request = input_request(live.roster, show, row, ticket, canvas, project.settings.video)
+    if InputQueue.offer(move request) {
+        let at = title_lease(mut live, ticket)
+        live.roster.titles[at].asked = .Some(revision)
+    }
+}
+
+/// Shown with the media inputs while an open title lacks assets of its last
+/// edit. It is not an offline input: the title still plays, so the state and
+/// the fixed token are ones that no availability check reacts to.
+priv fn title_asset_status(mut live: MediaState, id: freemix.types.InputId, reason: Option<freemix.protocol.InputOfflineReason>) {
+    live.inactive_inputs.retain { f => f.input != id.value || f.state != "degraded" }
+    if reason is .Some(why) {
+        live.inactive_inputs.push(FeedStatus { input: id.value, kind: "title", state: "degraded", fault: .Some(why.token()) })
+    }
+}
+
+priv struct TitleAssetCount {
+    pictures: Vec<str> = []
+    fonts: Vec<freemix.titles.TitleFontKey> = []
+    bytes: u64 = 0
+}
+
+priv fn count_title_assets(mut sum: TitleAssetCount, pictures: [str], sizes: [u64], fonts: [FontAsset]) {
+    for i in 0..pictures.len() {
+        if (sum.pictures.any { name => name == pictures[i] }) { continue }
+        sum.pictures.push(pictures[i].clone())
+        if i < sizes.len() { sum.bytes = sum.bytes.saturating_add(sizes[i]) }
+    }
+    for font in fonts {
+        let key = freemix.titles.TitleFontKey { family: font.family.clone(), weight: font.weight }
+        if !sum.fonts.contains(key) { sum.fonts.push(move key) }
+    }
+}
+
+/// The renderer's own limits, for the other titles and this set together.
+priv fn title_set_fits(live: MediaState, ticket: InputTicket, set: AssetSet) -> bool {
+    let sum = TitleAssetCount {}
+    for lease in live.roster.titles {
+        if lease.ticket != ticket { count_title_assets(mut sum, lease.pictures, lease.sizes, lease.fonts) }
+    }
+    count_title_assets(mut sum, set.pictures, set.sizes, set.fonts)
+    sum.pictures.len() <= freemix.titles.MAX_TITLE_IMAGES && sum.bytes <= freemix.titles.MAX_TITLE_IMAGE_BYTES &&
+        sum.fonts.len() <= freemix.titles.MAX_TITLE_FONTS
+}
+
+/// Replaces what an open title holds. Everything that could refuse the new
+/// set is checked first, so a refusal leaves the old one loaded.
+priv fn swap_title_assets(mut live: MediaState, ticket: InputTicket, move set: AssetSet)
+    needs { std.sys.Fs } fails { MediaError } {
+    check_title_set(live, ticket, set)?
+    if !title_set_fits(live, ticket, set) { fail input_error(ticket.input, "title asset capacity") }
+    // First, so that a new file can take over a typeface name. No frame is
+    // drawn in between.
+    release_title_assets(mut live, ticket)
+    live.video.extend_assets(move set.decoded) catch { _ => fail input_error(ticket.input, "title asset capacity") }
+    live.roster.titles.push(TitleLease {
+        ticket, pictures: move set.pictures, sizes: move set.sizes, fonts: move set.fonts, stamps: move set.stamps,
+    })
+}
+
+/// The worker's answer for a title that is already open. The worker's own
+/// copy of the title is dropped: the open one keeps its values and playhead.
+priv fn finish_title_assets(mut live: MediaState, show: freemix.engine.ShowState, move answer: InputResult)
+    needs { std.sys.Fs } {
+    let ticket = answer.ticket
+    if !owns_input(show, ticket) { return }
+    let .Some(i) = show.title_index(ticket.input) else { return }
+    let revision = show.titles[i].runtime.scene.fields.revision
+    let at = title_lease(mut live, ticket)
+    let asked = live.roster.titles[at].asked
+    let fault: Option<freemix.protocol.InputOfflineReason> = .None
+    match answer.result {
+        .Ok(prepared) => match prepared {
+            .Title { title, assets } => {
+                // Edited meanwhile: the next turn asks again.
+                if title.runtime.scene.fields.revision != revision { return }
+                if (try swap_title_assets(mut live, ticket, move assets)) is .Err(error) { fault = .Some(preparation_reason(error)) }
+            },
+            _ => return,
+        },
+        .Err(reason) => { fault = .Some(reason) },
+    }
+    title_asset_status(mut live, ticket.input, fault)
+    let now = title_lease(mut live, ticket)
+    live.roster.titles[now].seen = asked
+    live.program = .None
+    live.preview = .None
+}

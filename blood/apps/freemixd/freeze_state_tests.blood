@@ -1,0 +1,57 @@
+namespace freemixd_main
+
+priv fn fsd_cmd(tag: str, input: u64, frozen: bool) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: tag.clone(), idempotency_key: tag.clone(),
+        expected_revision: .None, deadline_ms: .None,
+        payload: .Inputs { operation: .Freeze { input: freemix.protocol.WireInputId { value: input }, frozen } } }
+}
+
+test "freeze state: snapshots and samples report what the media side did, without a revision of their own" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        // One picture of this canvas is larger than all holds may be together.
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 8192, height: 8192 }
+        p.inputs[0].kind = .Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }
+        p.inputs[1].kind = .Color
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let caller = td_caller(1, .Admin)
+        let ids = core.project_template.inputs.map { row => row.id.value }
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            assert freemix.ingress.Authority.snapshot()?.freeze_states.is_empty() && DaemonMaintenance.availability_sample().is_none()
+            assert freemix.ingress.Authority.submit(caller, fsd_cmd("a", ids[0], true))? is .Accepted { .. }
+            assert freemix.ingress.Authority.submit(caller, fsd_cmd("b", ids[1], true))? is .Accepted { .. }
+            let snap = freemix.ingress.Authority.snapshot()?
+            assert snap.frozen_inputs.len() == 2
+            for i in 0..2 {
+                let want: freemix.protocol.InputFreeze = if i == 0 { .Declined(.OverBudget) } else { .Held }
+                assert freemix.protocol.input_freeze(true, snap.freeze_states, freemix.protocol.WireInputId { value: ids[i] }) == want
+            }
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.revision == snap.revision && sample.freezes == snap.freeze_states && sample.issues.is_empty()
+            for i in 0..2 { let _ = freemix.ingress.Authority.submit(caller, fsd_cmd("u${i}", ids[i], false))? }
+            assert freemix.ingress.Authority.snapshot()?.freeze_states.is_empty() && DaemonMaintenance.availability_sample().is_none()
+        }
+    }
+}
+
+test "freeze state: a guest who leaves a frozen scene is reported through the media lock" {
+    let live = new_media()
+    let show = freemix.engine.ShowState.demo()
+    let p = freemix.model.Project {}
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 8, height: 4 }
+    show.inputs[1].source = .Color { r: 9, g: 0, b: 0, a: 255 }
+    show.inputs[1].frozen = true
+    let format = freemix.sim.sim_video_format(8, 4, freemix.types.FPS_30)
+    put_picture(mut live.frames, show.inputs[1].id.value, freemix.types.RawVideo { data: Vec.filled(128, 5u8), format, pts_ns: 0, duration_ns: 1 })
+    live.video.reconcile_holds(show, p, live.frames)
+    assert live.video.freeze_states(show, live.frames)[0].refusal.is_none()
+    let guests = new_guest_pictures()
+    guests.places.push(GuestPlace { guest: 1, input: show.inputs[1].id.value })
+    // Nobody is bound any more.
+    place_guest_pictures(mut guests, [], show, mut live.frames)
+    for id in guests.revoked { live.video.revoke_holds(freemix.types.InputId { value: id }) }
+    assert live.frames.is_empty()
+    live.video.reconcile_holds(show, p, live.frames)
+    assert live.video.freeze_states(show, live.frames)[0].refusal is .Some(reason) && freeze_refusal(reason) == .Revoked
+}
