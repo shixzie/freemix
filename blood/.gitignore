@@ -4,3 +4,5 @@
 *.o
 *.wasm
 dist/
+# small reference modules compared against a fresh compile by tools/e2e/wasm_scripts.sh
+!tools/e2e/wasm/*.wasm

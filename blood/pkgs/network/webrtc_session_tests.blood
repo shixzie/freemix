@@ -70,6 +70,8 @@ test "dtls: a session answers a browser-shaped offer as the passive, lite side" 
     assert text.contains("a=fingerprint:${dtls_t_identity(7).fingerprint()?.format()}\r\n")
     assert text.contains("a=candidate:1 1 udp 2130706431 192.0.2.1 40000 typ host\r\na=candidate:2 1 udp 2130706175 2001:db8::1 40000 typ host\r\na=end-of-candidates\r\n")
     assert text.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") && text.contains("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n")
+    // Each of our sources is named, and none where we only receive.
+    assert text.split("a=ssrc:").len() == 3 && !ws_session(ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "").replace("a=sendrecv", "a=sendonly"))?.answer().contains("a=ssrc:")
     // Without the lite line it is a description this package reads back.
     assert WebrtcSdp.parse(text.replace("a=ice-lite\r\n", ""))?.media.len() == 2
 
@@ -224,4 +226,32 @@ test "ice lite: drawn session secrets are valid and differ" {
         let _ = WebrtcIceCredentials.new(a.ice.ufrag, a.ice.pwd)?
         assert a.ice.pwd.len() == 24 && a.ice.pwd != b.ice.pwd && a.first_sequence < 0x8000
     }
+}
+
+test "guest screen: camera and screen share a payload type, and each packet's MID tells them apart" {
+    let mid = "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n"
+    let two = ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "").replace("a=mid:0\r\n", "a=mid:0\r\n${mid}").replace("a=mid:1\r\n", "a=mid:1\r\n${mid}")
+    let cut = two.split("m=video")
+    let offer = "${cut[0].replace("BUNDLE 0 1", "BUNDLE 0 1 2")}m=video${cut[1]}m=video${cut[1].replace("a=mid:1", "a=mid:2").replace("a=sendrecv", "a=sendonly")}"
+    let s = ws_session(offer)?
+    assert s.answer().split("a=extmap:4 ").len() == 4 && s.answer().split("a=ssrc:").len() == 3
+    let g = dtls_t_guest(DtlsAsk {})
+    let ours = ws_connect(mut s, mut g)?
+    let seen: Vec<str> = []
+    // The screen first, then the camera; a packet without the extension follows its source.
+    for (ssrc, number, name) in [(500u32, 1u16, "2"), (600, 1, "1"), (500, 2, ""), (600, 2, "")] {
+        let packet = ws_packet(96, ssrc, number)
+        if !name.is_empty() { packet.extension = .Some(RtpExtension { profile: 0xbede, data: [0x40, name.byte(0), 0, 0] }) }
+        for e in s.receive(20, dtls_t_peer(), ours[0].protect(packet.build()?.view_of())?.view_of()).events {
+            if e is .Media { mid, .. } { seen.push(mid.clone()) }
+        }
+    }
+    assert seen == ["2", "1", "2", "1"]
+}
+
+test "turn: candidates this side cannot use are left out, and the others say where the guest may be" {
+    let more = "a=candidate:1 1 tcp 1518280447 10.0.0.9 9 typ host tcptype active generation 0\r\na=candidate:2 1 udp 2122260223 10.0.0.9 50000 typ host generation 0 network-id 1\r\na=candidate:3 1 udp 1686052607 198.51.100.4 50001 typ srflx raddr 10.0.0.9 rport 50000\r\na=candidate:4 1 udp 41885439 203.0.113.9 50002 typ relay raddr 0.0.0.0 rport 0\r\n"
+    let s = ws_session(ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", more))?
+    let at = s.offered_at()
+    assert at.len() >= 2 && (at.any { a => a.address == "198.51.100.4" && a.port == 50_001 }) && (at.any { a => a.address == "203.0.113.9" }) && !(at.any { a => a.port == 9 })
 }

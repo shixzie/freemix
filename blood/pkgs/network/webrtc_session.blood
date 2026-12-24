@@ -67,6 +67,9 @@ pub fn WebrtcSessionSecrets.draw() -> WebrtcSessionSecrets needs { std.sys.Rando
     out
 }
 
+priv const WEBRTC_MID_URI: str = "urn:ietf:params:rtp-hdrext:sdes:mid"
+priv const WEBRTC_CNAME: str = "freemix"
+
 @derive(Copy, Eq, Show)
 pub enum WebrtcEnd {
     /// ICE and DTLS did not finish in time.
@@ -206,7 +209,8 @@ pub fn WebrtcSession.accept(
         })
     }
     answer.media[0].end_of_candidates = true
-    let bundle = RtpBundle.new(.None)
+    let mid_extension = webrtc_mid_extension(usable)
+    let bundle = RtpBundle.new(mid_extension)
     let tracks: Vec<WebrtcTrack> = []
     for i in 0..answer.media.len() {
         let section = answer.media[i]
@@ -220,9 +224,17 @@ pub fn WebrtcSession.accept(
             asked: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS), remote: .None,
         })
     }
+    // RFC 8839 §5.3. The description type has no field for it, since no guest may be lite.
+    let text = answer.render().replace("a=ice-options:trickle\r\n", "a=ice-lite\r\na=ice-options:trickle\r\n")
+    for t in tracks {
+        // The guest's packets say which section they are for, once this is agreed (RFC 8843 §9.2).
+        if mid_extension is .Some(id) { text = text.replace("a=mid:${t.mid}\r\n", "a=mid:${t.mid}\r\na=extmap:${id} ${WEBRTC_MID_URI}\r\n") }
+        // RFC 5576. Two video sections share their payload types, so a browser cannot tell from those
+        // where our packets belong, and drops them all.
+        if t.sends { text = text.replace("a=mid:${t.mid}\r\n", "a=mid:${t.mid}\r\na=msid:studio ${t.mid}\r\na=ssrc:${t.ssrc} cname:${WEBRTC_CNAME}\r\n") }
+    }
     WebrtcSession {
-        // RFC 8839 §5.3. The description type has no field for it, since no guest may be lite.
-        answer: answer.render().replace("a=ice-options:trickle\r\n", "a=ice-lite\r\na=ice-options:trickle\r\n"),
+        answer: text,
         offered_at, ice: IceLiteAgent.new(secrets.ice, offered.ice().ufrag),
         dtls: DtlsServer.new(move identity, offered.fingerprint(), move entropy),
         dtls_peer: .None, contexts: [], bundle, tracks, receptions: [], unix_ms_at_zero: config.unix_ms_at_zero,
@@ -230,14 +242,46 @@ pub fn WebrtcSession.accept(
     }
 }
 
+/// The number of the MID header extension, when every section of the offer has it under the same one.
+priv fn webrtc_mid_extension(offer: str) -> Option<u8> {
+    let id: u64 = 0
+    let sections: u64 = 0
+    let named: u64 = 0
+    for raw in offer.split("\n") {
+        let line = std.text.trim(raw)
+        if line.starts_with("m=") { sections += 1 }
+        if !line.starts_with("a=extmap:") || !line.ends_with(" ${WEBRTC_MID_URI}") { continue }
+        let n = std.num.parse_u64(line[9..line.len() - WEBRTC_MID_URI.len() - 1]) catch { _ => return .None }
+        // 15 is reserved in the short form (RFC 8285 §4.2).
+        if n == 0 || n > 14 || (id != 0 && id != n) { return .None }
+        id = n
+        named += 1
+    }
+    if id == 0 || named != sections { .None } else { .Some(id.to_u8()) }
+}
+
 /// Leaves out candidates this side cannot use, as RFC 8839 §5.1 asks, instead of refusing the offer:
 /// TCP, component 2, unknown extensions, and any beyond the limit. Gives the others' addresses too.
+/// Firefox gives port 0 to sections that exist only inside the bundle (RFC 8843 §6). They are not
+/// refused ones, so they get the port that means "see the candidates".
 priv fn webrtc_usable_offer(offer: str) -> (str, Vec<WebrtcHostAddress>) {
     let out = std.bytes.Bytes.with_capacity(offer.len())
     let found: Vec<WebrtcHostAddress> = []
     let lines = offer.split("\n")
     for i in 0..lines.len() {
         let line = std.text.trim(lines[i])
+        if line.starts_with("m=") {
+            let bundled = false
+            for k in i + 1..lines.len() {
+                if lines[k].starts_with("m=") { break }
+                if std.text.trim(lines[k]) == "a=bundle-only" { bundled = true }
+            }
+            if bundled {
+                out.push_str(lines[i].replace(" 0 UDP/", " 9 UDP/"))
+                out.push_byte(10)
+                continue
+            }
+        }
         if line.starts_with("a=candidate:") {
             let read: Option<WebrtcSdpCandidate> = try { Option.Some(WebrtcSdpCandidate.parse(line[2..])?) } catch { _ => Option.None }
             let .Some(c) = read else { continue }
@@ -550,11 +594,11 @@ priv fn WebrtcSession.report(mut s: WebrtcSession, now_ms: u64) -> Vec<RtcpPacke
             packets: (t.packets & 0xffff_ffff).to_u32(), octets: (t.octets & 0xffff_ffff).to_u32(),
             reports: if packets.is_empty() { blocks.clone() } else { [] },
         })
-        names.push(RtcpSource { ssrc: t.ssrc, cname: "freemix" })
+        names.push(RtcpSource { ssrc: t.ssrc, cname: WEBRTC_CNAME })
     }
     if packets.is_empty() {
         packets.push(.ReceiverReport { ssrc: s.tracks[0].ssrc, reports: blocks })
-        names.push(RtcpSource { ssrc: s.tracks[0].ssrc, cname: "freemix" })
+        names.push(RtcpSource { ssrc: s.tracks[0].ssrc, cname: WEBRTC_CNAME })
     }
     packets.push(.SourceDescription { sources: names })
     packets
