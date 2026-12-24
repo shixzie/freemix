@@ -82,7 +82,7 @@ priv layer SimMemory: SimStage {
 }
 
 priv layer SimExits: ChildExits needs { SimStage } {
-    fn reap(pid: i32) -> bool { SimStage.see(pid) }
+    fn reap(pid: i32) -> Option<ProcExit> { if SimStage.see(pid) { .Some(.Code { code: (pid - 100).to_u8() }) } else { .None } }
     fn signal(pid: i32, sig: i32) { SimStage.hit(pid, sig) }
 }
 
@@ -104,7 +104,8 @@ priv fn sim_close(kids: Vec<SimKid>) -> Vec<i32> needs { SimStage, ChildExits, s
     SimStage.put(kids)
     let left: Vec<i32> = []
     for k in kids { left.push(k.pid) }
-    close_all(mut left)
+    let ended: Vec<(i32, ProcExit)> = []
+    close_all(mut left, mut ended)
     left
 }
 

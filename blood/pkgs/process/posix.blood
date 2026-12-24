@@ -8,7 +8,6 @@ priv const SPAWN_CLOEXEC_DEFAULT: i16 = if std.os.linux() { 0 } else { 16384 }
 /// Syscalls one read or write may make, so a fast peer cannot hold the caller forever.
 priv const MAX_ROUNDS: u64 = 1024
 priv const STDERR_ROUNDS: u64 = 32
-priv const ABORT_WAIT_NS: u64 = 2_000_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 
 priv struct Child {
@@ -32,6 +31,7 @@ priv struct Child {
 priv struct Table {
     next: u64
     children: Vec<Child>
+    ending: Ending = Ending {}
 }
 
 /// Both ends of every pipe one spawn needs, `-1` where there is none.
@@ -188,6 +188,7 @@ priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
     needs { std.os.Libc, std.sys.ProcSys } fails { ProcError } {
     if !posix() { fail ProcError.Unsupported }
     check_spec(spec)?
+    if t.ending.sealed { fail ProcError.ShuttingDown }
     if t.children.len() >= PROC_MAX_CHILDREN { fail ProcError.TooManyChildren }
     // A write to a child that has gone must answer EPIPE, not end this process.
     let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
@@ -388,7 +389,7 @@ priv fn try_reap(mut c: Child) needs { std.sys.ProcSys } {
 
 /// The two system calls of `close_all`.
 priv layer PosixExits: ChildExits needs { std.sys.ProcSys } {
-    fn reap(pid: i32) -> bool { reap_pid(pid).is_some() }
+    fn reap(pid: i32) -> Option<ProcExit> { reap_pid(pid) }
     fn signal(pid: i32, sig: i32) { signal_pid(pid, sig) }
 }
 
@@ -435,34 +436,45 @@ priv fn poll_child(mut c: Child) -> ProcStatus needs { std.os.Libc, std.sys.Proc
     }
 }
 
-/// Kills and reaps `c` within ABORT_WAIT_NS; false when the system has not ended it by then.
-priv fn end_child(mut c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+/// Kills and reaps `c`; false when the system has not ended it in the time `abort_pid` allows.
+priv fn end_child(mut c: Child, mut ending: Ending) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     close_child(mut c)
-    signal_group(c, std.sys.SIGKILL)
-    let start = std.sys.Clock.now()
-    loop {
-        try_reap(mut c)
-        if exited(c) { break true }
-        if std.sys.Clock.now() - start >= ABORT_WAIT_NS { break false }
-        std.sys.Clock.sleep(std.time.millis(1))
-        continue
-    }
+    if exited(c) { return true }
+    c.phase = .Killing
+    let got = provide { PosixExits } { abort_pid(mut ending, c.pid) }
+    let .Some(exit) = got else { return false }
+    c.phase = .Exited { exit }
+    true
 }
 
-/// Closes every pipe first, so each child sees its end of input at once, then ends all together.
+/// Closes the pipes of running children first, so each sees its end of input at once, then ends all
+/// together. Answers how many are left.
+priv fn finish_table(mut t: Table) -> u64 needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    let left: Vec<i32> = []
+    for c in mut t.children {
+        // The number of a reaped child may already belong to another process.
+        if exited(c) { continue }
+        drain_stderr(mut c)
+        close_child(mut c)
+        left.push(c.pid)
+    }
+    let ended: Vec<(i32, ProcExit)> = []
+    provide { PosixExits } { finish_all(mut t.ending, mut left, mut ended) }
+    for c in mut t.children {
+        if exited(c) { continue }
+        c.phase = .Killing
+        for e in ended { if e.0 == c.pid { c.phase = .Exited { exit: e.1 } } }
+    }
+    left.len()
+}
+
 priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     if !posix() { return }
-    let left = state.with { mut t =>
-        let pids: Vec<i32> = []
-        for c in mut t.children {
-            close_child(mut c)
-            // The number of a reaped child may already belong to another process.
-            if !exited(c) { pids.push(c.pid) }
-        }
+    state.with { mut t =>
+        let _ = finish_table(mut t)
+        for c in mut t.children { close_child(mut c) }
         t.children = []
-        pids
     }
-    provide { PosixExits } { close_all(mut left) }
 }
 
 priv fn tail_of(c: Child) -> StderrTail {
@@ -487,9 +499,27 @@ priv fn poll_set(c: Child, writes: bool) -> std.os.PollBatch {
 
 /// Children live in this layer. Leaving its scope ends and reaps whatever is still running, within
 /// CLOSE_TERM_NS + CLOSE_KILL_NS for all children together.
-pub layer Processes.Posix: Processes needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { next: 1, children: [] })
     defer end_all(state)
+
+    fn begin() { state.with { mut t => t.ending.begun = true } }
+    fn seal() { state.with { mut t => seal_ending(mut t.ending) } }
+    fn remaining() -> u64 {
+        if !posix() { return 0 }
+        state.with { mut t =>
+            let count: u64 = 0
+            for c in mut t.children {
+                try_reap(mut c)
+                if !exited(c) { count += 1 }
+            }
+            count
+        }
+    }
+    fn finish() -> u64 {
+        if !posix() { return 0 }
+        state.with { mut t => finish_table(mut t) }
+    }
 
     fn start(spec: ProcSpec) -> u64 fails { ProcError } {
         state.with_try { mut t => start_child(mut t, spec)? }
@@ -589,7 +619,7 @@ pub layer Processes.Posix: Processes needs { std.os.Libc, std.sys.ProcSys, std.s
         if !posix() { fail ProcError.Unsupported }
         state.with_try { mut t =>
             let i = index_of(t, id)?
-            if !end_child(mut t.children[i]) { fail ProcError.StillRunning { id } }
+            if !end_child(mut t.children[i], mut t.ending) { fail ProcError.StillRunning { id } }
             let _ = t.children.try_remove(i)
         }
     }

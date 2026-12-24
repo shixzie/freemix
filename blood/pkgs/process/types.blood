@@ -20,6 +20,8 @@ pub enum ProcError {
     /// The port was not requested, or it carries data the other way.
     WrongPort
     StillRunning { id: u64 }
+    /// `ProcessShutdown.seal` or `finish` was called.
+    ShuttingDown
 }
 
 /// What descriptor 3 (`pipe:3` to FFmpeg) carries: nothing, data to the child, or data from it.
@@ -132,7 +134,37 @@ pub service Processes {
     fn release(id: u64) fails { ProcError }
     /// Kills the child's process group, reaps it (waiting at most two seconds) and forgets it.
     /// Fails `StillRunning` and keeps the child if the system has not ended it by then.
+    /// After `ProcessShutdown.begin` the wait is much shorter.
     fn abort(id: u64) fails { ProcError }
+}
+
+/// The end of one `Processes` table, for its owner's last shutdown. Every step is final, and only
+/// this table is affected. Until `begin`, `Processes` behaves as always.
+///
+/// Call `begin`, stop everything in the usual order, finalize recordings, then call `finish`.
+pub service ProcessShutdown {
+    /// From now on all `Processes.abort` calls share SHUTDOWN_ABORTS_NS of waiting, and none waits
+    /// longer than SHUTDOWN_ABORT_NS. Without time left an abort still kills, but only looks once.
+    /// Its answer stays true: `Ok` means reaped, and a child it reports as `StillRunning` is kept
+    /// for `finish`. Nothing else changes, so children may still finish by themselves.
+    fn begin()
+    /// From now on `Processes.start` fails `ShuttingDown`. Includes `begin`.
+    fn seal()
+    /// Children not reaped yet, including those whose owner gave up on them. Never waits.
+    fn remaining() -> u64
+    /// Ends every child that is left within one deadline of CLOSE_TERM_NS + CLOSE_KILL_NS, and
+    /// answers how many the system still has not ended. Includes `seal`. A later call, and the
+    /// end of the layer's scope, look once more without waiting. Children can still be polled
+    /// and released.
+    fn finish() -> u64
+}
+
+/// For hosts whose children live elsewhere, and for tests.
+pub layer ProcessShutdown.Off: ProcessShutdown {
+    fn begin() {}
+    fn seal() {}
+    fn remaining() -> u64 { 0 }
+    fn finish() -> u64 { 0 }
 }
 
 /// The typed refusal for hosts with no process backend.

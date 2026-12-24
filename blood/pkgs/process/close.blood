@@ -1,20 +1,89 @@
 namespace freemix.process
 
-// Ending all children at once when their layer closes. One pass looks at every child without
-// waiting, so a child that hangs delays none of the others.
+// Ending children: one of them, or all at once at shutdown. One pass over all of them looks at
+// each without waiting, so a child that hangs delays none of the others.
 
 priv const SIGTERM: i32 = 15
 /// How long all children together have after SIGTERM, and then after SIGKILL.
 priv const CLOSE_TERM_NS: u64 = 500_000_000
 priv const CLOSE_KILL_NS: u64 = 1_500_000_000
 priv const CLOSE_REST_NS: u64 = 5_000_000
+/// The longest one abort waits, and the rest between its looks.
+priv const ABORT_WAIT_NS: u64 = 2_000_000_000
+priv const ABORT_REST_NS: u64 = 1_000_000
+/// During shutdown: the longest one abort waits, and all of them together. SIGKILL normally takes a
+/// few milliseconds, so one child that hangs leaves plenty for the others.
+priv const SHUTDOWN_ABORT_NS: u64 = 250_000_000
+priv const SHUTDOWN_ABORTS_NS: u64 = 2_000_000_000
 
-/// What `close_all` asks of the system. Neither operation waits.
+/// What this file asks of the system. Neither operation waits.
 priv service ChildExits {
-    /// True once the child is reaped. Its number means nothing from then on.
-    fn reap(pid: i32) -> bool
+    /// How the child ended, once it is reaped. Its number means nothing from then on.
+    fn reap(pid: i32) -> Option<ProcExit>
     /// Signals an unreaped child and its group.
     fn signal(pid: i32, sig: i32)
+}
+
+/// How far the shutdown of one table has come. Nothing is ever undone.
+priv struct Ending {
+    begun: bool = false
+    sealed: bool = false
+    /// The common deadline was used.
+    finished: bool = false
+    /// What aborts may still wait, together.
+    aborts_ns: u64 = SHUTDOWN_ABORTS_NS
+}
+
+priv fn seal_ending(mut e: Ending) {
+    e.begun = true
+    e.sealed = true
+}
+
+/// Kills an unreaped child and waits for its end as long as `e` allows. None if it goes on.
+priv fn abort_pid(mut e: Ending, pid: i32) -> Option<ProcExit> needs { ChildExits, std.sys.Clock } {
+    ChildExits.signal(pid, std.sys.SIGKILL)
+    let window = if e.begun { std.num.min<u64>(SHUTDOWN_ABORT_NS, e.aborts_ns) } else { ABORT_WAIT_NS }
+    let since = std.sys.Clock.now()
+    let rested: u64 = 0
+    let out: Option<ProcExit> = .None
+    let spent: u64 = 0
+    loop {
+        out = ChildExits.reap(pid)
+        // Rests are counted too, for a clock that stands still.
+        spent = std.num.max<u64>(std.sys.Clock.now().saturating_sub(since), rested)
+        if out.is_some() || spent >= window { break }
+        let rest = std.num.min<u64>(ABORT_REST_NS, window - spent)
+        rested += rest
+        std.sys.Clock.sleep(std.time.nanos(rest))
+    }
+    if e.begun { e.aborts_ns = e.aborts_ns.saturating_sub(spent) }
+    out
+}
+
+/// Ends all of `left` and says how in `ended`. Only the first call waits.
+priv fn finish_all(mut e: Ending, mut left: Vec<i32>, mut ended: Vec<(i32, ProcExit)>) needs { ChildExits, std.sys.Clock } {
+    seal_ending(mut e)
+    if e.finished {
+        close_pass(mut left, mut ended, .Some(std.sys.SIGKILL))
+        return
+    }
+    e.finished = true
+    close_all(mut left, mut ended)
+}
+
+/// One look at every child, and `sig` for those still running.
+priv fn close_pass(mut left: Vec<i32>, mut ended: Vec<(i32, ProcExit)>, sig: Option<i32>) needs { ChildExits } {
+    let i: u64 = 0
+    while i < left.len() {
+        // Reaped first: only a child still ours is ever signalled.
+        if ChildExits.reap(left[i]) is .Some(exit) {
+            ended.push((left[i], exit))
+            let _ = left.try_remove(i)
+            continue
+        }
+        if sig is .Some(n) { ChildExits.signal(left[i], n) }
+        i += 1
+    }
 }
 
 /// Reaps every child in `left`: SIGTERM first, SIGKILL for those that outlast it. What remains in
@@ -22,22 +91,13 @@ priv service ChildExits {
 ///
 /// Rests are counted as well as timed, so a clock that stands still cannot hold this up. SIGKILL's
 /// time starts with the first SIGKILL, so a clock that jumps cannot take it away.
-priv fn close_all(mut left: Vec<i32>) needs { ChildExits, std.sys.Clock } {
+priv fn close_all(mut left: Vec<i32>, mut ended: Vec<(i32, ProcExit)>) needs { ChildExits, std.sys.Clock } {
     let force = false
     let since = std.sys.Clock.now()
     let rests: u64 = 0
     while !left.is_empty() {
-        let i: u64 = 0
-        while i < left.len() {
-            // Reaped first: only a child still ours is ever signalled.
-            if ChildExits.reap(left[i]) {
-                let _ = left.try_remove(i)
-                continue
-            }
-            if force { ChildExits.signal(left[i], std.sys.SIGKILL) }
-            else if rests == 0 { ChildExits.signal(left[i], SIGTERM) }
-            i += 1
-        }
+        let sig: Option<i32> = if force { .Some(std.sys.SIGKILL) } else if rests == 0 { .Some(SIGTERM) } else { .None }
+        close_pass(mut left, mut ended, sig)
         if left.is_empty() { return }
         let window = if force { CLOSE_KILL_NS } else { CLOSE_TERM_NS }
         let spent = std.num.max<u64>(std.sys.Clock.now().saturating_sub(since), rests * CLOSE_REST_NS)

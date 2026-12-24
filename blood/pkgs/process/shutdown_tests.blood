@@ -1,0 +1,101 @@
+namespace freemix.process
+
+// The shutdown rules of one table over the simulated children of `close_tests.blood`.
+
+test "process shutdown: before it begins an abort waits as long as ever and costs nothing later" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        let kids = sim_kids(2, .OnKill)
+        kids[0].slow = 1_000
+        kids[1].ends = .Never
+        SimStage.put(kids)
+        let e = Ending {}
+        // A second to die is still in time.
+        assert abort_pid(mut e, 100) == .Some(.Code { code: 0 }) && SimStage.look().now_ns == 1_000 * ABORT_REST_NS
+        let from = SimStage.look().now_ns
+        assert abort_pid(mut e, 101) is .None && SimStage.look().now_ns - from == ABORT_WAIT_NS
+        assert !e.begun && !e.sealed && e.aborts_ns == SHUTDOWN_ABORTS_NS && !SimStage.look().misused
+    } }
+}
+
+test "process shutdown: aborts share one wait, answer truthfully and still kill when it is used up" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        let kids = sim_kids(40, .Never)
+        // One that hangs first must not make the healthy ones look stuck.
+        for i in 1..5 { kids[i].ends = .OnKill }
+        SimStage.put(kids)
+        let e = Ending { begun: true }
+        assert abort_pid(mut e, 100) is .None && SimStage.look().now_ns == SHUTDOWN_ABORT_NS
+        for pid in 101..105 { assert abort_pid(mut e, pid.to_i32()) is .Some(_) }
+        assert e.aborts_ns == SHUTDOWN_ABORTS_NS - SHUTDOWN_ABORT_NS
+        for pid in 105..140 { assert abort_pid(mut e, pid.to_i32()) is .None }
+        let s = SimStage.look()
+        assert s.now_ns == SHUTDOWN_ABORTS_NS && e.aborts_ns == 0 && !s.misused
+        assert s.kids.all({ k => k.kills == 1 && k.terms == 0 }) && s.kids[39].looks == 1
+        // Shutdown has begun, but nothing is refused yet.
+        assert !e.sealed && !e.finished
+    } }
+}
+
+test "process shutdown: a clock that stands still does not lengthen the shared wait" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        SimStage.put(sim_kids(20, .Never))
+        SimStage.step(0)
+        let e = Ending { begun: true }
+        for pid in 100..120 { assert abort_pid(mut e, pid.to_i32()) is .None }
+        let s = SimStage.look()
+        assert s.now_ns == 0 && s.slept_ns == SHUTDOWN_ABORTS_NS && e.aborts_ns == 0
+    } }
+}
+
+test "process shutdown: the finish counts abandoned children, keeps exits and waits only once" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        let kids = sim_kids(5, .Never)
+        // Its owner gave up on 100. 101 finishes a file when asked, and 102 has ended by itself.
+        kids[1].ends = .OnTerm
+        kids[1].slow = 20
+        kids[2].ends = .AtOnce
+        kids[3].ends = .OnKill
+        SimStage.put(kids)
+        let e = Ending { begun: true }
+        assert abort_pid(mut e, 100) is .None
+        let from = SimStage.look().now_ns
+        let left: Vec<i32> = [100, 101, 102, 103, 104]
+        let ended: Vec<(i32, ProcExit)> = []
+        finish_all(mut e, mut left, mut ended)
+        let s = SimStage.look()
+        assert left == [100i32, 104] && ended.len() == 3 && e.sealed && e.finished
+        assert ended.contains((101, .Code { code: 1 })) && ended.contains((102, .Code { code: 2 })) && ended.contains((103, .Code { code: 3 }))
+        assert s.now_ns - from == CLOSE_TERM_NS + CLOSE_KILL_NS && s.kids[1].kills == 0 && s.kids[2].terms == 0 && !s.misused
+        // Again, as at the end of the scope: one look each, no rest, the same count.
+        finish_all(mut e, mut left, mut ended)
+        let again = SimStage.look()
+        assert left.len() == 2 && again.naps == s.naps && again.kids[0].looks == s.kids[0].looks + 1 && again.kids[1].looks == s.kids[1].looks
+        // The system lets go of one at last.
+        let late = again.kids.clone()
+        late[0].ends = .AtOnce
+        SimStage.put(late)
+        finish_all(mut e, mut left, mut ended)
+        assert left == [104i32] && ended.len() == 4 && SimStage.look().naps == s.naps && !SimStage.look().misused
+    } }
+}
+
+test "process shutdown: with no child left the finish is immediate" {
+    provide { SimMemory } { provide { SimExits, SimTime } {
+        let e = Ending {}
+        let left: Vec<i32> = []
+        let ended: Vec<(i32, ProcExit)> = []
+        finish_all(mut e, mut left, mut ended)
+        assert e.sealed && ended.is_empty() && SimStage.look().naps == 0
+    } }
+}
+
+/// How a table's owner sees its end: `Off` has nothing to wait for.
+priv fn owner_stops() -> u64 needs { ProcessShutdown } {
+    ProcessShutdown.begin()
+    ProcessShutdown.seal()
+    ProcessShutdown.finish() + ProcessShutdown.remaining()
+}
+
+test "process shutdown: a host without children has none left" {
+    provide { ProcessShutdown.Off } { assert owner_stops() == 0 }
+}
