@@ -143,7 +143,7 @@ test "srt live: a project alone opens nothing and must match its approval" {
 }
 
 test "srt live: secrets reach the child only through its input, and media follows" {
-    provide { SrtPipes, std.sys.Env.Empty } { provide { SrtFeeds.Live } {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
         let p = srt_project(.Caller)?
         let show = freemix.engine.from_project(p)?
         let id = p.inputs[2].id

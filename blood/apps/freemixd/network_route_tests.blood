@@ -71,8 +71,8 @@ test "network routing: a dedicated input never opens the project URL after revoc
 }
 
 test "network routing: SRT sound and picture reach one mixer tick and close reaps the child" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, SrtPipes, CountedReader, freemix.discovery.Responder.Unavailable,
-        freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Live, DetachedInputFeeds } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SrtPipes, WardNotes, CountedReader, freemix.discovery.Responder.Unavailable,
+        freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, DetachedInputFeeds } { provide { ReaderWard, SrtFeeds.Live } {
         let p = srt_project(.Caller)?
         let config = srt_native(p)
         let show = freemix.engine.from_project(p)?
@@ -96,10 +96,21 @@ test "network routing: SRT sound and picture reach one mixer tick and close reap
         let text = std.json.encode(status)
         assert !text.contains(SRT_PASS) && !text.contains(SRT_ID) && !text.contains("10.0.0.")
         show.inputs[2].lifecycle.closed = true
+        // The child hangs: its input goes at once, and polling reaps it when it ends.
+        WardBook.stick(true)
         retire_network(mut live, show)
-        assert live.frames.is_empty() && SrtStage.child(1).gone && live.srt.feeds.is_empty()
+        retire_network(mut live, show)
+        assert live.frames.is_empty() && !SrtStage.child(1).gone && live.srt.feeds.is_empty()
+        SrtStage.give(1, srt_pixels(9), srt_tone(1_600, 0.5))
+        poll_network(mut live, 200)
+        let (_, late, _) = gather_sources(mut live, show, p, 200)
+        assert late.is_empty() && live.frames.is_empty() && !SrtStage.child(1).gone
+        WardBook.stick(false)
+        poll_network(mut live, 233)
+        assert SrtStage.child(1).gone && SrtStage.count() == 1
         close_srt(mut live.srt)
-    }
+        assert ward_settled(1)
+    } }
 }
 
 test "network routing: only the approved SRT address and mode reach the destination" {

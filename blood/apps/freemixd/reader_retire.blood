@@ -1,0 +1,57 @@
+namespace freemixd_main
+
+// Ending the decoder children of SRT inputs and discs without waiting for them. Each table keeps
+// the ids of children that were killed but not yet reaped, and looks at each once per pump.
+// `Processes.abort`, which may wait two seconds, is left to `reader_finish` at shutdown.
+
+/// Children one table may have, running and ending together. At most eight SRT inputs or four
+/// discs are granted, so ending children never take the last place while the system works.
+priv const READER_SEATS: u64 = 16
+/// A decoder has nothing to save, so neither stage gets time: the first poll after a stop sends
+/// SIGTERM and the second SIGKILL.
+priv const READER_STOP: freemix.process.StopPolicy = freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 0 }
+
+/// Whether another child may start, where each of `readers` has at most one. All of them could
+/// then still be retired without `retiring` growing past READER_SEATS.
+priv fn reader_may_start(retiring: Vec<u64>, readers: u64) -> bool { retiring.len() + readers <= READER_SEATS }
+
+/// True once the child is reaped and forgotten.
+priv fn reader_gone(child: u64) -> bool needs { freemix.process.Processes } {
+    let status = freemix.process.Processes.poll_once(child) catch {
+        freemix.process.ProcError.UnknownChild { .. } => return true,
+        _ => return false,
+    }
+    if status.phase is .Exited { .. } {
+        let freed = try freemix.process.Processes.release(child)
+        return freed is .Ok(_) | .Err(.UnknownChild { .. })
+    }
+    // The stop itself failed before. A repeated one has no effect.
+    if status.phase is .Running { let _ = try freemix.process.Processes.stop(child, READER_STOP) }
+    false
+}
+
+/// Closes the child's pipes and kills it. What the system has not ended yet joins `retiring`.
+priv fn reader_retire(mut retiring: Vec<u64>, child: u64) needs { freemix.process.Processes } {
+    let _ = try freemix.process.Processes.stop(child, READER_STOP)
+    let _ = try freemix.process.Processes.close(child, .Stdout)
+    let _ = try freemix.process.Processes.close(child, .Extra)
+    // Both polls now: after the last input is revoked nobody may pump this table again.
+    if !reader_gone(child) && !reader_gone(child) { retiring.push(child) }
+}
+
+/// Once per pump.
+priv fn reader_reap(mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < retiring.len() {
+        if reader_gone(retiring[i]) { let _ = retiring.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// Only for the final shutdown: may wait two seconds for each child the system cannot end.
+priv fn reader_finish(mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < retiring.len() {
+        if (try freemix.process.Processes.abort(retiring[i])) is .Err(.StillRunning { .. }) { i += 1 }
+        else { let _ = retiring.try_remove(i) }
+    }
+}

@@ -69,7 +69,7 @@ pub struct DiscTick {
 
 priv struct DiscPlan { grant: DiscGrant, canvas: freemix.live_source.Canvas }
 
-/// The DVD folders approved for this launch.
+/// The DVD folders approved for this launch. Only `close` can wait, for a child the system cannot end.
 pub service DiscFeeds default DiscFeeds.Off {
     /// Reads and checks the tables of every disc.
     fn start(plans: Vec<DiscPlan>) fails { MediaError }
@@ -185,7 +185,7 @@ priv fn disc_child_env() -> Vec<str> needs { std.sys.Env } {
 
 priv fn disc_end_run(mut r: DiscReader, mut dead: Vec<u64>) needs { freemix.process.Processes } {
     if r.running.take() is .Some(run) && run.child is .Some(id) {
-        if (try freemix.process.Processes.abort(id)) is .Err(.StillRunning { .. }) { dead.push(id) }
+        reader_retire(mut dead, id)
     }
 }
 
@@ -333,9 +333,11 @@ priv fn disc_step(mut run: DiscRunning, id: u64, volume: DiscVolume, size: u64, 
     if now_ms.saturating_sub(run.moved_ms) > DISC_STALL_MS { fail MediaError { message: "stalled" } }
 }
 
-priv fn disc_pump(mut r: DiscReader, mut dead: Vec<u64>, now_ms: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+/// `readers` is how many share `dead`. Without a free place a disc stays buffering.
+priv fn disc_pump(mut r: DiscReader, mut dead: Vec<u64>, readers: u64, now_ms: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
     if r.nav.state != .Playing { return }
     if r.running.is_none() {
+        if !reader_may_start(dead, readers) { return }
         if (try disc_begin(mut r, now_ms)) is .Err(e) { disc_fail(mut r, mut dead, e.message); return }
     }
     let .Some(run) = r.running.take() else { return }
@@ -597,8 +599,13 @@ priv fn disc_end_all(mut t: DiscTable) needs { freemix.process.Processes } {
     t.readers = []
 }
 
+priv fn disc_finish(mut t: DiscTable) needs { freemix.process.Processes } {
+    disc_end_all(mut t)
+    reader_finish(mut t.dead)
+}
+
 priv fn disc_shut(state: std.sync.Mutex<DiscTable>) needs { freemix.process.Processes } {
-    state.with { mut t => disc_end_all(mut t) }
+    state.with { mut t => disc_finish(mut t) }
 }
 
 /// Leaving the scope kills every child.
@@ -632,12 +639,10 @@ pub layer DiscFeeds.Live: DiscFeeds needs { freemix.process.Processes, std.sys.E
     }
     fn pump_once(now_ms: u64) {
         state.with { mut t =>
-            for r in mut t.readers { disc_pump(mut r, mut t.dead, now_ms) }
-            let i: u64 = 0
-            while i < t.dead.len() {
-                if (try freemix.process.Processes.abort(t.dead[i])) is .Err(.StillRunning { .. }) { i += 1 }
-                else { let _ = t.dead.try_remove(i) }
-            }
+            // First, so a place that came free counts at once.
+            reader_reap(mut t.dead)
+            let readers = t.readers.len()
+            for r in mut t.readers { disc_pump(mut r, mut t.dead, readers, now_ms) }
         }
     }
     fn take(input: u64, samples: u64, repeat: bool, now_ms: u64) -> Option<DiscTick> {
@@ -674,5 +679,5 @@ pub layer DiscFeeds.Live: DiscFeeds needs { freemix.process.Processes, std.sys.E
             }
         }
     }
-    fn close() { state.with { mut t => disc_end_all(mut t) } }
+    fn close() { state.with { mut t => disc_finish(mut t) } }
 }

@@ -10,6 +10,8 @@ priv const SRT_PRIME_FRAMES: u64 = 2
 priv const SRT_RATE: u64 = 48_000
 /// All queued pictures of all SRT inputs together.
 priv const SRT_MAX_BYTES: u64 = 1_073_741_824
+/// How long a new connection leaves the old child to give up the address both need.
+priv const SRT_HANDOVER_MS: u64 = 2_000
 
 @derive(Eq, Show)
 pub struct SrtInputHealth {
@@ -36,7 +38,7 @@ pub struct SrtTick {
     pub sound: Option<Vec<f32>> = .None
 }
 
-/// The SRT inputs approved for this launch. Only killing a stuck child can wait.
+/// The SRT inputs approved for this launch. Only `close` can wait, for a child the system cannot end.
 pub service SrtFeeds {
     fn start(plans: Vec<SrtInputPlan>, now_ms: u64) fails { MediaError }
     fn pump_once(now_ms: u64)
@@ -61,6 +63,8 @@ priv struct SrtReader {
     plan: SrtInputPlan
     life: freemix.network.SrtLiveLife
     child: Option<u64> = .None
+    /// A killed child that had not ended, and when the next one stops waiting for it.
+    last: Option<(u64, u64)> = .None
     /// What is left of the private script for the child's standard input.
     script: Vec<u8> = []
     script_open: bool = false
@@ -140,15 +144,21 @@ priv fn srt_flush(mut r: SrtReader) {
     r.samples_out = 0
 }
 
-priv fn srt_kill(mut r: SrtReader, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+priv fn srt_kill(mut r: SrtReader, mut dead: Vec<u64>, now_ms: u64) needs { freemix.process.Processes } {
     if r.child.take() is .Some(id) {
-        if (try freemix.process.Processes.abort(id)) is .Err(.StillRunning { .. }) { dead.push(id) }
+        reader_retire(mut dead, id)
+        r.last = .Some((id, now_ms.saturating_add(SRT_HANDOVER_MS)))
     }
+}
+
+priv fn srt_waits(r: SrtReader, dead: Vec<u64>, now_ms: u64) -> bool {
+    let .Some(last) = r.last else { return false }
+    now_ms < last.1 && dead.contains(last.0)
 }
 
 priv fn srt_lose(mut r: SrtReader, mut dead: Vec<u64>, fault: freemix.network.SrtLiveFault, now_ms: u64)
     needs { freemix.process.Processes } {
-    srt_kill(mut r, mut dead)
+    srt_kill(mut r, mut dead, now_ms)
     srt_flush(mut r)
     r.life.lost(fault, now_ms)
 }
@@ -274,9 +284,10 @@ priv fn srt_step(mut r: SrtReader, id: u64, now_ms: u64) -> Option<freemix.netwo
     .None
 }
 
-priv fn srt_pump(mut r: SrtReader, mut dead: Vec<u64>, now_ms: u64) needs { freemix.process.Processes, std.sys.Env } {
+/// `readers` is how many share `dead`.
+priv fn srt_pump(mut r: SrtReader, mut dead: Vec<u64>, readers: u64, now_ms: u64) needs { freemix.process.Processes, std.sys.Env } {
     if r.child is .None {
-        if !r.life.due(now_ms) { return }
+        if srt_waits(r, dead, now_ms) || !reader_may_start(dead, readers) || !r.life.due(now_ms) { return }
         if (try srt_launch_child(mut r, now_ms)) is .Err(fault) {
             r.life.lost(fault, now_ms)
             return
@@ -345,12 +356,17 @@ priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
 }
 
 priv fn srt_end_all(mut t: SrtTable) needs { freemix.process.Processes } {
-    for r in mut t.readers { srt_kill(mut r, mut t.dead) }
+    for r in mut t.readers { srt_kill(mut r, mut t.dead, 0) }
     t.readers = []
 }
 
+priv fn srt_finish(mut t: SrtTable) needs { freemix.process.Processes } {
+    srt_end_all(mut t)
+    reader_finish(mut t.dead)
+}
+
 priv fn srt_shut(state: std.sync.Mutex<SrtTable>) needs { freemix.process.Processes } {
-    state.with { mut t => srt_end_all(mut t) }
+    state.with { mut t => srt_finish(mut t) }
 }
 
 /// Leaving the scope kills every child.
@@ -376,12 +392,10 @@ pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env
     }
     fn pump_once(now_ms: u64) {
         state.with { mut t =>
-            for r in mut t.readers { srt_pump(mut r, mut t.dead, now_ms) }
-            let i: u64 = 0
-            while i < t.dead.len() {
-                if (try freemix.process.Processes.abort(t.dead[i])) is .Err(.StillRunning { .. }) { i += 1 }
-                else { let _ = t.dead.try_remove(i) }
-            }
+            // First, so a place that came free counts at once.
+            reader_reap(mut t.dead)
+            let readers = t.readers.len()
+            for r in mut t.readers { srt_pump(mut r, mut t.dead, readers, now_ms) }
         }
     }
     fn take(input: u64, samples: u64) -> Option<SrtTick> {
@@ -394,7 +408,7 @@ pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env
         state.with { mut t =>
             for i in 0..t.readers.len() {
                 if t.readers[i].plan.grant.input != input { continue }
-                srt_kill(mut t.readers[i], mut t.dead)
+                srt_kill(mut t.readers[i], mut t.dead, 0)
                 let _ = t.readers.try_remove(i)
                 break
             }
@@ -406,7 +420,7 @@ pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env
             SrtInputHealth {}
         }
     }
-    fn close() { state.with { mut t => srt_end_all(mut t) } }
+    fn close() { state.with { mut t => srt_finish(mut t) } }
 }
 
 // ---------------------------------------------------------------- the desk
@@ -470,12 +484,12 @@ priv fn srt_feed_tick(
         return
     }
     let .Some(got) = tick else { return }
-    if got.sound is .Some(pcm) {
-        blocks.push(freemix.live_audio.SourceBlock { input: id, samples: pcm.clone(), channels: feed.channels })
+    if got.sound.take() is .Some(pcm) {
+        blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move pcm, channels: feed.channels })
     }
     if freezes_slot(show, input) { return }
-    if got.picture is .Some(p) {
-        if (try deliver_picture(mut feed.queue, mut frames, input, p.clone())).is_err() { feed.fault = .Some("delay_capacity") }
+    if got.picture.take() is .Some(p) {
+        if (try deliver_picture(mut feed.queue, mut frames, input, move p)).is_err() { feed.fault = .Some("delay_capacity") }
     }
 }
 

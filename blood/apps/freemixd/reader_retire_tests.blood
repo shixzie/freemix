@@ -1,0 +1,257 @@
+namespace freemixd_main
+
+// Memory only: `ReaderWard` wraps the `Processes` fakes of the SRT and disc tests, whose own
+// `stop` does nothing, and makes a stop end the child or hang as told.
+
+priv struct WardLog {
+    stops: Vec<u64> = []
+    aborts: Vec<u64> = []
+    freed: Vec<u64> = []
+    closed: Vec<(u64, freemix.process.ProcPort)> = []
+    /// One entry for each poll of a stopped child.
+    polls: Vec<u64> = []
+    /// Stopped children stay.
+    stuck: bool = false
+    /// This many stops fail.
+    deaf: u64 = 0
+}
+
+priv service WardBook {
+    fn look() -> WardLog
+    fn stick(on: bool)
+    fn deafen(stops: u64)
+    fn stopped(id: u64) -> bool
+    fn aborted(id: u64)
+    fn free(id: u64)
+    fn shut(id: u64, port: freemix.process.ProcPort)
+    /// The phase of a child that was stopped.
+    fn phase(id: u64) -> Option<freemix.process.ProcPhase>
+}
+
+priv layer WardNotes: WardBook {
+    let state: std.sync.Mutex<WardLog> = std.sync.Mutex.new(WardLog {})
+    fn look() -> WardLog { state.with { s => s.clone() } }
+    fn stick(on: bool) { state.with { mut s => s.stuck = on } }
+    fn deafen(stops: u64) { state.with { mut s => s.deaf = stops } }
+    fn stopped(id: u64) -> bool {
+        state.with { mut s =>
+            let heard = s.deaf == 0
+            if heard { s.stops.push(id) } else { s.deaf -= 1 }
+            heard
+        }
+    }
+    fn aborted(id: u64) { state.with { mut s => s.aborts.push(id) } }
+    fn free(id: u64) { state.with { mut s => s.freed.push(id) } }
+    fn shut(id: u64, port: freemix.process.ProcPort) { state.with { mut s => s.closed.push((id, port)) } }
+    fn phase(id: u64) -> Option<freemix.process.ProcPhase> {
+        state.with { mut s =>
+            let out: Option<freemix.process.ProcPhase> = .None
+            if s.stops.contains(id) {
+                s.polls.push(id)
+                let seen = s.polls.count { p => p == id }
+                out = .Some(if !s.stuck { .Exited { exit: .Signal { number: 9 } } } else if seen < 2 { .Terminating } else { .Killing })
+            }
+            out
+        }
+    }
+}
+
+priv layer ReaderWard: freemix.process.Processes needs { freemix.process.Processes, WardBook } {
+    fn stop(id: u64, policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
+        // Two polls reach SIGKILL only without grace.
+        if policy.drain_ms != 0 || policy.terminate_ms != 0 || !WardBook.stopped(id) {
+            fail freemix.process.ProcError.Io { operation: "stop", code: 5 }
+        }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) fails { freemix.process.ProcError } {
+        WardBook.shut(id, port)
+        freemix.process.Processes.close(id, port)?
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let status = freemix.process.Processes.poll_once(id)?
+        if status.phase is .Exited { .. } { return status }
+        if WardBook.phase(id) is .Some(phase) { status.phase = phase }
+        status
+    }
+    fn release(id: u64) fails { freemix.process.ProcError } {
+        let ended = freemix.process.Processes.poll_once(id)?.phase is .Exited { .. }
+        if !ended && !(WardBook.phase(id) is .Some(.Exited { .. })) { fail freemix.process.ProcError.StillRunning { id } }
+        freemix.process.Processes.release(id)?
+        WardBook.free(id)
+    }
+    fn abort(id: u64) fails { freemix.process.ProcError } {
+        WardBook.aborted(id)
+        freemix.process.Processes.abort(id)?
+    }
+    ..
+}
+
+/// Children 1 to `count` were each given back exactly once, and none of them by `abort`.
+priv fn ward_settled(count: u64) -> bool needs { WardBook } {
+    let log = WardBook.look()
+    for id in 1..=count { if log.freed.count({ n => n == id }) != 1 { return false } }
+    log.freed.len() == count && log.aborts.is_empty()
+}
+
+priv fn ward_spec() -> freemix.process.ProcSpec { freemix.process.ProcSpec { program: "ffmpeg", stdin: true, stdout: true } }
+
+test "reader retire: a child that will not end is killed without waiting and keeps its place until it is reaped" {
+    provide { SrtPipes, WardNotes } { provide { ReaderWard } {
+        let waiting: Vec<u64> = []
+        for _ in 0..3 { let _ = freemix.process.Processes.start(ward_spec())? }
+        reader_retire(mut waiting, 1)
+        assert waiting.is_empty() && SrtStage.child(1).gone
+        WardBook.stick(true)
+        reader_retire(mut waiting, 2)
+        let log = WardBook.look()
+        assert waiting == [2u64] && log.polls.count({ p => p == 2 }) == 2
+        assert log.closed.contains((2, .Stdout)) && log.closed.contains((2, .Extra))
+        // A stop that failed is tried again by the next poll.
+        WardBook.deafen(1)
+        reader_retire(mut waiting, 3)
+        assert waiting == [2u64, 3] && WardBook.look().stops.contains(3)
+        reader_reap(mut waiting)
+        assert waiting.len() == 2 && WardBook.look().aborts.is_empty()
+        WardBook.stick(false)
+        reader_reap(mut waiting)
+        assert waiting.is_empty() && SrtStage.child(2).gone && SrtStage.child(3).gone && WardBook.look().aborts.is_empty()
+
+        waiting = [2u64]
+        reader_finish(mut waiting)
+        assert waiting.is_empty() && WardBook.look().aborts == [2u64]
+        assert reader_may_start(Vec.filled(READER_SEATS - 8, 1u64), 8) && !reader_may_start(Vec.filled(READER_SEATS - 7, 1u64), 8)
+    } }
+}
+
+test "reader retire: SRT waits two seconds for a blocked child, then reconnects, and never without a free place" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard } {
+        let p = srt_project(.Caller)?
+        let id = p.inputs[2].id.value
+        let plan = plan_srt_inputs(srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000"])?, .Some(srt_native(p)), p)?[0].clone()
+        let life = freemix.network.SrtLiveLife.new(plan.link, 0)?
+        let r = SrtReader { plan: plan.clone(), life: move life }
+        // Sixteen others still ending: no start, and no attempt is used up.
+        let dead: Vec<u64> = Vec.filled(READER_SEATS, 99u64)
+        srt_pump(mut r, mut dead, 1, 0)
+        assert SrtStage.count() == 0 && r.life.retries == 0
+        dead = []
+        srt_pump(mut r, mut dead, 1, 0)
+        assert SrtStage.count() == 1
+        WardBook.stick(true)
+        srt_pump(mut r, mut dead, 1, 10_001)
+        assert dead == [1u64] && r.child is .None && r.life.retries == 1 && r.life.state() == "reconnecting"
+        for now in [10_101u64, 11_000, 12_000] {
+            reader_reap(mut dead)
+            srt_pump(mut r, mut dead, 1, now)
+            assert SrtStage.count() == 1
+        }
+        srt_pump(mut r, mut dead, 1, 12_001)
+        assert SrtStage.count() == 2 && dead == [1u64] && r.child == .Some(2) && r.life.retries == 1
+        assert WardBook.look().aborts.is_empty()
+    } }
+}
+
+test "reader retire: SRT delivers delayed pictures in order, holds a paused row and drops a stale ticket" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Caller)?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        let launch = srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000"])?
+        let desk = prepare_srt(launch, show, p, .Some(srt_native(p)), 0)?
+        show.inputs[2].video_delay_frames = 2
+        SrtFeeds.pump_once(0)
+        for n in 1..7 { SrtStage.give(1, srt_pixels(n.to_u8()), srt_tone(1_600, n.to_f32() / 16.0)) }
+        SrtFeeds.pump_once(10)
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        for n in 1..5 {
+            srt_receive_tick(mut desk, show, 1_600, 10 + n, mut frames, mut blocks)
+            // Sound is not delayed; the picture is, by two.
+            assert blocks.len() == n && blocks[n - 1].samples.len() == 3_200 && blocks[n - 1].samples[0] == n.to_f32() / 16.0
+            assert if n < 3 { frames.is_empty() } else { frames[0].frame.data == srt_pixels((n - 2).to_u8()) }
+        }
+        // Paused: the stream runs on, and neither picture nor sound gets out.
+        show.inputs[2].lifecycle.paused = true
+        srt_receive_tick(mut desk, show, 1_600, 20, mut frames, mut blocks)
+        assert blocks.len() == 4 && frames[0].frame.data[0] == 2 && SrtFeeds.health(id, 20).buffered == 1
+
+        WardBook.stick(true)
+        show.inputs[2].generation += 1
+        srt_receive_tick(mut desk, show, 1_600, 30, mut frames, mut blocks)
+        assert frames.is_empty() && desk.feeds.is_empty() && SrtFeeds.health(id, 30).state == "off"
+        // Killed at once, even if nobody pumps again.
+        assert WardBook.look().polls.count({ n => n == 1 }) == 2 && !SrtStage.child(1).gone
+        show.inputs[2].generation -= 1
+        SrtFeeds.pump_once(9_999_999)
+        assert SrtStage.count() == 1 && WardBook.look().aborts.is_empty()
+        close_srt(mut desk)
+        close_srt(mut desk)
+        assert WardBook.look().aborts == [1u64] && SrtStage.child(1).gone
+    } }
+}
+
+test "reader retire: chapter jumps past blocked children stop at the last place and go on when one ends" {
+    provide { std.sys.MemFs, DiscPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, DiscFeeds.Live } {
+        put_dvd(false)?
+        let grant = dvd_grant(3)
+        grant.start = .Title { number: 1, chapter: 1 }
+        DiscFeeds.start([DiscPlan { grant, canvas: DISC_CANVAS }])?
+        DiscFeeds.pump_once(0)
+        // A paused disc never stalls.
+        DiscFeeds.control(3, .Pause, 0)?
+        DiscFeeds.pump_once(3_600_000)
+        assert DiscStage.count() == 1 && WardBook.look().stops.is_empty() && DiscFeeds.health(3).state == "paused"
+        WardBook.stick(true)
+        for n in 0..40 {
+            DiscFeeds.control(3, .Chapter { number: 1 + n % 2 }, 0)?
+            DiscFeeds.pump_once(3_600_001 + n)
+            assert DiscStage.count() == std.num.min<u64>(n + 2, READER_SEATS)
+        }
+        assert WardBook.look().aborts.is_empty() && WardBook.look().stops.len() == READER_SEATS
+        let h = DiscFeeds.health(3)
+        assert h.state == "buffering" && h.fault is .None && h.chapter == 2
+        WardBook.stick(false)
+        DiscFeeds.pump_once(3_700_000)
+        assert DiscStage.count() == READER_SEATS + 1 && DiscStage.child(1).gone && DiscStage.child(READER_SEATS).gone
+        DiscFeeds.close()
+        assert ward_settled(READER_SEATS + 1) && DiscStage.child(READER_SEATS + 1).gone
+    } }
+}
+
+test "reader retire: a disc delivers delayed pictures in order, repeats a held one and drops a stale ticket" {
+    provide { std.sys.MemFs, DiscPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, DiscFeeds.Live } {
+        put_dvd(false)?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+        p.settings.frame_rate = freemix.types.FPS_30
+        p.inputs[2].kind = .Color
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        let grant = dvd_grant(id)
+        grant.start = .Title { number: 1, chapter: 1 }
+        let desk = prepare_discs(DiscLaunch { grants: [grant] }, show, p)?
+        show.inputs[2].video_delay_frames = 1
+        DiscFeeds.pump_once(0)
+        DiscStage.give(1, DISC_PICTURE, [70, 71, 72, 73], 4 * 1_600)
+        for n in 1..20 { DiscFeeds.pump_once(n) }
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        for n in 0..3 {
+            disc_receive_tick(mut desk, show, 1_600, 20 + n, mut frames, mut blocks)
+            assert blocks.len() == n + 1 && blocks[n].samples.len() == 3_200 && blocks[n].samples[0] == 0.25
+            assert if n == 0 { frames.is_empty() } else { frames[0].frame.data[0] == (69 + n).to_u8() }
+        }
+        // The disc's own pause repeats its last picture, which also empties the delay.
+        DiscFeeds.control(id, .Pause, 0)?
+        for n in 0..2 { disc_receive_tick(mut desk, show, 1_600, 30 + n, mut frames, mut blocks) }
+        assert blocks.len() == 3 && frames[0].frame.data[0] == 72
+
+        WardBook.stick(true)
+        show.inputs[2].generation += 1
+        disc_receive_tick(mut desk, show, 1_600, 40, mut frames, mut blocks)
+        assert frames.is_empty() && desk.slots.is_empty() && DiscFeeds.health(id).state == "off"
+        assert WardBook.look().polls.count({ n => n == 1 }) == 2 && WardBook.look().aborts.is_empty()
+        close_discs(mut desk)
+        assert WardBook.look().aborts == [1u64] && DiscStage.child(1).gone
+    } }
+}

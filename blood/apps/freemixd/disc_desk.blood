@@ -78,10 +78,10 @@ priv fn disc_slot_tick(mut slot: DiscSlot, show: freemix.engine.ShowState, sampl
         slot.queue.pending.clear()
     }
     let .Some(got) = tick else { return }
-    if got.sound is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: pcm.clone() }) }
+    if got.sound.take() is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move pcm }) }
     if freezes_slot(show, input) { return }
-    if got.picture is .Some(p) {
-        if (try deliver_picture(mut slot.queue, mut frames, input, p.clone())).is_err() { slot.fault = .Some("delay_capacity") }
+    if got.picture.take() is .Some(p) {
+        if (try deliver_picture(mut slot.queue, mut frames, input, move p)).is_err() { slot.fault = .Some("delay_capacity") }
     }
 }
 
