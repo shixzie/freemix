@@ -1,0 +1,82 @@
+namespace freemix_desktop
+
+priv fn job(width: u64, height: u64, fps: u64) -> PictureJob { PictureJob { width, height, fps, cursor: false } }
+
+test "pipewire: a reader that stops costs one waiting picture, and it is the newest" {
+    let pace = Pacer {}
+    let pipe = Pipe { now: [1, 1, 1, 1] }
+    let now = 1_000_000_000u64
+    for n in 0..200 {
+        pace.held = .Some([n.to_u8(), 0, 0, 0])
+        now += 40_000_000
+        pace.run(job(1, 1, 25), mut pipe, now)
+        assert pipe.busy() && pipe.now.len() == 4
+    }
+    assert pipe.next == .Some([199u8, 0, 0, 0].to_vec())
+}
+
+test "pipewire: a fast producer is held to the asked rate and a still one is repeated" {
+    let pace = Pacer {}
+    let pipe = Pipe {}
+    let sent = 0u64
+    for n in 0..1000 {
+        pace.held = .Some([(n % 256).to_u8(), 0, 0, 0])
+        pace.run(job(1, 1, 10), mut pipe, 1_000_000_000 + n * 1_000_000)
+        if pipe.next.take().is_some() { sent += 1 }
+    }
+    // The first interval is half as long, so that a producer in step with it is never just missed.
+    assert sent == 11
+    pace.held = .None
+    pace.run(job(1, 1, 10), mut pipe, 2_300_000_000)
+    assert pipe.next.is_none()
+    pace.run(job(1, 1, 10), mut pipe, 2_600_000_000)
+    assert pipe.next is .Some(again) && again == pace.last
+}
+
+test "pipewire: sound that nobody reads stays short, whole and new" {
+    let pipe = Pipe {}
+    for n in 0..500 { pipe.append(Vec.filled(1920 * 8, (n % 256).to_u8()), SOUND_WAITING) }
+    assert pipe.now.len() <= SOUND_WAITING && pipe.now.len() % 8 == 0 && pipe.now[pipe.now.len() - 1] == 243
+}
+
+test "pipewire: the microphone starts with a reserve, fills gaps with silence and counts both" {
+    let r = Reservoir {}
+    r.add(Vec.filled(1600 * 2, 0.5f32))
+    let (early, _) = r.take(256)
+    assert early == Vec.filled(1024, 0u8)
+    r.add(Vec.filled(1600 * 2, 0.5f32))
+    let (left, right) = r.take(256)
+    assert left.len() == 1024 && right.len() == 1024 && std.bytes.load_u32_le(left, 0) == 0.5f32.to_bits() && r.repaired == 0
+    for _ in 0..20 { r.add(Vec.filled(1600 * 2, 0.5f32)) }
+    assert r.held.len() <= SOUND_MOST * 2 && r.repaired > 0
+}
+
+test "pipewire: a picture is cropped, fitted and refused when it is short" {
+    let v = freemix.io.PipewireRawVideo { format: freemix.io.PW_VIDEO_BGRX, width: 4, height: 4 }
+    let bytes: Vec<u8> = Vec.filled(64, 9u8)
+    assert fit_picture(job(4, 4, 25), v, bytes, 16) is .Some(p) && p.len() == 64 && p[3] == 255
+    assert fit_picture(job(8, 2, 25), v, bytes, 16) is .Some(p) && p.len() == 64
+    assert fit_picture(job(4, 4, 25), v, bytes[0..60], 16).is_none()
+    let cut = job(2, 2, 25)
+    cut.crop = .Some((3, 0, 2, 2))
+    assert fit_picture(cut, v, bytes, 16).is_none()
+    assert picture_job(["640x360", "25", "cursor", "1,2,30,40"]) is .Some(j) && j.cursor && j.crop == .Some((1u64, 2u64, 30u64, 40u64))
+    for bad in ["640", "0x4", "9000x9000"] { assert picture_job([bad.clone(), "25", "bare"]).is_none() }
+}
+
+test "portal: no ending of the dialog makes it open again by itself, and x11 stays local" {
+    for fault in [freemix.io.PortalFault.Cancelled, .Rejected, .Missing, .Ended, .Refused { stage: .Starting }, .Wire(.Truncated)] {
+        assert portal_ending(fault) is .Denied | .Gone | .Unsupported
+    }
+    assert x11_place(":7.1") is .Some(p) && p.path == "/tmp/.X11-unix/X7" && p.screen == 1
+    for bad in ["7", "host:0", ":", ":0/../x", ":1.2.3", ":999999"] { assert x11_place(bad).is_none() }
+}
+
+test "portal: a permission is kept for this user alone, and an empty answer forgets it" {
+    provide { std.sys.MemFs } {
+        keep_token("/state/freemix/screen-3.token", "permission-1")
+        assert read_token("/state/freemix/screen-3.token") == "permission-1"
+        keep_token("/state/freemix/screen-3.token", "")
+        assert read_token("/state/freemix/screen-3.token") == "" && read_token("") == ""
+    }
+}

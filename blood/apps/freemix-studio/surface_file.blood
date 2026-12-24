@@ -1,0 +1,41 @@
+namespace freemix_studio_main
+
+// The control surface file of this console, beside its preferences, so that a
+// first controller can be set up on the page without naming a file. The daemon
+// refuses to start with a file it cannot use, and a show must open even then.
+// So Studio leaves such a file out and says so.
+
+priv const SURFACE_FILE_NAME: str = "control-surfaces.json"
+
+/// None: the daemon is started without control surfaces.
+priv fn studio_surface_file(vars: Vec<(str, str)>, macos: bool) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let env: Map<str, str> = Map.new()
+    for v in vars { env.insert(v.0.clone(), v.1.clone()) }
+    let .Some(prefs) = freemix.studio.studio_preferences_path(env, false, macos) else { return .None }
+    let slash = std.text.rfind(prefs, "/") catch { _ => return .None }
+    if !prefs.starts_with("/") || slash == 0 { return .None }
+    let folder = prefs[0..slash].clone()
+    let path = "${folder}/${SURFACE_FILE_NAME}"
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return .None }
+    let why = surface_file_problem(folder, path)
+    if why.is_empty() { return .Some(path) }
+    std.sys.Stdio.eprintln("freemix-studio: ${path} is not used: ${why}")
+    .None
+}
+
+/// Why the daemon would not take this file, or "".
+priv fn surface_file_problem(folder: str, path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(folder) catch { _ => return "its folder cannot be read" }
+    if (stat.mode & 0o022) != 0 { return "others can write to its folder" }
+    // Whether something is there cannot be told: do not make a file over it.
+    if !(std.sys.Fs.exists(path) catch { _ => return "it cannot be read" }) { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, freemix.automation.SURFACE_MAX_CONFIG_BYTES) catch { _ => return "it cannot be read" }
+    let own = std.sys.Fs.stat(path) catch { _ => return "it cannot be read" }
+    if (own.mode & 0o022) != 0 { return "others can write to it" }
+    let text = bytes.to_str() catch { _ => return "it is not a control surface file" }
+    let document = freemix.automation.SurfaceDocument.read(text) catch { why => return why.message() }
+    if (try document.plan()) is .Err(why) { return why.message() }
+    // An address of a network that is away today would stop the daemon.
+    if document.devices().any({ d => d.midi.is_empty() }) { return "it names network devices; start Studio with --control-surface FILE to use it" }
+    ""
+}

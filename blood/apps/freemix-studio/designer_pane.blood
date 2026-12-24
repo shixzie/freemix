@@ -45,7 +45,7 @@ priv struct DesignerPane {
     lang: freemix.ui.GuideLanguage = .En
 }
 
-priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> DesignerSheet needs { OutputKit } {
+priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> DesignerSheet needs { OutputKit, StudioWords } {
     let controls: Vec<DesignerControl> = []
     let views: Vec<Ref> = []
     let faces: Vec<Face> = []
@@ -104,7 +104,7 @@ priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> Desig
 
 /// Builds the page inside `root`, which must fill the content view of `win`.
 priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
-    needs { OutputKit, freemix.desktop.AppKit } fails { freemix.desktop.DesktopError } {
+    needs { OutputKit, StudioWords, freemix.desktop.AppKit } fails { freemix.desktop.DesktopError } {
     let buttons: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let scenes = picker<u64>(root, "Scene", "Scene to design. / Escena que se diseña.", 16.0, 88.0, 246.0)
@@ -236,7 +236,7 @@ priv fn designer_collect(mut p: DesignerPane, mut s: DesignerState) needs { Outp
     }
 }
 
-priv fn paint_designer_fields(mut p: DesignerPane, s: DesignerState, data: DesignerData, editable: bool) needs { OutputKit } {
+priv fn paint_designer_fields(mut p: DesignerPane, s: DesignerState, data: DesignerData, editable: bool) needs { OutputKit, StudioWords } {
     let section = s.section
     if p.section != .Some(section) {
         for sheet in p.sheets { for view in sheet.views { OutputKit.hide(view, sheet.section != section) } }
@@ -263,7 +263,7 @@ priv fn paint_designer_fields(mut p: DesignerPane, s: DesignerState, data: Desig
     }
 }
 
-priv fn paint_designer_list(mut p: DesignerPane, s: DesignerState, data: DesignerData) needs { OutputKit } {
+priv fn paint_designer_list(mut p: DesignerPane, s: DesignerState, data: DesignerData) needs { OutputKit, StudioWords } {
     // Front to back, as the operator sees them.
     let order = designer_order(s.layers)
     order.reverse()
@@ -299,7 +299,7 @@ priv fn paint_designer_list(mut p: DesignerPane, s: DesignerState, data: Designe
 }
 
 priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, picture: Option<freemix.desktop.CanvasImage>)
-    needs { OutputKit, freemix.desktop.AppKit } {
+    needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
     tool_line(mut p.summary, designer_header(s, data))
     let titles: Vec<(u64, str)> = []
     for row in data.scenes { titles.push((row.scene.value, "${row.name}  (${row.scene.value})")) }
@@ -359,7 +359,7 @@ priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: Designer
 /// and returns the next request. `now` is in nanoseconds. `picture` is drawn
 /// behind the layers; set `state.redraw` when it changes.
 priv fn designer_frame(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, now: u64,
-    picture: Option<freemix.desktop.CanvasImage> = .None) -> Option<DesignerOperation> needs { OutputKit, freemix.desktop.AppKit } {
+    picture: Option<freemix.desktop.CanvasImage> = .None) -> Option<DesignerOperation> needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
     designer_collect(mut p, mut s)
     designer_sync(mut s, data, now)
     if !s.loaded { p.focus = false }

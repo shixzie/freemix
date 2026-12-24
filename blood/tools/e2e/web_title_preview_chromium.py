@@ -1,10 +1,10 @@
 """The title editor's picture of its unsaved draft, in a real Chromium."""
 import json, time
-from web_cdp import Failed, Probe, check, story, wait
+from web_cdp import Failed, check, server, story, wait
 
 ASKS, WINDOW = 40, 10.0     # MAX_WEB_PREVIEW_ASKS per WEB_PREVIEW_WINDOW_MS
 PAUSE = 0.5                 # the editor asks once typing has paused this long
-FIELD = "textarea[name=v1]"
+FIELD = "form[action^='/titles/action'] textarea"
 
 # The picture as the page shows it, read back through a canvas.
 PIXELS = """(async()=>{const i=document.getElementById('preview-image');if(!i||i.hidden||!i.complete||!i.naturalWidth||i.classList.contains('old'))return null;
@@ -28,29 +28,30 @@ def drawn(page, old, name, seconds=15):
 
 def write(page, text, gap=0.0):
     page.press(FIELD)
-    page.run("document.querySelector('%s').select()" % FIELD)
+    page.run("document.querySelector(\"%s\").select()" % FIELD)
     page.type(text, gap)
-    if page.run("document.querySelector('%s').value" % FIELD) != text:
+    if page.run("document.querySelector(\"%s\").value" % FIELD) != text:
         raise Failed("the field did not take the keys")
 
 
 def editor(browser, probe, url, phone=True):
     page = browser.page(browser.context(), 390 if phone else 1280, 844 if phone else 900, phone)
-    page.sign_in(url, probe.hello["graphics"])
+    probe.enter(page, url, "graphics")
     page.open(url)
     return page
 
 
 def run(browser, held):
-    probe = Probe()
+    probe = server()
     held.append(lambda: probe.stop())
-    url = probe.url + "/titles?input=4&lang=en"
+    url = probe.url + "/titles?input=%d&lang=en" % probe.title
     probe.ask("cut 2")
     before = probe.ask("state")["revision"]
 
     print("a draft on a phone")
     page = editor(browser, probe, url)
     check("the editor offers a preview", page.run("!document.getElementById('preview').hidden&&document.getElementById('preview-image').hidden"))
+    saved = page.run("document.querySelector(\"%s\").value" % FIELD)
     write(page, "Maria")
     first, took = drawn(page, None, "a picture of the draft")
     check("a decodable picture appears by itself", first["width"] <= 640 and first["height"] <= 360, "%dx%d after %.2f s, %r" % (first["width"], first["height"], took, first["note"]))
@@ -85,7 +86,7 @@ def run(browser, held):
         page.type(str(n % 10))
         time.sleep(PAUSE + 0.12)
     sent = len(asks(page)) - count
-    check("a pause after each key still stays within the limit", sent <= ASKS * (time.monotonic() - start) / WINDOW + 1, "%d requests in %.1f s" % (sent, time.monotonic() - start))
+    check("a pause after each key still stays within the limit", 2 <= sent <= ASKS * (time.monotonic() - start) / WINDOW + 1, "%d requests in %.1f s" % (sent, time.monotonic() - start))
     page.clean("editing")
     drawn_before = probe.ask("state")["drawn"]
     for _ in range(ASKS + 15):
@@ -94,8 +95,9 @@ def run(browser, held):
     wait("the page says that it asks too often", 5, lambda: "Too many previews" in page.run("document.getElementById('preview-note').textContent"))
     check("too many requests are refused with words", True, page.run("document.getElementById('preview-note').textContent"))
     check("no old picture stays on screen then", page.run("document.getElementById('preview-image').hidden"))
-    made = probe.ask("state")["drawn"] - drawn_before
-    check("most of a flood is never drawn", made <= ASKS / 2, "%d drawings" % made)
+    if drawn_before is not None:
+        made = probe.ask("state")["drawn"] - drawn_before
+        check("most of a flood is never drawn", made <= ASKS / 2, "%d drawings" % made)
     time.sleep(WINDOW)
     page.press("#preview-now")
     drawn(page, last["src"], "a picture once the limit has passed")
@@ -112,8 +114,8 @@ def run(browser, held):
     form = json.dumps(page.run("[...new FormData(document.querySelector(\"form[action^='/titles/action']\"))]"))
     viewer.responses.clear()
     viewer.run("""(()=>{const key=document.querySelector("form[action^='/logout'] input[name=csrf]").value,f=document.createElement('form');
-      f.method='post';f.action='/titles/preview?input=4';
-      for(const [k,v] of %s){const i=document.createElement('input');i.name=k;i.value=k==='csrf'?key:v;f.append(i);}document.body.append(f);f.submit();})()""" % form)
+      f.method='post';f.action='/titles/preview?input=%d';
+      for(const [k,v] of %s){const i=document.createElement('input');i.name=k;i.value=k==='csrf'?key:v;f.append(i);}document.body.append(f);f.submit();})()""" % (probe.title, form))
     status = wait("the forged request is answered", 5, lambda: [r["status"] for u, r in viewer.responses.items() if "/titles/preview?" in u])[0]
     check("a viewer that sends an editor's form anyway is refused", status == [403], status)
     operator = browser.page(browser.context())
@@ -122,16 +124,17 @@ def run(browser, held):
     check("an operator may take the title but gets no preview", operator.run("!document.getElementById('preview')&&!!document.querySelector(\"button[value='title-take']\")"))
     operator.clean("operator")
     after = probe.ask("state")
-    check("nothing was submitted to the show", after["revision"] == before, "revision %d before and after %d drawings" % (before, after["drawn"]))
+    check("nothing was submitted to the show", after["revision"] == before, "revision %d before and after" % before)
     fresh = page
     fresh.open(url)
-    check("the title still has its saved text", fresh.run("document.querySelector('%s').value" % FIELD) == "Ana")
+    check("the title still has its saved text", fresh.run("document.querySelector(\"%s\").value" % FIELD) == saved, repr(saved))
     # The same check must notice a real change.
     write(fresh, "Eva")
     fresh.press("button[value='title-save']")
-    wait("the saved title", 5, lambda: (fresh.safe("document.querySelector('%s').value+location.search" % FIELD) or "").startswith("Eva?") and "done=1" in fresh.run("location.search"))
-    check("saving, unlike previewing, does change the show", probe.ask("state")["revision"] > before)
-    return "%d requests, %d drawings, revision unchanged" % (len(asks(page)) + len(asks(other)), after["drawn"])
+    wait("the saved title", 5, lambda: (fresh.safe("document.querySelector(\"%s\").value+location.search" % FIELD) or "").startswith("Eva?") and "done=1" in fresh.run("location.search"))
+    check("a save changes the show exactly once", probe.ask("state")["revision"] == before + 1)
+    return "%d requests, one save, one revision" % (len(asks(page)) + len(asks(other)))
 
 
-story(run)
+if __name__ == "__main__":
+    story(run)

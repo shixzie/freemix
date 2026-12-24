@@ -22,7 +22,7 @@ const PLACE_FEATURES: [str; 7] = ["abvm", "blwm", "curs", "dist", "kern", "mark"
 
 /// The face as the matching code sees it when it runs GPOS.
 fn LayoutFace.placing(face: LayoutFace) -> LayoutFace {
-    LayoutFace { gsub: face.gpos, gsub_end: face.gpos_end, wide: 9, ..face.clone() }
+    LayoutFace { gsub: face.gpos, gsub_end: face.gpos_end, swaps: face.gpos_swaps, wide: 9, ..face.clone() }
 }
 
 /// Whether GPOS has a feature called `tag` for any script.
@@ -58,6 +58,8 @@ fn ShapePlan.read_places(mut plan: ShapePlan, data: [u8], own: LayoutFace, tags:
     }
     if old_kern { stage.retain { x => x.actual != 2 } }
     stage.sort_by_key { x => x.index }
+    // Pairs, alone or in a context, are what may kern against a space.
+    for one in stage { if one.actual == 2 || one.actual == 7 || one.actual == 8 { plan.gaps.push(one) } }
     plan.places = move stage
 }
 
@@ -330,6 +332,9 @@ fn Shaper.push_items(
     // Signs of these scripts keep whatever advance the face gives them, and
     // stand where it draws them if it has no anchor for them.
     let keeps = model == MODEL_FIRST || model == MODEL_INDIC || model == MODEL_KHMER
+    // So does every mark of a face that places glyphs itself: it stands after
+    // its base, and is drawn to the left of there.
+    let placed = assets.fonts[face].face.layout.gpos != 0
     let classes = assets.fonts[face].face.layout.classes != 0
     let heights = run.heights()
     let over: Vec<bool> = []
@@ -365,7 +370,7 @@ fn Shaper.push_items(
         let fresh = group != .Some(item.group)
         if over[i] {
             let hung = !m.joined && m.to.is_some()
-            if hung || keeps {
+            if hung || keeps || placed {
                 s.push_over(face, item.glyph, item.ch, origins[i] - origins[base], heights[i])
             } else {
                 s.hang_mark(assets, face, item.glyph, item.ch, 0, (item.ligature, item.part))
@@ -409,4 +414,92 @@ fn Shaper.push_items(
 fn Shaper.push_over(mut s: Shaper, face: u64, glyph: u64, ch: u32, dx: i64, dy: i64) {
     let .Some(at) = s.base else { return }
     s.out.push(ShapedGlyph { ch, face, glyph, advance: 0, kern: 0, dx, dy, mark: true, joined: true, dots: false, breaks: false, missing: 0, ..s.out[at] })
+}
+
+/// Kerns across spaces. A space draws nothing, so its own width takes up all
+/// that the rules move between the glyphs around it.
+fn Shaper.close_gaps(mut s: Shaper, assets: TitleAssets, from: u64) {
+    let at = from
+    while at < s.out.len() {
+        let space = s.out[at]
+        let first = at
+        while at < s.out.len() && s.out[at].kind == .Space && s.out[at].face == space.face && s.out[at].level == space.level { at += 1 }
+        if at == first {
+            at += 1
+            continue
+        }
+        if space.face == BUILTIN_FACE { continue }
+        // The letter before with its marks, then the spaces, then the next letter.
+        let start = first
+        while start > from && first - start < MAX_RULE_GLYPHS && s.out[start - 1].kind == .Ink && s.out[start - 1].face == space.face && s.out[start - 1].level == space.level {
+            start -= 1
+            if !s.out[start].mark { break }
+        }
+        if start < first && s.out[start].mark { start = first }
+        let end = at
+        let script = if start < first { s.out[start].script } else { 0 }
+        if end < s.out.len() && s.out[end].kind == .Ink && s.out[end].face == space.face && s.out[end].level == space.level && !s.out[end].dots {
+            let next = s.out[end].script
+            if script == 0 { script = next }
+            if next == 0 || next == script { end += 1 }
+        }
+        if (start < first || end > at) && end - start <= MAX_RULE_GLYPHS && !(start < first && s.out[start].dots) { s.close_gap(assets, start, first, at, end, script) }
+    }
+}
+
+/// Kerns `start..end`, of which `first..last` are spaces.
+fn Shaper.close_gap(mut s: Shaper, assets: TitleAssets, start: u64, first: u64, last: u64, end: u64, script: u64) {
+    let face = s.out[first].face
+    let rtl = s.out[first].level % 2 == 1
+    let chosen = s.plan(assets, face, script)
+    let old = !assets.fonts[face].face.kern_pairs.is_empty()
+    if s.plans[chosen].gaps.is_empty() && !old { return }
+    // Room that opens before each glyph in reading order, and after the last.
+    let room: Vec<i64> = Vec.filled(end - start + 1, 0i64)
+    if !s.plans[chosen].gaps.is_empty() && s.steps > 0 {
+        let run = SubstRun { items: [], steps: s.steps, room: 0, next_ligature: 1, damaged: false, exhausted: false, rtl }
+        for i in start..end {
+            let g = s.out[i]
+            run.items.push(ShapeItem {
+                glyph: g.glyph, ch: g.ch, group: i, mark: g.mark, class: assets.fonts[face].face.layout.class_of(assets.fonts[face].face.data, g.glyph, g.mark),
+                mask: MASK_ALL, ligature: 0, part: 0, parts: 1, joiner: 0, role: ROLE_NONE, main: false, source: i,
+            })
+            run.moves.push(GlyphMove { x: 0, y: 0, advance: 0 })
+        }
+        let rules = assets.fonts[face].face.layout.placing()
+        run.apply(assets.fonts[face].face.data, rules, s.plans[chosen].gaps)
+        s.steps = run.steps
+        if run.damaged { s.report(TextShapeIssue.DamagedRules) }
+        if run.exhausted {
+            s.report(TextShapeIssue.TooComplex)
+            return
+        }
+        for i in 0..run.moves.len() {
+            if s.out[start + i].mark { continue }
+            let m = run.moves[i]
+            room[i] += if rtl { m.advance - m.x } else { m.x }
+            room[i + 1] += if rtl { m.x } else { m.advance - m.x }
+        }
+    }
+    if old {
+        let before: Option<u64> = .None
+        for i in start..end {
+            if s.out[i].mark { continue }
+            let glyph = s.out[i].glyph
+            if before is .Some(k) { room[i - start] += if rtl { assets.fonts[face].face.kerning(glyph, k) } else { assets.fonts[face].face.kerning(k, glyph) } }
+            before = .Some(glyph)
+        }
+    }
+    // The letters on both sides were placed already: only the gap is new.
+    for i in first..last {
+        let more = room[i - start] + (if i + 1 == last { room[i + 1 - start] } else { 0 }) + (if i == first && first > start { room_by_marks(room, first - start) } else { 0 })
+        s.out[i].advance = std.num.max(s.out[i].advance.to_i64() + more, 0).to_u64()
+    }
+}
+
+/// Room that marks between a letter and the space after it stand in.
+fn room_by_marks(room: [i64], until: u64) -> i64 {
+    let out: i64 = 0
+    for i in 1..until { out += room[i] }
+    out
 }

@@ -283,7 +283,7 @@ priv fn read_conn(mut w: Web, i: u64, config: LiveWebConfig, now: u64) needs {
         .Refused { status } => reply(mut w.conns[i], status, "", "", now),
         .Ready { request } => {
             if w.conns[i].lan {
-                route_lan(mut w.conns[i], mut w.viewers, request, now)
+                route_lan(mut w.conns[i], mut w.viewers, config.languages.view_of(), request, now)
             } else if config.hls is .Some(l) {
                 route_hls(mut w.conns[i], w.routes, l.token, request, now)
             }
@@ -308,7 +308,7 @@ priv fn route_hls(mut c: Conn, routes: Vec<Route>, token: WebSecret, r: Request,
     reply(mut c, 404, "", "", now)
 }
 
-priv fn route_lan(mut c: Conn, mut v: Viewers, r: Request, now: u64) needs { std.sys.Fs, std.sys.Random } {
+priv fn route_lan(mut c: Conn, mut v: Viewers, languages: [ViewerLanguage], r: Request, now: u64) needs { std.sys.Fs, std.sys.Random } {
     let query = std.text.find(r.path, "?") ?? r.path.len()
     let path = r.path[0..query].clone()
     let reads = r.method == "GET" || r.method == "HEAD"
@@ -318,7 +318,7 @@ priv fn route_lan(mut c: Conn, mut v: Viewers, r: Request, now: u64) needs { std
             return
         }
         let pin = match v.access { .Some(a) => a.pin is .Some(_), .None => false }
-        let page = viewer_page(pin)
+        let page = viewer_page(pin, viewer_tag(r.path, r.accept, languages), languages)
         head(mut c, 200, "text/html; charset=utf-8", page.len(), page_headers(), now)
         if r.method == "GET" { c.tx.push_str(page) }
     } else if path == "/v1/live/session" {

@@ -1,0 +1,19 @@
+namespace freemix_cli_main
+
+test "intercom: an agent reads the channels and writes one back" {
+    let channel = freemix.protocol.IntercomChannel {
+        number: 2, name: "Cameras", feed: .Aux { number: 3 }, feed_gain_millidb: -6_000, talk_gain_millidb: 0, dim: true,
+        members: [freemix.protocol.IntercomMember { input: aut_input(4), muted: true }], listener: .Some(aut_input(5)), output: .None, page: true,
+    }
+    let page = freemix.protocol.AudioRoutesMessage {
+        request_id: "r1", server: aut_server(), revision: 7, locked: false, channels: [channel.clone()],
+        talkers: [freemix.protocol.IntercomTalker { channel: 2, input: aut_input(4), held: true }],
+        patch: .Some(freemix.protocol.AudioPatch { channels: 8, routes: [freemix.protocol.AudioPatchRoute { bus: 0, side: .Right, channel: 7, gain_millidb: 0 }] }),
+    }
+    let text = aut_reply("audioRoutes.get", "{}", .AudioRoutes(page))
+    assert text.contains("\"feed\":\"aux3\"") && text.contains("\"talking\":[{\"input\":\"4\",\"held\":true}]") && text.contains("\"bus\":\"program\"")
+    let args = "{'channel':2,'name':'Cameras','feed':'aux3','feedGainMillidb':-6000,'talkGainMillidb':0,'dim':true,'members':[{'input':'4','muted':true}],'listener':'5','page':true}"
+    assert aut_change("audioRoutes.putChannel", args) == .Some(.AudioRoute { operation: .PutChannel { channel } })
+    assert aut_refusal("audioRoutes.key", "{'channel':9,'input':'4','generation':'0','down':true}") == "invalid_argument"
+    assert aut_refusal("audioRoutes.setPatch", "{'channels':2,'routes':[{'bus':'program','side':'left','channel':2,'gainMillidb':0}]}") != ""
+}

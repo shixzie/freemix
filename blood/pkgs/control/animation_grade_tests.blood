@@ -1,0 +1,60 @@
+namespace freemix.control
+
+priv fn agk_grading(lut: bool) -> freemix.model.LayerGradeAssignment {
+    let depth: Option<freemix.color.GradeDepth> = if lut { .Some(freemix.color.GradeDepth { lut: .Some(freemix.color.GradeLutUse { lut: 1, mix: 600 }) }) } else { .None }
+    freemix.model.LayerGradeAssignment { source: .Inline { values: freemix.model.GradeValues { exposure_millistops: 250, depth } },
+        target: freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 5 }, layer: freemix.types.LayerId { value: 1 } } }
+}
+
+test "grade keys: a graded layer names its numbers, and other keys are refused" {
+    let show = kfd_show(2)
+    show.grading.layers = [agk_grading(true)]
+    let query = freemix.protocol.AnimationQuery { owner: kfd_scene_owner(), part: .Targets, offset: 0, at: .Some(7) }
+    let .Ok(page) = kfd_ask(show, 7, query) else { assert false; return }
+    page.validate()?
+    let .Targets { targets, .. } = page.reply else { assert false; return }
+    let .Some(own) = targets[0].grade.clone() else { assert false; return }
+    assert own.len() == 23 && own[0] == 250 && own[3] == 6_500 && own[13] == 1_000_000 && own[22] == 600 && targets[1].grade.is_none()
+    let line = std.json.encode(targets[1])
+    assert !line.contains("grade") && std.json.decode<freemix.protocol.AnimationTarget>(std.json.encode(targets[0]))? == targets[0]
+    let cases: [(u64, str, str, str); 7] = [
+        (1, "grade_exposure", "0,-500,2;30,700,20", ""), (1, "grade_lut_mix", "0,0,0;30,1000,0", ""),
+        (2, "grade_exposure", "0,0,0", "no_such_grade"), (1, "grade_exposure", "0,10001,0", "out_of_range"),
+        (1, "grade_power", "0,0,0", "out_of_range"), (1, "grade_curves", "0,0,0", "invalid_animation_change"),
+        (1, "x", "0,5,2", "invalid_animation_change"),
+    ]
+    for c in cases { assert kfd_refusal(show, kfd_change(kfd_scene_owner(), [kfd_track(c.0, c.1, c.2)])) == c.3 }
+    show.grading.layers = [agk_grading(false)]
+    assert kfd_refusal(show, kfd_change(kfd_scene_owner(), [kfd_track(1, "grade_lut_mix", "0,0,0")])) == "no_such_grade"
+}
+
+test "grade keys: a save is journaled, reads back exactly, and undo and redo restore it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = aia_core()?
+        let peer = pc_caller(.Graphics)
+        let target: freemix.protocol.GradeDeskTarget = .Layer { scene: 5, layer: 1 }
+        let values = freemix.protocol.GradeDeskValues { exposure: 100, contrast: 1_000, saturation: 1_000, temperature: 6_500, tint: 0 }
+        let graded = pc_cmd("grade", "grade", .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Set { target, values } } })
+        graded.expected_revision = .Some(0)
+        assert pc_accepted_revision(recovery_submit(mut core, peer, graded)?) == 1
+        let start = aia_state(core)
+        let sent = [kfd_track(1, "grade_exposure", "0,-500,2;30,700,20"), kfd_track(1, "grade_gain_red", "0,1000000,0;30,1500000,0")]
+        let cmd = aia_cmd("keys", 1, kfd_change(kfd_scene_owner(), sent.to_vec()))?
+        assert pc_accepted_revision(recovery_submit(mut core, peer, cmd)?) == 2
+        let saved = aia_state(core)
+        let .Ok(page) = kfd_ask(core.show(), 2, freemix.protocol.AnimationQuery { owner: kfd_scene_owner(), part: .Tracks, offset: 0 }) else { assert false; return }
+        page.validate()?
+        assert page.reply is .Tracks { tracks, .. } && tracks.contains(sent[0]) && tracks.contains(sent[1])
+        let back = recover_control_core(aia_config(), AIA_ROOT)?
+        // Titles come back unloaded, so only the scenes are compared.
+        assert back.revision() == 2 && back.show().scenes == core.show().scenes && saved != start
+        let (_, history) = aia_event(core)?
+        let .Some(edit) = history.next_undo else { assert false; return }
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), pc_cmd("undo", "undo", .Undo { expected_edit: edit }))?) == 3
+        assert aia_state(core) == start
+        let (_, undone) = aia_event(core)?
+        let .Some(again) = undone.next_redo else { assert false; return }
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), pc_cmd("redo", "redo", .Redo { expected_edit: again }))?) == 4
+        assert aia_state(core) == saved
+    }
+}

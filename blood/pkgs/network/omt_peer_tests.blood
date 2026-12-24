@@ -494,7 +494,13 @@ test "omt peer: discovery lists sources but only an approval can choose one" {
         for now in 0..4 { d.pump(now) }
         let .Some(server) = OmtLink.accept(door)? else { assert false; return }
         let .Data { bytes } = OmtLink.recv(server.id, 9_999)? else { assert false; return }
-        assert omt_frame_text(bytes.view_of()) == .Some(OmtAddress.new("studio", "Program", 6_400).to_xml())
+        // The subscription leaves first, and with the connection itself.
+        let first = OmtFrame.encode(.Metadata(OmtMetadataFrame.new(OMT_SUBSCRIBE_METADATA)?))?
+        assert bytes[0..first.len()] == first
+        assert omt_frame_text(bytes[first.len()..]) == .Some(OmtAddress.new("studio", "Program", 6_400).to_xml())
+        // Asking again means a new connection, and not before its time.
+        d.ask_again(4_000)
+        assert d.phase() == .Connected && SimWire.dials() == 1
         let approval = OmtApproval { ip: sim_ip(2), port: .None, name: .Some("cam (One)") }
         let r = OmtIntake.new(approval, OmtIntakeConfig {})?
         r.pump(0)

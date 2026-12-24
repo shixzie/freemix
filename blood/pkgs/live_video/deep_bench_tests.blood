@@ -1,0 +1,237 @@
+namespace freemix.live_video
+
+// Times one frame of the linear renderer, stage by stage. It does nothing
+// unless FM_DEEP_BENCH names the file to append the table to, and its numbers
+// mean something only in a release build on an idle machine: run it with
+// tools/e2e/deep_speed.sh.
+
+/// What the timed work changes.
+priv struct DeepDesk { out: freemix.compositor.FloatPicture, work: freemix.compositor.FloatPicture, cache: Cache, linear: Cache, wall: Cache }
+
+priv struct DeepBench {
+    w: u64
+    h: u64
+    rows: Vec<str> = []
+    taken: Vec<u64> = []
+    warm: bool = false
+    sum: u64 = 0
+    start: u64 = 0
+    allocs: u64 = 0
+    fresh: u64 = 0
+}
+
+/// `while b.more(..) { one turn }`: a warm-up, then up to 40 turns or a second,
+/// then a row of the table. `bytes` is what one turn reads and writes.
+priv fn DeepBench.more(mut b: DeepBench, name: str, bytes: u64) -> bool {
+    let now = std.perf.now_ns()
+    if b.start != 0 {
+        if b.warm {
+            b.taken.push(now - b.start)
+            b.sum += now - b.start
+        }
+        b.warm = true
+        b.allocs = std.perf.heap_allocs() - b.allocs
+        b.fresh = std.perf.heap_bytes() - b.fresh
+        if b.taken.len() >= 40 || (b.sum >= 1_000_000_000 && b.taken.len() >= 3) {
+            b.taken.sort()
+            let n = b.taken.len()
+            b.rows.push("${b.h}p | ${name} | ${db_ms(b.taken[0])} | ${db_ms(b.taken[n / 2])} | ${db_ms(b.taken[n - 1])} | ${bytes / 1_000_000} | ${b.allocs} | ${b.fresh / 1_000_000}")
+            b.taken.clear()
+            b.warm = false
+            b.sum = 0
+            b.start = 0
+            return false
+        }
+    }
+    b.allocs = std.perf.heap_allocs()
+    b.fresh = std.perf.heap_bytes()
+    b.start = std.perf.now_ns()
+    true
+}
+
+priv fn db_ms(ns: u64) -> str {
+    let part = ns / 10_000 % 100
+    "${ns / 1_000_000}.${if part < 10 { "0" } else { "" }}${part}"
+}
+
+/// A busy 10-bit picture: every column and line its own code, in every format a reader or a peer hands over.
+priv fn db_clip(id: u64, p: freemix.types.PixelFormat, w: u64, h: u64, color: freemix.types.ColorMetadata) -> freemix.render.SourceFrame {
+    let data: Vec<u8> = []
+    if p == .Ayuv64 {
+        for y in 0..h { for x in 0..w {
+            data.push(255)
+            data.push(255)
+            dp_push(mut data, (64 + (x + y * 3) % 877).to_u32())
+            dp_push(mut data, (448 + (x / 8 + y) % 128).to_u32())
+            dp_push(mut data, (448 + (x + y / 8) % 128).to_u32())
+        } }
+    } else if p == .P010 {
+        for y in 0..h { for x in 0..w { dp_push(mut data, (64 + (x + y * 3) % 877).to_u32()) } }
+        for i in 0..w * h / 2 { dp_push(mut data, (448 + i % 128).to_u32()) }
+    } else if p == .Rgba64 {
+        for y in 0..h { for x in 0..w {
+            for k in 0..3u64 { dp_push(mut data, ((x + y * 3 + k * 200) % 1024).to_u32()) }
+            data.push(255)
+            data.push(255)
+        } }
+    } else {
+        for y in 0..h { for x in 0..w {
+            for k in 0..3u64 { data.push(((x + y * 3 + k * 50) & 255).to_u8()) }
+            data.push(255)
+        } }
+    }
+    fl_frame(id, p, w, h, color, move data)
+}
+
+/// Program: a graded 10-bit clip, a second one as picture in picture, and a
+/// title. `virtual` puts the two clips in a virtual set instead of a scene.
+priv fn db_show(w: u64, h: u64, virtual: bool, graded_clip: bool)
+    -> (freemix.engine.ShowState, freemix.model.Project) fails { freemix.titles.InstantiateError } {
+    let title = tp_template()
+    title.width = w.to_u32()
+    title.height = h.to_u32()
+    title.elements[0].bounds = freemix.titles.Bounds.new((w / 10).to_i32(), (h * 3 / 4).to_i32(), (w / 2).to_u32(), (h / 6).to_u32())
+    let show = tp_show(title)?
+    let full = vs_place(1, 2, 0, 0, w.to_u32(), h.to_u32())
+    let small = vs_place(2, 4, (w * 5 / 8).to_i32(), (h / 16).to_i32(), (w / 3).to_u32(), (h / 3).to_u32())
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: [full, small] })
+    let second = show.inputs[1].clone()
+    second.id = vid(4)
+    show.inputs.push(second)
+    for i in [1u64, 3] { show.inputs[i].source = .Device { stable_key: "clip${i}" } }
+    show.inputs[0].source = .Scene { scene: freemix.types.SceneId { value: 1 } }
+    show.switcher.mixes[0].program = .Input(vid(1))
+    show.switcher.mixes[0].preview = .Some(.Input(vid(4)))
+    if virtual {
+        let set = freemix.model.VirtualSet.for_scene(freemix.types.SceneId { value: 1 })
+        set.layers = [freemix.model.VirtualSetLayer { layer: vs_id(1), role: .Background }, freemix.model.VirtualSetLayer { layer: vs_id(2), role: .Talent }]
+        set.presets[0].pose = freemix.model.VirtualSetPose { zoom: 1_200 }
+        show.virtual_sets.push(set)
+    }
+    if graded_clip {
+        show.grading.inputs = [freemix.model.InputGradeAssignment { input: vid(2),
+            source: .Inline { values: freemix.model.GradeValues { exposure_millistops: 300 } } }]
+    }
+    let project = mv_project(freemix.model.MultiviewDefinition {
+        columns: 2, rows: 2, sources: [freemix.model.MultiviewSource.Program, .Preview, mv_input(2), mv_input(4)]
+    })
+    project.settings.video.dims = freemix.types.VideoDimensions { width: w, height: h }
+    (show, project)
+}
+
+priv fn db_layer(w: u64, h: u64) -> freemix.compositor.LayerSpec {
+    freemix.compositor.LayerSpec { scale_width: w, scale_height: h, alpha_mode: .Premultiplied }
+}
+
+priv fn db_run(mut b: DeepBench) needs { Raster, Bands } fails { VideoError, freemix.titles.InstantiateError } {
+    let (w, h) = (b.w, b.h)
+    let n = w * h
+    let (show, project) = db_show(w, h, false, false)?
+    let run = float_run(live_float())
+    let blank = freemix.compositor.FloatPicture.solid(8, 8, [0.0, 0.0, 0.0, 1.0])
+    let d = DeepDesk { out: blank.clone(), work: move blank, cache: Cache.new(), linear: Cache.new(), wall: Cache.new() }
+    d.linear.linear.enabled = true
+    d.wall.linear.enabled = true
+    let c = begin(mut Cache.new(), show, project, w, h)?
+    let sdr = freemix.types.BT709_LIMITED
+    let clip = db_clip(2, .Ayuv64, w, h, sdr)
+    let other = db_clip(4, .Ayuv64, w, h, sdr)
+
+    for (name, p, color, size) in [("in RGBA8 BT.709", freemix.types.PixelFormat.Rgba8, sdr, 4u64), ("in AYUV64 BT.709", .Ayuv64, sdr, 8),
+        ("in AYUV64 HLG", .Ayuv64, DEEP_HLG, 8), ("in AYUV64 PQ", .Ayuv64, DEEP_PQ, 8), ("in RGBA64 BT.709", .Rgba64, sdr, 8),
+        ("in P010 BT.709 (peer)", .P010, sdr, 3)] {
+        let f = db_clip(2, p, w, h, color)
+        while b.more(name, n * (size + 16)) { float_done(float_decode(run, f.frame, .None, w, h, false)?) }
+    }
+    while b.more("in AYUV64 scaled to a 1/2 cell", n / 4 * 24) { float_done(float_decode(run, clip.frame, .None, w / 2, h / 2, false)?) }
+
+    let base = float_decode(run, clip.frame, .None, w, h, false)?
+    let top = float_decode(run, other.frame, .None, w, h, false)?
+    let veil = top.clone()
+    for i in 0..veil.data.len() { veil.data[i] = veil.data[i] * 0.5 }
+    d.out = base.clone()
+    let kept: HeldImage = .Light(base.clone())
+    while b.more("clear canvas", n * 16) { float_done(float_solid(run, c, 0, 0, 0, 255)?) }
+    while b.more("layer opaque, whole canvas", n * 48) { float_paint(c, mut d.out, db_layer(w, h), base, 1.0)? }
+    while b.more("layer with alpha, whole canvas", n * 48) { float_paint(c, mut d.out, db_layer(w, h), veil, 0.7)? }
+    let small = db_layer(w / 3, h / 3)
+    small.translation_x = (w / 2).to_i64()
+    while b.more("layer scaled to 1/3 (PiP)", n / 9 * 96) { float_paint(c, mut d.out, small, top, 1.0)? }
+    let turned = db_layer(w, h)
+    turned.rotation_millidegrees = 5_000
+    while b.more("layer turned 5 degrees", n * 96) { float_paint(c, mut d.out, turned, top, 1.0)? }
+    while b.more("hold or bus feed read back", n * 32) { float_done(held_light(run, c, kept, true)?) }
+    let own = db_clip(3, .Rgba8, w, h, FULL_709)
+    while b.more("title or bars, 8-bit codes to light", n * 20) { float_done(float_own(run, c, own.frame)?) }
+
+    let values = freemix.model.GradeValues { exposure_millistops: 300 }
+    while b.more("grade: exposure", n * 32) {
+        float_done(float_graded(mut d.cache, run, show, 0, 0, .Inline { values }, held_light(run, c, kept, true)?)?)
+    }
+    while b.more("grade: light to signal only", n * 32) {
+        d.work = held_light(run, c, kept, true)?
+        float_to_signal(run, mut d.work)
+    }
+    let signal = d.work.clone()
+    while b.more("grade: signal to light only", n * 32) {
+        d.work = held_light(run, c, .Light(signal.clone()), true)?
+        float_to_light(run, mut d.work)
+    }
+
+    while b.more("out RGBA8 with dither", n * 20) { let _ = float_write(c, live_float(), base)?.data.len().black_box() }
+    for (name, color) in [("out P010 BT.709 with dither", DEEP_SDR), ("out P010 HLG with dither", DEEP_HLG), ("out P010 PQ with dither", DEEP_PQ)] {
+        while b.more(name, n * 19) { let _ = float_write(c, deep_options(color), base)?.data.len().black_box() }
+    }
+
+    let sources = [move clip, move other]
+    while b.more("8-bit show: Program, 2 clips + title", 0) {
+        let _ = render_on(mut d.cache, show, project, sources, .Program, w, h)?.data.len().black_box()
+    }
+    while b.more("whole: Program, 2 clips + title, P010", 0) {
+        let _ = render_deep_on(mut d.linear, show, project, sources, .Bus(.Program), w, h, deep_options(DEEP_SDR))?.data.len().black_box()
+    }
+    let (rich, _) = db_show(w, h, false, true)?
+    while b.more("whole: the same with a graded clip", 0) {
+        let _ = render_deep_on(mut d.linear, rich, project, sources, .Bus(.Program), w, h, deep_options(DEEP_SDR))?.data.len().black_box()
+    }
+    let (set, _) = db_show(w, h, true, true)?
+    while b.more("whole: the same in a virtual set", 0) {
+        let _ = render_deep_on(mut d.linear, set, project, sources, .Bus(.Program), w, h, deep_options(DEEP_SDR))?.data.len().black_box()
+    }
+    while b.more("MultiView 2x2 of the graded show, RGBA8", 0) {
+        let made = multiview_on(mut d.wall, rich, project, sources, 1, .Multiview, w, h, .None, .None) catch { _ => fail VideoError.Encode }
+        assert made.failures.is_empty()
+    }
+    while b.more("wall: one Program cell", 0) { let _ = render_on(mut d.wall, rich, project, sources, .Program, w / 2, h / 2)?.data.len().black_box() }
+    while b.more("wall: one clip cell", 0) { let _ = render_on(mut d.wall, rich, project, sources, .Input(vid(4)), w / 2, h / 2)?.data.len().black_box() }
+    let plan = multiview_plan(project, 1, .Multiview, w, h) catch { _ => fail VideoError.Encode }
+    let .Some(main) = rich.switcher.mix(1) else { fail VideoError.MissingBus }
+    let state = overlay_state(d.wall.mixes, c, rich, plan, main, .None, .None)
+    while b.more("wall: names", 0) { let _ = wall_label_rasters(d.wall.assets, plan, state).len().black_box() }
+    let labels = wall_label_rasters(d.wall.assets, plan, state)
+    let wall = solid(c, 0, 0, 0, 255)
+    while b.more("wall: borders, names and meters", 0) { freemix.compositor.draw_multiview_overlays_with(plan, state, labels, mut wall.data) }
+    while b.more("wall: black canvas", 0) { let _ = solid(c, 0, 0, 0, 255).data.len().black_box() }
+    let cell = db_clip(3, .Rgba8, w / 2, h / 2, FULL_709)
+    while b.more("wall: copy of four cells", 0) {
+        for at in plan.cells { paint_cell(mut wall.data, w, at.cell, cell.frame.data, w / 2 - 8, h / 2 - 8) }
+    }
+    assert d.linear.linear.fallbacks == 0 && d.wall.linear.fallbacks == 0
+}
+
+test "deep bench: times each stage of a frame, when asked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(path) = std.sys.Env.var_non_empty("FM_DEEP_BENCH") else { return }
+        let text = "size | stage | best ms | median ms | worst ms | MB touched | allocations | MB allocated\n"
+        for (w, h) in [(1920u64, 1080u64), (3840, 2160)] {
+            if w > 1920 && std.sys.Env.var_non_empty("FM_DEEP_SMALL").is_some() { continue }
+            let one = DeepBench { w, h }
+            provide { Raster.Cpu, Bands.Inline } { db_run(mut one)? }
+            let all = DeepBench { w, h }
+            provide { Raster.Cpu, Bands.Pooled } { db_run(mut all)? }
+            for row in one.rows { text = "${text}one thread ${row}\n" }
+            for row in all.rows { text = "${text}pooled ${row}\n" }
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}

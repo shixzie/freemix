@@ -1,0 +1,156 @@
+namespace freemix.live_audio
+
+// Rendered samples of the real mixer. Inputs 1 to 3 are constant, so every
+// expected value can be added up by hand.
+
+priv struct Party {
+    c: Call
+    plain: LiveAudio
+    others: Vec<Headphones> = []
+}
+
+priv fn party(p: freemix.model.Project, show: freemix.engine.ShowState) -> Party fails { RenderError } {
+    let x = Party { c: call_with(p, show)?, plain: LiveAudio.new(p, show)? }
+    x.c.phones.push(worn()?)
+    x.others.push(worn()?)
+    move x
+}
+
+/// One tick, and the same tick in a mixer that knows no intercom.
+priv fn party_full(mut x: Party, levels: [f32; 3], guests: [ReturnPlan], talk: [TalkBlock], caller: Option<IntercomCaller>)
+    fails { RenderError } {
+    let blocks = [constant(1, levels[0]), constant(2, levels[1]), constant(3, levels[2])]
+    let _ = x.c.a.render_with_intercom(x.c.p, x.c.show, blocks, [], mut x.c.phones, mut x.c.r, guests, [], talk, caller)?
+    let quiet = x.c.show.clone()
+    quiet.intercom = []
+    let _ = x.plain.render_with_headphones(quiet, blocks, [], mut x.others)?
+    x.c.show.current_frame += 1
+}
+
+priv fn party_tick(mut x: Party, levels: [f32; 3]) fails { RenderError } { party_full(mut x, levels, [], [], .None)? }
+
+/// Everything that is recorded, streamed, monitored or sent on.
+priv fn party_same(x: Party, outputs: [u64]) -> bool {
+    let same = same_bits(x.c.a.master(), x.plain.master()) && same_bits(x.c.a.program(), x.plain.program()) &&
+        same_bits(x.c.a.monitor(), x.plain.monitor()) && same_bits(x.c.phones[0].block(), x.others[0].block())
+    for bus in 1..=7u64 { if !(x.c.a.aux(bus) is .Some(m) && x.plain.aux(bus) is .Some(n) && same_bits(m, n)) { same = false } }
+    for id in outputs { if !(x.c.a.output(oid(id)) is .Some(m) && x.plain.output(oid(id)) is .Some(n) && same_bits(m, n)) { same = false } }
+    same
+}
+
+priv fn party_channel(feed: freemix.model.IntercomFeed) -> freemix.model.IntercomChannel {
+    freemix.model.IntercomChannel { number: 1, name: "Cameras", feed, dim: false }
+}
+
+priv fn press(mut show: freemix.engine.ShowState, id: u64, channel: u8 = 1) {
+    let .Some(row) = show.input_index(iid(id)) else { return }
+    show.intercom_keys.push(freemix.engine.IntercomKey { channel, input: iid(id), generation: show.inputs[row].generation, until_frame: .None })
+}
+
+test "intercom: talk reaches the channel and no bus, output, monitor, solo or headphone" {
+    let show = left_show()
+    show.inputs[0].strip.muted = true
+    show.inputs[1].strip.aux_sends[2] = freemix.engine.EngineStripSend { enabled: true }
+    show.intercom = [party_channel(.Silent)]
+    press(mut show, 1)
+    let x = party(routed([(.Program, .Master), (.Input { input: iid(3) }, .FollowVideo)]), show)?
+    for i in 0..12 {
+        // Solos come and go meanwhile. They are heard by the desk alone.
+        x.c.show.inputs[2].strip.soloed = i >= 6
+        party_tick(mut x, [0.5, 0.125, 0.0625])?
+        assert party_same(x, [1, 2])
+        if i > 0 { assert all_near(back(x.c, intercom_line(1)), [0.5f32; 4]) }
+    }
+    assert x.c.r.report(intercom_line(1)) is .Some(row) && row.talking
+}
+
+test "intercom: only the output that carries a channel changes, and it is silent before it is Program" {
+    let show = left_show()
+    let channel = party_channel(.Silent)
+    channel.output = .Some(oid(2))
+    show.intercom = [channel]
+    let x = party(routed([(.Program, .Master), (.Program, .Master)]), show)?
+    for _ in 0..3 { party_tick(mut x, [0.5, 0.125, 0.0625])? }
+    assert party_same(x, [1]) && all_near(left(x.c.a, 2), [0.0f32; 4])
+    press(mut x.c.show, 2)
+    for _ in 0..2 { party_tick(mut x, [0.5, 0.125, 0.0625])? }
+    assert party_same(x, [1]) && all_near(left(x.c.a, 2), [0.125f32; 4])
+    // Taken off, the output has its own sound again in the next tick.
+    x.c.show.intercom = []
+    party_tick(mut x, [0.5, 0.125, 0.0625])?
+    assert party_same(x, [1, 2])
+}
+
+test "intercom: nobody hears themselves, in the feed or from their own key" {
+    let show = left_show()
+    let channel = party_channel(.Master)
+    channel.listener = .Some(iid(1))
+    show.intercom = [channel]
+    press(mut show, 1)
+    let x = party(routed([(.Program, .Master)]), show)?
+    for _ in 0..4 { party_tick(mut x, [0.5, 0.125, 0.0625])? }
+    // Program without input 1, although input 1 has its key down.
+    assert all_near(back(x.c, intercom_line(1)), [0.1875f32; 4]) && party_same(x, [1])
+    press(mut x.c.show, 2)
+    for _ in 0..2 { party_tick(mut x, [0.5, 0.125, 0.0625])? }
+    assert all_near(back(x.c, intercom_line(1)), [0.3125f32; 4])
+}
+
+test "intercom: the feed is lowered by 20 dB while somebody talks and comes back" {
+    let show = left_show()
+    let channel = party_channel(.Master)
+    channel.dim = true
+    show.intercom = [channel]
+    let x = party(routed([(.Program, .Master)]), show)?
+    for _ in 0..200 { party_tick(mut x, [0.5, 0.0, 0.0])? }
+    assert all_near(back(x.c, intercom_line(1)), [0.5f32; 4])
+    press(mut x.c.show, 3)
+    for _ in 0..4000 { party_tick(mut x, [0.5, 0.0, 0.0])? }
+    assert std.f32.abs(back(x.c, intercom_line(1))[3] - 0.05) < 0.001 && party_same(x, [1])
+    x.c.show.intercom_keys = []
+    for _ in 0..4000 { party_tick(mut x, [0.5, 0.0, 0.0])? }
+    assert std.f32.abs(back(x.c, intercom_line(1))[3] - 0.5) < 0.001
+}
+
+test "intercom: member guests hear the channel, a muted or removed one hears nothing of it" {
+    let show = left_show()
+    let channel = party_channel(.Silent)
+    channel.members = [freemix.model.IntercomMember { input: iid(1) }, freemix.model.IntercomMember { input: iid(2), muted: true }]
+    show.intercom = [channel]
+    press(mut show, 3)
+    let x = party(routed([(.Program, .Master)]), show)?
+    let guests = [guest(2, 1, .Silent), guest(3, 2, .Silent)]
+    for _ in 0..3 { party_full(mut x, [0.5, 0.125, 0.0625], guests, [], .None)? }
+    assert all_near(back(x.c, 2), [0.0625f32; 4]) && all_near(back(x.c, 3), [0.0f32; 4]) && party_same(x, [1])
+    // The producer's microphone goes the same way.
+    let desk = IntercomCaller { key: 1, channels: [1] }
+    for _ in 0..3 { party_full(mut x, [0.5, 0.125, 0.0625], guests, [voice_of(1, 0.25)], .Some(desk.clone()))? }
+    assert all_near(back(x.c, 2), [0.3125f32; 4]) && all_near(back(x.c, 3), [0.0f32; 4])
+    assert all_near(back(x.c, intercom_line(1)), [0.3125f32; 4]) && party_same(x, [1])
+    // Guest 1 talks on the channel and is not sent back to themselves.
+    press(mut x.c.show, 1)
+    for _ in 0..3 { party_full(mut x, [0.5, 0.125, 0.0625], guests, [], .None)? }
+    assert all_near(back(x.c, 2), [0.0625f32; 4]) && all_near(back(x.c, intercom_line(1)), [0.5625f32; 4])
+    // Removed from the channel, then gone altogether.
+    x.c.show.intercom[0].members = []
+    for _ in 0..3 { party_full(mut x, [0.5, 0.125, 0.0625], guests, [], .None)? }
+    assert all_near(back(x.c, 2), [0.0f32; 4])
+    party_full(mut x, [0.5, 0.125, 0.0625], [guests[1]], [], .None)?
+    assert back(x.c, 2).is_empty()
+}
+
+test "intercom: a keyed strip is on the channel in the same sample as in Program" {
+    let show = left_show()
+    show.intercom = [party_channel(.Silent)]
+    press(mut show, 1)
+    let x = party(routed([(.Program, .Master)]), show)?
+    // The key's own fade is over after one block.
+    party_tick(mut x, [0.0, 0.0, 0.0])?
+    let click = constant(1, 0.0)
+    click.samples[4] = 0.5
+    click.samples[5] = 0.5
+    let blocks = [click, constant(2, 0.0), constant(3, 0.0)]
+    let _ = x.c.a.render_with_intercom(x.c.p, x.c.show, blocks, [], mut x.c.phones, mut x.c.r, [], [], [])?
+    let line = back(x.c, intercom_line(1))
+    for f in 0..line.len() { assert near(line[f], if f == 2 { 0.5 } else { 0.0 }) && near(x.c.a.master()[2 * f], line[f]) }
+}

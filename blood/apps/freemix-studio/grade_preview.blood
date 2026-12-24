@@ -15,6 +15,8 @@ priv const GP_SIDE: i64 = 2282
 priv const GP_LESS: i64 = 2283
 priv const GP_MORE: i64 = 2284
 priv const GP_AGAIN: i64 = 2285
+/// Waveform and vectorscope, or parade and histogram.
+priv const GP_METER: i64 = 2291
 
 // Two pixels to a point, as Studio's Macs have.
 priv const GP_WIDTH: u16 = 480
@@ -25,6 +27,11 @@ priv const GP_WAVE_W: u64 = 184
 /// Where the waveform of the draft and the vectorscope begin.
 priv const GP_AFTER_X: u64 = 190
 priv const GP_CHROMA_X: u64 = 384
+/// Each of the three parts of a parade, and the way to the next.
+priv const GP_PARADE_W: u64 = 60
+priv const GP_PARADE_STEP: u64 = 62
+/// The rows of each of the four histograms.
+priv const GP_BARS_H: u64 = 64
 
 /// Least time between two questions, and the time after which a picture that
 /// is still right is taken again, because the target moves.
@@ -49,6 +56,8 @@ priv struct GpWish {
     side: GpSide = .Split
     /// Thousandths of the width that show the saved grade.
     split: u32 = 500
+    /// Parade and histogram instead of waveform and vectorscope.
+    parade: bool = false
 }
 
 /// What the page shows. Bitmaps are empty when there is no picture.
@@ -69,6 +78,7 @@ priv struct GpLook {
     open: bool = false
     side: GpSide = .Split
     split: u32 = 500
+    parade: bool = false
     again: u64 = 0
     sheet: GpSheet = GpSheet {}
 }
@@ -86,6 +96,9 @@ priv struct GpDesk {
     refresh_at: u64 = 0
     // Both pictures, decoded, one above the other.
     pixels: Vec<u8> = []
+    // What was measured, so that the other scopes need no new still.
+    scopes: Vec<u8> = []
+    detail: Vec<u8> = []
     sheet: GpSheet = GpSheet {}
     changed: bool = false
 }
@@ -99,6 +112,8 @@ priv fn gp_same_question(a: GpWish, b: GpWish) -> bool {
 // The serial goes on, so that the page never keeps a bitmap that is gone.
 priv fn gp_drop(mut d: GpDesk) {
     d.pixels = []
+    d.scopes = []
+    d.detail = []
     if d.sheet.head.is_none() && d.sheet.problem.is_empty() { return }
     d.sheet = GpSheet { serial: d.sheet.serial + 1 }
     d.changed = true
@@ -156,7 +171,7 @@ priv fn gp_next(mut d: GpDesk, server: freemix.protocol.ServerIdentity, id: str,
     }
     if d.stopped || d.ask.is_some() || now_ms < d.not_before || (!d.due && now_ms < d.refresh_at) { return .None }
     let request = freemix.protocol.GradePreviewRequest {
-        request_id: id.clone(), target: wish.target, values: wish.values, size: freemix.protocol.GradePreviewBox { width: GP_WIDTH, height: GP_HEIGHT },
+        request_id: id.clone(), target: wish.target, values: wish.values, size: freemix.protocol.GradePreviewBox { width: GP_WIDTH, height: GP_HEIGHT }, detail: true,
     }
     d.ask = .Some(GpAsk { id: id.clone(), wish, at: now_ms, join: freemix.protocol.GradePreviewAssembly.new(request, server) })
     d.due = false
@@ -199,7 +214,8 @@ priv fn gp_take(mut d: GpDesk, part: freemix.protocol.GradePreviewPart, now_ms: 
         d.refresh_at = now_ms.saturating_add(GP_REFRESH_MS)
         d.pixels = move pixels
         d.sheet.head = .Some(picture.head)
-        d.sheet.scopes = gp_scopes_bitmap(picture.scopes)
+        d.scopes = picture.scopes.clone()
+        d.detail = picture.detail.clone()
         d.sheet.problem = ""
         return gp_paint(mut d)
     }
@@ -280,6 +296,7 @@ priv fn gp_paint(mut d: GpDesk) {
     let w = head.width.to_u64()
     let h = head.height.to_u64()
     d.sheet.picture = gp_bitmap(gp_compose(d.pixels, w, h, wish.side, wish.split), w, h)
+    d.sheet.scopes = if wish.parade { gp_detail_bitmap(d.detail) } else { gp_scopes_bitmap(d.scopes) }
     d.sheet.serial += 1
     d.changed = true
 }
@@ -359,6 +376,55 @@ priv fn gp_scopes_bitmap(scopes: [u8]) -> Vec<u8> {
     gp_bitmap(move pixels, GP_SCOPES_W, GP_SCOPES_H)
 }
 
+/// Where one row of a histogram stands: `bright` of 255 high, from its foot.
+priv fn gp_bar(bright: u8) -> u64 { bright.to_u64() * (GP_BARS_H - 4) / 255 }
+
+/// Parade before, parade after, and the histograms of luma, red, green and
+/// blue from the top, black at the left. There the saved grade is a line and
+/// the draft is filled.
+priv fn gp_detail_pixels(detail: [u8]) -> Vec<u8> {
+    let half = freemix.protocol.GRADE_PREVIEW_DETAIL_BYTES
+    if detail.len() != half * 2 { return [] }
+    let columns = freemix.protocol.GRADE_PREVIEW_PARADE
+    let levels = freemix.protocol.GRADE_PREVIEW_LEVELS
+    let bins = freemix.protocol.GRADE_PREVIEW_HISTOGRAM
+    let pixels: Vec<u8> = Vec.filled(GP_SCOPES_W * GP_SCOPES_H * 4, 0u8)
+    for i in 0..GP_SCOPES_W * GP_SCOPES_H { pixels[i * 4 + 3] = 255 }
+    let inks: [(u8, u8, u8); 4] = [(170, 170, 170), (230, 70, 70), (70, 210, 90), (90, 130, 255)]
+    let lefts: [u64; 2] = [0, GP_AFTER_X]
+    for n in 0..2 {
+        // Black, middle and white of the channels.
+        for code in [0u64, 128, 255] { for x in 0..GP_WAVE_W { gp_dot(mut pixels, lefts[n] + x, 255 - code, KF_LINE_INK) } }
+        for plane in 0..3u64 {
+            for y in 0..GP_SCOPES_H {
+                let level = (255 - y) * levels / 256
+                for x in 0..GP_PARADE_W {
+                    let bright = detail[n * half + (plane * levels + level) * columns + x * columns / GP_PARADE_W]
+                    if bright > 0 { gp_dot(mut pixels, lefts[n] + plane * GP_PARADE_STEP + x, y, gp_dim(inks[plane + 1], bright)) }
+                }
+            }
+        }
+    }
+    let from = 3 * columns * levels
+    for row in 0..4u64 {
+        let foot = (row + 1) * GP_BARS_H - 1
+        for x in 0..256u64 {
+            gp_dot(mut pixels, GP_CHROMA_X + x, foot, KF_LINE_INK)
+            let at = from + row * bins + x * bins / 256
+            for y in 0..gp_bar(detail[half + at]) { gp_dot(mut pixels, GP_CHROMA_X + x, foot - y, inks[row]) }
+            let line = gp_bar(detail[at])
+            if line > 0 { gp_dot(mut pixels, GP_CHROMA_X + x, foot - line, (255, 255, 255)) }
+        }
+    }
+    pixels
+}
+
+priv fn gp_detail_bitmap(detail: [u8]) -> Vec<u8> {
+    let pixels = gp_detail_pixels(detail)
+    if pixels.is_empty() { return [] }
+    gp_bitmap(move pixels, GP_SCOPES_W, GP_SCOPES_H)
+}
+
 // ---- The page ---------------------------------------------------------------
 
 /// What the session should show now. `shown`: the page is on screen.
@@ -366,7 +432,7 @@ priv fn gp_wish(s: GbState, shown: bool) -> Option<GpWish> {
     if !shown || !s.look.open || !s.online || s.foreign || s.gone { return .None }
     let .Some(e) = s.editor else { return .None }
     let .Some(source) = s.source else { return .None }
-    .Some(GpWish { target: e.target, values: s.values, stamp: source.stamp, again: s.look.again, side: s.look.side, split: s.look.split })
+    .Some(GpWish { target: e.target, values: s.values, stamp: source.stamp, again: s.look.again, side: s.look.side, split: s.look.split, parade: s.look.parade })
 }
 
 /// Why a control of the picture is off, or "".
@@ -387,6 +453,7 @@ priv fn gp_press(mut s: GbState, tag: i64) {
     match tag {
         GP_OPEN => { s.look.open = !s.look.open }
         GP_SIDE => { s.look.side = match s.look.side { .Split => .Before, .Before => .After, .After => .Split } }
+        GP_METER => { s.look.parade = !s.look.parade }
         GP_LESS => { s.look.split = s.look.split.saturating_sub(GP_STEP) }
         GP_MORE => { s.look.split = std.num.min(s.look.split + GP_STEP, 1_000) }
         _ => { s.look.again += 1 }
@@ -425,5 +492,9 @@ priv fn gp_numbers(s: GbState, lang: freemix.ui.GuideLanguage) -> str {
     "Y ${a.low}–${a.high} → ${b.low}–${b.high} · ${vs_say("clip / satura", lang)} ${designer_decimal(a.clipped.to_i64(), 1)} → ${designer_decimal(b.clipped.to_i64(), 1)} %"
 }
 
+priv fn gp_meter_title(parade: bool) -> str { if parade { "Waveform / Onda" } else { "RGB view / Vista RGB" } }
+priv fn gp_meter_name(parade: bool) -> str { if parade { GP_DETAIL_NAME } else { GP_SCOPES_NAME } }
+
+priv const GP_DETAIL_NAME: str = "Red, green and blue parade of the saved grade, then of the draft, and histograms of luma, red, green and blue with black at the left. In them the saved grade is a line and the draft is filled. / Parade de rojo, verde y azul del color guardado y luego del borrador, e histogramas de luma, rojo, verde y azul con el negro a la izquierda. En ellos el color guardado es una línea y el borrador va relleno."
 priv const GP_PICTURE_NAME: str = "Saved grade at the left, draft at the right / Color guardado a la izquierda, borrador a la derecha"
 priv const GP_SCOPES_NAME: str = "Waveform of the saved grade, waveform of the draft, and vectorscope. BT.709 video: lines at codes 16, 126 and 235, boxes at 75 percent bars. The saved grade is white, the draft is blue. / Forma de onda del color guardado, la del borrador y vectorscopio. Vídeo BT.709: líneas en los códigos 16, 126 y 235, cuadros en las barras del 75 por ciento. El color guardado es blanco, el borrador es azul."

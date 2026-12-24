@@ -172,6 +172,8 @@ pub struct DaemonConfig {
     pub replay_dir: Option<str> = .None
     pub replay_export_dir: Option<str> = .None
     pub replay_max_mib: Option<u64> = .None
+    /// Files below it may play under exported reels.
+    pub replay_music_dir: Option<str> = .None
     pub record_on_start: bool = false
     pub video_toolbox: bool = false
     pub fullscreen_program: bool
@@ -382,7 +384,7 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
         fail ArgError { message: "--record-on-start requires at least one --record-program destination" }
     }
     if !config.replay_inputs.is_empty() || config.replay_dir.is_some() || config.replay_export_dir.is_some() ||
-        config.replay_max_mib.is_some() {
+        config.replay_max_mib.is_some() || config.replay_music_dir.is_some() {
         if !config.native_media { fail ArgError { message: "replay requires --native-media" } }
         if config.replay_dir.is_none() || config.replay_export_dir.is_none() {
             fail ArgError { message: "replay requires --replay-dir and --replay-export-dir" }

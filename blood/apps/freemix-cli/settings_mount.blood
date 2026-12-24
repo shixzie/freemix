@@ -46,10 +46,9 @@ priv fn settings_console_note(count: u64) -> str {
 priv fn settings_in_bundle(folder: str) -> bool {
     for part in folder.split("/") {
         if part.len() < 8 { continue }
-        let end = part[part.len() - 8..].clone()
         let same = true
         for i in 0..8 {
-            let b = end.byte(i)
+            let b = part.byte(part.len() - 8 + i)
             let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
             if low != ".freemix".byte(i) { same = false }
         }

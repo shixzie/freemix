@@ -47,18 +47,7 @@ priv fn vmix_split_space(text: str) -> (str, str) {
     (text.clone(), "")
 }
 
-priv fn vmix_ascii_lower(text: str) -> str {
-    let out = std.text.Builder.new()
-    for i in 0..text.len() {
-        let byte = std.text.byte(text, i)
-        if byte >= 'A' && byte <= 'Z' {
-            out.push_byte(byte + 32u8)
-        } else {
-            out.push_byte(byte)
-        }
-    }
-    out.to_str()
-}
+priv fn vmix_ascii_lower(text: str) -> str { std.text.ascii_lower_str(text) }
 
 priv fn vmix_trim(text: str) -> str {
     let start: u64 = 0
@@ -241,19 +230,7 @@ priv fn vmix_parse_rate(value: str) -> Option<u32> {
 }
 
 priv fn vmix_parse_transition_effect(value: str) -> Option<freemix.protocol.TransitionFavoriteEffect> {
-    let normalized = std.text.Builder.new()
-    for i in 0..value.len() {
-        let byte = std.text.byte(value, i)
-        if byte == ' ' || byte == '_' || byte == '-' {
-            continue
-        }
-        if byte >= 'A' && byte <= 'Z' {
-            normalized.push_byte(byte + 32u8)
-        } else {
-            normalized.push_byte(byte)
-        }
-    }
-    let token = normalized.to_str()
+    let token = std.text.ascii_lower_str(value.replace(" ", "").replace("_", "").replace("-", ""))
     let kind = match token {
         "cut" => return .Some(freemix.protocol.TransitionFavoriteEffect.Cut),
         "fade" => freemix.protocol.AutoTransitionKind.Fade,

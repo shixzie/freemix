@@ -1,0 +1,41 @@
+namespace freemix.live_source
+
+test "containers: ten bits survive deinterlacing, turning and scaling, and only when they are asked for" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if can_write(mut w, ["prores_ks", "mov"]) {
+            let dir = std.test.TempDir.with_prefix("fmdeep")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let stored = std.path.join(std.test.TempDir.path(dir), "stored.mov")
+            let path = std.path.join(std.test.TempDir.path(dir), "turned.mov")
+            // Every column is three codes of ten bits above the last, which eight bits cannot tell apart.
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "nullsrc=256x64:r=25:d=0.4,format=yuv422p10le,geq=lum='64+3*X':cb=512:cr=512,setfield=tff",
+                "-c:v", "prores_ks", "-profile:v", "3", "-qscale:v", "1", "-flags", "+ildct", "-field_order", "tt", stored.clone()])?
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-display_rotation", "90", "-i", stored.clone(), "-c", "copy", path.clone()])?
+            for (deep, seek) in [(true, 0u64), (true, 200), (false, 0)] {
+                let canvas = Canvas { width: 64, height: 256, rate: freemix.types.FPS_25, deep }
+                let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(canvas) })?
+                if seek > 0 { Sources.seek(id, 0, seek)? }
+                let levels: Vec<u64> = []
+                for _ in 0..2000 {
+                    Sources.poll(20)
+                    let b = Sources.read(id, 0)?
+                    if b.state is .Failed { .. } { break }
+                    let .Some(f) = b.image else { continue }
+                    assert deep == (f.format.pixel == .Ayuv64)
+                    for y in 0..256u64 {
+                        let at = (y * 64 + 32) * (if deep { 8 } else { 4 })
+                        // A deep picture keeps ten bits in the upper part of sixteen.
+                        let level = if deep { (f.data[at + 2].to_u64() + f.data[at + 3].to_u64() * 256 + 32) / 64 } else { f.data[at].to_u64() }
+                        if !levels.contains(level) { levels.push(level) }
+                    }
+                    break
+                }
+                // It was deinterlaced and turned, or the ramp would not run along this column.
+                if deep { assert levels.len() >= 250 } else { assert levels.len() > 150 && levels.len() <= 224 }
+                Sources.close(id)?
+            }
+        }
+        say_missing(w)
+    } } }
+}

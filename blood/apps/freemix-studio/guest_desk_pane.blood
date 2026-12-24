@@ -77,14 +77,14 @@ priv fn guest_desk_section(root: Ref) -> Ref needs { OutputKit } {
     view
 }
 
-priv fn guest_desk_button(mut buttons: Vec<GuestDeskButton>, root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn guest_desk_button(mut buttons: Vec<GuestDeskButton>, root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
     OutputKit.speak(view, words("${title}. ${spoken}"))
     OutputKit.tip(view, words(spoken))
     buttons.push(GuestDeskButton { tag, view, title: title.clone(), spoken: spoken.clone() })
 }
 
-priv fn guest_desk_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64, name: f64) -> Vec<GuestDeskLine> needs { OutputKit } {
+priv fn guest_desk_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64, name: f64) -> Vec<GuestDeskLine> needs { OutputKit, StudioWords } {
     let out: Vec<GuestDeskLine> = []
     for i in 0..count {
         let y = top + i.to_f64() * 21.0
@@ -95,7 +95,7 @@ priv fn guest_desk_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_guest_desk_pane(root: Ref, picks: Ref) -> GuestDeskPane needs { OutputKit } {
+priv fn build_guest_desk_pane(root: Ref, picks: Ref) -> GuestDeskPane needs { OutputKit, StudioWords } {
     let b: Vec<GuestDeskButton> = []
     // Each section fills the page, so what all of them share is added last,
     // above them.
@@ -230,7 +230,7 @@ priv fn guest_desk_collect(mut p: GuestDeskPane, mut s: GuestDeskState) needs { 
     }
 }
 
-priv fn paint_guest_desk_line(mut line: GuestDeskLine, title: str, spoken: str, name: str, text: str) needs { OutputKit } {
+priv fn paint_guest_desk_line(mut line: GuestDeskLine, title: str, spoken: str, name: str, text: str) needs { OutputKit, StudioWords } {
     OutputKit.hide(line.button, title.is_empty())
     if !title.is_empty() && line.spoken != "${title} ${spoken}" {
         line.spoken = "${title} ${spoken}"
@@ -241,7 +241,7 @@ priv fn paint_guest_desk_line(mut line: GuestDeskLine, title: str, spoken: str, 
     tool_line(mut line.text, text)
 }
 
-priv fn paint_guest_desk_people(mut p: GuestDeskPane, s: GuestDeskState, data: GuestDeskData) needs { OutputKit } {
+priv fn paint_guest_desk_people(mut p: GuestDeskPane, s: GuestDeskState, data: GuestDeskData) needs { OutputKit, StudioWords } {
     let rows = guest_desk_people_shown(s)
     put(mut p.people_pages, title_desk_range(s.people_page, GD_PERSON_ROWS, guest_desk_people(s).len()))
     for i in 0..p.people.len() {
@@ -284,7 +284,7 @@ priv fn paint_guest_desk_people(mut p: GuestDeskPane, s: GuestDeskState, data: G
     tool_line(mut p.marked, guest_desk_marked(s))
 }
 
-priv fn paint_guest_desk_invites(mut p: GuestDeskPane, s: GuestDeskState) needs { OutputKit } {
+priv fn paint_guest_desk_invites(mut p: GuestDeskPane, s: GuestDeskState) needs { OutputKit, StudioWords } {
     pick_value(p.slot, s.slot)
     pick_value(p.lifetime, s.lifetime_ms)
     pick_value(p.language, s.spanish)
@@ -313,7 +313,7 @@ priv fn paint_guest_desk_invites(mut p: GuestDeskPane, s: GuestDeskState) needs 
     }
 }
 
-priv fn paint_guest_desk_chat(mut p: GuestDeskPane, s: GuestDeskState) needs { OutputKit } {
+priv fn paint_guest_desk_chat(mut p: GuestDeskPane, s: GuestDeskState) needs { OutputKit, StudioWords } {
     put(mut p.chat_pages, guest_desk_chat_range(s))
     let rows = guest_desk_chat_shown(s)
     for i in 0..p.chat.len() {
@@ -334,7 +334,7 @@ priv fn paint_guest_desk_chat(mut p: GuestDeskPane, s: GuestDeskState) needs { O
     OutputKit.enable(p.to.view, guest_desk_lobby(s) != 0)
 }
 
-priv fn paint_guest_desk(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData) needs { OutputKit } {
+priv fn paint_guest_desk(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData) needs { OutputKit, StudioWords } {
     tool_line(mut p.summary, guest_desk_header(s))
     for row in p.sections { OutputKit.hide(row.1, row.0 != s.tab) }
     // All of them, so that nothing private stays in a hidden section.
@@ -366,7 +366,7 @@ priv fn guest_desk_clip(mut s: GuestDeskState, closing: bool = false) needs { Gu
 /// One pass of the page: takes what was changed, follows the session,
 /// repaints and returns the next query. `now` is in nanoseconds.
 priv fn guest_desk_frame(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData, now: u64) -> Option<GuestDeskOperation>
-    needs { OutputKit, GuestClipboard } {
+    needs { OutputKit, StudioWords, GuestClipboard } {
     guest_desk_collect(mut p, mut s)
     guest_desk_sync(mut s, data, now / 1_000_000)
     guest_desk_clip(mut s)
@@ -382,7 +382,7 @@ priv fn guest_desk_hidden(mut s: GuestDeskState, data: GuestDeskData, now: u64) 
 }
 
 /// Call once as the operator leaves the page.
-priv fn guest_desk_left_page(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData) needs { OutputKit } {
+priv fn guest_desk_left_page(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData) needs { OutputKit, StudioWords } {
     guest_desk_collect(mut p, mut s)
     guest_desk_leave(mut s)
     paint_guest_desk(mut p, mut s, data)

@@ -388,9 +388,10 @@ priv layer StoryBook: Story {
 }
 
 priv layer SessionStory(secure: bool): http.Ticker
-    needs { Story, Browsers, Pipes, freemix.session_io.SessionIo, freemix.server.SessionServer } {
+    needs { Story, Browsers, Pipes, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, freemix.server.SessionServer } {
     fn on_tick(now_ms: u64) -> http.TickAction {
         Browsers.pump()
+        freemix.session_io.seat_callers(now_ms)
         let _ = freemix.session_io.SessionIo.poll_once(now_ms)
         if Story.ticks() > 4_000 { return .Stop }
         match Story.step() {
@@ -455,7 +456,7 @@ test "websocket gateway: one server serves pages and a control session alike ove
                 provide { WebBrowsers(callers), RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
                     provide { SecureNet, SecurePoll } {
                         provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
-                            freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+                            freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.ControlDoor.Live, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
                             provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, secure),
                                 SessionStory(secure), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                                 let _ = freemix.server.SessionServer.mark_ready()?

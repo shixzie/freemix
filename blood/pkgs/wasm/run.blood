@@ -19,6 +19,8 @@ priv enum WasmExit {
     Done
     Host { func: u32, base: u64 }
     Trap(WasmTrap)
+    /// `run` does it outside the loop.
+    Bulk { what: u32, segment: u64, to: u64, from: u64, n: u64 }
     /// The next frame needs this many slots. The call has not happened yet.
     Grow(u64)
 }
@@ -1054,6 +1056,15 @@ priv fn wasm_loop(code: [WasmInstr], funcs: [WasmFuncMeta], table: [u32], mut st
                     break }
                 fuel = fuel.saturating_sub(n / 64)
                 if n > 0 { std.slice.fill<u8>(mut mem.slice_mut(to, to + n), v) }
+            }
+            .Bulk => {
+                let what = i.imm.to_u32()
+                // A drop has no operands, and its frame may have no slots.
+                exit = if what == 9 || what == 13 { .Bulk { what, segment: i.imm >> 32, to: 0, from: 0, n: 0 } } else {
+                    .Bulk { what, segment: i.imm >> 32, to: r[fp + i.a.to_u64()].to_u32().to_u64(),
+                        from: r[fp + i.b.to_u64()].to_u32().to_u64(), n: r[fp + i.c.to_u64()].to_u32().to_u64() }
+                }
+                break
             }
             .Jump => {
                 pc = i.imm

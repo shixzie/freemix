@@ -1,0 +1,104 @@
+namespace freemix.model
+
+// Named intercom channels (AU-008). A channel is what people away from the
+// desk hear: a chosen feed, lowered while somebody talks, and the talkers
+// keyed to it. The project saves who hears a channel, never who is talking.
+
+pub const MAX_INTERCOM_CHANNELS: u64 = 8
+pub const MAX_INTERCOM_MEMBERS: u64 = 8
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IntercomFeed {
+    /// Talkers only.
+    Silent
+    /// Program before Fade to Black.
+    Master
+    /// Aux bus 1 through 7.
+    Aux { bus: u8 }
+}
+
+/// The guest whose voice this input carries, whoever that is.
+@derive(Copy, Eq, Show, std.Json)
+pub struct IntercomMember {
+    pub input: freemix.types.InputId
+    /// Stays on the list and hears nothing of the channel.
+    pub muted: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IntercomChannel {
+    /// 1 through 8, unique.
+    pub number: u8
+    pub name: str
+    pub feed: IntercomFeed = .Silent
+    /// -96 dB, which is silence, to +12 dB.
+    pub feed_gain_millidb: i64 = 0
+    pub talk_gain_millidb: i64 = 0
+    /// Lower the feed by 20 dB while somebody talks.
+    pub dim: bool = true
+    pub members: Vec<IntercomMember> = []
+    /// The strip with the voice of whoever hears the output. It is left out
+    /// of the channel, so nobody hears themselves.
+    pub listener: Option<freemix.types.InputId> = .None
+    /// This output carries the channel instead of its own sound. Without one,
+    /// no output, recording or stream ever does.
+    pub output: Option<freemix.types.OutputId> = .None
+    /// A listen-only page may carry it.
+    pub page: bool = false
+}
+
+priv fn bad_intercom(field: str) -> ModelError { .OutOfRange { field: field.clone() } }
+
+pub fn IntercomChannel.validate(c: IntercomChannel) -> () fails { ModelError } {
+    if c.number == 0 || c.number.to_u64() > MAX_INTERCOM_CHANNELS { fail bad_intercom("intercom.number") }
+    if c.name.trim().is_empty() { fail ModelError.EmptyName { what: "intercom.name" } }
+    if c.name.len() > MAX_AUDIO_LABEL_BYTES {
+        fail ModelError.NameTooLong { what: "intercom.name", bytes: c.name.len(), maximum: MAX_AUDIO_LABEL_BYTES }
+    }
+    for ch in c.name.chars() { if ch < 32 || ch == 127 { fail bad_intercom("intercom.name") } }
+    if c.feed is .Aux { bus } && (bus == 0 || bus > 7) { fail bad_intercom("intercom.feed") }
+    for gain in [c.feed_gain_millidb, c.talk_gain_millidb] {
+        if gain < -96_000 || gain > 12_000 { fail bad_intercom("intercom.gain_millidb") }
+    }
+    if c.members.len() > MAX_INTERCOM_MEMBERS {
+        fail ModelError.TooMany { what: "intercom.members", count: c.members.len(), maximum: MAX_INTERCOM_MEMBERS }
+    }
+    for i in 0..c.members.len() {
+        for j in 0..i {
+            if c.members[j].input == c.members[i].input {
+                fail ModelError.DuplicateId { what: "intercom.members", id: c.members[i].input.value }
+            }
+        }
+    }
+}
+
+/// Channels are saved by number. An output carries one of them at most.
+pub fn validate_intercom(channels: [IntercomChannel], inputs: [freemix.types.InputId], outputs: [freemix.types.OutputId])
+    -> () fails { ModelError } {
+    if channels.len() > MAX_INTERCOM_CHANNELS {
+        fail ModelError.TooMany { what: "intercom", count: channels.len(), maximum: MAX_INTERCOM_CHANNELS }
+    }
+    for i in 0..channels.len() {
+        let c = channels[i]
+        c.validate()?
+        if i > 0 && channels[i - 1].number >= c.number { fail ModelError.Invalid { field: "intercom", detail: "channels are repeated or out of order" } }
+        for m in c.members { if !(inputs.any { x => x == m.input }) { fail ModelError.UnknownInput { id: m.input.value } } }
+        if c.listener is .Some(id) && !(inputs.any { x => x == id }) { fail ModelError.UnknownInput { id: id.value } }
+        if c.output is .Some(id) {
+            if !(outputs.any { x => x == id }) { fail ModelError.Invalid { field: "intercom.output", detail: "the output is not in the project" } }
+            for j in 0..i { if channels[j].output == .Some(id) { fail ModelError.DuplicateId { what: "intercom.output", id: id.value } } }
+        }
+    }
+}
+
+pub fn IntercomChannel.names_input(c: IntercomChannel, input: freemix.types.InputId) -> bool {
+    c.listener == .Some(input) || (c.members.any { m => m.input == input })
+}
+
+/// The channel once an input has left the show.
+pub fn IntercomChannel.without_input(c: IntercomChannel, input: freemix.types.InputId) -> IntercomChannel {
+    let out = c.clone()
+    out.members.retain { m => m.input != input }
+    if out.listener == .Some(input) { out.listener = .None }
+    move out
+}

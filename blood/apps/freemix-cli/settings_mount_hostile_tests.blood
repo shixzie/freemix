@@ -1,0 +1,6 @@
+namespace freemix_cli_main
+
+test "hostile: a folder with accents at any place is told apart from a project" {
+    for folder in ["/xéabcdefg", "/日本語日本", "/é1234567", "/a/Vidéos été", "/😀😀😀"] { assert !settings_in_bundle(folder) }
+    for folder in ["/a/é.freemix", "/日本.FreeMix/x"] { assert settings_in_bundle(folder) }
+}

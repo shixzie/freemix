@@ -6,7 +6,7 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
     freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
-    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
@@ -32,6 +32,7 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
         }
     }
     provide { SocialDesk.Live(launch) } { provide { SocialDeskWhen(on) } {
+        let stored: Vec<str> = if on { resume_social(options.bundle, launch) } else { [] }
         if on { SocialDesk.open((wall / 1_000_000).to_u64(), social_ms()) }
         scope {
             let poll_a = fork { watch_social(launch, 0) }
@@ -42,7 +43,8 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
             let chat_d = fork { watch_social(launch, 5) }
             let picture_a = fork { watch_social(launch, 6) }
             let picture_b = fork { watch_social(launch, 7) }
-            let status = serve_surfaces(options, delivery)
+            let keeper = fork { keep_social(options.bundle, stored, on) }
+            let status = serve_statistics(options, delivery)
             SocialDesk.close()
             // Join every worker even if a prior one failed.
             let ended = std.tasks.Task.join(move poll_a).is_ok()
@@ -53,6 +55,7 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
             if std.tasks.Task.join(move chat_d).is_err() { ended = false }
             if std.tasks.Task.join(move picture_a).is_err() { ended = false }
             if std.tasks.Task.join(move picture_b).is_err() { ended = false }
+            if std.tasks.Task.join(move keeper).is_err() { ended = false }
             if !ended {
                 std.sys.Stdio.eprintln("freemixd: a social message worker failed")
                 status = 1
@@ -72,4 +75,11 @@ priv fn watch_social(launch: SocialLaunch, lane: u64) needs {
     } else if social_chat_source(launch, lane - SOCIAL_POLL_LANES).is_none() { return }
     defer WorkerWatch.left(.Social)
     social_worker(launch, lane)
+}
+
+/// Ends last: it saves once more after the desk has closed.
+priv fn keep_social(root: str, stored: Vec<str>, on: bool) needs { WorkerWatch, SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !on { return }
+    defer WorkerWatch.left(.Social)
+    social_store_lane(root, stored)
 }

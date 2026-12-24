@@ -1,0 +1,62 @@
+namespace freemix_studio_main
+
+// What GO would do, in one line of the Cue page (RC-017). The daemon works it
+// out; the page only names the inputs.
+
+/// The GO that the button would send now.
+priv fn cue_board_wish(s: CueBoardState) -> Option<freemix.studio_admin.CueWish> {
+    let .Some(open) = s.open else { return .None }
+    let .Some(cue) = open.status.standby else { return .None }
+    let needs = if freemix.routing.cue_board_row(open.cues, cue) is .Some(row) { row.needs.clone() } else { freemix.protocol.CueDeskNeeds {} }
+    .Some(freemix.studio_admin.CueWish { cue: .Some(cue), selected: cue_board_bound(s, needs) })
+}
+
+priv fn cue_board_step_words(step: freemix.protocol.ShortcutStep) -> (str, str) {
+    match step {
+        .Take => ("take", "corte a"), .Cut => ("cut", "corte"), .Fade => ("fade", "fundido a"), .TitleOn => ("title on", "título"),
+        .TitleOff => ("title off", "quitar título"), .TitleText => ("title text", "texto"), .TitleNumber => ("title number", "número"),
+        .Media => ("media", "medio"), .Page => ("page", "página"), .Stream => ("stream", "emisión"), .Overlay => ("overlay", "superposición"),
+        .AudioMute => ("mute", "silencio"), .AudioGain => ("gain", "volumen"), .Script => ("script", "script"), .Cue => ("cue", "cue"), .Wait => ("wait", "espera"),
+    }
+}
+
+priv fn cue_board_bus(view: freemix.studio_admin.OutputView, id: Option<freemix.protocol.WireInputId>) -> str {
+    if id is .Some(input) { cue_board_input_name(view, input.value) } else { "–" }
+}
+
+priv fn cue_board_change(view: freemix.studio_admin.OutputView, bus: str, before: Option<freemix.protocol.WireInputId>, after: Option<freemix.protocol.WireInputId>) -> str {
+    if before == after { return "" }
+    "${bus} ${cue_board_bus(view, before)} → ${cue_board_bus(view, after)}"
+}
+
+/// "" while nothing is known about the cue that is on standby now.
+priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputView) -> str {
+    let (.Some(p), .Some(wish)) = (s.preview.clone(), cue_board_wish(s)) else { return "" }
+    if p.list != s.list || p.cue != wish.cue { return "" }
+    if p.refused is .Some(issue) {
+        let why = freemix.routing.cue_board_words(issue)
+        return "GO would be refused: ${why.0} / GO se rechazaría: ${why.1}"
+    }
+    let (en, es): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..std.num.min(p.steps.len(), 4) {
+        let step = p.steps[i]
+        let words = cue_board_step_words(step.does)
+        let target = if step.input is .Some(input) { " ${cue_board_input_name(view, input.value)}" } else { "" }
+        let after = if step.in_frames == 0 { "" } else { " +${cue_board_clock(step.in_frames, view.show_rate)}" }
+        en.push("${words.0}${target}${after}")
+        es.push("${words.1}${target}${after}")
+    }
+    if p.more || p.steps.len() > 4 {
+        en.push("…")
+        es.push("…")
+    }
+    let steps = if en.is_empty() { ("no steps", "sin pasos") } else { (std.text.join(en, ", "), std.text.join(es, ", ")) }
+    let bus: Vec<str> = []
+    for text in [cue_board_change(view, "Program", p.before.program, p.after.program), cue_board_change(view, "Preview", p.before.preview, p.after.preview)] {
+        if !text.is_empty() { bus.push(text.clone()) }
+    }
+    let end = if bus.is_empty() { "" } else { "   ·   ${std.text.join(bus, "   ·   ")}" }
+    let fault = if p.fault is .Some(f) { freemix.routing.cue_board_words(f.issue) } else { ("", "") }
+    let bad = if p.fault.is_some() { ("   ·   THEN FAILS: ${fault.0}", "   ·   DESPUÉS FALLA: ${fault.1}") } else { ("", "") }
+    "GO: ${steps.0}${end}${bad.0} / GO: ${steps.1}${end}${bad.1}"
+}

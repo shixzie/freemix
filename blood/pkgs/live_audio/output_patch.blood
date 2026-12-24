@@ -1,0 +1,57 @@
+namespace freemix.live_audio
+
+// The patch from the buses to the channels of a playback device (AU-003).
+//
+//   Program (after Fade to Black), aux A to G --> crosspoints --> 1 to 16 channels
+//
+// It reads the finished tick and changes nothing in the mixer. A changed
+// crosspoint fades over one block, so a repatch on air does not click.
+
+/// Eight buses of two sides for each of 16 channels.
+priv const PATCH_SIDES: u64 = 16
+
+pub struct OutputPatch {
+    levels: Vec<f32>
+    samples: Vec<f32> = []
+    channels: u64
+    length: u64 = 0
+}
+
+pub fn OutputPatch.new(channels: u64) -> OutputPatch fails { RenderError } {
+    if channels == 0 || channels > freemix.model.MAX_AUDIO_CHANNELS { fail RenderError.Capacity }
+    OutputPatch { levels: zeros(channels * PATCH_SIDES), channels }
+}
+
+/// The last block, interleaved, with exactly the device's channels.
+pub fn OutputPatch.block(o: OutputPatch) -> [f32] { o.samples[0..o.length] }
+
+/// After a tick. A patch made for a device with another channel count plays
+/// nothing here: its channels mean something else.
+pub fn OutputPatch.render(mut o: OutputPatch, a: LiveAudio, patch: Option<freemix.model.AudioPatch>) {
+    let frames = a.length / 2
+    let size = frames * o.channels
+    while o.samples.len() < size { o.samples.push(0.0) }
+    for i in 0..size { o.samples[i] = 0.0 }
+    o.length = size
+    if frames == 0 { return }
+    for channel in 0..o.channels {
+        for side in 0..PATCH_SIDES {
+            let to: f32 = 0.0
+            if patch is .Some(p) && p.channels == o.channels {
+                for r in p.routes {
+                    let at = r.bus.to_u64() * 2 + (if r.side is .Left { 0u64 } else { 1u64 })
+                    if r.channel == channel && at == side { to = linear(r.gain_millidb) }
+                }
+            }
+            let from = o.levels[channel * PATCH_SIDES + side]
+            o.levels[channel * PATCH_SIDES + side] = to
+            if from == 0.0 && to == 0.0 { continue }
+            let bus = side / 2
+            for f in 0..frames {
+                let v = if bus == 0 { a.program()[2 * f + side % 2] } else { a.mixes[0].samples[bus * a.length + 2 * f + side % 2] }
+                let g = if f + 1 == frames { to } else { from + (to - from) * (f + 1).to_f32() / frames.to_f32() }
+                o.samples[f * o.channels + channel] += v * g
+            }
+        }
+    }
+}

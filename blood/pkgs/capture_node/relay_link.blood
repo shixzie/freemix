@@ -561,6 +561,13 @@ pub struct RelayGrant {
 /// the session within one ping.
 pub shareable service RelayGate {
     fn grant(node_id: str, token: RelayToken) -> Option<RelayGrant>
+    /// Whom the operator has paired and who waits. None without a seal: a
+    /// fixed list has nothing to manage.
+    fn book() -> Option<RelayBook> { .None }
+    /// Pairs a node that is known here by its code, waiting or not.
+    fn pair(_node: RelayPaired, _replace: bool) fails { RelayStoreError } { fail RelayStoreError.Storage }
+    /// Ends the pairing of this very node.
+    fn unpair(_id: str, _code: RelayCode) fails { RelayStoreError } { fail RelayStoreError.Storage }
 }
 
 pub layer RelayGate.DenyAll: RelayGate {

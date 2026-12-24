@@ -767,11 +767,46 @@ priv fn instruction(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader) fails {
     }
 }
 
+/// An operation on `operands` values, three or none, that gives none.
+priv fn bulk(mut c: WasmChecker, what: u32, segment: u64, operands: u64, at: u64) fails { WasmError } {
+    let i = WasmInstr { op: .Bulk, imm: what.to_u64() | (segment << 32) }
+    if operands == 3 {
+        let n = pop_operand(mut c, WASM_I32, at)?
+        let from = pop_operand(mut c, WASM_I32, at)?
+        let to = pop_operand(mut c, WASM_I32, at)?
+        if emitting(c) {
+            let index = c.values.len()
+            i.a = slot_of(mut c, to, index)?
+            i.b = slot_of(mut c, from, index + 1)?
+            i.c = slot_of(mut c, n, index + 2)?
+        }
+    }
+    emit(mut c, i)?
+}
+
 priv fn prefixed(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u64) fails { WasmError } {
     let sub = read_u32(mut r)?
     if wasm_saturating(sub) is .Some(n) { return numeric(mut c, n, at)? }
     match sub {
-        8 | 9 => fail unsupported(at, "passive data segments"),
+        8 | 9 => {
+            let segment = read_u32(mut r)?.to_u64()
+            if sub == 8 {
+                zero_byte(mut r)?
+                need_memory(d, at)?
+            }
+            let .Some(count) = d.data_count else { fail bad(at, "data count section required") }
+            if segment >= count { fail invalid(at, "unknown data segment") }
+            bulk(mut c, sub, segment, if sub == 8 { 3 } else { 0 }, at)?
+        },
+        12 | 13 | 14 => {
+            let segment = read_u32(mut r)?.to_u64()
+            if sub != 13 && read_u32(mut r)? != 0 { fail invalid(at, "unknown table") }
+            if sub != 13 && d.program.table.is_none() { fail invalid(at, "unknown table") }
+            if sub == 14 {
+                if segment != 0 { fail invalid(at, "unknown table") }
+            } else if segment >= d.program.elements.len() { fail invalid(at, "unknown elem segment") }
+            bulk(mut c, sub, segment, if sub == 13 { 0 } else { 3 }, at)?
+        },
         10 | 11 => {
             zero_byte(mut r)?
             if sub == 10 { zero_byte(mut r)? }
@@ -787,7 +822,7 @@ priv fn prefixed(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u64) f
                 emit(mut c, WasmInstr { op: if sub == 10 { .MemoryCopy } else { .MemoryFill }, a, b, c: len })?
             }
         },
-        12 | 13 | 14 | 15 | 16 | 17 => fail unsupported(at, "table instructions"),
+        15 | 16 | 17 => fail unsupported(at, "reference types"),
         _ => fail bad(at, "illegal opcode"),
     }
 }

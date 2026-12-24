@@ -29,6 +29,7 @@ pub service DaemonMaintenance {
     fn commit_lut(move done: LutTables) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError }
     fn append_uncertain() -> bool
     fn progress() -> Option<ProgressWork>
+    fn script_files(last: bool) -> Option<freemix.control.ScriptDiskWork>
     fn publish_idle(stage: freemix.persistence.IdleCheckpoint) -> bool fails { freemix.persistence.PersistenceError }
     fn idle_flushed(stage: freemix.persistence.IdleCheckpoint)
     fn checkpoint() -> u64 fails { freemix.ingress.AuthorityError }
@@ -36,6 +37,8 @@ pub service DaemonMaintenance {
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary
     fn sample_utc(utc_ms: i64)
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
+    /// What a browser page shows now, made small.
+    fn page_view(input: u64) -> Option<PageView>
     fn meters() -> AudioStatus
     fn media_status() -> MediaStatus
     fn display_settings() -> freemix.protocol.DisplaySettings
@@ -58,7 +61,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.GradePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow, SurfaceReplay,
     freemix.gateway.TallySource
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue, GradePreviewQueue, LutQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips, ZoneFiles, TelestratorDesk, SurfaceBook } {
+        TitlePreviewQueue, GradePreviewQueue, LutQueue, DeckQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips, ZoneFiles, StatisticsDesk, TelestratorDesk, SurfaceBook } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = checked_authority(core, initial)
     let delay_answers: std.sync.Mutex<freemix.control.LiveDelayReceipts> = delay_receipts(initial)
     let page_answers: std.sync.Mutex<freemix.control.BrowserReceipts> = browser_receipts(initial)
@@ -236,6 +239,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         }
     }
 
+    fn audio_routes(caller: freemix.ingress.CallerContext, request: freemix.protocol.AudioRoutesRequest)
+        -> Option<Result<freemix.protocol.AudioRoutesMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            match freemix.control.editor_audio_routes(core, caller, request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
+    }
+
     fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest)
         -> Option<freemix.protocol.TriggerEditMessage> {
         state.with { mut core => freemix.control.editor_trigger(mut core, caller, request) }
@@ -281,7 +294,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn title_design(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
         -> Option<Result<freemix.protocol.TitleDesignMessage, freemix.protocol.CommandResult>> {
         state.with { core =>
-            match freemix.control.editor_design(core, caller, request) {
+            match freemix.control.editor_design(mut core, caller, request) {
                 .Ok(page) => .Some(.Ok(move page)),
                 .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
             }
@@ -300,28 +313,37 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn diagnostics(caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>> {
-        provide { StatisticsDesk.Off } {
-            state.with { core => .Some(read_health(media, health, core, caller, request, now_ms)) }
-        }
+        state.with { core => .Some(read_health(media, health, core, caller, request, now_ms)) }
     }
 
     fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>> {
-        provide { StatisticsDesk.Off } {
-            state.with { core => .Some(change_health(health, core, caller, request, now_ms)) }
-        }
+        state.with { core => .Some(change_health(health, core, caller, request, now_ms)) }
     }
 
     fn statistics(caller: freemix.ingress.CallerContext, request: freemix.protocol.StatisticsRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.StatisticsMessage, freemix.protocol.CommandResult>> {
-        provide { StatisticsDesk.Off } {
-            state.with { core => .Some(answer_statistics(media, health, core, caller, request, now_ms, 0)) }
-        }
+        let wall = StatisticsDesk.wall_ms()
+        state.with { core => .Some(answer_statistics(media, health, core, caller, request, now_ms, wall)) }
     }
 
     fn surface_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.SurfaceDeskRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.SurfaceDeskMessage, freemix.protocol.CommandResult>> {
         state.with { core => .Some(answer_surface_desk(core, caller, request, now_ms)) }
+    }
+
+    fn relay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.RelayDeskRequest)
+        -> Option<Result<freemix.protocol.RelayDeskMessage, freemix.protocol.CommandResult>> {
+        let (refusal, server, revision) = state.with { core =>
+            (freemix.control.authorize_relay_desk(core, caller, request), core.server.clone(), core.revision())
+        }
+        if refusal is .Some(why) { return .Some(.Err(why)) }
+        .Some(answer_relay_desk(media, server, revision, request))
+    }
+
+    fn paged_page(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
+        state.with { core => media.with { live => .Some(answer_page(live, core, caller, request)) } }
     }
 
     fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
@@ -336,7 +358,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
         -> Option<freemix.protocol.CueDeskMessage> {
-        state.with { core => freemix.control.editor_cue(core, request) }
+        state.with { core => freemix.control.editor_cue(core, request, caller.web) }
     }
 
     fn script_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
@@ -437,6 +459,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         .Some(state.with { core => web_tally_rows(freemix.engine.authority_show_view(core.engine)) })
     }
 
+    fn alert_rows() -> Vec<freemix.gateway.WebAlert> { health_web_rows(health) }
+
     fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
         -> Option<freemix.protocol.GradePreviewFault> {
         queue_grade_preview(state, media, caller, request, now_ms)
@@ -477,6 +501,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => capture_position(sampling, core) }
     }
 
+    fn script_files(last: bool) -> Option<freemix.control.ScriptDiskWork> {
+        state.with { mut core => core.script_disk_work(last) }
+    }
+
     fn publish_idle(stage: freemix.persistence.IdleCheckpoint) -> bool fails { freemix.persistence.PersistenceError } {
         state.with_try { mut core => core.publish_idle(stage)? }
     }
@@ -503,6 +531,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             failures += media.with { mut live => mount_social_pictures(mut live) }
             failures += media.with { mut live => mount_feed_pictures(mut live) }
             observe_clock_sources(media, mut core)
+            failures += media.with { mut live => follow_decks(mut live, mut core, now_ms) }
             failures += media.with { mut live => follow_luts(mut live, freemix.engine.authority_show_view(core.engine)) }
             let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms)
             media.with { live => observe_trigger_people(mut core, live) }
@@ -521,6 +550,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError } {
         state.with_try { core => read_monitor(media, core, bus)? }
     }
+
+    fn page_view(input: u64) -> Option<PageView> { read_page_view(media, input) }
 
     fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
         -> Option<freemix.server.MultiviewAnswer> {
@@ -575,6 +606,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
                     server: core.server.clone(), revision: core.revision(), frame: show.current_frame,
                     main_busy: busy, main_stinger: playing,
                     states: freemix.control.secondary_states(show), stingers: freemix.control.stinger_statuses(show),
+                    starts: freemix.control.timed_starts_now(show),
                 }))
             }
         }
@@ -610,7 +642,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn observe_health(first: u64, last: u64, now_ms: u64) {
         let fenced = state.with { core => core.append_uncertain() }
-        provide { StatisticsDesk.Off } { watch_health(media, health, first, last, now_ms, fenced, 0) }
+        let wall = StatisticsDesk.wall_ms()
+        watch_health(media, health, first, last, now_ms, fenced, wall)
     }
 
     fn health_sample(now_ms: u64) -> Option<freemix.protocol.ServerMessage> {
@@ -665,17 +698,30 @@ pub fn serve_options_for(options: DaemonRuntimeOptions) -> http.ServerConfig {
 }
 
 /// Legacy vMix TCP has no bearer header. Give it its own principal, only
-/// when a local operator explicitly enables that listener.
-priv fn socket_config(ports: freemix.session_io.Ports) -> freemix.session_io.Config {
-    let trusted: Option<freemix.ingress.CallerContext> = if ports.vmix_tcp is .Some(_) {
-        .Some(freemix.ingress.CallerContext { principal_id: 3, session_id: 3, role: .Operator })
-    } else {
-        .None
+/// when a local operator explicitly enables that listener. Its role is that
+/// of an operator unless the launch names another.
+priv fn socket_config(ports: freemix.session_io.Ports, role: VmixTcpRole = .Operator) -> freemix.session_io.Config {
+    let config = freemix.session_io.Config { ports }
+    if ports.vmix_tcp is .None { return config }
+    let first = freemix.ingress.CallerContext { principal_id: VMIX_PRINCIPAL_ID, session_id: VMIX_PRINCIPAL_ID, role: .Operator }
+    let graphics = freemix.ingress.CallerContext {
+        principal_id: VMIX_GRAPHICS_PRINCIPAL_ID, session_id: VMIX_GRAPHICS_PRINCIPAL_ID, role: .Graphics,
     }
-    freemix.session_io.Config { ports, trusted_vmix: trusted }
+    config.trusted_vmix = .Some(match role {
+        .Viewer => freemix.ingress.CallerContext { role: .Viewer, ..first },
+        .Graphics => graphics,
+        .Operator | .OperatorGraphics => first,
+    })
+    if role is .OperatorGraphics { config.trusted_vmix_also = .Some(graphics) }
+    config
 }
 
-priv fn start_sockets(ports: freemix.session_io.Ports)
+priv fn vmix_trust_words(port: u16, role: VmixTcpRole) -> str {
+    if role is .Operator { return "freemixd: vMix TCP 127.0.0.1:${port} trusts all local processes as operators" }
+    "freemixd: vMix TCP 127.0.0.1:${port} trusts all local processes as ${role.word()} (--vmix-tcp-role)"
+}
+
+priv fn start_sockets(ports: freemix.session_io.Ports, role: VmixTcpRole = .Operator)
     needs { freemix.server.SessionServer, freemix.session_io.SessionIo, std.sys.Stdio }
     fails { freemix.session_io.OpenError, freemix.server.StatusTransitionError } {
     if ports != (freemix.session_io.Ports {}) {
@@ -683,12 +729,12 @@ priv fn start_sockets(ports: freemix.session_io.Ports)
         if bound.control is .Some(port) { std.sys.Stdio.eprintln("freemixd: control TCP 127.0.0.1:${port} (bearer required)") }
         if bound.status_http is .Some(port) { std.sys.Stdio.eprintln("freemixd: status HTTP 127.0.0.1:${port}") }
         if bound.vmix_http is .Some(port) { std.sys.Stdio.eprintln("freemixd: vMix HTTP 127.0.0.1:${port} (bearer required)") }
-        if bound.vmix_tcp is .Some(port) { std.sys.Stdio.eprintln("freemixd: vMix TCP 127.0.0.1:${port} trusts all local processes as operators") }
+        if bound.vmix_tcp is .Some(port) { std.sys.Stdio.eprintln(vmix_trust_words(port, role)) }
     }
     let _ = freemix.server.SessionServer.mark_ready()?
 }
 
-priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker needs { http.Ticker, freemix.session_io.SessionIo, DaemonMaintenance } {
+priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker needs { http.Ticker, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, DaemonMaintenance } {
     let next_report: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let next_mix: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let reporting: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
@@ -696,6 +742,7 @@ priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker n
     fn on_tick(now_ms: u64) -> http.TickAction {
         let action = http.Ticker.on_tick(now_ms)
         if action is .Continue {
+            freemix.session_io.seat_callers(now_ms)
             let peers = freemix.session_io.SessionIo.poll_once(now_ms)
             // Sample transition progress independently of the slower disk,
             // encoder and replay reports. Skip missed deadlines after stalls.
@@ -772,14 +819,20 @@ pub fn DaemonCadence.advance(
 
 pub layer DaemonTicker(
     timebase: timeline.Timebase, started_ms: u64, stop_after_ms: u64, start_frame: u64,
-): http.Ticker needs { DaemonMaintenance, ProgressQueue, std.sys.Clock } {
+): http.Ticker needs { DaemonMaintenance, ProgressQueue, ScriptDisk, StatisticsDesk, std.sys.Clock } {
     let cadence: std.sync.Mutex<DaemonCadence> = std.sync.Mutex.new(DaemonCadence {})
 
     fn on_tick(now_ms: u64) -> http.TickAction {
         let elapsed = now_ms.saturating_sub(started_ms)
+        let began = std.sys.Clock.now()
         publish_if_ready(false)
         let _ = DaemonMaintenance.service_media(false)
-        let (first, last) = cadence.with { mut cursor => cursor.advance(timebase, elapsed) }
+        let taken = std.sys.Clock.now()
+        let (first, last, missed) = cadence.with { mut cursor =>
+            let before = cursor.skipped
+            let (first, last) = cursor.advance(timebase, elapsed)
+            (first, last, cursor.skipped - before)
+        }
         if first != 0 {
             let utc_ms = std.sys.Clock.wall().ns / 1_000_000
             for frame in first..=last {
@@ -789,6 +842,9 @@ pub layer DaemonTicker(
                 let _ = DaemonMaintenance.tick(start_frame.saturating_add(frame), deadline)
             }
             if DaemonMaintenance.progress() is .Some(work) { ProgressQueue.offer(work) }
+            if DaemonMaintenance.script_files(false) is .Some(work) { ScriptDisk.offer(move work) }
+            StatisticsDesk.frames(FrameTiming { began_ns: began, io_ns: taken - began, work_ns: std.sys.Clock.now() - began, frames: last - first + 1, skipped: missed,
+                budget_ns: timebase.frame_to_ns(1) })
         }
         DaemonMaintenance.observe_health(first, last, now_ms)
         if tick_should_stop(elapsed, stop_after_ms) { .Stop } else { .Continue }

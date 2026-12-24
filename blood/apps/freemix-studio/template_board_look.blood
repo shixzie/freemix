@@ -1,0 +1,137 @@
+namespace freemix_studio_main
+
+// The title on the canvas of the Templates page, drawn by the renderer that
+// draws it on air, at the size of the canvas: shapes, SVG drawings, opacity,
+// and masks of elements and groups. Text and pictures stay plain bars and
+// boxes, since Studio has neither the fonts nor the images of a show.
+
+priv fn tpl_look_ink(c: freemix.protocol.WireDesignColor) -> freemix.titles.Color { freemix.titles.Color.new(c.red, c.green, c.blue, c.alpha) }
+
+/// A length in dots. What is there stays at least one dot.
+priv fn tpl_dots(n: u32, k: f64) -> u32 { if n == 0 { 0 } else { std.f64.clamp(std.f64.round(n.to_f64() * k), 1.0, 65_535.0).to_u32() } }
+
+/// A box in dots. Its sides are rounded, not its size, so that boxes that touch still do.
+priv fn tpl_dot_box(x: f64, y: f64, w: f64, h: f64, k: f64) -> freemix.titles.Bounds {
+    let far = 1_000_000.0
+    let left = std.f64.round(std.f64.clamp(x * k, -far, far))
+    let top = std.f64.round(std.f64.clamp(y * k, -far, far))
+    let right = std.f64.round(std.f64.clamp((x + w) * k, -far, far))
+    let bottom = std.f64.round(std.f64.clamp((y + h) * k, -far, far))
+    freemix.titles.Bounds.new(left.to_i32(), top.to_i32(), std.f64.max(right - left, 1.0).to_u32(), std.f64.max(bottom - top, 1.0).to_u32())
+}
+
+/// `from` is where the box that the mask is measured from starts, in the title.
+priv fn tpl_look_mask(mask: freemix.protocol.WireDesignMask, from: (f64, f64), k: f64) -> freemix.titles.ElementMask {
+    // The element's own corner was rounded too, so its masks are placed from there.
+    let home = (std.f64.round(from.0 * k), std.f64.round(from.1 * k))
+    let source: freemix.titles.MaskSource = if tpl_mask_box(mask.source) is .Some(b) {
+        let at = tpl_dot_box(from.0 + b.0.to_f64(), from.1 + b.1.to_f64(), b.2.to_f64(), b.3.to_f64(), k)
+        let bounds = freemix.titles.Bounds.new(at.x - home.0.to_i32(), at.y - home.1.to_i32(), at.width, at.height)
+        .Shape { bounds, shape: match mask.source {
+            .Rectangle { radius, .. } => .Rectangle { radius_px: tpl_dots(radius, k) }
+            .Path { d, path_width, path_height, even_odd, .. } => .Path { d: d.clone(), width: path_width, height: path_height, even_odd }
+            _ => .Ellipse
+        } }
+    } else { .Element { id: freemix.titles.ElementId.new(if mask.source is .Element { id } { id } else { 0 }) } }
+    freemix.titles.ElementMask { source, invert: mask.invert, feather_px: tpl_dots(mask.feather, k), fixed: mask.fixed }
+}
+
+/// The element as shapes and drawings alone: what lies behind it, if that is a part of its own, and itself.
+priv fn tpl_look_element(e: freemix.protocol.WireDesignElement, k: f64) -> (Option<freemix.titles.Element>, freemix.titles.Element) {
+    let id = freemix.titles.ElementId.new(e.id)
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    let whole = tpl_dot_box(x, y, e.width.to_f64(), e.height.to_f64(), k)
+    let plain = freemix.titles.ShapeStyle { kind: .Rectangle, fill: freemix.titles.COLOR_TRANSPARENT, stroke: freemix.titles.COLOR_TRANSPARENT, stroke_width_px: 0, corner_radius_px: 0 }
+    let behind: Option<freemix.titles.Element> = .None
+    let out = match e.kind {
+        .Shape { shape, fill, stroke, stroke_width, radius } => freemix.titles.Element.new_shape(id, e.name, whole, freemix.titles.ShapeStyle {
+            kind: if shape == .Ellipse { .Ellipse } else { .Rectangle }, fill: tpl_look_ink(fill), stroke: tpl_look_ink(stroke),
+            stroke_width_px: tpl_dots(stroke_width, k), corner_radius_px: tpl_dots(radius, k) })
+        .Drawing { svg } => freemix.titles.Element.new_drawing(id, e.name, whole, svg)
+        .Image { placeholder, .. } => freemix.titles.Element.new_shape(id, e.name, whole, freemix.titles.ShapeStyle { fill: tpl_look_ink(placeholder), ..plain })
+        _ => {
+            // A bar of the text's color where its line stands.
+            let w = e.width.to_f64()
+            let h = e.height.to_f64()
+            let long = w * 0.6
+            let left = match e.style.horizontal { .Start => x, .Center => x + (w - long) / 2.0, .End => x + w - long }
+            let tall = std.f64.min(h * 0.4, 8.0 * KF_DOTS / k)
+            let top = match e.style.vertical { .Start => y + h * 0.1, .Center => y + (h - tall) / 2.0, .End => y + h * 0.9 - tall }
+            if e.style.background is .Some(c) && c.alpha > 0 {
+                behind = .Some(freemix.titles.Element.new_shape(id, e.name, whole, freemix.titles.ShapeStyle { fill: tpl_look_ink(c), ..plain }))
+            }
+            freemix.titles.Element.new_shape(id, e.name, tpl_dot_box(left, top, long, tall, k), freemix.titles.ShapeStyle { fill: tpl_look_ink(e.style.color), ..plain })
+        }
+    }
+    // Masks are measured from the element's box, which the bar does not fill.
+    let shift = (whole.x - out.bounds.x, whole.y - out.bounds.y)
+    out.masks = e.masks.map { m => tpl_look_mask(m, (x, y), k) }
+    out.opacity = e.opacity
+    if behind is .Some(found) {
+        let b = found.clone()
+        b.masks = out.masks.clone()
+        b.opacity = e.opacity
+        behind = .Some(move b)
+    }
+    out.masks = out.masks.map { m =>
+        let source: freemix.titles.MaskSource = match m.source {
+            .Shape { shape, bounds } => .Shape { shape: shape.clone(), bounds: freemix.titles.Bounds.new(bounds.x + shift.0, bounds.y + shift.1, bounds.width, bounds.height) }
+            .Element { id } => .Element { id }
+        }
+        freemix.titles.ElementMask { source, invert: m.invert, feather_px: m.feather_px, fixed: m.fixed }
+    }
+    (behind, out)
+}
+
+/// The title in dots, `k` to a pixel of its own; None while the draft cannot be drawn.
+priv fn tpl_look(v: TplStage, o: freemix.protocol.TitleDesignOverview, k: f64) -> Option<freemix.types.RawVideo> {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Canvas", tpl_dots(o.width, k), tpl_dots(o.height, k), tpl_look_ink(o.background))
+    let next: u64 = 1
+    for e in v.every { next = std.num.max(next, e.id.saturating_add(1)) }
+    let groups = v.groups.map { g => freemix.titles.DesignGroup {
+        id: freemix.titles.DesignGroupId.new(g.id), name: g.name.clone(), elements: g.elements.map { id => freemix.titles.ElementId.new(id) },
+        parent: if g.parent is .Some(id) { .Some(freemix.titles.DesignGroupId.new(id)) } else { .None },
+        visible: g.visible, opacity: g.opacity, mask: if g.mask is .Some(m) { .Some(tpl_look_mask(m, (0.0, 0.0), k)) } else { .None },
+    } }
+    let seen: u64 = 0
+    for e in v.every {
+        // A mask may be the shape of an element that is hidden itself.
+        let shown = v.elements.any { s => s.id == e.id }
+        if shown { seen += 1 }
+        let (behind, front) = tpl_look_element(e, k)
+        if behind is .Some(b) {
+            b.id = freemix.titles.ElementId.new(next)
+            next = next.saturating_add(1)
+            b.visible = shown && seen <= TPL_FILLS
+            b.z_index = template.elements.len().to_i32()
+            for i in 0..groups.len() { if groups[i].elements.contains(front.id) { groups[i].elements.push(b.id) } }
+            template.elements.push(b)
+        }
+        front.visible = shown && seen <= TPL_FILLS
+        front.z_index = template.elements.len().to_i32()
+        template.elements.push(front)
+    }
+    let design = freemix.titles.TitleDesign { template, groups }
+    let scene = design.compile() catch { _ => return .None }
+    let live = scene.instantiate(freemix.titles.TitleId.new(1)) catch { _ => return .None }
+    let video = freemix.titles.render_scene_hold(live) catch { _ => return .None }
+    .Some(video)
+}
+
+/// Lays the drawn title over the black behind the canvas, with its corner at `x`, `y` in points.
+priv fn tpl_lay(mut p: KfPicture, look: freemix.types.RawVideo, x: f64, y: f64) {
+    let left = std.f64.round(x * KF_DOTS).to_u64()
+    let top = std.f64.round(y * KF_DOTS).to_u64()
+    let w = look.format.dims.width
+    for row in 0..look.format.dims.height {
+        if top + row >= p.h { break }
+        for column in 0..w {
+            if left + column >= p.w { break }
+            let from = (row * w + column) * 4
+            let to = ((top + row) * p.w + left + column) * 4
+            let a = look.data[from + 3].to_u64()
+            for i in 0..3u64 { p.pixels[to + i] = ((look.data[from + i].to_u64() * a + 127) / 255).to_u8() }
+        }
+    }
+}

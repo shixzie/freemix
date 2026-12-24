@@ -1,14 +1,19 @@
 namespace freemix.network
 
-/// Names the other end of an accepted socket. `std.sys.Net` cannot, and this
-/// package calls no C, so the application supplies it.
+/// What `std.sys.Net` cannot do for an accepted socket. This package calls no
+/// C, so the application supplies it.
 pub shareable service OmtPeerName {
+    /// Names the other end.
     fn of(raw: i32) -> Option<std.sys.IpAddr>
+    /// Keeps the kernel from queueing seconds of old pictures for a slow
+    /// receiver. Newest-wins only works on what has not been handed over.
+    fn keep_short(raw: i32)
 }
 
 /// Knows nobody, so an outlet with an approval list admits nobody.
 pub layer OmtPeerName.Unknown: OmtPeerName {
     fn of(_raw: i32) -> Option<std.sys.IpAddr> { .None }
+    fn keep_short(_raw: i32) {}
 }
 
 priv const OMT_MAX_SOCKETS: u64 = 256
@@ -141,7 +146,10 @@ pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } 
             }
             let _ = std.os.into_raw(move fd)
             match result {
-                .Ok(raw) => .Some(OmtArrival { id: omt_keep(mut t, raw, false), peer: OmtPeerName.of(raw) }),
+                .Ok(raw) => {
+                    OmtPeerName.keep_short(raw)
+                    .Some(OmtArrival { id: omt_keep(mut t, raw, false), peer: OmtPeerName.of(raw) })
+                },
                 .Err(error) => {
                     if !omt_blocked(error) { fail OmtLinkError.Failed }
                     .None

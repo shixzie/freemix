@@ -52,6 +52,8 @@ pub struct ReplayExporter {
     pitch: PitchMix
     /// What the running job needs decoded before it can go on.
     pub waiting: Option<DecodeWant> = .None
+    bed: Option<Bed> = .None
+    music_answer: Option<Option<str>> = .None
 }
 
 pub fn ReplayExporter.new(settings: ReplayExportSettings) -> ReplayExporter fails { ReplayIoError } {
@@ -125,6 +127,7 @@ priv fn give_up(mut s: ReplayStore, job: freemix.replay.ExportJobId, detail: str
 
 /// Kills the running encoder, if any, and removes its partial file.
 priv fn ReplayExporter.drop_active(mut e: ReplayExporter) needs { std.sys.Fs, freemix.live_sink.Sinks } {
+    drop_bed(mut e)
     if e.active is .Some(a) {
         let _ = try freemix.live_sink.Sinks.abort(a.handle)
         let _ = try freemix.live_sink.Sinks.reap(a.handle)
@@ -152,18 +155,30 @@ priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> Expor
     let output = s.state.exports.jobs[at].output_path.clone()
     let partial = "${output}.replay-${job.value}.partial"
     if same_file(partial, output) {
-        let _ = try write_export_record(s, job, output)
+        let _ = try write_export_record(s, job, output, e.settings.audio)
         complete(mut s, job, partial)?
         return .Completed { job, path: output }
     }
     if (try std.sys.Fs.exists(output)) is .Ok(true) { return give_up(mut s, job, "output already exists")? }
     remove_partial(partial)
+    let music = ""
+    if s.state.exports.jobs[at].music is .Some(cue) {
+        let .Some(file) = find_music(s.config.music, cue.path) else { return give_up(mut s, job, "music: the file is not there")? }
+        music = file
+    }
     let spec = spec_of(e.settings, reel, partial, output)
     match (try freemix.live_sink.Sinks.open(spec)) {
         .Err(x) => give_up(mut s, job, "${x}")?,
         .Ok(handle) => {
             let total = reel.total_frames
             e.pitch = new_pitch_mix()
+            e.bed = .None
+            e.music_answer = .None
+            if s.state.exports.jobs[at].music is .Some(cue) {
+                let raw = "${s.config.dir}/music.pcm"
+                remove_partial(raw)
+                e.bed = .Some(new_bed(job.value, music, cue, raw, reel))
+            }
             e.active = .Some(Active { job, reel, handle, output, partial, queue: spec.queue_frames, next: 0 })
             .Rendering { job, frame: 0, total }
         }
@@ -173,6 +188,17 @@ priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> Expor
 /// Renders and queues the next frame. The last one is not committed until the file is published.
 priv fn ReplayExporter.render(mut e: ReplayExporter, mut s: ReplayStore, mut a: Active)
     needs { std.sys.Fs, freemix.live_sink.Sinks } fails { ReplayIoError } {
+    if e.wanted_music() is .Some(_) {
+        let .Some(answer) = e.music_answer.take() else { return }
+        if answer is .Some(why) { fail ReplayIoError.State { detail: "music: ${why}" } }
+        let .Some(j) = freemix.replay.RecordExportQueue.job(s.state.exports, a.job) else { return }
+        if e.bed.take() is .Some(b) && j.music is .Some(cue) {
+            let bed = b
+            let planned = try ready_bed(mut bed, cue, a.reel, e.settings.audio)
+            e.bed = .Some(move bed)
+            if planned is .Err(x) { fail x }
+        }
+    }
     let chunk = match (try freemix.replay.RecordExportQueue.prepare(
         mut s.state.exports, a.job, 1, mut s.state.catalog, s.timeline,
     )) {
@@ -186,6 +212,13 @@ priv fn ReplayExporter.render(mut e: ReplayExporter, mut s: ReplayStore, mut a: 
         render_pitched(s, a.reel, chunk.resolved[0], e.settings.audio, mut e.pitch, mut e.part, mut e.audio)?
     } else {
         render_audio(s, a.reel, chunk.resolved[0], e.settings.audio, mut e.part, mut e.audio)?
+    }
+    if e.bed.take() is .Some(b) {
+        let bed = b
+        let start = freemix.replay.CompiledReel.frame_start_sample(a.reel, chunk.resolved[0].output_frame, REPLAY_AUDIO_RATE)
+        let mixed = try mix_bed(mut bed, start, mut e.audio)
+        e.bed = .Some(move bed)
+        if mixed is .Err(x) { fail x }
     }
     match (try freemix.live_sink.Sinks.push(a.handle, e.video.view_of(), e.audio.view_of())) {
         .Ok(outcome) => { if outcome != .Queued { fail ReplayIoError.State { detail: "encoder refused a frame: ${outcome}" } } }
@@ -234,19 +267,21 @@ pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us:
         e.active = .Some(move a)
         return if next == total { .Finishing { job } } else { .Rendering { job, frame: next, total } }
     }
+    drop_bed(mut e)
     let log = match (try freemix.live_sink.Sinks.reap(a.handle)) { .Ok(r) => r.log, .Err(x) => "${x}" }
     if status.phase != .Finished || status.encoded_frames != total {
         remove_partial(a.partial)
         return give_up(mut s, job, "${status.phase}: ${log}")?
     }
     // First, so that no finished movie is without it.
-    if (try write_export_record(s, job, a.output)) is .Err(x) {
+    if (try write_export_record(s, job, a.output, e.settings.audio)) is .Err(x) {
         remove_partial(a.partial)
         return give_up(mut s, job, "cannot write the clip record: ${x.kind}")?
     }
     if (try publish(a.partial, a.output)) is .Err(x) {
         remove_partial(a.partial)
         let _ = try std.sys.Fs.remove(export_record_path(a.output))
+        let _ = try std.sys.Fs.remove(export_list_path(a.output))
         return give_up(mut s, job, "cannot publish: ${x}")?
     }
     complete(mut s, job, a.partial)?

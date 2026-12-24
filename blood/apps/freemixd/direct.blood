@@ -3,7 +3,7 @@ namespace freemixd_main
 // Direct recording of network inputs: the source's own compressed packets go
 // to a managed MP4 without decoding. Only launch options grant it.
 
-pub const DIRECT_HELP: str = "  --record-direct ID=FILE.mp4    store this network input's own H.264/H.265 and AAC packets\n                                without encoding (repeat up to 8; needs --native-media and\n                                --allow-network-input ID; opens its own connection to the source)\n  --record-direct-fallback-dir DIR\n                                existing directory on another volume\n"
+pub const DIRECT_HELP: str = "  --record-direct ID=FILE.mp4    store this network input's own H.264/H.265 and AAC packets\n                                without encoding (repeat up to 8; needs --native-media and\n                                --allow-network-input ID; opens its own connection to the source)\n  --record-direct-fallback-dir DIR\n                                existing directory on another volume\n  --record-direct-delay ID=MS    this source's pictures come MS later than those of recorded cameras\n                                (-10000 to 10000; replay then uses its files, marked approximate)\n"
 
 priv const DIRECT_MAX: u64 = 8
 /// Files one input may leave behind after interruptions.
@@ -29,13 +29,14 @@ priv struct DirectGrant {
 priv struct DirectLaunch {
     grants: Vec<DirectGrant> = []
     fallback: Option<str> = .None
+    delays: Vec<(u64, i64)> = []
 }
 
 priv fn direct_refuse(message: str) fails { freemix.daemon_arguments.ArgError } {
     fail freemix.daemon_arguments.ArgError { message: message.clone() }
 }
 
-priv fn is_direct_option(name: str) -> bool { name == "--record-direct" || name == "--record-direct-fallback-dir" }
+priv fn is_direct_option(name: str) -> bool { name == "--record-direct" || name == "--record-direct-fallback-dir" || name == "--record-direct-delay" }
 
 /// One `is_direct_option` with its value. The value is never repeated in an error.
 priv fn direct_option(mut launch: DirectLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
@@ -48,6 +49,13 @@ priv fn direct_option(mut launch: DirectLaunch, name: str, value: str) fails { f
     if at == 0 || at + 1 == value.len() { direct_refuse("${name} needs INPUT=FILE.mp4")? }
     let id = std.num.parse_u64(value[0..at]) ?? 0
     if id == 0 || id > std.u32.MAX.to_u64() { direct_refuse("${name} needs a valid input number")? }
+    if name == "--record-direct-delay" {
+        let ms = std.num.parse_i64(value[at + 1..]) catch { _ => freemix.record.MAX_DIRECT_DELAY_MS + 1 }
+        if ms < -freemix.record.MAX_DIRECT_DELAY_MS || ms > freemix.record.MAX_DIRECT_DELAY_MS { direct_refuse("${name} needs INPUT=MS, -10000 to 10000")? }
+        if (launch.delays.any { d => d.0 == id }) { direct_refuse("${name} names input ${id} twice")? }
+        launch.delays.push((id, ms))
+        return
+    }
     let path = value[at + 1..].clone()
     if !path.ends_with(".mp4") { direct_refuse("${name} files must end in .mp4")? }
     if (launch.grants.any { g => g.input == id }) { direct_refuse("input ${id} is already recorded directly")? }
@@ -58,6 +66,9 @@ priv fn direct_option(mut launch: DirectLaunch, name: str, value: str) fails { f
 /// The recording grant never implies the permission to open the source.
 priv fn check_direct_launch(launch: DirectLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>)
     fails { freemix.daemon_arguments.ArgError } {
+    for (id, _) in launch.delays {
+        if !(launch.grants.any { g => g.input == id }) { direct_refuse("--record-direct-delay ${id} needs --record-direct ${id}")? }
+    }
     if launch.grants.is_empty() {
         if launch.fallback is .Some(_) { direct_refuse("--record-direct-fallback-dir needs --record-direct")? }
         return
@@ -77,6 +88,7 @@ priv struct DirectPlan {
     from: freemix.live_sink.DirectSource
     path: str
     recording: freemix.live_sink.RecordPlan
+    delay_ms: Option<i64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -102,6 +114,7 @@ priv struct DirectRow {
     whole: bool = true
     last: Option<freemix.live_sink.DirectStatus> = .None
     fault: Option<str> = .None
+    sync: DirectSync = DirectSync {}
 }
 
 pub struct DirectDesk {
@@ -127,6 +140,8 @@ pub struct DirectReport {
     pub sound: bool = false
     pub backup: bool = false
     pub complete: bool = true
+    /// Known once the file's place in the recording session is measured: how far a picture may be off.
+    @std.Json(omit_empty: true) pub approximate_ms: Option<u64> = .None
 }
 
 /// The same limits as the decoder's own network inputs, and no pull that
@@ -197,7 +212,7 @@ priv fn plan_direct(
         let .NetworkStream { config: net } = source.kind else { fail input_error(id, "direct recording needs a network input") }
         let from = direct_source(id, net)?
         let recording = check_copy_place(grant, reserved, mut used)?
-        desk.rows.push(DirectRow { plan: DirectPlan { source: move source, from: move from, path: grant.path.clone(), recording: move recording } })
+        desk.rows.push(DirectRow { plan: DirectPlan { source: move source, from: move from, path: grant.path.clone(), recording: move recording, delay_ms: launch_delay(launch, grant.input) } })
     }
     move desk
 }
@@ -232,10 +247,22 @@ priv fn plan_copies(p: freemix.model.Project, config: freemix.daemon_arguments.D
     (move desk, move job)
 }
 
+/// Refuses at startup what every start of the copy would refuse, so that the
+/// operator learns of it before the show.
+priv fn check_direct_tls(desk: DirectDesk) needs { freemix.live_sink.Sinks } fails { MediaError } {
+    for row in desk.rows {
+        let url = row.plan.from.url.clone()
+        if !url.starts_with("rtsps://") && !url.starts_with("rtmps://") { continue }
+        let checks = if (try freemix.live_sink.Sinks.probe()) is .Ok(caps) { caps.tls ?? freemix.live_sink.TlsChecks {} }
+            else { freemix.live_sink.TlsChecks {} }
+        if !checks.allows(url) { fail input_error(row.plan.source.input, "direct recording needs ${freemix.live_sink.tls_refusal(url)}") }
+    }
+}
+
 /// Authorize both kinds of copy against every final output plan before
 /// recovery can rename anything. Use the resolved paths for recovery too.
 priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: DaemonRuntimeOptions, publishers: RtmpPublishLaunch)
-    -> (DirectDesk, RtmpRecordJob) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { MediaError } {
+    -> (DirectDesk, RtmpRecordJob) needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio, freemix.live_sink.Sinks } fails { MediaError } {
     let count = options.direct.grants.len() + options.publishers.records.len()
     if count == 0 { return (DirectDesk {}, RtmpRecordJob {}) }
     let .Some(config) = options.native else { fail MediaError { message: "direct recording requires native media" } }
@@ -245,6 +272,7 @@ priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: Daem
     let push = direct_resolved(DirectLaunch { grants: options.publishers.records.clone(), fallback: options.publishers.fallback.clone() }, cwd)?
     let other = iso_reserve(live.destinations, config, IsoLaunch {}, cwd)?
     let plans = plan_copies(p, config, publishers, pull, push, reserved_outputs(live, move other))?
+    check_direct_tls(plans.0)?
     let launches = [pull, push]
     for l in launches {
         if l.fallback is .Some(dir) {
@@ -373,6 +401,7 @@ priv fn pump_direct_row(mut row: DirectRow, ffmpeg: str, closed: bool, rounds: u
             return true
         }
         let active = c.pump(rounds)
+        if c.take_arrivals() is .Some((path, got)) { take_arrivals(mut row.sync, path, got) }
         if active && row.phase == .Draining && now_ms >= row.deadline_ms {
             c.abort(.Stopped)
             active = false
@@ -458,6 +487,7 @@ priv fn describe_direct(desk: DirectDesk) -> Vec<DirectReport> {
             .Draining => "draining",
             .Ended => if row.whole && row.files > 0 { "finished" } else { "failed" },
         }
+        if row.sync.line.zero_ns is .Some(_) { r.approximate_ms = .Some((row.sync.line.spread_ns + row.sync.line.drift_ns) / 1_000_000 + 1) }
         if row.last is .Some(s) {
             if s.end is .None { r.pictures += s.pictures }
             r.gaps = s.gaps

@@ -1,0 +1,314 @@
+namespace freemix_cli_main
+
+// `remote ... surface` and the `surfaces.` agent methods (RC-005): which
+// controllers a running daemon has, what their controls do, and learning one
+// by moving it. An edit goes into the daemon's control surface file, never
+// into the project. It names the version of the file it was made from, so a
+// repeat of an edit that was made is refused instead of made twice.
+
+@derive(Eq, Show)
+pub enum SurfaceCall {
+    List
+    /// Listens for some seconds and prints what was moved.
+    Learn { midi: str, seconds: u64 }
+    /// The version is filled in from what was just read.
+    Edit(freemix.protocol.SurfaceDeskAction)
+}
+
+pub const SURFACE_USAGE: str = "surface [list] | surface learn MIDI-NAME [SECONDS] | surface profile NAME ID MIDI-NAME [operator] [skip=N] | surface device ID MIDI-NAME audio|replay|operator | surface remove ID | surface bind ID KIND CONTROL TARGET [touch=C] [motor] [style=S] [on=N] [preview=N] [off=N] | surface unbind ID KIND CONTROL"
+
+priv const SURFACE_LEARN_SECONDS: u64 = 5
+
+priv fn surface_usage() -> CliUsageError { remote_usage(SURFACE_USAGE) }
+
+priv fn surface_value(word: str, name: str) -> Option<str> {
+    if word.starts_with("${name}=") { .Some(word[name.len() + 1..].clone()) } else { .None }
+}
+
+priv fn surface_bind_words(words: [str]) -> freemix.protocol.SurfaceDeskRow fails { CliUsageError } {
+    if words.len() < 4 { fail surface_usage() }
+    let row = freemix.protocol.SurfaceDeskRow { device: words[0].clone(), kind: words[1].clone(), control: words[2].clone(), target: words[3].clone() }
+    for word in words[4..] {
+        if word == "motor" { row.motor = true; continue }
+        if surface_value(word, "touch") is .Some(text) { row.touch = text; continue }
+        if surface_value(word, "style") is .Some(text) { row.style = text; continue }
+        if surface_value(word, "on") is .Some(text) { row.on = remote_number(text, "on", 0, 127)?.to_u8(); continue }
+        if surface_value(word, "preview") is .Some(text) { row.preview = remote_number(text, "preview", 0, 127)?.to_u8(); continue }
+        if surface_value(word, "off") is .Some(text) { row.off = remote_number(text, "off", 0, 127)?.to_u8(); continue }
+        fail surface_usage()
+    }
+    row
+}
+
+/// `words` begin after `surface`.
+pub fn parse_surface_words(words: [str]) -> SurfaceCall fails { CliUsageError } {
+    let count = words.len()
+    if count == 0 || (count == 1 && words[0] == "list") { return .List }
+    let version: str = ""
+    let action: freemix.protocol.SurfaceDeskAction = match words[0] {
+        "learn" if count == 2 || count == 3 => {
+            let seconds = if count == 3 { remote_number(words[2], "the seconds", 1, 60)? } else { SURFACE_LEARN_SECONDS }
+            return .Learn { midi: words[1].clone(), seconds }
+        }
+        "profile" if count >= 4 && count <= 6 => {
+            let operator = false
+            let skip: u32 = 0
+            for word in words[4..] {
+                if word == "operator" { operator = true; continue }
+                let .Some(text) = surface_value(word, "skip") else { fail surface_usage() }
+                skip = remote_number(text, "skip", 0, 1_000)?.to_u32()
+            }
+            .Profile { version, profile: words[1].clone(), id: words[2].clone(), midi: words[3].clone(), operator, skip }
+        }
+        "device" if count == 4 => .Device { version, id: words[1].clone(), midi: words[2].clone(), role: words[3].clone() },
+        "remove" if count == 2 => .Remove { version, id: words[1].clone() },
+        "bind" => .Bind { version, row: surface_bind_words(words[1..])? },
+        "unbind" if count == 4 => .Unbind { version, device: words[1].clone(), kind: words[2].clone(), control: words[3].clone() },
+        _ => fail surface_usage(),
+    }
+    let whole = freemix.protocol.SurfaceDeskRequest { request_id: "check", action: surface_versioned(action, "check") }
+    whole.validate() catch { _ => fail remote_usage("a name, control or target is empty, too long or not printable") }
+    .Edit(action)
+}
+
+priv fn surface_versioned(action: freemix.protocol.SurfaceDeskAction, version: str) -> freemix.protocol.SurfaceDeskAction {
+    let v = version.clone()
+    match action {
+        .Bind { row, .. } => .Bind { version: v, row: row.clone() }
+        .Unbind { device, kind, control, .. } => .Unbind { version: v, device: device.clone(), kind: kind.clone(), control: control.clone() }
+        .Device { id, midi, role, .. } => .Device { version: v, id: id.clone(), midi: midi.clone(), role: role.clone() }
+        .Remove { id, .. } => .Remove { version: v, id: id.clone() }
+        .Profile { profile, id, midi, operator, skip, .. } => .Profile { version: v, profile: profile.clone(), id: id.clone(), midi: midi.clone(), operator, skip }
+        .List { .. } | .Learn { .. } | .LearnEnd => action.clone()
+    }
+}
+
+priv fn parse_surface_desk(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    if o.expected.is_some() || o.key.is_some() || o.repeat.is_some() {
+        fail remote_usage("surface commands take no --expect, --key or --repeat; after a lost answer list the surfaces first")
+    }
+    let call = parse_surface_words(o.words.view_of()[1..])?
+    if call is .Learn { seconds, .. } && o.timeout_ms < (seconds + 1) * 1_000 { fail remote_usage("--timeout-ms must be longer than the seconds of learn") }
+    RemoteInvocation { endpoint: endpoint.clone(), action: .Surface { call }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: .None, retry_key: .None }
+}
+
+// ---- Session -------------------------------------------------------------
+
+/// `change`: an answer that is lost leaves the outcome unknown.
+priv fn surface_ask(fd: std.os.Fd, mut w: RemoteWire, action: freemix.protocol.SurfaceDeskAction, change: bool, until: u64) -> freemix.protocol.SurfaceDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.SurfaceDeskRequest(freemix.protocol.SurfaceDeskRequest { request_id: id.clone(), action: action.clone() })) catch {
+        _ => fail CliFailure.domain("invalid control surface query")
+    }
+    w.only_read = !change
+    w.sent = change
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.SurfaceDesk(page)) && page.request_id == id {
+            w.sent = false
+            if w.server != .Some(page.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return page.clone()
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, message, .. }) && got == id {
+            w.sent = false
+            fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain(if change { "the daemon did not answer in time; list the surfaces to see whether the change was made" } else { "the daemon did not answer in time; nothing was changed" })
+}
+
+/// Every row, from as many pages as it takes.
+priv fn surface_read(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.SurfaceDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let all = surface_ask(fd, mut w, .List { from: 0 }, false, until)?
+    // The first question makes the daemon look for devices.
+    for _ in 0..20 {
+        if all.ports.is_some() || !all.running || remote_now() >= until { break }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => break }
+        all = surface_ask(fd, mut w, .List { from: 0 }, false, until)?
+    }
+    for _ in 0..8 {
+        if all.rows.len() >= all.total.to_u64() { break }
+        let more = surface_ask(fd, mut w, .List { from: all.rows.len().to_u32() }, false, until)?
+        if more.version != all.version { fail CliFailure.domain("the control surfaces changed meanwhile; try again") }
+        if more.rows.is_empty() { break }
+        for row in more.rows { all.rows.push(row.clone()) }
+    }
+    all
+}
+
+pub fn surface_page_text(page: freemix.protocol.SurfaceDeskMessage) -> str {
+    let out = "version=${remote_clean(page.version)} file=${page.file}\n"
+    if !page.running { out.push("The devices could not be opened; bindings are kept but not in use.\n") }
+    for d in page.devices {
+        out.push("device ${remote_clean(d.id)} ${d.role}${if d.midi.is_empty() { "" } else { " midi=\"${remote_clean(d.midi)}\"" }}${if d.connected { " connected" } else { " absent" }}\n")
+    }
+    for r in page.rows {
+        out.push("  ${remote_clean(r.device)} ${r.kind} ${remote_clean(r.control)} -> ${remote_clean(r.target)}")
+        if !r.touch.is_empty() { out.push(" touch=${remote_clean(r.touch)}") }
+        if r.motor { out.push(" motor") }
+        if !r.style.is_empty() { out.push(" style=${remote_clean(r.style)}") }
+        out.push("\n")
+    }
+    if page.ports is .Some(ports) {
+        for name in ports { out.push("plugged in: \"${remote_clean(name)}\"\n") }
+        if ports.is_empty() { out.push("No MIDI device is plugged in.\n") }
+    }
+    out.push("profiles: ${remote_clean(std.text.join(page.profiles, " "))}\n")
+    out
+}
+
+pub fn surface_heard_text(heard: Vec<freemix.protocol.SurfaceDeskHeard>) -> str {
+    if heard.is_empty() { return "Nothing was moved, or this device is not plugged in.\n" }
+    let out = ""
+    for h in heard {
+        out.push("${remote_clean(h.kind)} ${remote_clean(h.control)}")
+        if !h.touch.is_empty() { out.push(" touch=${remote_clean(h.touch)}") }
+        if !h.style.is_empty() { out.push(" style=${remote_clean(h.style)}") }
+        if !h.sure { out.push(if h.kind == "encoder" { " unsure; turn it both ways" } else { " unsure; move it further" }) }
+        out.push("\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct SurfaceLearned { midi: str, heard: Vec<freemix.protocol.SurfaceDeskHeard> }
+
+priv fn surface_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: SurfaceCall, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let page = surface_read(fd, mut w, until)?
+    match action {
+        .List => if call.json { "${std.json.encode(page)}\n" } else { surface_page_text(page) }
+        .Learn { midi, seconds } => {
+            let _ = surface_ask(fd, mut w, .Learn { midi: midi.clone() }, false, until)?
+            let end = remote_now() + seconds * 1_000
+            let heard = page.heard.clone()
+            while remote_now() < end {
+                std.tasks.sleep(std.time.millis(250)) catch { _ => break }
+                let now = surface_ask(fd, mut w, .List { from: 0 }, false, until)?
+                if now.learning != .Some(midi.clone()) { fail CliFailure.domain("somebody else ended this learning") }
+                heard = now.heard.clone()
+            }
+            let _ = surface_ask(fd, mut w, .LearnEnd, false, until)?
+            if call.json { "${std.json.encode(SurfaceLearned { midi: midi.clone(), heard })}\n" } else { surface_heard_text(heard) }
+        }
+        .Edit(edit) => {
+            let after = surface_ask(fd, mut w, surface_versioned(edit, page.version), true, until)?
+            if call.json { "${std.json.encode(after)}\n" } else { "accepted version=${remote_clean(after.version)} devices=${after.devices.len()} bindings=${after.total}\n" }
+        }
+    }
+}
+
+priv fn surface_remote_help() -> str {
+    let out: str = "\nControl surfaces of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
+    out.push("  ${SURFACE_USAGE}\n")
+    out.push("  All need operator access and a daemon started with --control-surface FILE, where edits are kept.\n")
+    out.push("  learn listens while you move one control and prints its name; meanwhile that device moves nothing.\n")
+    out.push("  KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID.\n")
+    out
+}
+
+// ---- Agents ----------------------------------------------------------------
+
+priv fn agent_surface_specs(mut out: Vec<AgentSpec>) {
+    let version = agent_param("version", .Text { bytes: 16 }, "version from surfaces.list. The edit is refused if the bindings changed since.")
+    let device = agent_param("device", .Text { bytes: 64 }, "Device ID from surfaces.list, or a new one for surfaces.device and surfaces.profile.")
+    let midi = agent_param("midi", .Text { bytes: freemix.protocol.MAX_SURFACE_DESK_NAME }, "MIDI name from ports of surfaces.list.")
+    let kind = agent_param("kind", .Choice(["fader", "button", "lamp", "encoder", "wheel", "pad", "screen"]), "Kind of binding.")
+    let control = agent_param("control", .Text { bytes: 64 }, "Such as bend.1, cc.1.16, cc14.1.1 or note.1.94, as surfaces.learn heard it. A lamp's output, or a screen's kind.")
+    out.push(agent_spec("surfaces.list", "Control surfaces of the station: devices, bindings, plugged-in MIDI names, ready-made profiles, and while learning the controls that were moved, newest first.",
+        .Operator, "inspect", false, [agent_param("from", .Int { low: 0, high: 1_000 }, "First binding to return. Default 0.", true)]))
+    out.push(agent_spec("surfaces.learn", "Listen to one device while the operator moves a control; read the result with surfaces.list. That device moves nothing until surfaces.learn with stop, or 30 seconds without a question.",
+        .Operator, "media", true, [midi.clone(), agent_param("stop", .Flag, "True ends learning.", true)]))
+    out.push(agent_spec("surfaces.bind", "Bind a control, or change what it does. Not in the project and not undoable.", .Operator, "media", true, [version.clone(), device.clone(), kind.clone(), control.clone(),
+        agent_param("target", .Text { bytes: freemix.protocol.MAX_SURFACE_DESK_TEXT }, "Fader and encoder: strip.INPUT, bus.BUS, aux.1 to aux.7 or master. Button: mute.master, shortcut.ID or replay.play-pause. Lamp: on-air.INPUT, mute.strip.INPUT or recording. Wheel: jog or shuttle. Pad: input.INPUT."),
+        agent_param("touch", .Text { bytes: 32 }, "Touch sensor of a fader.", true), agent_param("motor", .Flag, "The fader has a motor.", true),
+        agent_param("style", .Choice(["twos-complement", "offset", "sign-bit", "absolute"]), "How an encoder or wheel counts, as learned.", true)]))
+    out.push(agent_spec("surfaces.unbind", "Remove one binding.", .Operator, "media", true, [version.clone(), device.clone(), kind, control]))
+    out.push(agent_spec("surfaces.device", "Add a MIDI device, or change the name or role of one.", .Operator, "media", true, [version.clone(), device.clone(), midi.clone(),
+        agent_param("access", .Choice(["audio", "replay", "operator"]), "What its controls may reach: the mixer, the replay decks, or both and shortcuts.")]))
+    out.push(agent_spec("surfaces.remove", "Remove a device with all its bindings.", .Operator, "media", true, [version.clone(), device.clone()]))
+    out.push(agent_spec("surfaces.profile", "Set a device up with a ready-made layout for the show's first inputs. Replaces everything bound on this device ID.", .Operator, "media", true, [version, device, midi,
+        agent_param("profile", .Text { bytes: 32 }, "Name from profiles of surfaces.list."), agent_param("operator", .Flag, "Also transport, jog and shortcuts.", true),
+        agent_param("skip", .Int { low: 0, high: 1_000 }, "Leave out this many first inputs, for a second bank.", true)]))
+}
+
+priv fn agent_optional_text(args: std.json.Value, name: str) -> str fails { AgentError } { if agent_has(args, name) { agent_text(args, name)? } else { "" } }
+
+priv fn agent_surface_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "surfaces.list" {
+        let from: u32 = if agent_has(args, "from") { agent_small(args, "from")? } else { 0 }
+        return .Ask(.SurfaceDeskRequest(freemix.protocol.SurfaceDeskRequest { request_id: id.clone(), action: .List { from } }))
+    }
+    let action: freemix.protocol.SurfaceDeskAction = match path {
+        "surfaces.learn" => if agent_optional_flag(args, "stop")? { .LearnEnd } else { .Learn { midi: agent_text(args, "midi")? } }
+        "surfaces.bind" => .Bind { version: agent_text(args, "version")?, row: freemix.protocol.SurfaceDeskRow {
+            device: agent_text(args, "device")?, kind: agent_text(args, "kind")?, control: agent_text(args, "control")?, target: agent_text(args, "target")?,
+            touch: agent_optional_text(args, "touch")?, motor: agent_optional_flag(args, "motor")?, style: agent_optional_text(args, "style")? } }
+        "surfaces.unbind" => .Unbind { version: agent_text(args, "version")?, device: agent_text(args, "device")?, kind: agent_text(args, "kind")?, control: agent_text(args, "control")? }
+        "surfaces.device" => .Device { version: agent_text(args, "version")?, id: agent_text(args, "device")?, midi: agent_text(args, "midi")?, role: agent_text(args, "access")? }
+        "surfaces.remove" => .Remove { version: agent_text(args, "version")?, id: agent_text(args, "device")? }
+        "surfaces.profile" => .Profile { version: agent_text(args, "version")?, profile: agent_text(args, "profile")?, id: agent_text(args, "device")?, midi: agent_text(args, "midi")?,
+            operator: agent_optional_flag(args, "operator")?, skip: if agent_has(args, "skip") { agent_small(args, "skip")? } else { 0 } }
+        _ => fail agent_unsupported()
+    }
+    let request = freemix.protocol.SurfaceDeskRequest { request_id: id.clone(), action }
+    request.validate() catch { _ => fail agent_bad("device, control or target") }
+    .Page(.Surface(request))
+}
+
+/// The page as the daemon sent it, without what only the wire needs.
+priv fn agent_surface_data(page: freemix.protocol.SurfaceDeskMessage) -> std.json.Value fails { AgentError } {
+    let whole = agent_value(page)?
+    let out = std.json.object()
+    for name in ["version", "file", "running", "devices", "rows", "from", "total", "ports", "profiles", "learning", "heard"] {
+        if whole.get_view(name) is .Some(value) { out.push(name, value.clone()) }
+    }
+    out.finish()
+}
+
+priv fn agent_surface_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
+    let .SurfaceDesk(page) = msg else { return .None }
+    if page.request_id != id { return .None }
+    if page.server != server { fail agent_foreign() }
+    .Some(AgentReply { revision: 0, data: agent_surface_data(page)? })
+}
+
+/// Sends an edit once. The version in it keeps a repeat from applying twice.
+priv fn agent_surface_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
+    path: str, args: std.json.Value, req: freemix.protocol.SurfaceDeskRequest, basis: u64, until: u64)
+    -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    if agent_text(args, "project")? != server.project_id || agent_text(args, "log")? != server.log_id { fail agent_foreign() }
+    let line = freemix.protocol.encode_client_line(.SurfaceDeskRequest(req.clone())) catch { _ => fail agent_bad("control") }
+    if remote_now() >= until { fail agent_refusal("deadline_exceeded", .None, .Some(basis), true) }
+    wire.sent = true
+    remote_write(fd, wire, line, until) catch { _ => fail agent_unknown() }
+    loop {
+        let next = remote_next(fd, mut wire, until) catch { _ => fail agent_unknown() }
+        let .Some(frame) = next else { fail agent_unknown() }
+        match frame {
+            .Server(.SurfaceDesk(page)) if page.request_id == req.request_id => {
+                wire.sent = false
+                if page.server != server { fail agent_foreign() }
+                let receipt = std.json.object()
+                receipt.push("accepted", .Bool { value: true })
+                receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
+                receipt.push("version", agent_string(page.version))
+                receipt.push("total", agent_string("${page.total}"))
+                return agent_annotate(path, server, basis, receipt.finish())?
+            }
+            .CommandResult(.Rejected { id, code, current_revision, retryable, reason, message, .. }) => {
+                if id != req.request_id { fail agent_unknown() }
+                wire.sent = false
+                // It says which row and rule, and repeats nothing of the file.
+                if code == "invalid_surface" { fail agent_error("invalid_argument", message) }
+                fail agent_refusal(code, reason, .Some(current_revision), retryable)
+            }
+            .Server(.Error(_)) | .Server(.HandshakeResponse(_)) | .Server(.Snapshot(_)) => fail agent_unknown(),
+            _ => (),
+        }
+    }
+}

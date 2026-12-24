@@ -29,7 +29,7 @@ priv struct ScorePane {
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_score_pane(root: Ref, picks: Ref) -> ScorePane needs { OutputKit } {
+priv fn build_score_pane(root: Ref, picks: Ref) -> ScorePane needs { OutputKit, StudioWords } {
     let b: Vec<PluginDeskButton> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let titles = picker<u64>(root, "Scoreboard title", "Title with the score. / Título con el marcador.", 16.0, 88.0, 320.0)
@@ -104,12 +104,12 @@ priv fn score_desk_collect(mut p: ScorePane, mut s: ScorePageState) needs { Outp
     }
 }
 
-priv fn score_desk_name(view: Ref, name: freemix.ui.GuideText, help: freemix.ui.GuideText, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn score_desk_name(view: Ref, name: freemix.ui.GuideText, help: freemix.ui.GuideText, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     OutputKit.speak(view, words(name.pick(lang)))
     OutputKit.tip(view, words(help.pick(lang)))
 }
 
-priv fn paint_score_menus(mut p: ScorePane, s: ScorePageState) needs { OutputKit } {
+priv fn paint_score_menus(mut p: ScorePane, s: ScorePageState) needs { OutputKit, StudioWords } {
     if p.named != .Some(p.lang) {
         p.named = .Some(p.lang)
         score_desk_name(p.titles.view, freemix.ui.guide_text("Scoreboard title", "Título del marcador"), freemix.ui.guide_text("The title whose score you run.", "El título cuyo marcador manejas."), p.lang)
@@ -141,7 +141,7 @@ priv fn paint_score_menus(mut p: ScorePane, s: ScorePageState) needs { OutputKit
     p.clock_shown = selected(p.clocks) ?? 0
 }
 
-priv fn paint_score(mut p: ScorePane, s: ScorePageState) needs { OutputKit } {
+priv fn paint_score(mut p: ScorePane, s: ScorePageState) needs { OutputKit, StudioWords } {
     tool_line(mut p.summary, score_page_header(s).pick(p.lang))
     paint_score_menus(mut p, s)
     let editable = score_page_uneditable(s).en.is_empty()
@@ -179,7 +179,7 @@ priv fn paint_score(mut p: ScorePane, s: ScorePageState) needs { OutputKit } {
 /// still arrives. It reads and paints only when `shown`. `view` is the
 /// window's shared session, which knows locks and overlays.
 priv fn score_desk_turn(mut p: ScorePane, mut m: ScoreMount, view: freemix.studio_admin.OutputView, shown: bool, now_ms: u64,
-    jobs: std.sync.Channel<ScoreLinkJob>, frames: std.sync.Channel<ScoreLinkFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<ScoreLinkJob>, frames: std.sync.Channel<ScoreLinkFrame>) needs { OutputKit, StudioWords } {
     if shown { score_desk_collect(mut p, mut m.state) }
     score_mount_pull(mut m, view, shown, now_ms, jobs, frames)
     if shown { paint_score(mut p, m.state) }

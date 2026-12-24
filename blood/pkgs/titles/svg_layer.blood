@@ -264,6 +264,11 @@ fn svg_color(text: str) -> Option<Color> {
     if word.starts_with("#") {
         // XAML puts alpha first, SVG last.
         let n = word.len()
+        // Hex digits only, so every byte is a character that can be cut at.
+        for i in 1..n {
+            let b = word.byte(i)
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .None }
+        }
         if n == 5 { return xaml_color("#${word[4..5]}${word[1..4]}") }
         if n == 9 { return xaml_color("#${word[7..9]}${word[1..7]}") }
         return xaml_color(word)

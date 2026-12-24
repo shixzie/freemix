@@ -35,10 +35,11 @@ pub fn read_preset_text(path: str, maximum: u64) -> str needs { std.sys.Fs } fai
     }
 }
 
-/// Writes text atomically, replacing any existing file.
+/// Writes text durably, replacing any existing file: a power cut leaves the
+/// old text or the new one.
 pub fn write_preset_text(path: str, text: str) needs { std.sys.Fs } fails { PresetError } {
     try {
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Ordered)?
     } catch {
         e => fail PresetError.Io { detail: std.text.show(e) }
     }

@@ -1,0 +1,113 @@
+namespace freemix_cli_main
+
+// One complete call for every method. Most examples follow from the parameters;
+// the table below has those whose fields depend on each other or have a shape
+// that a type cannot say. A test sends every one through its method's planner.
+
+/// Fields that replace or join the plain ones. Null leaves a field out.
+priv fn agent_example_fields(path: str) -> str {
+    match path {
+        "playlist.setTimes" => r#"{"starts":["20:00,Europe/Madrid,mon+wed,wait"]}"#,
+        "outputs.group" => r#"{"action":"start","outputs":["stream:1","recorder:1"]}"#,
+        "clocks.refreshZones" => r#"{"zones":["Europe/Madrid"]}"#,
+        "clocks.create" | "clocks.replace" => r#"{"name":"Countdown","kind":"count_down","format":"ms","preset_ms":300000}"#,
+        "media.configure" => r#"{"trimIn":30,"trimOut":300}"#,
+        "titles.setFields" => r#"{"fields":[{"field":"1","text":"Ada Lovelace"}]}"#,
+        "scenes.setGeometry" => r#"{"geometry":{"x":100,"y":50,"width":640,"height":360,"quarterTurns":0,"tiltMillidegrees":0,"anchorX":5000,"anchorY":5000}}"#,
+        "scenes.addLayer" => r#"{"index":0,"name":"Guest","input":"2","geometry":{"x":100,"y":50,"width":640,"height":360,"quarterTurns":0,"tiltMillidegrees":0,"anchorX":5000,"anchorY":5000}}"#,
+        "scenes.setCrop" => r#"{"crop":{"x":0,"y":0,"width":960,"height":1080}}"#,
+        "scenes.setMask" => r#"{"mask":{"x":0,"y":0,"width":960,"height":1080,"invert":false}}"#,
+        "scenes.setKey" => r#"{"layerKey":{"kind":"chroma","red":0,"green":255,"blue":0,"similarity":100,"smoothness":50,"spill":50}}"#,
+        "scenes.setMatte" => r#"{"matte":{"points":[{"x":0,"y":0},{"x":1000,"y":0},{"x":500,"y":1000}],"invert":false,"feather":4}}"#,
+        "scenes.setEffects" => r#"{"effects":[{"name":"blur","parameters":[4]}]}"#,
+        "animation.setTracks" => r##"{"owner":"scene","tracks":[{"target":"1","property":"x","keys":[[0,0,0],[30,200,0]]}]}"##,
+        "animation.removeTracks" => r#"{"owner":"scene","tracks":[{"target":"1","property":"x"}]}"#,
+        "sets.placeLayers" => r#"{"layers":[{"layer":"1","role":"background","parallax":300}]}"#,
+        "sets.unplaceLayers" => r#"{"layers":["1"]}"#,
+        "sets.savePresets" => r#"{"presets":[{"preset":"2","name":"Close","pose":{"x":500,"y":500,"zoom":2000},"moveFrames":30,"easing":"smooth"}]}"#,
+        "sets.removePresets" => r#"{"presets":["2"]}"#,
+        "mixer.set_patch" => r#"{"channels":2,"routes":[{"channel":1,"side":"left","gain_millidb":0,"inverted":false},{"channel":2,"side":"right","gain_millidb":0,"inverted":false}]}"#,
+        "mic.set_group" => r#"{"group":1,"name":"Panel","enabled":true,"response_us":30000,"hold_us":300000,"threshold_millidb":-50000,"priority_duck_millidb":-20000,"hold_last":true,"members":[{"input":"1","weight_milli":1000,"priority":0,"enabled":true}]}"#,
+        "replay.captureRecorded" => r#"{"in":"10:00:00:00","out":"10:00:08:00"}"#,
+        "replay.setPlaylist" => r#"{"entries":[{"event":"1","speed":50}]}"#,
+        "reels.set" => r#"{"fingerprint":"new","name":"First half","clips":[{"event":"1","angle":"1","speed":50}]}"#,
+        "reels.replaceClip" => r#"{"clip":"1","settings":[{"event":"1","angle":"1","speed":50}]}"#,
+        "reels.moveClip" | "reels.removeClip" => r#"{"clip":"1"}"#,
+        "grades.set" => r#"{"target":"input","input":"1","exposure":250,"contrast":1000,"saturation":1000,"temperature":6500,"tint":0}"#,
+        "grades.addLibrary" => r#"{"name":"Warm","exposure":0,"contrast":1000,"saturation":1000,"temperature":5600,"tint":0}"#,
+        "grades.editLibrary" => r#"{"name":"Warmer"}"#,
+        "grades.applyPreset" | "grades.use" | "grades.clear" => r#"{"target":"program"}"#,
+        "cuesheets.create" => r#"{"name":"Opening"}"#,
+        "cuesheets.replace" => r#"{"name":"Opening","cues":[{"cue":"1","name":"Start","autoFollow":false,"steps":[{"kind":"take","input":"2"}]}]}"#,
+        "cuesheets.addCue" | "cuesheets.replaceCue" => r#"{"name":"Start","autoFollow":false,"steps":[{"kind":"fade","input":"2","frames":30}]}"#,
+        "cuesheets.reorder" => r#"{"lists":["2","1"]}"#,
+        "medialists.remove" => r#"{"items":["2"]}"#,
+        "medialists.reorder" => r#"{"items":["2","1"]}"#,
+        "medialists.rename" => r#"{"title":"Opening film"}"#,
+        "designs.setCanvas" => r#"{"width":1920,"height":1080,"background":{"red":0,"green":0,"blue":0,"alpha":0}}"#,
+        "designs.putElement" => r#"{"definition":{"element":"1","name":"Box","x":100,"y":800,"width":600,"height":120,"z":0,"visible":true,"opacity":255,"style":{"family":"Sans","weight":"bold","size":48,"color":{"red":255,"green":255,"blue":255,"alpha":255},"spacing":0,"lineHeight":0,"horizontal":"start","vertical":"center","fitMin":0,"widthPermille":1000,"maxLines":1,"ellipsis":""},"content":{"kind":"text","field":"1"}}}"#,
+        "designs.putField" => r#"{"name":"Name","exposed":true,"text":"Guest"}"#,
+        "designs.putGroup" => r#"{"name":"Lower third","elements":["1","2"],"visible":true,"opacity":255}"#,
+        "telestrator.draw" => r#"{"tool":"arrow","color":16711680,"width":8,"points":[10000,10000,30000,30000]}"#,
+        "shortcuts.save" => r#"{"shortcut":"5","create":true,"name":"Opening","enabled":true,"steps":["fade:2:30","title:3:1:Welcome"]}"#,
+        "inputs.add" => r#"{"input":"9","name":"Backdrop","source":"color","color":2105376}"#,
+        "inputs.duplicate" => r#"{"source":"1","input":"9"}"#,
+        "inputs.remove" => r#"{"inputs":["9"]}"#,
+        "inputs.reorder" => r#"{"inputs":["2","1","3"]}"#,
+        "mixes.configure" => r#"{"name":"Stage screen","program":"3","preview":"4"}"#,
+        "mixes.setOverlay" => r#"{"source":"3","frames":15}"#,
+        "stingers.set" => r#"{"cutFrame":12,"sound":"mix","missing":"cut"}"#,
+        "multiview.set" => r#"{"name":"Gallery","columns":2,"rows":2,"cells":["program","preview","1","2"]}"#,
+        "delays.order" => r#"{"order":"seek","first":"120"}"#,
+        "pages.disc" => r#"{"operation":"title:1:2"}"#,
+        "browser.navigate" | "browser.save" => r#"{"url":"https://example.com/scores"}"#,
+        "designs.copyElement" => r#"{"element":"1","newElement":"9"}"#,
+        "data.select" => r#"{"row":3}"#,
+        "scripts.send" => r#"{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":8,"data":"AGFzbQEAAAA="}"#,
+        "scripts.module" => r##"{"name":"Rundown helper","manifest":"# freemix-wasm (all of what scripts.send answered)"}"##,
+        "plugins.set_parameter" => r#"{"name":"Gain","value":"-3.5"}"#,
+        "replay.link" => r#"{"deck":"5","other":"6"}"#,
+        "replay.returnTo" => r#"{"deck":"5","to":"1"}"#,
+        "replay.tagEvents" => r#"{"events":["1"],"add":["goal"]}"#,
+        "replay.markEvents" => r#"{"events":["1"],"rating":5}"#,
+        "replay.placeInBin" | "replay.takeFromBin" => r#"{"events":["1"]}"#,
+        "reels.setMusic" => r#"{"file":"/music/theme.wav"}"#,
+        "grades.importLut" => r#"{"name":"Film","asset":"asset://looks/film.cube"}"#,
+        "relay.approve" | "relay.revoke" => r#"{"node":"camera-node","code":"01234567-01234567-01234567-01234567-01234567-01234567-01234567-01234567"}"#,
+        "telestrator.setButton" => r#"{"action":"clear"}"#,
+        _ => if path.starts_with("dsp.") { r#"{"input":"1"}"# } else { "{}" },
+    }
+}
+
+priv fn agent_example_value(p: AgentParam) -> std.json.Value {
+    match p.kind {
+        .Id => agent_string("1"),
+        .Counter => agent_string(if p.name == "revision" { "5" } else { "1" }),
+        .Int { low, high } => std.json.Value.from_i64(if low > 0 { low } else if high < 0 { high } else { std.num.min<i64>(high, std.num.max<i64>(low, 1)) }),
+        .Text { .. } => agent_string(match p.name {
+            "project" => "1", "log" => "log-1", "retryKey" => "agent.step.1",
+            "fingerprint" => "1", _ => "Camera",
+        }),
+        .Choice(choices) => agent_string(choices[0]),
+        .Flag => .Bool { value: true },
+        .Object => std.json.object().finish(),
+        .Array { .. } => .List { items: std.buf.new<std.json.Value>() },
+    }
+}
+
+/// Arguments for one call, with the guards of a change. IDs, numbers of a run
+/// and fingerprints are placeholders: read the real ones first.
+priv fn agent_example(spec: AgentSpec) -> std.json.Value {
+    let extra = std.json.Value.parse(agent_example_fields(spec.path)) catch { _ => std.json.object().finish() }
+    let out = std.json.object()
+    for p in agent_parameters(spec) {
+        if spec.path == "dsp.setRack" && p.name == "rack" {
+            // A new strip's rack: everything off and flat.
+            out.push(p.name, agent_value(au_rack_shown(freemix.protocol.DspDeskRack.neutral())) catch { _ => agent_example_value(p) })
+            continue
+        }
+        if extra.get_view(p.name) is .Some(value) { out.push(p.name, value.clone()) }
+        else if !p.optional { out.push(p.name, agent_example_value(p)) }
+    }
+    out.finish()
+}

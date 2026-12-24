@@ -60,11 +60,17 @@ priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Proj
     if overlapping_dirs(dir, exports) || overlapping_dirs(dir, bundle) || overlapping_dirs(exports, bundle) {
         fail MediaError { message: "replay store, exports and project need separate directories" }
     }
+    let music: Option<str> = .None
+    if c.replay_music_dir is .Some(folder) {
+        let found = replay_directory(folder, false)?
+        if overlapping_dirs(found, dir) { fail MediaError { message: "the replay store and the music need separate directories" } }
+        music = .Some(found)
+    }
     let settings = freemix.control.public_replay_settings(project.replay)
     let config = freemix.live_replay.LiveReplayConfig {
         store: freemix.replay_io.ReplayStoreConfig {
             dir, cameras, max_bytes, segment_bytes: segment,
-            max_age_ns: settings.retention_seconds.to_u64() * 1_000_000_000,
+            max_age_ns: settings.retention_seconds.to_u64() * 1_000_000_000, music,
         },
         export: freemix.replay_io.ReplayExportSettings {
             width: canvas.width, height: canvas.height, encoder: if c.video_toolbox { .VideoToolbox } else { .X264 },

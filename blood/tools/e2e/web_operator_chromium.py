@@ -1,10 +1,10 @@
 """Smoke test of pairing and the operator pages in a real Chromium."""
 import time
-from web_cdp import Probe, check, story, wait
+from web_cdp import check, server, story, wait
 
 
 def run(browser, held):
-    probe = Probe()
+    probe = server()
     held.append(lambda: probe.stop())
     probe.ask("cut 2")
     probe.ask("cut 1")
@@ -12,10 +12,11 @@ def run(browser, held):
     page = browser.page(browser.context())
 
     print("pairing by hand")
-    code = probe.ask("pair operator")["code"]
+    offer = probe.ask("pair operator")
+    code = offer["code"]
     page.open(probe.url + "/operator?lang=en")
     page.press("form#pair input[name=code]")
-    page.type(code)
+    page.type(offer.get("typed", code))
     page.press("form#pair button")
     wait("the operator page", 10, lambda: page.safe("!!document.querySelector('button[value=cut]')"))
     check("a typed code pairs the phone", True)
@@ -34,7 +35,7 @@ def run(browser, held):
     check("Cut on the page cuts the show", True)
 
     print("every page")
-    for path in ("/operator", "/titles", "/titles?input=4", "/mixer", "/mixer/buses", "/inputs", "/status", "/whoami", "/tally", "/replay"):
+    for path in ("/operator", "/titles", "/titles?input=%d" % probe.title, "/mixer", "/mixer/buses", "/inputs", "/status", "/whoami", "/tally", "/replay"):
         page.responses.clear()
         page.open(probe.url + path + ("&" if "?" in path else "?") + "lang=en&live=0")
         got = page.run("[document.querySelector('h1').textContent,document.documentElement.scrollWidth,innerWidth,document.contentType]")

@@ -101,7 +101,7 @@ test "browser operator: replay page drives decks and events with escaped names a
                 assert sent[0].expected_revision is .None && sent[0].id != sent[1].id
                 assert std.text.contains(page_text(server, "/replay?done=1", jar), "role='status'>Command sent")
                 // A worker refusal keeps its status and hides its text.
-                let refused = act(server, jar, csrf, "revision=0&page=%2Freplay&op=replay-event-delete&event=7")
+                let refused = act(server, jar, csrf, "revision=0&page=%2Freplay&op=replay-event-delete&event=7&confirm=yes")
                 assert refused.status == 409
                 assert !std.text.contains(refused.body_text()?, "/private")
                 assert std.text.contains(refused.body_text()?, "href='/replay?")
@@ -201,7 +201,7 @@ test "browser operator: fade to black, clip transport and undo follow control po
                 for bad in ["media-seek&input=2", "media-eject&input=2", "media-play", "black&ms=10001", "undo"] {
                     assert act(server, jar, csrf, "revision=1&op=${bad}").status == 400
                 }
-                assert act(server, jar, csrf, "revision=1&op=black&ms=500").status == 303
+                assert act(server, jar, csrf, "revision=1&op=black&ms=500&confirm=yes").status == 303
                 assert freemix.ingress.Authority.snapshot()?.desired_fade_to_black.target_active
                 assert std.text.contains(page_text(server, "/operator", jar), "Return from black")
                 assert act(server, jar, csrf, "revision=2&op=restore&ms=500").status == 303

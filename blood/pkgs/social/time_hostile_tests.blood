@@ -1,0 +1,8 @@
+namespace freemix.social
+
+test "hostile: a platform time with anything but digits behind its sign becomes now" {
+    let now = Timestamp { ms: 1_900_000_000_000 }
+    for text in ["2026-01-01T00:00:00+xéy", "2026-01-01T00:00:00+éé", "2026-01-01T00:00:00-日1", "+00é0", "é+0000", "2026-01-01T00:00:00+0a00", "😀-😀", ""] { assert social_time(.Some(text.clone()), now) == now.ms }
+    assert social_time(.Some("2026-01-01T01:00:00+0100"), now) == social_time(.Some("2026-01-01T00:00:00Z"), now)
+    assert social_time(.Some("2026-01-01T00:00:00+0000"), now) == 1_767_225_600_000
+}

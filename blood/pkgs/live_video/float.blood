@@ -90,19 +90,33 @@ priv fn float_room(run: FloatRun, c: Canvas) -> () fails { VideoError } {
     if (run.held + 3) * c.width * c.height * 16 > FLOAT_PICTURE_LIMIT { fail VideoError.GraphLimit }
 }
 
-priv fn float_solid(run: FloatRun, c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.compositor.FloatPicture fails { VideoError } {
-    float_room(run, c)?
+/// A picture for the caller to fill: there may be an older one in it.
+priv fn float_blank(width: u64, height: u64) -> freemix.compositor.FloatPicture needs { Bands } {
+    freemix.compositor.FloatPicture { width, height, data: Bands.take(width * height * 4) }
+}
+
+/// A picture that nobody needs any more.
+priv fn float_done(move p: freemix.compositor.FloatPicture) needs { Bands } { Bands.give(move p.data) }
+
+priv fn float_color(run: FloatRun, r: u8, g: u8, b: u8, a: u8) -> [f32; 4] {
     let px: [f32; 4] = [r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0, a.to_f32() / 255.0]
     run.signal.decode_row(mut px)
-    freemix.compositor.FloatPicture.solid(c.width, c.height, px)
+    px
+}
+
+priv fn float_solid(run: FloatRun, c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
+    float_room(run, c)?
+    let out = float_blank(c.width, c.height)
+    let _ = Bands.rows(mut out.data, c.width, .Fill(float_color(run, r, g, b, a)))
+    move out
 }
 
 /// Decodes `area` of a stored straight-alpha frame to `width x height` light,
-/// picking the pixels `scale_nearest_rgba8` picks. Scratch is one line.
+/// picking the pixels `scale_nearest_rgba8` picks. Scratch is one line a band.
 /// `own` marks pictures this package drew: always full-range RGBA8.
 priv fn float_decode(
     run: FloatRun, f: freemix.types.RawVideo, area: Option<freemix.compositor.CropRect>, width: u64, height: u64, own: bool,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     freemix.video.float_check(f) catch { e => fail float_video_failure(e) }
     let format = f.format
     let whole = freemix.compositor.CropRect.new(0, 0, format.dims.width, format.dims.height)
@@ -112,57 +126,19 @@ priv fn float_decode(
     let mislabelled = eight && !run.options.trust_rgba8_range && format.color == freemix.types.BT709_LIMITED
     let range = if (own && eight) || mislabelled { freemix.types.SignalRange.Full } else { format.color.range }
     let signal = freemix.color.FloatSignal.new(format.color, .Straight)
-    let curve = source_curve(run.options, format.color.transfer)
-    let out = freemix.compositor.FloatPicture.solid(width, height, [0.0, 0.0, 0.0, 0.0])
-    let stride = width * 4
-    let picked: Vec<u8> = []
-    let table: Vec<f64> = []
-    let line: Vec<f32> = []
     let order = freemix.video.float_byte_order(format.pixel)
-    if order is .Some(_) {
-        picked = Vec.filled(stride, 0u8)
-        table = signal.code_table(freemix.video.float_code_levels(range))
-    } else if !packed_deep(format.pixel) { line = Vec.filled(whole.width * 4, 0.0f32) }
-    let deep: Option<freemix.color.DeepReader> = if packed_deep(format.pixel) {
-        .Some(freemix.color.DeepReader.new(format.color, format.pixel == .Ayuv64))
-    } else { .None }
-    let last: Option<u64> = .None
-    for y in 0..height {
-        let sy = r.y + std.num.min(y * r.height / height, r.height - 1)
-        let at = y * stride
-        if last == .Some(sy) {
-            for i in 0..stride { out.data[at + i] = out.data[at - stride + i] }
-            continue
-        }
-        last = .Some(sy)
-        if deep is .Some(reader) {
-            let start = sy * whole.width * 8
-            reader.read_row(f.data[start..start + whole.width * 8], r.x, r.width, mut out.data[at..at + stride])
-        } else if order is .Some(bytes) {
-            for x in 0..width {
-                let from = (sy * whole.width + r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
-                for k in 0..4 { picked[x * 4 + k] = f.data[from + k] }
-            }
-            signal.decode_codes(table, picked, bytes, mut out.data[at..at + stride])
-        } else {
-            freemix.video.float_signal_row(f, sy, range, run.options.siting, mut line) catch { e => fail float_video_failure(e) }
-            for x in 0..width {
-                let from = (r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
-                for k in 0..4 { out.data[at + x * 4 + k] = line[from + k] }
-            }
-            if freemix.video.float_is_ycbcr(format.pixel) {
-                freemix.color.ycbcr_row_to_rgb(mut out.data[at..at + stride], format.color.matrix)
-            }
-            signal.decode_row(mut out.data[at..at + stride])
-        }
-        if !(curve is .None) {
-            freemix.color.tone_map_working_row(curve, mut out.data[at..at + stride]) catch { _ => fail VideoError.Encode }
-        }
+    let job = ReadJob {
+        options: run.options, area: r, width, height, range, signal, curve: source_curve(run.options, format.color.transfer), order
+        table: if order is .Some(_) { signal.code_table(freemix.video.float_code_levels(range)) } else { [] }
+        deep: if packed_deep(format.pixel) { .Some(freemix.color.DeepReader.new(format.color, format.pixel == .Ayuv64)) } else { .None }
     }
+    let out = float_blank(width, height)
+    // A frame is refused with its first bad line, whoever reached it first.
+    if !Bands.rows(mut out.data, width, .Read { job, frame: f }) { read_rows(job, f, 0, mut out.data)? }
     move out
 }
 
-priv fn float_own(run: FloatRun, c: Canvas, f: freemix.types.RawVideo) -> freemix.compositor.FloatPicture fails { VideoError } {
+priv fn float_own(run: FloatRun, c: Canvas, f: freemix.types.RawVideo) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     float_room(run, c)?
     float_decode(run, f, .None, c.width, c.height, true)?
 }
@@ -170,17 +146,24 @@ priv fn float_own(run: FloatRun, c: Canvas, f: freemix.types.RawVideo) -> freemi
 /// `area` of a working picture at another size, by nearest pixel.
 priv fn float_resize(
     p: freemix.compositor.FloatPicture, r: freemix.compositor.CropRect, width: u64, height: u64,
-) -> freemix.compositor.FloatPicture {
-    let out = freemix.compositor.FloatPicture.solid(width, height, [0.0, 0.0, 0.0, 0.0])
-    for y in 0..height {
-        let sy = r.y + std.num.min(y * r.height / height, r.height - 1)
-        for x in 0..width {
-            let from = (sy * p.width + r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
-            std.simd.f32x4.load_slice(p.data, from).store_slice(mut out.data, (y * width + x) * 4)
-        }
-    }
+) -> freemix.compositor.FloatPicture needs { Bands } {
+    let out = float_blank(width, height)
+    let _ = Bands.rows(mut out.data, width, .Resize { from: p, area: r, height })
     move out
 }
+
+/// `p` at another size, in place of it.
+priv fn float_resized(
+    move p: freemix.compositor.FloatPicture, r: freemix.compositor.CropRect, width: u64, height: u64,
+) -> freemix.compositor.FloatPicture needs { Bands } {
+    let out = float_resize(p, r, width, height)
+    float_done(move p)
+    move out
+}
+
+/// Light to the signal that keys and effects run on, and back.
+priv fn float_to_signal(run: FloatRun, mut p: freemix.compositor.FloatPicture) needs { Bands } { let _ = Bands.rows(mut p.data, p.width, .ToSignal(run.signal)) }
+priv fn float_to_light(run: FloatRun, mut p: freemix.compositor.FloatPicture) needs { Bands } { let _ = Bands.rows(mut p.data, p.width, .ToLight(run.signal)) }
 
 priv fn float_provided(sources: [freemix.render.SourceFrame], id: freemix.types.InputId) -> Option<u64> fails { VideoError } {
     let found: Option<u64> = .None
@@ -199,22 +182,22 @@ priv fn float_provided(sources: [freemix.render.SourceFrame], id: freemix.types.
 priv fn float_graded(
     mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, scope: u8, owner: u64,
     source: freemix.model.GradeSource, move p: freemix.compositor.FloatPicture,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let spec = freemix.render.GradeSpec.new(resolve_grade(show.grading, source)?, 0)
     if spec.is_identity() { return move p }
     if spec.grade.depth.is_some() {
-        cache.luts.grade_working(show.grading, spec.grade, run.signal, mut p.data)?
+        cache.luts.grade_working(show.grading, spec.grade, run.signal, mut p)?
         return move p
     }
     let key = freemix.render.grade_cache_key(scope, owner, spec.clone())
     let grade = cache.grades.get_or_compile(key, spec) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
-    grade.apply_working_row(run.signal, mut p.data)
+    let _ = Bands.rows(mut p.data, p.width, .Grade { by: grade, signal: run.signal })
     move p
 }
 
 priv fn float_input_grade(
     mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, id: freemix.types.InputId, move p: freemix.compositor.FloatPicture,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     for item in show.grading.inputs {
         if item.input == id { return float_graded(mut cache, run, show, 1, id.value, item.source, move p)? }
     }
@@ -223,11 +206,12 @@ priv fn float_input_grade(
 
 priv fn float_layer_grade(
     mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId,
-    move p: freemix.compositor.FloatPicture,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+    move p: freemix.compositor.FloatPicture, now: Option<Canvas> = .None,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     for item in show.grading.layers {
         if item.target.scene == scene && item.target.layer == layer {
-            return float_graded(mut cache, run, show, 2, scene.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value, item.source, move p)?
+            let source = if now is .Some(c) { keyed_layer_grade(c, show, scene, layer, item.source)? } else { item.source }
+            return float_graded(mut cache, run, show, 2, scene.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value, source, move p)?
         }
     }
     move p
@@ -249,7 +233,7 @@ priv fn float_effects(
 priv fn float_alias(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64, depth: u64,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let crop = alias_crop(c, row)?
     let id = show.inputs[source].id
     if float_provided(sources, id)? is .Some(i) {
@@ -259,7 +243,7 @@ priv fn float_alias(
     direct.shared = true
     let whole = float_source(mut cache, mut run, direct, show, project, sources, id, depth + 1)?
     let .Some(r) = alias_region(c, crop, freemix.types.VideoDimensions { width: c.width, height: c.height }) else { return move whole }
-    float_resize(whole, r, c.width, c.height)
+    float_resized(move whole, r, c.width, c.height)
 }
 
 // `alias_cut`'s rectangle on a raster of any size.
@@ -275,16 +259,16 @@ priv fn alias_region(
 
 priv fn float_alias_look(
     run: FloatRun, c: Canvas, row: freemix.engine.ShowInput, move p: freemix.compositor.FloatPicture,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let .Some(.Alias { effects, opacity: level, mask, .. }) = row.saved_kind else { return move p }
     let area = c
     if alias_crop(c, row)? is .Some(r) {
         area.design = freemix.types.VideoDimensions { width: r.width.to_u64(), height: r.height.to_u64() }
     }
     if !effects.is_empty() {
-        run.signal.encode_row(mut p.data)
+        float_to_signal(run, mut p)
         p.data = float_effects(move p.data, c.width, c.height, area, effects, VideoError.InvalidAlias(row.id.value))?
-        run.signal.decode_row(mut p.data)
+        float_to_light(run, mut p)
     }
     let shape = mask_area(area, mask)
     if shape is .None && level == 255 { return move p }
@@ -302,7 +286,7 @@ priv fn float_alias_look(
 priv fn float_source(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.InputId, depth: u64,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     visit(mut cache, depth)?
     float_room(run, c)?
     let .Some(index) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
@@ -350,14 +334,15 @@ priv fn float_source(
 priv fn float_prepared(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, move source: freemix.compositor.FloatPicture, depth: u64,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let area = layer_area(c, show, layer)?
     let crop = crop_rect(area, layer)?
     let p = move source
-    if crop is .Some(r) { p = float_resize(p, r, r.width, r.height) }
+    if crop is .Some(r) { p = float_resized(move p, r, r.width, r.height) }
+    if layer.key is .None && layer.matte is .None && layer.effects.is_empty() && mask_rect(area, layer) is .None { return move p }
     let w = p.width
     let h = p.height
-    run.signal.encode_row(mut p.data)
+    float_to_signal(run, mut p)
     let mask = mask_rect(area, layer)
     if layer.key is .Some(key) {
         try { key.validate()? } catch { _ => fail VideoError.InvalidLayer(layer.id.value) }
@@ -387,8 +372,8 @@ priv fn float_prepared(
                 run.held += 1
                 let picture = float_source(mut cache, mut run, c, show, project, sources, k.key_input, depth + 1)?
                 run.held -= 1
-                if crop is .Some(r) { picture = float_resize(picture, r, r.width, r.height) }
-                run.signal.encode_row(mut picture.data)
+                if crop is .Some(r) { picture = float_resized(move picture, r, r.width, r.height) }
+                float_to_signal(run, mut picture)
                 freemix.compositor.float_key_matte(picture.data,
                     .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high)), k.channel == .Alpha)
             }
@@ -404,15 +389,18 @@ priv fn float_prepared(
         for i in 0..w * h { p.data[i * 4 + 3] = p.data[i * 4 + 3] * cover[i] }
     }
     p.data = float_effects(move p.data, w, h, c, layer.effects, VideoError.InvalidLayer(layer.id.value))?
-    run.signal.decode_row(mut p.data)
+    float_to_light(run, mut p)
     move p
 }
 
 priv fn float_paint(
     c: Canvas, mut out: freemix.compositor.FloatPicture, layer: freemix.compositor.LayerSpec,
     p: freemix.compositor.FloatPicture, gain: f32,
-) -> () fails { VideoError } {
-    freemix.compositor.paint_float_layer(mut out.data, c.width, c.height, 0, layer, p, gain) catch { e => fail float_failure(e) }
+) -> () needs { Bands } fails { VideoError } {
+    // No rows at all still says what is wrong with the layer.
+    let none: [f32; 0] = []
+    freemix.compositor.paint_float_layer(mut none, c.width, c.height, 0, layer, p, gain) catch { e => fail float_failure(e) }
+    let _ = Bands.rows(mut out.data, c.width, .Paint { layer, from: p, gain, height: c.height })
 }
 
 /// `scene_frame` in light. Layers are painted as they are read, so a scene
@@ -420,14 +408,16 @@ priv fn float_paint(
 priv fn float_scene(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     if active_set(show.virtual_sets, id) is .Some(n) {
         return float_virtual_set(mut cache, run, c, show, project, sources, show.virtual_sets[n], show.virtual_cameras, depth)?
     }
     visit(mut cache, depth)?
     let .Some(index) = show.scene_index(id) else { fail VideoError.MissingScene(id.value) }
     let bg = show.scenes[index].background
-    let out = float_solid(run, c, bg.red, bg.green, bg.blue, bg.alpha)?
+    // The background waits for the first layer, which usually covers it.
+    let ground = float_color(run, bg.red, bg.green, bg.blue, bg.alpha)
+    let out: Option<freemix.compositor.FloatPicture> = .None
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
     for n in draw_order(show.scenes[index].layers) {
@@ -447,21 +437,36 @@ priv fn float_scene(
             p = float_prepared(mut cache, mut run, c, show, project, sources, layer, move p, depth)?
         }
         run.held -= 1
-        p = float_layer_grade(mut cache, run, show, id, layer.id, move p)?
+        p = float_layer_grade(mut cache, run, show, id, layer.id, move p, .Some(c))?
         let gain = layer.opacity.to_f32() / 255.0
-        if layer.key is .Some(key) && key.refinement().light_wrap > 0 {
+        let wraps = layer.key is .Some(k) && k.refinement().light_wrap > 0
+        if out is .None && !wraps && gain > 0.0 && freemix.compositor.float_covers(spec, p, c.width, c.height) {
+            let _ = Bands.rows(mut p.data, c.width, .Under { color: ground, gain })
+            out = .Some(move p)
+            continue
+        }
+        let below = if out.take() is .Some(drawn) { move drawn } else {
+            let clear = float_blank(c.width, c.height)
+            let _ = Bands.rows(mut clear.data, c.width, .Fill(ground))
+            move clear
+        }
+        if wraps && layer.key is .Some(key) {
             let r = key.refinement()
             let placed = float_solid(run, c, 0, 0, 0, 0)?
             float_paint(c, mut placed, spec, p, 1.0)?
             let reach = std.num.max(1u64, radius(c, r.light_wrap_width.to_u64()))
-            let wrapped = freemix.compositor.float_light_wrap(placed, out, r.light_wrap.to_f32() / 255.0, reach) catch { e => fail float_failure(e) }
-            float_paint(c, mut out, full_layer(c), wrapped, gain)?
-            continue
-        }
-        float_paint(c, mut out, spec, p, gain)?
+            let wrapped = freemix.compositor.float_light_wrap(placed, below, r.light_wrap.to_f32() / 255.0, reach) catch { e => fail float_failure(e) }
+            float_paint(c, mut below, full_layer(c), wrapped, gain)?
+            float_done(move placed)
+        } else { float_paint(c, mut below, spec, p, gain)? }
+        float_done(move p)
+        out = .Some(move below)
     }
-    move out
+    if out.take() is .Some(drawn) { return move drawn }
+    float_solid(run, c, bg.red, bg.green, bg.blue, bg.alpha)?
 }
+
+priv fn float_backed(mut p: freemix.compositor.FloatPicture) needs { Bands } { let _ = Bands.rows(mut p.data, p.width, .Opaque) }
 
 priv fn full_layer(c: Canvas) -> freemix.compositor.LayerSpec {
     freemix.compositor.LayerSpec { scale_width: c.width, scale_height: c.height, alpha_mode: .Premultiplied }
@@ -470,11 +475,11 @@ priv fn full_layer(c: Canvas) -> freemix.compositor.LayerSpec {
 priv fn float_bus_source(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], source: freemix.switcher.MixSource, depth: u64,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     match source {
         .Input(id) => {
             let p = float_source(mut cache, mut run, c, show, project, sources, id, depth)?
-            p.over_black()
+            float_backed(mut p)
             move p
         }
         .Mix(number) => {
@@ -487,7 +492,7 @@ priv fn float_bus_source(
 priv fn float_switched(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let (kind, from, to, num, den) = if mix.t_bar is .Some(bar) {
         (bar.kind, bar.from, bar.to, bar.mix_numerator(), bar.mix_denominator())
@@ -509,6 +514,7 @@ priv fn float_switched(
         let media = float_stinger(mut cache, mut run, c, show, project, sources, desc.media_input, num, den, depth + 1)?
         run.held -= 1
         float_paint(c, mut base, full_layer(c), media, 1.0)?
+        float_done(move media)
         return move base
     }
     if num == 0 { return float_bus_source(mut cache, mut run, c, show, project, sources, from, depth + 1)? }
@@ -517,9 +523,9 @@ priv fn float_switched(
         run.held += 1
         let right = float_bus_source(mut cache, mut run, c, show, project, sources, to, depth + 1)?
         run.held -= 1
-        let moved = float_moving(run, c, shape, move left, right, num, den)?
+        let moved = float_moving(run, c, shape, move left, move right, num, den)?
         // Premultiplied over black: only coverage changes.
-        moved.over_black()
+        float_backed(mut moved)
         return move moved
     }
     // Kinds with no picture of their own fail here, before a side is drawn.
@@ -529,7 +535,32 @@ priv fn float_switched(
     let right = float_bus_source(mut cache, mut run, c, show, project, sources, to, depth + 1)?
     run.held -= 1
     let plan = freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64()) catch { e => fail VideoError.Transition(e) }
-    freemix.compositor.float_transition(plan, move left, right) catch { e => fail float_failure(e) }
+    float_turned(plan, move left, move right)?
+}
+
+/// `freemix.compositor.float_transition`, giving back the side it drops.
+priv fn float_turned(
+    plan: freemix.compositor.TransitionPlan, move from: freemix.compositor.FloatPicture, move to: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
+    freemix.compositor.float_transition_check(plan, from, to) catch { e => fail float_failure(e) }
+    if plan.numerator == 0 {
+        float_done(move to)
+        return move from
+    }
+    if plan.numerator == plan.denominator || plan.kind == .Cut {
+        float_done(move from)
+        return move to
+    }
+    if !freemix.compositor.float_moves(plan) {
+        let _ = Bands.rows(mut from.data, from.width, .Mix { plan, to })
+        float_done(move to)
+        return move from
+    }
+    let out = float_blank(from.width, from.height)
+    let _ = Bands.rows(mut out.data, from.width, .Slide { plan, from, to })
+    float_done(move from)
+    float_done(move to)
+    move out
 }
 
 // `keyed` and `overlays`: channels blend straight onto the opaque bus.
@@ -537,7 +568,7 @@ priv fn float_keyed(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, only: Option<Vec<bool>>,
     move base: freemix.compositor.FloatPicture,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     run.held += 1
     if mix.number != 1 {
         for n in 0..mix.keys.len() {
@@ -549,6 +580,7 @@ priv fn float_keyed(
                 .Mix(_) => float_bus_source(mut cache, mut run, c, show, project, sources, key.source, 1)?
             }
             float_paint(c, mut base, full_layer(c), p, key.opacity.to_f32() / 255.0)?
+            float_done(move p)
         }
         run.held -= 1
         return move base
@@ -581,6 +613,7 @@ priv fn float_keyed(
                 let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
                 let moved = float_overlay_move(run, c, shape, m, float_placed(run, c, layer, move p)?)?
                 float_paint(c, mut base, full_layer(c), moved, ch.opacity.to_f32() / 255.0)?
+                float_done(move moved)
                 continue
             }
             layer = overlay_motion(c, layer, m)?
@@ -596,11 +629,13 @@ priv fn float_keyed(
                 let placed = float_placed(run, c, whole, move p)?
                 overlay_reveal(c, mut placed, layer, mask)
                 float_paint(c, mut base, full_layer(c), placed, ch.opacity.to_f32() / 255.0)?
+                float_done(move placed)
                 continue
             }
         }
         let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
         float_paint(c, mut base, layer, p, ch.opacity.to_f32() / 255.0)?
+        float_done(move p)
     }
     run.held -= 1
     move base
@@ -624,25 +659,25 @@ priv fn overlay_reveal(
 
 priv fn float_program_look(
     mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, move p: freemix.compositor.FloatPicture, black: u32, grade: bool,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     if grade && show.grading.program is .Some(g) { p = float_graded(mut cache, run, show, 0, 0, g, move p)? }
     let end = freemix.switcher.FADE_TO_BLACK_DENOMINATOR
     if black > end { fail VideoError.InvalidTime }
-    if black > 0 { p.fade_to_black((end - black).to_f32() / end.to_f32()) }
+    if black > 0 { let _ = Bands.rows(mut p.data, p.width, .Dim((end - black).to_f32() / end.to_f32())) }
     move p
 }
 
 priv fn float_bus(
     mut cache: Cache, options: FloatOptions, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
-) -> (freemix.compositor.FloatPicture, Canvas) fails { VideoError } {
+) -> (freemix.compositor.FloatPicture, Canvas) needs { Bands } fails { VideoError } {
     let c = begin(mut cache, show, project, width, height)?
     let run = float_run(options)
     let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
     let out = match bus {
         .Scene(id) => {
             let p = float_scene(mut cache, mut run, c, show, project, sources, id, 0)?
-            p.over_black()
+            float_backed(mut p)
             move p
         }
         .Input(id) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(id), 0)?
@@ -666,6 +701,40 @@ priv fn float_bus(
 /// format of the result states exactly that encoding.
 priv fn float_write(
     c: Canvas, options: FloatOptions, p: freemix.compositor.FloatPicture,
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
+    let .Some(writer) = freemix.color.LightWriter.new(options.pixel, options.color, options.dither, options.siting == .Left) else {
+        return float_write_exact(c, options, p)?
+    }
+    let job = WriteJob { writer, tone_map: options.tone_map }
+    let format = freemix.sim.sim_video_format(c.width, c.height, c.rate)
+    format.pixel = options.pixel
+    format.color = options.color
+    let count = c.width * c.height
+    let done = true
+    let data: Vec<u8> = []
+    if options.pixel == .P010 {
+        let (line, chroma) = (c.width * 2, (c.width + 1) / 2 * 4)
+        let pairs = Vec.zeroed_u8((line * 2 + chroma) * ((c.height + 1) / 2))
+        done = Bands.codes(mut pairs, line * 2 + chroma, .Pairs { job, from: p })
+        data = Vec.zeroed_u8(count * 2 + chroma * ((c.height + 1) / 2))
+        let _ = Bands.codes(mut data[0..count * 2], line, .Luma { pairs, line, chroma })
+        let end = data.len()
+        let _ = Bands.codes(mut data[count * 2..end], chroma, .Chroma { pairs, line, chroma })
+    } else {
+        let pixel = options.pixel.bytes_per_pixel()
+        data = Vec.zeroed_u8(count * pixel)
+        done = Bands.codes(mut data, c.width * pixel, .Packed { job, from: p })
+    }
+    if !done { fail VideoError.Encode }
+    freemix.types.RawVideo {
+        format, data: move data, pts_ns: c.rate.pts_ns(c.frame), duration_ns: freemix.sim.sim_frame_duration_ns(c.rate, c.frame), keyframe: true
+    }
+}
+
+/// `float_write` one step at a time on whole lines: for the formats that no
+/// live output uses, and the reference for those that do.
+priv fn float_write_exact(
+    c: Canvas, options: FloatOptions, p: freemix.compositor.FloatPicture,
 ) -> freemix.types.RawVideo fails { VideoError } {
     let format = freemix.sim.sim_video_format(c.width, c.height, c.rate)
     format.pixel = options.pixel
@@ -676,7 +745,7 @@ priv fn float_write(
     for y in 0..c.height {
         for i in 0..line.len() { line[i] = p.data[y * line.len() + i] }
         freemix.color.tone_map_working_row(options.tone_map, mut line) catch { _ => fail VideoError.Encode }
-        signal.encode_row(mut line)
+        signal.encode_row_exact(mut line)
         if freemix.video.float_is_ycbcr(options.pixel) { freemix.color.rgb_row_to_ycbcr(mut line, options.color.matrix) }
         if options.dither { freemix.color.dither_signal_row(mut line, y, options.pixel, options.color.range) }
         writer.push(line) catch { e => fail float_video_failure(e) }
@@ -691,8 +760,16 @@ pub fn render_float(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, options: FloatOptions,
 ) -> freemix.types.RawVideo fails { VideoError } {
+    provide { Bands.Inline } { render_float_on(mut cache, show, project, sources, bus, width, height, options)? }
+}
+
+/// `render_float` with the pixel work wherever `Bands` puts it.
+pub fn render_float_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, options: FloatOptions,
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     let (p, c) = float_bus(mut cache, options, show, project, sources, bus, width, height)?
-    float_write(c, options, p)?
+    float_written(c, options, move p)?
 }
 
 /// Linear BT.2020 without display mapping, for scopes and for writing one
@@ -702,6 +779,14 @@ pub fn render_light(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, options: FloatOptions,
 ) -> freemix.compositor.FloatPicture fails { VideoError } {
+    provide { Bands.Inline } { render_light_on(mut cache, show, project, sources, bus, width, height, options)? }
+}
+
+/// `render_light` with the pixel work wherever `Bands` puts it.
+pub fn render_light_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, options: FloatOptions,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let raw = FloatOptions { map_hdr_sources: false, ..options }
     let (p, _) = float_bus(mut cache, raw, show, project, sources, bus, width, height)?
     move p
@@ -711,6 +796,13 @@ pub fn render_light(
 pub fn encode_float(
     show: freemix.engine.ShowState, picture: freemix.compositor.FloatPicture, options: FloatOptions,
 ) -> freemix.types.RawVideo fails { VideoError } {
+    provide { Bands.Inline } { encode_float_on(show, picture, options)? }
+}
+
+/// `encode_float` with the pixel work wherever `Bands` puts it.
+pub fn encode_float_on(
+    show: freemix.engine.ShowState, picture: freemix.compositor.FloatPicture, options: FloatOptions,
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     if !valid_size(picture.width, picture.height) || picture.data.len() != picture.width * picture.height * 4 ||
         show.frame_rate.num == 0 || show.frame_rate.den == 0 { fail VideoError.InvalidCanvas }
     let dims = freemix.types.VideoDimensions { width: picture.width, height: picture.height }
@@ -725,6 +817,14 @@ pub fn render_output_float(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64, options: FloatOptions,
 ) -> freemix.types.RawVideo fails { VideoError } {
+    provide { Bands.Inline } { render_output_float_on(mut cache, show, project, sources, id, width, height, options)? }
+}
+
+/// `render_output_float` with the pixel work wherever `Bands` puts it.
+pub fn render_output_float_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64, options: FloatOptions,
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     let scene: Option<freemix.types.SceneId> = .None
     for output in project.outputs { if output.id == id { scene = .Some(output.video_source) } }
     let .Some(fallback) = scene else { fail VideoError.MissingOutput(id.value) }
@@ -734,7 +834,7 @@ pub fn render_output_float(
         if index is .Some(_) { fail VideoError.InvalidOutput(id.value) }
         index = .Some(i)
     }
-    let .Some(at) = index else { return render_float(mut cache, show, project, sources, .Scene(fallback), width, height, options)? }
+    let .Some(at) = index else { return render_float_on(mut cache, show, project, sources, .Scene(fallback), width, height, options)? }
     let config = project.logical_outputs[at]
     let bus: Bus = match config.source {
         .Program => .Program
@@ -752,7 +852,7 @@ priv fn float_feed(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, bus: Bus, move channels: Vec<bool>,
     width: u64, height: u64, options: FloatOptions,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     let c = begin(mut cache, show, project, width, height)?
     let run = float_run(options)
     let number: u8 = if bus is .Mix(n) { n } else { 1 }
@@ -774,5 +874,11 @@ priv fn float_feed(
     }
     out = float_keyed(mut cache, mut run, c, show, project, sources, mix, .Some(move channels), move out)?
     out = float_program_look(mut cache, run, show, move out, black, true)?
-    float_write(c, options, out)?
+    float_written(c, options, move out)?
+}
+
+priv fn float_written(c: Canvas, options: FloatOptions, move p: freemix.compositor.FloatPicture) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
+    let out = float_write(c, options, p)?
+    float_done(move p)
+    move out
 }

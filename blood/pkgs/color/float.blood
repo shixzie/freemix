@@ -187,6 +187,12 @@ priv fn clear_pixel(mut row: [f32], i: u64) {
 /// no light. Non-finite samples read as zero.
 @budget(max_heap_allocs: 0)
 pub fn FloatSignal.decode_row(s: FloatSignal, mut row: [f32]) {
+    if s.premultiplied { s.decode_row_exact(mut row) } else { lanes_decode_row(s, mut row) }
+}
+
+/// `decode_row` in `f64`, a pixel at a time: the reference for the fast rows.
+@budget(max_heap_allocs: 0)
+pub fn FloatSignal.decode_row_exact(s: FloatSignal, mut row: [f32]) {
     let i: u64 = 0
     while i + 4 <= row.len() {
         let a = float_alpha(row[i + 3])
@@ -206,6 +212,12 @@ pub fn FloatSignal.decode_row(s: FloatSignal, mut row: [f32]) {
 /// Working light to expanded RGB signal, in place and unclipped.
 @budget(max_heap_allocs: 0)
 pub fn FloatSignal.encode_row(s: FloatSignal, mut row: [f32]) {
+    if s.premultiplied { s.encode_row_exact(mut row) } else { lanes_encode_row(s, mut row) }
+}
+
+/// `encode_row` in `f64`, a pixel at a time: the reference for the fast rows.
+@budget(max_heap_allocs: 0)
+pub fn FloatSignal.encode_row_exact(s: FloatSignal, mut row: [f32]) {
     let i: u64 = 0
     while i + 4 <= row.len() {
         let a = float_alpha(row[i + 3])
@@ -235,7 +247,7 @@ pub fn FloatSignal.encode_row(s: FloatSignal, mut row: [f32]) {
 
 /// Light of each 8-bit code, given the expanded level of all 256 codes. With
 /// `decode_codes` this replaces three powers per pixel by three reads and
-/// yields the same bits as `decode_row`.
+/// yields the same bits as `decode_row_exact`.
 pub fn FloatSignal.code_table(s: FloatSignal, levels: [f32]) -> Vec<f64> {
     let out: Vec<f64> = Vec.with_capacity<f64>(levels.len())
     for v in levels { out.push(signal_light(s, v.to_f64())) }
@@ -351,6 +363,7 @@ pub fn CompiledGrade.evaluate_float(g: CompiledGrade, rgb: color.Rgb) -> color.R
 /// `float_grading_metadata()` with straight alpha.
 pub fn CompiledGrade.apply_working_row(g: CompiledGrade, signal: FloatSignal, mut row: [f32]) {
     if g.identity { return }
+    if g.simple() { return g.lanes_working(signal, mut row) }
     signal.encode_row(mut row)
     let i: u64 = 0
     while i + 4 <= row.len() {

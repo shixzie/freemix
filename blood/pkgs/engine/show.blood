@@ -433,6 +433,8 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         master_muted: false
         bus_dsp: loaded_bus_dsp(project)
         mic_automix: mic_automix_inverse(project.mic_automix)
+        intercom: project.intercom.clone()
+        audio_patch: project.audio_patch.clone()
         scenes: project.scenes.clone()
         scene_flatten
         virtual_sets: project.virtual_sets.clone()
@@ -468,6 +470,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         action_budget_used: 0
     }
     load_overlay_queues(mut show, project.overlay_channels)
+    load_id_marks(mut show, project.id_marks)
     show.cues = restore_cue_sheets(show, project.cue_lists, project.cue_cursors)
     restore_mixer_state(mut show, project.mixer_state)?
     if !air_sources_open(show) { fail EngineLoadError.SwitcherRefused { token: "input_closed" } }

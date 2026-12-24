@@ -69,6 +69,18 @@ priv fn vp_project() -> freemix.model.Project fails { freemix.model.ModelError }
         freemix.model.MediaListItem { id: 3, asset_uri: "asset://media/three.mp4" },
     ] } }]
     project.playlist.entries = [freemix.model.PlaylistEntry { id: 1, input: vp_id(1) }, freemix.model.PlaylistEntry { id: 2, input: vp_id(2) }]
+    for strip in mut project.input_audio_strips {
+        if strip.input == vp_id(1) {
+            strip.plugins.slots = [freemix.model.PluginSlot { plugin: "probe.first" }, freemix.model.PluginSlot { plugin: "probe.second" }]
+        }
+        if strip.input != vp_id(2) { continue }
+        let routes: Vec<freemix.model.ChannelCrosspoint> = []
+        for n in 0..16 { routes.push(freemix.model.ChannelCrosspoint { source: n, side: if n % 2 == 0 { .Left } else { .Right } }) }
+        strip.state.channel_map = .Some(freemix.model.InputChannelMap.new(16, routes)?)
+    }
+    for n in 1..9 {
+        project.overlay_channels.push(freemix.model.OverlayChannelSettings { channel: freemix.model.OverlayChannel(n), position: .TopLeft })
+    }
     project.scripts = [freemix.model.Script { id: 1, name: "Startup", source: "wait 600\ncut" }]
     project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Cut", key: .Some(freemix.model.ShortcutKey { key: "F5" }),
         action: .Actions { actions: [.Cut] } }]

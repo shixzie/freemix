@@ -1,0 +1,40 @@
+namespace freemix.network
+
+test "omt ptz: commands and replies keep their bytes and their number" {
+    let zoom: [u8; 14] = [1, 0, 0, 6, 0, 0, 0, 22, 0x81, 1, 4, 7, 0, 0xFF]
+    assert omt_ptz_text(zoom) == .Some("<OMTPTZ Protocol=\"VISCA\" Sequence=\"22\" Command=\"8101040700FF\" />")
+    let ask: [u8; 13] = [1, 0x10, 0, 5, 0xFF, 0xFF, 0xFF, 0xFE, 0x81, 9, 6, 0x12, 0xFF]
+    assert omt_ptz_text(ask) == .Some("<OMTPTZ Protocol=\"VISCA\" Sequence=\"4294967294\" Command=\"81090612FF\" />")
+    assert omt_ptz_reply("<OMTPTZ Protocol=\"VISCA\" Sequence=\"258\" Reply=\"9041ff\" />") == .Some([1, 0x11, 0, 3, 0, 0, 1, 2, 0x90, 0x41, 0xFF])
+    let reset: [u8; 9] = [2, 0, 0, 1, 0, 0, 0, 0, 1]
+    assert omt_ptz_text(reset) is .None && omt_ptz_reset(reset) == .Some([2, 1, 0, 1, 0, 0, 0, 0, 1]) && omt_ptz_reset(zoom) is .None
+}
+
+test "omt ptz: nothing malformed passes, and no address is taken from a source" {
+    // Two messages in one, no end, a wrong length, a reply sent as a command.
+    let two: [u8; 14] = [1, 0, 0, 6, 0, 0, 0, 1, 0x81, 1, 0xFF, 0x81, 1, 0xFF]
+    let open: [u8; 11] = [1, 0, 0, 3, 0, 0, 0, 1, 0x81, 1, 4]
+    let short: [u8; 11] = [1, 0, 0, 4, 0, 0, 0, 1, 0x81, 1, 0xFF]
+    let wrong: [u8; 11] = [1, 0x11, 0, 3, 0, 0, 0, 1, 0x90, 0x41, 0xFF]
+    assert omt_ptz_text(two) is .None && omt_ptz_text(open) is .None && omt_ptz_text(short) is .None && omt_ptz_text(wrong) is .None
+    let none: [u8; 0] = []
+    assert omt_ptz_text(none) is .None && omt_ptz_reset(none) is .None
+    for xml in [
+        "", "<OMTPTZ Protocol=\"VISCAoverIP\" URL=\"visca://10.0.0.9:52381\" />", "<OMTPTZ Protocol=\"VISCA\" Sequence=\"1\" Reply=\"9041\" />",
+        "<OMTPTZ Protocol=\"VISCA\" Sequence=\"-1\" Reply=\"9041FF\" />", "<OMTPTZ Protocol=\"VISCA\" Sequence=\"4294967296\" Reply=\"9041FF\" />",
+        "<OMTPTZ Protocol=\"VISCA\" Sequence=\"1\" Reply=\"9041F\" />", "<OMTPTZ Protocol=\"VISCA\" Sequence=\"1\" Reply=\"90G1FF\" />",
+        "<OMTPTZ Protocol=\"VISCA\" Sequence=\"1\" Reply=\"90FF41FF\" />", "<OMTWeb URL=\"http://10.0.0.9/\" />",
+    ] { assert omt_ptz_reply(xml) is .None }
+}
+
+test "omt directory: libomtnet's own listing gives the approved machine" {
+    // As its discovery server writes it, indented and with IPv4 in IPv6 form.
+    let xml = "<OMTAddress>\r\n  <Name>OMT-HOST (Cam &amp; 1)</Name>\r\n  <Port>6400</Port>\r\n  <Addresses>\r\n    <IPAddress>::ffff:10.0.0.4</IPAddress>\r\n    <IPAddress>fd00::4</IPAddress>\r\n  </Addresses>\r\n</OMTAddress>"
+    let .Some(entry) = OmtAddress.from_xml(xml) else { assert false; return }
+    assert entry.name == "OMT-HOST (Cam & 1)" && entry.port == 6_400 && entry.addresses == ["::ffff:10.0.0.4", "fd00::4"]
+    assert OmtAddress.from_xml(entry.to_xml()) == .Some(entry.clone()) && entry.to_xml().contains("<IPAddress>fd00::4</IPAddress>")
+    let near = OmtApproval { ip: std.sys.IpAddr.parse("10.0.0.4")?, port: .None, name: .Some("OMT-HOST (Cam & 1)") }
+    assert near.resolve([entry.clone()]) == .Some(std.sys.SocketAddr.from_ip(near.ip, 6_400))
+    let other = OmtApproval { ip: std.sys.IpAddr.parse("10.0.0.5")?, port: .None, name: near.name.clone() }
+    assert other.resolve([entry]) is .None
+}

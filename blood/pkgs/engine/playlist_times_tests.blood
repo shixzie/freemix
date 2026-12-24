@@ -209,3 +209,39 @@ test "timed starts: an edit keeps what has started, and Undo cannot start it aga
     assert ts_set(mut show, [named], ten)? == "unknown_playlist_entry"
     assert ts_set(mut show, [ts_row(3, 10), ts_row(3, 11)], ten)? == "duplicate_start"
 }
+
+test "timed starts: a late join counts through movies by their own lengths and frame rates" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    let show = movie()
+    // 100 frames at 30 a second on input 5, and 60 at 24 a second on input 6, in a show of 25 a second.
+    show.frame_rate = freemix.types.FPS_25
+    let config = freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_25, available_frames: 100, complete: true, audio_tracks: [], selected_audio: .None,
+    }
+    show = r_ok(show, .MediaConfigure { input: input5(), config: config.clone() })
+    show = r_ok(show, .AddInput { input: input6(), name: "Second", source: .Media { asset_uri: "asset://n.mp4" } })
+    config.source_rate = freemix.types.FrameRate { num: 24, den: 1 }
+    config.available_frames = 60
+    show = r_ok(show, .MediaConfigure { input: input6(), config })
+    let rows: Vec<freemix.model.PlaylistEntry> = []
+    for i in 0..200 { rows.push(freemix.model.PlaylistEntry { id: 1 + i, input: if i % 2 == 0 { input5() } else { input6() }, follow_media: true }) }
+    show.playlist.entries = move rows
+    show.current_frame = 100
+    show.playlist.observed_frame = 100
+    assert ts_set(mut show, [ts_row(1, 10)], ten - 60 * TS_MINUTE)? == "ok"
+    assert movie_show_frames(show, input5()) == .Some(84) && movie_show_frames(show, input6()) == .Some(63)
+    // Twenty seconds are 500 frames: three pairs of 147 and 59 frames of the seventh item.
+    let late = show.clone()
+    ts_tick(mut late, ten + 20_000)
+    assert ts_air(late) == (7, 59) && late.playlist.next_take == 8 && late.current_program() == .Some(input5())
+    let .Some(at) = late.media_index(input5()) else { assert false; return }
+    // 59 frames at 25 are 2.36 seconds, which is source frame 70.
+    assert late.media[at].playback.position().value == 70
+    // The item still ends with its movie, not with the clock.
+    assert late.playlist.due_frame().is_none()
+    late.playlist.validate()?
+    // Without the lengths only the first item can be joined.
+    let unknown = show.clone()
+    for m in mut unknown.media { m.playback.complete = false }
+    assert movie_show_frames(unknown, input5()).is_none()
+}

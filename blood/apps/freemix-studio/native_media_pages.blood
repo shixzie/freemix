@@ -27,6 +27,18 @@ priv struct MediaWires {
     score_frames: std.sync.Channel<ScoreLinkFrame>
     browser_jobs: std.sync.Channel<BrowserLinkJob>
     browser_frames: std.sync.Channel<BrowserLinkFrame>
+    browser_asks: std.sync.Channel<BrowserViewAsk>
+    browser_shots: std.sync.Channel<BrowserViewShot>
+    station_jobs: std.sync.Channel<StationJob>
+    station_frames: std.sync.Channel<StationFrame>
+    feed_jobs: std.sync.Channel<FeedLinkJob>
+    feed_frames: std.sync.Channel<FeedLinkFrame>
+    node_jobs: std.sync.Channel<RelayLinkJob>
+    node_frames: std.sync.Channel<RelayLinkFrame>
+    surface_jobs: std.sync.Channel<SurfaceLinkJob>
+    surface_frames: std.sync.Channel<SurfaceLinkFrame>
+    script_jobs: std.sync.Channel<ScriptsLinkJob>
+    script_frames: std.sync.Channel<ScriptsLinkFrame>
     settings: SettingsWires
     author: AuthorChannels
 }
@@ -44,6 +56,12 @@ priv fn new_media_wires() -> MediaWires {
         mic_jobs: std.sync.Channel.new<MicLinkJob>(MIC_JOB_ROOM), mic_frames: std.sync.Channel.new<MicLinkFrame>(MIC_FRAME_ROOM),
         score_jobs: std.sync.Channel.new<ScoreLinkJob>(SCORE_JOB_ROOM), score_frames: std.sync.Channel.new<ScoreLinkFrame>(SCORE_FRAME_ROOM),
         browser_jobs: std.sync.Channel.new<BrowserLinkJob>(BROWSER_JOB_ROOM), browser_frames: std.sync.Channel.new<BrowserLinkFrame>(BROWSER_FRAME_ROOM),
+        browser_asks: std.sync.Channel.new<BrowserViewAsk>(2), browser_shots: std.sync.Channel.new<BrowserViewShot>(1),
+        station_jobs: std.sync.Channel.new<StationJob>(STATION_JOB_ROOM), station_frames: std.sync.Channel.new<StationFrame>(STATION_FRAME_ROOM),
+        feed_jobs: std.sync.Channel.new<FeedLinkJob>(FEED_PAGE_JOB_ROOM), feed_frames: std.sync.Channel.new<FeedLinkFrame>(FEED_PAGE_FRAME_ROOM),
+        node_jobs: std.sync.Channel.new<RelayLinkJob>(RELAY_PAGE_JOB_ROOM), node_frames: std.sync.Channel.new<RelayLinkFrame>(RELAY_PAGE_FRAME_ROOM),
+        surface_jobs: std.sync.Channel.new<SurfaceLinkJob>(SURFACE_JOB_ROOM), surface_frames: std.sync.Channel.new<SurfaceLinkFrame>(SURFACE_FRAME_ROOM),
+        script_jobs: std.sync.Channel.new<ScriptsLinkJob>(SCRIPTS_JOB_ROOM), script_frames: std.sync.Channel.new<ScriptsLinkFrame>(SCRIPTS_FRAME_ROOM),
         settings: new_settings_wires(), author: new_author_channels(),
     }
 }
@@ -67,6 +85,12 @@ priv fn media_hang_up(w: MediaWires) {
     w.mic_jobs.close()
     w.score_jobs.close()
     w.browser_jobs.close()
+    w.browser_asks.close()
+    w.station_jobs.close()
+    w.feed_jobs.close()
+    w.node_jobs.close()
+    w.surface_jobs.close()
+    w.script_jobs.close()
     settings_hang_up(w.settings)
     author_hang_up(w.author)
 }
@@ -83,8 +107,13 @@ priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
     let mic = mic_mount_end(mut n.mics, w.mic_frames)
     let score = score_mount_end(mut n.scoreboard, w.score_frames)
     let page = browser_mount_end(mut n.browser, w.browser_frames)
+    station_mount_end(mut n.station, w.station_frames)
+    feed_mount_end(mut n.feeds, w.feed_frames)
+    relay_mount_end(mut n.nodes, w.node_frames)
+    surface_mount_end(mut n.surfaces, w.surface_frames)
+    let script = scripts_mount_end(mut n.scripts, w.script_frames)
     let settings = settings_mount_end(mut n.settings, w.settings)
-    n.unconfirmed = n.unconfirmed || media_changes_uncertain(n) || clock.is_some() || mic || score || page || settings
+    n.unconfirmed = n.unconfirmed || media_changes_uncertain(n) || clock.is_some() || mic || score || page || script || settings
 }
 
 /// Call after the workers have ended, and `guest_mount_end` and
@@ -92,7 +121,8 @@ priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
 priv fn media_release(move w: MediaWires) {
     let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames,
         virtual_jobs, virtual_frames, plugin_jobs, plugin_frames, device_jobs, device_replies,
-        clock_jobs, clock_frames, mic_jobs, mic_frames, score_jobs, score_frames, browser_jobs, browser_frames, settings, author } = move w
+        clock_jobs, clock_frames, mic_jobs, mic_frames, score_jobs, score_frames, browser_jobs, browser_frames, browser_asks, browser_shots, feed_jobs, feed_frames, surface_jobs, surface_frames, script_jobs, script_frames, node_jobs, node_frames,
+        station_jobs, station_frames, settings, author } = move w
     std.sync.Channel.release(move key_jobs)
     std.sync.Channel.release(move key_frames)
     std.sync.Channel.release(move guest_jobs)
@@ -115,6 +145,18 @@ priv fn media_release(move w: MediaWires) {
     std.sync.Channel.release(move score_frames)
     std.sync.Channel.release(move browser_jobs)
     std.sync.Channel.release(move browser_frames)
+    std.sync.Channel.release(move browser_asks)
+    std.sync.Channel.release(move browser_shots)
+    std.sync.Channel.release(move station_jobs)
+    std.sync.Channel.release(move station_frames)
+    std.sync.Channel.release(move feed_jobs)
+    std.sync.Channel.release(move feed_frames)
+    std.sync.Channel.release(move node_jobs)
+    std.sync.Channel.release(move node_frames)
+    std.sync.Channel.release(move surface_jobs)
+    std.sync.Channel.release(move surface_frames)
+    std.sync.Channel.release(move script_jobs)
+    std.sync.Channel.release(move script_frames)
     settings_wires_release(move settings)
     author_release(move author)
 }
@@ -252,6 +294,11 @@ priv fn media_reported(n: NativeState, page: WindowPage) -> bool {
         },
         .Settings => settings_mount_reported(n.settings),
         .Browser => browser_mount_reported(n.browser),
+        .Statistics => station_mount_reported(n.station),
+        .Feeds => feed_mount_reported(n.feeds),
+        .Nodes => relay_mount_reported(n.nodes),
+        .Surfaces => surface_mount_reported(n.surfaces),
+        .Scripts => scripts_mount_reported(n.scripts),
         _ => author_reported(n.author, page),
     }
 }

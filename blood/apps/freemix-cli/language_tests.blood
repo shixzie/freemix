@@ -93,3 +93,32 @@ test "catalogs: JSON is the same bytes in every language" {
         assert cli_run_in("es", ["status", "/s.freemix"]) == status
     }
 }
+
+priv bundle LanguageDisk = { std.sys.SystemFs, freemix.catalog.Catalogs.BuiltIn }
+
+/// The ways in which a command refuses or fails with a sentence.
+priv const CLI_REFUSALS: [str; 5] = ["CliFailure.domain", "remote_usage", "vset_usage", "settings_usage", "CliUsageError"]
+
+test "catalogs: every sentence with which a command fails has Spanish" {
+    provide { LanguageDisk } {
+        let dir = ""
+        for root in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${root}/pkgs/catalog") ?? false { dir = "${root}/apps/freemix-cli" ; break } }
+        let missing = ""
+        let count: u64 = 0
+        for row in std.sys.Fs.list(dir)? {
+            if !row.name.ends_with(".blood") || row.name.ends_with("_tests.blood") || row.name.starts_with("catalog_") { continue }
+            for found in freemix.catalog.scan_calls(std.sys.Fs.read_text("${dir}/${row.name}")?, CLI_REFUSALS) {
+                // Without its values no words are left, as in `vset: {detail}`.
+                let words = freemix.catalog.catalog_parts(found.0) ?? []
+                if freemix.catalog.catalog_weight(words.view_of()) < 7 { continue }
+                count += 1
+                let values: Vec<(str, str)> = []
+                for part in words { if part.slot { values.push((part.text.clone(), "7")) } }
+                let said = "error: ${freemix.catalog.catalog_fill(words.view_of(), values.view_of(), false)}"
+                if cli_translate(said, "es") == said { missing.push("${row.name}:${found.1}: ${found.0}\n") }
+            }
+        }
+        std.test.assert_eq("sentences without Spanish:\n${missing}", missing, "")
+        assert count > 300
+    }
+}

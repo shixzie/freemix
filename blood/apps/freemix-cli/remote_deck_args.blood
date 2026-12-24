@@ -17,6 +17,9 @@ pub enum RemoteReelEdit {
     Replace { reel: u64, name: str, clips: Vec<freemix.protocol.ReelClip> }
     /// By ID, or by position when there is no ID.
     Clip { reel: u64, clip: Option<u64>, position: u32, change: freemix.protocol.ReelClipChange }
+    /// The reel's ID is chosen from what the daemon lists.
+    Build { build: freemix.protocol.ReelBuild }
+    Music { reel: u64, music: Option<freemix.protocol.ReelMusic> }
     Undo
     Redo
     Delete { reel: u64 }
@@ -225,6 +228,14 @@ priv fn deck_end(words: Vec<str>, count: u64) fails { CliUsageError } {
 }
 
 priv fn deck_replay(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteAction fails { CliUsageError } {
+    let line: Vec<str> = [verb.clone()]
+    for w in words { line.push(w.clone()) }
+    if freemix.protocol.replay_library_words(line) is .Some(read) {
+        return match read { .Ok(change) => .Replay { op: .Library { change: change.clone() } }, .Err(how) => fail remote_usage(how) }
+    }
+    if verb == "find" {
+        return match freemix.protocol.replay_filter_words(words) { .Ok(filter) => .ReplayFind { filter: filter.clone() }, .Err(how) => fail remote_usage(how) }
+    }
     let count: u64 = 1
     let op: freemix.protocol.ReplayOperation = match verb {
         "status" => {
@@ -351,6 +362,17 @@ priv fn deck_reel(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteAct
             count = words.len()
             deck_clip_edit(words)?
         }
+        "build" => {
+            count = words.len()
+            match freemix.protocol.reel_build_words(words) { .Ok(build) => .Build { build: build.clone() }, .Err(how) => fail remote_usage(how) }
+        }
+        "music" => {
+            count = words.len()
+            let rest: Vec<str> = []
+            for i in 1..words.len() { rest.push(words[i].clone()) }
+            let reel = deck_u64(words, 0, "reel ID")?
+            match freemix.protocol.reel_music_words(rest) { .Ok(music) => .Music { reel, music: music.clone() }, .Err(how) => fail remote_usage(how) }
+        }
         "undo" => {
             count = 0
             .Undo
@@ -447,7 +469,7 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
     if o.job is .Some(_) && !export { fail deck_misplaced("--job") }
     if o.edit != (RemoteReplayEdit {}) && !(replay && verb == "set") { fail remote_usage("replay settings apply only to replay set") }
     let action = if replay { deck_replay(verb, words, o)? } else { deck_reel(verb, words, o)? }
-    if o.expect is .Some(_) && action is .ReplayStatus | .ReelStatus { fail deck_misplaced("--expect-revision") }
+    if o.expect is .Some(_) && action is .ReplayStatus | .ReplayFind { .. } | .ReelStatus { fail deck_misplaced("--expect-revision") }
     RemoteInvocation {
         endpoint: endpoint.clone(), action, json: o.json, wait: o.wait,
         timeout_ms: o.timeout_ms ?? DEFAULT_REMOTE_TIMEOUT_MS, expect_revision: o.expect,
@@ -462,6 +484,11 @@ priv fn remote_deck_help() -> str {
     out.push("  R replay mark-in | mark-out | capture [--name NAME] | capture-last 5|10|20\n")
     out.push("  R replay capture-recorded <SESSION> <IN> <OUT> [--inputs ID,ID...] [--name NAME]\n")
     out.push("  R replay rename <EVENT> <NAME> | delete <EVENT>\n")
+    out.push("  R replay find [FILTER...]\n")
+    out.push("  R replay tag <EVENT,...> +TAG|-TAG... | main-angle <EVENT> <INPUT>\n")
+    out.push("  R replay mark <EVENT,...> [rating=0-5] [colour=NAME|none] [keeper=on|off]\n")
+    out.push("  R replay bin add <NAME> | rename <BIN> <NAME> | delete <BIN>\n")
+    out.push("  R replay bin place <BIN> [events=ID,...] [reels=ID,...] [from=BIN] | take <BIN> [events=ID,...] [reels=ID,...]\n")
     out.push("  R replay cue <INPUT> <EVENT> [--angle INPUT] | angle <INPUT> <ANGLE>\n")
     out.push("  R replay play <INPUT> [--speed 25|50|75|100] | pause <INPUT> | step <INPUT> <FRAMES>\n")
     out.push("  R replay playlist <INPUT> set <EVENT[:ANGLE][@SPEED]>... | clear | list <LIST>\n")
@@ -472,10 +499,16 @@ priv fn remote_deck_help() -> str {
     out.push("  R reel status\n")
     out.push("  R reel create <NAME> <CLIP>... | replace <REEL> <NAME> <CLIP>... | delete <REEL>\n")
     out.push("  R reel clip <REEL> <id:N|at:N> move <TO> | remove | set <CLIP>\n")
-    out.push("  R reel undo | redo                Take back the last change of any reel, or make it again.\n")
+    out.push("  R reel build <NAME> [FILTER...] [play=INPUT] [speed=25|50|75|100] [dissolve=F]\n")
+    out.push("  R reel music <REEL> off | </music/FILE> [level=0-100] [duck=0-100] [in-ms=N] [out-ms=N] [fade-in-ms=N] [fade-out-ms=N] [repeat]\n")
+    out.push("  R reel undo | redo                Take back the last change of reels, tags, marks, bins or event names, or a deletion.\n")
     out.push("  R reel export <REEL> </exports/FILE.mp4|.mkv> [--job N] [--wait [--seconds N]]\n")
     out.push("  R reel cancel <JOB> [--wait [--seconds N]] | forget <JOB>\n")
     out.push("  CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,id=N], in frames.\n\n")
+    out.push("  FILTER is text=TEXT, tag=TAG, bin=ID, angle=INPUT, rating=1-5, colour=NAME, keeper=on|off, from=FRAME or to=FRAME.\n")
+    out.push("  Several must all hold. reel build makes a clip of every event that matches now, oldest first.\n")
+    out.push("  Music comes from the daemon's --replay-music-dir and is mixed into exports: level is a percent,\n")
+    out.push("  duck the percent of it that is left while a clip's own sound plays. Defaults are 80 and 25.\n\n")
     out.push("  Status needs viewer access; replay set and reel create, replace and delete need graphics\n")
     out.push("  or admin; replay return needs operator; the rest needs replay or operator.\n")
     out.push("  INPUT is a Replay input; ANGLE is a recorded input.\n")

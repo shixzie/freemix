@@ -11,7 +11,10 @@ Package {
         Dep { name: "freemix.titles" }
         Dep { name: "freemix.routing" }
         Dep { name: "freemix.ui" }
+        Dep { name: "freemix.observability" }
+        Dep { name: "freemix.presentations", allow_ffi: true }
         Dep { name: "freemix.animation" }
+        Dep { name: "freemix.automation" }
         Dep { name: "freemix.studio" }
         Dep { name: "freemix.daemon_arguments" }
         Dep { name: "freemix.persistence" }

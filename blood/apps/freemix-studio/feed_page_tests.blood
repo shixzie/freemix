@@ -1,0 +1,203 @@
+namespace freemix_studio_main
+
+// The Data Feeds page and its session over the scripted in-memory transport.
+// There is no daemon, source or window. `td_*` are the daemon's records.
+
+priv struct FptRig { link: FeedLink, page: FeedPageMount = FeedPageMount {}, now: u64 = 1_000, serial: u64 = 0, last: Option<freemix.protocol.FeedDeskOutcome> = .None,
+    state: freemix.protocol.FeedDeskState = .Current, title: u64 = 4, asked: Vec<Option<u64>> = [] }
+
+priv fn fpt_mapping(id: str, state: freemix.protocol.FeedDeskState, serial: u64, last: Option<freemix.protocol.FeedDeskOutcome>, title: u64) -> freemix.protocol.FeedDeskMapping {
+    freemix.protocol.FeedDeskMapping { id: id.clone(), source: "scores", input: input_wire(2), state, detail: .Some(freemix.protocol.FeedDeskDetail {
+        generation: .Some(3), serial, waiting: last.is_none() && serial > 0, last, title_revision: .Some(title), mapped_revision: .Some(4), by_key: false, row: .Some(1),
+        problems: [], more_problems: 0 }) }
+}
+
+priv fn fpt_source(id: str, status: str, fault: Option<str>, alarm: Option<bool>) -> freemix.protocol.FeedDeskSource {
+    freemix.protocol.FeedDeskSource { id: id.clone(), kind: "https", status: status.clone(), detail: .Some(freemix.protocol.FeedDeskSourceDetail {
+        fault: fault.clone(), revision: 1, rows: 12, columns: 4, age_ms: .Some(1_240), reads: 9, failures: 2, refused_pushes: 0, reading: false, next_read_ms: .Some(35_000),
+        failed_ms: .Some(150_000), alarm }) }
+}
+
+priv fn fpt_value(field: u64, name: str, status: str, value: Option<str>, shown: Option<str>) -> freemix.protocol.FeedDeskValue {
+    freemix.protocol.FeedDeskValue { field, name: name.clone(), status: status.clone(), value: value.clone(), shown: shown.clone() }
+}
+
+priv fn fpt_preview(mapping: str, asked: Option<u64>) -> freemix.protocol.FeedDeskPreview {
+    let there = !(asked is .Some(n) && n >= 12)
+    freemix.protocol.FeedDeskPreview { mapping: mapping.clone(), asked, ready: true, row: if there { .Some(asked ?? 1) } else { .None }, rows: 12, stale: false, writes: there,
+        fields: if there { [fpt_value(1, "Home", "mapped", .Some("3"), .Some("2"))] } else { [] }, more_fields: 0 }
+}
+
+priv fn fpt_pass(mut r: FptRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 250
+    let look = feed_page_wanted(r.page.state, r.page.data)
+    feed_link_job(mut r.link, .Look { look }, r.now)
+    feed_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        feed_mount_take(mut r.page, feed_link_frame(r.link), r.now)
+        r.link.changed = false
+        r.link.answers = []
+    }
+}
+
+priv fn fpt_reply(id: str, move reply: freemix.protocol.FeedDeskReply) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.FeedDesk(freemix.protocol.FeedDeskMessage { request_id: id.clone(), server: td_server(), revision: 5, run: 77, reply }))?
+}
+
+// Answers every read, 17 mappings on two pages. The orders sent are returned.
+priv fn fpt_serve(mut r: FptRig, passes: u64 = 12) -> Vec<(str, freemix.protocol.FeedDeskOrder)> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<(str, freemix.protocol.FeedDeskOrder)> = []
+    for _ in 0..passes {
+        fpt_pass(mut r)?
+        for message in td_sent()? {
+            let .FeedDeskRequest(request) = message else { continue }
+            match request.ask {
+                .Mappings { start } => {
+                    let rows: Vec<freemix.protocol.FeedDeskMapping> = []
+                    if start == 0 {
+                        rows.push(fpt_mapping("main", r.state, r.serial, r.last, r.title))
+                        for i in 1u64..16 { rows.push(fpt_mapping("m${i}", .Idle, 0, .None, 4)) }
+                    } else { rows.push(fpt_mapping("tail", .Idle, 0, .None, 4)) }
+                    fpt_reply(request.request_id, .Mappings { start, total: 17, rows })?
+                }
+                .Sources { start } => fpt_reply(request.request_id, .Sources { start, total: 1, rows: [fpt_source("scores", "fresh", .None, .None)] })?,
+                .Preview { mapping, row } => {
+                    r.asked.push(row)
+                    fpt_reply(request.request_id, .Preview { preview: fpt_preview(mapping, row) })?
+                }
+                .Change { order } => out.push((request.request_id.clone(), order.clone())),
+            }
+        }
+    }
+    out
+}
+
+priv fn fpt_open(role: freemix.protocol.Role) -> FptRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = FptRig { link: new_feed_link("run1") }
+    r.link.scrub = false
+    feed_link_job(mut r.link, .Show { visible: true }, r.now)
+    fpt_pass(mut r)?
+    td_hello(role)?
+    let _ = fpt_serve(mut r)?
+    move r
+}
+
+priv fn fpt_press(mut r: FptRig, tag: i64) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(order) = feed_page_press(mut r.page.state, r.page.data, tag, r.now) else { return false }
+    feed_link_job(mut r.link, .Send { epoch, order: move order }, r.now)
+    true
+}
+
+test "data live: Studio reads every page of feeds and previews a row without changing it" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = fpt_open(.Graphics)?
+        assert r.page.data.current && r.page.data.mappings.len() == 17 && r.page.state.mapping == "main" && feed_mount_reported(r.page)
+        assert feed_page_preview_head(r.page.state, r.page.data).en == "Row in use: 1 of 12, from 0"
+        assert feed_page_preview_lines(r.page.state, r.page.data, 8)[0].en == "Home: “3”, now “2”"
+        r.page.state.row = "7"
+        assert !fpt_press(mut r, DF_LOOK) && feed_page_preview_head(r.page.state, r.page.data).en == "Reading the preview."
+        assert fpt_serve(mut r)?.is_empty() && r.asked.contains(.Some(7))
+        assert feed_page_preview_head(r.page.state, r.page.data).es == "Vista previa de la fila 7 de 12, desde 0"
+        r.page.state.row = "40"
+        assert !fpt_press(mut r, DF_LOOK) && fpt_serve(mut r)?.is_empty()
+        assert feed_page_preview_head(r.page.state, r.page.data).en == "There is no row 40. The source has 12."
+        // Another feed starts with the row it is on.
+        feed_page_choose(mut r.page.state, "tail")
+        assert r.page.state.row.is_empty() && r.page.state.look.is_none()
+    }
+}
+
+test "data live: Studio sends one bound order, follows its end and never repeats it" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = fpt_open(.Admin)?
+        assert fpt_press(mut r, DF_NEXT) && !fpt_press(mut r, DF_NEXT)
+        let sent = fpt_serve(mut r, 2)?
+        assert sent.len() == 1
+        let order = sent[0].1
+        assert order.run == 77 && order.mapping == "main" && order.generation == 3 && order.serial == 0 && order.change == .Move { to: .Next }
+        fpt_reply(sent[0].0, .Taken { mapping: "main", serial: 1 })?
+        r.serial = 1
+        assert fpt_serve(mut r)?.is_empty() && !fpt_press(mut r, DF_NEXT)
+        r.last = .Some(freemix.protocol.FeedDeskOutcome { serial: 1, result: .NoRow })
+        assert fpt_serve(mut r)?.is_empty() && r.page.state.note.en == "Not done: there is no such row."
+        r.page.state.value = "23"
+        assert fpt_press(mut r, DF_KEY)
+        let key = fpt_serve(mut r, 2)?
+        assert key.len() == 1 && key[0].1.serial == 1 && key[0].1.change == .Key { column: .None, value: "23" }
+        fpt_reply(key[0].0, .Refused { fault: .KeyColumn })?
+        assert fpt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("no key column")
+        assert fpt_press(mut r, DF_FETCH)
+        // The connection breaks with the order out: it is not sent again.
+        freemix.client.ClientTransport.reset()
+        fpt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.note.en.contains("may have been done") && !feed_page_open(r.page.state)
+    }
+}
+
+test "data live: Studio resumes a held feed only on the second press and for the title it showed" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = fpt_open(.Admin)?
+        assert !fpt_press(mut r, DF_RESUME) && r.page.state.note.en == "This feed is not on hold."
+        r.state = .Conflict
+        r.title = 9
+        let _ = fpt_serve(mut r)?
+        assert feed_page_line(r.page.state, r.page.data).en.contains("ON HOLD")
+        assert !fpt_press(mut r, DF_RESUME)
+        // The title is edited again between the presses.
+        r.title = 10
+        let _ = fpt_serve(mut r)?
+        assert !fpt_press(mut r, DF_RESUME) && fpt_press(mut r, DF_RESUME)
+        let sent = fpt_serve(mut r, 2)?
+        assert sent.len() == 1 && sent[0].1.change == .Resume { title_revision: 10 }
+    }
+}
+
+test "data live: Studio's page tells an operator the states and offers no change" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = fpt_open(.Operator)?
+        assert r.page.data.current && r.asked.is_empty() && feed_mount_reported(r.page)
+        for row in FEED_PAGE_IDS { if row.1 != DF_REFRESH { assert !fpt_press(mut r, row.1) && r.page.state.note.en.contains("administrator key") } }
+        assert fpt_serve(mut r)?.is_empty() && feed_page_line(r.page.state, r.page.data).en == "main: the title is up to date"
+    }
+}
+
+test "data live: Studio names each source's last good read, failure, reason, next try and alarm" {
+    let data = FeedPageData { online: true, epoch: 1, role: .Some(.Admin), current: true, run: 1, mappings: [fpt_mapping("main", .Current, 0, .None, 4)],
+        sources: [fpt_source("roster", "fresh", .None, .None), fpt_source("scores", "stale", .Some("http_503"), .Some(true)), fpt_source("chat", "unavailable", .Some("sql_42p01"), .None)] }
+    let s = FeedPageState {}
+    feed_page_sync(mut s, data, 1)
+    assert feed_page_line(s, data).en == "OLD DATA ON A TITLE: scores" && feed_page_line(s, data).es.contains("scores")
+    let lines = feed_page_sources(data, 6)
+    std.test.assert_eq("English", lines[0].en, "scores (web address): OLD, the server answered HTTP 503 · 12 rows · last good 1.2 s ago · last failure 2 min ago (2 in all) · tries again in 35 s")
+    std.test.assert_eq("Spanish", lines[0].es, "scores (dirección web): VIEJA, el servidor respondió HTTP 503 · 12 filas · última buena hace 1.2 s · último fallo hace 2 min (2 en total) · reintenta en 35 s")
+    assert lines[1].en.contains("NO DATA, the database refused the query (42p01)") && lines[2].en.contains("next read in 35 s")
+    let few = feed_page_sources(data, 2)
+    assert few.len() == 2 && few[1].en == "and 2 more sources"
+    // A cell can hold anything. It stays on its line.
+    let odd = feed_page_field(fpt_value(4, "", "mapped", .Some("a\nb\u{202E}c"), .None))
+    std.test.assert_eq("odd", odd.en, "4: “a b c”")
+    assert feed_page_field(fpt_value(4, "Logo", "coercion", .None, .None)).es == "Logo: PROBLEMA, el valor es de otro tipo"
+    for token in ["denied", "not_found", "not_regular_file", "changed_while_reading", "too_large", "unreachable", "timeout", "tls", "redirect_refused", "secret_unavailable",
+        "encoding", "parse", "schema", "table_limit", "cancelled", "login_refused", "login_needs_tls", "unsupported"] {
+        let why = feed_page_reason(token)
+        assert why.es != why.en && !why.en.contains("(${token})")
+    }
+}
+
+test "data live: Studio's page has a tag, title, help and reason for every control" {
+    let actions = guide_actions()
+    for row in FEED_PAGE_IDS {
+        assert native_tag_page(row.1) == .Some(.Feeds)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != DF_REFRESH { mpt_known(row.0, guide_feed_reason(FeedPageMount {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in feed_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert guide_menu_title(es, "Data Feeds", 0) != "Data Feeds"
+    assert t_options(["--project", "a.freemix", "--feeds"].to_vec())?.page == .Feeds
+}

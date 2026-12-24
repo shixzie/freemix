@@ -27,7 +27,7 @@ priv fn guide_short(english: str) -> str {
         "Show" => "Mostrar", "Copy" => "Copia", "Add layer" => "Añadir", "Center" => "Centrar", "Full frame" => "Cuadro lleno", "Rectangle" => "Rectángulo",
         "Clear matte" => "Sin máscara", "Take" => "Al aire", "Save and take" => "Guardar y sacar", "Show preview" => "Ver borrador", "Hide preview" => "Sin borrador",
         "Clear Solo" => "Quitar solos", "Set" => "Aplicar", "GO" => "GO", "Standby chosen" => "Poner en espera", "Back" => "Atrás", "Skip" => "Saltar", "Arm" => "Armar",
-        "Confirm timers" => "Seguir tiempos", "Reset" => "Reiniciar", "Stop: again" => "Detener: repite", "Reset: again" => "Reiniciar: repite",
+        "Confirm timers" => "Seguir tiempos", "Hold timers" => "Retener tiempos", "Reset" => "Reiniciar", "Stop: again" => "Detener: repite", "Reset: again" => "Reiniciar: repite",
         // Boxes
         "Let browsers on this network watch" => "Permitir ver desde esta red", "Remove the current PIN" => "Quitar el PIN actual", "From selection" => "Desde selección",
         "Enabled" => "Activo", "Follow movie end" => "Seguir el fin del vídeo", "Preload media" => "Precargar clip", "Precompose" => "Precomponer",
@@ -143,7 +143,7 @@ priv fn guide_buttons() -> Vec<(i64, i64, str)> {
         (MD_BACK, 1, "Previous"), (MD_NEXT, 1, "Next"), (MD_CLEAR, 1, "Clear Solo"), (MD_SET, 1, "Set"), (MD_RELOAD, 1, "Reload"), (MD_KEEP, 1, "Keep mine"),
         (MD_MUTE, rows + 1, "Mute"), (MD_SOLO, rows, "Solo"),
         (CB_GO, 1, "GO"), (CB_ARM, 1, "Arm"), (CB_STANDBY, 1, "Standby chosen"), (CB_BACK, 1, "Back"), (CB_SKIP, 1, "Skip"), (CB_STOP, 1, "Stop"), (CB_RESET, 1, "Reset"),
-        (CB_CONFIRM, 1, "Confirm timers"), (CB_PREVIOUS, 1, "Previous"), (CB_NEXT, 1, "Next")].to_vec()
+        (CB_CONFIRM, 1, "Confirm timers"), (CB_HOLD, 1, "Hold timers"), (CB_PREVIOUS, 1, "Previous"), (CB_NEXT, 1, "Next")].to_vec()
     for row in guide_media_buttons() { out.push((row.0, row.1, row.2.clone())) }
     out
 }

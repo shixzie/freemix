@@ -110,7 +110,7 @@ priv fn split_key_fill(mut fill: [u8], matte: Option<Vec<u8>>, look: KeyFillLook
 priv fn key_fill_on(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], input: freemix.types.InputId, look: KeyFillLook, width: u64, height: u64,
-) -> KeyFillPair needs { Raster } fails { VideoError } {
+) -> KeyFillPair needs { Raster, Bands } fails { VideoError } {
     let c = begin(mut cache, show, project, width, height)?
     let generation = key_fill_generation(show, input)?
     key_fill_ready(cache, show, sources, input)?
@@ -141,7 +141,7 @@ pub fn render_key_fill(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], input: freemix.types.InputId, look: KeyFillLook, width: u64, height: u64,
 ) -> KeyFillPair fails { VideoError } {
-    provide { Raster.Cpu } { key_fill_on(mut cache, show, project, sources, input, look, width, height)? }
+    provide { Raster.Cpu, Bands.Inline } { key_fill_on(mut cache, show, project, sources, input, look, width, height)? }
 }
 
 /// `render_key_fill`, trying Metal first for scenes like `render_local`.
@@ -149,7 +149,7 @@ pub fn render_key_fill_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], input: freemix.types.InputId, look: KeyFillLook, width: u64, height: u64,
 ) -> KeyFillPair needs { freemix.metal.MetalCompositor } fails { VideoError } {
-    provide { Raster.Cpu, Raster.Accelerated } {
+    provide { Raster.Cpu, Raster.Accelerated, Bands.Inline } {
         key_fill_on(mut cache, show, project, sources, input, look, width, height)?
     }
 }

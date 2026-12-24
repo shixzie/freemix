@@ -130,7 +130,8 @@ priv struct ManifestTitle {
     id: str
     source: str
     input: u64
-    template: str
+    /// Left out for a title made in the designer: it has no template file.
+    template: str = ""
     fields: Vec<ManifestField>
     row: Option<u64> = .None
     key: Option<ManifestKey> = .None
@@ -156,6 +157,7 @@ pub enum FeedManifestError {
     Version
     Empty
     TooMany
+    Holds
     Source { row: u64, problem: FeedSourceProblem }
     Title { row: u64, problem: FeedTitleProblem }
 }
@@ -178,6 +180,7 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
         .Version => "the data feed file has an unsupported version"
         .Empty => "the data feed file maps no titles"
         .TooMany => "the data feed file has too many entries"
+        .Holds => "the list of held feeds in freemix/feeds of your state folder is damaged or open to other users; repair or remove it"
         .Source { row, problem } => {
             let why = match problem {
                 .Id => "the id is not valid or is repeated"
@@ -214,7 +217,8 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
     }
 }
 
-/// One startup mapping. `template_uri` is the design the operator meant.
+/// One startup mapping. `template_uri` is the design the operator meant, empty for a title made in
+/// the designer.
 priv struct FeedLink {
     spec: freemix.data.ProviderLinkSpec
     input: freemix.types.InputId
@@ -242,6 +246,9 @@ pub struct FeedLaunch {
     /// Lets the evidence probe reach servers on its own machine. No launch
     /// file can set it.
     lab: bool = false
+    /// Mappings that were held when the last run ended, and where they are kept.
+    holds: Vec<FeedHold> = []
+    holds_file: Option<str> = .None
 }
 
 priv fn feed_name(text: str) -> bool {
@@ -343,8 +350,8 @@ priv fn feed_rule(given: ManifestRule, kind: freemix.data.TitleFieldKind) -> Opt
 priv fn feed_link(title: ManifestTitle, row: u64, pictured: Vec<str>) -> FeedLink fails { FeedManifestError } {
     if !feed_name(title.id) { fail FeedManifestError.Title { row, problem: .Id } }
     if title.input == 0 { fail FeedManifestError.Title { row, problem: .Input } }
-    if !feed_plain_text(title.template, freemix.model.MAX_INPUT_SOURCE_BYTES) ||
-        (try freemix.persistence.asset_uri_key(title.template)).is_err() { fail FeedManifestError.Title { row, problem: .Template } }
+    if !title.template.is_empty() && (!feed_plain_text(title.template, freemix.model.MAX_INPUT_SOURCE_BYTES) ||
+        (try freemix.persistence.asset_uri_key(title.template)).is_err()) { fail FeedManifestError.Title { row, problem: .Template } }
     let bad_fields = FeedManifestError.Title { row, problem: .Fields }
     if title.fields.is_empty() || title.fields.len() > freemix.engine.MAX_TITLE_FIELDS_UPDATES { fail bad_fields }
     let bad_fallback = FeedManifestError.Title { row, problem: .Fallback }
@@ -543,5 +550,7 @@ pub fn load_data_feeds(path: str, bundle: str, keys: StaticDigests) -> FeedLaunc
     if !feed_absolute(path) { fail FeedManifestError.NotAbsolute }
     let project = feed_project_root(bundle)?
     let bytes = read_feed_file(path, project)?
-    plan_feeds(bytes.view_of(), project, keys)?
+    let launch = plan_feeds(bytes.view_of(), project, keys)?
+    if feed_holds_dir() is .Some(dir) { restore_feed_holds(mut launch, dir)? }
+    launch
 }

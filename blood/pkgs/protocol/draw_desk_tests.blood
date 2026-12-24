@@ -1,0 +1,54 @@
+namespace freemix.protocol
+
+priv fn drt_command(operation: DrawDeskOperation, input: u64 = 4) -> DrawDeskCommand {
+    DrawDeskCommand { input: WireInputId { value: input }, operation: operation.clone() }
+}
+
+priv fn drt_order(order: DrawOrder, run: u64 = 9) -> DrawOrderRequest {
+    DrawOrderRequest { request_id: "r", idempotency_key: "k", run, input: WireInputId { value: 4 }, order: order.clone() }
+}
+
+test "telestrator live: every setting round trips and stays within ten buttons" {
+    for operation in [DrawDeskOperation.SetButton { slot: 1, label: "", action: .Shortcut { shortcut: 3 } }, .SetButton { slot: 10, label: "Wipe", action: .Clear },
+        .SetButton { slot: 2, label: "Hide", action: .Toggle }, .RemoveButton { slot: 10 }, .SetLaser { laser_ms: 200 }, .SetLaser { laser_ms: 30_000 }] {
+        let command = drt_command(operation)
+        command.validate()?
+        assert std.json.decode<DrawDeskCommand>(std.json.encode(command))? == command
+        assert (try drt_command(operation, 0).validate()).is_err()
+    }
+    for operation in [DrawDeskOperation.SetButton { slot: 0, label: "", action: .Clear }, .SetButton { slot: 11, label: "", action: .Clear },
+        .SetButton { slot: 1, label: std.text.repeat("x", 33), action: .Clear }, .SetButton { slot: 1, label: "", action: .Shortcut { shortcut: 0 } },
+        .RemoveButton { slot: 11 }, .SetLaser { laser_ms: 199 }, .SetLaser { laser_ms: 30_001 }] {
+        assert (try drt_command(operation).validate()).is_err()
+    }
+}
+
+test "telestrator live: every order round trips, keeps its words to itself and is bounded" {
+    let long: Vec<u32> = []
+    for n in 0..MAX_DRAW_POINTS * 2 { long.push((n * 100).to_u32()) }
+    for order in [DrawOrder.Mark { tool: .Pen, color: 0xffffff, width: 200, brief: true, points: long.clone(), pressure: [] },
+        .Mark { tool: .Arrow, color: 0, width: 1, brief: false, points: [0, 0, DRAW_GRID, DRAW_GRID], pressure: [0, 255] },
+        .Text { text: "Offside", x: 1, y: 2, size: 60, color: 3 }, .Point { x: 1, y: 2, color: 3 },
+        .Undo, .Redo, .Clear, .ClearAll, .Show, .Hide] {
+        let request = drt_order(order)
+        request.validate()?
+        assert std.json.decode<DrawOrderRequest>(std.json.encode(request))? == request
+        assert !"${order}".contains("Offside")
+        assert (try drt_order(order, 0).validate()).is_err()
+        for role in [Role.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin] {
+            assert !draw_order_allowed(role, true, order)
+            let may = role == .Admin || role == (if order.controls() { .Operator } else { .Graphics })
+            assert draw_order_allowed(role, false, order) == may
+        }
+    }
+    long.push(1)
+    long.push(1)
+    for order in [DrawOrder.Mark { tool: .Pen, color: 0, width: 8, brief: false, points: long.clone(), pressure: [] },
+        .Mark { tool: .Line, color: 0, width: 8, brief: false, points: [1, 1, 2, 2, 3, 3], pressure: [] },
+        .Mark { tool: .Pen, color: 0x1000000, width: 8, brief: false, points: [1, 1], pressure: [] },
+        .Mark { tool: .Pen, color: 0, width: 201, brief: false, points: [1, 1], pressure: [] },
+        .Mark { tool: .Pen, color: 0, width: 8, brief: false, points: [1, 1], pressure: [1, 2] },
+        .Text { text: "", x: 1, y: 2, size: 60, color: 3 }, .Text { text: "a", x: 1, y: 2, size: 19, color: 3 }, .Point { x: DRAW_GRID + 1, y: 2, color: 3 }] {
+        assert (try drt_order(order).validate()).is_err()
+    }
+}

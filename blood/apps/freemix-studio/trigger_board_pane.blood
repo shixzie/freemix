@@ -48,11 +48,11 @@ priv struct TriggerBoardPane {
     seen: TbSeen = TbSeen {}
 }
 
-priv fn tb_button(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn tb_button(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     out.push(TbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
-priv fn tb_check(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn tb_check(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = check_box(root, picks, "", spot(x, top, w, 22.0))
     OutputKit.set_tag(view, tag)
     out.push(TbButton { tag, view })
@@ -64,12 +64,12 @@ priv fn tb_caption(mut out: Vec<TbCaption>, root: Ref, en: str, es: str, x: f64,
     out.push(TbCaption { line: move line, text: tb_text(en, es) })
 }
 
-priv fn tb_cell(mut out: Vec<TbCell>, root: Ref, id: str, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn tb_cell(mut out: Vec<TbCell>, root: Ref, id: str, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     out.push(TbCell { id: id.clone(), view: input_field(root, tb_field_name(id).en, tb_field_help(id).en, x, top, w) })
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane needs { OutputKit } {
+priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane needs { OutputKit, StudioWords } {
     let b: Vec<TbButton> = []
     let c: Vec<TbCell> = []
     let t: Vec<TbCaption> = []
@@ -178,7 +178,7 @@ priv fn trigger_board_collect(mut p: TriggerBoardPane, mut s: TbState, data: TbD
 }
 
 // Names that stay the same until the language changes.
-priv fn paint_tb_names(mut p: TriggerBoardPane) needs { OutputKit } {
+priv fn paint_tb_names(mut p: TriggerBoardPane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     for i in 0..p.captions.len() {
@@ -193,7 +193,7 @@ priv fn paint_tb_names(mut p: TriggerBoardPane) needs { OutputKit } {
     }
 }
 
-priv fn paint_tb_lines(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+priv fn paint_tb_lines(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit, StudioWords } {
     tool_line(mut p.list, tb_list_text(s, data).pick(p.lang))
     let rows = tb_rows_shown(s)
     for i in 0..p.lines.len() {
@@ -225,7 +225,7 @@ priv fn paint_tb_lines(mut p: TriggerBoardPane, s: TbState, data: TbData) needs 
     }
 }
 
-priv fn paint_tb_menus(mut p: TriggerBoardPane, s: TbState, data: TbData, form: TbForm, open: bool) needs { OutputKit } {
+priv fn paint_tb_menus(mut p: TriggerBoardPane, s: TbState, data: TbData, form: TbForm, open: bool) needs { OutputKit, StudioWords } {
     let inputs: Vec<(u64, str)> = []
     let listed = s.input == 0
     for row in data.inputs {
@@ -269,7 +269,7 @@ priv fn paint_tb_menus(mut p: TriggerBoardPane, s: TbState, data: TbData, form: 
     OutputKit.enable(p.shortcuts.view, open)
 }
 
-priv fn paint_tb_editor(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+priv fn paint_tb_editor(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit, StudioWords } {
     tool_line(mut p.editor, tb_editor_text(s).pick(p.lang))
     let shown = tb_shown(s)
     let form = shown ?? TbForm {}
@@ -284,7 +284,7 @@ priv fn paint_tb_editor(mut p: TriggerBoardPane, s: TbState, data: TbData) needs
     }
 }
 
-priv fn paint_tb_buttons(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+priv fn paint_tb_buttons(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit, StudioWords } {
     let form = tb_shown(s) ?? TbForm { enabled: false }
     for i in 0..p.buttons.len() {
         let (tag, view) = (p.buttons[i].tag, p.buttons[i].view)
@@ -304,7 +304,7 @@ priv fn paint_tb_buttons(mut p: TriggerBoardPane, s: TbState, data: TbData) need
     }
 }
 
-priv fn paint_trigger_board(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+priv fn paint_trigger_board(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit, StudioWords } {
     paint_tb_names(mut p)
     tool_line(mut p.summary, tb_header(s, data).pick(p.lang))
     paint_tb_lines(mut p, s, data)
@@ -318,7 +318,7 @@ priv fn paint_trigger_board(mut p: TriggerBoardPane, s: TbState, data: TbData) n
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 priv fn trigger_board_turn(mut p: TriggerBoardPane, mut port: TriggerBoardPort, shown: bool, now_ms: u64,
-    jobs: std.sync.Channel<TbJob>, frames: std.sync.Channel<TbFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<TbJob>, frames: std.sync.Channel<TbFrame>) needs { OutputKit, StudioWords } {
     if shown { trigger_board_collect(mut p, mut port.state, port.data) }
     trigger_board_port_pull(mut port, shown, now_ms, jobs, frames)
     if shown { paint_trigger_board(mut p, port.state, port.data) }

@@ -1,0 +1,90 @@
+/// Asks a STUN server which address the outside sees for our socket (RFC 8489 §6.2, RFC 8445 §5.1.1).
+///
+/// Pure: `tick` gives the datagram to send now, `receive` takes what came from the server. The answer
+/// is not authenticated, as everywhere with STUN: somebody on the path can forge it, and then guests
+/// are sent to a wrong address, where ICE and DTLS find nobody who holds this side's keys.
+namespace freemix.network
+
+/// RFC 8489 §6.2.1: 500 ms, doubled each time, seven requests.
+pub const STUN_RTO_MS: u64 = 500
+pub const STUN_TRIES: u64 = 7
+/// How often the address is asked again. It also keeps the mapping of a home router open, which
+/// may close after 30 s.
+pub const STUN_KEEPALIVE_MS: u64 = 15_000
+
+/// Transaction numbers nobody outside can guess, from one draw. No `Show`.
+pub struct StunNumbers {
+    priv seed: [u8; 32]
+    priv count: u64
+}
+
+pub fn StunNumbers.new(seed: [u8; 32]) -> StunNumbers { StunNumbers { seed, count: 0 } }
+
+pub fn StunNumbers.next(mut n: StunNumbers) -> [u8; 12] {
+    n.count += 1
+    let text = std.bytes.Bytes.with_capacity(40)
+    text.push_bytes(n.seed)
+    text.push_u64_be(n.count)
+    let digest = std.crypto.sha256(text.view_of())
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12 { out[i] = digest[i] }
+    out
+}
+
+pub struct StunClient {
+    priv server: RtcAddress
+    priv numbers: StunNumbers
+    priv transaction: Option<[u8; 12]>
+    priv tries: u64
+    priv due_ms: u64
+    priv mapped: Option<RtcAddress>
+}
+
+pub fn StunClient.new(server: RtcAddress, seed: [u8; 32]) -> StunClient {
+    StunClient { server, numbers: StunNumbers.new(seed), transaction: .None, tries: 0, due_ms: 0, mapped: .None }
+}
+
+pub fn StunClient.server(c: StunClient) -> RtcAddress { c.server }
+/// The last answer. `None` before one, and once the server fell silent.
+pub fn StunClient.mapped(c: StunClient) -> Option<RtcAddress> { c.mapped }
+
+pub fn StunClient.tick(mut c: StunClient, now_ms: u64) -> Option<Vec<u8>> {
+    if now_ms < c.due_ms { return .None }
+    if c.transaction is .Some(_) && c.tries >= STUN_TRIES {
+        // Silent. The address may be another one by now.
+        c.transaction = .None
+        c.mapped = .None
+        c.due_ms = now_ms + STUN_KEEPALIVE_MS
+        return .None
+    }
+    if c.transaction is .None {
+        c.transaction = .Some(c.numbers.next())
+        c.tries = 0
+    }
+    let .Some(id) = c.transaction else { return .None }
+    c.due_ms = now_ms + (STUN_RTO_MS << c.tries.to_u32())
+    c.tries += 1
+    let b = StunBuilder.new(.Request, STUN_METHOD_BINDING, id)
+    try { b.fingerprint()?; Option.Some(b.finish()) } catch { _ => Option.None }
+}
+
+/// True when the datagram was the server's answer to the open request.
+pub fn StunClient.receive(mut c: StunClient, now_ms: u64, from: RtcAddress, bytes: [u8]) -> bool {
+    if from != c.server || !stun_looks_like(bytes) { return false }
+    let .Some(id) = c.transaction else { return false }
+    let read: Option<StunMessage> = try { Option.Some(StunMessage.decode(bytes)?) } catch { _ => Option.None }
+    let .Some(m) = read else { return false }
+    if m.transaction != id || m.method != STUN_METHOD_BINDING || (m.class != .Success && m.class != .Error) { return false }
+    c.transaction = .None
+    c.due_ms = now_ms + STUN_KEEPALIVE_MS
+    if m.class == .Success { c.mapped = m.mapped_address() }
+    true
+}
+
+/// Opens our router for a guest who will write to us: an indication, which nobody answers and which
+/// needs no secret number.
+pub fn stun_poke(now_ms: u64) -> Vec<u8> {
+    let id: [u8; 12] = [0; 12]
+    for i in 0..8 { id[i] = ((now_ms >> (i * 8).to_u32()) & 0xff).to_u8() }
+    StunBuilder.new(.Indication, STUN_METHOD_BINDING, id).finish()
+}

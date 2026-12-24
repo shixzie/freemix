@@ -438,14 +438,21 @@ priv fn deck_label(action: DeckAction) -> str {
             .PlaylistFromList { input, list } => "List ${list} on ${input.value}",
             .PlaylistNext { input } => "Next on ${input.value}",
             .PlaylistPrev { input } => "Previous on ${input.value}",
+            .Library { change } => match change {
+                .Tag { .. } => "Tag events", .Mark { .. } => "Mark events", .MainAngle { event, .. } => "Main angle of event ${event}"
+                .AddBin { name } => "Add bin ${name}", .RenameBin { bin, .. } => "Rename bin ${bin}", .DeleteBin { bin } => "Delete bin ${bin}"
+                .Place { bin, .. } => "Put in bin ${bin}", .Take { bin, .. } => "Take out of bin ${bin}"
+            },
             .Return { input, to } => "Return Program from ${input.value} to ${to.value}",
         },
         .Reel(op) => match op {
             .Set { spec } => "Save reel ${spec.id}",
             .Edit { edit } => "Edit reel ${edit.reel}",
             .Clip { edit } => "Edit a clip of reel ${edit.reel}",
-            .Undo => "Undo the last reel change",
-            .Redo => "Redo the last reel change",
+            .Music { edit } => if edit.music is .Some(_) { "Music of reel ${edit.reel}" } else { "Remove music of reel ${edit.reel}" },
+            .Build { build } => "Build reel ${build.name}",
+            .Undo => "Undo the last replay change",
+            .Redo => "Redo the last replay change",
             .Delete { reel } => "Delete reel ${reel}",
             .Export { job, reel, .. } => "Queue export ${job} of reel ${reel}",
             .CancelExport { job } => "Cancel export ${job}",
@@ -457,7 +464,8 @@ priv fn deck_label(action: DeckAction) -> str {
 /// Why this session's role may not run `action`. The daemon decides again.
 priv fn deck_refusal(view: DeckView, action: DeckAction) -> Option<str> {
     match action {
-        .Settings { .. } | .Replay(.Configure { .. }) | .Reel(.Set { .. }) | .Reel(.Delete { .. }) => view.edit_refusal.clone(),
+        .Settings { .. } | .Replay(.Configure { .. }) | .Reel(.Set { .. }) | .Reel(.Delete { .. }) | .Reel(.Edit { .. }) | .Reel(.Clip { .. })
+        | .Reel(.Music { .. }) | .Reel(.Build { .. }) | .Reel(.Undo) | .Reel(.Redo) => view.edit_refusal.clone(),
         .Replay(.Return { .. }) => view.return_refusal.clone(),
         _ => view.replay_refusal.clone(),
     }

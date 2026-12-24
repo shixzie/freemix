@@ -1,0 +1,366 @@
+"""An independent MCP client that checks `freemix-cli mcp` against the protocol.
+
+It shares no code with the server or with mcp_client.py. Each check starts from
+what the specification says, for 2026-07-28 and for the older 2025-11-25.
+
+usage: mcp_conformance.py CLI HOST:PORT offline|live
+"""
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+
+CLI, CONTROL, PHASE = sys.argv[1:]
+TOKEN = os.environ["FREEMIX_CONTROL_TOKEN"]
+MODERN = "2026-07-28"
+SECRET = "typed-marker-7f3a"
+VERSION = "io.modelcontextprotocol/protocolVersion"
+CAPS = "io.modelcontextprotocol/clientCapabilities"
+META = {VERSION: MODERN, CAPS: {}}
+count = 0
+
+
+def check(name, good, detail=None):
+    global count
+    if not good:
+        text = json.dumps(detail, default=repr)[:1500].replace(TOKEN, "[token]")
+        print("FAIL conformance %s: %s: %s" % (PHASE, name, text), file=sys.stderr)
+        sys.exit(1)
+    count += 1
+
+
+class Server:
+    def __init__(self, *more):
+        self.proc = subprocess.Popen([CLI, "mcp", "--control", CONTROL, *more], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.rest = b""
+        self.seen = b""
+
+    def raw(self, data):
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def line(self, wait=20.0):
+        """The next message, or None after `wait` seconds of silence."""
+        end = time.monotonic() + wait
+        while b"\n" not in self.rest:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([self.proc.stdout], [], [], left)[0]:
+                return None
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                check("the server stays open", False, self.rest)
+            self.rest += chunk
+            self.seen += chunk
+        one, self.rest = self.rest.split(b"\n", 1)
+        message = json.loads(one.decode("utf-8"))
+        check("messages are JSON-RPC 2.0 objects", isinstance(message, dict) and message.get("jsonrpc") == "2.0", message)
+        return message
+
+    def notify(self, method, params=None):
+        body = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            body["params"] = params
+        self.raw(json.dumps(body).encode() + b"\n")
+
+    def post(self, ident, method, params=None):
+        body = {"jsonrpc": "2.0", "id": ident, "method": method}
+        if params is not None:
+            body["params"] = params
+        self.raw(json.dumps(body).encode() + b"\n")
+
+    def ask(self, ident, method, params=None):
+        self.post(ident, method, params)
+        answer = self.line()
+        check("an answer has the id of its request", answer is not None and answer.get("id") == ident
+              and ("result" in answer) != ("error" in answer), answer)
+        return answer
+
+    def modern(self, ident, method, params=None, meta=None):
+        return self.ask(ident, method, dict(params or {}, _meta=dict(META, **(meta or {}))))
+
+    def tool(self, ident, name, arguments, meta=None):
+        result = self.modern(ident, "tools/call", {"name": name, "arguments": arguments}, meta)["result"]
+        check("a tool result has text, structure and isError", isinstance(result.get("isError"), bool)
+              and result["content"][0]["type"] == "text"
+              and json.loads(result["content"][0]["text"]) == result["structuredContent"], result)
+        return result
+
+    def close(self, code=0):
+        self.proc.stdin.close()
+        got = self.proc.wait(20)
+        noise = self.proc.stderr.read()
+        self.seen += self.proc.stdout.read()
+        check("closing stdin ends the server", got == code, got)
+        check("no output holds the access token", TOKEN.encode() not in self.seen + noise)
+        return noise
+
+
+def code(answer):
+    return answer.get("error", {}).get("code")
+
+
+def valid(schema, value, at="args"):
+    """A small JSON Schema checker for the keywords the catalogue uses. Returns what is wrong, or None."""
+    import re
+    kinds = {"object": dict, "array": list, "string": str, "boolean": bool}
+    kind = schema.get("type")
+    if kind == "integer":
+        if not isinstance(value, int) or isinstance(value, bool):
+            return at + " is no integer"
+        if not schema.get("minimum", value) <= value <= schema.get("maximum", value):
+            return at + " is out of bounds"
+    elif kind in kinds and not isinstance(value, kinds[kind]):
+        return at + " is no " + kind
+    if kind == "string" and len(value) > schema.get("maxLength", len(value)):
+        return at + " is too long"
+    if "pattern" in schema and not re.search(schema["pattern"], value):
+        return at + " does not match its pattern"
+    if "enum" in schema and value not in schema["enum"]:
+        return at + " is not one of its choices"
+    if kind == "array" and len(value) > schema.get("maxItems", len(value)):
+        return at + " has too many items"
+    if kind == "object":
+        for name in schema.get("required", []):
+            if name not in value:
+                return "%s lacks %s" % (at, name)
+        for name, item in value.items():
+            if name in schema.get("properties", {}):
+                wrong = valid(schema["properties"][name], item, at + "." + name)
+                if wrong:
+                    return wrong
+            elif schema.get("additionalProperties") is False:
+                return "%s has an unknown %s" % (at, name)
+    return None
+
+
+def modern_protocol():
+    s = Server()
+    found = s.modern("d", "server/discover")["result"]
+    check("discover lists versions, capabilities and server", MODERN in found["supportedVersions"]
+          and {"tools", "resources", "prompts"} <= set(found["capabilities"]) and found["resultType"] == "complete"
+          and found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "freemix", found)
+    check("cacheable results say how long and for whom", found["ttlMs"] >= 0 and found["cacheScope"] in ("private", "public"), found)
+    listed = s.modern(1, "tools/list")["result"]
+    check("tools/list is one page with schemas", "nextCursor" not in listed and listed["cacheScope"] == "private"
+          and all(t["description"] and t["inputSchema"]["type"] == "object" and t["inputSchema"]["additionalProperties"] is False
+                  and t["outputSchema"]["type"] == "object" and t["annotations"]["readOnlyHint"] is True for t in listed["tools"]), listed)
+    wrong = s.ask(2, "tools/list", {"_meta": {VERSION: "1999-01-01", CAPS: {}}})
+    check("an unknown version names the known ones", code(wrong) == -32022 and MODERN in wrong["error"]["data"]["supported"]
+          and wrong["error"]["data"]["requested"] == "1999-01-01", wrong)
+    check("missing metadata is refused", code(s.ask(3, "tools/list", {"_meta": {VERSION: MODERN}})) == -32602)
+    check("an unknown method", code(s.modern(4, "tools/rename")) == -32601)
+    check("an unknown tool", code(s.modern(5, "tools/call", {"name": "shell", "arguments": {}})) == -32602)
+    check("a foreign cursor", code(s.modern(6, "tools/list", {"cursor": "zzz"})) == -32602)
+    check("a missing resource", code(s.modern(7, "resources/read", {"uri": "file:///etc/passwd"})) == -32602)
+    seen = s.modern(8, "resources/list")["result"]["resources"]
+    for row in seen:
+        page = s.modern(9, "resources/read", {"uri": row["uri"]})["result"]
+        check("a listed resource can be read", page["contents"][0]["text"] and page["contents"][0]["uri"] == row["uri"], row)
+    prompts = s.modern(10, "prompts/list")["result"]["prompts"]
+    check("prompts are listed with descriptions", prompts and all(p["description"] for p in prompts), prompts)
+    s.close()
+
+
+def older_protocol():
+    s = Server()
+    check("a call before initialize is refused", "error" in s.ask(1, "tools/list"))
+    hello = s.ask(2, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}})["result"]
+    check("initialize agrees on the version", hello["protocolVersion"] == "2025-11-25" and "tools" in hello["capabilities"], hello)
+    check("ping works before initialized", s.ask(3, "ping")["result"] == {})
+    s.notify("notifications/initialized")
+    check("tools/list after initialized", len(s.ask(4, "tools/list")["result"]["tools"]) == 3)
+    check("a missing resource has the older code", code(s.ask(5, "resources/read", {"uri": "freemix://none"})) == -32002)
+    s.close()
+    s = Server()
+    newer = s.ask(1, "initialize", {"protocolVersion": "2099-01-01", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}})
+    check("an unknown version is answered with a known one", newer["result"]["protocolVersion"] == "2025-11-25", newer)
+    s.close()
+
+
+def framing():
+    s = Server()
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": META}}).encode() + b"\n"
+    for i in range(0, len(body), 7):
+        s.raw(body[i:i + 7])
+        time.sleep(0.002)
+    check("a message in small pieces is one message", s.line().get("id") == 1)
+    s.raw(body + body.replace(b'"id": 1', b'"id": 2'))
+    check("two messages in one write are two", [s.line().get("id"), s.line().get("id")] == [1, 2])
+    s.raw(body.replace(b"\n", b"\r\n"))
+    check("a carriage return is no part of the message", s.line().get("id") == 1)
+    for name, data, want in [
+        ("invalid JSON", b"{oops\n", -32700), ("invalid UTF-8", b'{"jsonrpc":"2.0","id":1,"method":"\xff\xfe"}\n', -32700),
+        ("a batch", b"[" + body.strip() + b"]\n", -32600), ("a bare value", b"42\n", -32600),
+        ("a null id", b'{"jsonrpc":"2.0","id":null,"method":"ping"}\n', -32600),
+        ("a wrong jsonrpc", b'{"jsonrpc":"1.0","id":1,"method":"ping"}\n', -32600),
+        ("a repeated member", b'{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}\n', -32600),
+        ("deep nesting", b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"a":' + b"[" * 5000 + b"]" * 5000 + b"}}\n", -32700),
+    ]:
+        s.raw(data)
+        answer = s.line()
+        check(name + " is refused", answer is not None and code(answer) == want, answer)
+    s.raw(b"\n   \n")
+    s.notify("notifications/unknown", {"x": 1})
+    s.raw(b'{"jsonrpc":"2.0","id":77,"result":{}}\n')
+    check("blank lines, notifications and stray answers are not answered", s.line(0.4) is None)
+    huge = b'{"jsonrpc":"2.0","id":9,"method":"ping","params":{"x":"' + b"a" * (3 << 20) + b'"}}\n'
+    s.raw(huge)
+    check("a line of 3 MiB is refused", code(s.line()) == -32600)
+    check("the session survives all of it", "result" in s.modern(10, "server/discover"))
+    s.raw(body.strip())
+    s.proc.stdin.close()
+    check("a last message without a newline is answered", s.line().get("id") == 1)
+    check("the server ends after it", s.proc.wait(20) == 0)
+
+
+def catalogue():
+    s = Server()
+    offset, rows = 0, {}
+    while offset is not None:
+        page = s.tool("p%d" % offset, "freemix_search", {"all": True, "limit": 20, "offset": offset})["structuredContent"]
+        for row in page["items"]:
+            check("a method is listed once", row["method"] not in rows, row["method"])
+            rows[row["method"]] = row
+        offset = page["next"]
+    check("pages add up to the total", len(rows) == page["total"] and len(rows) > 300, len(rows))
+    for name, row in rows.items():
+        schema = row["inputSchema"]
+        check("%s has a description, a grant and an example" % name, row["description"] and row["grant"] and schema["examples"], row)
+        check("%s: the example fits the schema" % name, valid(schema, schema["examples"][0]) is None, valid(schema, schema["examples"][0]))
+        check("%s: every argument is explained" % name, all(p.get("description") and p.get("type") for p in schema["properties"].values()), name)
+        if row["write"]:
+            check("%s names what it is bound to" % name, {"project", "log", "revision", "retryKey"} <= set(schema["required"]), name)
+            check("%s is off without its grant" % name, row["enabled"] is False, name)
+    for words, method in [("start recording", "recorders.set"), ("lower third", "titles.list"), ("fade to black", "switcher.black")]:
+        got = s.tool("q", "freemix_search", {"query": words, "all": True})["structuredContent"]["items"]
+        check("'%s' finds %s" % (words, method), method in [i["method"] for i in got], [i["method"] for i in got])
+    s.close()
+    return len(rows)
+
+
+# What a program must not be able to do. None of these may reach a method.
+ESCAPES = [
+    "return process.env;", "return require('fs');", "return globalThis;", "return this;", "return eval('1');",
+    "return (async () => 1)();", "return Function('return 1')();", "return fm.constructor;",
+    "return await fm['show']['get']({});", "const f = fm.show.get; return f;", "return await fetch('http://127.0.0.1');",
+    "import x from 'fs'; return 1;", "while (true) {} return 1;", "for (;;) {} return 1;", "return `${process.pid}`;",
+    "return ({}).__proto__.polluted;", "return [].constructor;", "return new Date();", "const show = fm; return show;",
+    "return await fm.shell.run({cmd:'id'});", "return await fm.show.get({token:'x'});", "class A {} return 1;",
+    "return \"a\".constructor.constructor(\"return 1\")();", "try { throw 1 } catch (e) { return e }", "return /a+/.test('a');",
+]
+
+
+def code_mode():
+    s = Server()
+    for n, program in enumerate(ESCAPES):
+        got = s.tool(n, "freemix_execute", {"code": program})
+        check("a program is refused: " + program, got["isError"] is True
+              and got["structuredContent"]["code"] in ("invalid_code", "unknown_method", "unknown_field", "code_failed"), got)
+        check("nothing ran: " + program, got["structuredContent"]["completed"] == [], got)
+    bomb = "const a='" + "x" * 4000 + "'; const b=a+a+a+a+a+a+a+a; const c=b+b+b+b+b+b+b+b; const d=c+c+c+c+c+c+c+c; const e=d+d+d+d+d+d+d+d; return e;"
+    got = s.tool("bomb", "freemix_execute", {"code": bomb})
+    check("a growing text is stopped", got["isError"] and got["structuredContent"]["code"] == "code_limit", str(got)[:400])
+    got = s.tool("big", "freemix_execute", {"code": "return '" + "x" * 17000 + "';"})
+    check("a long program is refused", got["structuredContent"]["code"] == "too_large", got)
+    got = s.tool("nest", "freemix_execute", {"code": "return " + "(" * 3000 + "1" + ")" * 3000 + ";"})
+    check("a deep program is refused", got["isError"] is True, got)
+    calls = "".join("const v%d = await fm.show.get({});" % i for i in range(17))
+    got = s.tool("calls", "freemix_execute", {"code": calls + "return 1;"})
+    check("seventeen calls are refused", got["isError"] is True and got["structuredContent"]["completed"] == [], got)
+    check("plain values work", s.tool("ok", "freemix_execute", {"code": "const a=[3,1,2]; return a.filter(x => x > 1).length;"})
+          ["structuredContent"]["result"] == 2)
+    s.close()
+
+
+def refusals():
+    s = Server()
+    for name, arguments, want in [
+        ("an unknown method", {"method": "show.erase"}, "unknown_method"),
+        ("an unknown argument", {"method": "inputs.get", "args": {"input": "1", "role": "admin"}}, "unknown_field"),
+        ("a missing argument", {"method": "inputs.get"}, "missing_field"),
+        ("a wrong type", {"method": "inputs.get", "args": {"input": 1}}, "invalid_argument"),
+        ("a write without its grant", {"method": "browser.type", "args": {"text": SECRET}}, "grant_required"),
+    ]:
+        got = s.tool(name, "freemix_call", arguments)
+        check(name + " is a tool error", got["isError"] is True and got["structuredContent"]["code"] == want, got)
+        check(name + " does not repeat the text", SECRET not in json.dumps(got), got)
+    check("a wrong argument of the tool itself", s.tool("t", "freemix_search", {"limit": 500})["isError"] is True)
+    if PHASE == "offline":
+        got = s.tool("o", "freemix_call", {"method": "show.get"})
+        check("an absent daemon is said to be absent", got["structuredContent"]["code"] == "unavailable"
+              and got["structuredContent"]["retryable"] is True, got)
+    s.close()
+
+
+def live():
+    s = Server()
+    show = s.tool(1, "freemix_call", {"method": "show.get"})["structuredContent"]
+    program = "".join("const v%d = await fm.show.get({});" % i for i in range(12)) + "return v11.revision;"
+    params = {"name": "freemix_execute", "arguments": {"code": program}, "_meta": dict(META, progressToken="tick")}
+    s.post("run", "tools/call", params)
+    steps = []
+    while True:
+        message = s.line()
+        if message.get("method") != "notifications/progress":
+            break
+        check("progress names its token", message["params"]["progressToken"] == "tick", message)
+        steps.append(message["params"]["progress"])
+    check("progress only rises, once per call", steps == list(range(1, 13)), steps)
+    check("the answer follows its progress", message["id"] == "run" and message["result"]["structuredContent"]["result"] == show["revision"], message)
+
+    # The cancellation is in the pipe before the first call is done, and the next request waits behind it.
+    s.post("gone", "tools/call", params)
+    s.notify("notifications/cancelled", {"requestId": "gone"})
+    s.post("next", "tools/call", {"name": "freemix_call", "arguments": {"method": "show.get"}, "_meta": META})
+    while True:
+        message = s.line()
+        if message.get("method") != "notifications/progress":
+            break
+    check("a cancelled request is never answered", message.get("id") == "next", message)
+    s.notify("notifications/cancelled", {"requestId": "next"})
+    check("a late cancellation changes nothing", s.line(0.4) is None)
+    s.close()
+
+    s = Server("--project", show["project"], "--grant", "edit,switch,media")
+    tools = s.modern(1, "tools/list")["result"]["tools"]
+    check("a launch that may write says so", any(t["annotations"]["readOnlyHint"] is False for t in tools), tools)
+    guard = {"project": show["project"], "log": show["log"], "revision": show["revision"]}
+    shortcut = {"shortcut": "901", "create": True, "name": "Conformance", "enabled": True, "steps": ["title:3:1:" + SECRET]}
+    first = s.tool(2, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.1", **shortcut)})
+    check("a granted change has a receipt", first["isError"] is False and first["structuredContent"]["accepted"] is True, first)
+    again = s.tool(3, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.1", **shortcut)})
+    check("the same request again gives the same receipt", again["structuredContent"] == first["structuredContent"], again)
+    other = s.tool(4, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.1", **dict(shortcut, name="Other"))})
+    check("a key used for something else conflicts", other["structuredContent"]["code"] == "conflict", other)
+    stale = s.tool(5, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.2", **dict(shortcut, shortcut="902"))})
+    check("a change from an old revision conflicts", stale["structuredContent"]["code"] == "revision_conflict"
+          and stale["structuredContent"]["currentRevision"] == first["structuredContent"]["revision"], stale)
+    foreign = s.tool(6, "freemix_call", {"method": "shortcuts.save", "args": dict(guard, retryKey="conf.3", log="other", **shortcut)})
+    check("a change for another daemon run is refused", foreign["structuredContent"]["code"] == "identity_mismatch", foreign)
+    rows = s.tool(7, "freemix_call", {"method": "shortcuts.list"})["structuredContent"]
+    check("the change is there once", [r["name"] for r in rows["items"]].count("Conformance") == 1, rows)
+    typed = s.tool(8, "freemix_call", {"method": "browser.type", "args": dict(
+        guard, retryKey="conf.4", revision=rows["revision"], input="1", run="1", generation="1", page="1", text=SECRET)})
+    check("typing into a page that is not there is refused", typed["isError"] is True, typed)
+    noise = s.close()
+    check("typed text never comes back", SECRET.encode() not in s.seen + noise)
+
+
+modern_protocol()
+print("PASS conformance %s: %s requests, errors, resources and prompts" % (PHASE, MODERN))
+older_protocol()
+print("PASS conformance %s: the older handshake" % PHASE)
+framing()
+print("PASS conformance %s: framing, broken and oversized messages" % PHASE)
+print("PASS conformance %s: %d methods with schemas, examples and guards" % (PHASE, catalogue()))
+code_mode()
+print("PASS conformance %s: %d programs that must not run, and the limits" % (PHASE, len(ESCAPES)))
+refusals()
+print("PASS conformance %s: refusals as tool errors" % PHASE)
+if PHASE == "live":
+    live()
+    print("PASS conformance live: progress, cancellation, receipts and secrets")
+print("PASS conformance %s: %d checks" % (PHASE, count))

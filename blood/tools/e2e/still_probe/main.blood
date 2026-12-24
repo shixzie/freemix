@@ -1,0 +1,27 @@
+namespace freemix_still_probe
+
+/// Reads lines of `INPUT OUTPUT`, writes each picture as raw straight RGBA and prints one line about it.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.is_empty() { return 2 }
+    let list = std.sys.Fs.read_text(args[args.len() - 1]) catch { _ => return 2 }
+    let said = ""
+    for line in list.split("\n") {
+        let words: Vec<str> = []
+        for w in line.split(" ") { words.push(w.clone()) }
+        if words.len() != 2 { continue }
+        let data = std.sys.Fs.read(words[0]) catch { _ => return 3 }
+        let began = std.sys.Clock.now()
+        match (try freemix.video.decode_still(data, freemix.video.StillDecodeLimits.default())) {
+            .Ok(still) => {
+                let ms = (std.sys.Clock.now() - began).to_i64() / 1_000_000
+                let why = if still.color_loss is .Some(loss) { loss.text() } else { "-" }
+                std.sys.Fs.write(words[1], still.frame.pixels.clone()) catch { _ => return 4 }
+                said.push("${words[0]}|ok|${still.frame.width}|${still.frame.height}|${still.color_profile}|${still.pages}|${ms}|${why}\n")
+            }
+            .Err(e) => said.push("${words[0]}|refused|${e}\n")
+        }
+    }
+    std.sys.Stdio.write_out(said) catch { _ => return 5 }
+    0
+}

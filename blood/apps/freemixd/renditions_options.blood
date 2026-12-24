@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-pub const RENDITIONS_HELP: str = "  --renditions ID=WxH:VIDEO:AUDIO,WxH:VIDEO:AUDIO[,...]\n                                publish HLS stream target ID as an adaptive ladder of 2 to 8\n                                renditions, lowest bitrate first, rates in kb/s. Needs\n                                --native-media; use it instead of --allow-stream ID. The ladder\n                                is one of the five stream targets and each rendition uses one of\n                                the 16 encoders all outputs share.\n  --rendition-seconds N          segment length of every ladder, 1 to 10 (default 2)\n"
+pub const RENDITIONS_HELP: str = "  --renditions ID=WxH:VIDEO:AUDIO,WxH:VIDEO:AUDIO[,...]\n                                publish HLS stream target ID as an adaptive ladder of 2 to 8\n                                renditions, lowest bitrate first, rates in kb/s. Needs\n                                --native-media; use it instead of --allow-stream ID. The ladder\n                                is one of the five stream targets and each rendition uses one of\n                                the 16 encoders all outputs share. With audio:RATE first and the\n                                others as WxH:VIDEO, the sound is encoded once for all of them\n                                and can be played alone.\n  --rendition-seconds N          segment length of every ladder, 1 to 10 (default 2)\n  --stream-rendition ID=WxH:VIDEO:AUDIO\n                                size and rates in kb/s of one stream allowed by --allow-stream, for\n                                a platform that takes each rendition at its own address or key\n"
 
 priv const RENDITION_MAX_LADDERS: u64 = 5
 
@@ -16,6 +16,8 @@ priv struct RenditionGrant {
 priv struct RenditionLaunch {
     grants: Vec<RenditionGrant> = []
     seconds: Option<u64> = .None
+    /// `--stream-rendition`: ordinary streams with a size and rates of their own.
+    single: Vec<(u64, freemix.live_sink.Rendition)> = []
 }
 
 priv fn rendition_refuse(message: str) -> freemix.daemon_arguments.ArgError {
@@ -24,13 +26,21 @@ priv fn rendition_refuse(message: str) -> freemix.daemon_arguments.ArgError {
 
 priv fn rendition_rung(text: str) -> freemix.live_sink.Rendition fails { freemix.daemon_arguments.ArgError } {
     let parts = std.text.split(text, ":")
+    if parts.len() == 2 && parts[0] == "audio" {
+        let rate = osc_number(parts[1]) ?? 0
+        if rate < 32 || rate > 320 { fail rendition_refuse("--renditions takes 32 to 320 kb/s of audio") }
+        return freemix.live_sink.Rendition.sound(rate)
+    }
+    // Without a rate of its own its sound is the separate one.
+    if parts.len() == 2 { parts.push("") }
     if parts.len() != 3 { fail rendition_refuse("--renditions needs WIDTHxHEIGHT:VIDEO:AUDIO for each rendition") }
     let .Some((width, height)) = parse_record_size(parts[0]) else {
         fail rendition_refuse("--renditions expects sizes such as 1280x720")
     }
     let video_kbps = osc_number(parts[1]) ?? 0
     let audio_kbps = osc_number(parts[2]) ?? 0
-    if video_kbps < 50 || video_kbps > 200_000 || audio_kbps < 32 || audio_kbps > 320 {
+    let apart = std.text.split(text, ":").len() == 2
+    if video_kbps < 50 || video_kbps > 200_000 || (audio_kbps < 32 && !apart) || audio_kbps > 320 {
         fail rendition_refuse("--renditions takes 50 to 200000 kb/s of video and 32 to 320 of audio")
     }
     freemix.live_sink.Rendition { width, height, video_kbps, audio_kbps }
@@ -49,10 +59,22 @@ priv fn set_rendition_option(mut l: RenditionLaunch, name: str, value: str) fail
     if l.grants.len() >= RENDITION_MAX_LADDERS || (l.grants.any { g => g.target == id }) {
         fail rendition_refuse("${name} accepts ${RENDITION_MAX_LADDERS} different stream targets")
     }
+    if name == "--stream-rendition" {
+        if l.single.any({ s => s.0 == id }) || l.single.len() >= RENDITION_MAX_LADDERS { fail rendition_refuse("${name} accepts ${RENDITION_MAX_LADDERS} different stream targets") }
+        let r = rendition_rung(value[at + 1..].clone())?
+        if r.parts() != .Both { fail rendition_refuse("${name} needs WIDTHxHEIGHT:VIDEO:AUDIO") }
+        l.single.push((id, r))
+        return
+    }
     let rungs: Vec<freemix.live_sink.Rendition> = []
     for part in std.text.split(value[at + 1..].clone(), ",") {
         if rungs.len() >= freemix.live_sink.RENDITION_MAX { fail rendition_refuse("${name} accepts up to 8 renditions") }
         rungs.push(rendition_rung(part)?)
+    }
+    let apart = rungs[0].parts() == .Sound
+    for i in 0..rungs.len() {
+        let want: freemix.live_sink.SinkParts = if !apart { .Both } else if i == 0 { .Sound } else { .Picture }
+        if rungs[i].parts() != want { fail rendition_refuse("${name} needs audio:RATE first and then only WxH:VIDEO, or WxH:VIDEO:AUDIO throughout") }
     }
     if rungs.len() < freemix.live_sink.RENDITION_MIN { fail rendition_refuse("${name} needs at least 2 renditions") }
     l.grants.push(RenditionGrant { target: id, rungs: move rungs })
@@ -68,7 +90,7 @@ priv fn take_rendition_options(args: Vec<str>) -> (Vec<str>, RenditionLaunch) fa
         at += 1
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
-        if name != "--renditions" && name != "--rendition-seconds" {
+        if name != "--renditions" && name != "--rendition-seconds" && name != "--stream-rendition" {
             rest.push(raw)
             continue
         }
@@ -88,6 +110,9 @@ priv fn take_rendition_options(args: Vec<str>) -> (Vec<str>, RenditionLaunch) fa
 priv fn check_rendition_launch(
     l: RenditionLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>, key_fill: KeyFillLaunch,
 ) fails { freemix.daemon_arguments.ArgError } {
+    for (id, _) in l.single {
+        if !(native is .Some(c) && c.stream_targets.contains(id)) { fail rendition_refuse("--stream-rendition ${id} also requires --native-media and --allow-stream ${id}") }
+    }
     if l.grants.is_empty() {
         if l.seconds is .Some(_) { fail rendition_refuse("--rendition-seconds needs --renditions") }
         return
@@ -101,6 +126,24 @@ priv fn check_rendition_launch(
             if place is .Some(.Stream(id)) && id == g.target {
                 fail rendition_refuse("stream target ${g.target} is already a key/fill output")
             }
+        }
+    }
+}
+
+/// Gives each `--stream-rendition` to its stream, before anything starts. It
+/// stays one of the five stream targets, with its own state, retries and key.
+priv fn size_streams(mut live: MediaState, l: RenditionLaunch) needs { freemix.live_sink.Sinks } fails { MediaError } {
+    if l.single.is_empty() { return }
+    let caps = freemix.live_sink.Sinks.probe() catch { error => fail MediaError { message: "stream renditions: ${iso_sink_token(error)}" } }
+    for (id, r) in l.single {
+        for d in mut live.destinations {
+            if d.recorder || d.status.kind != "stream" || d.status.id != id { continue }
+            if (r.width, r.height) != (d.spec.width, d.spec.height) {
+                d.spec.picture = .Some(freemix.live_sink.SinkPicture { width: r.width, height: r.height, fit: .Fit })
+            }
+            d.spec.video_kbps = r.video_kbps
+            d.spec.audio_kbps = r.audio_kbps
+            caps.require_spec(d.spec) catch { error => fail destination_error(id, sink_error(error)) }
         }
     }
 }

@@ -282,6 +282,14 @@ pub struct ReplayEventStatus {
     pub complete: bool,
     /// For an event that plays the files of a recording session.
     @std.Json(omit_empty: true) pub recorded: Option<RecordedRange> = .None,
+    @std.Json(omit_empty: true) pub main_angle: Option<WireInputId> = .None,
+    @std.Json(omit_empty: true) pub tags: Vec<str> = [],
+    /// 1 to 5 stars.
+    @std.Json(omit_empty: true) pub rating: Option<u8> = .None,
+    @std.Json(omit_empty: true) pub colour: Option<ReplayColour> = .None,
+    @std.Json(omit_empty: true) pub keeper: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub bins: Vec<u32> = [],
+    @std.Json(omit_empty: true) pub loose: Vec<ReplayLooseAngle> = [],
 }
 
 /// One server event list as clients see it.
@@ -408,6 +416,8 @@ pub enum ReplayOperation {
     PlaylistNext { input: WireInputId }
     PlaylistPrev { input: WireInputId }
     Return { input: WireInputId, to: WireInputId }
+    /// Tags, marks and bins. Undone and redone together with reels and deleted events.
+    Library { change: ReplayLibraryChange }
 }
 
 pub fn ReplayOperation.token(op: ReplayOperation) -> str {
@@ -432,6 +442,7 @@ pub fn ReplayOperation.token(op: ReplayOperation) -> str {
         .PlaylistNext { .. } => "replay_playlist_next",
         .PlaylistPrev { .. } => "replay_playlist_prev",
         .Return { .. } => "replay_return",
+        .Library { change } => change.token(),
     }
 }
 
@@ -467,6 +478,7 @@ pub fn ReplayOperation.is_valid(op: ReplayOperation) -> bool {
         },
         .PlaylistFromList { input, list } => input.value != 0 && list != 0,
         .Return { input, to } => input.value != 0 && to.value != 0 && input != to,
+        .Library { change } => change.is_valid(),
     }
 }
 
@@ -487,6 +499,7 @@ pub struct ReplayStatusMessage {
     pub lists: Vec<ReplayListStatus>,
     pub players: Vec<ReplayPlayerStatus>,
     pub storage: Option<ReplayStorageStatus>,
+    @std.Json(omit_empty: true) pub bins: Vec<ReplayBin> = [],
 }
 
 pub fn ReplayStatusMessage.validate(msg: ReplayStatusMessage) -> () fails { WireError } {
@@ -598,9 +611,22 @@ pub struct ReelClip {
 /// A highlight reel's music bed.
 @derive(Eq, Hash, Show, std.Json)
 pub struct ReelMusic {
+    /// `/music/` and the file's place below the directory that the daemon allows.
     pub path: str,
     pub level_percent: u8,
+    /// Percent of the level while a clip's own sound plays. 100 does not duck.
     pub duck_percent: u8,
+    /// Given by the daemon. It stays while the reel keeps the same file.
+    @std.Json(omit_empty: true) pub id: Option<u64> = .None,
+    /// From the file's beginning without one.
+    @std.Json(omit_empty: true) pub in_ms: Option<u32> = .None,
+    /// To the file's end without one.
+    @std.Json(omit_empty: true) pub out_ms: Option<u32> = .None,
+    @std.Json(omit_empty: true) pub fade_in_ms: Option<u32> = .None,
+    /// One second without one.
+    @std.Json(omit_empty: true) pub fade_out_ms: Option<u32> = .None,
+    /// Plays it again until the reel ends.
+    @std.Json(omit_empty: true) pub repeat: Option<bool> = .None,
 }
 
 pub fn ReelMusic.is_valid(music: ReelMusic) -> bool {
@@ -608,6 +634,9 @@ pub fn ReelMusic.is_valid(music: ReelMusic) -> bool {
         && reel_export_path_is_valid(music.path)
         && music.level_percent <= MAX_REEL_MUSIC_PERCENT
         && music.duck_percent <= MAX_REEL_MUSIC_PERCENT
+        && (music.in_ms ?? 0) <= MAX_REEL_MUSIC_MS && (music.out_ms ?? 1) <= MAX_REEL_MUSIC_MS
+        && (music.out_ms ?? std.u32.MAX) > (music.in_ms ?? 0)
+        && (music.fade_in_ms ?? 0) <= MAX_REEL_FADE_MS && (music.fade_out_ms ?? 0) <= MAX_REEL_FADE_MS
 }
 
 /// One highlight reel definition.
@@ -731,8 +760,11 @@ pub enum ReelOperation {
     Edit { edit: ReelEdit }
     /// Changes one clip, named by its ID or its position.
     Clip { edit: ReelClipEdit }
-    /// Takes back the last change of any reel, or makes it again. The clips
-    /// keep their IDs. The history lasts as long as the daemon runs.
+    Music { edit: ReelMusicEdit }
+    Build { build: ReelBuild }
+    /// Takes back the last change of the replay library, or makes it again: a
+    /// reel, a tag, mark or bin, or a renamed or deleted event. All IDs come
+    /// back. The last 32 changes are kept, also across a restart.
     Undo
     Redo
     Delete { reel: u64 }
@@ -746,6 +778,8 @@ pub fn ReelOperation.token(op: ReelOperation) -> str {
         .Set { .. } => "reel_set",
         .Edit { .. } => "reel_edit",
         .Clip { .. } => "reel_clip",
+        .Music { .. } => "reel_music",
+        .Build { .. } => "reel_build",
         .Undo => "reel_undo",
         .Redo => "reel_redo",
         .Delete { .. } => "reel_delete",
@@ -766,6 +800,8 @@ pub fn ReelOperation.is_valid(op: ReelOperation) -> bool {
         .Set { spec } => reel_can_be_set(spec),
         .Edit { edit } => reel_can_be_set(edit.spec()),
         .Clip { edit } => edit.is_valid(),
+        .Music { edit } => edit.is_valid(),
+        .Build { build } => build.is_valid(),
         .Undo | .Redo => true,
         .Delete { reel } => reel != 0,
         .Export { job, reel, destination } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
@@ -817,6 +853,7 @@ pub struct ReelStatus {
     pub spec: ReelSpec,
     pub total_frames: Option<u64>,
     pub error: Option<str>,
+    @std.Json(omit_empty: true) pub bins: Vec<u32> = [],
 }
 
 /// One export job.

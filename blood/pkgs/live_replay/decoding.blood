@@ -30,6 +30,10 @@ pub service RecordingReader {
     /// The next frame with exactly `samples` of sound.
     fn read(id: u64, samples: u64) -> RecordingRead
     fn close(id: u64)
+    /// Decodes the music of an export into its raw file.
+    fn music_start(want: freemix.replay_io.MusicWant) -> Option<u64>
+    fn music_poll(id: u64) -> MusicStep
+    fn music_stop(id: u64)
 }
 
 /// For hosts that refer to no recordings.
@@ -38,10 +42,13 @@ pub layer RecordingReader.Off: RecordingReader {
     fn poll() {}
     fn read(id: u64, samples: u64) -> RecordingRead { .Ended }
     fn close(id: u64) {}
+    fn music_start(want: freemix.replay_io.MusicWant) -> Option<u64> { .None }
+    fn music_poll(id: u64) -> MusicStep { .Failed { detail: "no decoder" } }
+    fn music_stop(id: u64) {}
 }
 
 /// Reads through FFmpeg. The file may still grow; only its known frames are asked for.
-pub layer RecordingReader.Sources: RecordingReader needs { freemix.live_source.Sources, std.sys.Fs } {
+pub layer RecordingReader.Sources: RecordingReader needs { freemix.live_source.Sources, std.sys.Fs, freemix.process.Processes } {
     fn open(r: freemix.replay.RecordingRef, frame: u64) -> Option<u64> {
         let .Ok(st) = (try std.sys.Fs.lstat(r.path)) else { return .None }
         let .Some(id) = st.file_id() else { return .None }
@@ -70,6 +77,9 @@ pub layer RecordingReader.Sources: RecordingReader needs { freemix.live_source.S
         }
     }
     fn close(id: u64) { let _ = try freemix.live_source.Sources.close(id) }
+    fn music_start(want: freemix.replay_io.MusicWant) -> Option<u64> { start_music(want) }
+    fn music_poll(id: u64) -> MusicStep { poll_music(id) }
+    fn music_stop(id: u64) { let _ = try freemix.process.Processes.abort(id) }
 }
 
 /// One place in one recording that somebody reads from.

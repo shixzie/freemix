@@ -1,0 +1,244 @@
+namespace freemix_cli_main
+
+// The rest of the live desk: how mixes, Stingers and multiviews are set up,
+// ISO takes and live delays. ISO takes and delays are not in the project, so
+// their orders carry the run, take or generation that the agent read.
+
+priv enum AgentLiveOrder {
+    Iso(freemix.protocol.IsoControlRequest)
+    Delay(freemix.protocol.LiveDelayRequest)
+}
+
+priv fn agent_live_owns(path: str) -> bool {
+    path is "mixes.configure" | "mixes.remove" | "mixes.setOverlay" | "stingers.set" | "stingers.remove" |
+        "multiview.get" | "multiview.set" | "multiview.remove" | "iso.start" | "iso.stop" | "delays.list" | "delays.order"
+}
+
+priv const AGENT_SOURCE_TEXT: str = "an input ID such as \"3\", or \"mix:2\""
+
+priv fn agent_live_specs(mut out: Vec<AgentSpec>) {
+    let mix = agent_param("mix", .Int { low: 2, high: 16 }, "Secondary mix, 2 to 16. Mix 1 is the main one and always exists.")
+    out.push(agent_spec("mixes.configure", "Adds a secondary mix or replaces its setup. Its picture changes at once wherever it is shown.", .Graphics, "edit", true, [
+        mix.clone(), agent_param("name", .Text { bytes: 128 }, "Name of the mix."),
+        agent_param("program", .Text { bytes: 24 }, "What it shows: ${AGENT_SOURCE_TEXT}."),
+        agent_param("preview", .Text { bytes: 24 }, "Its preview, another source. Without it the mix has no preview and only shows program.", true)]))
+    out.push(agent_spec("mixes.remove", "Removes a secondary mix. Refused while an output, scene or other mix shows it.", .Graphics, "edit", true, [mix.clone()]))
+    out.push(agent_spec("mixes.setOverlay", "Shows a source on an overlay channel of one secondary mix, or takes the channel off. overlays.take does this on the main mix.", .Operator, "switch", true, [
+        mix, agent_param("channel", .Int { low: 1, high: 8 }, "Overlay channel."),
+        agent_param("source", .Text { bytes: 24 }, "What to show: ${AGENT_SOURCE_TEXT}. Without it the channel goes off.", true),
+        agent_param("frames", .Int { low: 0, high: 3_600 }, "Fade length in show frames. 0 cuts.")]))
+    let slot = agent_param("slot", .Int { low: 1, high: 4 }, "Stinger slot, as in mixes.list.")
+    out.push(agent_spec("stingers.set", "Fills a Stinger slot with a movie or image sequence input. It plays nothing; switcher.stinger does.", .Graphics, "edit", true, [
+        slot.clone(), agent_param("input", .Id, "Input with the Stinger's picture, from inputs.list."),
+        agent_param("cutFrame", .Int { low: 0, high: 3_600 }, "Frame of the Stinger at which the picture below it changes."),
+        agent_param("preload", .Flag, "Keep it ready in memory."),
+        agent_param("sound", .Choice(["muted", "stinger", "mix"]), "During the Stinger: no change to the sound, only the Stinger's sound, or both."),
+        agent_param("missing", .Choice(["cut", "fade", "keep"]), "If the movie is missing: cut, fade or stay on the present picture.")]))
+    out.push(agent_spec("stingers.remove", "Empties a Stinger slot.", .Graphics, "edit", true, [slot]))
+
+    let view = agent_param("slot", .Int { low: 1, high: 2 }, "Multiview number.")
+    out.push(agent_spec("multiview.get", "Layouts of the multiviews: grid, what each cell shows, labels, tally, clocks and meters.", .Viewer, "inspect", false))
+    out.push(agent_spec("multiview.set", "Replaces the whole layout of a multiview, which changes at once on every screen that shows it.", .Graphics, "edit", true, [
+        view.clone(), agent_param("name", .Text { bytes: freemix.protocol.MAX_WIRE_MULTIVIEW_NAME_BYTES }, "Name of the layout."),
+        agent_param("columns", .Int { low: 1, high: 4 }, "Cells in a row."), agent_param("rows", .Int { low: 1, high: 4 }, "Rows."),
+        agent_param("cells", .Array { limit: freemix.protocol.MAX_WIRE_MULTIVIEW_CELLS }, "columns times rows different texts, row by row: program, preview, an input ID or mix:2."),
+        agent_param("labels", .Flag, "Show names."), agent_param("tally", .Flag, "Show red and green frames."), agent_param("clocks", .Flag, "Show the time."),
+        agent_param("meters", .Array { limit: freemix.protocol.MAX_WIRE_MULTIVIEW_CELLS }, "Cells with an audio meter, as in cells. None without it.", true)]))
+    out.push(agent_spec("multiview.remove", "Removes the layout of a multiview.", .Graphics, "edit", true, [view]))
+
+    let run = agent_param("run", .Id, "run from iso.status. Changes when the daemon restarts.")
+    out.push(agent_spec("iso.start", "Starts recording every camera granted for ISO, each to its own file. Accepted means asked: iso.status shows whether each file records. Refused if a take runs or the take changed.",
+        .Operator, "record", true, [run.clone(), agent_param("after", .Counter, "take from iso.status, the last one that opened. 0 before the first.")]))
+    out.push(agent_spec("iso.stop", "Ends the ISO take and finishes its files. Read iso.status until its state is finished.", .Operator, "record", true, [
+        run, agent_param("take", .Id, "take from iso.status, the one that records.")]))
+
+    out.push(agent_spec("delays.list", "Live delays granted at launch: how far behind each input is, what it does, the frames it still holds and the clip it saves.", .Viewer, "inspect", false))
+    out.push(agent_spec("delays.order", "Moves the picture of a delayed input, which may be on air. Frames count from the start of the source, from oldest up to edge of delays.list.", .Operator, "media", true, [
+        agent_param("input", .Id, "Input ID from delays.list."), agent_param("run", .Id, "run from delays.list. Changes when the daemon restarts."),
+        agent_param("generation", .Id, "generation of this input from delays.list."),
+        agent_param("order", .Choice(["live", "freeze", "play", "seek", "loop", "save", "cancel"]),
+            "live returns to the set delay, play goes on from the picture on air, save keeps a clip for replay, cancel gives that clip up."),
+        agent_param("first", .Counter, "First frame, for seek, loop and save.", true), agent_param("end", .Counter, "Frame after the last one, for loop and save.", true),
+        agent_param("clip", .Id, "clipTicket from delays.list, for cancel.", true)]))
+}
+
+priv fn agent_bus_source(args: std.json.Value, name: str) -> freemix.protocol.WireSecondaryMixSource fails { AgentError } {
+    let text = agent_text(args, name)?
+    if text.starts_with("mix:") {
+        let n = std.num.parse_u64(text[4..]) catch { _ => fail agent_bad(name) }
+        if n < 1 || n > 16 || "mix:${n}" != text { fail agent_bad(name) }
+        return .Mix(freemix.protocol.WireMixNumber { number: n.to_u8() })
+    }
+    .Input(freemix.protocol.WireInputId { value: agent_id(args, name)? })
+}
+
+priv fn agent_cells(args: std.json.Value, name: str) -> Vec<freemix.protocol.WireMultiviewSource> fails { AgentError } {
+    let out: Vec<freemix.protocol.WireMultiviewSource> = []
+    if !agent_has(args, name) { return move out }
+    for i in 0..agent_replay_rows(args, name, freemix.protocol.MAX_WIRE_MULTIVIEW_CELLS)? {
+        let row = std.json.object()
+        row.push(name, agent_replay_row(args, name, i)?)
+        let one = row.finish()
+        out.push(match agent_text(one, name)? {
+            "program" => .Program, "preview" => .Preview,
+            _ => match agent_bus_source(one, name)? { .Input(input) => .Input(input), .Mix(mix) => .Mix(mix.number) },
+        })
+    }
+    move out
+}
+
+priv fn agent_multiview(args: std.json.Value) -> freemix.protocol.WireMultiviewDefinition fails { AgentError } {
+    let sources = agent_cells(args, "cells")?
+    let columns = agent_int(args, "columns")?
+    let rows = agent_int(args, "rows")?
+    if sources.len() != (columns * rows).to_u64() { fail agent_bad("cells") }
+    let audio_meters = agent_cells(args, "meters")?
+    freemix.protocol.WireMultiviewDefinition {
+        name: agent_text(args, "name")?, columns: columns.to_u8(), rows: rows.to_u8(), sources, confidence: .None, confidence_display: .Inline,
+        overlays: freemix.protocol.WireMultiviewOverlays { labels: agent_bool(args, "labels")?, tally: agent_bool(args, "tally")?,
+            clocks: agent_bool(args, "clocks")?, meters: !audio_meters.is_empty() },
+        audio_meters,
+    }
+}
+
+priv fn agent_bank(path: str, args: std.json.Value) -> freemix.protocol.BankCommand fails { AgentError } {
+    if path.starts_with("stingers.") {
+        let slot = freemix.protocol.WireStingerSlotId.new(agent_int(args, "slot")?.to_u8()) ?? fail agent_bad("slot")
+        if path == "stingers.remove" { return .RemoveStinger { slot } }
+        return .ConfigureStinger { slot, media_input: agent_switch_input(args)?, preload: agent_bool(args, "preload")?, cut_point_frames: agent_int(args, "cutFrame")?.to_u32(),
+            audio_policy: match agent_text(args, "sound")? { "muted" => .Muted, "stinger" => .StingerOnly, _ => .MixWithProgram },
+            missing_media_fallback: match agent_text(args, "missing")? { "cut" => .Cut, "fade" => .Fade, _ => .KeepProgram } }
+    }
+    let number = freemix.protocol.WireMixNumber { number: agent_int(args, "mix")?.to_u8() }
+    match path {
+        "mixes.remove" => .ClearSecondaryMix { number },
+        "mixes.setOverlay" => .SetMixOverlay { targets: [number], channel: freemix.protocol.WireOverlayChannelId { number: agent_int(args, "channel")?.to_u8() },
+            source: if agent_has(args, "source") { .Some(agent_bus_source(args, "source")?) } else { .None }, duration_frames: agent_int(args, "frames")?.to_u32() },
+        "mixes.configure" => {
+            let program = agent_bus_source(args, "program")?
+            let preview: Option<freemix.protocol.WireSecondaryMixSource> = if agent_has(args, "preview") { .Some(agent_bus_source(args, "preview")?) } else { .None }
+            let config = freemix.protocol.WireSecondaryMixConfig { number, name: agent_text(args, "name")?,
+                mode: if preview.is_some() { .PreviewProgram } else { .OutputOnly }, program, preview }
+            if !config.is_consistent() { fail agent_bad("preview") }
+            .SetSecondaryMix { number, config }
+        }
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_delay_order(args: std.json.Value) -> freemix.protocol.LiveDelayCommand fails { AgentError } {
+    let word = agent_text(args, "order")?
+    if agent_has(args, "first") != (word is "seek" | "loop" | "save") { fail agent_bad("first") }
+    if agent_has(args, "end") != (word is "loop" | "save") { fail agent_bad("end") }
+    if agent_has(args, "clip") != (word == "cancel") { fail agent_bad("clip") }
+    let order: freemix.protocol.LiveDelayOrder = match word {
+        "live" => .Live, "freeze" => .Freeze, "play" => .Play, "cancel" => .Cancel,
+        "seek" => .Seek { frame: agent_counter(args, "first")? },
+        "loop" => .Loop { first: agent_counter(args, "first")?, end: agent_counter(args, "end")? },
+        _ => .Save { first: agent_counter(args, "first")?, end: agent_counter(args, "end")? },
+    }
+    let ticket: Option<u64> = if word == "cancel" { .Some(agent_id(args, "clip")?) } else { .None }
+    let command = freemix.protocol.LiveDelayCommand { run: agent_id(args, "run")?, input: agent_switch_input(args)?,
+        generation: agent_id(args, "generation")?, order, clip_ticket: ticket }
+    command.validate() catch { _ => fail agent_bad("end") }
+    command
+}
+
+priv fn agent_live_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    match path {
+        "multiview.get" => return .Ask(.MultiviewRequest(freemix.protocol.MultiviewRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), operation: .Status })),
+        "delays.list" => return .Ask(.LiveDelayStatusRequest(freemix.protocol.LiveDelayStatusRequest { request_id: id.clone() })),
+        "multiview.set" | "multiview.remove" => {
+            let definition: Option<freemix.protocol.WireMultiviewDefinition> = .None
+            if path == "multiview.set" {
+                let layout = agent_multiview(args)?
+                if !layout.is_valid() { fail agent_bad("cells") }
+                definition = .Some(layout)
+            }
+            return .Change(.MultiviewSet { slot: agent_int(args, "slot")?.to_u8(), definition })
+        }
+        _ => (),
+    }
+    if path.starts_with("mixes.") || path.starts_with("stingers.") { return .Change(.Bank { operation: agent_bank(path, args)? }) }
+    // An identical retry makes the identical request, so the daemon answers with its first receipt.
+    let key = freemix.persistence.sha256_text(agent_text(args, "retryKey")?)
+    let request_id = "agent-${freemix.persistence.sha256_text("${key}:${path}")}"
+    let idempotency_key = "agent-key-${key}"
+    if path == "delays.order" {
+        return .Page(.Live(.Delay(freemix.protocol.LiveDelayRequest { request_id, idempotency_key, deadline_ms: .None, command: agent_delay_order(args)? })))
+    }
+    let command: freemix.protocol.IsoCommand = if path == "iso.start" { .Start { run: agent_id(args, "run")?, after: agent_counter(args, "after")? } }
+        else { .Stop { run: agent_id(args, "run")?, take: agent_id(args, "take")? } }
+    .Page(.Live(.Iso(freemix.protocol.IsoControlRequest { request_id, idempotency_key,
+        expected_revision: .Some(agent_counter(args, "revision")?), deadline_ms: .None, command })))
+}
+
+@derive(std.Json)
+priv struct AgentMultiviewRow {
+    slot: u8
+    name: str
+    columns: u8
+    rows: u8
+    cells: Vec<str>
+    labels: bool
+    tally: bool
+    clocks: bool
+    meters: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AgentMultiviews { items: Vec<AgentMultiviewRow> }
+
+priv fn agent_cell_texts(sources: Vec<freemix.protocol.WireMultiviewSource>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sources { out.push(match s { .Program => "program", .Preview => "preview", .Input(input) => "${input.value}", .Mix(mix) => "mix:${mix}" }) }
+    out
+}
+
+@derive(std.Json)
+priv struct AgentDelayRow {
+    input: str
+    generation: str
+    state: str
+    wantedFrames: str
+    delayFrames: str
+    behindMs: str
+    oldest: str
+    edge: str
+    onAir: Option<str>
+    clip: str
+    clipTicket: Option<str>
+    windowMs: str
+    underruns: str
+}
+
+@derive(std.Json)
+priv struct AgentDelays { run: str, items: Vec<AgentDelayRow> }
+
+priv fn agent_live_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
+    -> Option<AgentReply> fails { AgentError } {
+    match msg {
+        .MultiviewResponse(m) if m.request_id == id => {
+            if m.error.is_some() { fail agent_refusal("unavailable", .None, .None, false) }
+            let items: Vec<AgentMultiviewRow> = []
+            for row in m.slots {
+                let d = row.definition
+                items.push(AgentMultiviewRow { slot: row.slot, name: agent_display_name(d.name), columns: d.columns, rows: d.rows, cells: agent_cell_texts(d.sources),
+                    labels: d.overlays.labels, tally: d.overlays.tally, clocks: d.overlays.clocks, meters: agent_cell_texts(d.audio_meters) })
+            }
+            .Some(AgentReply { revision: 0, data: agent_value(AgentMultiviews { items })? })
+        }
+        .LiveDelayStatus(m) if m.request_id == id => {
+            if m.server != server { fail agent_foreign() }
+            let items: Vec<AgentDelayRow> = []
+            for l in m.lanes {
+                items.push(AgentDelayRow { input: "${l.input.value}", generation: "${l.generation}", state: l.state.token(), wantedFrames: "${l.wanted}",
+                    delayFrames: "${l.delay}", behindMs: "${l.behind_ms}", oldest: "${l.oldest}", edge: "${l.edge}", onAir: agent_wide(l.on_air),
+                    clip: l.clip.token(), clipTicket: agent_wide(l.clip_ticket), windowMs: "${l.window_ms}", underruns: "${l.underruns}" })
+            }
+            .Some(AgentReply { revision: m.revision, data: agent_value(AgentDelays { run: "${m.run}", items })? })
+        }
+        _ => .None,
+    }
+}

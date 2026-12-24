@@ -53,17 +53,19 @@ pub enum BrowserAction {
     Dismiss
     NextField
     PreviousField
+    /// Clears the page's cookies and storage and starts it anew, signed out.
+    Forget
 }
 
 pub fn BrowserAction.token(a: BrowserAction) -> str {
     match a {
         .Home => "home", .Top => "top", .Bottom => "bottom", .Dismiss => "dismiss",
-        .NextField => "next_field", .PreviousField => "previous_field",
+        .NextField => "next_field", .PreviousField => "previous_field", .Forget => "forget",
     }
 }
 
 pub fn BrowserAction.from_token(token: str) -> Option<BrowserAction> {
-    for a in [BrowserAction.Home, .Top, .Bottom, .Dismiss, .NextField, .PreviousField] { if a.token() == token { return .Some(a) } }
+    for a in [BrowserAction.Home, .Top, .Bottom, .Dismiss, .NextField, .PreviousField, .Forget] { if a.token() == token { return .Some(a) } }
     .None
 }
 

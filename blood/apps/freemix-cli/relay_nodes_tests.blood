@@ -1,0 +1,127 @@
+namespace freemix_cli_main
+
+// The relay commands and agent methods over the daemon in memory, with the
+// real codec. The list itself is tested with the daemon.
+
+priv const RNT_FIRST: str = "00000001-00000002-00000003-00000004-00000005-00000006-00000007-00000008"
+priv const RNT_OTHER: str = "aaaaaaaa-00000002-00000003-00000004-00000005-00000006-00000007-00000008"
+
+priv struct RntState { nodes: Vec<freemix.protocol.RelayDeskNode> = [], waiting: Vec<str> = [RNT_FIRST], asked: Vec<freemix.protocol.RelayDeskAction> = [], half: str = "", out: str = "" }
+
+priv shareable service RntDesk {
+    fn asked() -> Vec<freemix.protocol.RelayDeskAction>
+    /// Takes any piece of what is sent. Returns the lines for other desks.
+    fn hears(bytes: [u8], role: freemix.protocol.Role) -> Vec<str>
+    fn says(max: u64) -> Vec<u8>
+}
+
+priv fn rnt_answer(mut s: RntState, req: freemix.protocol.RelayDeskRequest, role: freemix.protocol.Role) -> str {
+    if role != .Admin { return dt_error(req.request_id, "permission_denied") }
+    s.asked.push(req.action.clone())
+    match req.action {
+        .List => (),
+        .Approve { node, code, sources, .. } => {
+            if !s.waiting.contains(code) { return pt_result(dt_refused(req.request_id, 5, "not_waiting", "no node with this code has asked")) }
+            s.waiting.retain { c => c != code }
+            s.nodes.push(freemix.protocol.RelayDeskNode { node: node.clone(), code: code.clone(), sources: sources.clone(), paired_at_ms: 9, online: true, name: "Edit Suite", offers: 2 })
+        }
+        .Revoke { node, .. } => s.nodes.retain { n => n.node != node },
+    }
+    let page = freemix.protocol.RelayDeskMessage { server: freemix.control.ControlConfig.default_server(), request_id: req.request_id.clone(), code: RNT_OTHER,
+        nodes: s.nodes.clone() }
+    for code in s.waiting { page.waiting.push(freemix.protocol.RelayDeskKnock { code: code.clone(), seen_at_ms: 4 }) }
+    dt_line(.RelayDesk(page))
+}
+
+priv fn rnt_hear(mut s: RntState, text: str, role: freemix.protocol.Role) -> Vec<str> {
+    s.half.push(text)
+    let others: Vec<str> = []
+    while (try s.half.find("\n")) is .Ok(at) {
+        let line = s.half[0..at + 1].clone()
+        s.half = s.half[at + 1..s.half.len()].clone()
+        let message = try freemix.protocol.decode_client_line(line)
+        if message is .Ok(.RelayDeskRequest(req)) {
+            let answer = rnt_answer(mut s, req, role)
+            s.out.push(answer)
+        } else { others.push(line) }
+    }
+    others
+}
+
+priv layer RntMemory: RntDesk {
+    let state: std.sync.Mutex<RntState> = std.sync.Mutex.new(RntState {})
+    fn asked() -> Vec<freemix.protocol.RelayDeskAction> { state.with { s => s.asked.clone() } }
+    fn hears(bytes: [u8], role: freemix.protocol.Role) -> Vec<str> {
+        let text = std.text.from_utf8_lossy(bytes)
+        state.with { mut s => rnt_hear(mut s, text, role) }
+    }
+    fn says(max: u64) -> Vec<u8> {
+        state.with { mut s =>
+            let n = std.num.min<u64>(max, s.out.len())
+            let got = std.bytes.of_str(s.out[0..n])
+            s.out = s.out[n..s.out.len()].clone()
+            got
+        }
+    }
+}
+
+priv layer RntLink: DtDaemon needs { DtDaemon, RntDesk } {
+    fn hear(bytes: [u8]) {
+        for line in RntDesk.hears(bytes, DtDaemon.role()) { DtDaemon.hear(std.bytes.of_str(line)) }
+    }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        let own = RntDesk.says(max)
+        if own.is_empty() { DtDaemon.take(max) } else { .Some(own) }
+    }
+    ..
+}
+
+test "relay desk: the remote grammar takes the whole code and named sources, and asks for an administrator" {
+    let approve = remote_parsed("127.0.0.1:9 relay approve edit-1 ${RNT_FIRST} camera,application_audio replace --json")?
+    assert approve.json && remote_role(approve.action) == .Admin
+    assert approve.action == .Relay { action: .Approve { node: "edit-1", code: RNT_FIRST, sources: [.Camera, .ApplicationAudio], replace: true } }
+    assert remote_parsed("127.0.0.1:9 relay")?.action == .Relay { action: .Nodes } && remote_parsed("127.0.0.1:9 relay nodes")?.action == .Relay { action: .Nodes }
+    assert remote_parsed("127.0.0.1:9 relay revoke edit-1 ${RNT_FIRST}")?.action == .Relay { action: .Revoke { node: "edit-1", code: RNT_FIRST } }
+    for bad in ["relay list", "relay approve edit-1 ${RNT_FIRST}", "relay approve edit-1 ${RNT_FIRST[0..70]} camera", "relay approve a:b ${RNT_FIRST} camera",
+        "relay approve edit-1 ${RNT_FIRST} camera,camera", "relay approve edit-1 ${RNT_FIRST} all", "relay approve edit-1 ${RNT_FIRST} camera now",
+        "relay revoke edit-1", "relay revoke edit-1 ${RNT_FIRST} camera", "relay --expect 5", "relay --key a"] { assert remote_refused("127.0.0.1:9 ${bad}") }
+    assert remote_help().contains(RELAY_CLI_USAGE)
+}
+
+test "relay desk: the command lists, approves and revokes over the control session" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { DtMemory(dt_show()) } { provide { RntMemory } { provide { RntLink } { provide { DtNet } {
+        let listed = dt_run("relay nodes")?
+        assert listed.exit_code == 0 && listed.stdout.contains("studio ${RNT_OTHER}\n") && listed.stdout.contains("waiting ${RNT_FIRST}\n") && listed.stdout.contains("compare the whole code")
+        let refused = dt_run("relay approve edit ${RNT_OTHER} camera")?
+        assert refused.exit_code == 1 && refused.stderr.contains("not_waiting")
+        assert dt_run("relay approve edit ${RNT_FIRST} camera,screen")?.stdout.contains("paired edit ${RNT_FIRST} camera,screen online offers=2 name=Edit Suite\n")
+        assert dt_run("relay revoke edit ${RNT_FIRST}")?.stdout == "studio ${RNT_OTHER}\n" && RntDesk.asked().len() == 4
+        DtDaemon.set(.Max(.Operator))
+        assert dt_run("relay nodes")?.exit_code != 0 && RntDesk.asked().len() == 4
+    } } } } }
+}
+
+test "relay desk: agents pair nodes only with the pairing grant and an administrator's token" {
+    let specs = agent_catalogue().filter { s => agent_relay_owns(s.path) }
+    assert specs.len() == 3 && specs.all { s => s.role == .Admin && s.grant == "pairing" }
+    let every: Vec<str> = []
+    for grant in AGENT_GRANTS { if grant != "pairing" { every.push(grant.clone()) } }
+    for s in specs {
+        assert !agent_enabled(AgentAccess { project: "1", grants: every.clone() }, s) && !agent_enabled(AgentAccess { grants: ["pairing"] }, s)
+        assert agent_enabled(AgentAccess { project: "1", grants: ["pairing"] }, s)
+    }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { DtMemory(dt_show()) } { provide { RntMemory } { provide { RntLink } {
+        let _ = agt_err(agt_call("relay.nodes", "{}", "station")?, "grant_required")?
+        let page = agt_ok(agt_call("relay.nodes", "{}", "pairing")?)?
+        assert agent_text(page, "studio_code")? == RNT_OTHER && agent_text(page.get("waiting")?.at(0)?, "code")? == RNT_FIRST && agent_text(page, "revision")? == "5"
+        let order = "{\"node\":\"edit\",\"code\":\"${RNT_FIRST}\",\"camera\":true,\"screen\":false}"
+        for bad in [order.replace("true", "false"), order.replace("00000008", "0000000"), order.replace("edit", "a b")] {
+            let _ = agt_err(agt_call("relay.approve", bad, "pairing")?, "invalid_argument")?
+        }
+        let _ = agt_err(agt_call("relay.approve", order.replace("00000001", "00000009"), "pairing")?, "refused")?
+        let done = agt_ok(agt_call("relay.approve", order, "pairing")?)?
+        assert agent_text(done.get("nodes")?.at(0)?, "node")? == "edit"
+        assert RntDesk.asked()[2] == .Approve { node: "edit", code: RNT_FIRST, sources: [.Camera], replace: false }
+        let _ = agt_ok(agt_call("relay.revoke", "{\"node\":\"edit\",\"code\":\"${RNT_FIRST}\"}", "pairing")?)?
+    } } } }
+}

@@ -303,7 +303,8 @@ fn svg_filter_functions(text: str, color: Color) -> Option<Vec<EffectStep>> {
             // The color may stand first or last.
             let words: str = inner.clone()
             while !words.is_empty() {
-                let end = if words.contains("(") && !(words[0..1] is "-" | "." | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
+                let first = words.byte(0)
+                let end = if words.contains("(") && !(first == '-' || first == '.' || (first >= '0' && first <= '9')) {
                     (std.text.find(words, ")") catch { _ => return .None }) + 1
                 } else { std.text.find(words, " ") catch { _ => words.len() } }
                 let word: str = words[0..end].trim().clone()

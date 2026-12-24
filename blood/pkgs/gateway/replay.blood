@@ -132,9 +132,10 @@ priv fn capture(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protoc
         out.push("${start}${button("replay-in", tr(es, "Mark in", "Marcar entrada"), "i")}${button("replay-out", tr(es, "Mark out", "Marcar salida"), "o")}</form>")
         out.push("${start}${button("replay-last-5", tr(es, "Save last 5 s", "Guardar últimos 5 s"))}${button("replay-last-10", tr(es, "Save last 10 s", "Guardar últimos 10 s"))}${button("replay-last-20", tr(es, "Save last 20 s", "Guardar últimos 20 s"))}</form>")
         if desk.mark_in is .Some(_) && desk.mark_out is .Some(_) {
-            out.push("${start}<label>${tr(es, "Name (optional)", "Nombre (opcional)")} <input name='name' maxlength='64' autocomplete='off'></label>${button("replay-save", tr(es, "Save marked event", "Guardar evento marcado"))}</form>")
-        }
+            out.push("${start}<label>${tr(es, "Name (optional)", "Nombre (opcional)")} <input name='name' data-guide='replay.name' maxlength='64' autocomplete='off'></label>${button("replay-save", tr(es, "Save marked event", "Guardar evento marcado"))}</form>")
+        } else { out.push(off_button("op.replay-save", tr(es, "Save marked event", "Guardar evento marcado"), "marks")) }
     }
+    if !control { out.push(off_note("replay")) }
     out.push("</section>")
     out
 }
@@ -206,11 +207,11 @@ priv fn events(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protoco
         if control {
             let begin = "${start}${hidden("event", "${e.id}")}"
             if !desk.players.is_empty() {
-                out.push("${begin}<label>${tr(es, "Deck", "Reproductor")} <select name='input'>")
+                out.push("${begin}<label>${tr(es, "Deck", "Reproductor")} <select name='input' data-guide='replay.deck'>")
                 for p in desk.players { out.push("<option value='${p.input.value}'>${source(state, p.input.value)}</option>") }
                 out.push("</select></label><label>${tr(es, "Angle", "Ángulo")} <select name='angle'><option value=''>${tr(es, "Default", "Predeterminado")}</option>${angle_options(state, e.angles.view_of(), .None)}</select></label>${button("replay-cue", tr(es, "Cue", "Preparar"))}</form>")
             }
-            out.push("<details><summary>${tr(es, "Edit", "Editar")}</summary>${begin}<label>${tr(es, "Name", "Nombre")} <input name='name' maxlength='64' value='${esc(e.name)}' required></label>${button("replay-event-name", tr(es, "Save", "Guardar"))}</form>")
+            out.push("<details><summary data-guide='more.event'>${tr(es, "Edit", "Editar")}</summary>${begin}<label>${tr(es, "Name", "Nombre")} <input name='name' data-guide='replay.event' maxlength='64' value='${esc(e.name)}' required></label>${button("replay-event-name", tr(es, "Save", "Guardar"))}</form>")
             out.push("${begin}${button("replay-event-delete", tr(es, "Delete event", "Eliminar evento"))}</form></details>")
         }
         out.push("</section>")

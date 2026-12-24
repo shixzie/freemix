@@ -1,0 +1,34 @@
+namespace freemix.routing
+
+// A GO's preview as text, for the CLI, the console and the Studio Cue page.
+
+priv fn cue_input_text(id: Option<freemix.protocol.WireInputId>) -> str { if id is .Some(input) { "input:${input.value}" } else { "-" } }
+
+priv fn cue_picture_text(p: freemix.protocol.CueGoPicture) -> str {
+    let out = "preview=${cue_input_text(p.preview)} program=${cue_input_text(p.program)}"
+    for o in p.overlays { out.push(" overlay${o.channel}=input:${o.input.value}") }
+    out
+}
+
+/// One line a step, then the picture before, after the GO and at its end.
+pub fn cue_preview_text(p: freemix.protocol.CueGoPreview) -> str {
+    let out = "preview of GO: list ${p.list} cue=${if p.cue is .Some(id) { "${id}" } else { "-" }}"
+    let needs = cue_needs_text(p.needs)
+    if !needs.is_empty() { out.push(" needs=${needs}") }
+    if p.refused is .Some(issue) {
+        out.push(" refused=${issue}\n  ${cue_board_words(issue).0}\n")
+        return out
+    }
+    out.push("\n")
+    for s in p.steps {
+        out.push("  +${s.in_frames} frames: list ${s.list} cue ${s.cue} step ${s.step}: ${s.does.token()}")
+        if s.input is .Some(input) { out.push(" input:${input.value}") }
+        out.push("\n")
+    }
+    if p.steps.is_empty() { out.push("  no steps\n") }
+    if p.fault is .Some(f) { out.push("  +${f.in_frames} frames: list ${f.list} cue ${f.cue} step ${f.step} would fail: ${f.issue}\n") }
+    if p.more { out.push("  and more after that\n") }
+    out.push("  now:   ${cue_picture_text(p.before)}\n  GO:    ${cue_picture_text(p.now)}\n  end:   ${cue_picture_text(p.after)}")
+    out.push(" standby=${if p.standby is .Some(id) { "${id}" } else { "-" }}\n")
+    out
+}

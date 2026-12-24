@@ -52,7 +52,7 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
     let strip = seat.target is .Strip(_)
     let typed: Option<MixerDraft> = .None
     if draft is .Some(d) && d.target == seat.target { typed = .Some(d.clone()) }
-    let out = "<section id='${key}' aria-labelledby='name-${key}'><h3 id='name-${key}'><bdi>${name}</bdi></h3><p>"
+    let out = "<section id='${key}' aria-labelledby='name-${key}'><h2 id='name-${key}'><bdi>${name}</bdi></h2><p>"
     if !seat.label.is_empty() && seat.label != seat.name { out.push("${named(seat.label)} · ") }
     out.push("<span class='value'>${tr(es, mixer_db(false, seat.gain), mixer_db(true, seat.gain))} dB</span>")
     if seat.muted { out.push(" <span class='hot'>${tr(es, "Muted", "Silenciado")}</span>") }
@@ -78,8 +78,8 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
         out.push("<label>${tr(es, "Fader (dB)", "Fader (dB)")} <input name='gain' value='${esc(text)}' maxlength='8' size='6' autocapitalize='off' spellcheck='false' pattern='\\s*[+\\-]?[0-9]{1,3}([.,][0-9]{1,3})?\\s*' title='${tr(es, "-96 to 12 dB", "De -96 a 12 dB")}' required${state}></label>")
         out.push("<button name='op' value='mixer-set' aria-label='${tr(es, "Set level", "Fijar nivel")}: ${name}'>${tr(es, "Set", "Fijar")}</button>")
     }
-    if mixer_step(seat.gain, false) is .Some(_) { out.push(mixer_button("mixer-down", "-1 dB", name)) }
-    if mixer_step(seat.gain, true) is .Some(_) { out.push(mixer_button("mixer-up", "+1 dB", name)) }
+    out.push(if mixer_step(seat.gain, false) is .Some(_) { mixer_button("mixer-down", "-1 dB", name) } else { off_button("op.mixer-down", "-1 dB", "fader", "-1 dB: ${name}") })
+    out.push(if mixer_step(seat.gain, true) is .Some(_) { mixer_button("mixer-up", "+1 dB", name) } else { off_button("op.mixer-up", "+1 dB", "fader", "+1 dB: ${name}") })
     out.push(if seat.muted { mixer_button("mixer-unmute", tr(es, "Unmute", "Activar sonido"), name) }
         else { mixer_button("mixer-mute", tr(es, "Mute", "Silenciar"), name) })
     if strip {
@@ -101,10 +101,10 @@ priv fn mixer_pages(ctx: Context, page: MixerPage) -> str {
     let out = "<nav aria-label='${tr(es, "Mixer pages", "Páginas del mezclador")}'>"
     if page.first > 0 {
         let previous = page.first.saturating_sub(MIXER_ROWS)
-        out.push("<a href='${esc(mixer_link(ctx.path, es, ctx.live, previous))}'>${tr(es, "Previous", "Anterior")}</a>")
+        out.push("<a data-guide='mixer.back' href='${esc(mixer_link(ctx.path, es, ctx.live, previous))}'>${tr(es, "Previous", "Anterior")}</a>")
     }
     if !page.rows.is_empty() { out.push("<span>${page.first + 1}–${end} / ${page.total}</span>") }
-    if end < page.total { out.push("<a href='${esc(mixer_link(ctx.path, es, ctx.live, end))}'>${tr(es, "Next", "Siguiente")}</a>") }
+    if end < page.total { out.push("<a data-guide='mixer.next' href='${esc(mixer_link(ctx.path, es, ctx.live, end))}'>${tr(es, "Next", "Siguiente")}</a>") }
     out.push("</nav>")
     out
 }
@@ -143,7 +143,7 @@ priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerP
     let out: str = ""
     if !note.is_empty() {
         out.push("<p class='note' role='alert'>${note}")
-        if draft is .Some(d) { out.push(" <a href='#${mixer_key(d.target)}'>${tr(es, "Go to the control", "Ir al control")}</a>") }
+        if draft is .Some(d) { out.push(" <a data-guide='link.control' href='#${mixer_key(d.target)}'>${tr(es, "Go to the control", "Ir al control")}</a>") }
         out.push("</p>")
     }
     out.push("<nav aria-label='${tr(es, "Mixer sections", "Secciones del mezclador")}'>")

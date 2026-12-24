@@ -1,0 +1,52 @@
+namespace freemix.ui
+
+// Clicking on the picture of a page. The picture keeps its shape inside the
+// view, so bars may stand on two sides; a click on them is for nobody.
+//
+// A page's zoom enlarges what is inside the page, not the page itself: its
+// picture always shows the whole page, so the zoom does not move a click.
+
+/// The picture on screen: whose page it shows, and that page's size.
+@derive(Copy, Eq, Show)
+pub struct BrowserDeskShot { pub input: u64, pub page: u64, pub width: u32, pub height: u32 }
+
+/// Where the picture lies in a view: left, top, width, height.
+pub fn browser_picture_box(view: (f64, f64), width: u32, height: u32) -> (f64, f64, f64, f64) {
+    if width == 0 || height == 0 || !(view.0 > 0.0) || !(view.1 > 0.0) { return (0.0, 0.0, 0.0, 0.0) }
+    let (w, h) = (width.to_f64(), height.to_f64())
+    let scale = std.num.min<f64>(view.0 / w, view.1 / h)
+    ((view.0 - w * scale) / 2.0, (view.1 - h * scale) / 2.0, w * scale, h * scale)
+}
+
+/// The page pixel under a place in the view, measured from its top left. None: beside the picture.
+pub fn browser_picture_place(view: (f64, f64), at: (f64, f64), width: u32, height: u32) -> Option<(u32, u32)> {
+    let (left, top, w, h) = browser_picture_box(view, width, height)
+    let (x, y) = (at.0 - left, at.1 - top)
+    // Also false for NaN.
+    if !(w > 0.0 && h > 0.0 && x >= 0.0 && y >= 0.0 && x < w && y < h) { return .None }
+    let px = (x * width.to_f64() / w).to_u32()
+    let py = (y * height.to_f64() / h).to_u32()
+    .Some((std.num.min<u32>(px, width - 1), std.num.min<u32>(py, height - 1)))
+}
+
+/// A click in the view that shows `shot`. The place stays in the X and Y fields.
+pub fn browser_desk_point(mut s: BrowserDeskState, data: BrowserDeskData, shot: Option<BrowserDeskShot>, view: (f64, f64), at: (f64, f64),
+    now_ms: u64) -> Option<BrowserDeskOperation> {
+    let .Some(row) = browser_desk_row(s, data) else {
+        s.note = browser_desk_blocked(s, data)
+        return .None
+    }
+    let .Some(seen) = shot else {
+        s.note = guide_text("Wait for the page's picture.", "Espera a la imagen de la página.")
+        return .None
+    }
+    // The operator aimed at another page than the one that is there now.
+    if seen.input != s.input || seen.page != row.page {
+        s.note = guide_text("The page changed first, so nothing was clicked. Look again.", "La página cambió antes, así que no se hizo clic. Mírala otra vez.")
+        return .None
+    }
+    let .Some((x, y)) = browser_picture_place(view, at, row.width, row.height) else { return .None }
+    s.x = "${x}"
+    s.y = "${y}"
+    browser_desk_press(mut s, data, .Click, now_ms)
+}

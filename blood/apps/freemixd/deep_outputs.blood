@@ -35,16 +35,15 @@ priv fn destination_due(slot: Destination, now_ms: u64) -> bool {
 
 priv fn draw_deep(
     mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, route: PictureRoute, sink: freemix.live_sink.SinkDeep,
-) -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
-    let dims = p.settings.video.dims
+) -> freemix.types.RawVideo needs { PictureRenderer } fails { freemix.live_video.VideoError } {
     let options = freemix.live_video.deep_options(deep_color(sink))
     match route {
-        .Bus(bus) => freemix.live_video.render_deep(mut live.video, show, p, live.frames, .Bus(bus), dims.width, dims.height, options)?
+        .Bus(bus) => PictureRenderer.light(mut live.video, show, p, live.frames, .Bus(bus), options, false)?
         .Wall(_) => fail freemix.live_video.VideoError.MissingBus
         .Output(id) => {
             let i = output_cache(mut live.output_caches, id)
             live.video.swap_rasters(mut live.output_caches[i].rasters)
-            let drawn = try freemix.live_video.render_deep(mut live.video, show, p, live.frames, .Output(id), dims.width, dims.height, options)
+            let drawn = try PictureRenderer.light(mut live.video, show, p, live.frames, .Output(id), options, false)
             live.video.swap_rasters(mut live.output_caches[i].rasters)
             match drawn { .Ok(frame) => move frame, .Err(error) => fail error.clone() }
         }
@@ -53,7 +52,7 @@ priv fn draw_deep(
 
 /// Draws each deep route once and feeds its encoders.
 priv fn encode_deep(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
-    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    needs { PictureRenderer, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     let routes: Vec<(PictureRoute, freemix.live_sink.SinkDeep)> = []
     for slot in live.destinations {
         let .Some(sink) = slot.spec.deep else { continue }

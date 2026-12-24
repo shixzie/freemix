@@ -301,12 +301,13 @@ pub fn TitleDesigner.group_selected(d: TitleDesigner, name: str) -> Vec<freemix.
 }
 
 /// The command for some edits, and the wait for its answer. `None` when there
-/// is nothing to send, too much for one command, or an answer still due.
+/// is nothing to send, too many edits, or an answer still due. The command may
+/// be too large for one message: see `EditSent`.
 pub fn TitleDesigner.send(mut d: TitleDesigner, edits: Vec<freemix.protocol.WireDesignEdit>)
     -> Option<freemix.protocol.TitleDesignCommand> {
     if !d.can_edit() || edits.is_empty() { return .None }
     let command = freemix.protocol.TitleDesignCommand.Edit { input: d.sheet.input, edits: edits.clone() }
-    if (try command.validate()).is_err() { return .None }
+    if (try command.check()).is_err() || std.json.encode(edits).len() > freemix.protocol.MAX_DESIGN_SENT_BYTES { return .None }
     d.waiting = true
     .Some(move command)
 }

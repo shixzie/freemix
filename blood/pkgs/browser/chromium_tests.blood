@@ -1,0 +1,464 @@
+namespace freemix.browser
+
+// Chromium behind the Linux helper, scripted: no process, pipe or picture file.
+
+priv struct ChromeState {
+    now_ms: u64 = 1_000
+    starts: bool = true
+    /// What Chromium says next.
+    out: Vec<u8> = []
+    closed: bool = false
+    heard: Vec<u8> = []
+    health: ChromiumHealth = .Good
+    /// Whether a page's process had to be found, for each look.
+    looks: Vec<bool> = []
+    complaint: bool = false
+    ends: u64 = 0
+    sizes: Vec<(u64, u64)> = []
+}
+
+priv service Chrome {
+    fn with(f: |mut ChromeState| -> ())
+    fn look() -> ChromeState
+}
+
+priv layer FakeChrome: ChromiumLink, ChromiumPixels, Chrome {
+    let state: std.sync.Mutex<ChromeState> = std.sync.Mutex.new(ChromeState {})
+    fn with(f: |mut ChromeState| -> ()) { state.with(f) }
+    fn look() -> ChromeState { state.with { s => s.clone() } }
+    fn start() -> bool { state.with { s => s.starts } }
+    fn receive(mut into: [u8]) -> freemix.process.Transfer {
+        // Short reads split messages and their ends.
+        let room = std.num.min<u64>(into.len(), 61)
+        let (bytes, closed) = state.with { mut s =>
+            let n = std.num.min<u64>(room, s.out.len())
+            let part = s.out[0..n].to_vec()
+            s.out.consume(n)
+            (part, s.closed)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if closed { .Closed } else { .Blocked }
+    }
+    fn send(bytes: [u8]) -> freemix.process.Transfer {
+        let part = bytes.to_vec()
+        state.with { mut s => s.heard.push_bytes(part) }
+        .Moved { bytes: part.len() }
+    }
+    fn pause(wait_ms: u64) { state.with { mut s => s.now_ms += wait_ms } }
+    fn now_ms() -> u64 { state.with { s => s.now_ms } }
+    fn health(page: bool) -> ChromiumHealth {
+        state.with { mut s =>
+            s.looks.push(page)
+            s.health
+        }
+    }
+    fn unconfined() -> bool { state.with { s => s.complaint } }
+    fn end_engine() { state.with { mut s => s.ends += 1 } }
+    /// The "picture" is its own pixels.
+    fn decode(png: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
+        let copy = png.to_vec()
+        state.with { mut s => s.sizes.push((width, height)) }
+        if copy.len() == width * height * 4 { .Some(copy) } else { .None }
+    }
+}
+
+priv struct Told { id: u64, method: str, params: str, session: str }
+
+/// The commands Chromium got since the last call.
+priv fn told() -> Vec<Told> needs { Chrome } {
+    let bytes = Chrome.look().heard
+    Chrome.with { mut s => s.heard.clear() }
+    let out: Vec<Told> = []
+    let from: u64 = 0
+    while from < bytes.len() {
+        let to = std.bytes.find(bytes, from, bytes.len(), b"\0")
+        let doc = std.json.Doc.parse_bytes(bytes[from..to]) catch { _ => return [] }
+        let root = doc.root()
+        let params = match root.get("params") { .Some(p) => std.text.from_utf8_lossy(p.raw_bytes()), .None => "" }
+        out.push(Told { id: cdp_number(root, "id") ?? 0, method: cdp_text(root, "method"), params, session: cdp_text(root, "sessionId") })
+        from = to + 1
+    }
+    out
+}
+
+priv fn chrome_says(text: str) needs { Chrome } {
+    let line = text.clone()
+    Chrome.with { mut s =>
+        s.out.push_str(line)
+        s.out.push_byte(0)
+    }
+}
+
+/// Answers the last command with this method.
+priv fn chrome_answers(rows: Vec<Told>, method: str, result: str) needs { Chrome } {
+    let id: u64 = 0
+    for r in rows { if r.method == method { id = r.id } }
+    chrome_says("{\"id\":${id},\"result\":${result}}")
+}
+
+priv fn engine_events() -> Vec<WebkitEvent> needs { WebkitEngine } {
+    let out: Vec<WebkitEvent> = []
+    while WebkitEngine.event() is .Some(e) {
+        let last = e is .Unfit
+        out.push(e)
+        if last { break }
+    }
+    out
+}
+
+/// A started engine with its page session `S` on target `T`.
+priv fn chrome_ready() needs { WebkitEngine, Chrome } {
+    WebkitEngine.begin("secret")
+    WebkitEngine.turn(1)
+    chrome_answers(told(), "Target.createTarget", "{\"targetId\":\"T\"}")
+    WebkitEngine.turn(1)
+    chrome_answers(told(), "Target.attachToTarget", "{\"sessionId\":\"S\"}")
+    WebkitEngine.turn(1)
+    chrome_answers(told(), "Target.setDiscoverTargets", "{}")
+    WebkitEngine.turn(1)
+}
+
+/// Navigates and puts the page on screen as `loader`.
+priv fn chrome_shows(url: str, loader: str) -> u64 needs { WebkitEngine, Chrome } {
+    let page = WebkitEngine.load(url)
+    WebkitEngine.turn(1)
+    chrome_answers(told(), "Page.navigate", "{\"frameId\":\"T\",\"loaderId\":\"${loader}\"}")
+    chrome_says("{\"method\":\"Page.frameNavigated\",\"sessionId\":\"S\",\"params\":{\"frame\":{\"id\":\"T\",\"loaderId\":\"${loader}\",\"url\":\"${url}\"}}}")
+    WebkitEngine.turn(1)
+    page
+}
+
+priv fn methods(rows: Vec<Told>) -> Vec<str> { rows.map { r => r.method.clone() } }
+
+test "browser linux: messages split anywhere are read whole, and one too long is dropped without its successor" {
+    let box = CdpInbox { limit: 10 }
+    cdp_push(mut box, b"{\"a\"")
+    assert cdp_next(mut box).is_none()
+    cdp_push(mut box, b":1}\0{}\0")
+    assert cdp_next(mut box) == .Some(b"{\"a\":1}".to_vec()) && cdp_next(mut box) == .Some(b"{}".to_vec()) && cdp_next(mut box).is_none()
+    // Too long before its end is seen: what is kept never exceeds the limit.
+    cdp_push(mut box, b"aaaaaaaaaaaaaaa")
+    assert cdp_next(mut box) == .Some([]) && box.skipping && box.bytes.is_empty()
+    cdp_push(mut box, b"aaaaaaaaaaaaaaaaaaaaaa")
+    assert box.bytes.is_empty() && cdp_next(mut box).is_none()
+    cdp_push(mut box, b"aaa\0[1]\0")
+    assert cdp_next(mut box) == .Some(b"[1]".to_vec())
+    // Too long and whole at once.
+    cdp_push(mut box, b"bbbbbbbbbbbbbbbb\0[2]\0")
+    assert cdp_next(mut box) == .Some([]) && cdp_next(mut box) == .Some(b"[2]".to_vec()) && box.dropped == 2
+    assert cdp_limit(1_920, 1_080) > 1_920 * 1_080 * 4 * 4 / 3 && cdp_limit(1_920, 1_080) < 20_000_000
+}
+
+test "browser linux: hostile messages end the engine or are passed over, never trusted" {
+    let deep = ""
+    for _ in 0..200 { deep.push("[") }
+    for bad in ["", "{", "[1]", "nonsense", deep, "{\"id\":1", "{\"method\":\"Fetch.requestPaused\",\"params\":{\"request\":{\"url\":\"https://a.example/\"}}}"] {
+        assert (try cdp_note(std.bytes.of_str(bad))) is .Err(.Protocol)
+    }
+    for odd in ["{}", "{\"method\":7}", "{\"method\":\"Page.screencastFrame\",\"params\":{\"data\":7,\"sessionId\":1}}",
+        "{\"method\":\"Page.screencastFrame\",\"params\":{\"data\":\"AAAA\"}}", "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"T\",\"parentId\":\"P\"}}}",
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"args\":[]}}"] {
+        assert cdp_note(std.bytes.of_str(odd))? is .Other
+    }
+    // An address too long for the host reads as none, which nothing allows.
+    let long = "https://a.example/"
+    for _ in 0..CDP_TEXT_BYTES { long.push("a") }
+    let held = cdp_note(std.bytes.of_str("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"r\",\"request\":{\"url\":\"${long}\"}}}"))?
+    assert held is .Paused { url, .. } && url.is_empty()
+    let text = "{\"method\":\"Page.screencastFrame\",\"params\":{\"data\":\"QUJD\",\"sessionId\":3}}"
+    let .Screen { ack, from, to } = cdp_note(std.bytes.of_str(text))? else { assert false; return }
+    assert ack == 3 && text[from..to] == "QUJD"
+    // Quotes in what a page chose cannot leave their string.
+    assert std.text.from_utf8_lossy(cdp_command(5, "Page.navigate", "{\"url\":${cdp_quote("a\"},\"x\":{\"")}}", "S")) ==
+        "{\"id\":5,\"method\":\"Page.navigate\",\"params\":{\"url\":\"a\\\"},\\\"x\\\":{\\\"\"},\"sessionId\":\"S\"}\0"
+}
+
+test "browser linux: every request of any frame waits for a decision, and a refused one leaves the page alone" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        WebkitEngine.begin("secret")
+        WebkitEngine.turn(1)
+        let first = told()
+        // Nothing can load before requests are held.
+        assert methods(first) == ["Fetch.enable", "Browser.setDownloadBehavior", "Target.createTarget"].to_vec() && first[0].params.contains("\"urlPattern\":\"*\"")
+        chrome_answers(first, "Target.createTarget", "{\"targetId\":\"T\"}")
+        WebkitEngine.turn(1)
+        chrome_answers(told(), "Target.attachToTarget", "{\"sessionId\":\"S\"}")
+        WebkitEngine.turn(1)
+        let setup = told()
+        for r in setup { assert r.session == "S" || r.method.starts_with("Target.setDiscover") }
+        assert setup.any { r => r.method == "Page.addScriptToEvaluateOnNewDocument" && r.params.contains("RTCPeerConnection") }
+        chrome_answers(setup, "Target.setDiscoverTargets", "{}")
+        WebkitEngine.turn(1)
+        assert engine_events() == [WebkitEvent.Prepared]
+        let page = WebkitEngine.load("https://a.example/")
+        WebkitEngine.turn(1)
+        let _ = told()
+        for row in [("r1", "T", "Document", "https://a.example/", ""), ("r2", "T", "Document", "https://b.example/", ",\"redirectedRequestId\":\"r1\""),
+            ("r3", "F", "Document", "http://127.0.0.1:9/", ""), ("r4", "T", "Script", "file:///etc/passwd", ""), ("r5", "T", "Image", "data:image/png,x", "")] {
+            chrome_says("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"${row.0}\",\"request\":{\"url\":\"${row.3}\"},\"frameId\":\"${row.1}\",\"resourceType\":\"${row.2}\"${row.4}}}")
+        }
+        chrome_says("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"r6\",\"request\":{\"url\":\"https://b.example/\"},\"frameId\":\"T\",\"resourceType\":\"Document\",\"responseStatusCode\":503}}")
+        WebkitEngine.turn(1)
+        assert engine_events() == [
+            WebkitEvent.Request { ticket: 1, url: "https://a.example/", purpose: 0 }, WebkitEvent.Request { ticket: 2, url: "https://b.example/", purpose: 1 },
+            WebkitEvent.Request { ticket: 3, url: "http://127.0.0.1:9/", purpose: 2 }, WebkitEvent.Request { ticket: 4, url: "file:///etc/passwd", purpose: 2 },
+            WebkitEvent.Response { ticket: 5, main: true, status: 503, shown: true },
+        ]
+        WebkitEngine.decide(1, true)
+        WebkitEngine.decide(3, false)
+        WebkitEngine.decide(3, true)
+        WebkitEngine.decide(99, true)
+        WebkitEngine.turn(1)
+        let done = told()
+        assert done.map { r => (r.method.clone(), r.params.contains("Aborted")) } ==
+            [("Fetch.continueRequest", false), ("Fetch.continueRequest", false), ("Fetch.failRequest", true)].to_vec()
+        assert done[0].params.contains("r5") && done[1].params.contains("r1") && done[2].params.contains("r3")
+        assert page == 1
+    } }
+}
+
+test "browser linux: pages commit in order, other windows are closed and dialogs answered" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        let _ = engine_events()
+        let one = chrome_shows("https://a.example/", "L1")
+        assert engine_events() == [WebkitEvent.Committed { page: one }]
+        chrome_says("{\"method\":\"Page.loadEventFired\",\"sessionId\":\"S\",\"params\":{}}")
+        chrome_says("{\"method\":\"Page.loadEventFired\",\"sessionId\":\"other\",\"params\":{}}")
+        WebkitEngine.turn(1)
+        assert engine_events() == [WebkitEvent.Finished { page: one }]
+        // Chromium may tell of the commit before it answers the order.
+        let two = WebkitEngine.load("https://b.example/")
+        WebkitEngine.turn(1)
+        let sent = told()
+        chrome_says("{\"method\":\"Page.frameNavigated\",\"sessionId\":\"S\",\"params\":{\"frame\":{\"id\":\"T\",\"loaderId\":\"L2\",\"url\":\"https://b.example/\"}}}")
+        chrome_answers(sent, "Page.navigate", "{\"loaderId\":\"L2\"}")
+        WebkitEngine.turn(1)
+        assert engine_events() == [WebkitEvent.Committed { page: two }]
+        // The page went somewhere by itself.
+        chrome_says("{\"method\":\"Page.frameNavigated\",\"sessionId\":\"S\",\"params\":{\"frame\":{\"id\":\"T\",\"loaderId\":\"L3\",\"url\":\"https://c.example/\"}}}")
+        WebkitEngine.turn(1)
+        assert engine_events() == [WebkitEvent.Started { page: 3 }, WebkitEvent.Committed { page: 3 }]
+        let _ = told()
+        chrome_says("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"P\",\"type\":\"page\"}}}")
+        chrome_says("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T\",\"type\":\"page\"}}}")
+        chrome_says("{\"method\":\"Page.javascriptDialogOpening\",\"sessionId\":\"S\",\"params\":{\"type\":\"confirm\"}}")
+        chrome_says("{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":\"I\",\"targetInfo\":{\"targetId\":\"Q\",\"type\":\"iframe\"}}}")
+        WebkitEngine.turn(1)
+        let acts = told()
+        assert methods(acts) == ["Target.closeTarget", "Page.handleJavaScriptDialog", "Page.addScriptToEvaluateOnNewDocument", "Target.setAutoAttach", "Runtime.runIfWaitingForDebugger"].to_vec()
+        assert acts[0].params == "{\"targetId\":\"P\"}" && acts[1].params == "{\"accept\":false}" && acts[2].session == "I"
+        // A crashed page is gone, and its engine still works.
+        chrome_says("{\"method\":\"Target.targetCrashed\",\"params\":{\"targetId\":\"T\"}}")
+        WebkitEngine.turn(1)
+        assert engine_events() == [WebkitEvent.Gone] && ChromiumState.ended().is_none()
+    } }
+}
+
+priv fn cast_frame(data: str, ack: u64) -> str {
+    "{\"method\":\"Page.screencastFrame\",\"sessionId\":\"S\",\"params\":{\"data\":\"${data}\",\"metadata\":{},\"sessionId\":${ack}}}"
+}
+
+test "browser linux: a picture is taken only when asked for, at the asked size, and never kept as old" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        let _ = engine_events()
+        WebkitEngine.configure(WebkitSetup { width: 2, height: 1, rate_num: 30, rate_den: 1, zoom: 150, transparent: true, audio: false, interactive: true, connections: false, css: "a{b:c}" })
+        let _ = chrome_shows("https://a.example/", "L1")
+        let _ = engine_events()
+        chrome_says(cast_frame("AAECAwQFBgc=", 1))
+        WebkitEngine.turn(1)
+        // Nobody asked: it is neither decoded nor acknowledged, so Chromium waits.
+        assert engine_events().is_empty() && Chrome.look().sizes.is_empty() && !(told().any { r => r.method == "Page.screencastFrameAck" })
+        assert !WebkitEngine.snapshot(9, 9) && WebkitEngine.snapshot(2, 1)
+        assert engine_events() == [WebkitEvent.Straight { pixels: [0u8, 1, 2, 3, 4, 5, 6, 7].to_vec() }]
+        WebkitEngine.turn(1)
+        assert told().any { r => r.method == "Page.screencastFrameAck" && r.params == "{\"sessionId\":1}" }
+        // One of another size, or no base64 at all, is no picture.
+        assert WebkitEngine.snapshot(2, 1)
+        chrome_says(cast_frame("AAEC", 2))
+        chrome_says(cast_frame("!!!!", 3))
+        WebkitEngine.turn(1)
+        assert engine_events().is_empty()
+        // A page at rest answers with nothing new, and stays on screen.
+        for _ in 0..5 { WebkitEngine.turn(100) }
+        assert engine_events() == [WebkitEvent.Picture { pixels: .None }]
+    } }
+}
+
+test "browser linux: a hung, heavy, unsandboxed, garbled or dead engine ends the helper with a code the host can name" {
+    let cases: Vec<(str, ChromiumEnd, BrowserFault)> = [
+        ("hung", .Hung, .Hung), ("heavy", .Memory, .Memory), ("bare", .Sandbox, .Unsandboxed), ("garbled", .Garbled, .Engine), ("dead", .Gone, .Engine),
+    ]
+    for case in cases {
+        provide { FakeChrome } { provide { ChromiumEngineLayer } {
+            chrome_ready()
+            let _ = engine_events()
+            match case.0 {
+                "heavy" => Chrome.with { mut s => s.health = .Heavy },
+                "bare" => Chrome.with { mut s => s.health = .Bare },
+                "garbled" => chrome_says("{{"),
+                "dead" => Chrome.with { mut s => s.closed = true },
+                _ => (),
+            }
+            let turns: u64 = 0
+            while ChromiumState.ended().is_none() && turns < 200 {
+                WebkitEngine.turn(100)
+                turns += 1
+            }
+            assert ChromiumState.ended() == .Some(case.1) && WebkitEngine.event() == .Some(.Unfit)
+            assert browser_exit_fault(.Code { code: case.1.exit_code() }) == case.2
+            if case.0 == "hung" { assert turns >= CHROMIUM_HANG_MS / 100 && turns < CHROMIUM_HANG_MS / 100 + 15 }
+            ChromiumState.finish()
+            assert Chrome.look().ends == 1
+        } }
+    }
+    // A page whose scripts do answer is left alone, and its process is looked for once.
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        for _ in 0..200 {
+            WebkitEngine.turn(100)
+            for r in told() { if r.method == "Runtime.evaluate" { chrome_says("{\"id\":${r.id},\"result\":{\"result\":{\"type\":\"number\"}}}") } }
+        }
+        assert ChromiumState.ended().is_none()
+        let looks = Chrome.look().looks
+        assert looks.len() >= 8 && looks[0] && !looks[1]
+        // It closes by order, so that a kept profile is written.
+        ChromiumState.finish()
+        assert told().any { r => r.method == "Browser.close" }
+    } }
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        Chrome.with { mut s => { s.closed = true; s.complaint = true } }
+        WebkitEngine.begin("")
+        WebkitEngine.turn(1)
+        assert ChromiumState.ended() == .Some(.Sandbox)
+    } }
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        Chrome.with { mut s => s.starts = false }
+        WebkitEngine.begin("")
+        assert ChromiumState.ended() == .Some(.Gone)
+    } }
+    assert browser_exit_fault(.Code { code: 25 }) == .NoEngine && browser_exit_fault(.Code { code: 1 }) == .Exited && browser_exit_fault(.Code { code: 0 }) == .Exited
+}
+
+priv fn hand(mut hands: ChromiumHands, event: WebkitInput) -> str { match chromium_event(mut hands, event) { .Some((_, params)) => params, .None => "" } }
+
+priv fn known_key(name: str) -> WebkitKey { webkit_key(name) ?? WebkitKey { code: 0, plain: 0, shifted: 0, flag: 0 } }
+
+test "browser linux: clicks, wheels, keys, chords and text become the commands Chromium expects" {
+    let hands = ChromiumHands {}
+    assert hand(mut hands, .Button { x: 3, y: 4, button: 0, down: true, clicks: 2 }) == "{\"type\":\"mousePressed\",\"x\":3,\"y\":4,\"button\":\"left\",\"buttons\":1,\"clickCount\":2,\"modifiers\":0}"
+    // A drag moves with the button down.
+    assert hand(mut hands, .Move { x: 5, y: 6 }).contains("\"buttons\":1")
+    assert hand(mut hands, .Button { x: 5, y: 6, button: 0, down: false, clicks: 1 }).contains("\"buttons\":0")
+    assert hand(mut hands, .Scroll { x: 1, y: 2, dx: 0, dy: -400 }).contains("\"deltaY\":-400")
+    assert hand(mut hands, .Key { key: known_key("KeyA"), down: true, flags: 0 }).contains("\"code\":\"KeyA\",\"key\":\"a\",\"windowsVirtualKeyCode\":65,\"text\":\"a\"")
+    assert hand(mut hands, .Key { key: known_key("KeyA"), down: true, flags: WEBKIT_SHIFT }).contains("\"modifiers\":8,\"code\":\"KeyA\",\"key\":\"A\"")
+    // A chord types nothing.
+    let chord = hand(mut hands, .Key { key: known_key("KeyA"), down: true, flags: WEBKIT_CONTROL })
+    assert chord.contains("rawKeyDown") && chord.contains("\"modifiers\":2") && !chord.contains("\"text\"")
+    assert hand(mut hands, .Key { key: known_key("Enter"), down: true, flags: 0 }).contains("\"text\":\"\\r\"")
+    assert hand(mut hands, .Key { key: known_key("Enter"), down: false, flags: 0 }).contains("keyUp")
+    assert hand(mut hands, .Text("a\"b")) == "{\"text\":\"a\\\"b\"}"
+    // Every key FreeMix can send has a name in Chromium.
+    for (name, _) in CHROMIUM_KEYS { assert webkit_key(name).is_some() && chromium_key(known_key(name)).is_some() }
+    for name in ["KeyZ", "Digit0", "Digit9", "Numpad5"] { assert chromium_key(known_key(name)) is .Some((code, _)) && code == name }
+}
+
+/// A good environment with one row changed.
+priv fn plan_with(name: str, value: str) -> Option<ChromiumPlan> {
+    chromium_plan { asked =>
+        if asked == name { Option<str>.Some(value.clone()) }
+        else if asked == BROWSER_ENV_SPACE { .Some("/show/browser-profiles") }
+        else if asked == BROWSER_ENV_INPUT { .Some("7") }
+        else { .None }
+    }
+}
+
+test "browser linux: Chromium starts without a port, with its sandbox, and with nothing of this user's" {
+    let .Some(plan) = plan_with("", "") else { assert false; return }
+    assert plan == ChromiumPlan { space: "/show/browser-profiles", input: 7 } && plan.sandbox && !plan.keep && plan.profile() == "/show/browser-profiles/input-7"
+    let spec = chromium_start(plan, "/opt/chromium", 4_100, chromium_cores("0-7"))
+    let line = ""
+    for word in spec.args { line.push("${word} ") }
+    assert spec.program == "/bin/sh" && spec.args[3] == "4,5,6,7" && spec.args[4] == "/opt/chromium"
+    for word in ["--headless=new", "--remote-debugging-pipe", "--user-data-dir=/show/browser-profiles/input-7", "--proxy-server=socks5://127.0.0.1:4100",
+        "--proxy-bypass-list=<-loopback>", "--mute-audio"] { assert spec.args.contains(word) }
+    assert !line.contains("--no-sandbox") && !line.contains("remote-debugging-port") && !line.contains("disable-web-security")
+    let .Some(env) = spec.env else { assert false; return }
+    assert env.contains("HOME=/show/browser-profiles/input-7") && env.contains("DBUS_SESSION_BUS_ADDRESS=disabled:")
+    for row in env { assert !row.starts_with("FREEMIX") }
+    let bare = plan.clone()
+    bare.sandbox = false
+    assert chromium_start(bare, "/opt/chromium", 1, []).args.contains("--no-sandbox")
+    // What is wrong in the environment stops the helper.
+    for wrong in [("FREEMIX_BROWSER_SPACE", "relative"), ("FREEMIX_BROWSER_SPACE", "/a/../b"), ("FREEMIX_BROWSER_INPUT", "0"), ("FREEMIX_BROWSER_MEMORY_MIB", "1"),
+        ("FREEMIX_BROWSER_MEMORY_MIB", "x"), ("FREEMIX_BROWSER_ENGINE", "chromium")] {
+        assert plan_with(wrong.0, wrong.1).is_none()
+    }
+    let kept = plan_with(BROWSER_ENV_PROFILE, "renew")
+    assert kept is .Some(p) && p.keep && p.renew
+    assert plan_with(BROWSER_ENV_SANDBOX, "off") is .Some(p) && !p.sandbox
+    assert sandbox_complaint("FATAL: No usable sandbox!") && sandbox_complaint("Running as root without --no-sandbox is not supported.") && !sandbox_complaint("GPU stall")
+}
+
+test "browser linux: process, memory, core and socket tables are read as the kernel writes them" {
+    assert chromium_cores("0-3,8\n") == [0u64, 1, 2, 3, 8].to_vec() && chromium_cores("3-1").is_empty() && chromium_cores("0-99999999").is_empty() && chromium_cores("x").is_empty()
+    // Few cores are all shared; many are dealt out by input.
+    assert chromium_core_list(chromium_cores("0-3"), 1) == "" && chromium_core_list(chromium_cores("0-5"), 1) == "4,5,0,1"
+    assert process_row("42 (chrome (x) y) S 7 42 42 0") == .Some(ProcessRow { id: 42, parent: 7 }) && process_row("42 chrome S 7").is_none() && process_row("").is_none()
+    let rows = [ProcessRow { id: 9, parent: 5 }, ProcessRow { id: 5, parent: 2 }, ProcessRow { id: 3, parent: 1 }, ProcessRow { id: 2, parent: 9 }].to_vec()
+    assert process_tree(rows, 2) == [2u64, 5, 9].to_vec()
+    assert process_pages("1000 300 120 1 0 5 0\n") == .Some((180u64, 120u64)) && process_pages("1 2").is_none()
+    assert process_confined("Name:\tx\nNSpid:\t812\t4\nSeccomp:\t2\nSeccomp_filters:\t3\n")
+    assert !process_confined("NSpid:\t812\nSeccomp:\t2\n") && !process_confined("NSpid:\t812\t4\nSeccomp:\t0\n") && !process_confined("")
+    let status = "Name:\tx\nUid:\t1000\t1001\t1000\t1000\nCpus_allowed_list:\t2-4\n"
+    assert status_user(status) == .Some(1_001) && status_cores(status) == [2u64, 3, 4].to_vec() && status_user("").is_none()
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n   0: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 1\n   1: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1001        0 2\n"
+    // The row of the caller's own end counts, not that of the proxy's.
+    assert socket_owner(table, 50_000, 8_080) == .Some(1_001) && socket_owner(table, 50_001, 8_080).is_none() && socket_owner("", 1, 2).is_none()
+}
+
+test "browser linux: with every request held, the host's word opens private places and nothing else does" {
+    provide { SceneLayer } {
+        let h = WebkitHelper.start(WebkitWays { holds: true })?
+        happen(.Prepared)
+        step(mut h, 1)?
+        happen(.Request { ticket: 900, url: "http://freemix-probe.example/", purpose: 0 })
+        // This engine sends no password. Its layer returns only its own connections.
+        let hello = b"\x05\x01\x00".to_vec()
+        hello.push_bytes(socks(WEBKIT_PROBE_HOST, 80, b""))
+        let _ = connect(hello)
+        step(mut h, 2)?
+        happen(.Failed { page: 1 })
+        step(mut h, 1)?
+        happen(.Finished { page: 2 })
+        step(mut h, 1)?
+        // This engine's pictures have red first.
+        let painted = test_picture(true, true)
+        for i in 0..painted.len() / 4 {
+            let blue = painted[i * 4]
+            painted[i * 4] = painted[i * 4 + 2]
+            painted[i * 4 + 2] = blue
+        }
+        happen(.Straight { pixels: painted })
+        step(mut h, 1)?
+        let ready = said()?
+        assert ready.len() == 1 && ready[0].kind == BROWSER_IN_READY && std.bytes.load_u32_le(ready[0].body, 4) & BROWSER_CAN_ASK != 0
+        order(BROWSER_OUT_CONFIGURE, 0, configure_body(5))
+        order(BROWSER_OUT_NAVIGATE, 1, b"http://overlay.example/")
+        step(mut h, 2)?
+        let _ = said()?
+        Scene.with { mut s => { s.decisions.clear(); s.answer = ["10.0.0.8"] } }
+        happen(.Request { ticket: 1, url: "http://overlay.example/", purpose: 0 })
+        happen(.Request { ticket: 2, url: "file:///etc/passwd", purpose: 2 })
+        step(mut h, 3)?
+        // The file is refused here; the private address is the host's to judge.
+        assert Scene.look().decisions == [Decision { ticket: 2, allow: false }]
+        let questions = asked(said()?)?
+        assert questions.len() == 1 && questions[0].purpose == 0 && questions[0].url == "http://overlay.example/"
+        verdict(questions[0].id, true, 1_000_000)
+        step(mut h, 2)?
+        assert Scene.look().decisions.len() == 2 && Scene.look().decisions[1].allow
+    }
+}

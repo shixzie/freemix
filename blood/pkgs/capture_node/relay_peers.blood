@@ -92,6 +92,10 @@ pub enum RelayStoreError {
     /// The key is paired under another name.
     KeyUsed
     Unknown
+    /// No node with this code has asked to be paired.
+    NotSeen
+    /// The name belongs to another code by now.
+    Changed
 }
 
 pub fn RelayStoreError.message(e: RelayStoreError) -> str {
@@ -103,6 +107,8 @@ pub fn RelayStoreError.message(e: RelayStoreError) -> str {
         .Taken => "that node id is paired with another code; add --replace to change it",
         .KeyUsed => "that code is paired under another node id; revoke that one first",
         .Unknown => "no node with that id is paired",
+        .NotSeen => "no node with this code has asked; start it, then compare the code that it shows",
+        .Changed => "that node id has another code by now; read the list again",
     }
 }
 
@@ -189,6 +195,13 @@ pub struct RelayRoster {
 
 @derive(Copy, Eq)
 pub struct RelayKnock { pub code: RelayCode, pub seen_at_ms: u64 }
+
+/// Everything about pairing that an operator may see.
+pub struct RelayBook {
+    pub code: RelayCode
+    pub roster: RelayRoster
+    pub waiting: Vec<RelayKnock>
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -299,7 +312,7 @@ pub fn relay_approve(dir: str, node: RelayPaired, replace: bool) needs { std.sys
 }
 
 /// Ends a pairing. A running studio closes the node's connection at once.
-pub fn relay_revoke(dir: str, id: str) needs { std.sys.Fs } fails { RelayStoreError } {
+pub fn relay_revoke(dir: str, id: str, only: Option<RelayCode> = .None) needs { std.sys.Fs } fails { RelayStoreError } {
     let home = freemix.persistence.private_dir(dir) catch { _ => fail RelayStoreError.Storage }
     try {
         std.sys.Fs.with_lock(relay_file(home, "lock"), .Exclusive) {
@@ -307,6 +320,7 @@ pub fn relay_revoke(dir: str, id: str) needs { std.sys.Fs } fails { RelayStoreEr
             let old: Option<RelayCode> = .None
             for n in r.nodes { if n.id == id { old = .Some(n.code) } }
             let .Some(code) = old else { fail RelayStoreError.Unknown }
+            if only is .Some(meant) && meant != code { fail RelayStoreError.Changed }
             r.nodes.retain { n => n.id != id }
             relay_bar(mut r, code)
             relay_save_roster(home, r)?
@@ -435,6 +449,11 @@ priv fn relay_look(mut s: RelayStudio, dir: str) needs { std.sys.Fs, std.sys.Clo
     }
 }
 
+/// After a change made here: the next question reads the list.
+priv fn relay_look_again(mut s: RelayStudio) {
+    s.looked_ns = .None
+}
+
 priv fn relay_knocked(mut s: RelayStudio, node: RelayCode, at_ms: u64) {
     for k in s.knocks { if k.code == node { return } }
     if s.knocks.len() >= RELAY_MAX_WAITING { let _ = s.knocks.try_remove(0) }
@@ -503,5 +522,30 @@ pub layer RelaySeal.Studio(config: RelayStudioConfig): RelaySeal, RelayGate, Rel
             }
             Option<RelayGrant>.None
         }
+    }
+
+    fn book() -> Option<RelayBook> {
+        let .Some(dir) = config.dir else { return .None }
+        state.with { mut s =>
+            relay_look(mut s, dir)
+            if s.identity is .Some(i) { Option.Some(RelayBook { code: i.code, roster: s.roster.clone(), waiting: s.knocks.clone() }) }
+            else { Option<RelayBook>.None }
+        }
+    }
+    // The files are written without the lock, which the show also takes.
+    fn pair(node: RelayPaired, replace: bool) fails { RelayStoreError } {
+        let .Some(dir) = config.dir else { fail RelayStoreError.Storage }
+        let seen = state.with { mut s =>
+            relay_look(mut s, dir)
+            (s.knocks.any { k => k.code == node.code }) || s.roster.revoked.contains(node.code) || (s.roster.nodes.any { n => n.code == node.code })
+        }
+        if !seen { fail RelayStoreError.NotSeen }
+        relay_approve(dir, RelayPaired { paired_at_ms: relay_wall_ms(), ..node.clone() }, replace)?
+        state.with { mut s => relay_look_again(mut s) }
+    }
+    fn unpair(id: str, code: RelayCode) fails { RelayStoreError } {
+        let .Some(dir) = config.dir else { fail RelayStoreError.Storage }
+        relay_revoke(dir, id, .Some(code))?
+        state.with { mut s => relay_look_again(mut s) }
     }
 }

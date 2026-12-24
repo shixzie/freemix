@@ -1,0 +1,10 @@
+namespace freemix.devices
+
+test "hostile: a window title with a backslash before any characters is read" {
+    // xprop escapes only what it chooses to, and the title is the other program's text.
+    for (value, want) in [("\"\\aé\"", "aé"), ("\"\\1é\"", "1é"), ("\"\\12é\"", "12é"), ("\"\\é\"", "é"), ("\"\\日本\"", "日本"), ("\"\\303\\251\"", "é"), ("\"a\\\"b\"", "a\"b")] {
+        let read = quoted(value)
+        if read.len() != 1 || read[0] != want { std.test.fail_msg("${value}: ${read.len()}") }
+    }
+    for open in ["\"\\", "\"\\é", "\"\\3", "\\", "é\\\""] { let _ = quoted(open) }
+}

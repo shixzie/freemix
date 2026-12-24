@@ -4,6 +4,7 @@ Package {
     name: "freemix.live_web"
     ffi: Ffi {}
     deps: [
+        Dep { name: "freemix.catalog" }
         Dep { name: "freemix.network" }
     ]
 }

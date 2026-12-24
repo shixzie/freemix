@@ -1,0 +1,252 @@
+/// Turns stored picture samples into sRGB through an ICC profile or a set of primaries: relative
+/// colorimetric, no black point compensation, colours outside sRGB clipped in linear light.
+namespace freemix.color
+
+/// White and primaries as xy chromaticities.
+@derive(Copy, Eq, Show)
+pub struct IccPrimaries {
+    pub white: (f64, f64)
+    pub red: (f64, f64)
+    pub green: (f64, f64)
+    pub blue: (f64, f64)
+}
+
+pub const ICC_SRGB_PRIMARIES: IccPrimaries = IccPrimaries {
+    white: (0.3127, 0.3290), red: (0.64, 0.33), green: (0.30, 0.60), blue: (0.15, 0.06)
+}
+
+/// The white of the profile connection space.
+priv const ICC_D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+
+/// Converts samples of one kind. Open it once for each picture.
+pub struct IccTransform {
+    pub channels: u64
+    /// The largest sample: 255 or 65535.
+    pub top: u64
+    /// Changes no colour by more than one 8-bit step, so the stored samples already are sRGB.
+    pub is_srgb: bool = false
+    /// The input curves for every sample value, one channel after another.
+    priv curves: Vec<f32>
+    priv body: IccBody
+    priv connection: IccConnection
+    /// From inputs with primaries, or else from XYZ, to linear sRGB.
+    priv matrix: [f64; 9]
+    /// The least linear value that rounds to each 8-bit sRGB code.
+    priv steps: Vec<f64>
+    /// The code to start looking from, by the value's place in [0, 1].
+    priv starts: Vec<u8>
+}
+
+priv const ICC_STARTS: u64 = 1024
+
+/// `a * b`, row by row.
+priv fn icc_times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0; 9]
+    for r in 0..3 { for c in 0..3 { out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] } }
+    out
+}
+
+@inline
+priv fn icc_apply(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+}
+
+priv fn icc_inverse(m: [f64; 9]) -> Option<[f64; 9]> {
+    let a = m[4] * m[8] - m[5] * m[7]
+    let b = m[5] * m[6] - m[3] * m[8]
+    let c = m[3] * m[7] - m[4] * m[6]
+    let d = m[0] * a + m[1] * b + m[2] * c
+    if !(std.f64.abs(d) > 1.0e-9) { return .None }
+    .Some([a / d, (m[2] * m[7] - m[1] * m[8]) / d, (m[1] * m[5] - m[2] * m[4]) / d,
+        b / d, (m[0] * m[8] - m[2] * m[6]) / d, (m[2] * m[3] - m[0] * m[5]) / d,
+        c / d, (m[1] * m[6] - m[0] * m[7]) / d, (m[0] * m[4] - m[1] * m[3]) / d])
+}
+
+priv fn icc_xyz(xy: (f64, f64)) -> [f64; 3] { [xy.0 / xy.1, 1.0, (1.0 - xy.0 - xy.1) / xy.1] }
+
+priv const ICC_BRADFORD: [f64; 9] = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+
+/// Linear RGB with these primaries to XYZ, with their white adapted to D50 by the Bradford method.
+priv fn icc_rgb_to_d50(p: IccPrimaries) -> Option<[f64; 9]> {
+    for xy in [p.white, p.red, p.green, p.blue] {
+        if !(xy.1 > 0.0001) || !(xy.0 >= 0.0) || xy.0 > 1.0 || xy.1 > 1.0 { return .None }
+    }
+    let (r, g, b, w) = (icc_xyz(p.red), icc_xyz(p.green), icc_xyz(p.blue), icc_xyz(p.white))
+    let m: [f64; 9] = [r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]]
+    let .Some(back) = icc_inverse(m) else { return .None }
+    let s = icc_apply(back, w)
+    for row in 0..3 { for c in 0..3 { m[row * 3 + c] = m[row * 3 + c] * s[c] } }
+    let .Some(cone) = icc_inverse(ICC_BRADFORD) else { return .None }
+    let from = icc_apply(ICC_BRADFORD, w)
+    let to = icc_apply(ICC_BRADFORD, ICC_D50)
+    let scaled = ICC_BRADFORD
+    for row in 0..3 {
+        if !(from[row] > 0.0001) { return .None }
+        for c in 0..3 { scaled[row * 3 + c] = scaled[row * 3 + c] * to[row] / from[row] }
+    }
+    .Some(icc_times(icc_times(cone, scaled), m))
+}
+
+priv fn icc_srgb_decode(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+priv fn icc_srgb_encode(v: f64) -> f64 {
+    let x = icc_unit(v)
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn icc_build(move profile: IccProfile, top: u64) -> IccTransform fails { IccFault } {
+    if top != 255 && top != 65535 { fail IccFault.Method }
+    let .Some(srgb) = icc_rgb_to_d50(ICC_SRGB_PRIMARIES) else { fail IccFault.Damaged }
+    let .Some(matrix) = icc_inverse(srgb) else { fail IccFault.Damaged }
+    if profile.body is .Primaries(m) { matrix = icc_times(matrix, m) }
+    let curves: Vec<f32> = Vec.with_capacity(profile.channels * (top + 1))
+    for c in profile.curves {
+        for i in 0..=top { curves.push(c.at(i.to_f64() / top.to_f64()).to_f32()) }
+    }
+    let steps: Vec<f64> = [0.0]
+    for i in 1..256u64 { steps.push(icc_srgb_decode((i.to_f64() - 0.5) / 255.0)) }
+    let starts: Vec<u8> = []
+    let code: u64 = 0
+    for i in 0..=ICC_STARTS {
+        while code < 255 && i.to_f64() / ICC_STARTS.to_f64() >= steps[code + 1] { code += 1 }
+        starts.push(code.to_u8())
+    }
+    let t = IccTransform { channels: profile.channels, top, curves: move curves, body: move profile.body,
+        connection: profile.connection, matrix, steps: move steps, starts: move starts }
+    t.is_srgb = icc_changes_nothing(t)
+    t
+}
+
+/// A transform for samples from 0 to `top`, which is 255 or 65535.
+pub fn IccTransform.open(profile: [u8], top: u64) -> IccTransform fails { IccFault } { icc_build(icc_open(profile)?, top)? }
+
+/// For pictures that name their primaries and tone curve instead of holding a profile. Gray pictures
+/// have the white of `primaries`, so only the curve counts.
+pub fn IccTransform.from_primaries(primaries: IccPrimaries, curve: IccCurve, channels: u64, top: u64) -> IccTransform fails { IccFault } {
+    if channels == 1 {
+        return icc_build(IccProfile { channels, connection: .Xyz, curves: [curve.clone()], body: .Neutral }, top)?
+    }
+    if channels != 3 { fail IccFault.Space }
+    let .Some(m) = icc_rgb_to_d50(primaries) else { fail IccFault.Damaged }
+    icc_build(IccProfile { channels, connection: .Xyz, curves: [curve.clone(), curve.clone(), curve.clone()], body: .Primaries(m) }, top)?
+}
+
+/// Where `x` lies between two of `side` points.
+@inline
+priv fn icc_place(x: f64, side: u64) -> (u64, f64) {
+    let place = icc_unit(x) * (side - 1).to_f64()
+    let i = std.num.min<u64>(place.to_u64(), side - 2)
+    (i, place - i.to_f64())
+}
+
+/// Tetrahedral interpolation over the last three inputs. `at` is the first number of their grid.
+priv fn icc_tetrahedron(points: [f32], sides: [u64; 3], at: u64, x: [f64; 3]) -> [f64; 3] {
+    let steps: [u64; 3] = [sides[1] * sides[2] * 3, sides[2] * 3, 3]
+    let part: [f64; 3] = [0.0; 3]
+    let corner = at
+    for i in 0..3 {
+        let (n, f) = icc_place(x[i], sides[i])
+        corner += n * steps[i]
+        part[i] = f
+    }
+    // Walk from the low corner to the high one, along the axis with the most left first.
+    let order: [u64; 3] = [0, 1, 2]
+    if part[order[0]] < part[order[1]] { order = [1, 0, 2] }
+    if part[order[1]] < part[order[2]] { order = [order[0], order[2], order[1]] }
+    if part[order[0]] < part[order[1]] { order = [order[1], order[0], order[2]] }
+    let out: [f64; 3] = [0.0; 3]
+    let weight = 1.0
+    for i in 0..4u64 {
+        let next = if i < 3 { part[order[i]] } else { 0.0 }
+        for c in 0..3 { out[c] = out[c] + points[corner + c].to_f64() * (weight - next) }
+        weight = next
+        if i < 3 { corner += steps[order[i]] }
+    }
+    out
+}
+
+priv fn icc_lookup(table: IccTable, channels: u64, x: [f64; 4]) -> [f64; 3] {
+    let out: [f64; 3] = [x[0], x[1], x[2]]
+    let g = table.grid
+    if channels == 3 && g[0] > 0 { out = icc_tetrahedron(table.points, [g[0], g[1], g[2]], 0, out) }
+    if channels == 4 {
+        // Straight between the two nearest values of the first ink.
+        let (n, part) = icc_place(x[0], g[0])
+        let rest: [f64; 3] = [x[1], x[2], x[3]]
+        let size = g[1] * g[2] * g[3] * 3
+        let low = icc_tetrahedron(table.points, [g[1], g[2], g[3]], n * size, rest)
+        let high = icc_tetrahedron(table.points, [g[1], g[2], g[3]], (n + 1) * size, rest)
+        for i in 0..3 { out[i] = low[i] + (high[i] - low[i]) * part }
+    }
+    if table.middle.len() == 3 { for i in 0..3 { out[i] = table.middle[i].at(out[i]) } }
+    if table.matrix is .Some(m) {
+        let v = out
+        for i in 0..3 { out[i] = m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2] + m[9 + i] }
+    }
+    if table.last.len() == 3 { for i in 0..3 { out[i] = table.last[i].at(out[i]) } }
+    out
+}
+
+priv fn icc_lab_to_xyz(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let y = (l + 16.0) / 116.0
+    let f: [f64; 3] = [y + a / 500.0, y, y - b / 200.0]
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        let t = f[i]
+        out[i] = ICC_D50[i] * if t <= 24.0 / 116.0 { 108.0 / 841.0 * (t - 16.0 / 116.0) } else { t * t * t }
+    }
+    out
+}
+
+/// Linear sRGB, not yet clipped. Samples above `top` count as `top`.
+priv fn icc_linear(t: IccTransform, samples: [u64; 4]) -> [f64; 3] {
+    let x: [f64; 4] = [0.0; 4]
+    for i in 0..t.channels { x[i] = t.curves[i * (t.top + 1) + std.num.min<u64>(samples[i], t.top)].to_f64() }
+    match t.body {
+        .Primaries(_) => icc_apply(t.matrix, [x[0], x[1], x[2]])
+        .Neutral => {
+            let y = if t.connection == .Xyz { x[0] } else { icc_lab_to_xyz(x[0] * 100.0, 0.0, 0.0)[1] }
+            [y, y, y]
+        }
+        .Table(table) => {
+            let v = icc_lookup(table, t.channels, x)
+            icc_apply(t.matrix, match t.connection {
+                .Xyz => [v[0] * 65535.0 / 32768.0, v[1] * 65535.0 / 32768.0, v[2] * 65535.0 / 32768.0]
+                .Lab => icc_lab_to_xyz(v[0] * 100.0, v[1] * 255.0 - 128.0, v[2] * 255.0 - 128.0)
+                .LabOld => icc_lab_to_xyz(v[0] * 6553500.0 / 65280.0, v[1] * 65535.0 / 256.0 - 128.0, v[2] * 65535.0 / 256.0 - 128.0)
+            })
+        }
+    }
+}
+
+/// One pixel as 8-bit sRGB, rounded to nearest. CMYK samples count ink, so 0 is bare paper.
+pub fn IccTransform.pixel(t: IccTransform, samples: [u64; 4]) -> [u8; 3] {
+    let v = icc_linear(t, samples)
+    let out: [u8; 3] = [0, 0, 0]
+    for i in 0..3 {
+        let x = icc_unit(v[i])
+        let code = t.starts[(x * ICC_STARTS.to_f64()).to_u64()].to_u64()
+        while code < 255 && x >= t.steps[code + 1] { code += 1 }
+        out[i] = code.to_u8()
+    }
+    out
+}
+
+/// Tries every gray and an even spread of colours.
+priv fn icc_changes_nothing(t: IccTransform) -> bool {
+    if t.channels == 4 { return false }
+    let unit = t.top / 255
+    for i in 0..256u64 { if !icc_kept(t, i, i, i, unit) { return false } }
+    if t.channels == 1 { return true }
+    for r in 0..9u64 { for g in 0..9u64 { for b in 0..9u64 {
+        if !icc_kept(t, r * 255 / 8, g * 255 / 8, b * 255 / 8, unit) { return false }
+    } } }
+    true
+}
+
+priv fn icc_kept(t: IccTransform, r: u64, g: u64, b: u64, unit: u64) -> bool {
+    let v = icc_linear(t, [r * unit, g * unit, b * unit, 0])
+    let want: [u64; 3] = [r, g, b]
+    for i in 0..3 { if std.f64.abs(icc_srgb_encode(v[i]) * 255.0 - want[i].to_f64()) > 1.0 { return false } }
+    true
+}

@@ -23,6 +23,8 @@ pub struct ReplayStoreConfig {
     /// Real absolute directories whose recordings events may refer to. Nothing in them is ever written
     /// or deleted, and they do not count in `max_bytes`.
     pub recordings: Vec<str> = []
+    /// Real absolute directory whose files may play under reels.
+    pub music: Option<str> = .None
 }
 
 /// One captured frame. Times are nanoseconds on the clock all cameras share.
@@ -130,6 +132,7 @@ pub fn check_replay_config(c: ReplayStoreConfig) fails { ReplayIoError } {
     for dir in c.recordings {
         if !dir.starts_with("/") || dir.len() > 800 { bad_config("a recording directory must be absolute")? }
     }
+    if c.music is .Some(dir) { if !dir.starts_with("/") || dir.ends_with("/") || dir.len() > 800 { bad_config("the music directory must be absolute")? } }
     if c.segment_ns < 100_000_000 || c.segment_ns > 60_000_000_000 { bad_config("segment_ns must be 0.1 s to 60 s")? }
     if c.segment_bytes < 4096 || c.segment_bytes > 68_719_476_736 { bad_config("segment_bytes must be 4 KiB to 64 GiB")? }
     if c.max_age_ns < c.segment_ns || c.max_age_ns > 2_592_000_000_000_000 { bad_config("max_age_ns must be segment_ns to 30 days")? }

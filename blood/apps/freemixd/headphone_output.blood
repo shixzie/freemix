@@ -82,10 +82,14 @@ priv struct HeadphoneOutput {
     program: HelperProgram
     rate: freemix.types.FrameRate
     config: freemix.audio.SourceSyncConfig
-    left: freemix.audio.SourceSyncState
-    right: freemix.audio.SourceSyncState
-    left_block: Vec<f32>
-    right_block: Vec<f32>
+    /// Two for the headphones, up to 16 for the output patch.
+    channels: u64
+    /// One queue and one block for each channel. All queues get and give the
+    /// same frames, so they correct alike.
+    queues: Vec<freemix.audio.SourceSyncState>
+    blocks: Vec<Vec<f32>>
+    /// The PulseAudio sink. None is CoreAudio.
+    sink: Option<str> = .None
     stage: OutputStage = .Off
     child: Option<u64> = .None
     retiring: Vec<u64> = []
@@ -97,6 +101,8 @@ priv struct HeadphoneOutput {
     /// Frames put in `pending` since the child started.
     generated: u64 = 0
     packets: u64 = 0
+    /// Bytes the pipe has taken since the child started.
+    piped: u64 = 0
     opened_ms: u64 = 0
     moved_ms: u64 = 0
     attempts: u64 = 0
@@ -114,7 +120,8 @@ pub struct HeadphoneOutputStatus {
     fault: Option<str> = .None
     retries: u64 = 0
     buffered_frames: u64 = 0
-    /// Not yet accepted by the device.
+    /// Not yet accepted by the device. For a PulseAudio sink, the size of the
+    /// pipe before it.
     in_flight_frames: u64 = 0
     correction_ppm: i64 = 0
     underruns: u64 = 0
@@ -142,12 +149,21 @@ priv fn output_side(config: freemix.audio.SourceSyncConfig) -> freemix.audio.Sou
     freemix.audio.SourceSyncState.new(config, 1) catch { _ => fail MediaError { message: "cannot prepare headphone audio" } }
 }
 
-priv fn make_headphones(device: str, program: HelperProgram, rate: freemix.types.FrameRate) -> HeadphoneOutput fails { MediaError } {
+priv fn output_sides(config: freemix.audio.SourceSyncConfig, channels: u64) -> Vec<freemix.audio.SourceSyncState> fails { MediaError } {
+    let out: Vec<freemix.audio.SourceSyncState> = []
+    for _ in 0..channels { out.push(output_side(config)?) }
+    move out
+}
+
+priv fn make_output(device: str, program: HelperProgram, rate: freemix.types.FrameRate, channels: u64) -> HeadphoneOutput fails { MediaError } {
     let config = output_queue(rate)?
-    HeadphoneOutput {
-        device: device.clone(), program: program.clone(), rate, config, left: output_side(config)?, right: output_side(config)?,
-        left_block: Vec.filled(OUTPUT_MOST, 0.0f32), right_block: Vec.filled(OUTPUT_MOST, 0.0f32),
-    }
+    let blocks: Vec<Vec<f32>> = []
+    for _ in 0..channels { blocks.push(Vec.filled(OUTPUT_MOST, 0.0f32)) }
+    HeadphoneOutput { device: device.clone(), program: program.clone(), rate, config, channels, queues: output_sides(config, channels)?, blocks: move blocks }
+}
+
+priv fn make_headphones(device: str, program: HelperProgram, rate: freemix.types.FrameRate) -> HeadphoneOutput fails { MediaError } {
+    make_output(device, program, rate, 2)?
 }
 
 /// None without a grant. Nothing is started before the first `pump`.
@@ -170,14 +186,12 @@ priv fn headphones_granted(o: HeadphoneOutput, project: freemix.model.Project) -
 /// Queue one finished headphone block. Never waits and never grows. A block
 /// that cannot be played now is dropped, so a recovered device starts live.
 priv fn push_headphones(mut o: HeadphoneOutput, block: [f32]) {
-    let n = block.len() / 2
-    if o.stage != .Playing || block.len() % 2 != 0 || n == 0 || n > OUTPUT_MOST { return }
-    for f in 0..n {
-        o.left_block[f] = ear_sample(block[2 * f])
-        o.right_block[f] = ear_sample(block[2 * f + 1])
+    let n = block.len() / o.channels
+    if o.stage != .Playing || block.len() % o.channels != 0 || n == 0 || n > OUTPUT_MOST { return }
+    for c in 0..o.channels {
+        for f in 0..n { o.blocks[c][f] = ear_sample(block[o.channels * f + c]) }
+        let _ = o.queues[c].push_block(o.blocks[c][0..n])
     }
-    let _ = o.left.push_block(o.left_block[0..n])
-    let _ = o.right.push_block(o.right_block[0..n])
 }
 
 priv fn ear_sample(v: f32) -> f32 {
@@ -198,21 +212,23 @@ priv fn close_output(mut o: HeadphoneOutput) needs { freemix.process.Processes }
 }
 
 priv fn start_output(mut o: HeadphoneOutput, index: u64, now: u64)
-    needs { std.sys.Fs, freemix.process.Processes } fails { OutputFault } {
+    needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } fails { OutputFault } {
     if (try std.sys.Fs.lstat(o.program.path)) != .Ok(o.program.stamp) { fail OutputFault.Changed }
     let child = freemix.process.Processes.start(freemix.process.ProcSpec {
-        program: o.program.path.clone(), args: headphone_args(index), stdin: true, stderr_limit: OUTPUT_LOG_BYTES,
-        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]),
+        program: o.program.path.clone(), args: if o.sink is .Some(sink) { sink_args(sink, o.channels) } else { headphone_args(index, o.channels) },
+        stdin: true, stdin_bytes: if o.sink.is_some() { SINK_PIPE * o.channels * 4 } else { 0 }, stderr_limit: OUTPUT_LOG_BYTES,
+        env: .Some(if o.sink.is_some() { sink_env() } else { ["PATH=/usr/bin:/bin", "LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"] }),
     }) catch { _ => fail OutputFault.Launch }
     o.child = .Some(child)
     o.log = OutputLog {}
     o.packets = 0
+    o.piped = 0
     o.stage = .Opening
     o.opened_ms = now
     o.moved_ms = now
     // FFmpeg opens the device on its first audio. That is silence.
     o.pending.clear()
-    for _ in 0..OUTPUT_LEAD * 8 { o.pending.push(0u8) }
+    for _ in 0..OUTPUT_LEAD * 4 * o.channels { o.pending.push(0u8) }
     o.sent = 0
     o.generated = OUTPUT_LEAD
 }
@@ -223,7 +239,10 @@ priv fn flush_output(mut o: HeadphoneOutput, child: u64) -> bool
     if o.sent == o.pending.len() { return true }
     let moved = freemix.process.Processes.write(child, .Stdin, o.pending[o.sent..]) catch { _ => fail OutputFault.Transport }
     match moved {
-        .Moved { bytes } => o.sent += bytes,
+        .Moved { bytes } => {
+            o.sent += bytes
+            o.piped += bytes
+        },
         .Blocked => (),
         .Closed => fail OutputFault.Lost,
     }
@@ -236,23 +255,28 @@ priv fn fill_output(mut o: HeadphoneOutput) {
     let waiting = o.generated - o.packets * OUTPUT_PACKET
     if waiting + 240 > OUTPUT_LEAD { return }
     let n = std.num.min<u64>(OUTPUT_LEAD - waiting, OUTPUT_MOST)
-    let _ = o.left.pull_block(mut o.left_block[0..n])
-    let _ = o.right.pull_block(mut o.right_block[0..n])
+    pull_output(mut o, n)
+}
+
+priv fn pull_output(mut o: HeadphoneOutput, n: u64) {
+    for c in 0..o.channels { let _ = o.queues[c].pull_block(mut o.blocks[c][0..n]) }
     o.pending.clear()
     o.sent = 0
-    for f in 0..n {
-        o.pending.push_u32_le(o.left_block[f].to_bits())
-        o.pending.push_u32_le(o.right_block[f].to_bits())
-    }
+    for f in 0..n { for c in 0..o.channels { o.pending.push_u32_le(o.blocks[c][f].to_bits()) } }
     o.generated += n
 }
 
 priv fn service_output(mut o: HeadphoneOutput, child: u64, now: u64)
-    needs { std.sys.Fs, freemix.process.Processes } fails { OutputFault } {
+    needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } fails { OutputFault } {
     let status = freemix.process.Processes.poll_once(child) catch { _ => fail OutputFault.Transport }
     if status.stderr_bytes != o.log.seen {
         let tail = freemix.process.Processes.stderr(child) catch { _ => fail OutputFault.Transport }
         read_output_log(mut o.log, tail)?
+    }
+    if o.sink.is_some() {
+        if status.phase is .Exited { .. } { fail OutputFault.Lost }
+        service_sink(mut o, child, now)?
+        return
     }
     if o.stage is .Opening && o.log.bound {
         // The list precedes the UID. Look the device up even on a match, so
@@ -271,8 +295,7 @@ priv fn service_output(mut o: HeadphoneOutput, child: u64, now: u64)
     if o.log.failed { fail OutputFault.Device }
     if status.phase is .Exited { .. } { fail OutputFault.Lost }
     if o.stage is .Opening && o.log.bound && o.log.started {
-        o.left = output_side(o.config) catch { _ => fail OutputFault.Protocol }
-        o.right = output_side(o.config) catch { _ => fail OutputFault.Protocol }
+        o.queues = output_sides(o.config, o.channels) catch { _ => fail OutputFault.Protocol }
         o.stage = .Playing
         o.opened_ms = now
         o.moved_ms = now
@@ -297,7 +320,7 @@ priv fn service_output(mut o: HeadphoneOutput, child: u64, now: u64)
     }
 }
 
-priv fn step_output(mut o: HeadphoneOutput, now: u64) needs { std.sys.Fs, freemix.process.Processes } fails { OutputFault } {
+priv fn step_output(mut o: HeadphoneOutput, now: u64) needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } fails { OutputFault } {
     if o.child is .Some(child) {
         service_output(mut o, child, now)?
         return
@@ -311,7 +334,7 @@ priv fn step_output(mut o: HeadphoneOutput, now: u64) needs { std.sys.Fs, freemi
 
 /// Call often, at least on every video tick and socket wake. `granted` is
 /// `headphones_granted`; while false the device is closed.
-priv fn pump_headphones(mut o: HeadphoneOutput, granted: bool, now: u64) needs { std.sys.Fs, freemix.process.Processes } {
+priv fn pump_headphones(mut o: HeadphoneOutput, granted: bool, now: u64) needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } {
     reap_cameras(mut o.retiring)
     if !granted {
         close_output(mut o)
@@ -349,10 +372,10 @@ priv fn describe_headphones(o: HeadphoneOutput) -> HeadphoneOutputStatus {
     let status = HeadphoneOutputStatus { state: state.clone(), retries: o.retries }
     if o.fault is .Some(fault) { status.fault = .Some(output_fault(fault)) }
     if o.stage != .Playing { return status }
-    let telemetry = o.left.telemetry()
-    status.buffered_frames = o.left.fill_frames()
-    status.in_flight_frames = o.generated - o.packets * OUTPUT_PACKET
-    status.correction_ppm = o.left.correction_ppm()
+    let telemetry = o.queues[0].telemetry()
+    status.buffered_frames = o.queues[0].fill_frames()
+    status.in_flight_frames = if o.sink.is_some() { SINK_PIPE } else { o.generated - o.packets * OUTPUT_PACKET }
+    status.correction_ppm = o.queues[0].correction_ppm()
     status.underruns = telemetry.underruns
     status.trimmed_frames = telemetry.trimmed_frames
     status

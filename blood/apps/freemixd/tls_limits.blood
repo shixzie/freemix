@@ -24,14 +24,15 @@ priv const REFUSALS_PER_TURN: u64 = 32
 priv struct SecureLimits {
     /// Handshakes, HTTP connections, upgraded sessions and sockets flushing
     /// their last records, from all addresses.
-    total: u64 = 24
-    /// The same, from one address: two busy browsers, but not the whole table.
-    per_address: u64 = 12
+    /// A browser holds up to six: eight guests, two desks and some to spare.
+    total: u64 = 96
+    /// The same, from one address: eight guests may sit behind one router. Not the whole table.
+    per_address: u64 = 64
     /// Unfinished handshakes from one address. A browser opens six at once.
-    shaking: u64 = 8
+    shaking: u64 = 16
     /// New connections from one address: this many at once, then one more for
     /// every `refill_ms`.
-    burst: u64 = 40
+    burst: u64 = 80
     refill_ms: u64 = 125
     /// Addresses remembered for the above. The longest unseen goes first.
     tracked: u64 = 256

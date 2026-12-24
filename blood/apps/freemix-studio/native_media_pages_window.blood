@@ -16,6 +16,11 @@ priv struct MediaPanes {
     mics: MicBoardPane
     scoreboard: ScorePane
     browser: BrowserDeskPane
+    station: StationPane
+    feeds: FeedDeskPane
+    nodes: RelayPagePane
+    surfaces: SurfaceDeskPane
+    scripts: ScriptsPane
     // Whether the last pass had the Guests page on screen.
     guests_shown: bool = false
     lang: freemix.ui.GuideLanguage = .En
@@ -25,7 +30,7 @@ priv struct MediaPanes {
 }
 
 /// Fills the empty pages that `build_board` made for these six.
-priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
+priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit, StudioWords } {
     let first = page_index(.Keyframes) - NATIVE_FIRST
     let guests = build_guest_desk_pane(b.natives[first + 1], b.picks)
     let voice = build_producer_pane(mut guests, b.picks)
@@ -40,6 +45,11 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
         mics: build_mic_board_pane(b.natives[page_index(.Mics) - NATIVE_FIRST], b.picks),
         scoreboard: build_score_pane(b.natives[page_index(.Scoreboard) - NATIVE_FIRST], b.picks),
         browser: build_browser_desk_pane(b.natives[page_index(.Browser) - NATIVE_FIRST], b.picks),
+        station: build_station_pane(b.natives[page_index(.Statistics) - NATIVE_FIRST], b.picks),
+        feeds: build_feed_desk_pane(b.natives[page_index(.Feeds) - NATIVE_FIRST], b.picks),
+        nodes: build_relay_page_pane(b.natives[page_index(.Nodes) - NATIVE_FIRST], b.picks),
+        surfaces: build_surface_desk_pane(b.natives[page_index(.Surfaces) - NATIVE_FIRST], b.picks),
+        scripts: build_scripts_pane(b.natives[page_index(.Scripts) - NATIVE_FIRST], b.picks),
     }
 }
 
@@ -51,6 +61,11 @@ priv fn media_collect(mut p: MediaPanes, mut n: NativeState, page: WindowPage) n
     if page == .Mics { mic_board_collect(mut p.mics, mut n.mics) }
     if page == .Scoreboard { score_desk_collect(mut p.scoreboard, mut n.scoreboard.state) }
     if page == .Browser { browser_desk_collect(p.browser, mut n.browser.state) }
+    if page == .Statistics && p.station.named.is_some() { station_collect(p.station, mut n.station.state) }
+    if page == .Feeds { feed_desk_collect(p.feeds, mut n.feeds.state) }
+    if page == .Nodes { relay_pane_collect(p.nodes, mut n.nodes) }
+    if page == .Surfaces { surface_desk_collect(p.surfaces, mut n.surfaces) }
+    if page == .Scripts { scripts_pane_collect(p.scripts, mut n.scripts.state, n.scripts.data) }
 }
 
 /// Whether anyone can see the window. A snapshot counts.
@@ -81,6 +96,11 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_
         .Mics => mic_board_pressed(mut p.mics, mut n.mics, tag, now / 1_000_000, w.mic_jobs),
         .Scoreboard => score_desk_pressed(mut p.scoreboard, mut n.scoreboard, view, tag, now / 1_000_000, w.score_jobs),
         .Browser => browser_desk_pressed(mut p.browser, mut n.browser, tag, now / 1_000_000, w.browser_jobs),
+        .Statistics => station_pressed(mut p.station, mut n.station, tag, now / 1_000_000, w.station_jobs),
+        .Feeds => feed_desk_pressed(p.feeds, mut n.feeds, tag, now / 1_000_000, w.feed_jobs),
+        .Nodes => relay_pane_pressed(p.nodes, mut n.nodes, tag, now / 1_000_000, w.node_jobs),
+        .Surfaces => surface_desk_pressed(mut p.surfaces, mut n.surfaces, tag, now / 1_000_000, w.surface_jobs),
+        .Scripts => scripts_pane_pressed(p.scripts, mut n.scripts, tag, now / 1_000_000, w.script_jobs),
         _ => return false,
     }
     true
@@ -89,7 +109,7 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_
 /// One pass of all six, after `guest_mount_pull` and `media_voice_turn`. A hidden page asks for
 /// nothing new, but a save that is out goes on.
 priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, win: Ref, sight: MediaSight, now: u64, w: MediaWires)
-    needs { OutputKit, GuestClipboard } {
+    needs { OutputKit, StudioWords, GuestClipboard } {
     let now_ms = now / 1_000_000
     let seen = sight.seen
     keyframes_turn(mut p.keys, mut n.keys, seen && page == .Keyframes, w.key_jobs, w.key_frames)
@@ -125,12 +145,19 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
     mic_board_turn(mut p.mics, mut n.mics, seen && page == .Mics, stage, now_ms, w.mic_jobs, w.mic_frames)
     score_desk_turn(mut p.scoreboard, mut n.scoreboard, view, seen && page == .Scoreboard, now_ms, w.score_jobs, w.score_frames)
     let page_names: Vec<(u64, str)> = if seen && page == .Browser { media_names(view) } else { [] }
-    browser_desk_turn(mut p.browser, mut n.browser, seen && page == .Browser, page_names, now_ms, w.browser_jobs, w.browser_frames)
+    browser_desk_turn(mut p.browser, mut n.browser, seen && page == .Browser, page_names, now_ms, w.browser_jobs, w.browser_frames, w.browser_asks, w.browser_shots)
+    station_turn(mut p.station, mut n.station, seen && page == .Statistics, now_ms, w.station_jobs, w.station_frames)
+    let feed_names: Vec<(u64, str)> = if seen && page == .Feeds { media_names(view) } else { [] }
+    feed_desk_turn(mut p.feeds, mut n.feeds, seen && page == .Feeds, feed_names, now_ms, w.feed_jobs, w.feed_frames)
+    relay_pane_turn(mut p.nodes, mut n.nodes, seen && page == .Nodes, now_ms, w.node_jobs, w.node_frames)
+    let surface_names: Vec<(u64, str)> = if seen && page == .Surfaces { media_names(view) } else { [] }
+    surface_desk_turn(mut p.surfaces, mut n.surfaces, seen && page == .Surfaces, surface_names, now_ms, w.surface_jobs, w.surface_frames)
+    scripts_pane_turn(mut p.scripts, mut n.scripts, seen && page == .Scripts, now_ms, w.script_jobs, w.script_frames)
 }
 
 /// Puts the titles that the Guests page wrote into the window's language, on
 /// the button and for VoiceOver.
-priv fn guest_titles(mut p: MediaPanes) needs { OutputKit } {
+priv fn guest_titles(mut p: MediaPanes) needs { OutputKit, StudioWords } {
     let now: Vec<str> = []
     for i in 0..p.guests.buttons.len() {
         let button = p.guests.buttons[i]

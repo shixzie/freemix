@@ -32,6 +32,8 @@ priv struct TalkHold {
     epoch: u64 = 0
     until_ms: u64 = 0
     talk: Vec<freemix.protocol.TalkGuest> = []
+    /// Intercom channels, by number.
+    channels: Vec<u8> = []
     /// Where the next microphone block may start.
     next_frame: u64 = 0
     /// Position minus time of the most punctual block, in frames.
@@ -56,6 +58,8 @@ priv struct TalkDesk {
     grants: Vec<u64>
     roster: Vec<freemix.protocol.TalkInput>
     bindings: Vec<TalkBinding> = []
+    /// The intercom channels of the show.
+    channels: Vec<u8> = []
     hold: TalkHold = TalkHold {}
     /// Both only grow, so nothing late can fit a newer lease.
     epochs: u64 = 0
@@ -106,6 +110,17 @@ priv fn new_talk_desk(run: u64, authority: u64, grants: [u64], roster: [freemix.
         allowed.push(id)
     }
     TalkDesk { run, authority, grants: move allowed, roster: roster.to_vec() }
+}
+
+priv fn talk_idle(h: TalkHold) -> bool { h.talk.is_empty() && h.channels.is_empty() }
+
+/// The channels that the show has now. Keys to any other go up.
+priv fn talk_desk_channels(mut d: TalkDesk, mut t: Talkback, channels: [freemix.model.IntercomChannel]) {
+    d.channels.clear()
+    for c in channels { d.channels.push(c.number) }
+    let known = d.channels.clone()
+    d.hold.channels.retain { n => known.contains(n) }
+    t.channels = d.hold.channels.clone()
 }
 
 // ---- Lease ---------------------------------------------------------------
@@ -228,7 +243,7 @@ priv fn talk_desk_tick(mut d: TalkDesk, mut t: Talkback, roster: [freemix.protoc
 
 /// Moves on what the mixer's queue has room for; the rest waits here.
 priv fn talk_feed_mic(mut d: TalkDesk, mut t: Talkback) {
-    if d.hold.talk.is_empty() {
+    if talk_idle(d.hold) {
         d.hold.waiting.clear()
         return
     }
@@ -282,7 +297,7 @@ priv fn talk_choose(mut d: TalkDesk, mut t: Talkback, guest: freemix.protocol.Ta
         // Letting go works whatever became of the guest.
         d.hold.talk.retain { g => g.guest != guest.guest }
         let _ = talk_lobby_set(guest.guest, false)
-        if d.hold.talk.is_empty() { talk_clear_mic(mut d, mut t) }
+        if talk_idle(d.hold) { talk_clear_mic(mut d, mut t) }
         return
     }
     talk_present(t, guest)?
@@ -293,6 +308,20 @@ priv fn talk_choose(mut d: TalkDesk, mut t: Talkback, guest: freemix.protocol.Ta
     // What was said until now was not meant for this guest.
     d.key += 1
     talk_clear_mic(mut d, mut t)
+}
+
+priv fn talk_choose_channel(mut d: TalkDesk, mut t: Talkback, channel: u8, on: bool) fails { freemix.protocol.TalkFault } {
+    if !on {
+        d.hold.channels.retain { n => n != channel }
+        if talk_idle(d.hold) { talk_clear_mic(mut d, mut t) }
+    } else {
+        if !d.channels.contains(channel) { fail freemix.protocol.TalkFault.Stale }
+        if d.hold.channels.contains(channel) { return }
+        d.hold.channels.push(channel)
+        d.key += 1
+        talk_clear_mic(mut d, mut t)
+    }
+    t.channels = d.hold.channels.clone()
 }
 
 priv fn talk_bind(mut d: TalkDesk, mut t: Talkback, authority: u64, guest: freemix.protocol.TalkGuest, input: Option<freemix.protocol.TalkInput>)
@@ -352,7 +381,7 @@ priv fn talk_take_mic(mut d: TalkDesk, key: u64, sound: freemix.protocol.TalkSou
         d.hold.lead_ms = now_ms
     }
     if best - lead > TALK_LATE_FRAMES { return .Some(.Late) }
-    if d.hold.talk.is_empty() { return .Some(.Off) }
+    if talk_idle(d.hold) { return .Some(.Off) }
     if key != d.key { return .Some(.Key) }
     for v in sound.pcm.samples() { d.hold.waiting.push(v) }
     if d.hold.waiting.len() > TALK_WAIT_FRAMES { d.hold.waiting.drop_front(d.hold.waiting.len() - TALK_WAIT_FRAMES) }
@@ -370,6 +399,12 @@ priv fn talk_monitor_sound(mut t: Talkback, session: u64) -> freemix.protocol.Ta
         for i in 0..packet.samples.len() / 2 { mono.push(packet.samples[i * 2]) }
     }
     freemix.protocol.TalkSound { first_frame: first ?? 0, pcm: freemix.protocol.TalkPcm.from_samples(mono) }
+}
+
+/// At most `TALK_WAIT_FRAMES` here and the queue's own bound behind it.
+priv fn talk_mic_frames(d: TalkDesk, t: Talkback) -> u32 {
+    let fill: u64 = match t.seat { .Some(seat) => seat.mic.fill_frames(), .None => 0 }
+    (d.hold.waiting.len() + fill).to_u32()
 }
 
 priv fn talk_wire_health(text: str) -> freemix.protocol.TalkHealth {
@@ -419,6 +454,7 @@ priv fn talk_desk_status(d: TalkDesk, t: Talkback, caller: freemix.ingress.Calle
     let lease: Option<freemix.protocol.TalkLease> = if yours { .Some(freemix.protocol.TalkLease { run: d.run, epoch: d.hold.epoch }) } else { .None }
     freemix.protocol.TalkDeskStatus {
         run: d.run, held: d.hold.held, lease, expires_in_ms: if yours { d.hold.until_ms.saturating_sub(now_ms) } else { 0 }, key: d.key, lines, inputs,
+        channels: if yours { d.hold.channels.clone() } else { [] }, mic_frames: if yours { .Some(talk_mic_frames(d, t)) } else { .None },
     }
 }
 
@@ -450,6 +486,11 @@ priv fn talk_desk_answer(mut d: TalkDesk, mut t: Talkback, caller: freemix.ingre
             d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
             talk_choose(mut d, mut t, guest, on)?
         },
+        .TalkChannel { lease, channel, on } => {
+            talk_leased(d, caller, lease)?
+            d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
+            talk_choose_channel(mut d, mut t, channel, on)?
+        },
         .Listen { lease, guest, on } => {
             talk_leased(d, caller, lease)?
             d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
@@ -462,7 +503,7 @@ priv fn talk_desk_answer(mut d: TalkDesk, mut t: Talkback, caller: freemix.ingre
             d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
             let dropped = talk_take_mic(mut d, key, sound, now_ms)
             return .Sound(freemix.protocol.TalkSoundReply {
-                lease, expires_in_ms: TALK_LEASE_MS, key: d.key, talking: !d.hold.talk.is_empty(), dropped, sound: talk_monitor_sound(mut t, caller.session_id),
+                lease, expires_in_ms: TALK_LEASE_MS, key: d.key, talking: !talk_idle(d.hold), dropped, sound: talk_monitor_sound(mut t, caller.session_id),
             })
         },
         .Bind { run, authority, guest, input } => {

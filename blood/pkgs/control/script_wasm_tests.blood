@@ -5,8 +5,14 @@ priv const SW_ROOT: str = "modules.freemix"
 priv fn sw_config() -> ControlConfig { pc_config(SW_ROOT).with_checkpoint_cadence(0, 0) }
 
 /// Inputs 1 to 3 or more, of which 2 is a title, in a project folder.
-priv fn sw_core() -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
-    let core = ControlCore.from_config(sw_config().with_initial_show(tk_show()))
+priv fn sw_core(slow: bool = false) -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let show = tk_show()
+    let config = sw_config()
+    if slow {
+        show.frame_rate = freemix.types.FrameRate { num: 5, den: 1 }
+        config.project_template.settings.frame_rate = show.frame_rate
+    }
+    let core = ControlCore.from_config(config.with_initial_show(show))
     let _ = save_control_project(mut core)?
     core
 }
@@ -108,7 +114,7 @@ test "wasm scripts: a module cuts every five frames until an operator stops it" 
         for frame in 601..=620u64 { let _ = sp_tick(mut core, frame) }
         assert sw_program(core) == last && core.script_modules.runs.is_empty() && core.show().script_runs.is_empty()
         let log = sw_log(mut core, 1)?
-        assert log[log.len() - 1] == "stopped" && log.len() == 120 + 3 && log[1] == "said cutter runs"
+        assert log[log.len() - 1] == "stopped by operator" && log.len() == 120 + 3 && log[1] == "said cutter runs"
     }
 }
 
@@ -124,7 +130,7 @@ test "wasm scripts: a module writes a title from text it computed, only for some
         assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
         let _ = sp_tick(mut core, 2)
         assert std.json.encode(title_state_from_show(core.show(), tk_input(2), false)).contains("Lap 1:23.4")
-        assert sw_log(mut core, 1)? == ["started", "acted 1 action", "done"]
+        assert sw_log(mut core, 1)? == ["started by admin", "acted 1 action", "done"]
         // The change is an ordinary one: it was saved.
         assert std.json.encode(freemix.persistence.ProjectPersistence.recover(SW_ROOT)?.realized_project()).contains("Lap 1:23.4")
         // Graphics may not lend a module rights that it lacks itself.
@@ -158,7 +164,7 @@ test "wasm scripts: an endless loop never holds up the frame clock and ends by i
         assert core.revision() == base + 8
         for script in 1..=8u64 { assert script_playout_status(core.show(), script, frame) is .Faulted { failure: .InstructionBudget, .. } }
         let log = sw_log(mut core, 3)?
-        assert log[0] == "started" && log[1] == "said spinning" && log.len() == 3 && log[2].starts_with("failed script_failed:instructions:1:1: it ran")
+        assert log[0] == "started by admin" && log[1] == "said spinning" && log.len() == 3 && log[2].starts_with("failed script_failed:instructions:1:1: it ran")
         // Half of a frame at 60 frames a second, with four modules computing.
         times.sort()
         assert times[times.len() / 2] < 8_000_000
@@ -172,7 +178,7 @@ test "wasm scripts: a memory bomb stops at the page cap and its writes past the 
         assert source.ends_with("\nneeds none\nstop\n") && sw_do(mut core, .Admin, "set", sw_set(1, source))? == "accepted"
         assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
         for frame in 1..=5u64 { let _ = sp_tick(mut core, frame) }
-        assert sw_log(mut core, 1)? == ["started", "said pages ${freemix.script.MAX_WASM_SCRIPT_PAGES}",
+        assert sw_log(mut core, 1)? == ["started by admin", "said pages ${freemix.script.MAX_WASM_SCRIPT_PAGES}",
             "failed script_failed:runtime:1:1: out of bounds memory access"]
         assert core.script_modules.runs.is_empty()
         // A script that failed can run again.
@@ -246,8 +252,8 @@ test "wasm scripts: a project file that lost or altered a module runs nothing of
         for script in [1u64, 2] { assert sw_do(mut open, .Admin, "run${script}", .RunScript { script })? == "accepted" }
         for frame in 1..=20u64 { let _ = sp_tick(mut open, frame) }
         assert sw_program(open) == 1
-        assert sw_log(mut open, 1)? == ["started", "failed script_failed:refused:1:1: its text does not describe its module"]
-        assert sw_log(mut open, 2)? == ["started", "failed script_failed:refused:1:1: the project has no file for its module"]
+        assert sw_log(mut open, 1)? == ["started by admin", "failed script_failed:refused:1:1: its text does not describe its module"]
+        assert sw_log(mut open, 2)? == ["started by admin", "failed script_failed:refused:1:1: the project has no file for its module"]
     }
 }
 
@@ -285,6 +291,120 @@ test "wasm scripts: a project without modules is encoded as before" {
         // Neither does a plain question on the wire look any different.
         assert std.json.encode(freemix.protocol.ScriptDeskRequest { request_id: "q" }) == "{\"request_id\":\"q\",\"script\":null,\"page\":0}"
         // Text scripts have the same log.
-        assert sw_log(mut core, 1)? == ["started", "acted 1 action", "waits until frame 51"]
+        assert sw_log(mut core, 1)? == ["started by admin", "acted 1 action", "waits until frame 51"]
     }
+}
+
+/// What the disk worker would write now, with the log as it stands.
+priv fn sw_flush(mut core: ControlCore, mut runs: Vec<u8>, mut log: Vec<str>) {
+    if core.script_disk_work(true) is .Some(work) {
+        if work.runs is .Some(rows) { runs = encode_saved_runs(rows) }
+        for line in work.log.split("\n") { if !line.is_empty() { log.push(line.clone()) } }
+    }
+}
+
+test "wasm scripts: a run at a long wait comes back held with its memory, and goes on only when asked" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // The cutter waits five frames. At five frames a second that is one second.
+        let core = sw_core(true)?
+        let source = sw_send(mut core, WASM_CUTTER)?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "accepted"
+        assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        for frame in 1..=8u64 {
+            let _ = sp_tick(mut core, frame)
+            sw_flush(mut core, mut runs, mut log)
+        }
+        // Cuts on frames 1 and 6. The third is due on frame 11.
+        assert sw_program(core) == 3 && !runs.is_empty()
+        let request = freemix.protocol.ScriptDeskRequest { request_id: "list" }
+        let back = recover_control_core(sw_config(), SW_ROOT)?
+        // Without the file it is only known to be cut off.
+        assert sw_ask(mut back, .Operator, request)? is .Some(.List { rows }) && rows[0].issue == .Some("script_interrupted")
+        back.open_script_files(runs, log)
+        assert back.script_held.rows.len() == 1 && back.show().script_runs.is_empty()
+        assert sw_ask(mut back, .Operator, request)? is .Some(.List { rows }) && rows[0].issue.is_none() && rows[0].held is .Some(held) && held.waits == 2
+        let start = back.now_frame
+        for frame in start + 1..=start + 20 { let _ = sp_tick(mut back, frame) }
+        assert sw_program(back) == 3
+        // An edit of something else keeps it, over another restart too.
+        assert sw_do(mut back, .Admin, "other", sw_set(2, "wait 1"))? == "accepted"
+        let again: Vec<u8> = []
+        sw_flush(mut back, mut again, mut log)
+        let third = recover_control_core(sw_config(), SW_ROOT)?
+        third.open_script_files(again, log)
+        assert third.script_held.rows.len() == 1
+        assert third.script_held.rows[0].row.left == back.script_held.rows[0].row.left
+        let ticket = third.script_held.rows[0].ticket.clone()
+        assert sw_do(mut third, .Audio, "low", .ScriptRecovery { operation: .Resume { script: 1, ticket: ticket.clone() } })?.starts_with("forbidden")
+        assert sw_do(mut third, .Operator, "stale", .ScriptRecovery { operation: .Resume { script: 1, ticket: "x" } })?.starts_with("conflict")
+        assert sw_do(mut third, .Operator, "go", .ScriptRecovery { operation: .Resume { script: 1, ticket } })? == "accepted"
+        let at = third.now_frame
+        for frame in at + 1..=at + 5 { let _ = sp_tick(mut third, frame) }
+        // The third cut, from the program the module read before.
+        assert sw_program(third) == 1 && third.script_held.rows.is_empty() && third.script_modules.runs.len() == 1
+        let said = sw_log(mut third, 1)?
+        assert said[0] == "started by admin" && said.contains("held the daemon ended") && !said.contains("interrupted the daemon ended")
+        assert sw_do(mut third, .Operator, "stop", .StopScript { runs: [] })? == "accepted" && third.script_modules.runs.is_empty()
+    }
+}
+
+test "wasm scripts: a saved run that is older than the journal, damaged or of another module is not resumed" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core(true)?
+        let source = sw_send(mut core, WASM_CUTTER)?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "accepted"
+        assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        for frame in 1..=3u64 {
+            let _ = sp_tick(mut core, frame)
+            sw_flush(mut core, mut runs, mut log)
+        }
+        let old = runs.clone()
+        for frame in 4..=7u64 {
+            let _ = sp_tick(mut core, frame)
+            sw_flush(mut core, mut runs, mut log)
+        }
+        assert runs != old
+        let damaged = runs.clone()
+        damaged[damaged.len() - 100] = damaged[damaged.len() - 100] ^ 1
+        // A forger can make the digest fit, but not another module.
+        let rows = decode_saved_runs(runs.clone())
+        assert rows.len() == 1
+        rows[0].head.code = "1"
+        for bad in [old, damaged, [], [1, 2, 3], runs[0..runs.len() - 1].to_vec(), encode_saved_runs(rows)] {
+            let back = recover_control_core(sw_config(), SW_ROOT)?
+            back.open_script_files(bad, ["{", "{}", "{\"line\":0}"].to_vec())
+            assert back.script_held.rows.is_empty() && back.script_held.refused.len() == 1
+            assert sw_log(mut back, 1)? == ["interrupted the daemon ended"]
+        }
+        let good = recover_control_core(sw_config(), SW_ROOT)?
+        good.open_script_files(runs, [])
+        assert good.script_held.rows.len() == 1
+        // Giving it up needs no rights of the script and runs nothing.
+        let ticket = good.script_held.rows[0].ticket.clone()
+        assert sw_do(mut good, .Operator, "drop", .ScriptRecovery { operation: .Discard { script: 1, ticket } })? == "accepted"
+        assert good.script_held.rows.is_empty() && good.show().script_runs.is_empty() && sw_program(good) == 3
+    }
+}
+
+test "wasm scripts: the log goes on over a restart, whatever its file holds" {
+    let log = ScriptLog {}
+    let saves = ScriptSaves {}
+    for i in 1..=3u64 { log.note(7, 2, i, "said", "line ${i}") }
+    // They wait for a second, or for many.
+    saves.log_frame = 1
+    assert log.unsaved(mut saves, 5).is_empty()
+    let text = log.unsaved(mut saves, 31)
+    assert text.split("\n").len() == 4 && log.unsaved(mut saves, 90).is_empty()
+    let next = ScriptLog {}
+    let lines = text.split("\n").map { line => line.clone() }
+    lines.push("{\"line\":2,\"run\":1,\"script\":1,\"frame\":1,\"kind\":\"said\",\"text\":\"older\"}")
+    lines.push("{\"line\":9,\"run\":1,\"script\":1,\"frame\":1,\"kind\":\"rm\",\"text\":\"\"}")
+    lines.push("{\"line\":18446744073709551615,\"run\":1,\"script\":1,\"frame\":1,\"kind\":\"said\",\"text\":\"\"}")
+    next.reopen(lines)
+    next.note(8, 2, 0, "started")
+    assert next.lines.len() == 4 && next.lines[3].line == 4 && next.lines[2] == log.lines[2]
 }

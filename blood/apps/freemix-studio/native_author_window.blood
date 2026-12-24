@@ -19,7 +19,7 @@ priv struct AuthorPanes {
 priv fn author_root(b: Board, page: WindowPage) -> Ref { b.natives[page_index(page) - NATIVE_FIRST] }
 
 /// Fills the empty pages that `build_board` made for these eight.
-priv fn build_author_panes(b: Board) -> AuthorPanes needs { OutputKit } {
+priv fn build_author_panes(b: Board) -> AuthorPanes needs { OutputKit, StudioWords } {
     AuthorPanes {
         grades: build_grade_board_pane(author_root(b, .Grades), b.picks),
         dsp: build_dsp_board_pane(author_root(b, .Dsp), b.picks),
@@ -73,13 +73,14 @@ priv fn author_event(mut p: AuthorPanes, mut n: AuthorState, page: WindowPage, w
 /// screen: a tag of any other page does nothing here, because a press only
 /// counts for what was painted. `now` is in nanoseconds.
 priv fn author_pressed(mut p: AuthorPanes, mut n: AuthorState, view: freemix.studio_admin.OutputView, page: WindowPage, tag: i64, now: u64, w: AuthorChannels)
-    needs { OutputKit, ProjectPanelKit } {
+    needs { OutputKit, StudioWords, ProjectPanelKit } {
     if author_tag_page(tag) != .Some(page) { return }
     let now_ms = now / 1_000_000
     match page {
         // These two send with the next pass.
         .Grades => {
             grade_board_button(mut p.grades, mut n.grades.state, tag, now)
+            provide { ProjectPanels.Mac } { grade_board_ask_file(p.grades, mut n.grades.state) }
             author_follow(mut n.grade_log, author_grade_out(n.grades.state))
         }
         .Templates => {
@@ -138,7 +139,7 @@ priv fn author_made(old: u64, now: u64) -> u64 { if now > old { now } else { 0 }
 /// new, but a change that is out is followed to its end. `now` is in
 /// nanoseconds.
 priv fn author_pass(mut p: AuthorPanes, mut n: AuthorState, page: WindowPage, view: freemix.studio_admin.OutputView, sight: MediaSight, now: u64, w: AuthorChannels)
-    needs { OutputKit } {
+    needs { OutputKit, StudioWords } {
     let now_ms = now / 1_000_000
     let seen = sight.seen
     if p.page != page {

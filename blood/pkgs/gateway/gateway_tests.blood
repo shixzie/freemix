@@ -163,7 +163,7 @@ test "gateway: editor, overlay, outputs and fade through control policy" {
                 let csrf = csrf_value(server.call(get("/", jar)))
                 assert server.call(post("/action", jar, "revision=2&op=record&slot=257&csrf=${csrf}")).status == 400
                 let rev: u64 = 2
-                for action in ["show&slot=1&input=3", "hide&slot=1", "record&slot=1", "stop-record&slot=1", "stream&slot=1", "stop-stream&slot=1", "fade&ms=500"] {
+                for action in ["show&slot=1&input=3", "hide&slot=1", "record&slot=1", "stop-record&slot=1&confirm=yes", "stream&slot=1", "stop-stream&slot=1&confirm=yes", "fade&ms=500"] {
                     let result = server.call(post("/action", jar, "revision=${rev}&op=${action}&csrf=${csrf}"))
                     assert result.status == 303
                     rev += 1

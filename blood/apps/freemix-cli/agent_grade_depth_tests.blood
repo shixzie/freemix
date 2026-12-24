@@ -39,3 +39,43 @@ test "grade depth: agents are told of parts that are wrong or not known" {
         assert aut_refusal("grades.set", text) == "invalid_argument"
     }
 }
+
+test "grade curves: agents set the curves by hue and read them back" {
+    let .Some(values) = agd_values(",'hueCurves':{'hue_hue':'0,0 1200,300 2400,0','luma_saturation':'0,-1000 2000,0'}") else { assert false; return }
+    assert values.depth is .Some(d) && d.hues is .Some(h) && h.hue_hue is .Some(c) && c.text() == "0,0 1200,300 2400,0" && h.hue_saturation.is_none()
+    let row = freemix.protocol.GradeDeskGrade { grade: 5, name: "Night", values, uses: 0, locked: false }
+    let text = aut_reply("grades.library", "{}", aut_grades(.Library { offset: 0, total: 1, grades: [row] }))
+    assert text.contains("\"hueCurves\":{\"hue_hue\":\"0,0 1200,300 2400,0\",\"luma_saturation\":\"0,-1000 2000,0\"}")
+    for bad in [",'hueCurves':{'hue':'0,1'}", ",'hueCurves':{'hue_saturation':'0,1001'}", ",'hueCurves':'0,1'"] {
+        assert aut_refusal("grades.set", "{'target':'program','exposure':0,'contrast':1000,'saturation':1000,'temperature':6500,'tint':0${bad}}") == "invalid_argument"
+    }
+}
+
+priv const AGD_NEUTRAL: str = "'target':'program','exposure':0,'contrast':1000,'saturation':1000,'temperature':6500,'tint':0"
+
+test "grade scopes: agents ask for a wiped still and read the picture and four scopes" {
+    let args = aut_args("{${AGD_NEUTRAL},'wipe':250,'scopes':'saved'}")
+    let plan = agent_author_plan("grades.preview", args, "g1")?
+    let .Ask(.GradePreviewRequest(asked)) = plan else { assert false; return }
+    assert asked.wipe == .Some(250) && asked.detail && asked.size == freemix.protocol.GradePreviewBox { width: 160, height: 160 }
+    assert aut_refusal("grades.preview", "{${AGD_NEUTRAL},'wipe':1001}") == "invalid_argument"
+    assert aut_refusal("grades.preview", "{${AGD_NEUTRAL},'width':481}") == "invalid_argument"
+
+    let png = image.png_encode(image.Image { w: 4, h: 2, pixels: Vec.filled(32, 255u8) })?
+    let detail: Vec<u8> = Vec.filled(2 * freemix.protocol.GRADE_PREVIEW_DETAIL_BYTES, 0u8)
+    detail[3 * 64 * 64 + 5] = 77
+    let head = freemix.protocol.GradePreviewHead { target: asked.target, values: asked.values, revision: 9, width: 4, height: 2, graded: false, approximate: false,
+        before: freemix.protocol.GradePreviewLevels {}, after: freemix.protocol.GradePreviewLevels {}, png_bytes: png.len().to_u32(), wipe: asked.wipe, detail: true }
+    let picture = freemix.protocol.GradePreviewPicture { head, png: png.clone(), scopes: Vec.filled(2 * freemix.protocol.GRADE_PREVIEW_SCOPE_BYTES, 1u8), detail: move detail }
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "log" }
+    let join = freemix.protocol.GradePreviewAssembly.new(asked, server)
+    let got: Option<AgentReply> = .None
+    for part in picture.parts(server, "g1")? {
+        assert got.is_none()
+        got = au_preview_part(mut join, args, part)?
+    }
+    let .Some(reply) = got else { assert false; return }
+    let text = reply.data.encode()
+    assert reply.revision == 9 && text.contains(std.enc.base64_str(png, .Standard)) && text.contains("\"luma\":[0,0,0,0,0,77,0") && text.contains("\"side\":\"saved\"")
+    assert text.len() < AGENT_OUTPUT_BYTES / 2
+}

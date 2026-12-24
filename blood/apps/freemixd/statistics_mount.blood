@@ -1,0 +1,49 @@
+namespace freemixd_main
+
+/// Statistics run in every daemon; only the webhook and saved rules need the
+/// operator's file. The workers outlive the show, so its last alert is still tried
+/// once, which a receiver that is gone can delay by ten seconds at most.
+priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
+    SocialDesk,
+    freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
+    OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
+    std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
+    std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
+} {
+    let launch = AlertLaunch {}
+    if options.alert_file is .Some(path) {
+        launch = load_alerts(path, options.bundle, options.keys) catch {
+            fault => {
+                std.sys.Stdio.eprintln("freemixd: alerts: ${fault.message()}")
+                return 1
+            }
+        }
+    }
+    launch.options = option_names(std.os.args())
+    if options.native.is_some() {
+        // Kept by the sinks, which ask the same before the first output opens.
+        launch.tools = match (try freemix.live_sink.Sinks.probe()) { .Ok(caps) => tool_facts(caps), .Err(_) => "{\"missing\":\"probe_failed\"}" }
+    }
+    let run = new_desk_run() ?? 1
+    let homes: Vec<str> = [options.bundle.clone()].to_vec()
+    if std.sys.Env.var("HOME") is .Some(home) { homes.push(home) }
+    let client = http.ClientFetchConfig { allow_http: false, allow_private_ips: launch.webhook is .Some(hook) && hook.allow_private }
+    provide { http.DnsLookup, http.ClientFetch(client) } { provide { freemix.daemon_statistics.CounterFiles.Linux, AlertSender.Https } {
+        provide { StatisticsDesk.Live(launch, run, homes) } {
+            scope {
+                let measuring = fork { statistics_worker() }
+                let running = fork { errand_worker() }
+                let status = serve_surfaces(options, delivery)
+                StatisticsDesk.close()
+                let ended = std.tasks.Task.join(move measuring).is_ok()
+                if std.tasks.Task.join(move running).is_err() { ended = false }
+                // The show is over and saved; this is worth a line, not an error.
+                if !ended { std.sys.Stdio.eprintln("freemixd: a statistics worker failed") }
+                status
+            }
+        }
+    } }
+}

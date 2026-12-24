@@ -222,7 +222,7 @@ fn replay_operation_to_engine(
         .Configure { .. } | .MarkIn | .MarkOut | .CaptureMarks { .. } | .CaptureLast { .. } | .CaptureRecorded { .. }
         | .RenameEvent { .. } | .DeleteEvent { .. } | .Cue { .. } | .Angle { .. }
         | .Link { .. } | .PlaylistSet { .. } | .PlaylistFromList { .. }
-        | .PlaylistNext { .. } | .PlaylistPrev { .. } | .Return { .. } => {
+        | .PlaylistNext { .. } | .PlaylistPrev { .. } | .Return { .. } | .Library { .. } => {
             .Err(ControlRefusal.unsupported(
                 "operation",
                 "replay_event_operation_unsupported",
@@ -297,7 +297,7 @@ pub fn command_payload_to_engine_plan(
         .Inputs { operation } => catalogue_plan(operation),
         .Scene { edit } => scene_plan(edit),
         .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } | .SceneLifecycle { .. } | .Grade { .. }
-        | .Dsp { .. } | .CueEdit { .. } | .ListEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. }
+        | .Dsp { .. } | .AudioRoute { .. } | .CueEdit { .. } | .ListEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. }
         | .OverlayDesk { .. } => .Err(ControlRefusal.unsupported(
             "operation", "authority_required", "this edit needs an authorized session and a current revision")),
         .Title { operation } => title_plan(show, operation, web),
@@ -669,6 +669,7 @@ pub fn payload_required_action(
         .CueEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. } | .DrawDesk { .. } => .EditProject,
         .Grade { .. } => .EditGrade,
         .Dsp { operation } => dsp_desk_action(operation),
+        .AudioRoute { .. } => .AudioMixer,
         .ListEdit { operation } => list_edit_action(operation),
         .OverlayDesk { operation } => overlay_desk_action(operation),
         .Animation { change } => match change.owner {
@@ -719,7 +720,7 @@ pub fn payload_required_action(
             _ => freemix.auth.Action.ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Edit { .. } | .Clip { .. } | .Undo | .Redo | .Delete { .. } => freemix.auth.Action.EditProject,
+            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } => freemix.auth.Action.EditProject,
             .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.ReplayLive,
         },
         .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,

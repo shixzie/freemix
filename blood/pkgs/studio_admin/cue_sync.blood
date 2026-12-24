@@ -112,6 +112,13 @@ priv struct CsDetail {
     dirty: bool = false
 }
 
+/// The GO that the page would send now.
+@derive(Copy, Eq, Show)
+pub struct CueWish { pub cue: Option<u64>, pub selected: Option<freemix.protocol.WireInputId> }
+
+@derive(Eq, Show)
+pub struct CueSyncPreview { pub wish: CueWish, pub preview: freemix.protocol.CueGoPreview, pub revision: u64, pub frame: u64, pub at_ms: u64 }
+
 pub struct CueSync {
     nonce: str
     serial: u64 = 0
@@ -137,6 +144,11 @@ pub struct CueSync {
     detail_need: u64 = 0
     list_at: Option<u64> = .None
     list_retry: CsRetry = CsRetry {}
+
+    // What a GO would do, asked for only while nothing else is due.
+    wish: Option<CueWish> = .None
+    preview: Option<CueSyncPreview> = .None
+    preview_at: Option<u64> = .None
 
     // When to ask about a timer that ran out unseen.
     late_at: Option<u64> = .None
@@ -300,6 +312,8 @@ priv fn cs_drop_requests(mut s: CueSync) {
 
 priv fn cs_forget(mut s: CueSync) {
     s.rows = []
+    s.preview = .None
+    s.preview_at = .None
     s.index_read = .None
     s.detail = .None
 }
@@ -307,6 +321,8 @@ priv fn cs_forget(mut s: CueSync) {
 priv fn cs_pick(mut s: CueSync, list: u64) {
     s.list = list
     s.detail = .None
+    s.wish = .None
+    s.preview = .None
     s.detail_need = match cs_row_at(s.rows, list) { .Some(i) => s.rows[i].need, .None => s.index_need }
     s.list_at = .None
     s.list_retry = CsRetry {}
@@ -443,7 +459,7 @@ priv fn cs_rested(last: Option<u64>, wait: u64, now_ms: u64) -> bool {
 }
 
 priv fn cs_list_of(query: freemix.protocol.CueDeskQuery) -> Option<u64> {
-    match query { .List { list } => .Some(list), .Index => .None }
+    match query { .List { list } | .Preview { list, .. } => .Some(list), .Index => .None }
 }
 
 /// The next request, at most one at a time. It counts as sent from here on.
@@ -455,6 +471,8 @@ pub fn CueSync.next(mut s: CueSync, now_ms: u64, show_frame: u64, rate: freemix.
     if s.flight.clone() is .Some(f) {
         if now_ms.saturating_sub(f.at) < CS_ANSWER_MS { return .None }
         s.flight = .None
+        // A preview is only a help. Without one the page still works.
+        if f.query is .Preview { .. } { return .None }
         cs_fail(mut s, cs_list_of(f.query), "The daemon did not answer the cue request in time.", now_ms)
     }
     let late_list = s.ready() && s.detail is .Some(d) && cs_late(d.status, d.frame, d.at, now_ms, show_frame, rate)
@@ -473,7 +491,7 @@ pub fn CueSync.next(mut s: CueSync, now_ms: u64, show_frame: u64, rate: freemix.
     let index_due = cs_index_due(s)
     let list = (list_due || (ask_late && late_list)) && now_ms >= s.list_retry.at && cs_rested(s.list_at, CS_PACE_MS, now_ms)
     let index = (index_due || (ask_late && late_index)) && now_ms >= s.index_retry.at && cs_rested(s.index_at, CS_PACE_MS, now_ms)
-    if !list && !index { return .None }
+    if !list && !index { return if list_due || index_due { .None } else { cs_ask_preview(mut s, now_ms) } }
     // Take turns, so that neither can hold up the other.
     s.asked_list = list && !(index && s.asked_list)
     let only_late = if s.asked_list { !list_due } else { !index_due }
@@ -486,6 +504,34 @@ pub fn CueSync.next(mut s: CueSync, now_ms: u64, show_frame: u64, rate: freemix.
     s.sent_at = .Some(now_ms)
     s.serial += 1
     let id = "${s.nonce}-cue${s.serial}"
+    s.flight = .Some(CsFlight { id: id.clone(), query, at: now_ms, base: s.revision })
+    .Some(freemix.protocol.CueDeskRequest { request_id: id, query })
+}
+
+/// The GO to show a preview of, or none. Safe to call on every pass.
+pub fn CueSync.wish_preview(mut s: CueSync, wish: Option<CueWish>) {
+    if s.wish == wish { return }
+    s.wish = wish
+    s.version += 1
+}
+
+/// What that GO would do as the show was at its `revision`. None while it is
+/// not known for the list, the cue and the input that are asked for.
+pub fn CueSync.go_preview(s: CueSync) -> Option<CueSyncPreview> {
+    let .Some(p) = s.preview else { return .None }
+    if s.wish != .Some(p.wish) || p.preview.list != s.list { .None } else { .Some(p.clone()) }
+}
+
+// Every take can change it, so each revision makes it old.
+priv fn cs_ask_preview(mut s: CueSync, now_ms: u64) -> Option<freemix.protocol.CueDeskRequest> {
+    let .Some(wish) = s.wish else { return .None }
+    if s.list == 0 || !cs_rested(s.preview_at, CS_PACE_MS, now_ms) { return .None }
+    if s.go_preview() is .Some(p) && p.revision >= s.revision { return .None }
+    s.preview_at = .Some(now_ms)
+    s.sent_at = .Some(now_ms)
+    s.serial += 1
+    let id = "${s.nonce}-cue${s.serial}"
+    let query: freemix.protocol.CueDeskQuery = .Preview { list: s.list, cue: wish.cue, selected: wish.selected }
     s.flight = .Some(CsFlight { id: id.clone(), query, at: now_ms, base: s.revision })
     .Some(freemix.protocol.CueDeskRequest { request_id: id, query })
 }
@@ -508,6 +554,11 @@ pub fn CueSync.refuse(mut s: CueSync, request_id: str, reason: str, retryable: b
     let .Some(f) = s.flight.clone() else { return false }
     if f.id != request_id { return false }
     s.flight = .None
+    if f.query is .Preview { .. } {
+        // An older daemon knows no previews. Ask again much later.
+        s.preview_at = .Some(now_ms.saturating_add(CS_REFUSED_MS))
+        return true
+    }
     cs_fail(mut s, cs_list_of(f.query), reason, now_ms, !retryable)
     true
 }
@@ -520,6 +571,14 @@ pub fn CueSync.receive(mut s: CueSync, message: freemix.protocol.CueDeskMessage,
     let .Some(f) = s.flight.clone() else { return .Ignored }
     if f.id != message.request_id || s.server != .Some(message.server.clone()) { return .Ignored }
     s.flight = .None
+    if f.query is .Preview { list, cue, selected } {
+        if message.revision < f.base || (try message.validate()).is_err() { return .Rejected }
+        let .Preview { preview } = message.reply else { return .Overtaken }
+        if preview.list != list || list != s.list { return .Overtaken }
+        s.preview = .Some(CueSyncPreview { wish: CueWish { cue, selected }, preview: preview.clone(), revision: message.revision, frame: message.frame, at_ms: now_ms })
+        s.version += 1
+        return .Applied
+    }
     let about = cs_list_of(f.query)
     // The daemon cannot answer from before a revision it had already sent.
     if message.revision < f.base || (try message.validate()).is_err() { return cs_reject(mut s, about, now_ms) }

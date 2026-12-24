@@ -1,0 +1,774 @@
+namespace freemix.titles
+
+// Flash movies as titles. The picture of the first frame is written as an SVG
+// document, one group for each thing on the stage, and goes through the same
+// importer as any drawing. So an SWF file can hold nothing that a drawing
+// cannot, and its parts stay separate elements.
+//
+// Scripts never run. They, sound, video, morphing shapes and everything after
+// the first frame are left out, and the report says so.
+
+const MAX_SWF_NESTING: u64 = 12
+const MAX_SWF_PLACED: u64 = 4_096
+/// Base64 characters of one picture: a title element has room for little more.
+const MAX_SWF_PICTURE_TEXT: u64 = 24_000
+
+/// Where a character's record lies in the movie.
+@derive(Copy)
+struct SwfRecord { kind: u64, from: u64, to: u64 }
+
+/// One thing on a display list.
+struct SwfPlaced {
+    depth: u64
+    id: Option<u64> = .None
+    t: Affine
+    tint: SwfTint
+    /// Cuts what lies above it, up to this depth. 0 is an ordinary object.
+    clip: u64 = 0
+    name: str = ""
+    hidden: bool = false
+}
+
+struct SwfMovie {
+    body: Vec<u8>
+    known: Map<u64, SwfRecord>
+    /// Tables that `DefineBits` pictures share.
+    tables: Vec<u8> = []
+    shapes: Map<u64, u64>
+    outlines: Vec<SwfShape> = []
+    fonts: Map<u64, u64>
+    faces: Vec<SwfFont> = []
+    /// Text of a frame's things, and how many references it has.
+    out: str = ""
+    refs: u64 = 0
+    names: Map<str, bool>
+    work: u64 = MAX_SWF_WORK
+    report: ArchivedReport
+}
+
+/// The movie as an ordinary title of separate elements, with what it lost.
+pub fn import_swf(data: [u8], options: SvgOptions, fonts: TitleAssets) -> ArchivedTitle fails { ArchivedError } {
+    let (svg, found) = swf_svg(data)?
+    let report = found
+    let title = import_svg_with(std.bytes.of_str(svg), options, fonts) catch {
+        SvgError.Limit { detail } => fail arch_big(detail)
+        SvgError.Malformed { detail } | SvgError.Unsupported { detail } | SvgError.Unsafe { detail } => fail arch_no(detail)
+    }
+    for w in title.warnings { if !(w is .EmptyObject { .. }) { report.find(.Changed, "", w.message()) } }
+    let wanted: Vec<ArchivedFont> = []
+    for e in title.design.template.elements {
+        let .Text { runs, .. } = e.kind else { continue }
+        for run in runs {
+            let font = ArchivedFont { family: run.font_family.clone(), weight: run.weight }
+            if !wanted.contains(font) { wanted.push(font) }
+        }
+    }
+    ArchivedTitle { template: title.design.template.clone(), placeholder: .None, fonts: wanted, report: move report, design: .Some(title.design) }
+}
+
+/// The first frame as an SVG document.
+fn swf_svg(data: [u8]) -> (str, ArchivedReport) fails { ArchivedError } {
+    let report = inspect_swf_parts(data)?
+    if data[0] == 90 { fail arch_no("the SWF movie is packed with LZMA (ZWS), which is not read; save it uncompressed or zlib-packed") }
+    let m = SwfMovie { body: swf_unwrapped(data)?, known: Map.new(), shapes: Map.new(), fonts: Map.new(), names: Map.new(), report }
+    let b = SwfBits.over(m.body[0..std.num.min(m.body.len(), 24)])
+    let stage = b.rect()?
+    let width = stage.x1 - stage.x0
+    let height = stage.y1 - stage.y0
+    if width <= 0 || height <= 0 { fail arch_bad("the SWF stage has no size") }
+    let at = b.at / 8 + 4
+    let frames = arch_le(m.body, b.at / 8 + 2, 2)
+    let list = m.frame(at, m.body.len(), false)?
+    m.show(list, SwfTint {}, Affine.identity(), 0)?
+    if m.out.is_empty() { fail arch_no("nothing is on the SWF movie's first frame; it may appear later, or be drawn by a script") }
+    if frames > 1 { m.report.find(.Omitted, "", "only the first of ${frames} frames was imported") }
+    for (what, said) in [("sounds", "its sound"), ("sound streams", "its sound"), ("video streams", "its video")] {
+        if m.report.contents.map({ c => c.what.clone() }).contains(what) { m.report.find(.Omitted, "", said) }
+    }
+    let head = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${swf_number(width.to_f64() / 20.0)}\" height=\"${swf_number(height.to_f64() / 20.0)}\" viewBox=\"${stage.x0} ${stage.y0} ${width} ${height}\">"
+    m.report.importable = true
+    m.report.advice = "Its first frame can become a title. Nothing in the file is run."
+    ("${head}${m.out}</svg>", m.report.clone())
+}
+
+// -------------------------------- frames -------------------------------
+
+/// The next record of `m.body[at..to]`.
+fn SwfMovie.next(mut m: SwfMovie, mut at: u64, to: u64) -> Option<SwfRecord> fails { ArchivedError } {
+    if at >= to { return .None }
+    swf_spend(mut m.work, 1)?
+    if to - at < 2 { fail arch_bad("an SWF record ends early") }
+    let head = arch_le(m.body, at, 2)
+    at += 2
+    let size = head & 63
+    if size == 63 {
+        if to - at < 4 { fail arch_bad("an SWF record ends early") }
+        size = arch_le(m.body, at, 4)
+        at += 4
+    }
+    if size > to - at { fail arch_bad("an SWF record ends early") }
+    let from = at
+    at += size
+    if head >> 6 == 0 { return .None }
+    .Some(SwfRecord { kind: head >> 6, from, to: at })
+}
+
+/// What stands on the stage when the first frame of a record list is shown.
+fn SwfMovie.frame(mut m: SwfMovie, from: u64, to: u64, sprite: bool) -> Vec<SwfPlaced> fails { ArchivedError } {
+    let list: Vec<SwfPlaced> = []
+    let at = from
+    while m.next(mut at, to)? is .Some(r) {
+        match r.kind {
+            1 => break
+            2 | 22 | 32 | 83 | 6 | 20 | 21 | 35 | 36 | 90 | 10 | 48 | 75 | 11 | 33 | 37 | 7 | 34 | 39 | 46 | 84 | 60 => {
+                if sprite || r.to - r.from < 2 { fail arch_bad("an SWF definition is misplaced or empty") }
+                let id = arch_le(m.body, r.from, 2)
+                if !m.known.contains(id) { m.known.insert(id, r) }
+            }
+            8 => if m.tables.is_empty() { m.tables = m.body[r.from..r.to].to_vec() }
+            9 => if r.to - r.from >= 3 && !sprite {
+                m.report.find(.Changed, "", "the stage color #${swf_hex(m.body[r.from])}${swf_hex(m.body[r.from + 1])}${swf_hex(m.body[r.from + 2])} is not drawn, so the title is transparent there")
+            }
+            4 | 26 | 70 => m.placed(r, mut list)?
+            5 | 28 => {
+                let b = SwfBits.over(m.body[r.from..r.to])
+                if r.kind == 5 { b.skip(2)? }
+                let depth = b.le(2)?
+                let kept: Vec<SwfPlaced> = []
+                for p in list { if p.depth != depth { kept.push(p.clone()) } }
+                list = kept
+            }
+            _ => {}
+        }
+    }
+    list.sort_by_key { p => p.depth }
+    list
+}
+
+/// Reads `PlaceObject` (4), `PlaceObject2` (26) and `PlaceObject3` (70).
+fn SwfMovie.placed(mut m: SwfMovie, r: SwfRecord, mut list: Vec<SwfPlaced>) fails { ArchivedError } {
+    swf_spend(mut m.work, r.to - r.from + list.len())?
+    let b = SwfBits.over(m.body[r.from..r.to])
+    if r.kind == 4 {
+        let id = b.le(2)?
+        let depth = b.le(2)?
+        let p = SwfPlaced { depth, id: .Some(id), t: b.matrix()?, tint: SwfTint {} }
+        if b.left() > 0 { p.tint = b.tint(false)? }
+        return swf_put(mut list, p, false)?
+    }
+    let flags = b.le(1)?
+    let more: u64 = if r.kind == 70 { b.le(1)? } else { 0 }
+    let depth = b.le(2)?
+    if more & 8 != 0 || (more & 16 != 0 && flags & 2 != 0) { let _ = b.text()? }
+    let p = SwfPlaced { depth, t: Affine.identity(), tint: SwfTint {} }
+    let moved = flags & 1 != 0
+    if moved { for old in list { if old.depth == depth { p = old.clone() } } }
+    if flags & 2 != 0 { p.id = .Some(b.le(2)?) }
+    if flags & 4 != 0 { p.t = b.matrix()? }
+    if flags & 8 != 0 { p.tint = b.tint(true)? }
+    if flags & 16 != 0 { b.skip(2)? }
+    if flags & 32 != 0 { p.name = b.text()? }
+    if flags & 64 != 0 { p.clip = b.le(2)? }
+    if more & 1 != 0 {
+        m.report.find(.Omitted, p.name, "filters, such as a shadow or blur")
+        for _ in 0..b.le(1)? {
+            let size: u64 = match b.le(1)? {
+                0 => 23, 1 => 9, 2 => 15, 3 => 27, 6 => 80,
+                4 | 7 => b.le(1)? * 5 + 19,
+                5 => {
+                    let across = b.le(1)?
+                    across * b.le(1)? * 4 + 13
+                }
+                _ => fail arch_bad("an SWF filter is unknown")
+            }
+            b.skip(size)?
+        }
+    }
+    if more & 2 != 0 && !(b.le(1)? is 0 | 1) { m.report.find(.Changed, p.name, "its blend mode is drawn as normal") }
+    if more & 4 != 0 { b.skip(1)? }
+    if more & 32 != 0 { p.hidden = b.le(1)? == 0 }
+    swf_put(mut list, p, moved)?
+}
+
+/// A new object does not take a depth that is in use; a move does.
+fn swf_put(mut list: Vec<SwfPlaced>, p: SwfPlaced, moved: bool) fails { ArchivedError } {
+    for i in 0..list.len() {
+        if list[i].depth == p.depth {
+            if moved { list[i] = p.clone() }
+            return
+        }
+    }
+    if list.len() >= MAX_SWF_PLACED { fail arch_big("an SWF frame has more than ${MAX_SWF_PLACED} objects") }
+    if p.id.is_some() { list.push(p.clone()) }
+}
+
+// -------------------------------- drawing ------------------------------
+
+fn SwfMovie.say(mut m: SwfMovie, text: str) fails { ArchivedError } {
+    if m.out.len() + text.len() > MAX_SVG_FILE_BYTES { fail arch_big("the SWF movie has too much detail") }
+    m.out.push(text)
+}
+
+fn SwfMovie.mark(mut m: SwfMovie) -> str {
+    m.refs += 1
+    "swf-${m.refs}"
+}
+
+/// Writes a display list. `full` is where it lies on the stage.
+fn SwfMovie.show(mut m: SwfMovie, list: [SwfPlaced], tint: SwfTint, full: Affine, level: u64) fails { ArchivedError } {
+    let ends: Vec<u64> = []
+    for p in list {
+        while ends.len() > 0 && ends[ends.len() - 1] < p.depth {
+            m.say("</g>")?
+            ends.truncate(ends.len() - 1)
+        }
+        let .Some(id) = p.id else { continue }
+        swf_spend(mut m.work, 64)?
+        if p.clip > 0 {
+            let mark = m.mark()
+            let edge: str = ""
+            m.outline(id, p.t, level, mut edge)?
+            m.say("<clipPath id=\"${mark}\">${edge}</clipPath><g clip-path=\"url(#${mark})\">")?
+            if ends.len() > MAX_SWF_NESTING { fail arch_big("SWF masks are nested too deeply") }
+            ends.push(p.clip)
+            continue
+        }
+        let own = tint.after(p.tint)
+        if p.hidden || (own.mul[3] <= 0.0 && own.add[3] <= 0.0) { continue }
+        let before = m.out.len()
+        m.say("<g${m.named(p, id)}${swf_transform(p.t)}>")?
+        let start = m.out.len()
+        m.thing(id, p, own, full.after(p.t), level)?
+        if m.out.len() == start { m.out = m.out[0..before].clone() } else { m.say("</g>")? }
+    }
+    for _ in ends { m.say("</g>")? }
+}
+
+/// ` id="…"`: the movie's name for the object, or what it is and its number.
+fn SwfMovie.named(mut m: SwfMovie, p: SwfPlaced, id: u64) -> str {
+    let kind = if m.known.lookup(id) is .Some(r) { swf_kind(r.kind) } else { "object" }
+    let name = if p.name.is_empty() || p.name.len() > 100 || p.name.starts_with("swf-") { "${kind} ${id}" } else { p.name.clone() }
+    let one = name.clone()
+    let n: u64 = 2
+    while m.names.contains(one) && n < 1_000 {
+        one = "${name} ${n}"
+        n += 1
+    }
+    m.names.insert(one.clone(), true)
+    " id=\"${swf_escaped(one)}\""
+}
+
+fn swf_kind(kind: u64) -> str {
+    match kind {
+        2 | 22 | 32 | 83 => "shape", 11 | 33 | 37 => "text", 6 | 20 | 21 | 35 | 36 | 90 => "picture", 39 => "sprite", 7 | 34 => "button",
+        _ => "object"
+    }
+}
+
+/// Writes one character in its own units, twentieths of a pixel.
+fn SwfMovie.thing(mut m: SwfMovie, id: u64, p: SwfPlaced, tint: SwfTint, full: Affine, level: u64) fails { ArchivedError } {
+    let .Some(r) = m.known.lookup(id) else {
+        m.report.find(.Omitted, p.name, "something that the file does not define before its first frame")
+        return
+    }
+    match r.kind {
+        2 | 22 | 32 | 83 => m.shape(m.shape_of(id, r)?, tint, full)?
+        11 | 33 => {
+            for run in m.runs(r)? {
+                let edge: str = ""
+                swf_path(run.edges, 0, 0, false, mut edge)
+                if !edge.is_empty() { m.say("<path${swf_transform(run.t)}${swf_paint("fill", tint.on(run.color))} d=\"${edge}\"/>")? }
+            }
+        }
+        37 => m.field(r, p, tint)?
+        6 | 20 | 21 | 35 | 36 | 90 => {
+            // Placed by itself, one of its pixels is one of the stage.
+            if m.picture(id, tint)? is .Some(found) {
+                m.say("<image width=\"${found.1}\" height=\"${found.2}\" preserveAspectRatio=\"none\" transform=\"scale(20)\" href=\"${found.0}\"/>")?
+            }
+        }
+        39 | 7 | 34 => {
+            if level >= MAX_SWF_NESTING { fail arch_big("SWF sprites are nested too deeply") }
+            m.show(m.inside(r)?, tint, full, level + 1)?
+        }
+        46 | 84 => m.report.find(.Omitted, p.name, "a morphing shape")
+        60 => m.report.find(.Omitted, p.name, "its video")
+        _ => {}
+    }
+}
+
+/// The first frame of a sprite, or what a button shows at rest.
+fn SwfMovie.inside(mut m: SwfMovie, r: SwfRecord) -> Vec<SwfPlaced> fails { ArchivedError } {
+    if r.kind == 39 {
+        if r.to - r.from < 4 { fail arch_bad("an SWF record ends early") }
+        if arch_le(m.body, r.from + 2, 2) > 1 { m.report.find(.Omitted, "", "the later frames of the clips inside it") }
+        return m.frame(r.from + 4, r.to, true)?
+    }
+    swf_spend(mut m.work, r.to - r.from)?
+    let b = SwfBits.over(m.body[r.from..r.to])
+    b.skip(if r.kind == 7 { 2 } else { 5 })?
+    let list: Vec<SwfPlaced> = []
+    loop {
+        let flags = b.le(1)?
+        if flags == 0 { break }
+        let id = b.le(2)?
+        let depth = b.le(2)?
+        let p = SwfPlaced { depth, id: .Some(id), t: b.matrix()?, tint: SwfTint {} }
+        if r.kind == 34 { p.tint = b.tint(true)? }
+        if flags & 48 != 0 {
+            m.report.find(.Omitted, "", "a button with filters or a blend mode")
+            break
+        }
+        if flags & 1 != 0 { swf_put(mut list, p, false)? }
+    }
+    list.sort_by_key { p => p.depth }
+    list
+}
+
+fn SwfMovie.shape_of(mut m: SwfMovie, id: u64, r: SwfRecord) -> SwfShape fails { ArchivedError } {
+    if m.shapes.lookup(id) is .Some(at) {
+        let edges: u64 = 0
+        for layer in m.outlines[at].layers {
+            for area in layer.areas { edges += area.len() }
+            for stroke in layer.strokes { edges += stroke.len() }
+        }
+        swf_spend(mut m.work, edges)?
+        return m.outlines[at].clone()
+    }
+    swf_spend(mut m.work, (r.to - r.from) / 8)?
+    let b = SwfBits.over(m.body[r.from + 2..r.to])
+    let _ = b.rect()?
+    let winding = false
+    if r.kind == 83 {
+        let _ = b.rect()?
+        winding = b.le(1)? & 4 != 0
+    }
+    let shape = b.shape(match r.kind { 2 => 1, 22 => 2, 32 => 3, _ => 4 }, mut m.work)?
+    shape.winding = winding
+    for layer in mut shape.layers { for area in mut layer.areas { area = swf_joined(area) } }
+    m.shapes.insert(id, m.outlines.len())
+    m.outlines.push(shape.clone())
+    shape
+}
+
+fn SwfMovie.shape(mut m: SwfMovie, shape: SwfShape, tint: SwfTint, full: Affine) fails { ArchivedError } {
+    let rule = if shape.winding { "" } else { " fill-rule=\"evenodd\"" }
+    for layer in shape.layers {
+        for i in 0..layer.fills.len() {
+            if layer.areas[i].is_empty() { continue }
+            let edge: str = ""
+            swf_path(layer.areas[i], 0, 0, false, mut edge)
+            if layer.fills[i] is .Picture { id, t, repeat, sharp } && !repeat {
+                let .Some(found) = m.picture(id, tint)? else { continue }
+                let look = if sharp { " image-rendering=\"pixelated\"" } else { "" }
+                let shown = "<image width=\"${found.1}\" height=\"${found.2}\" preserveAspectRatio=\"none\"${look}${swf_transform(t)} href=\"${found.0}\"/>"
+                if swf_covers(layer.areas[i], t, found.1, found.2) { m.say(shown)? } else {
+                    let mark = m.mark()
+                    m.say("<clipPath id=\"${mark}\"><path clip-rule=\"${if shape.winding { "nonzero" } else { "evenodd" }}\" d=\"${edge}\"/></clipPath><g clip-path=\"url(#${mark})\">${shown}</g>")?
+                }
+                continue
+            }
+            let paint = m.paint("fill", layer.fills[i], tint)?
+            if !paint.is_empty() { m.say("<path${paint}${rule} d=\"${edge}\"/>")? }
+        }
+        for i in 0..layer.lines.len() {
+            if layer.strokes[i].is_empty() { continue }
+            let line = layer.lines[i].clone()
+            let paint = m.paint("stroke", line.fill, tint)?
+            if paint.is_empty() { continue }
+            let edge: str = ""
+            swf_path(layer.strokes[i], 0, 0, !line.open, mut edge)
+            // No line is thinner than a pixel.
+            let thin = line.width.to_f64() * full.stretch() < 20.0
+            let width = if thin { 1.0 } else if line.fixed { line.width.to_f64() / 20.0 } else { line.width.to_f64() }
+            let steady = if thin || line.fixed { " vector-effect=\"non-scaling-stroke\"" } else { "" }
+            m.say("<path fill=\"none\"${paint} stroke-width=\"${swf_number(width)}\" stroke-linecap=\"${line.cap}\" stroke-linejoin=\"${line.join}\" stroke-miterlimit=\"${swf_number(std.f64.max(line.miter, 1.0))}\"${steady} d=\"${edge}\"/>")?
+        }
+    }
+}
+
+/// The attribute that paints with `fill`, after what it refers to is written.
+/// Empty if it paints nothing.
+fn SwfMovie.paint(mut m: SwfMovie, what: str, fill: SwfFill, tint: SwfTint) -> str fails { ArchivedError } {
+    match fill {
+        .Solid { color } => {
+            let c = tint.on(color)
+            if c.a == 0 { "" } else { swf_paint(what, c) }
+        }
+        .Gradient { radial, focal, spread, stops, t } => {
+            if stops.is_empty() { return "" }
+            let mark = m.mark()
+            let kind = if radial { "radialGradient" } else { "linearGradient" }
+            let line = if radial { "cx=\"0\" cy=\"0\" r=\"16384\" fx=\"${swf_number(focal * 16_384.0)}\" fy=\"0\"" } else { "x1=\"-16384\" y1=\"0\" x2=\"16384\" y2=\"0\"" }
+            let way = match spread { 1 => " spreadMethod=\"reflect\"", 2 => " spreadMethod=\"repeat\"", _ => "" }
+            m.say("<${kind} id=\"${mark}\" gradientUnits=\"userSpaceOnUse\" ${line}${way}${swf_named_transform("gradientTransform", t)}>")?
+            for stop in stops {
+                let c = tint.on(stop.color)
+                m.say("<stop offset=\"${swf_number(stop.at.to_f64() / 255.0)}\"${swf_color("stop-color", "stop-opacity", c)}/>")?
+            }
+            m.say("</${kind}>")?
+            " ${what}=\"url(#${mark})\""
+        }
+        .Picture { id, t, sharp, .. } => {
+            let .Some(found) = m.picture(id, tint)? else { return "" }
+            let mark = m.mark()
+            let look = if sharp { " image-rendering=\"pixelated\"" } else { "" }
+            m.say("<pattern id=\"${mark}\" patternUnits=\"userSpaceOnUse\" width=\"${found.1}\" height=\"${found.2}\"${swf_named_transform("patternTransform", t)}><image width=\"${found.1}\" height=\"${found.2}\" preserveAspectRatio=\"none\"${look} href=\"${found.0}\"/></pattern>")?
+            " ${what}=\"url(#${mark})\""
+        }
+    }
+}
+
+fn swf_near(v: f64, a: f64, b: f64) -> bool { std.f64.abs(v - a) <= 1.0 || std.f64.abs(v - b) <= 1.0 }
+
+/// Whether an area is exactly the picture's own rectangle.
+fn swf_covers(edges: [SwfEdge], t: Affine, width: u64, height: u64) -> bool {
+    if t.b != 0.0 || t.c != 0.0 || edges.len() != 4 { return false }
+    for e in edges {
+        if e.curve || (e.x0 != e.x1 && e.y0 != e.y1) || !swf_near(e.x0.to_f64(), t.e, t.e + t.a * width.to_f64()) || !swf_near(e.y0.to_f64(), t.f, t.f + t.d * height.to_f64()) { return false }
+    }
+    true
+}
+
+/// The picture as a `data:` address and its size in the movie. One that does
+/// not fit a title element is made smaller, and the report says so.
+fn SwfMovie.picture(mut m: SwfMovie, id: u64, tint: SwfTint) -> Option<(str, u64, u64)> fails { ArchivedError } {
+    // Flash marks a fill without a picture with this number.
+    if id == 65_535 { return .None }
+    let found = m.known.lookup(id)
+    let .Some(r) = found else {
+        m.report.find(.Omitted, "", "a picture that the file does not define before its first frame")
+        return .None
+    }
+    let data = m.body[r.from..r.to].to_vec()
+    let whole = match r.kind {
+        20 | 36 => swf_lossless(data, r.kind, mut m.work)?
+        6 | 21 | 35 | 90 => swf_photo(data, r.kind, m.tables, mut m.work)?
+        _ => return .None
+    }
+    let width = whole.width
+    let height = whole.height
+    if !tint.plain() {
+        swf_spend(mut m.work, width * height)?
+        whole = whole.tinted(tint)
+    }
+    if whole.file is .Some(file) && file.len() * 4 / 3 <= MAX_SWF_PICTURE_TEXT {
+        return .Some(("data:image/jpeg;base64,${std.enc.base64_str(file, .Standard)}", width, height))
+    }
+    let w = width
+    let h = height
+    for _ in 0..12 {
+        swf_spend(mut m.work, width * height)?
+        let part = if w == width && h == height { SwfPicture { width, height, rgba: whole.rgba.clone() } } else { whole.shrunk(w, h) }
+        let png = image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move part.rgba }) catch { _ => fail arch_no("a picture in the SWF movie cannot be kept") }
+        let text = std.enc.base64_str(png, .Standard)
+        if text.len() <= MAX_SWF_PICTURE_TEXT {
+            if w != width || h != height { m.report.find(.Changed, "", "a picture of ${width}x${height} was reduced to ${w}x${h} to fit the title; add the original as an image instead") }
+            return .Some(("data:image/png;base64,${text}", width, height))
+        }
+        let less = std.f64.min(std.f64.sqrt(MAX_SWF_PICTURE_TEXT.to_f64() / text.len().to_f64()) * 0.95, 0.9)
+        w = std.num.max((w.to_f64() * less).to_u64(), 1)
+        h = std.num.max((h.to_f64() * less).to_u64(), 1)
+    }
+    m.report.find(.Omitted, "", "a picture that is too large for a title")
+    .None
+}
+
+/// The outlines of a mask, each with its whole transform.
+fn SwfMovie.outline(mut m: SwfMovie, id: u64, t: Affine, level: u64, mut out: str) fails { ArchivedError } {
+    swf_spend(mut m.work, 64)?
+    let .Some(r) = m.known.lookup(id) else { return }
+    match r.kind {
+        2 | 22 | 32 | 83 => {
+            let shape = m.shape_of(id, r)?
+            for layer in shape.layers {
+                for area in layer.areas {
+                    if area.is_empty() { continue }
+                    let edge: str = ""
+                    swf_path(area, 0, 0, false, mut edge)
+                    out.push("<path${swf_transform(t)} clip-rule=\"${if shape.winding { "nonzero" } else { "evenodd" }}\" d=\"${edge}\"/>")
+                }
+            }
+        }
+        11 | 33 => for run in m.runs(r)? {
+            let edge: str = ""
+            swf_path(run.edges, 0, 0, false, mut edge)
+            if !edge.is_empty() { out.push("<path${swf_transform(t.after(run.t))} d=\"${edge}\"/>") }
+        }
+        39 | 7 | 34 => {
+            if level >= MAX_SWF_NESTING { fail arch_big("SWF sprites are nested too deeply") }
+            for p in m.inside(r)? { if p.id is .Some(inner) && p.clip == 0 && !p.hidden { m.outline(inner, t.after(p.t), level + 1, mut out)? } }
+        }
+        _ => {}
+    }
+    if out.len() > MAX_SVG_FILE_BYTES { fail arch_big("the SWF movie has too much detail") }
+}
+
+// --------------------------------- text --------------------------------
+
+/// Outlines of one color, in units of the font.
+struct SwfRun { t: Affine, color: Color, edges: Vec<SwfEdge> }
+
+fn SwfMovie.face(mut m: SwfMovie, id: u64) -> Option<u64> fails { ArchivedError } {
+    if m.fonts.lookup(id) is .Some(at) { return .Some(at) }
+    let .Some(r) = m.known.lookup(id) else { return .None }
+    if !(r.kind is 10 | 48 | 75) { return .None }
+    swf_spend(mut m.work, (r.to - r.from) / 8)?
+    let font = swf_font(m.body[r.from..r.to], r.kind, mut m.work)?
+    m.fonts.insert(id, m.faces.len())
+    m.faces.push(font)
+    .Some(m.faces.len() - 1)
+}
+
+/// Adds a glyph that stands at `x` units.
+fn SwfMovie.glyph(mut m: SwfMovie, face: u64, index: u64, x: i64, mut run: SwfRun) fails { ArchivedError } {
+    if index >= m.faces[face].glyphs.len() || x > MAX_SWF_PLACE || x < -MAX_SWF_PLACE { return }
+    swf_spend(mut m.work, m.faces[face].glyphs[index].len() + 1)?
+    for e in m.faces[face].glyphs[index] { run.edges.push(SwfEdge { x0: e.x0 + x, cx: e.cx + x, x1: e.x1 + x, ..e }) }
+}
+
+/// `DefineText` (11) and `DefineText2` (33).
+fn SwfMovie.runs(mut m: SwfMovie, r: SwfRecord) -> Vec<SwfRun> fails { ArchivedError } {
+    let b = SwfBits.over(m.body[r.from + 2..r.to])
+    swf_spend(mut m.work, (r.to - r.from) / 8)?
+    let _ = b.rect()?
+    let place = b.matrix()?
+    let index_bits = b.le(1)?
+    let step_bits = b.le(1)?
+    let out: Vec<SwfRun> = []
+    let face: Option<u64> = .None
+    let color = COLOR_BLACK
+    let size: u64 = 240
+    let x: i64 = 0
+    let y: i64 = 0
+    loop {
+        b.align()
+        let flags = b.le(1)?
+        if flags == 0 { break }
+        if flags & 8 != 0 {
+            let id = b.le(2)?
+            face = m.face(id)?
+            if face.is_none() { m.report.find(.Omitted, "", "text in a font that the file does not define") }
+        }
+        if flags & 4 != 0 { color = b.color(r.kind == 33)? }
+        if flags & 1 != 0 { x = b.short()? }
+        if flags & 2 != 0 { y = b.short()? }
+        if flags & 8 != 0 { size = b.le(2)? }
+        let count = b.le(1)?
+        let em = if face is .Some(at) { m.faces[at].em } else { 1_024.0 }
+        let scale = size.to_f64() / em
+        let run = SwfRun { t: place.after(Affine.new(scale, 0.0, 0.0, scale, x.to_f64(), y.to_f64())), color, edges: [] }
+        let gone: i64 = 0
+        for _ in 0..count {
+            let index = b.bits(index_bits)?
+            let step = b.signed(step_bits)?
+            if face is .Some(at) && size > 0 { m.glyph(at, index, std.f64.round(gone.to_f64() / scale).to_i64(), mut run)? }
+            gone += step
+        }
+        x += gone
+        if size > 0 && !run.edges.is_empty() { out.push(run) }
+    }
+    out
+}
+
+/// Text of a `DefineEditText`: outlines if the movie has the letters, else
+/// text in the font it names, which stays editable.
+fn SwfMovie.field(mut m: SwfMovie, r: SwfRecord, p: SwfPlaced, tint: SwfTint) fails { ArchivedError } {
+    let b = SwfBits.over(m.body[r.from + 2..r.to])
+    swf_spend(mut m.work, r.to - r.from)?
+    let box = b.rect()?
+    let flags = b.le(1)?
+    let more = b.le(1)?
+    let font: Option<u64> = .None
+    if (flags & 1 != 0) { font = m.face(b.le(2)?)? }
+    let class = if more & 128 != 0 { b.text()? } else { "" }
+    let size: u64 = if (flags & 1 != 0) || more & 128 != 0 { b.le(2)? } else { 240 }
+    let color = if (flags & 4 != 0) { b.color(true)? } else { COLOR_BLACK }
+    if (flags & 2 != 0) { b.skip(2)? }
+    let align: u64 = 0
+    let left: i64 = 0
+    let right: i64 = 0
+    let leading: i64 = 0
+    if more & 32 != 0 {
+        align = b.le(1)?
+        left = b.le(2)?.to_i64()
+        right = b.le(2)?.to_i64()
+        b.skip(2)?
+        leading = b.short()?
+    }
+    let _ = b.text()?
+    if !(flags & 128 != 0) || size == 0 { return }
+    let raw = b.text()?
+    let text = if more & 2 != 0 { swf_plain(raw) } else { raw }
+    if text.trim().is_empty() || (flags & 16 != 0) { return }
+    if more & 2 != 0 && raw.contains("<") { m.report.find(.Changed, p.name, "its formatted text has one look") }
+    let c = tint.on(color)
+    if c.a == 0 { return }
+    let face = SwfFont {}
+    let whole = false
+    if font is .Some(at) {
+        face = SwfFont { glyphs: [], ..m.faces[at].clone() }
+        whole = !m.faces[at].glyphs.is_empty() && m.faces[at].advances.len() == m.faces[at].glyphs.len()
+        for ch: u32 in text.chars() { if !(ch is 10 | 13) && !face.codes.contains(ch.to_u64()) { whole = false } }
+    }
+    let scale = size.to_f64() / face.em
+    let wide = (box.x1 - box.x0 - 80 - left - right).to_f64()
+    let lines: Vec<str> = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if !whole || !(flags & 64 != 0) || wide <= 0.0 { lines.push(line.clone()) } else { for part in swf_wrapped(face, line, wide / scale) { lines.push(part.clone()) } }
+    }
+    let up = if whole { face.ascent.to_f64() * scale } else { size.to_f64() * 0.9 }
+    let down = if whole { face.descent.to_f64() * scale } else { size.to_f64() * 0.25 }
+    let y = (box.y0 + 40).to_f64() + up
+    let from = (box.x0 + 40 + left).to_f64()
+    if whole {
+        let .Some(at) = font else { return }
+        for line in lines {
+            let start = from + match align { 1 => wide - swf_length(face, line) * scale, 2 => (wide - swf_length(face, line) * scale) / 2.0, _ => 0.0 }
+            let run = SwfRun { t: Affine.new(scale, 0.0, 0.0, scale, start, y), color, edges: [] }
+            let x: i64 = 0
+            for ch: u32 in line.chars() {
+                let .Some(index) = swf_glyph_of(face, ch.to_u64()) else { continue }
+                m.glyph(at, index, x, mut run)?
+                x += face.advances[index]
+            }
+            let edge: str = ""
+            swf_path(run.edges, 0, 0, false, mut edge)
+            if !edge.is_empty() { m.say("<path${swf_transform(run.t)}${swf_paint("fill", c)} d=\"${edge}\"/>")? }
+            y += up + down + leading.to_f64()
+        }
+        return
+    }
+    let family = match if face.name.is_empty() { class } else { face.name.clone() } {
+        "_sans" | "" => "sans-serif", "_serif" => "serif", "_typewriter" => "monospace", other => other.clone()
+    }
+    m.report.find(.Changed, p.name, "its letters are not in the file, so its font and line breaks may differ")
+    let anchor = match align { 1 => "end", 2 => "middle", _ => "start" }
+    let x = swf_number(from + match align { 1 => wide, 2 => wide / 2.0, _ => 0.0 })
+    let weight = if face.bold { " font-weight=\"bold\"" } else { "" }
+    let slant = if face.italic { " font-style=\"italic\"" } else { "" }
+    m.say("<text x=\"${x}\" y=\"${swf_number(y)}\" text-anchor=\"${anchor}\" font-family=\"${swf_escaped(family)}\" font-size=\"${size}\"${weight}${slant}${swf_paint("fill", c)}>")?
+    for i in 0..lines.len() {
+        // A line break belongs to the tspan that begins the next line.
+        let step = if i == 0 { "" } else { " dy=\"${swf_number(up + down + leading.to_f64())}\"" }
+        m.say("<tspan x=\"${x}\"${step}>${swf_escaped(lines[i])}</tspan>")?
+    }
+    m.say("</text>")?
+}
+
+fn swf_glyph_of(face: SwfFont, code: u64) -> Option<u64> {
+    for i in 0..face.codes.len() { if face.codes[i] == code { return .Some(i) } }
+    .None
+}
+
+fn swf_length(face: SwfFont, line: str) -> f64 {
+    let sum: i64 = 0
+    for ch: u32 in line.chars() { if swf_glyph_of(face, ch.to_u64()) is .Some(i) { sum += face.advances[i] } }
+    sum.to_f64()
+}
+
+/// Breaks a line at spaces where the next word would pass `wide` units.
+fn swf_wrapped(face: SwfFont, line: str, wide: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let now: str = ""
+    let used: f64 = 0.0
+    let space = swf_length(face, " ")
+    let first = true
+    for word in line.split(" ") {
+        let size = swf_length(face, word)
+        if !first && used + space + size > wide {
+            out.push(std.mem.replace(mut now, ""))
+            used = size
+        } else {
+            if !first {
+                now.push(" ")
+                used += space
+            }
+            used += size
+        }
+        now.push(word)
+        first = false
+    }
+    out.push(now)
+    out
+}
+
+/// The words of Flash's HTML, with a line for each paragraph and break.
+fn swf_plain(html: str) -> str {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(html)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '<' {
+            let from = i
+            while i < bytes.len() && bytes[i] != '>' { i += 1 }
+            let tag = svg_lower(html[from..i].clone())
+            if tag == "</p" || tag.starts_with("<br") { out.push(10) }
+            i += 1
+            continue
+        }
+        if bytes[i] == '&' {
+            let hit = false
+            for (name, c) in [("&lt;", 60u8), ("&gt;", 62), ("&amp;", 38), ("&quot;", 34), ("&apos;", 39), ("&nbsp;", 32)] {
+                if !hit && i + name.len() <= bytes.len() && arch_starts(bytes[i..bytes.len()], name) {
+                    out.push(c)
+                    i += name.len()
+                    hit = true
+                }
+            }
+            if hit { continue }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    while out.len() > 0 && out[out.len() - 1] == 10 { out.truncate(out.len() - 1) }
+    swf_text(out)
+}
+
+// ------------------------------ attributes -----------------------------
+
+fn swf_hex(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let high = v.to_u64() / 16
+    let low = v.to_u64() % 16
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+/// At most six decimals.
+fn swf_number(v: f64) -> str {
+    if !(std.f64.abs(v) <= 1.0e12) { return "0" }
+    let whole = std.f64.round(v * 1_000_000.0).to_i64()
+    let sign = if whole < 0 { "-" } else { "" }
+    let left = if whole < 0 { (0 - whole).to_u64() } else { whole.to_u64() }
+    let part = left % 1_000_000
+    if part == 0 { return "${sign}${left / 1_000_000}" }
+    let digits: str = "${part + 1_000_000}"
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    "${sign}${left / 1_000_000}.${digits[1..end]}"
+}
+
+fn swf_named_transform(name: str, t: Affine) -> str {
+    if t.a == 1.0 && t.b == 0.0 && t.c == 0.0 && t.d == 1.0 && t.e == 0.0 && t.f == 0.0 { return "" }
+    " ${name}=\"matrix(${swf_number(t.a)} ${swf_number(t.b)} ${swf_number(t.c)} ${swf_number(t.d)} ${swf_number(t.e)} ${swf_number(t.f)})\""
+}
+
+fn swf_transform(t: Affine) -> str { swf_named_transform("transform", t) }
+
+fn swf_color(name: str, opacity: str, c: Color) -> str {
+    let clear = if c.a == 255 { "" } else { " ${opacity}=\"${swf_number(c.a.to_f64() / 255.0)}\"" }
+    " ${name}=\"#${swf_hex(c.r)}${swf_hex(c.g)}${swf_hex(c.b)}\"${clear}"
+}
+
+fn swf_paint(what: str, c: Color) -> str { swf_color(what, "${what}-opacity", c) }
+
+fn swf_escaped(text: str) -> str {
+    let out: str = ""
+    for code: u32 in text.chars() {
+        match code {
+            38 => out.push("&amp;"), 60 => out.push("&lt;"), 62 => out.push("&gt;"), 34 => out.push("&quot;"),
+            _ => if code >= 32 && code != 127 && !(code >= 0xfffe && code <= 0xffff) { out.push(std.text.from_scalar(code)) }
+        }
+    }
+    out
+}

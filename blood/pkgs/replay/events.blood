@@ -59,6 +59,7 @@ pub struct ReplayEvent {
     pub tags: Vec<str>,
     pub note: str,
     pub folders: Vec<FolderId>,
+    @std.Json(omit_empty: true) pub grade: Option<EventGrade> = .None,
 }
 
 pub fn ReplayEvent.has_angle(event: ReplayEvent, camera: CameraId) -> bool {
@@ -186,6 +187,7 @@ priv fn check_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayE
     if event.timeline.start_ns >= event.timeline.end_ns { fail ReplayError.InvalidRange }
     validate_name_bytes(event.name)?
     if event.note.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
+    if event.grade is .Some(g) { if g.rating > MAX_RATING { fail ReplayError.InvalidId { kind: 0, value: g.rating } } }
     if event.tags.len() > MAX_TAGS_PER_EVENT { fail ReplayError.TooManyTags }
     let tag_index: u64 = 0
     while tag_index < event.tags.len() {

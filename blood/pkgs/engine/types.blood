@@ -591,8 +591,10 @@ pub enum CueOperation {
     Reset
     Arm { cue: Option<u64>, due_frame: u64 }
     Advance
-    /// Starts the timers an earlier run left in `ShowCueList.held`.
+    /// Starts the timers an earlier run or `Hold` left in `ShowCueList.held`.
     Confirm
+    /// Puts the waiting step and the armed GO on hold, with the time they have left.
+    Hold
 }
 
 /// One pure engine command. Every durable state transition is a function of
@@ -690,6 +692,10 @@ pub enum EngineCommand {
     SetBusMute { bus: freemix.types.BusId, muted: bool }
     /// Aux A to G is 1 through 7. Not a project bus.
     SetAuxBus { aux: u8, change: AuxBusChange }
+    /// A named intercom channel, or a key to one.
+    Intercom { edit: IntercomEdit }
+    /// What the multichannel playback device carries.
+    SetAudioPatch { patch: Option<freemix.model.AudioPatch> }
     /// All microphone groups; `None` clears them. A padlocked, undoable
     /// project edit, though an audio operator's.
     SetMicAutomix { config: Option<freemix.model.MicAutomix> }
@@ -821,6 +827,9 @@ pub enum EngineEvent {
     MasterChanged
     /// Also when an input leaves its group because it was removed.
     MicAutomixChanged
+    /// A channel or a key of it, by number.
+    IntercomChanged { channel: u8 }
+    AudioPatchChanged
     InputPluginsChanged { input: freemix.types.InputId }
     /// `edit` is absent only for a whole-layer replacement.
     SceneLayerChanged {
@@ -946,6 +955,11 @@ pub struct ShowState {
     pub bus_dsp: Vec<freemix.model.StripDsp> = default_bus_dsp()
     /// Never an empty record. Every member is an input of the show.
     pub mic_automix: Option<freemix.model.MicAutomix> = .None
+    /// By number. See `intercom.blood`.
+    pub intercom: Vec<freemix.model.IntercomChannel> = []
+    /// Strips that talk now. Never saved: after a restart every key is up.
+    pub intercom_keys: Vec<IntercomKey> = []
+    pub audio_patch: Option<freemix.model.AudioPatch> = .None
     pub scenes: Vec<freemix.model.Scene>
     pub scene_flatten: Vec<freemix.model.SceneFlattenEntry>
     pub virtual_sets: Vec<freemix.model.VirtualSet> = []
@@ -977,6 +991,8 @@ pub struct ShowState {
     pub clock_sources: ShowClockSources = ShowClockSources {}
     /// The timed start that is due. Never saved.
     pub timed_watch: TimedWatch = TimedWatch {}
+    /// See `cue_next_movies`. Never saved.
+    pub movies_cued: Vec<CuedMovie> = []
     pub recording_desired: Vec<bool>
     /// Saved requests awaiting a startup policy and an explicit publisher grant.
     /// The switcher must never run an unarmed destination.
@@ -995,6 +1011,10 @@ pub struct ShowState {
     pub next_grade_id: u64
     pub next_lut_id: u64
     pub next_edit: u64
+    /// See `id_marks.blood`. `edit` is kept by `next_edit`.
+    pub id_marks: freemix.model.IdMarks = freemix.model.IdMarks {}
+    /// Edits up to this one were made before the last restart.
+    pub edits_before_start: u64 = 0
     pub action_budget_used: u64
     /// Planned cue actions already run on `cue_budget_frame`. Each command
     /// starts `action_budget_used` again, so timers count here.

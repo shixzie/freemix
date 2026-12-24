@@ -1,0 +1,161 @@
+namespace freemix.social
+
+// What a host saves so that a restart changes nothing on the desk: the desk's
+// document, which picture belongs to which address, and what the title showed.
+// The pixels are files of their own, named by the same keys.
+
+/// Pictures kept on disk and pinned in memory, and their unpacked size.
+pub const KEPT_MAX_PICTURES: u64 = 128
+pub const KEPT_MAX_BYTES: u64 = 67_108_864
+priv const ARCHIVE_HEADER: str = "freemix-social 1"
+priv const ARCHIVE_MAX_ROWS: u64 = 4_096
+
+@derive(Eq, Show)
+pub struct KeptPicture {
+    /// The operator's name for the source.
+    pub account: str
+    pub source: PictureSource
+    pub key: str
+}
+
+@derive(Eq, Show)
+pub struct KeptTitle {
+    pub input: u64
+    pub template: str
+    /// The title already shows what is on air.
+    pub current: bool
+    pub held: bool
+    /// One key for each image field, "" for none.
+    pub pictures: Vec<str>
+}
+
+pub struct SocialArchive {
+    pub desk: ModerationDesk
+    pub pictures: Vec<KeptPicture> = []
+    pub title: Option<KeptTitle> = .None
+}
+
+/// Messages whose pictures are worth keeping, the most important first: on
+/// air, in rotation, then the other approved ones, newest first. Nobody has
+/// decided about the rest, so a flood of messages fills no disk.
+pub fn ModerationDesk.kept_messages(desk: ModerationDesk) -> Vec<SocialMessage> {
+    let keys: Vec<MessageKey> = []
+    if desk.on_air is .Some(air) { keys.push(air.key.clone()) }
+    for key in desk.rotation { keys.push(key.clone()) }
+    let at = desk.social.message_order.len()
+    while at > 0 {
+        at -= 1
+        keys.push(desk.social.message_order[at].clone())
+    }
+    let out: Vec<SocialMessage> = []
+    let seen: Set<MessageKey> = Set.new()
+    for key in keys {
+        let .Some(message) = desk.social.messages.lookup(key) else { continue }
+        if !(message.moderation is .Approved) || !seen.insert(key.clone()) { continue }
+        if message.pictures.avatar.is_some() || !message.pictures.photos.is_empty() { out.push(message) }
+    }
+    out
+}
+
+/// The pictures to keep now, within both limits.
+pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk) -> Vec<KeptPicture> {
+    let out: Vec<KeptPicture> = []
+    let ids: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    let bytes: u64 = 0
+    for message in desk.kept_messages() {
+        let account: str = message.key.account_id.as_str().clone()
+        let sources: Vec<PictureSource> = []
+        if message.pictures.avatar is .Some(face) { sources.push(face.clone()) }
+        for photo in message.pictures.photos { sources.push(photo.clone()) }
+        for source in sources {
+            if out.len() >= ARCHIVE_MAX_ROWS { return out }
+            let .Some(found) = c.known(account, source) else { continue }
+            let key: str = found.0.clone()
+            let size = found.1
+            if !keys.contains(key) {
+                if keys.len() >= KEPT_MAX_PICTURES || bytes + size > KEPT_MAX_BYTES { continue }
+                keys.insert(key.clone())
+                bytes += size
+            }
+            if ids.insert(picture_id(account, source)) { out.push(KeptPicture { account: account.clone(), source: source.clone(), key: key.clone() }) }
+        }
+    }
+    out
+}
+
+pub fn SocialArchive.to_document(archive: SocialArchive) -> str {
+    let out = "${ARCHIVE_HEADER}\n"
+    if archive.title is .Some(title) {
+        out.push("title ${title.input} ${identity_document(title.template)} ${if title.current { "current" } else { "behind" }} ${if title.held { "held" } else { "free" }} ${title.pictures.len()}")
+        for key in title.pictures { out.push(if key.is_empty() { " -" } else { " ${key}" }) }
+        out.push("\n")
+    }
+    for row in archive.pictures {
+        let parts: Vec<str> = ["picture", identity_document(row.account)]
+        push_picture(mut parts, row.source)
+        parts.push(row.key.clone())
+        out.push("${std.text.join(parts, " ")}\n")
+    }
+    out.push(archive.desk.to_document())
+    out
+}
+
+priv fn archive_key(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 { if hex_value(text.byte(i)) is .None { return false } }
+    true
+}
+
+priv fn archive_title(line: str) -> KeptTitle fails { DeskDocumentError } {
+    let parts = line.split(" ")
+    if parts.len() < 6 || parts.len() > 6 + 64 { fail DeskDocumentError.State }
+    let input = parse_dec(parts[1].clone()) ?? fail DeskDocumentError.State
+    let template = identity_text(parts[2].clone()) ?? fail DeskDocumentError.State
+    if !(parts[3] == "current" || parts[3] == "behind") || !(parts[4] == "held" || parts[4] == "free") { fail DeskDocumentError.State }
+    if parse_dec(parts[5].clone()) != .Some(parts.len() - 6) { fail DeskDocumentError.State }
+    let pictures: Vec<str> = []
+    for i in 6..parts.len() {
+        if parts[i] != "-" && !archive_key(parts[i]) { fail DeskDocumentError.State }
+        pictures.push(if parts[i] == "-" { "" } else { parts[i].clone() })
+    }
+    KeptTitle { input, template, current: parts[3] == "current", held: parts[4] == "held", pictures }
+}
+
+/// Reads an archive back over `base`, an empty desk made from the launch file.
+/// Its settings and operators win over the saved ones.
+pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArchive fails { DeskDocumentError } {
+    let at: u64 = 0
+    let first = true
+    let title: Option<KeptTitle> = .None
+    let pictures: Vec<KeptPicture> = []
+    loop {
+        let end = at
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        if end >= text.len() { fail DeskDocumentError.State }
+        let line: str = text[at..end].clone()
+        if first {
+            if line != ARCHIVE_HEADER { fail DeskDocumentError.Header }
+            first = false
+        } else if line.starts_with("title ") {
+            if title.is_some() || !pictures.is_empty() { fail DeskDocumentError.State }
+            title = .Some(archive_title(line)?)
+        } else if line.starts_with("picture ") {
+            let tokens = doc_tokens(line[8..].clone())
+            let account = message_identity(mut tokens)?
+            let .Some(source) = take_picture(mut tokens)? else { fail DeskDocumentError.State }
+            let key = take_message(mut tokens)?
+            if !archive_key(key) || !doc_done(tokens) || pictures.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
+            pictures.push(KeptPicture { account, source, key })
+        } else { break }
+        at = end + 1
+    }
+    let desk = ModerationDesk.from_document(text[at..].clone(), base.social)?
+    if desk.rotation.len() > base.config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
+    desk.config = base.config
+    desk.operators = base.operators.clone()
+    SocialArchive { desk, pictures, title }
+}
+
+/// The time the desk last saw. Its clock must not go back behind it.
+pub fn ModerationDesk.last_time(desk: ModerationDesk) -> Timestamp { desk.last_time }

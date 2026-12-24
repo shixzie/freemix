@@ -506,6 +506,8 @@ pub fn change_recent(path: str, change: RecentChange) -> Vec<RecentStatus> needs
         std.sys.IoError { kind: .WouldBlock, .. } => fail WorkflowFault.Busy,
         _ => fail WorkflowFault.Storage,
     }
+    // Also if the lock file was exchanged: then another writer may hold the new one.
+    if !still_operator_place(path, file, recent_lock_path(file), lock) { fail WorkflowFault.Changed }
     let list = read_recent_file(file)?
     let next = match change {
         .Opened { path, name, at_unix_ms } => {
@@ -518,7 +520,14 @@ pub fn change_recent(path: str, change: RecentChange) -> Vec<RecentStatus> needs
     }
     if next != list {
         let text = encode_recent_projects(next) catch { error => fail WorkflowFault.Project { error } }
-        publish_private(file, std.bytes.of_str(text)) catch { error => fail WorkflowFault.Project { error } }
+        let staged = std.sys.AtomicFile.create(file, 0o600) catch { e => fail io_fault(e) }
+        let whole = (try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text))).is_ok()
+        let here = still_operator_place(path, file, recent_lock_path(file), lock)
+        if !whole || !here {
+            std.sys.AtomicFile.abort(move staged)
+            fail if here { WorkflowFault.Storage } else { WorkflowFault.Changed }
+        }
+        std.sys.AtomicFile.commit_durable(move staged, .Stable) catch { e => fail io_fault(e) }
     }
     recent_statuses(next)
 }

@@ -48,6 +48,8 @@ pub fn PhotoOrientation.swaps_sides(o: PhotoOrientation) -> bool {
 @derive(Copy, Eq, Show)
 struct TiffDirectory {
     big_endian: bool,
+    /// A BigTIFF, whose entries take 20 bytes and whose counts and places take 8.
+    wide: bool,
     at: u64,
     entries: u64,
 }
@@ -74,41 +76,64 @@ fn tiff_u32(data: [u8], at: u64, big: bool) -> Option<u64> {
     .Some(if big { std.bytes.load_u32_be(data, at).to_u64() } else { std.bytes.load_u32_le(data, at).to_u64() })
 }
 
+fn tiff_u64(data: [u8], at: u64, big: bool) -> Option<u64> {
+    if !photo_room(data, at, 8) { return .None }
+    .Some(if big { std.bytes.load_u64_be(data, at) } else { std.bytes.load_u64_le(data, at) })
+}
+
+/// A count or a place in the file, which a BigTIFF stores in 8 bytes instead of 4.
+fn tiff_size(data: [u8], at: u64, big: bool, wide: bool) -> Option<u64> {
+    if wide { tiff_u64(data, at, big) } else { tiff_u32(data, at, big) }
+}
+
 /// The first directory, or None when the header is wrong, a tag is cut off or there are too many.
 fn tiff_directory(data: [u8]) -> Option<TiffDirectory> {
     if data.len() < 8 { return .None }
     let big = data[0] == 'M' && data[1] == 'M'
     if !big && (data[0] != 'I' || data[1] != 'I') { return .None }
-    if tiff_u16(data, 2, big) != .Some(42) { return .None }
-    let .Some(start) = tiff_u32(data, 4, big) else { return .None }
+    let magic = tiff_u16(data, 2, big) ?? 0
+    // A BigTIFF says how long its places are, and only 8 is allowed.
+    let wide = magic == 43 && tiff_u16(data, 4, big) == .Some(8) && tiff_u16(data, 6, big) == .Some(0)
+    if magic != 42 && !wide { return .None }
+    let .Some(start) = tiff_size(data, if wide { 8 } else { 4 }, big, wide) else { return .None }
+    tiff_directory_at(data, start, big, wide)
+}
+
+fn tiff_directory_at(data: [u8], start: u64, big: bool, wide: bool) -> Option<TiffDirectory> {
     if start < 8 { return .None }
-    let .Some(entries) = tiff_u16(data, start, big) else { return .None }
-    if entries == 0 || entries > MAX_PHOTO_TAGS || !photo_room(data, start + 2, entries * 12) { return .None }
-    .Some(TiffDirectory { big_endian: big, at: start + 2, entries })
+    let .Some(entries) = (if wide { tiff_u64(data, start, big) } else { tiff_u16(data, start, big) }) else { return .None }
+    let at = start + if wide { 8u64 } else { 2u64 }
+    if entries == 0 || entries > MAX_PHOTO_TAGS || !photo_room(data, at, entries * if wide { 20u64 } else { 12u64 }) { return .None }
+    .Some(TiffDirectory { big_endian: big, wide, at, entries })
 }
 
 /// The first entry for `tag`. Its values may still lie outside the file.
 fn tiff_field(data: [u8], dir: TiffDirectory, tag: u64) -> Option<TiffField> {
+    let entry: u64 = if dir.wide { 20 } else { 12 }
+    // Values this short sit in the entry itself.
+    let inline: u64 = if dir.wide { 8 } else { 4 }
     let i: u64 = 0
     while i < dir.entries {
-        let at = dir.at + i * 12
+        let at = dir.at + i * entry
         if tiff_u16(data, at, dir.big_endian) == .Some(tag) {
             let kind = tiff_u16(data, at + 2, dir.big_endian) ?? 0
-            let count = tiff_u32(data, at + 4, dir.big_endian) ?? 0
-            let size: u64 = match kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 => 4, 5 | 10 | 12 => 8, _ => return .None }
-            let place = if size * count <= 4 { at + 8 } else { tiff_u32(data, at + 8, dir.big_endian) ?? data.len() }
-            return .Some(TiffField { kind, count, at: place })
+            let count = tiff_size(data, at + 4, dir.big_endian, dir.wide) ?? 0
+            let size: u64 = match kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 | 16 | 17 | 18 => 8, _ => return .None }
+            let held = at + 4 + inline
+            let place = if count <= inline / size { held } else { tiff_size(data, held, dir.big_endian, dir.wide) ?? data.len() }
+            return .Some(TiffField { kind, count, at: min_u64(place, data.len()) })
         }
         i += 1
     }
     .None
 }
 
-/// One unsigned SHORT or LONG value.
+/// One unsigned SHORT, LONG or LONG8 value.
 fn tiff_value(data: [u8], dir: TiffDirectory, field: TiffField, index: u64) -> Option<u64> {
-    if index >= field.count { return .None }
+    if index >= field.count || index > data.len() { return .None }
     if field.kind == 3 { return tiff_u16(data, field.at + index * 2, dir.big_endian) }
     if field.kind == 4 { return tiff_u32(data, field.at + index * 4, dir.big_endian) }
+    if field.kind == 16 { return tiff_u64(data, field.at + index * 8, dir.big_endian) }
     .None
 }
 
@@ -125,8 +150,11 @@ fn tiff_orientation(data: [u8]) -> PhotoOrientation {
 
 /// PNG and WebP hold bare TIFF data, but some writers keep the JPEG prefix.
 fn exif_orientation(data: [u8]) -> PhotoOrientation {
-    if starts_with_bytes(data, b"Exif\0\0") { return tiff_orientation(data[6..data.len()]) }
-    tiff_orientation(data)
+    let from: u64 = if starts_with_bytes(data, b"Exif\0\0") { 6 } else { 0 }
+    let body: [u8] = data[from..data.len()]
+    // EXIF knows no BigTIFF.
+    if tiff_directory(body) is .Some(dir) && dir.wide { return .Normal }
+    tiff_orientation(body)
 }
 
 fn jpeg_orientation(data: [u8]) -> PhotoOrientation {

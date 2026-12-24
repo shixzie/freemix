@@ -1,0 +1,198 @@
+namespace freemix.presentations
+
+// Runs the converters over one granted deck, in a private folder that is removed afterwards. The
+// deck is copied there first, so a program sees neither its real name nor its neighbours. Blocking:
+// use it before serving or on a worker.
+
+/// Lets the owner of a worker end a conversion early.
+pub service RenderStop default RenderStop.Never {
+    fn asked() -> bool
+}
+pub layer RenderStop.Never: RenderStop { fn asked() -> bool { false } }
+
+@derive(Copy, Eq, Show)
+pub struct RenderLimits {
+    pub office_ms: u64 = DEFAULT_CONVERSION_TIMEOUT_MS
+    pub pages_ms: u64 = DEFAULT_CONVERSION_TIMEOUT_MS
+    /// Everything the programs may leave on disk, looked at twice a second.
+    pub disk_bytes: u64 = 1_073_741_824
+    /// All pictures of the deck together.
+    pub picture_bytes: u64 = 536_870_912
+    pub pages: u64 = MAX_RENDER_PAGES
+}
+
+priv const RENDER_WAIT_MS: u64 = 50
+priv const RENDER_LOOK_NS: u64 = 500_000_000
+priv const MAX_SCRATCH_ENTRIES: u64 = 20_000
+
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else { return false }
+    st.kind == .File && (st.mode & 0o111) != 0
+}
+
+/// Whether `true` runs behind the wall. A kernel or a policy may forbid namespaces.
+priv fn wall_works(wall: NetworkWall) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
+    let words = wall_args(wall)
+    let program = words[0].clone()
+    let args = words[1..].to_vec()
+    args.push("/bin/sh")
+    args.push("-c")
+    args.push("exit 0")
+    let spec = freemix.process.ProcSpec { program, args, env: .Some([]) }
+    (try run_step(spec, .Pages, 5_000, .None)).is_ok()
+}
+
+/// Looks for the programs again on every call, so one installed later is found.
+pub fn find_render_tools() -> RenderTools needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } {
+    let path = std.sys.Env.var("PATH")
+    let office: Option<str> = .None
+    if OfficeConverter.locate_in(std.sys.Env.var(CONVERTER_ENV), path.clone(), |p| p.starts_with("/") && is_program(p)) is .Some(found) {
+        office = .Some(found.program())
+    }
+    let pages: Option<PageTool> = .None
+    if find_program(std.sys.Env.var(PDFTOPPM_ENV), ["pdftoppm"], path.clone(), |p| is_program(p)) is .Some(program) { pages = .Some(.Pdftoppm { program }) }
+    else if find_program(std.sys.Env.var(MUTOOL_ENV), ["mutool"], path.clone(), |p| is_program(p)) is .Some(program) { pages = .Some(.Mutool { program }) }
+    let walls: Vec<NetworkWall> = []
+    if is_program("/usr/bin/sandbox-exec") { walls.push(.Seatbelt) }
+    if find_program(.None, ["unshare"], path, |p| is_program(p)) is .Some(program) {
+        walls.push(.Namespace { program: program.clone(), user: true })
+        walls.push(.Namespace { program, user: false })
+    }
+    for wall in walls { if wall_works(wall) { return RenderTools { office, pages, wall: wall.clone() } } }
+    RenderTools { office, pages }
+}
+
+/// Bytes of all regular files below `path`. None when there are too many entries to be ours.
+priv fn folder_bytes(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let total: u64 = 0
+    let seen: u64 = 0
+    let open: Vec<str> = [path.clone()]
+    while (try open.pop()) is .Ok(folder) {
+        // It may be gone already: the programs work there.
+        let .Ok(entries) = (try std.sys.Fs.list(folder)) else { continue }
+        for entry in entries {
+            seen += 1
+            if seen > MAX_SCRATCH_ENTRIES { return .None }
+            let below = std.path.join(folder, entry.name)
+            let .Ok(st) = (try std.sys.Fs.lstat(below)) else { continue }
+            if st.kind == .Dir { open.push(below) } else if st.kind == .File { total = total.saturating_add(st.len) }
+        }
+    }
+    .Some(total)
+}
+
+/// Runs one program to its end. `watched` is a folder and how many bytes it may hold.
+priv fn run_step(spec: freemix.process.ProcSpec, step: RenderStep, limit_ms: u64, watched: Option<(str, u64)>)
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } fails { RenderFault } {
+    let failed = RenderFault.Failed { step }
+    let id = freemix.process.Processes.start(spec) catch { _ => fail failed }
+    let began = std.sys.Clock.now()
+    let looked = began
+    let fault: Option<RenderFault> = .None
+    while fault is .None {
+        let .Ok(status) = (try freemix.process.Processes.poll_once(id)) else {
+            fault = .Some(failed)
+            break
+        }
+        let now = std.sys.Clock.now()
+        if status.phase is .Exited { exit } {
+            let _ = try freemix.process.Processes.release(id)
+            let good = exit == .Code { code: 0 }
+            if !good { fail failed }
+            if watched is .Some((folder, most)) && (folder_bytes(folder) ?? std.u64.MAX) > most { fail RenderFault.TooLarge { step } }
+            return
+        }
+        if RenderStop.asked() { fault = .Some(.Cancelled) }
+        else if now.saturating_sub(began) >= limit_ms * 1_000_000 { fault = .Some(.TimedOut { step }) }
+        else if watched is .Some((folder, most)) && now.saturating_sub(looked) >= RENDER_LOOK_NS {
+            looked = now
+            if (folder_bytes(folder) ?? std.u64.MAX) > most { fault = .Some(.TooLarge { step }) }
+        }
+        if fault is .None { let _ = try freemix.process.Processes.wait(id, false, RENDER_WAIT_MS) }
+    }
+    let _ = try freemix.process.Processes.abort(id)
+    fail fault ?? failed
+}
+
+/// Only these variables: no proxies, no desktop session, no loader settings.
+priv fn render_env(box: ConversionSandbox) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C.UTF-8", "HOME=${box.home}", "TMPDIR=${box.root}/tmp", "SAL_USE_VCLPLUGIN=svp"]
+    env.push("PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
+    // Which fonts the host offers.
+    for name in ["FONTCONFIG_FILE", "FONTCONFIG_PATH"] { if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") } }
+    env
+}
+
+priv fn scratch_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { RenderFault } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) catch { _ => fail RenderFault.Storage }
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    if wrote.is_err() { fail RenderFault.Storage }
+}
+
+/// The pictures in page order. Every number from one on has to be there.
+priv fn read_drawn(folder: str, limits: RenderLimits) -> Vec<PagePicture> needs { std.sys.Fs } fails { RenderFault } {
+    let entries = std.sys.Fs.list(folder) catch { _ => fail RenderFault.Storage }
+    let names: Map<u64, str> = Map.new()
+    for entry in entries { if drawn_page(entry.name) is .Some(number) { names.insert(number, entry.name.clone()) } }
+    if names.len() == 0 { fail RenderFault.Failed { step: .Pages } }
+    if names.len() > limits.pages { fail RenderFault.TooManyPages { count: names.len() } }
+    let out: Vec<PagePicture> = []
+    let total: u64 = 0
+    for number in 1..names.len() + 1 {
+        let .Some(name) = names.lookup(number) else { fail RenderFault.Failed { step: .Pages } }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, name), MAX_PICTURE_BYTES) catch {
+            _ => fail RenderFault.TooLarge { step: .Pages }
+        }
+        total += bytes.len()
+        if total > limits.picture_bytes { fail RenderFault.TooLarge { step: .Pages } }
+        let data: Vec<u8> = []
+        data.push_bytes(bytes.view_of())
+        let picture = inspect_picture(move data) catch { _ => fail RenderFault.Failed { step: .Pages } }
+        if picture.width > RENDER_LONG_SIDE || picture.height > RENDER_LONG_SIDE { fail RenderFault.TooLarge { step: .Pages } }
+        out.push(move picture)
+    }
+    out
+}
+
+priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], tools: RenderTools, limits: RenderLimits)
+    -> Vec<PagePicture> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { RenderFault } {
+    let .Some(pages) = tools.pages else { fail RenderFault.PageToolMissing }
+    let drawn = "${box.root}/pages"
+    for folder in [box.output_dir.clone(), box.profile.clone(), "${box.profile}/user", box.home.clone(), "${box.root}/tmp", drawn.clone()] {
+        std.sys.Fs.create_dir_mode(folder, 0o700) catch { _ => fail RenderFault.Storage }
+    }
+    scratch_file(box.source, bytes)?
+    let watched: Option<(str, u64)> = .Some((box.root.clone(), limits.disk_bytes))
+    let spec = freemix.process.ProcSpec { program: "/bin/sh", cwd: .Some(box.root.clone()), env: .Some(render_env(box)), stderr_limit: MAX_DIAGNOSTIC_BYTES }
+    let pdf = box.source.clone()
+    if format.needs_conversion() {
+        let .Some(office) = tools.office else { fail RenderFault.OfficeMissing }
+        scratch_file("${box.profile}/user/registrymodifications.xcu", std.bytes.of_str(office_settings()).view_of())?
+        spec.args = walled_args(tools.wall, office, office_args(box))
+        run_step(spec, .Office, limits.office_ms, watched)?
+        // It also ends well after refusing a file.
+        let .Ok(st) = (try std.sys.Fs.lstat(box.pdf)) else { fail RenderFault.Failed { step: .Office } }
+        if st.kind != .File || st.len == 0 { fail RenderFault.Failed { step: .Office } }
+        if st.len > MAX_DOCUMENT_BYTES { fail RenderFault.TooLarge { step: .Office } }
+        pdf = box.pdf.clone()
+    }
+    // One more than allowed, to tell a longer document.
+    spec.args = walled_args(tools.wall, pages.program(), page_tool_args(pages, pdf, drawn, limits.pages + 1))
+    run_step(spec, .Pages, limits.pages_ms, watched)?
+    read_drawn(drawn, limits)?
+}
+
+/// Draws every slide of a deck, hidden ones included. `scratch` is an existing folder for
+/// temporary files. Nothing stays there, whatever happens.
+pub fn draw_deck(format: DocumentFormat, bytes: [u8], scratch: str, tools: RenderTools, limits: RenderLimits) -> Vec<PagePicture>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { RenderFault } {
+    if format == .Keynote { fail RenderFault.Failed { step: .Office } }
+    if format.needs_conversion() && tools.office.is_none() { fail RenderFault.OfficeMissing }
+    if tools.pages.is_none() { fail RenderFault.PageToolMissing }
+    let (pid, nonce) = std.sys.Fs.temp_seed("deck")
+    let root = std.path.join(scratch, "freemix-deck-${pid}-${nonce}")
+    std.sys.Fs.create_dir_mode(root, 0o700) catch { _ => fail RenderFault.Storage }
+    defer { let _ = try std.sys.Fs.remove_tree(root) }
+    draw_in(ConversionSandbox.new(root, format), format, bytes, tools, limits)?
+}

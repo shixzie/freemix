@@ -238,6 +238,14 @@ test "authoring server: a page must start where it was asked to, or over at a ne
     query.part = .Fields
     query.at = .Some(19)
     assert !design_page_fits(design, freemix.protocol.TitleDesignRequest { request_id: "p", query })
+    // Pieces and pages do not answer each other.
+    let piece = freemix.protocol.DesignPiece { sha256: "", bytes: 9, offset: 0, data: "" }
+    let send = freemix.protocol.TitleDesignRequest { request_id: "p", query, piece: .Some(piece) }
+    assert !design_page_fits(design, send)
+    design.reply = .Received { bytes: 9 }
+    assert design_page_fits(design, send) && !design_page_fits(design, freemix.protocol.TitleDesignRequest { request_id: "p", query })
+    design.reply = .Received { bytes: 10 }
+    assert !design_page_fits(design, send)
     let sheet = freemix.protocol.CueEditSheet { list: 5, name: "Open", total: 4, first: 4, cues: [], unavailable: .None, busy: .None }
     let cues = freemix.protocol.CueEditMessage { request_id: "p", server, revision: 20, reply: .Sheet { sheet } }
     assert cue_page_fits(cues, freemix.protocol.CueEditRequest { request_id: "p", list: 5, first: 4 })

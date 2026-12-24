@@ -3,7 +3,7 @@ namespace freemixd_main
 // Launch approvals for SRT. The command line names a mode and one numeric
 // address; passphrases and stream IDs stay in the project, never in an option.
 
-pub const SRT_LIVE_HELP: str = "  --srt-input ID=MODE:IP:PORT    receive a network input over SRT (repeat up to 8; needs --native-media)\n                                MODE is caller, listener or rendezvous and must match the project,\n                                whose passphrase, stream ID, latency and retries are used\n  --srt-input-media ID=av|video|audio\n                                what that stream carries (default av)\n  --srt-input-channels ID=N      sound channels to receive, 1 to 8 (default 2)\n  --srt-output ID=MODE:IP:PORT   the approved address and mode of an SRT stream target\n  --srt-rendezvous-ffmpeg        this FFmpeg binds a local address for rendezvous; standard releases do not\n"
+pub const SRT_LIVE_HELP: str = "  --srt-input ID=MODE:IP:PORT    receive a network input over SRT (repeat up to 8; needs --native-media)\n                                MODE is caller, listener or rendezvous and must match the project,\n                                whose passphrase, stream ID, latency and retries are used\n  --srt-input-media ID=av|video|audio\n                                what that stream carries (default av)\n  --srt-input-channels ID=N      sound channels to receive, 1 to 8 (default 2)\n  --srt-input-key ID=128|192|256\n  --srt-output-key ID=128|192|256\n                                AES key length with a passphrase (default 256); the sender's choice holds\n  --srt-output ID=MODE:IP:PORT   the approved address and mode of an SRT stream target\n  --srt-rendezvous-ffmpeg        this FFmpeg binds a local address for rendezvous; standard releases do not\n"
 
 pub const SRT_LIVE_MAX_ROUTES: u64 = 8
 pub const SRT_LIVE_MAX_CHANNELS: u64 = 8
@@ -16,6 +16,8 @@ pub struct SrtInputGrant {
     pub video: bool = true
     pub audio: bool = true
     pub channels: u64 = 2
+    /// Bytes of AES key, with a passphrase.
+    pub key_bytes: u8 = 32
 }
 
 @derive(Eq)
@@ -23,6 +25,7 @@ pub struct SrtOutputGrant {
     /// A stream target of the project.
     pub target: u64
     pub route: freemix.network.SrtLiveRoute
+    pub key_bytes: u8 = 32
 }
 
 @derive(Eq)
@@ -39,7 +42,8 @@ priv fn srt_refuse(message: str) -> freemix.daemon_arguments.ArgError {
 }
 
 priv fn is_srt_option(name: str) -> bool {
-    name == "--srt-input" || name == "--srt-input-media" || name == "--srt-input-channels" || name == "--srt-output"
+    name == "--srt-input" || name == "--srt-input-media" || name == "--srt-input-channels" || name == "--srt-output" ||
+        name == "--srt-input-key" || name == "--srt-output-key"
 }
 
 /// `ID=VALUE`, with a positive ID.
@@ -62,6 +66,7 @@ pub fn take_srt_options(args: Vec<str>) -> (Vec<str>, SrtLaunch) fails { freemix
     let l = SrtLaunch {}
     let media: Vec<(u64, str)> = []
     let widths: Vec<(u64, u64)> = []
+    let keys: Vec<(bool, u64, u8)> = []
     let at: u64 = 0
     while at < args.len() {
         let raw = args[at]
@@ -96,6 +101,12 @@ pub fn take_srt_options(args: Vec<str>) -> (Vec<str>, SrtLaunch) fails { freemix
         } else if name == "--srt-input-media" {
             if text != "av" && text != "video" && text != "audio" { fail srt_refuse("${name} takes av, video or audio") }
             media.push((id, text))
+        } else if name == "--srt-input-key" || name == "--srt-output-key" {
+            let bits = osc_number(text) ?? 0
+            if bits != 128 && bits != 192 && bits != 256 { fail srt_refuse("${name} takes 128, 192 or 256") }
+            let input = name == "--srt-input-key"
+            if keys.any({ k => k.0 == input && k.1 == id }) { fail srt_refuse("${name} repeats a target") }
+            keys.push((input, id, (bits / 8).to_u8()))
         } else {
             let n = osc_number(text) ?? 0
             if n == 0 || n > SRT_LIVE_MAX_CHANNELS { fail srt_refuse("${name} takes 1 to ${SRT_LIVE_MAX_CHANNELS}") }
@@ -122,6 +133,12 @@ pub fn take_srt_options(args: Vec<str>) -> (Vec<str>, SrtLaunch) fails { freemix
     let ports: Vec<u16> = []
     for g in l.inputs { srt_local_port(mut ports, g.route)? }
     for g in l.outputs { srt_local_port(mut ports, g.route)? }
+    for (input, id, bytes) in keys {
+        let known = false
+        if input { for g in mut l.inputs { if g.input == id { g.key_bytes = bytes; known = true } } }
+        else { for g in mut l.outputs { if g.target == id { g.key_bytes = bytes; known = true } } }
+        if !known { fail srt_refuse(if input { "--srt-input-key has no matching --srt-input" } else { "--srt-output-key has no matching --srt-output" }) }
+    }
     (rest, l)
 }
 
@@ -211,6 +228,7 @@ pub fn plan_srt_inputs(l: SrtLaunch, native: Option<freemix.daemon_arguments.Dae
             srt_policy(net.reconnect_attempts, net.reconnect_delay_ms), l.rendezvous) catch {
             e => fail input_error(id, srt_reason(e))
         }
+        link.key_bytes = g.key_bytes
         let stall = if net.timeout_ms == 0 { 10_000u64 } else { std.num.max<u64>(net.timeout_ms.to_u64(), 1_000) }
         plans.push(SrtInputPlan { grant: g.clone(), link, canvas, stall_ms: stall })
     }
@@ -243,6 +261,7 @@ pub fn srt_output_spec(l: SrtLaunch, t: freemix.model.StreamTarget, spec: freemi
         let full = g.route.address.text()
         let suffix = ":${g.route.address.port()}"
         let next = spec.clone()
+        next.srt_key_bytes = g.key_bytes.to_u64()
         next.target = .Srt {
             host: full[0..full.len() - suffix.len()].clone(), port: g.route.address.port().to_u64(),
             mode: match g.route.mode { .Caller => .Caller, .Listener => .Listener, .Rendezvous => .Rendezvous },

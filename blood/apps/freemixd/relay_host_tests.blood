@@ -111,13 +111,13 @@ priv fn relay_test_grants() -> freemix.daemon_arguments.DaemonConfig {
     config
 }
 
-priv fn relay_test_sender(token: str) -> freemix.capture_node.RelayNode fails { freemix.capture_node.RelayFault } {
+priv fn relay_test_sender(token: str, pictures: freemix.capture_node.RelayPictures = .Auto) -> freemix.capture_node.RelayNode fails { freemix.capture_node.RelayFault } {
     let format = freemix.io.CaptureFormat {
         width: 16, height: 16, rate: freemix.types.FPS_30, pixel_format: .Bgra, scan: .Progressive,
     }
     let node = freemix.capture_node.RelayNode.new(freemix.capture_node.RelayNodeConfig {
         studio: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port: 9_480 }, node_id: "suite", node_name: "Private Suite",
-        session_id: "user", token: token.clone(),
+        session_id: "user", token: token.clone(), pictures,
     }, [freemix.capture_node.RelayOffer {
         id: 1, source: .Screen, key: "screen:Private", name: "Private Desk", formats: [format],
         sound: .Some(freemix.capture_node.RelaySound { sample_rate: 48_000, channels: 2 }),
@@ -142,12 +142,12 @@ priv struct RelayRig {
     program: bool = false
 }
 
-priv fn relay_rig(token: str) -> RelayRig needs { freemix.capture_node.RelayLink }
+priv fn relay_rig(token: str, pictures: freemix.capture_node.RelayPictures = .Auto) -> RelayRig needs { freemix.capture_node.RelayLink }
     fails { BootError, RelayFileError, MediaError, freemix.capture_node.RelayFault, freemix.engine.EngineLoadError } {
     let project = relay_test_project()?
     let frames: Vec<freemix.render.SourceFrame> = []
     let host = prepare_relay(.Some(relay_test_launch()?), project, relay_test_grants(), mut frames)?
-    RelayRig { host: move host, node: relay_test_sender(token)?, show: freemix.engine.from_project(project)?, frames: move frames }
+    RelayRig { host: move host, node: relay_test_sender(token, pictures)?, show: freemix.engine.from_project(project)?, frames: move frames }
 }
 
 /// One show frame: both ends pump a few times, then the frame is taken.

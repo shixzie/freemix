@@ -37,9 +37,9 @@ priv struct KeyframesLink {
 
 // ---- Keys as text ---------------------------------------------------------
 
-// The number of a curve on the wire. Only colors may hold.
-priv fn link_curve(curve: freemix.animation.KeyCurve, colored: bool) -> Option<u32> {
-    if curve == .Hold { return if colored { Option.Some(freemix.protocol.ANIMATION_HOLD_CURVE) } else { Option.None } }
+// The number of a curve on the wire. Only colors and grades may hold.
+priv fn link_curve(curve: freemix.animation.KeyCurve, holds: bool) -> Option<u32> {
+    if curve == .Hold { return if holds { Option.Some(freemix.protocol.ANIMATION_HOLD_CURVE) } else { Option.None } }
     for i in 0..freemix.animation.KEY_CURVES_SAVED { if freemix.animation.KEY_CURVES[i] == curve { return .Some(i.to_u32()) } }
     .None
 }
@@ -60,7 +60,7 @@ priv fn link_pack(channel: freemix.animation.KeyChannel, keys: [freemix.animatio
             continue
         }
         if k.value > 2_147_483_647 || k.value < -2_147_483_648 { return .None }
-        let .Some(curve) = link_curve(k.curve, false) else { return .None }
+        let .Some(curve) = link_curve(k.curve, channel.keeps_curves()) else { return .None }
         out.push(freemix.protocol.AnimationKey { time: k.time, value: k.value.to_i32(), curve })
     }
     .Some(freemix.protocol.pack_animation_keys(out))
@@ -82,12 +82,12 @@ priv fn link_saved(owner: freemix.protocol.AnimationOwner, times: freemix.protoc
             let keyframes: Vec<freemix.animation.SavedSceneKey> = []
             let colored = freemix.protocol.animation_property_is_color(t.property)
             for k in keys {
+                let easing: Option<str> = if k.curve == .Linear { Option.None } else { Option.Some(k.curve.name()) }
                 if colored {
-                    let easing: Option<str> = if k.curve == .Linear { Option.None } else { Option.Some(k.curve.name()) }
                     keyframes.push(freemix.animation.SavedSceneKey { frame: k.time.to_u64(), value: 0, color: .Some(freemix.animation.key_color(k.value).text()), easing })
                     continue
                 }
-                keyframes.push(freemix.animation.SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32() })
+                keyframes.push(freemix.animation.SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32(), easing })
             }
             out.push(freemix.animation.SavedSceneTrack { layer: freemix.animation.SavedKeyId { value: t.target }, property: t.property.clone(), keyframes })
         }
@@ -238,7 +238,8 @@ priv fn link_finish(mut l: KeyframesLink) {
         let own = t.colors.clone() ?? freemix.protocol.AnimationColors {}
         targets.push(freemix.animation.KeyTarget { id: t.id, name: t.name.clone(), x: t.x, y: t.y, width: t.width, height: t.height,
             rotation: t.rotation.to_i64(), tilt: t.tilt.to_i64(), opacity: t.opacity.to_i64(), crop, key_color: link_color_value(own.key),
-            fill: link_color_value(own.fill), stroke: link_color_value(own.stroke), shadow: link_color_value(own.shadow), background: link_color_value(own.background) })
+            fill: link_color_value(own.fill), stroke: link_color_value(own.stroke), shadow: link_color_value(own.shadow), background: link_color_value(own.background),
+            grade: (t.grade.clone() ?? []).map { v => v.to_i64() } })
     }
     let .Some(saved) = link_saved(owner, p.times, p.tracks) else {
         link_refuse(mut l, LINK_UNREADABLE)

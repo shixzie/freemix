@@ -12,13 +12,19 @@ pub enum KeyChannel {
     /// Colors. A key's value is then `Rgba.packed`. `KeyColor` is what a
     /// layer's chroma key removes; the others are parts of a title element.
     KeyColor, Fill, Stroke, Shadow, Background
+    /// A number of a layer's grade: the place in `freemix.color.grade_key_name`.
+    Grade(u8)
 }
 
-pub const KEY_CHANNEL_COUNT: u64 = 17
-pub const KEY_CHANNELS: [KeyChannel; 17] = [
+pub const KEY_CHANNEL_COUNT: u64 = 40
+pub const KEY_CHANNELS: [KeyChannel; 40] = [
     KeyChannel.X, KeyChannel.Y, KeyChannel.Width, KeyChannel.Height, KeyChannel.Scale, KeyChannel.Rotation,
     KeyChannel.Tilt, KeyChannel.Opacity, KeyChannel.CropX, KeyChannel.CropY, KeyChannel.CropWidth, KeyChannel.CropHeight,
     KeyChannel.KeyColor, KeyChannel.Fill, KeyChannel.Stroke, KeyChannel.Shadow, KeyChannel.Background,
+    KeyChannel.Grade(0), KeyChannel.Grade(1), KeyChannel.Grade(2), KeyChannel.Grade(3), KeyChannel.Grade(4), KeyChannel.Grade(5),
+    KeyChannel.Grade(6), KeyChannel.Grade(7), KeyChannel.Grade(8), KeyChannel.Grade(9), KeyChannel.Grade(10), KeyChannel.Grade(11),
+    KeyChannel.Grade(12), KeyChannel.Grade(13), KeyChannel.Grade(14), KeyChannel.Grade(15), KeyChannel.Grade(16), KeyChannel.Grade(17),
+    KeyChannel.Grade(18), KeyChannel.Grade(19), KeyChannel.Grade(20), KeyChannel.Grade(21), KeyChannel.Grade(22),
 ]
 
 /// Most tracks, keys in one track and keys in all, as edited and as saved.
@@ -89,6 +95,30 @@ pub fn KeyChannel.is_color(c: KeyChannel) -> bool {
     match c { .KeyColor | .Fill | .Stroke | .Shadow | .Background => true, _ => false }
 }
 
+/// Whether scene files keep the curve of this channel's keys by name, as titles
+/// do, and `Hold` too.
+pub fn KeyChannel.keeps_curves(c: KeyChannel) -> bool { c.is_color() || c is .Grade(_) }
+
+/// Between the values of two keys, `part` of the way by the first one's curve.
+pub fn KeyChannel.between(c: KeyChannel, from: i64, to: i64, part: f64) -> f64 {
+    if c is .Grade(n) { return freemix.color.grade_key_between(n.to_u64(), from, to, part) }
+    from.to_f64() + (to - from).to_f64() * part
+}
+
+/// A key's number at an exact position, held within what the channel allows.
+/// Ends hold. Times must rise.
+pub fn sample_numbers(channel: KeyChannel, keys: [KeyPoint], at: ClipPosition) -> Option<i64> {
+    if keys.len() == 0 { return Option.None }
+    if at.at_or_before(keys[0].time) { return Option.Some(channel.clamp(keys[0].value)) }
+    for i in 1..keys.len() {
+        if !at.before(keys[i].time) { continue }
+        let from = keys[i - 1]
+        let progress = progress_between(at, from.time, keys[i].time).to_f64() / 65_536.0
+        return Option.Some(channel.clamp(std.f64.round(channel.between(from.value, keys[i].value, from.curve.at(progress))).to_i64()))
+    }
+    Option.Some(channel.clamp(keys[keys.len() - 1].value))
+}
+
 /// The color a key of a color channel holds.
 pub fn key_color(value: i64) -> Rgba {
     rgba_of((if value < 0 { 0 } else if value > 4_294_967_295 { 4_294_967_295 } else { value }).to_u32())
@@ -124,6 +154,7 @@ pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
         .CropWidth => "crop_width"
         .CropHeight => "crop_height"
         .KeyColor => "key_color"
+        .Grade(n) => return Option.Some(freemix.color.grade_key_name(n.to_u64()))
         .Fill | .Stroke | .Shadow | .Background => return Option.None
     })
 }
@@ -143,6 +174,7 @@ pub fn KeyChannel.limits(c: KeyChannel) -> (i64, i64) {
         .Scale => (0, MAX_SCALE_BP)
         .Opacity => (0, OPACITY_IDENTITY)
         .KeyColor | .Fill | .Stroke | .Shadow | .Background => (0, 4_294_967_295)
+        .Grade(n) => freemix.color.grade_key_limits(n.to_u64())
         _ => (0, 16_384)
     }
 }
@@ -159,6 +191,8 @@ priv fn key_slack(c: KeyChannel) -> f64 {
     match c {
         .Scale => 20.0
         .Rotation | .Tilt => 100.0
+        // Millionths, but for the five basic values and the LUT's mix.
+        .Grade(n) => if n < 5 || n == 22 { 1.0 } else { 500.0 }
         _ => 1.0
     }
 }
@@ -225,7 +259,7 @@ pub fn KeyTrack.at(t: KeyTrack, time: f64) -> f64 {
             if t.channel.is_color() {
                 return mix_light(key_color(a.value), key_color(b.value), progress_eased(a.curve.at(u))).packed().to_f64()
             }
-            return a.value.to_f64() + (b.value - a.value).to_f64() * a.curve.at(u)
+            return t.channel.between(a.value, b.value, a.curve.at(u))
         }
     }
     t.keys[count - 1].value.to_f64()
@@ -305,7 +339,7 @@ priv fn saved_value(channel: KeyChannel, value: i64, color: Option<str>) -> i64 
 }
 
 priv fn saved_curve(channel: KeyChannel, name: str) -> KeyCurve fails { KeyDeskError } {
-    if channel.is_color() && name == "Hold" { return KeyCurve.Hold }
+    if channel.keeps_curves() && name == "Hold" { return KeyCurve.Hold }
     let .Some(curve) = key_curve_saved(name) else { fail KeyDeskError.UnknownName }
     curve
 }
@@ -325,7 +359,7 @@ pub fn KeyDoc.read(saved: SavedKeys) -> KeyDoc fails { KeyDeskError } {
                 for k in t.keyframes {
                     let curve = KeyCurve.Linear
                     if k.easing is .Some(name) {
-                        if !channel.is_color() { fail KeyDeskError.UnknownName }
+                        if !channel.keeps_curves() { fail KeyDeskError.UnknownName }
                         curve = saved_curve(channel, name)?
                     }
                     keys.push(KeyPoint { time: saved_time(k.frame, last)?, value: saved_value(channel, k.value.to_i64(), k.color)?, curve })
@@ -370,12 +404,12 @@ pub fn KeyDoc.write(d: KeyDoc) -> SavedKeys fails { KeyDeskError } {
             let .Some(property) = t.channel.saved_name(.Scene) else { fail KeyDeskError.NotSaved }
             let keyframes: Vec<SavedSceneKey> = Vec.with_capacity(t.keys.len())
             for k in t.keys {
+                let easing: Option<str> = if k.curve == .Linear || !t.channel.keeps_curves() { Option.None } else { Option.Some(k.curve.name()) }
                 if t.channel.is_color() {
-                    let easing: Option<str> = if k.curve == .Linear { Option.None } else { Option.Some(k.curve.name()) }
                     keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: 0, color: Option.Some(key_color(k.value).text()), easing })
                     continue
                 }
-                keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32() })
+                keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32(), easing })
             }
             tracks.push(SavedSceneTrack { layer: SavedKeyId { value: t.target }, property, keyframes })
         }
@@ -617,6 +651,9 @@ pub struct KeyTarget {
     pub stroke: Option<i64> = Option.None
     pub shadow: Option<i64> = Option.None
     pub background: Option<i64> = Option.None
+    /// The numbers of its grade in the order of `freemix.color.grade_key_name`.
+    /// Empty without a grade; the last is only there with a LUT.
+    pub grade: Vec<i64> = []
 }
 
 /// The target's own color for a color channel, or None if it has no such part.
@@ -632,11 +669,15 @@ pub fn KeyTarget.color(t: KeyTarget, channel: KeyChannel) -> Option<i64> {
 }
 
 /// Whether keys of `channel` would change this target.
-pub fn KeyTarget.takes(t: KeyTarget, channel: KeyChannel) -> bool { !channel.is_color() || t.color(channel).is_some() }
+pub fn KeyTarget.takes(t: KeyTarget, channel: KeyChannel) -> bool {
+    if channel is .Grade(n) { return n.to_u64() < t.grade.len() }
+    !channel.is_color() || t.color(channel).is_some()
+}
 
 /// What `channel` is worth without keys. `canvas` is the size of the scene.
 pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: (u32, u32)) -> i64 {
     if channel.is_color() { return t.color(channel) ?? 255 }
+    if channel is .Grade(n) { return if n.to_u64() < t.grade.len() { t.grade[n.to_u64()] } else { 0 } }
     if channel == .Scale { return SCALE_IDENTITY_BP }
     if kind == .Title { return if channel == .Opacity { OPACITY_IDENTITY } else { 0 } }
     let crop = t.crop ?? (0u32, 0u32, canvas.0, canvas.1)
@@ -654,6 +695,7 @@ pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: 
         .CropWidth => crop.2.to_i64()
         .CropHeight => crop.3.to_i64()
         .KeyColor | .Fill | .Stroke | .Shadow | .Background => 255
+        .Grade(_) => 0
     }
 }
 

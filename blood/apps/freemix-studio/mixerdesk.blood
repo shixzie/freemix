@@ -639,9 +639,11 @@ priv fn mixer_desk_header(s: MixerDeskState, data: MixerDeskData) -> str {
     for row in desk.strips { if mixer_desk_shown(s, .Strip(row.input.value), .Mute) == 1 { muted += 1 } }
     let quiet: u64 = 0
     for row in desk.auxiliary { if mixer_desk_shown(s, .Aux(row.aux.to_u64()), .Mute) == 1 { quiet += 1 } }
-    let auxes = if quiet > 0 { "   ·   ${quiet} aux muted" } else { "" }
-    let master = if mixer_desk_shown(s, .Master, .Mute) == 1 { "   ·   MASTER IS MUTED" } else { "" }
-    "Mixer   ·   ${desk.strips.len()} inputs, ${muted} muted   ·   ${desk.buses.len()} buses${auxes}${master}"
+    let auxes = if quiet > 0 { "   ·   ${freemix.ui.guide_text("${quiet} aux muted", "${quiet} auxiliares silenciados").en}" } else { "" }
+    let master = if mixer_desk_shown(s, .Master, .Mute) == 1 { "   ·   ${freemix.ui.guide_text("MASTER IS MUTED", "MÁSTER SILENCIADO").en}" } else { "" }
+    let inputs = freemix.ui.guide_count(desk.strips.len(), "{n} input", "{n} inputs", "{n} entrada", "{n} entradas")
+    let buses = freemix.ui.guide_count(desk.buses.len(), "{n} bus", "{n} buses", "{n} bus", "{n} buses")
+    "${freemix.ui.guide_text("Mixer", "Mezclador").en}   ·   ${inputs.en}, ${freemix.ui.guide_text("${muted} muted", "${muted} silenciadas").en}   ·   ${buses.en}${auxes}${master}"
 }
 
 /// The solo line, and whether it warns about Program.

@@ -140,6 +140,8 @@ priv struct WasmDraft {
     /// compares two integers.
     canonical: Vec<u32>
     bodies: u64
+    /// What the data count section says, which code may refer to.
+    data_count: Option<u64> = .None
 }
 
 priv fn section_rank(id: u8) -> u64 {
@@ -159,7 +161,6 @@ pub fn wasm_load(bytes: [u8], limits: WasmLimits) -> WasmProgram fails { WasmErr
     }
     let at: u64 = 8
     let last: u64 = 0
-    let data_count: Option<u64> = .None
     let data_seen: u64 = 0
     let checker = new_checker()
     while at < bytes.len() {
@@ -211,11 +212,11 @@ pub fn wasm_load(bytes: [u8], limits: WasmLimits) -> WasmProgram fails { WasmErr
                 d.program.start = .Some(f)
             },
             9 => decode_elements(mut d, mut r)?,
-            12 => data_count = .Some(read_u32(mut r)?.to_u64()),
+            12 => d.data_count = .Some(read_u32(mut r)?.to_u64()),
             10 => decode_code(mut d, mut r, mut checker)?,
             _ => {
                 data_seen = read_count(mut r, limits.segments, "data segments")?
-                if data_count is .Some(n) && n != data_seen { fail bad(r.at, "data count and data section have inconsistent lengths") }
+                if d.data_count is .Some(n) && n != data_seen { fail bad(r.at, "data count and data section have inconsistent lengths") }
                 for _ in 0..data_seen { decode_data(mut d, mut r)? }
             },
         }
@@ -224,7 +225,7 @@ pub fn wasm_load(bytes: [u8], limits: WasmLimits) -> WasmProgram fails { WasmErr
     if d.bodies != d.func_types.len() - d.program.imported_funcs {
         fail bad(at, "function and code section have inconsistent lengths")
     }
-    if data_count is .Some(n) && n != data_seen { fail bad(at, "data count and data section have inconsistent lengths") }
+    if d.data_count is .Some(n) && n != data_seen { fail bad(at, "data count and data section have inconsistent lengths") }
     if d.program.table is .Some(t) { capped(t.min, limits.table, "table elements")? }
     if d.program.memory is .Some(m) { capped(m.min, limits.pages, "memory pages")? }
     d.program.code = std.mem.take(mut checker.code)
@@ -326,7 +327,7 @@ priv fn const_opcode_refusal(op: u8, at: u64) -> WasmError {
         0xd0 | 0xd1 | 0xd2 => unsupported(at, "reference types"),
         0xfd => unsupported(at, "SIMD"),
         0xfb => unsupported(at, "garbage collection"),
-        _ => invalid(at, "constant expression required"),
+        _ => if (op >= 0xc5 && op < 0xd0) || op > 0xd2 { bad(at, "illegal opcode") } else { invalid(at, "constant expression required") },
     }
 }
 
@@ -415,33 +416,67 @@ priv fn decode_elements(mut d: WasmDraft, mut r: WasmReader) fails { WasmError }
     let n = read_count(mut r, d.program.limits.segments, "element segments")?
     for _ in 0..n {
         let at = r.at
+        // Bit 0: placed by no offset. Bit 1: a table number, or with bit 0
+        // only a declaration. Bit 2: expressions in place of numbers.
         let flags = read_u32(mut r)?
-        if flags != 0 {
-            if flags > 7 { fail bad(at, "malformed elements segment kind") }
-            fail unsupported(at, "passive or typed element segments")
+        if flags > 7 { fail bad(at, "malformed elements segment kind") }
+        let placed = (flags & 1) == 0
+        let offset: Option<WasmInit> = .None
+        if placed {
+            let table: u32 = if (flags & 2) != 0 { read_u32(mut r)? } else { 0u32 }
+            if table != 0 || d.program.table.is_none() { fail invalid(at, "unknown table") }
+            offset = .Some(read_init(d, mut r, WASM_I32)?)
         }
-        if d.program.table.is_none() { fail invalid(at, "unknown table") }
-        let offset = read_init(d, mut r, WASM_I32)?
+        if (flags & 3) != 0 {
+            let kind_at = r.at
+            let kind = read_byte(mut r)?
+            if (flags & 4) != 0 {
+                if kind == 0x6f { fail unsupported(kind_at, "reference types") }
+                if kind != 0x70 { fail bad(kind_at, "malformed reference type") }
+            } else if kind != 0 { fail bad(kind_at, "malformed element kind") }
+        }
         let count = read_count(mut r, d.program.limits.table, "elements")?
         let funcs: Vec<u32> = []
-        for _ in 0..count {
-            let where_at = r.at
-            let f = read_u32(mut r)?
-            if f.to_u64() >= d.func_types.len() { fail invalid(where_at, "unknown function") }
-            funcs.push(f)
-        }
-        d.program.elements.push(WasmElements { offset, funcs })
+        for _ in 0..count { funcs.push(read_element(d, mut r, (flags & 4) != 0)?) }
+        d.program.elements.push(WasmElements { offset, declared: (flags & 3) == 3, funcs })
     }
+}
+
+/// One function number plus one, or zero for the null reference.
+priv fn read_element(d: WasmDraft, mut r: WasmReader, expression: bool) -> u32 fails { WasmError } {
+    let at = r.at
+    if expression {
+        match read_byte(mut r)? {
+            0xd2 => {},
+            0xd0 => {
+                let kind = read_byte(mut r)?
+                if kind == 0x6f { fail invalid(at, "type mismatch") }
+                if kind != 0x70 { fail unsupported(at, "garbage collection") }
+                if read_byte(mut r)? != 0x0b { fail invalid(at, "type mismatch") }
+                return 0
+            },
+            // Only a global of a reference type would fit.
+            0x23 => fail unsupported(at, "reference types"),
+            0x41 | 0x42 | 0x43 | 0x44 | 0x0b => fail invalid(at, "type mismatch"),
+            op => fail const_opcode_refusal(op, at),
+        }
+    }
+    let f = read_u32(mut r)?
+    if f.to_u64() >= d.func_types.len() { fail invalid(at, "unknown function") }
+    if expression && read_byte(mut r)? != 0x0b { fail invalid(at, "type mismatch") }
+    f + 1
 }
 
 priv fn decode_data(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
     let at = r.at
     let flags = read_u32(mut r)?
-    if flags == 1 { fail unsupported(at, "passive data segments") }
     if flags > 2 { fail bad(at, "malformed data segment kind") }
-    let memory: u32 = if flags == 2 { read_u32(mut r)? } else { 0u32 }
-    if memory != 0 || d.program.memory.is_none() { fail invalid(at, "unknown memory") }
-    let offset = read_init(d, mut r, WASM_I32)?
+    let offset: Option<WasmInit> = .None
+    if flags != 1 {
+        let memory: u32 = if flags == 2 { read_u32(mut r)? } else { 0u32 }
+        if memory != 0 || d.program.memory.is_none() { fail invalid(at, "unknown memory") }
+        offset = .Some(read_init(d, mut r, WASM_I32)?)
+    }
     let n = read_u32(mut r)?.to_u64()
     if n > r.end - r.at { fail bad(r.at, "unexpected end of data") }
     let from = r.at

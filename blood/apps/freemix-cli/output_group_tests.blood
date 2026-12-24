@@ -87,3 +87,13 @@ test "output group: the agent method validates names and returns an outcome for 
     let text = std.json.encode(agent_group_outcomes([ogx_row(5)]))
     assert text.contains("stream:5") && text.contains("started") && text.contains("true")
 }
+
+test "abr ladder: the CLI and the agent show every rendition of a stream" {
+    let sample = ogx_sample(4, .Live)
+    sample.renditions = [freemix.protocol.StreamRendition { rung: 0, width: 0, height: 0, state: .Live, published: true, bandwidth_bps: 150_000, average_bps: 97_000 },
+        freemix.protocol.StreamRendition { rung: 1, width: 1280, height: 720, state: .Returning, restarts: 2 }]
+    let text = remote_status_text(RemoteStatus { show: "S", revision: 1, live_lan: .None, recorders: [], next_undo: .None, next_redo: .None,
+        streams: [RemoteStreamRow { target: 4, name: "Web", desired_running: true, runtime: .Some(sample.clone()) }] })
+    assert text.contains("\n  rendition 0 size=sound state=live published=true bandwidth_bps=150000 average_bps=97000 restarts=0\n")
+    assert text.ends_with("\n  rendition 1 size=1280x720 state=returning published=false bandwidth_bps=0 average_bps=0 restarts=2\n")
+}

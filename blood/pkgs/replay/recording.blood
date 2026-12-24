@@ -13,6 +13,8 @@ pub const RECORDINGS_ROOT: StorageRootId = StorageRootId { value: 2 }
 pub const MAX_RECORDINGS: u64 = 4_096
 /// Longest event that refers to recordings, in frames.
 pub const MAX_RECORDED_EVENT_FRAMES: u64 = 36_000
+/// A recording whose place in time is less certain than this is of no use as an angle.
+pub const MAX_LOOSE_FRAMES: u32 = 15
 
 pub fn recorded_camera(input: u64) -> Option<CameraId> {
     if input == 0 || input >= RECORDED_CAMERA_BASE { return .None }
@@ -58,6 +60,10 @@ pub struct RecordingRef {
     pub end: u64
     pub bytes: u64
     @std.Json(omit_empty: true) pub gaps: Vec<RecordingGap> = []
+    /// The file's own frame that `start` shows, if it began before the session.
+    @std.Json(omit_empty: true) pub skip: Option<u64> = .None
+    /// The file has the sender's clock, not the session's. Its pictures may be this many frames early or late.
+    @std.Json(omit_empty: true) pub loose: Option<u32> = .None
 }
 
 priv fn recording_ns(num: u64, den: u64, frames: u64) -> u64 {
@@ -87,12 +93,12 @@ pub fn RecordingRef.frame_of(r: RecordingRef, offset: u64) -> Option<u64> {
         if offset >= g.start && offset < g.end { return .None }
         if g.end <= offset { missing += g.end - g.start }
     }
-    .Some(offset - r.start - missing)
+    .Some(offset - r.start - missing + (r.skip ?? 0))
 }
 
 /// The session frame that file frame `frame` shows.
 pub fn RecordingRef.offset_of(r: RecordingRef, frame: u64) -> u64 {
-    let at = r.start + frame
+    let at = r.start + frame.saturating_sub(r.skip ?? 0)
     for g in r.gaps {
         if g.start > at { break }
         at += g.end - g.start
@@ -100,11 +106,11 @@ pub fn RecordingRef.offset_of(r: RecordingRef, frame: u64) -> u64 {
     at
 }
 
-/// Frames of the file that may be read.
+/// Frames of the file that may be read, from its first one on.
 pub fn RecordingRef.frames(r: RecordingRef) -> u64 {
     let missing = 0u64
     for g in r.gaps { missing += g.end - g.start }
-    (r.end - r.start).saturating_sub(missing)
+    (r.end - r.start).saturating_sub(missing) + (r.skip ?? 0)
 }
 
 pub fn RecordingRef.range(r: RecordingRef) -> TimelineRange {
@@ -125,7 +131,7 @@ pub fn RecordingRef.validate(r: RecordingRef) fails { ReplayError } {
     if r.width == 0 || r.height == 0 || r.width > 8192 || r.height > 8192 { fail bad }
     if r.fps_den == 0 || r.fps_den > 1001 || r.fps_num < r.fps_den || r.fps_num > r.fps_den * MAX_REEL_FPS { fail bad }
     if r.zero_ns < 0 || r.zero_ns > 3_000_000_000_000_000_000 { fail bad }
-    if r.start >= r.end || r.end > 4_294_967_295 { fail bad }
+    if r.start >= r.end || r.end > 4_294_967_295 || (r.skip ?? 0) > 4_294_967_295 || (r.loose ?? 0) > MAX_LOOSE_FRAMES { fail bad }
     let last = r.start
     for g in r.gaps {
         // A file begins and ends with a frame that it has.

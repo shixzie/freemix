@@ -1,0 +1,105 @@
+namespace freemixd_main
+
+// The real mixer, crosspoints, queues and supervision; the sink is the
+// simulated one of the headphone tests.
+
+priv fn pot_route(bus: u8, right: bool, channel: u64) -> freemix.model.AudioPatchRoute {
+    freemix.model.AudioPatchRoute { bus, side: if right { .Right } else { .Left }, channel, gain_millidb: 0 }
+}
+
+priv fn pot_run(mut slot: Option<PatchOutput>, mut mixer: freemix.live_audio.LiveAudio, mut show: freemix.engine.ShowState,
+    mut now: u64, ticks: u64, level: f32) needs { std.sys.Fs, std.sys.Env, freemix.process.Processes, SpeakerRoom } fails { freemix.live_audio.RenderError } {
+    for _ in 0..ticks {
+        sync_patch(mut slot, show)
+        let n = mixer.next_frames()
+        let samples: Vec<f32> = []
+        for _ in 0..n { samples.push(level); samples.push(0.0 - level / 2.0) }
+        let _ = mixer.render(show, [freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: move samples }])?
+        feed_patch(mut slot, mixer, show)
+        for _ in 0..4 {
+            now += 5
+            // A simulated buffer is 7680 bytes: 5 ms of 8 channels, 20 ms of 2.
+            let due = now % (if show.audio_patch is .Some(p) && p.channels == 2 { 20u64 } else { 5 }) == 0
+            if due && SpeakerRoom.count() > 0 { let _ = SpeakerRoom.play(SpeakerRoom.count(), 1) }
+            service_patch(mut slot, now)
+        }
+        show.current_frame += 1
+    }
+}
+
+test "audio patch: the launch grant names one exact device and is never shown" {
+    for bad in ["", "pulse:", "pulse:7", "pulse:default", "pulse:@DEFAULT_SINK@", "pulse:-x", "pulse:a b", "coreaudio:", "hw:0"] {
+        let grant = PatchGrant {}
+        assert (try patch_option(mut grant, "--patch-output", bad)).is_err()
+    }
+    let options = opt_serve(iso_args(["--native-media", "--patch-output", "pulse:desk.out-1", "--patch-player=/opt/private/pacat"]))?
+    assert options.patch.device == .Some("pulse:desk.out-1") && !describe_runtime_options(options).contains("desk.out")
+    for flags in [["--patch-output", "pulse:x", "--patch-player", "/f"].to_vec(), ["--native-media", "--patch-output", "pulse:x"].to_vec(),
+        ["--native-media", "--patch-player", "/f"].to_vec()] { assert !opt_error(iso_args(flags)).is_empty() }
+    let args = sink_args("desk.out-1", 16)
+    assert args.contains("--channels=16") && args.contains("--device=desk.out-1") && args.contains("--no-remix")
+    assert args.any({ a => a.starts_with("--channel-map=aux0,aux1,") && a.ends_with(",aux15") }) && args.contains("--property=node.dont-fallback=true")
+}
+
+test "audio patch: a bus is on its device channel, without a patch the device is closed, and a lost sink comes back" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        std.sys.Fs.write_atomic("ffmpeg", b"fixture")?
+        let program = HelperProgram { path: "ffmpeg", stamp: std.sys.Fs.lstat("ffmpeg")? }
+        let slot: Option<PatchOutput> = .Some(PatchOutput { device: "pulse:desk", program })
+        let show = freemix.engine.from_project(default_demo_project()?)?
+        // Four steps of 5 ms are one block.
+        show.frame_rate = freemix.types.FPS_50
+        let mixer = freemix.live_audio.LiveAudio.new(freemix.model.Project {}, show)?
+        let now = 0u64
+        // Nothing opens the device before the project has a patch.
+        pot_run(mut slot, mut mixer, mut show, mut now, 3, 0.5)?
+        assert SpeakerRoom.count() == 0 && patch_status(slot) is .Some(off) && off.state == "off"
+        show.audio_patch = .Some(freemix.model.AudioPatch.new(8, [pot_route(0, false, 7), pot_route(0, true, 6)])?)
+        pot_run(mut slot, mut mixer, mut show, mut now, 100, 0.5)?
+        assert SpeakerRoom.count() == 1 && SpeakerRoom.launch(1).contains("--device=desk") && SpeakerRoom.launch(1).contains("--channels=8")
+        let (six, seven) = SpeakerRoom.last(1)
+        assert tb_near(seven, mixer.program()[0]) && tb_near(six, mixer.program()[1]) && seven > 0.1 && six < -0.05
+        assert patch_status(slot) is .Some(on) && on.state == "playing" && on.available && on.buffered_frames <= 4096 + 960 + 4096 + 4096
+        assert !std.json.encode(patch_status(slot)).contains("desk")
+        // The sink goes away: a fault and a new start, never another device.
+        SpeakerRoom.end(1)
+        pot_run(mut slot, mut mixer, mut show, mut now, 2, 0.5)?
+        assert patch_status(slot) is .Some(lost) && lost.state == "waiting" && lost.fault == .Some("lost")
+        pot_run(mut slot, mut mixer, mut show, mut now, 100, 0.5)?
+        assert SpeakerRoom.count() == 2 && SpeakerRoom.launch(2) == SpeakerRoom.launch(1) && SpeakerRoom.loud(2)
+        // Another channel count opens it anew, no patch closes it.
+        show.audio_patch = .Some(freemix.model.AudioPatch.new(2, [pot_route(0, false, 1)])?)
+        pot_run(mut slot, mut mixer, mut show, mut now, 100, 0.5)?
+        assert SpeakerRoom.count() == 3 && SpeakerRoom.live() == 1
+        let (left, right) = SpeakerRoom.last(3)
+        assert left == 0.0 && tb_near(right, mixer.program()[0])
+        show.audio_patch = .None
+        pot_run(mut slot, mut mixer, mut show, mut now, 3, 0.5)?
+        assert SpeakerRoom.live() == 0 && SpeakerRoom.count() == 3 && close_patch(mut slot) && slot.is_none()
+    }
+}
+
+test "audio patch: a sound device is read as wide as its map, and only again when a map needs more" {
+    provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+        let p = reel_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let id = show.inputs[0].id
+        let .Some(device) = freemix.devices.pulse_device("desk.in") else { assert false; return }
+        reel_map(mut show, 0, 8, 6, 7)?
+        open_capture(mut live, id, device, native_canvas(p)?, .None, false, false, required_sound(show, id))?
+        live.feeds[0].owner = show.inputs[0].generation
+        live.audio = .Some(freemix.live_audio.LiveAudio.new(p, show)?)
+        let handle = live.feeds[0].handle
+        freemix.live_source.Sources.poll(0)
+        assert ReelLog.launched()[0].args.contains("--channels=8") && ReelLog.launched()[0].args.contains("--device=desk.in")
+        // Narrower: the open device already carries it.
+        reel_map(mut show, 0, 4, 3)?
+        assert prepare_sound(mut live, show, p).is_none() && ReelLog.launched().len() == 1
+        reel_map(mut show, 0, 16, 15)?
+        assert prepare_sound(mut live, show, p).is_none()
+        freemix.live_source.Sources.poll(0)
+        assert ReelLog.launched().len() == 2 && live.feeds[0].handle == handle && ReelLog.launched()[1].args.contains("--channels=16")
+        assert live.feeds[0].sound.now == .Discrete { channels: 16 } && live.feeds[0].status.sound_fault.is_none()
+    } }
+}

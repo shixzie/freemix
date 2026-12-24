@@ -201,7 +201,9 @@ priv fn pt_command(mut s: DtState, c: freemix.protocol.CommandMessage) -> str {
         s.race = false
         s.revision += 1
     }
-    if c.expected_revision != .Some(s.revision) { return pt_result(dt_refused(c.id, s.revision, "revision_conflict", "stale")) }
+    // A stop names its run and may leave the revision out, as with the real one.
+    let loose = c.payload is .StopScript { .. } && c.expected_revision.is_none()
+    if !loose && c.expected_revision != .Some(s.revision) { return pt_result(dt_refused(c.id, s.revision, "revision_conflict", "stale")) }
     let refused = pt_apply(mut s, c.payload)
     if !refused.is_empty() { return pt_result(dt_refused(c.id, s.revision, "conflict", refused)) }
     s.revision += 1

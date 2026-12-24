@@ -1,0 +1,18 @@
+namespace freemix.ui
+
+test "timed starts: Studio's time to the next start follows the frame sample after the daemon's clock was set" {
+    let m = t_studio_ready()
+    let at = freemix.protocol.WireTimedStart { id: 1, zone: "UTC", at: freemix.protocol.ClockDeskWall { hour: 10, minute: 0 } }
+    m.playlist_status.times = .Some(freemix.protocol.PlaylistTimes { starts: [at],
+        next: .Some(freemix.protocol.PlaylistNextStart { start: 1, utc_ms: 90_000, frame: m.mix_frame + 100 }) })
+    let report = freemix.protocol.MixStatusMessage { server: t_server(), revision: m.revision, frame: m.mix_frame + 1, states: [], stingers: [],
+        starts: .Some(freemix.protocol.TimedStartsNow { next: .Some(freemix.protocol.PlaylistNextStart { start: 1, utc_ms: 90_000, frame: m.mix_frame + 9_000 }) }) }
+    let next = apply_server_message(m, .SecondaryMixStatus(report.clone()), 1002).model
+    assert next.playlist_status.times is .Some(t) && t.next is .Some(n) && n.frame == m.mix_frame + 9_000
+    // An old sample changes nothing, and one without starts leaves the line alone.
+    report.frame = m.mix_frame
+    assert apply_server_message(m, .SecondaryMixStatus(report.clone()), 1003).model == m
+    report.frame = m.mix_frame + 2
+    report.starts = .None
+    assert apply_server_message(next, .SecondaryMixStatus(report), 1004).model.playlist_status == next.playlist_status
+}

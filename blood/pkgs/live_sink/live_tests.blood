@@ -350,7 +350,7 @@ test "failures are visible, leave no empty output and free the private file" {
     }
 }
 
-test "a child that stops reading drops ticks, shows a stall and is killed" {
+test "a child that stops reading repeats pictures, shows a stall and is killed" {
     provide { HostRig } {
         let tmp = std.test.TempDir.with_prefix("fmsink")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -358,7 +358,7 @@ test "a child that stops reading drops ticks, shows a stall and is killed" {
         // Answers the probe like FFmpeg, then hangs without reading, as on a dead network.
         let fake = "${dir}/ffmpeg"
         std.sys.Fs.write(fake, std.bytes.of_str(
-            "#!/bin/sh\ncase \"$*\" in\n*-version) echo fake;;\n*-encoders) printf ' V libx264 x\\n A aac x\\n';;\n*-muxers) printf ' E mp4 x\\n E matroska x\\n E wav x\\n';;\n*-protocols) printf 'Output:\\n file\\n';;\n*color=*) exit 1;;\n*) exec sleep 60;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n*-version) echo fake;;\n*demuxer=rtsp) echo none;;\n*-encoders) printf ' V libx264 x\\n A aac x\\n';;\n*-muxers) printf ' E mp4 x\\n E matroska x\\n E wav x\\n';;\n*-protocols) printf 'Output:\\n file\\n';;\n*color=*) exit 1;;\n*) exec sleep 60;;\nesac\n"
         ))?
         std.sys.Fs.make_dir_all("${dir}/secret")?
         provide { freemix.process.Processes.Posix } {
@@ -384,8 +384,9 @@ test "a child that stops reading drops ticks, shows a stall and is killed" {
                 let report = finish(h)?
                 assert stalled
                 assert report.status.phase == .Failed { reason: .Stalled }
-                assert report.status.accepted_frames == 2
-                assert report.status.dropped_frames > 10
+                // Every tick was taken with its sound, and memory held two pictures.
+                assert report.status.accepted_frames == report.status.repeated_frames + 2
+                assert report.status.repeated_frames > 10 && report.status.dropped_frames == 0
                 assert report.outputs.len() == 0
             }
         }

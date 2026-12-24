@@ -61,6 +61,14 @@ pub fn reject_nothing_to_redo() -> freemix.command.Rejection {
         .with_reason(freemix.command.RefusalReason.NothingToRedo)
 }
 
+/// The reason stays `HistoryConflict`: what the caller saw is gone.
+pub fn reject_edit_before_restart(edit: u64) -> freemix.command.Rejection {
+    let message = "edit ${edit} was made before the last restart, and undo steps end with a restart"
+    freemix.command.Rejection.new(freemix.command.RejectionCode.Conflict, message.clone())
+        .with_field(freemix.command.FieldIssue.new("expected_edit", "history_ended", message))
+        .with_reason(freemix.command.RefusalReason.HistoryConflict)
+}
+
 pub fn reject_history_conflict(expected: u64, actual: u64) -> freemix.command.Rejection {
     freemix.command.Rejection.new(
         freemix.command.RejectionCode.Conflict,

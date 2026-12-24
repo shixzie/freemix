@@ -1,7 +1,8 @@
 namespace freemix.persistence
 
 /// The only values that may move without an accepted command are the show
-/// clock and the decoder position of the movie driving the current take.
+/// clock, the decoder position of the movie driving the current take and the
+/// wall time that a running timer is anchored to.
 /// Bind them to the complete canonical project as well as both watermarks:
 /// an idle checkpoint can change the project without advancing either one.
 @derive(Eq, Show, std.Json)
@@ -12,6 +13,30 @@ pub struct JournalProgress {
     pub project_sha256: str
     pub frame: u64
     pub movie: Option<freemix.model.PlaylistMovie> = .None
+    /// New anchors of running timers, after the machine's clock was set.
+    @std.Json(omit_empty: true) pub timers: Vec<ProgressTimer> = []
+}
+
+/// Where a running production timer stood at one wall time.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProgressTimer { pub clock: u64, pub value_ms: i64, pub utc_ms: i64 }
+
+/// What fits a mark with room to spare. The next command saves the others.
+pub const MAX_PROGRESS_TIMERS: u64 = 32
+
+/// Puts the mark's values into `project`, which `verify_progress` accepted.
+pub fn JournalProgress.apply(mark: JournalProgress, mut project: freemix.model.Project) {
+    project.playlist.observed_frame = mark.frame
+    project.playlist.movie = mark.movie
+    for t in mark.timers {
+        for run in mut project.production_clock_runs {
+            if run.clock == t.clock {
+                run.value_ms = t.value_ms
+                run.utc_ms = .Some(t.utc_ms)
+            }
+        }
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -81,6 +106,15 @@ pub fn verify_progress(base: freemix.model.Project, progress: JournalProgress) f
     if progress.frame < p.observed_frame || progress.frame - p.observed_frame > max_gap ||
         progress.frame > freemix.model.MAX_PLAYLIST_FRAME { fail invalid_progress() }
     if p.due_frame() is .Some(at) && progress.frame >= at { fail invalid_progress() }
+    if progress.timers.len() > MAX_PROGRESS_TIMERS { fail invalid_progress() }
+    for i in 0..progress.timers.len() {
+        let t = progress.timers[i]
+        let end = freemix.model.MAX_PRODUCTION_CLOCK_MS
+        if t.value_ms < -end || t.value_ms > end { fail invalid_progress() }
+        for j in 0..i { if progress.timers[j].clock == t.clock { fail invalid_progress() } }
+        // It cannot start, stop or add a timer.
+        if !(base.production_clock_runs.any { run => run.clock == t.clock && run.running }) { fail invalid_progress() }
+    }
     if progress.movie is .Some(m) && !m.matches(p) { fail invalid_progress() }
     if p.movie is .Some(previous) {
         let .Some(next) = progress.movie else { fail invalid_progress() }
@@ -124,9 +158,6 @@ priv fn read_progress(root: str, project: freemix.model.Project, sequence: u64, 
 /// runtime and its next projected result inherit uncheckpointed progress.
 pub fn RecoveredState.realized_project(recovered: RecoveredState) -> freemix.model.Project {
     let project = recovered.project.clone()
-    if recovered.progress is .Some(mark) {
-        project.playlist.observed_frame = mark.frame
-        project.playlist.movie = mark.movie
-    }
+    if recovered.progress is .Some(mark) { mark.apply(mut project) }
     move project
 }

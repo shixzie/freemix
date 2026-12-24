@@ -24,6 +24,7 @@ priv fn link_show(mut s: freemix.studio_admin.OutputSession, want: NativeWant) {
     s.show_patch(want.patch)
     if want.list != 0 { s.open_cue(want.list) }
     s.show_cues(want.cues)
+    s.wish_cue_preview(want.go)
 }
 
 // None while the picture is hidden.
@@ -128,6 +129,7 @@ priv fn link_feed(l: NativeLink, s: freemix.studio_admin.OutputSession) -> Nativ
         if s.editors.cues.detail() is .Some(d) {
             feed.cue_list = .Some(link_cue(server, d.revision, d.frame, d.at_ms, .List { status: d.status.clone(), cues: d.cues.clone() }))
         }
+        if s.editors.cues.go_preview() is .Some(p) { feed.cue_go = .Some(link_cue(server, p.revision, p.frame, p.at_ms, .Preview { preview: p.preview.clone() })) }
     }
     feed
 }

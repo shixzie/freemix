@@ -136,7 +136,12 @@ pub enum ReplayAction {
     EditReel { id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase, name: str, timeline: freemix.replay.ReelTimeline }
     /// One clip of a reel, whatever happened to the others since.
     EditClip { edit: freemix.protocol.ReelClipEdit }
-    /// Takes back the last reel change of this run, or makes it again.
+    /// `SetReel` with music. `SetReel` itself leaves a reel without.
+    SetReelMusic { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline, music: freemix.protocol.ReelMusic }
+    ReelMusic { edit: freemix.protocol.ReelMusicEdit }
+    BuildReel { build: freemix.protocol.ReelBuild }
+    Library { change: freemix.protocol.ReplayLibraryChange }
+    /// Takes back the last change of events, bins or reels, or makes it again.
     ReelHistory { forward: bool }
     /// An event in the files of a recording session. See `RecordingMedia`.
     CaptureRecorded { event: RecordedEvent }
@@ -341,6 +346,7 @@ pub struct ReplayLibrary {
     pub reels: Vec<freemix.replay.NamedReel> = []
     pub exports: Vec<ReplayExportInfo> = []
     pub lists: Vec<freemix.replay.EventList> = []
+    pub bins: Vec<freemix.replay.EventFolder> = []
     pub list_overrides: Vec<freemix.replay.ListOverrideEntry> = []
     /// Events with media that is missing or still in a file being written.
     pub incomplete: Vec<freemix.replay.EventId> = []

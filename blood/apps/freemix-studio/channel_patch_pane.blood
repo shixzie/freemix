@@ -30,13 +30,13 @@ priv struct ChannelPatchPane {
     painted: Vec<str> = []
 }
 
-priv fn build_patch_cell(root: Ref, picks: Ref, x: f64, top: f64) -> PatchCell needs { OutputKit } {
+priv fn build_patch_cell(root: Ref, picks: Ref, x: f64, top: f64) -> PatchCell needs { OutputKit, StudioWords } {
     PatchCell { on: check_box(root, picks, "", spot(x, top, 92.0, 22.0)), gain: input_field(root, "", "", x + 94.0, top, 62.0),
         invert: check_box(root, picks, "", spot(x + 166.0, top, 96.0, 22.0)) }
 }
 
 /// `root` must fill the window's content view. It starts hidden.
-priv fn build_channel_patch_pane(root: Ref, picks: Ref) -> ChannelPatchPane needs { OutputKit } {
+priv fn build_channel_patch_pane(root: Ref, picks: Ref) -> ChannelPatchPane needs { OutputKit, StudioWords } {
     let buttons: Vec<(i64, Ref)> = []
     let titles: Vec<str> = []
     let title = text_line(root, 20.0, 66.0, 640.0, true)
@@ -85,7 +85,7 @@ priv fn channel_patch_marks(p: ChannelPatchPane) -> Vec<(Ref, str, i64)> {
     out
 }
 
-priv fn channel_patch_relabel(mut p: ChannelPatchPane, language: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn channel_patch_relabel(mut p: ChannelPatchPane, language: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     if p.lang == .Some(language) { return }
     p.lang = .Some(language)
     // Written again in the new language.
@@ -164,7 +164,7 @@ priv fn paint_patch_cell(cell: PatchCell, values: [str], at: u64, open: bool, go
     OutputKit.enable(cell.invert, open && values[at] == "on")
 }
 
-priv fn paint_channel_patch(mut p: ChannelPatchPane, s: MixerDeskState, data: MixerDeskData, language: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn paint_channel_patch(mut p: ChannelPatchPane, s: MixerDeskState, data: MixerDeskData, language: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     OutputKit.hide(p.root, !s.patch.open)
     if !s.patch.open {
         p.held = .None

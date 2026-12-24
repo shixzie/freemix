@@ -3,6 +3,7 @@
 //   send NAME SECONDS WIDTH HEIGHT uyvy|uyva|p216|pa16|uyvy-i
 //   receive ADDRESS SECONDS bgra|deep|preview
 //   directory PORT SECONDS
+//   play and watch: see Timed.cs
 using System;
 using System.Diagnostics;
 using System.Net;
@@ -12,12 +13,12 @@ using libomtnet;
 
 static class Program
 {
-    static readonly int[][] Bars = {
+    public static readonly int[][] Bars = {
         new[]{235,235,235,255}, new[]{180,180,16,225}, new[]{16,180,180,195}, new[]{16,180,16,165},
         new[]{180,16,180,135}, new[]{180,16,16,105}, new[]{16,16,180,75}, new[]{16,16,16,45} };
     static readonly double[][] Tones = { new[]{1000,0.25}, new[]{500,0.5}, new[]{0.0,0}, new[]{250,0.125} };
 
-    static double[] Yuv(int[] c)
+    public static double[] Yuv(int[] c)
     {
         double r = c[0] / 255.0, g = c[1] / 255.0, b = c[2] / 255.0, y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         return new[] { 16 + 219 * y, 128 + 224 * (b - y) / 1.8556, 128 + 224 * (r - y) / 1.5748 };
@@ -28,6 +29,8 @@ static class Program
         try
         {
             if (a[0] == "send") return Send(a[1], int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), a[5]);
+            if (a[0] == "play") return Timed.Play(a);
+            if (a[0] == "watch") return Timed.Watch(a);
             if (a[0] == "receive") return Receive(a[1], int.Parse(a[2]), a[3]);
             var server = new OMTDiscoveryServer(new IPEndPoint(IPAddress.Loopback, int.Parse(a[1])));
             server.StartServer();

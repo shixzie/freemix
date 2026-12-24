@@ -1,0 +1,205 @@
+namespace freemix.protocol
+
+// The words that the command line and Studio's console take for tags, marks,
+// bins, filters and music, so that both mean the same by them.
+
+priv fn word_ids(text: str, most: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in text.split(",") {
+        let id = std.num.parse_u64(part) ?? 0
+        if id == 0 || id > most || out.contains(id) { return .None }
+        out.push(id)
+    }
+    .Some(out)
+}
+
+priv fn word_events(text: str) -> Option<Vec<u32>> {
+    let ids = word_ids(text, std.u32.MAX.to_u64()) ?? return .None
+    .Some(ids.map { x => x.to_u32() })
+}
+
+priv fn word_id(words: Vec<str>, at: u64) -> u32 {
+    if at >= words.len() { return 0 }
+    let n = std.num.parse_u64(words[at]) ?? 0
+    if n > std.u32.MAX.to_u64() { 0 } else { n.to_u32() }
+}
+
+/// The value of `name=value`.
+priv fn word_value(word: str, name: str) -> Option<str> {
+    if !word.starts_with("${name}=") { return .None }
+    .Some(word[name.len() + 1..].clone())
+}
+
+/// A change from the words after `replay`: `tag`, `mark`, `main-angle` or `bin`. `.None` for
+/// another command, and an error that says how it is written.
+pub fn replay_library_words(words: Vec<str>) -> Option<Result<ReplayLibraryChange, str>> {
+    if words.is_empty() { return .None }
+    let how = match words[0] {
+        "tag" => "tag needs EVENT,... and +TAG or -TAG",
+        "mark" => "mark needs EVENT,... and rating=0-5, colour=NAME|none or keeper=on|off",
+        "main-angle" => "main-angle needs an event ID and an input ID",
+        "bin" => "bin needs add NAME, rename BIN NAME, delete BIN, or place|take BIN with events=ID,... or reels=ID,...",
+        _ => return .None,
+    }
+    let change = match words[0] {
+        "tag" => tag_words(words),
+        "mark" => mark_words(words),
+        "main-angle" => if words.len() == 3 {
+            Option.Some(ReplayLibraryChange.MainAngle { event: word_id(words, 1), angle: WireInputId { value: std.num.parse_u64(words[2]) ?? 0 } })
+        } else { Option<ReplayLibraryChange>.None },
+        _ => bin_words(words),
+    }
+    let .Some(c) = change else { return .Some(.Err(how)) }
+    if !c.is_valid() { return .Some(.Err(how)) }
+    .Some(.Ok(c.clone()))
+}
+
+priv fn tag_words(words: Vec<str>) -> Option<ReplayLibraryChange> {
+    if words.len() < 3 { return .None }
+    let events = word_events(words[1]) ?? return .None
+    let add: Vec<str> = []
+    let remove: Vec<str> = []
+    for i in 2..words.len() {
+        if words[i].starts_with("+") { add.push(words[i][1..].clone()) }
+        else if words[i].starts_with("-") { remove.push(words[i][1..].clone()) }
+        else { return .None }
+    }
+    .Some(.Tag { events, add, remove })
+}
+
+priv fn on_off(text: str) -> Option<bool> { match text { "on" => .Some(true), "off" => .Some(false), _ => .None } }
+
+priv fn mark_words(words: Vec<str>) -> Option<ReplayLibraryChange> {
+    if words.len() < 3 { return .None }
+    let events = word_events(words[1]) ?? return .None
+    let rating: Option<u8> = .None
+    let colour: Option<ReplayColourChange> = .None
+    let keeper: Option<bool> = .None
+    for i in 2..words.len() {
+        if word_value(words[i], "rating") is .Some(v) {
+            let n = std.num.parse_u64(v) ?? 99
+            if n > MAX_REPLAY_RATING.to_u64() { return .None }
+            rating = .Some(n.to_u8())
+        } else if word_value(words[i], "colour") is .Some(v) {
+            if v == "none" { colour = .Some(.Clear) } else { colour = .Some(.Set { colour: ReplayColour.from_token(v) ?? return .None }) }
+        } else if word_value(words[i], "keeper") is .Some(v) { keeper = .Some(on_off(v) ?? return .None) } else { return .None }
+    }
+    .Some(.Mark { events, rating, colour, keeper })
+}
+
+priv fn bin_words(words: Vec<str>) -> Option<ReplayLibraryChange> {
+    if words.len() < 3 { return .None }
+    let bin = word_id(words, 2)
+    match words[1] {
+        "add" => if words.len() == 3 { .Some(.AddBin { name: words[2].clone() }) } else { .None },
+        "rename" => if words.len() == 4 { .Some(.RenameBin { bin, name: words[3].clone() }) } else { .None },
+        "delete" => if words.len() == 3 { .Some(.DeleteBin { bin }) } else { .None },
+        "place" | "take" => {
+            let events: Vec<u32> = []
+            let reels: Vec<u64> = []
+            let from: Option<u32> = .None
+            for i in 3..words.len() {
+                if word_value(words[i], "events") is .Some(v) { events = word_events(v) ?? return .None }
+                else if word_value(words[i], "reels") is .Some(v) { reels = word_ids(v, std.u64.MAX) ?? return .None }
+                else if words[1] == "place" && word_value(words[i], "from") is .Some(v) { from = .Some(word_id([v.clone()], 0)) }
+                else { return .None }
+            }
+            if words[1] == "place" { .Some(.Place { bin, from, events, reels }) } else { .Some(.Take { bin, events, reels }) }
+        }
+        _ => .None,
+    }
+}
+
+pub const REPLAY_FILTER_WORDS: str = "text=TEXT, tag=TAG, bin=ID, angle=INPUT, rating=1-5, colour=NAME, keeper=on|off, from=FRAME and to=FRAME"
+
+/// Reads one filter word into `f`. False if it is none, or its value is wrong.
+priv fn filter_word(mut f: ReplayEventFilter, word: str) -> bool {
+    if word_value(word, "text") is .Some(v) { f.text = .Some(v.clone()) }
+    else if word_value(word, "tag") is .Some(v) { f.tags.push(v.clone()) }
+    else if word_value(word, "colour") is .Some(v) { f.colour = .Some(ReplayColour.from_token(v) ?? return false) }
+    else if word_value(word, "keeper") is .Some(v) { f.keeper = .Some(on_off(v) ?? return false) }
+    else {
+        let pair = word.split("=")
+        if pair.len() != 2 { return false }
+        let n = std.num.parse_u64(pair[1]) catch { _ => return false }
+        match pair[0] {
+            "bin" => {
+                if n == 0 || n > std.u32.MAX.to_u64() { return false }
+                f.bin = .Some(n.to_u32())
+            }
+            "angle" => f.angle = .Some(WireInputId { value: n }),
+            "rating" => {
+                if n == 0 || n > MAX_REPLAY_RATING.to_u64() { return false }
+                f.rating = .Some(n.to_u8())
+            }
+            "from" => f.from_frame = .Some(n),
+            "to" => f.to_frame = .Some(n),
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn replay_filter_words(words: Vec<str>) -> Result<ReplayEventFilter, str> {
+    let f = ReplayEventFilter {}
+    for w in words { if !filter_word(mut f, w) { return .Err("a filter is made of ${REPLAY_FILTER_WORDS}") } }
+    if !f.is_valid() { return .Err("a filter is made of ${REPLAY_FILTER_WORDS}") }
+    .Ok(f)
+}
+
+/// `NAME`, then a filter, `play=INPUT` for the angle, `speed=P` and `dissolve=F`. The caller sets the reel's ID.
+pub fn reel_build_words(words: Vec<str>) -> Result<ReelBuild, str> {
+    let how = "build needs a name, then play=INPUT, speed=25|50|75|100, dissolve=F and a filter of ${REPLAY_FILTER_WORDS}"
+    if words.is_empty() { return .Err(how) }
+    let b = ReelBuild { reel: 1, name: words[0].clone(), filter: ReplayEventFilter {} }
+    for i in 1..words.len() {
+        let n = std.num.parse_u64(word_value(words[i], "play") ?? word_value(words[i], "speed") ?? word_value(words[i], "dissolve") ?? "") ?? std.u64.MAX
+        if words[i].starts_with("play=") { b.angle = .Some(WireInputId { value: n }) }
+        else if words[i].starts_with("speed=") {
+            if n > 100 { return .Err(how) }
+            b.speed_percent = n.to_u8()
+        } else if words[i].starts_with("dissolve=") {
+            if n > MAX_REEL_DISSOLVE_FRAMES.to_u64() { return .Err(how) }
+            b.dissolve_frames = n.to_u32()
+        } else if !filter_word(mut b.filter, words[i]) { return .Err(how) }
+    }
+    if b.angle == .Some(WireInputId { value: std.u64.MAX }) || !b.is_valid() { return .Err(how) }
+    .Ok(b)
+}
+
+/// Whether a path names a file below the daemon's music directory, as clients write it.
+pub fn reel_music_file_is_valid(path: str) -> bool {
+    if !path.starts_with("/music/") || path.contains("\\") { return false }
+    let rest: str = path[7..].clone()
+    for part in rest.split("/") { if part.is_empty() || part.starts_with(".") { return false } }
+    true
+}
+
+/// `off`, or `/music/FILE` and what differs from the usual cue.
+pub fn reel_music_words(words: Vec<str>) -> Result<Option<ReelMusic>, str> {
+    let how = "music needs off, or /music/FILE and level=0-100, duck=0-100, in-ms=N, out-ms=N, fade-in-ms=N, fade-out-ms=N or repeat"
+    if words.is_empty() { return .Err(how) }
+    if words[0] == "off" { return if words.len() == 1 { .Ok(.None) } else { .Err(how) } }
+    let m = ReelMusic { path: if words[0].starts_with("/music/") { words[0].clone() } else { "/music/${words[0]}" }, level_percent: 80, duck_percent: 25 }
+    for i in 1..words.len() {
+        if words[i] == "repeat" {
+            m.repeat = .Some(true)
+            continue
+        }
+        let pair = words[i].split("=")
+        if pair.len() != 2 { return .Err(how) }
+        let n = std.num.parse_u64(pair[1]) catch { _ => return .Err(how) }
+        if n > MAX_REEL_MUSIC_MS.to_u64() || (pair[0] == "level" || pair[0] == "duck") && n > 100 { return .Err(how) }
+        match pair[0] {
+            "level" => m.level_percent = n.to_u8(),
+            "duck" => m.duck_percent = n.to_u8(),
+            "in-ms" => m.in_ms = .Some(n.to_u32()),
+            "out-ms" => m.out_ms = .Some(n.to_u32()),
+            "fade-in-ms" => m.fade_in_ms = .Some(n.to_u32()),
+            "fade-out-ms" => m.fade_out_ms = .Some(n.to_u32()),
+            _ => return .Err(how),
+        }
+    }
+    if !m.is_valid() || !reel_music_file_is_valid(m.path) { return .Err(how) }
+    .Ok(.Some(m))
+}

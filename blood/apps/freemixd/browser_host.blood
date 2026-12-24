@@ -30,6 +30,12 @@ pub struct BrowserDesk {
     paces: Vec<BrowserPace> = []
 }
 
+/// What an operator must read at every start with weaker pages.
+pub fn browser_warning(launch: freemix.browser.BrowserLaunch) -> Option<str> {
+    if !launch.bare() { return .None }
+    .Some("WARNING: --browser-sandbox off: web pages run WITHOUT Chromium's sandbox. A hostile page can act as this user. Use it only with pages you control.")
+}
+
 /// Takes the browser options out of the arguments. No error repeats a value.
 pub fn take_browser_options(args: Vec<str>) -> (Vec<str>, freemix.browser.BrowserLaunch)
     fails { freemix.daemon_arguments.ArgError } {
@@ -181,6 +187,9 @@ pub fn prepare_browser(
         let outside = try { !inside_project(std.sys.Fs.resolve(path)?, std.sys.Fs.resolve(config.project)?)? } catch { _ => false }
         if !outside { fail MediaError { message: "the browser helper must exist outside the project" } }
     }
+    // Profiles stay with their show, where only this user can read them.
+    let home = std.sys.Fs.resolve(config.project) catch { _ => fail MediaError { message: "could not resolve the project folder" } }
+    ready.set_space("${home}/browser-profiles")
     let size = freemix.types.VideoDimensions { width: canvas.width, height: canvas.height }
     desk.host = freemix.browser.open_browser_isolates(ready, size, canvas.rate) catch {
         e => fail MediaError { message: browser_reason(e) }
@@ -296,6 +305,8 @@ pub enum BrowserAction {
     Open(str)
     Step { forward: bool }
     Home
+    /// Clears the page's cookies and storage.
+    Forget
     Zoom(u16)
     Mute(bool)
 }
@@ -337,6 +348,10 @@ priv fn act_on_page(mut host: freemix.browser.BrowserIsolates, input: u64, actio
             }
             .Home => {
                 host.home(input, now_ms)?
+                .Ok(true)
+            }
+            .Forget => {
+                host.forget(input, now_ms)?
                 .Ok(true)
             }
             .Zoom(percent) => {
@@ -384,7 +399,7 @@ priv fn browser_feed_status(s: freemix.browser.BrowserIsolateStatus, delay_fault
     else if s.load_failed { fault = .Some("page_load") }
     else if state == "recovering" || state == "failed" {
         if s.fault is .Some(f) { fault = .Some(f.token()) }
-    }
+    } else if s.silent { fault = .Some("no_page_sound") }
     FeedStatus {
         input: s.input, kind: "browser", state, fault, generation: s.generation, dropped: s.dropped,
         offline: if s.state is .Restarting | .Quarantined | .Refused { .Some(.NetworkUnavailable) } else { .None },

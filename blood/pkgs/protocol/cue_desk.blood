@@ -22,21 +22,23 @@ pub enum CueDeskCommand {
     /// Drops the waiting steps, the armed GO and any held timer.
     Stop { list: u64 }
     Reset { list: u64 }
-    /// Starts the timers that a restart put on hold.
+    /// Starts the timers that a restart or `Hold` put on hold.
     Confirm { list: u64 }
+    /// Stops the waiting step and the armed GO where they are, until `Confirm`.
+    Hold { list: u64 }
 }
 
 pub fn CueDeskCommand.token(cmd: CueDeskCommand) -> str {
     match cmd {
         .Go { .. } => "cue_go", .Arm { .. } => "cue_arm", .Standby { .. } => "cue_standby", .Back { .. } => "cue_back",
-        .Skip { .. } => "cue_skip", .Stop { .. } => "cue_stop", .Reset { .. } => "cue_reset", .Confirm { .. } => "cue_confirm",
+        .Skip { .. } => "cue_skip", .Stop { .. } => "cue_stop", .Reset { .. } => "cue_reset", .Confirm { .. } => "cue_confirm", .Hold { .. } => "cue_hold",
     }
 }
 
 pub fn CueDeskCommand.list(cmd: CueDeskCommand) -> u64 {
     match cmd {
         .Go { list, .. } | .Arm { list, .. } | .Standby { list, .. } | .Back { list } | .Skip { list }
-            | .Stop { list } | .Reset { list } | .Confirm { list } => list,
+            | .Stop { list } | .Reset { list } | .Confirm { list } | .Hold { list } => list,
     }
 }
 
@@ -133,6 +135,8 @@ pub struct CueDeskCue {
 pub enum CueDeskQuery {
     Index
     List { list: u64 }
+    /// What `Go` would do now. Nothing in the show changes.
+    Preview { list: u64, cue: Option<u64>, selected: Option<WireInputId> }
 }
 
 @derive(Eq, Show, std.Json)
@@ -147,6 +151,7 @@ pub enum CueDeskReply {
     /// `cues` are in list order.
     List { status: CueDeskStatus, cues: Vec<CueDeskCue> }
     UnknownList { list: u64 }
+    Preview { preview: CueGoPreview }
 }
 
 @derive(Eq, Show, std.Json)
@@ -200,12 +205,14 @@ pub fn CueDeskStatus.validate(status: CueDeskStatus) fails { WireError } {
 pub fn CueDeskRequest.validate(req: CueDeskRequest) fails { WireError } {
     validate_request_id(req.request_id)?
     if req.query is .List { list } && list == 0 { fail bad_cue("list") }
+    if req.query is .Preview { list, cue, selected } { CueDeskCommand.Go { list, cue, selected }.validate()? }
 }
 
 pub fn CueDeskMessage.validate(msg: CueDeskMessage) fails { WireError } {
     validate_request_id(msg.request_id)?
     match msg.reply {
         .UnknownList { list } => if list == 0 { fail bad_cue("list") },
+        .Preview { preview } => preview.validate()?,
         .Index { lists } => {
             if lists.len() > MAX_CUE_LISTS {
                 fail WireError.TooManyItems { field: "lists", count: lists.len(), maximum: MAX_CUE_LISTS }

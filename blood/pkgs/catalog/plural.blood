@@ -1,0 +1,89 @@
+namespace freemix.catalog
+
+// Messages that count. The source writes them with the count in the first
+// slot, once for one thing and once for any other number:
+//   tr_count(es, n, "{n} input", "{n} inputs", "{n} entrada", "{n} entradas")
+// A loaded language has as many forms as its own rule needs, up to six in
+// Arabic. The rules are those of the Unicode CLDR for whole numbers.
+
+/// How many forms the language has.
+pub fn catalog_plural_forms(tag: str) -> u64 {
+    match catalog_language(tag) {
+        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" => 1,
+        "ru" | "uk" | "be" | "sr" | "hr" | "bs" | "pl" | "cs" | "sk" | "lt" | "ro" => 3,
+        "sl" => 4,
+        "ar" => 6,
+        _ => 2,
+    }
+}
+
+/// The same rule as gettext writes it in the header of a file.
+pub fn catalog_plural_header(tag: str) -> str {
+    let rule = match catalog_language(tag) {
+        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" => "0",
+        "fr" | "pt" => "(n > 1)",
+        "ru" | "uk" | "be" | "sr" | "hr" | "bs" => "(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2)",
+        "pl" => "(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2)",
+        "cs" | "sk" => "(n==1 ? 0 : n>=2 && n<=4 ? 1 : 2)",
+        "lt" => "(n%10==1 && (n%100<11 || n%100>19) ? 0 : n%10>=2 && (n%100<11 || n%100>19) ? 1 : 2)",
+        "ro" => "(n==1 ? 0 : n==0 || (n%100>=1 && n%100<=19) ? 1 : 2)",
+        "sl" => "(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3)",
+        "ar" => "(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5)",
+        _ => "(n != 1)",
+    }
+    "nplurals=${catalog_plural_forms(tag)}; plural=${rule};"
+}
+
+/// Which form, counted from 0, says `n` things.
+pub fn catalog_plural(tag: str, n: u64) -> u64 {
+    let one = n % 10
+    let two = n % 100
+    match catalog_language(tag) {
+        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" => 0,
+        "fr" | "pt" => if n > 1 { 1 } else { 0 },
+        "ru" | "uk" | "be" | "sr" | "hr" | "bs" => if one == 1 && two != 11 { 0 } else if one >= 2 && one <= 4 && (two < 12 || two > 14) { 1 } else { 2 },
+        "pl" => if n == 1 { 0 } else if one >= 2 && one <= 4 && (two < 12 || two > 14) { 1 } else { 2 },
+        "cs" | "sk" => if n == 1 { 0 } else if n >= 2 && n <= 4 { 1 } else { 2 },
+        "lt" => if two >= 11 && two <= 19 || one == 0 { 2 } else if one == 1 { 0 } else { 1 },
+        "ro" => if n == 1 { 0 } else if n == 0 || (two >= 1 && two <= 19) { 1 } else { 2 },
+        "sl" => if two == 1 { 0 } else if two == 2 { 1 } else if two == 3 || two == 4 { 2 } else { 3 },
+        "ar" => if n <= 2 { n } else if two >= 3 && two <= 10 { 3 } else if two >= 11 { 4 } else { 5 },
+        _ => if n == 1 { 0 } else { 1 },
+    }
+}
+
+/// A counting text of the source with its number, in English or in Spanish.
+pub fn catalog_counted(n: u64, one: str, many: str) -> str {
+    let parts = catalog_parts(if n == 1 { one } else { many }) ?? []
+    let name = ""
+    for part in parts { if part.slot && name.is_empty() { name = part.text.clone() } }
+    catalog_fill(parts.view_of(), [(name, "${n}")], false)
+}
+
+/// The number at the start of a value, or None. `12.5` and `-3` count as many
+/// things, never as one.
+priv fn catalog_count_of(value: str) -> Option<u64> {
+    let digits = value.replace(",", "")
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    n
+}
+
+/// What is wrong with the forms of a counting message, or None. A form may
+/// leave out the number, as "one input" does, but has no other new value.
+priv fn catalog_forms_refusal(tag: str, one: str, many: str, texts: [str]) -> Option<str> {
+    let empty: u64 = 0
+    for text in texts { if text.is_empty() { empty += 1 } }
+    if empty == texts.len { return .None }
+    if empty > 0 { return .Some("some plural forms are missing") }
+    let forms = catalog_plural_forms(tag)
+    if texts.len != forms { return .Some("the language has ${forms} plural forms, the file ${texts.len}") }
+    let source = catalog_parts(many) ?? []
+    let count = ""
+    for part in source { if part.slot && count.is_empty() { count = part.text.clone() } }
+    if count.is_empty() || !catalog_same_slots(one, many) { return .Some("the source has no count") }
+    for text in texts {
+        let whole = if text.contains("{${count}}") { text.clone() } else { "${text}{${count}}" }
+        if catalog_refusal(many, whole) is .Some(why) { return .Some(why) }
+    }
+    .None
+}

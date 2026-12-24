@@ -1,0 +1,182 @@
+namespace freemixd_main
+
+// A daemon's life is one `SocialDesk.Live`; the disk, the project and the
+// platforms' servers live on between them.
+
+priv const SST_ROOT: str = "/show.freemix"
+
+priv fn sst_file(side: u32, red: u8, alpha: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for i in 0..side.to_u64() * side.to_u64() { for byte in [red, (i % 251).to_u8(), 7, alpha] { pixels.push(byte) } }
+    image.png_encode(image.Image { w: side, h: side, pixels: move pixels }) ?? []
+}
+
+priv fn sst_serve(name: str, red: u8) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.bsky.app/${name}" }, 200, sst_file(8, red, 255))
+}
+
+priv fn sst_files() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(entries) = try std.sys.Fs.list(social_store_folder(SST_ROOT)) else { return out }
+    for entry in entries { if social_store_key(entry.name) is .Some(key) { out.push(key) } }
+    out
+}
+
+priv fn sst_read_all(launch: SocialLaunch) needs { SocialDesk, http.Client, std.sys.Clock } {
+    let clients: Map<str, str> = Map.new()
+    while social_picture_once(launch, mut clients) {}
+}
+
+test "social pictures: the queue, the message on air and its picture survive a restart without asking for it again" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (name, red) in [("one", 203u8), ("photo", 90), ("two", 37)] { sst_serve(name, red) }
+        let core = fd_core(pic_show())
+        let stored: Vec<str> = []
+        let asked: u64 = 0
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch).is_empty()
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "photo"), pic_message("m2", "two", ""), pic_message("m3", "never", "")] }, 0)
+            for id in ["m1", "m2"] { SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 10)? }
+            SocialDesk.act(social_caller(.Graphics), pic_do("rotate", "m2"), 15)?
+            SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 20)?
+            sst_read_all(launch)
+            assert tick_social(mut core, 200) == 0 && core.revision() == 1
+            assert social_store_once(SST_ROOT, mut stored) && stored.len() == 3 && sst_files().len() == 3
+            // Nothing new, nothing written.
+            assert SocialDesk.keep(stored.view_of()) is .None
+            asked = http.ClientStubCtrl.requests().len()
+            assert asked == 3
+        }
+        // Whoever may read the project folder may not read the chat.
+        for name in [SOCIAL_STORE_DESK.clone(), "${stored[0]}.png"] {
+            assert std.sys.Fs.stat(freemix.persistence.join_path(social_store_folder(SST_ROOT), name))?.mode & 0o077 == 0
+        }
+        // The platform is gone. Clients still see the same title fields.
+        for name in ["one", "photo", "two"] { http.ClientStubCtrl.on(.Get, .Url { url: "https://cdn.bsky.app/${name}" }, 404, "") }
+        let field = pic_field(core, 2)
+        provide { SocialDesk.Live(launch) } {
+            let live = new_media()
+            let had = resume_social(SST_ROOT, launch)
+            assert had.len() == 3
+            SocialDesk.open(1_900_000_060_000, 0)
+            assert tick_social(mut core, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == field
+            assert mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+            assert seen.waiting == 1 && seen.pending[0].message == "m3" && seen.approved.len() == 2 && seen.title == "attached"
+            assert seen.approved[1].on_air && seen.approved[0].in_rotation
+            for row in seen.approved { assert row.pictures.avatar is .Some(face) && face.state == "ready" }
+            // The other one can go on air with its picture at once.
+            SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m2"), 300)?
+            assert tick_social(mut core, 400) == 0 && core.revision() == 2 && mount_social_pictures(mut live) == 0
+            assert pic_drawn(mut live, core.show())? == (37, 0)
+            // Only the undecided one, which was never kept, is asked for.
+            assert SocialDesk.claim_picture() is .Some(job) && job.source == .Url("https://cdn.bsky.app/never") && SocialDesk.claim_picture() is .None
+            assert http.ClientStubCtrl.requests().len() == asked
+            // The same message, read again from the platform, is not new.
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "photo")] }, 500)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 600)?.waiting == 1
+        }
+    }
+}
+
+test "social pictures: a crash before the title was written finishes that write, and a held title stays held" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        sst_serve("one", 203)
+        let core = fd_core(pic_show())
+        let stored: Vec<str> = []
+        provide { SocialDesk.Live(launch) } {
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "")] }, 0)
+            SocialDesk.act(social_caller(.Operator), pic_do("approve", "m1"), 10)?
+            SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 20)?
+            sst_read_all(launch)
+            assert social_store_once(SST_ROOT, mut stored) && core.revision() == 0
+        }
+        provide { SocialDesk.Live(launch) } {
+            stored = resume_social(SST_ROOT, launch)
+            SocialDesk.open(1_900_000_000_500, 0)
+            assert tick_social(mut core, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == social_picture_uri(stored[0])
+            // Somebody else writes to the title, and the desk lets go.
+            let input = freemix.types.InputId { value: 7 }
+            let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: core.show().titles[0].runtime.revision()
+                fields: [freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(1), .Text("Manual"))] }
+            assert freemix.control.submit_feed_fields(mut core, input, 4, 500, write).is_none()
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 510)?
+            assert tick_social(mut core, 600) == 1 && social_store_once(SST_ROOT, mut stored)
+        }
+        let revision = core.revision()
+        provide { SocialDesk.Live(launch) } {
+            let _ = resume_social(SST_ROOT, launch)
+            SocialDesk.open(1_900_000_002_000, 0)
+            assert tick_social(mut core, 100) == 0 && core.revision() == revision
+            assert SocialDesk.view(social_caller(.Graphics), 0, 200)?.title == "held"
+        }
+    }
+}
+
+test "social pictures: a picture's file goes when no message needs it, and other files stay" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, http.Client.Stub(http.ClientStubConfig.empty()), SocialDesk.Live(launch) } {
+        sst_serve("one", 203)
+        sst_serve("two", 37)
+        let stored: Vec<str> = []
+        SocialDesk.open(1_900_000_000_000, 0)
+        // Two authors with the same picture, and one alone.
+        SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", ""), pic_message("m2", "one", ""), pic_message("m3", "two", "")] }, 0)
+        for id in ["m1", "m2", "m3"] { SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 10)? }
+        sst_read_all(launch)
+        assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 2
+        let folder = social_store_folder(SST_ROOT)
+        for name in ["notes.txt", "${std.text.repeat("b", 64)}.jpg"] { std.sys.Fs.write_durable(freemix.persistence.join_path(folder, name), [1, 2], .Stable)? }
+        std.sys.Fs.write_durable(freemix.persistence.join_path(folder, "${std.text.repeat("a", 64)}.png"), [1, 2], .Stable)?
+        // Hidden is still history. Forgetting takes two thousand newer messages.
+        SocialDesk.act(social_caller(.Operator), pic_do("hide", "m3"), 20)?
+        assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 2 && stored.len() == 2
+        for page in 0..6 {
+            let many: Vec<freemix.social.IncomingMessage> = []
+            for i in 0..400 {
+                let one = pic_message("x${page}-${i}", "", "")
+                one.created_at = freemix.social.Timestamp.new(10 + page * 400 + i)
+                many.push(one)
+            }
+            SocialDesk.take(0, freemix.social.SocialRead { messages: many.clone() }, 30)
+            for one in many { SocialDesk.act(social_caller(.Operator), pic_do("reject", one.message_id.as_str()), 40)? }
+        }
+        assert social_store_once(SST_ROOT, mut stored) && sst_files().is_empty() && stored.is_empty()
+        for name in ["notes.txt", "${std.text.repeat("b", 64)}.jpg"] { assert std.sys.Fs.exists(freemix.persistence.join_path(folder, name))? }
+    }
+}
+
+test "social pictures: damaged files are refused, and a desk that cannot be read is set aside" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.bsky.app/one" }, 200, sst_file(9, 203, 100))
+        sst_serve("two", 37)
+        let folder = social_store_folder(SST_ROOT)
+        let stored: Vec<str> = []
+        provide { SocialDesk.Live(launch) } {
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", ""), pic_message("m2", "two", "")] }, 0)
+            for id in ["m1", "m2"] { SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 10)? }
+            sst_read_all(launch)
+            assert social_store_once(SST_ROOT, mut stored) && stored.len() == 2
+        }
+        // Newest first, so [1] is the half-clear one. It comes back exactly; the other now holds its pixels.
+        let clear = std.sys.Fs.read(freemix.persistence.join_path(folder, "${stored[1]}.png")) ?? []
+        freemix.persistence.replace_private(freemix.persistence.join_path(folder, "${stored[0]}.png"), clear.view_of())?
+        let kept = load_social_store(SST_ROOT, launch.desk)?.get()?
+        assert kept.pictures.len() == 1 && kept.archive.pictures.len() == 1 && kept.pictures[0].0 == stored[1]
+        // A project from elsewhere: a file others can read, then one cut short.
+        let desk = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
+        let text = freemix.persistence.read_private(desk, SOCIAL_STORE_DESK_BYTES)?.get()?
+        for bad in [text[0..text.len() - 9].to_vec(), std.bytes.of_str("freemix-social 9\n"), []] {
+            freemix.persistence.replace_private(desk, bad.view_of())?
+            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside) && !std.sys.Fs.exists(desk)?
+            assert std.sys.Fs.exists(freemix.persistence.join_path(folder, SOCIAL_STORE_BAD_DESK))?
+            assert load_social_store(SST_ROOT, launch.desk)? is .None
+        }
+    }
+}

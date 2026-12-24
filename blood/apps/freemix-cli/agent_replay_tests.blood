@@ -107,7 +107,7 @@ test "agent replay: methods ask for the least role and grant" {
         assert rt_refusal(s.path, "{}") != "unknown_method"
         for p in s.params { assert p.name != "show" && p.name != "revision" && p.name != "key" }
     }
-    assert seen.len() == 32
+    assert seen.len() == 44
 }
 
 test "agent replay: reads ask for one correlated status" {
@@ -279,4 +279,35 @@ test "agent replay: only this request's answer counts" {
     assert failure is .Err(e) && e.code == "unavailable" && e.retryable && !e.message.contains("private")
     error.request_id = .Some("q2")
     assert rt_reply("replay.status", "{}", .Error(error)) == "ignored"
+}
+
+test "replay bins: agent methods name events, bins and reels by ID and refuse changes that say nothing" {
+    assert rt_operation("replay.tagEvents", "{\"events\":[\"4\",\"6\"],\"add\":[\"goal\"]}") == .Some(.Library { change: .Tag { events: [4, 6], add: ["goal"], remove: [] } })
+    assert rt_operation("replay.markEvents", "{\"events\":[\"4\"],\"rating\":5,\"colour\":\"none\",\"keeper\":false}") ==
+        .Some(.Library { change: .Mark { events: [4], rating: .Some(5), colour: .Some(.Clear), keeper: .Some(false) } })
+    assert rt_operation("replay.placeInBin", "{\"bin\":\"2\",\"from\":\"1\",\"events\":[\"4\"],\"reels\":[\"9007199254740993\"]}") ==
+        .Some(.Library { change: .Place { bin: 2, from: .Some(1), events: [4], reels: [9_007_199_254_740_993] } })
+    for (path, args) in [
+        ("replay.tagEvents", "{\"events\":[\"4\"]}"), ("replay.tagEvents", "{\"events\":[\"4\",\"4\"],\"add\":[\"a\"]}"), ("replay.tagEvents", "{\"events\":[4],\"add\":[\"a\"]}")
+        ("replay.markEvents", "{\"events\":[\"4\"]}"), ("replay.markEvents", "{\"events\":[\"4\"],\"colour\":\"plaid\"}"), ("replay.placeInBin", "{\"bin\":\"2\"}")
+        ("replay.events", "{\"from\":\"9\",\"to\":\"9\"}"), ("reels.setMusic", "{\"reel\":\"1\",\"fingerprint\":\"5\",\"file\":\"/etc/passwd\"}")
+        ("reels.setMusic", "{\"reel\":\"1\",\"file\":\"/music/a.wav\"}"), ("reels.removeMusic", "{\"reel\":\"1\"}")
+    ] { assert rt_refusal(path, args) == "invalid_argument" }
+    let build = agent_replay_plan("reels.build", rt_args("{\"reel\":\"3\",\"name\":\"Best\",\"tags\":[\"goal\"],\"rating\":3,\"play\":\"2\",\"speed\":50}"), "q1")?
+    assert build is .Change(.Reel { operation: .Build { build: b } }) && b.reel == 3 && b.filter.tags == ["goal"] && b.filter.rating == .Some(3) && b.angle == .Some(rt_in(2)) && b.speed_percent == 50
+    let music = agent_replay_plan("reels.setMusic", rt_args("{\"reel\":\"3\",\"fingerprint\":\"77\",\"file\":\"/music/bed.wav\",\"in_ms\":250}"), "q1")?
+    assert music is .Change(.Reel { operation: .Music { edit } }) && edit.fingerprint == 77 && edit.music is .Some(m) && m.level_percent == 80 && m.duck_percent == 25 && m.in_ms == .Some(250)
+    assert agent_replay_plan("reels.removeMusic", rt_args("{\"reel\":\"3\",\"fingerprint\":\"77\"}"), "q1")? is .Change(.Reel { operation: .Music { edit } }) && edit.music is .None
+}
+
+test "replay bins: agents read marks and bins and get only the events that match" {
+    let s = rt_status(.Some("q1"))
+    s.bins = [freemix.protocol.ReplayBin { id: 2, name: "Goals" }]
+    s.events[0].tags = ["goal"]
+    s.events[0].bins = [2]
+    s.events[0].rating = .Some(4)
+    let found = rt_reply("replay.events", "{\"tags\":[\"goal\"]}", .ReplayStatus(s.clone()))
+    assert found.contains("\"event\":\"9\"") && !found.contains("\"event\":\"4\"") && found.contains("\"total\":1") && found.contains("\"rating\":4") && found.contains("\"bins\":[\"2\"]")
+    assert rt_reply("replay.events", "{\"rating\":5}", .ReplayStatus(s.clone())).contains("\"total\":0")
+    std.test.assert_eq("bins", rt_reply("replay.bins", "{}", .ReplayStatus(s)), "{\"bins\":[{\"bin\":\"2\",\"name\":\"Goals\",\"events\":[\"9\"]}]}")
 }

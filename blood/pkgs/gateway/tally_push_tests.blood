@@ -314,7 +314,9 @@ test "web tally: the stream refuses strangers, other sites, wrong methods and a 
             assert server.call(get("/tally/events?check=1", other)).status == 503
 
             // Signing out ends the open stream.
-            assert server.call(post("/logout", jar, "csrf=${key}")).status == 303
+            // Not to "/", which is the daemon's start page and does not ask to sign in.
+            let left = server.call(post("/logout", jar, "csrf=${key}"))
+            assert left.status == 303 && left.header("Location") == .Some("/operator?lang=en&live=0")
             let last = std.bytes.Bytes.new()
             assert TallyDesk.step(77, 2, mut last) is .Done
             assert std.text.from_utf8_lossy(last.view_of()).contains("signed_out")
@@ -404,6 +406,66 @@ test "web tally: someone whose sign-in was revoked gets the sign-in form where t
             // The form works: it has its own challenge, and the old cookie is cleared.
             assert !extract(door, CHALLENGE).is_empty() && extract(door, COOKIE) == "${COOKIE}="
             assert server.call(get("/tally/events", jar)).status == 401
+        } }
+    }
+}
+
+test "web tally: Preview and Cut are offered to those who may switch and refused to others" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let before = freemix.api.api_status_view(freemix.ingress.Authority.snapshot()?)
+            for name in ["read-only", "editor"] {
+                let jar = extract(authenticate(server, name), COOKIE)
+                let page = server.call(get("/tally/3", jar))
+                assert !page.body_text()?.contains("id='cut'") && !page.body_text()?.contains("id='pvw'")
+                // A form made by hand meets the show's own rules.
+                for op in ["cut", "preview"] { assert server.call(post("/tally/do", jar, "csrf=${csrf_value(page)}&op=${op}&input=3")).status == 403 }
+            }
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            let page = server.call(get("/tally/3", jar))
+            let key = csrf_value(page)
+            assert page.body_text()?.contains("id='cut'") && page.body_text()?.contains("id='pvw'")
+            assert !server.call(get("/tally", jar)).body_text()?.contains("id='pvw'")
+            assert server.call(post("/tally/do", jar, "csrf=bad&op=cut")).status == 403
+            assert server.call(post("/tally/do", jar, "csrf=${key}&op=cut", "https://evil.test")).status == 403
+            assert server.call(post("/tally/do", "", "csrf=${key}&op=cut")).status == 401 && server.call(get("/tally/do", jar)).status == 405
+            for bad in ["op=black", "op=preview&input=0", "op=preview", ""] { assert server.call(post("/tally/do", jar, "csrf=${key}&${bad}")).status == 400 }
+            assert freemix.ingress.Authority.snapshot()?.revision == before.revision
+            // A browser's fetch names the character set as well.
+            let sent = http.TestReq.post("/tally/do").header("Cookie", jar).header("Origin", "https://localhost")
+                .header("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8").body_text("csrf=${key}&op=preview&input=3")
+            assert server.call(sent).status == 204
+            assert freemix.api.api_status_view(freemix.ingress.Authority.snapshot()?).realized_preview == 3
+            assert server.call(post("/tally/do", jar, "csrf=${key}&op=cut")).status == 204
+            assert freemix.api.api_status_view(freemix.ingress.Authority.snapshot()?).realized_program == 3
+        } }
+    }
+}
+
+test "web tally: the page never reloads into an error page and judges its age by the clock" {
+    let script = freemix.webui.tally_page_script()
+    // The one reload left is for another version, right after it was fetched.
+    assert std.text.count(script, "location.reload()") == 1 && script.contains("s.text===code))return location.reload()")
+    assert script.contains("addEventListener('visibilitychange',back)") && script.contains("addEventListener('resume',back)")
+    assert script.contains("CONFIRM=${freemix.webui.TALLY_CUT_CONFIRM_MS};") && script.contains("if(gone||e.repeat||")
+    assert freemix.webui.tally_page_style().contains("@media(forced-colors:active){.tally{forced-color-adjust:none}}")
+}
+
+test "web tally: a pairing link for one input keeps that input when the browser is signed in already" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "read-only"), COOKIE)
+            let form = server.call(get("/pair?page=%2Ftally%2F3&lang=en", jar)).body_text()?
+            assert form.contains("name='follow' value='3'") && !form.contains("id='tally'")
+            assert !server.call(get("/pair?page=%2Ftally&lang=en", jar)).body_text()?.contains("name='follow'")
         } }
     }
 }

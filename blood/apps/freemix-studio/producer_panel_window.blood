@@ -30,7 +30,7 @@ priv struct ProducerPane {
 
 /// Fills the Voice section. Its buttons join those of the Guests page, which
 /// translates and explains them.
-priv fn build_producer_pane(mut g: GuestDeskPane, picks: Ref) -> ProducerPane needs { OutputKit } {
+priv fn build_producer_pane(mut g: GuestDeskPane, picks: Ref) -> ProducerPane needs { OutputKit, StudioWords } {
     let root = g.voice
     caption_at(root, 20.0, 128.0, 90.0, "Microphone")
     let mics = picker<str>(root, "Your microphone / Tu micrófono", "Choosing one does not switch it on. / Elegirlo no lo enciende.", 110.0, 124.0, 250.0)
@@ -99,7 +99,7 @@ priv fn producer_pane_collect(mut p: ProducerPane, mut d: ProducerDesk) needs { 
 priv fn producer_window_focused(app: Ref, win: Ref) -> bool needs { OutputKit, KeyKit } { OutputKit.active(app) && KeyKit.is_key(win) }
 
 /// The window's title says it on every page and in the window menu.
-priv fn paint_producer_window(mut p: ProducerPane, d: ProducerDesk, win: Ref) needs { OutputKit } {
+priv fn paint_producer_window(mut p: ProducerPane, d: ProducerDesk, win: Ref) needs { OutputKit, StudioWords } {
     let (tone, _) = producer_panel_strip(d)
     if p.window == .Some(tone) { return }
     p.window = .Some(tone)
@@ -108,7 +108,7 @@ priv fn paint_producer_window(mut p: ProducerPane, d: ProducerDesk, win: Ref) ne
 
 /// Paints the section, the strip and Talk on the People section. `person` is
 /// the guest chosen there.
-priv fn paint_producer(mut p: ProducerPane, mut g: GuestDeskPane, mut d: ProducerDesk, names: Vec<(u64, str)>, person: u64) needs { OutputKit } {
+priv fn paint_producer(mut p: ProducerPane, mut g: GuestDeskPane, mut d: ProducerDesk, names: Vec<(u64, str)>, person: u64) needs { OutputKit, StudioWords } {
     let c = OutputKit.color_class()
     let (tone, strip) = producer_panel_strip(d)
     if p.tone != .Some(tone) {

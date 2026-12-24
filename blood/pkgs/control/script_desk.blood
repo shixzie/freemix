@@ -27,6 +27,10 @@ priv fn script_desk_row(show: freemix.engine.ShowState, held: freemix.engine.Scr
     }
     if at is .Some(i) {
         out.name = title_label(show.scripts[i].name, out.name)
+        // A project file can hold any number here.
+        if freemix.script.wasm_reference(show.scripts[i].source) is .Some(found) && found.bytes <= freemix.protocol.MAX_SCRIPT_MODULE_BYTES {
+            out.module = .Some(freemix.protocol.ScriptDeskModule { sha256: found.sha256, bytes: found.bytes })
+        }
         match freemix.script.parse(show.scripts[i].source) {
             .Ok(program) => {
                 let needs = freemix.auth.PermissionSet.empty()

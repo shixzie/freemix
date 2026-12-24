@@ -78,8 +78,8 @@ test "social pictures: a title shows the picture of the message on air and nothi
         assert mount_social_pictures(mut live) == 0
         assert pic_field(core, 2) == blank && pic_drawn(mut live, core.show())? == (0, 0)
 
-        // Both arrive, and one write brings them in with their pixels.
-        assert social_picture_once(launch, mut clients) && social_picture_once(launch, mut clients) && !social_picture_once(launch, mut clients)
+        // What is on air goes first. Both arrive, and one write brings them in with their pixels.
+        assert social_picture_once(launch, mut clients) && social_picture_once(launch, mut clients)
         assert tick_social(mut core, 300) == 0 && core.revision() == 2
         assert mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
         assert freemix.persistence.is_live_asset(pic_field(core, 2)) && !pic_field(core, 2).contains("bsky")

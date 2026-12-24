@@ -1,8 +1,8 @@
 namespace freemix.wasm
 
 // A sandboxed WebAssembly runtime: the 1.0 instruction set with sign
-// extension, saturating conversions, multiple results, `memory.copy` and
-// `memory.fill`. A module can reach only what its embedder answers. There is
+// extension, saturating conversions, multiple results and bulk memory, which
+// is what C and C++ compilers emit unasked. A module can reach only what its embedder answers. There is
 // no clock, randomness, file, network or environment here, and no WASI.
 
 pub const WASM_PAGE_BYTES: u64 = 65_536
@@ -131,11 +131,14 @@ priv enum WasmInit { Value(u64), Global(u32) }
 @derive(Copy, Eq, Show)
 priv struct WasmGlobal { ty: WasmGlobalType, init: WasmInit }
 
+/// Function numbers plus one; zero is the null reference. Without `offset`
+/// only `table.init` places them. A declaration places nothing.
 @derive(Eq, Show)
-priv struct WasmElements { offset: WasmInit, funcs: Vec<u32> }
+priv struct WasmElements { offset: Option<WasmInit>, declared: bool, funcs: Vec<u32> }
 
+/// Without `offset` only `memory.init` places them.
 @derive(Eq, Show)
-priv struct WasmData { offset: WasmInit, bytes: Vec<u8> }
+priv struct WasmData { offset: Option<WasmInit>, bytes: Vec<u8> }
 
 @derive(Copy, Eq, Show)
 pub struct WasmFuncMeta {

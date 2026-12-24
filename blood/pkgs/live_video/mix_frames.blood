@@ -23,7 +23,7 @@ priv fn prior_frame(bank: MixPictures, frame: u64) -> [HeldMix] from { bank } {
     bank.current[0..0]
 }
 
-priv fn previous_picture(bank: MixPictures, c: Canvas, number: u8) -> freemix.types.RawVideo fails { VideoError } {
+priv fn previous_picture(bank: MixPictures, c: Canvas, number: u8) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     for held in prior_frame(bank, c.frame) {
         if held.number != number { continue }
         match held.picture {
@@ -38,7 +38,7 @@ priv fn previous_picture(bank: MixPictures, c: Canvas, number: u8) -> freemix.ty
 priv fn remember_mix(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, deep: bool,
-) -> (HeldImage, Vec<freemix.switcher.MixSource>) needs { Raster } fails { VideoError } {
+) -> (HeldImage, Vec<freemix.switcher.MixSource>) needs { Raster, Bands } fails { VideoError } {
     let d = project.settings.video.dims
     let c = begin(mut cache, show, project, d.width, d.height)?
     let image = if capture_held(mut cache, show, project, sources, .Mix(mix.number), deep)? is .Some(drawn) { move drawn } else {
@@ -59,7 +59,7 @@ priv fn remember_mix(
 priv fn keep_mixes(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
-) needs { Raster } {
+) needs { Raster, Bands } {
     if show.switcher.mixes.len() < 2 {
         if cache.mixes.tick.is_some() {
             cache.mixes.tick = .None
@@ -118,7 +118,7 @@ pub fn advance_mixes(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
 ) {
-    provide { Raster.Cpu } {
+    provide { Raster.Cpu, Bands.Inline } {
         keep_buses(mut cache, show, project, sources)
         keep_mixes(mut cache, show, project, sources)
     }
@@ -128,6 +128,14 @@ pub fn advance_mixes_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
 ) needs { freemix.metal.MetalCompositor } {
+    provide { Bands.Inline } { advance_mixes_banded(mut cache, show, project, sources) }
+}
+
+/// `advance_mixes_local` with the work on light wherever `Bands` puts it.
+pub fn advance_mixes_banded(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame],
+) needs { freemix.metal.MetalCompositor, Bands } {
     provide { Raster.Cpu, Raster.Accelerated } {
         keep_buses(mut cache, show, project, sources)
         keep_mixes(mut cache, show, project, sources)

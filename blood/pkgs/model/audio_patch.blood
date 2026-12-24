@@ -1,0 +1,61 @@
+namespace freemix.model
+
+// Which bus plays on which channel of the multichannel playback device
+// (AU-003). The daemon's launch names the device; the project only says how
+// many channels it has and what each one carries. No route is silence.
+
+pub const MAX_AUDIO_PATCH_ROUTES: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AudioPatchRoute {
+    /// 0 is Program, with its Fade to Black; 1 through 7 are aux A to G.
+    pub bus: u8
+    pub side: StripSide
+    /// Zero-based channel of the device.
+    pub channel: u64
+    pub gain_millidb: i64 = 0
+}
+
+/// Routes are saved by channel, then bus, then side. Several buses may add up
+/// on one channel.
+@derive(Eq, Show, std.Json)
+pub struct AudioPatch {
+    /// The device's exact channel count.
+    pub channels: u64
+    pub routes: Vec<AudioPatchRoute> = []
+}
+
+priv fn AudioPatchRoute.rank(r: AudioPatchRoute) -> u64 {
+    r.channel * 16 + r.bus.to_u64() * 2 + (if r.side is .Left { 0 } else { 1 })
+}
+
+/// Puts the routes in saved order and refuses what `validate` would.
+pub fn AudioPatch.new(channels: u64, routes: [AudioPatchRoute]) -> AudioPatch fails { ModelError } {
+    let rows = routes.to_vec()
+    if rows.len() > MAX_AUDIO_PATCH_ROUTES {
+        fail ModelError.TooMany { what: "audio_patch.routes", count: rows.len(), maximum: MAX_AUDIO_PATCH_ROUTES }
+    }
+    for r in rows { if r.channel >= MAX_AUDIO_CHANNELS { fail ModelError.OutOfRange { field: "audio_patch.channel" } } }
+    rows.sort_by(|a: AudioPatchRoute, b: AudioPatchRoute| -> std.Ordering { a.rank().cmp(b.rank()) })
+    let patch = AudioPatch { channels, routes: move rows }
+    patch.validate()?
+    move patch
+}
+
+pub fn AudioPatch.validate(p: AudioPatch) -> () fails { ModelError } {
+    if p.channels == 0 || p.channels > MAX_AUDIO_CHANNELS { fail ModelError.OutOfRange { field: "audio_patch.channels" } }
+    if p.routes.len() > MAX_AUDIO_PATCH_ROUTES {
+        fail ModelError.TooMany { what: "audio_patch.routes", count: p.routes.len(), maximum: MAX_AUDIO_PATCH_ROUTES }
+    }
+    for i in 0..p.routes.len() {
+        let r = p.routes[i]
+        if r.bus > 7 { fail ModelError.OutOfRange { field: "audio_patch.bus" } }
+        if r.channel >= p.channels { fail ModelError.OutOfRange { field: "audio_patch.channel" } }
+        if r.gain_millidb < MIN_CHANNEL_GAIN_MILLIDB || r.gain_millidb > MAX_CHANNEL_GAIN_MILLIDB {
+            fail ModelError.OutOfRange { field: "audio_patch.gain_millidb" }
+        }
+        if i > 0 && p.routes[i - 1].rank() >= r.rank() {
+            fail ModelError.Invalid { field: "audio_patch.routes", detail: "routes are repeated or out of order" }
+        }
+    }
+}

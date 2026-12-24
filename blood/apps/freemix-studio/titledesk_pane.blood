@@ -38,7 +38,7 @@ priv struct TitleDeskPane {
     seen: TitleDeskPainted = TitleDeskPainted {}
 }
 
-priv fn title_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+priv fn title_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit, StudioWords } {
     let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
     OutputKit.speak(view, words(spoken))
     OutputKit.tip(view, words(spoken))
@@ -46,7 +46,7 @@ priv fn title_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_title_desk_pane(root: Ref, picks: Ref) -> TitleDeskPane needs { OutputKit } {
+priv fn build_title_desk_pane(root: Ref, picks: Ref) -> TitleDeskPane needs { OutputKit, StudioWords } {
     let buttons: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let filter = picker<TitleDeskFilter>(root, "Show titles / Mostrar títulos", "Show only some titles. / Mostrar solo algunos títulos.", 16.0, 88.0, 190.0)
@@ -124,7 +124,7 @@ priv fn title_desk_range(page: u64, size: u64, count: u64) -> str {
     if count == 0 { "None" } else { "${page * size + 1} to ${std.num.min(count, (page + 1) * size)} of ${count}" }
 }
 
-priv fn paint_title_desk_list(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDeskData) needs { OutputKit } {
+priv fn paint_title_desk_list(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDeskData) needs { OutputKit, StudioWords } {
     let rows = title_desk_shown_titles(s, data)
     for i in 0..p.lines.len() {
         OutputKit.hide(p.lines[i].button, i >= rows.len())
@@ -150,7 +150,7 @@ priv fn paint_title_desk_list(mut p: TitleDeskPane, s: TitleDeskState, data: Tit
     }
 }
 
-priv fn paint_title_desk_fields(mut p: TitleDeskPane, s: TitleDeskState, editable: bool) needs { OutputKit } {
+priv fn paint_title_desk_fields(mut p: TitleDeskPane, s: TitleDeskState, editable: bool) needs { OutputKit, StudioWords } {
     let fields = title_desk_shown_fields(s)
     for i in 0..p.slots.len() {
         let some = i < fields.len()
@@ -166,7 +166,7 @@ priv fn paint_title_desk_fields(mut p: TitleDeskPane, s: TitleDeskState, editabl
         let text = title_desk_value(s, f)
         // Setting unchanged text would move the insertion point.
         if p.slots[i].input != s.title || p.slots[i].field != id || p.slots[i].text != text {
-            OutputKit.set_text(p.slots[i].view, words(text))
+            OutputKit.set_text(p.slots[i].view, given(text))
             p.slots[i].input = s.title
             p.slots[i].field = id
             p.slots[i].text = text.clone()
@@ -196,7 +196,7 @@ priv fn paint_title_desk_fields(mut p: TitleDeskPane, s: TitleDeskState, editabl
     }
 }
 
-priv fn paint_title_desk(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDeskData) needs { OutputKit } {
+priv fn paint_title_desk(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDeskData) needs { OutputKit, StudioWords } {
     tool_line(mut p.summary, title_desk_header(s, data))
     let listed = title_desk_listed(s, data).len()
     put(mut p.pages, title_desk_range(s.titles_page, TK_ROWS, listed))
@@ -231,7 +231,7 @@ priv fn paint_title_desk(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDes
 
 /// One pass of the page: takes what was typed, follows the server, repaints
 /// and returns the next query. `now` is in nanoseconds.
-priv fn title_desk_frame(mut p: TitleDeskPane, mut s: TitleDeskState, data: TitleDeskData, now: u64) -> Option<TitleDeskOperation> needs { OutputKit } {
+priv fn title_desk_frame(mut p: TitleDeskPane, mut s: TitleDeskState, data: TitleDeskData, now: u64) -> Option<TitleDeskOperation> needs { OutputKit, StudioWords } {
     title_desk_collect(mut p, mut s)
     title_desk_sync(mut s, data)
     let next = title_desk_next(mut s, data, now / 1_000_000)

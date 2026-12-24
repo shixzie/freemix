@@ -61,9 +61,9 @@ priv fn grade_desk_lut(show: freemix.engine.ShowState, values: freemix.protocol.
 }
 
 /// At most 64 LUTs, so one of the first 65 ids is free. An id is not given
-/// again while a later one exists.
+/// again, also not after its LUT is gone.
 priv fn next_lut(show: freemix.engine.ShowState) -> u64 {
-    let last: u64 = 0
+    let last = show.id_marks.lut
     for row in show.grading.luts { last = std.num.max(last, row.id) }
     if last < 18_446_744_073_709_551_615 { return last + 1 }
     let id: u64 = 1

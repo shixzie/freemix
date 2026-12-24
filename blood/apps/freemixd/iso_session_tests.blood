@@ -138,16 +138,21 @@ test "iso timecode: cameras and Program that start on different frames line up i
             assert std.sys.Fs.read_text(std.path.join("${dir}/iso", freemix.record.session_leaf(m.session)))?.contains("\"../show.mp4\"")
             let zero = freemix.record.timecode_number(m.start_timecode, 30_000, 1001) ?? 0
             let day = freemix.record.timecode_day(30_000, 1001)
+            // The cameras leave the skipped frames out. Program holds its picture for them, in silence.
             let skipped = freemix.record.SessionGap { kind: .FramesMissing, start: 50, end: 53 }
+            let held = [freemix.record.SessionGapKind.SourceLost, .SoundLost]
             for f in m.files {
                 // Program from frame 0, the first take 7 to 19, the second 30 to the end.
-                let (start, end, frames) = if f.role is .Program { .. } { (0u64, 63u64, 60u64) }
+                let (start, end, frames) = if f.role is .Program { .. } { (0u64, 63u64, 63u64) }
                     else if f.file.ends_with("-002.mp4") { (30u64, 63u64, 30u64) } else { (7u64, 20u64, 13u64) }
                 let seen = "${f.file} ${f.state == .Complete} ${f.start ?? 999} ${f.end ?? 999} ${f.frames ?? 999}"
                 assert seen == "${f.file} true ${start} ${end} ${frames}"
                 assert freemix.record.timecode_number(f.start_timecode, 30_000, 1001) == .Some((zero + start) % day)
                 assert ses_agrees(dir, f)?
-                assert (f.gaps.any { g => g == skipped }) == (end == 63)
+                assert (f.gaps.any { g => g == skipped }) == (end == 63 && !(f.role is .Program { .. }))
+                if f.role is .Program { .. } {
+                    for kind in held { assert f.gaps.any { g => g == (freemix.record.SessionGap { kind, start: 50, end: 53 }) } }
+                }
                 let bytes = std.sys.Fs.read(freemix.record.absolute_path(dir, f.file) ?? "")?
                 assert f.size == .Some(bytes.len()) && f.sha256 == .Some(freemix.record.hex_encode(std.crypto.sha256(bytes)))
                 if f.role is .Iso { .. } { assert (f.gaps.any { g => g.kind == .SourceLost && g.start == start }) }

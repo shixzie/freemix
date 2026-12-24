@@ -26,7 +26,7 @@ test "browser mixer: gateway pages need a session and keep their place and langu
                     let page = server.call(get("/mixer?offset=16", jar))
                     let html = page.body_text()?
                     assert page.status == 200 && std.text.contains(html, "17–32 / 40") && std.text.contains(html, "<h1>Audio mixer</h1>")
-                    assert std.text.contains(html, "<a aria-current='page' href='/mixer?lang=en&amp;live=0'>Audio mixer</a>")
+                    assert std.text.contains(html, "aria-current='page' href='/mixer?lang=en&amp;live=0'>Audio mixer</a>")
                     assert std.text.contains(html, "href='/mixer?lang=es&amp;live=0&amp;offset=16'>Español")
                     assert std.text.contains(html, "href='/mixer?lang=en&amp;live=1&amp;offset=16'>Update every 3 s")
                     assert !std.text.contains(html, "http-equiv='refresh'")
@@ -41,7 +41,7 @@ test "browser mixer: gateway pages need a session and keep their place and langu
 
                     let spanish = page_text(server, "/mixer/buses?lang=es&offset=16", jar)
                     assert std.text.contains(spanish, "<h1>Buses de audio</h1>") && std.text.contains(spanish, "17–20 / 20")
-                    assert std.text.contains(spanish, "<a aria-current='true' href='/mixer?lang=es&amp;live=0'>Mezclador de audio</a>")
+                    assert std.text.contains(spanish, "aria-current='true' href='/mixer?lang=es&amp;live=0'>Mezclador de audio</a>")
                     assert std.text.contains(spanish, "href='/mixer/buses?lang=en&amp;live=0&amp;offset=16'>English")
                     assert std.text.contains(page_text(server, "/operator", jar), "href='/mixer?lang=en&amp;live=0'>Audio mixer</a>")
 

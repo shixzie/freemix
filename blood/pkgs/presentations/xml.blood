@@ -72,6 +72,13 @@ fn is_name_char(b: u8) -> bool {
     is_name_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
 }
 
+/// Compared by bytes, since a character of `text` may end anywhere.
+fn has_at(text: str, word: str, at: u64) -> bool {
+    if at + word.len() > text.len() { return false }
+    for i in 0..word.len() { if text.byte(at + i) != word.byte(i) { return false } }
+    true
+}
+
 pub fn find_bytes(haystack: str, needle: str, start: u64) -> Option<u64> {
     let nlen = needle.len()
     if nlen == 0 { return .Some(start) }
@@ -201,7 +208,7 @@ priv fn parse_markup(xml: str, at: u64) -> ParsedTag fails { XmlError } {
             }
         }
         // CDATA: <![CDATA[ ... ]]>
-        if p + 8 <= n && xml[p..p + 8] == "<![CDATA[" {
+        if has_at(xml, "![CDATA[", p) {
             let end = match find_bytes(xml, "]]>", p + 8) {
                 .Some(v) => v
                 .None => { fail XmlError.UnterminatedCData }

@@ -237,15 +237,23 @@ priv fn shown_problem(mismatch: bool, health: RotationHealth, stage: CertStage) 
     if stage == .Expiring { .Some(.Expiring) } else { .None }
 }
 
+priv fn identity_until(state: IdentityWatch, gateway: Gateway) -> Option<u64> {
+    if state.facts is .Some(facts) { .Some(facts.until_ms) } else { gateway_expiry(gateway) }
+}
+
 /// Mount it so that it wraps DiscoveryTicker. `files` are the operator's
 /// certificate and key; with `None` nothing is ever replaced.
 priv layer IdentityTicker(gateway: Gateway, files: Option<(str, str)>): http.Ticker
-    needs { http.Ticker, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess } {
+    needs { http.Ticker, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess, StatisticsDesk } {
     let watch: std.sync.Mutex<IdentityWatch> = std.sync.Mutex.new(IdentityWatch {})
     fn on_tick(now_ms: u64) -> http.TickAction {
         let action = http.Ticker.on_tick(now_ms)
         if action is .Continue {
-            watch.with { mut state => follow_identity(mut state, now_ms, gateway, files) }
+            let until: Option<u64> = watch.with { mut state =>
+                follow_identity(mut state, now_ms, gateway, files)
+                identity_until(state, gateway)
+            }
+            if gateway.reach.tls() { StatisticsDesk.certificate(until) }
         }
         action
     }

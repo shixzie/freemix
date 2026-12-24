@@ -2,9 +2,11 @@ namespace freemix_cli_main
 
 // Search and execution share the exact same catalogue. Discovery is local:
 // it cannot open a socket or even check whether a credential is present.
-priv const AGENT_GRANTS: [str; 13] = [
+priv const AGENT_GRANTS: [str; 15] = [
     "graphics-read", "switch", "edit", "media", "audio", "plugins", "clocks",
-    "automation", "record", "stream", "replay", "history", "station",
+    "automation", "record", "stream", "replay", "history", "station", "pairing",
+    // Never by itself: `script:ID` names one script.
+    "script",
 ]
 priv const AGENT_INPUT_BYTES: u64 = 65_536
 priv const AGENT_OUTPUT_BYTES: u64 = 131_072
@@ -18,12 +20,17 @@ priv struct AgentAccess {
 }
 
 priv fn agent_enabled(access: AgentAccess, spec: AgentSpec) -> bool {
-    if spec.role == .Admin { return false }
+    // An administrator's methods need their own named grant.
+    if spec.role == .Admin && spec.grant != "pairing" { return false }
     // A request that is no command but still acts, such as `scripts.send`, has
     // the grant of a change and needs the project named like one.
     if spec.grant == "inspect" || spec.grant == "graphics-read" { if spec.write { return false } }
     else if access.project.is_empty() { return false }
-    spec.grant == "inspect" || access.grants.contains(spec.grant)
+    spec.grant == "inspect" || agent_holds(access, spec.grant)
+}
+
+priv fn agent_holds(access: AgentAccess, grant: str) -> bool {
+    access.grants.contains(grant) || (grant == AGENT_SCRIPT_GRANT && access.grants.any { held => agent_script_grant(held).is_some() })
 }
 
 priv fn agent_writable(access: AgentAccess) -> bool {
@@ -170,9 +177,20 @@ priv fn agent_schema(params: Vec<AgentParam>) -> std.json.Value {
     out.finish()
 }
 
+/// The schema of one method with a complete example call.
+priv fn agent_method_schema(spec: AgentSpec) -> std.json.Value {
+    let .Object { keys, values } = agent_schema(agent_parameters(spec)) else { return agent_schema([]) }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+    let examples = std.buf.new<std.json.Value>()
+    examples.push(agent_example(spec))
+    out.push("examples", .List { items: move examples })
+    out.finish()
+}
+
 priv fn agent_search_params() -> Vec<AgentParam> {
     [
-        agent_param("query", .Text { bytes: 128 }, "Filter by words in a method path, description, grant or parameter name. Exact path returns only that method.", true),
+        agent_param("query", .Text { bytes: 128 }, "What you want to do, in an operator's words, or words of a method path, description, grant or parameter. Best matches first. An exact path returns only that method.", true),
         agent_param("offset", .Int { low: 0, high: 65_535 }, "Pass next to continue a page.", true),
         agent_param("limit", .Int { low: 1, high: 20 }, "Maximum methods on a page, default 8.", true),
         agent_param("all", .Flag, "Include methods disabled at launch. This does not enable them.", true),
@@ -209,39 +227,26 @@ priv struct AgentResults {
     readOnly: bool
 }
 
-priv fn agent_matches(spec: AgentSpec, query: str, exact: bool) -> bool {
-    if query.is_empty() { return true }
-    let path = freemix.model.ascii_lowercase(spec.path)
-    if exact { return path == query }
-    let text = "${path} ${spec.about} ${spec.grant}"
-    for p in spec.params { text.push(" ${p.name}") }
-    text = freemix.model.ascii_lowercase(text)
-    for word in query.split(" ") {
-        if !word.is_empty() && !text.contains(word) { return false }
-    }
-    true
-}
-
 priv fn agent_search(catalogue: Vec<AgentSpec>, access: AgentAccess, args: std.json.Value) -> std.json.Value fails { AgentError } {
     agent_validate(agent_search_params(), args)?
     let query = if agent_has(args, "query") { freemix.model.ascii_lowercase(agent_text(args, "query")?.trim()) } else { "" }
     let all = agent_has(args, "all") && agent_bool(args, "all")?
     let offset = if agent_has(args, "offset") { agent_int(args, "offset")?.to_u64() } else { 0u64 }
     let limit = if agent_has(args, "limit") { agent_int(args, "limit")?.to_u64() } else { 8u64 }
-    let exact = catalogue.any { s => freemix.model.ascii_lowercase(s.path) == query }
-    let total: u64 = 0
+    let listed: Vec<AgentSpec> = []
+    for spec in catalogue { if all || agent_enabled(access, spec) { listed.push(spec.clone()) } }
+    let at: Vec<u64> = []
+    for i in 0..listed.len() { if freemix.model.ascii_lowercase(listed[i].path) == query { at.push(i) } }
+    // An exact path that is off at launch finds nothing rather than its neighbors.
+    if at.is_empty() && !(catalogue.any { s => freemix.model.ascii_lowercase(s.path) == query }) { at = agent_find(listed, query) }
+    let total = at.len()
     let items: Vec<AgentListing> = []
-    for spec in catalogue {
-        let enabled = agent_enabled(access, spec)
-        if !enabled && !all { continue }
-        if !agent_matches(spec, query, exact) { continue }
-        if total >= offset && items.len() < limit {
-            items.push(AgentListing {
-                method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
-                enabled, write: spec.write, inputSchema: agent_schema(agent_parameters(spec)),
-            })
-        }
-        total += 1
+    for k in offset..std.num.min<u64>(total, offset + limit) {
+        let spec = listed[at[k]]
+        items.push(AgentListing {
+            method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
+            enabled: agent_enabled(access, spec), write: spec.write, inputSchema: agent_method_schema(spec),
+        })
     }
     let end = offset + items.len()
     let next: Option<u64> = if end < total { .Some(end) } else { .None }

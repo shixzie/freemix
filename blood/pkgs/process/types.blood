@@ -51,15 +51,21 @@ pub const PROC_ORPHAN_MS: u64 = 2000
 ///
 /// The child has a process group of its own. Whatever ends the child also kills what is left of that group,
 /// at once and by SIGKILL, so a program with work to finish must be the child itself and not a
-/// shell's. A grandchild that moves to another group or session (`setsid`) is out of reach.
+/// shell's. What left the group (`setsid`, a daemon's double fork) is killed too, a moment later: with an
+/// `orphan` rule of `End` the child gets one more variable, FREEMIX_CHILD, which its descendants
+/// inherit. Out of reach is only a program that clears its environment as well, or that this user may
+/// not look at.
 @derive(Eq)
 pub struct ProcSpec {
     pub program: str
     pub args: Vec<str> = []
     pub cwd: Option<str> = .None
-    /// The complete `KEY=VALUE` environment, or None to inherit this process's.
+    /// The complete `KEY=VALUE` environment apart from FREEMIX_CHILD, or None to inherit this process's.
     pub env: Option<Vec<str>> = .None
     pub stdin: bool = false
+    /// Asks for a stdin pipe that holds this much, for a child that is fed whole pictures. Zero, a
+    /// refusal and any system but Linux leave the usual size (64 KiB).
+    pub stdin_bytes: u64 = 0
     pub stdout: bool = false
     pub extra: ExtraPipe = .Off
     /// How much of the end of stderr is kept, 1..=PROC_MAX_STDERR.

@@ -9,6 +9,7 @@ priv service Lamps {
 priv layer LampSource: freemix.gateway.TallySource, Lamps {
     let on: std.sync.Mutex<u64> = std.sync.Mutex.new(1u64)
     fn light(input: u64) { on.with { mut n => n = input } }
+    fn alert_rows() -> Vec<freemix.gateway.WebAlert> { [] }
     fn tally_rows() -> Option<Vec<freemix.gateway.TallyRow>> {
         let lit = on.with { n => n }
         .Some([freemix.gateway.TallyRow { input: 1, name: "Cam 1", program: lit == 1, preview: lit != 1 },

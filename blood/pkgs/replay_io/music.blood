@@ -1,0 +1,152 @@
+namespace freemix.replay_io
+
+// Music under an exported reel. Like recordings, it is decoded elsewhere:
+// the exporter says which samples it wants in which raw file, and mixes only
+// once they are all there. So every output frame has exactly its own samples.
+
+/// Joins the end of repeated music to its beginning.
+priv const REPEAT_BLEND: u64 = 480
+/// How long the music takes to go down before a clip's sound, and to come back.
+priv const DUCK_RAMP: u64 = 12_000
+
+/// Samples somebody has to decode into `raw` as interleaved 48 kHz stereo f32le.
+@derive(Eq, Show)
+pub struct MusicWant {
+    pub job: u64
+    pub path: str
+    pub raw: str
+    pub first: u64
+    pub count: u64
+}
+
+priv struct Bed {
+    raw: str
+    want: Option<MusicWant>
+    /// Whether an out point asks for all of `count`.
+    strict: bool
+    plan: Option<freemix.replay.MusicBedPlan> = .None
+    fade_in: u64 = 0
+    block: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Where clips play sound of their own, in output samples, sorted and joined.
+pub fn reel_sound(reel: freemix.replay.CompiledReel, policy: freemix.replay.AudioPolicy) -> Vec<freemix.replay.SampleRange> {
+    let out: Vec<freemix.replay.SampleRange> = []
+    for c in reel.clips {
+        let real_time = c.speed.is_real_time() && !c.reverse
+        if !c.program_audio || policy.source is .Muted || (!real_time && policy.variable_speed == .Mute) { continue }
+        let start = freemix.replay.CompiledReel.frame_start_sample(reel, c.output_start, REPLAY_AUDIO_RATE)
+        let end = freemix.replay.CompiledReel.frame_start_sample(reel, c.output_end(), REPLAY_AUDIO_RATE)
+        if out.len() > 0 && start <= out[out.len() - 1].end {
+            out[out.len() - 1].end = std.num.max<u64>(out[out.len() - 1].end, end)
+        } else { out.push(freemix.replay.SampleRange { start, end }) }
+    }
+    out
+}
+
+priv fn reel_samples(reel: freemix.replay.CompiledReel) -> u64 {
+    freemix.replay.CompiledReel.frame_start_sample(reel, reel.total_frames, REPLAY_AUDIO_RATE)
+}
+
+/// Only what the reel can use is decoded.
+priv fn new_bed(job: u64, path: str, cue: freemix.replay.MusicCue, raw: str, reel: freemix.replay.CompiledReel) -> Bed {
+    let first = cue.in_ms * REPLAY_AUDIO_RATE / 1000
+    let count = reel_samples(reel) + REPEAT_BLEND
+    let strict = false
+    if cue.out_ms is .Some(out) && out * REPLAY_AUDIO_RATE / 1000 - first <= count {
+        count = out * REPLAY_AUDIO_RATE / 1000 - first
+        strict = true
+    }
+    Bed {
+        raw: raw.clone(), strict, fade_in: cue.fade_in_ms * REPLAY_AUDIO_RATE / 1000
+        want: .Some(MusicWant { job, path: path.clone(), raw: raw.clone(), first, count })
+    }
+}
+
+priv fn percent_gain(percent: u64) -> freemix.replay.BedGain { freemix.replay.BedGain { q16: (percent * 65_536 / 100).to_u32() } }
+
+/// Plans the bed once its samples are there. Fails with a reason for the operator.
+priv fn ready_bed(mut b: Bed, cue: freemix.replay.MusicCue, reel: freemix.replay.CompiledReel, policy: freemix.replay.AudioPolicy)
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    let .Some(want) = b.want.take() else { return }
+    let .Ok(st) = (try std.sys.Fs.lstat(b.raw)) else { fail ReplayIoError.State { detail: "the music was not decoded" } }
+    let got = std.num.min<u64>(st.len / 8, want.count)
+    if got == 0 { fail ReplayIoError.State { detail: "the music has no sound at its in point" } }
+    // A decoder may round the end of a file by a few samples; more is a wrong out point.
+    if b.strict && got + REPEAT_BLEND < want.count { fail ReplayIoError.State { detail: "the music ends before its out point" } }
+    let total = reel_samples(reel)
+    let program = if cue.repeat { total } else { std.num.min<u64>(total, got) }
+    let blend = if cue.repeat { std.num.min<u64>(REPEAT_BLEND, got / 2) } else { 0 }
+    let ducks: Vec<freemix.replay.SampleRange> = []
+    for d in reel_sound(reel, policy) {
+        let end = std.num.min<u64>(d.end, program)
+        if d.start < end { ducks.push(freemix.replay.SampleRange { start: d.start, end }) }
+    }
+    let spec = freemix.replay.MusicBedSpec {
+        sample_rate: REPLAY_AUDIO_RATE.to_u32(), tracks: [freemix.replay.MusicTrack { id: freemix.replay.MusicTrackId { value: 1 }, duration_samples: got }]
+        repeat: if cue.repeat { .Loop } else { .Once }, crossfade_samples: blend, bed_gain: percent_gain(cue.level_percent)
+        ducking: if cue.duck_percent == 100 { .None } else {
+            .Some(freemix.replay.DuckingSpec { ducked_gain: percent_gain(cue.duck_percent), attack_samples: DUCK_RAMP, release_samples: DUCK_RAMP })
+        }
+        end_fade_samples: std.num.min<u64>(cue.fade_out_ms * REPLAY_AUDIO_RATE / 1000, program)
+    }
+    match (try spec.plan_samples(program, ducks)) {
+        .Ok(plan) => { b.plan = .Some(plan) },
+        .Err(e) => fail ReplayIoError.State { detail: "the music cannot be laid under the reel: ${e}" },
+    }
+}
+
+/// Adds the music that plays in `[start, start + out.len() / 2)`.
+priv fn mix_bed(mut b: Bed, start: u64, mut out: Vec<f32>) needs { std.sys.Fs } fails { ReplayIoError } {
+    let .Some(plan) = b.plan else { return }
+    let end = std.num.min<u64>(start + out.len() / 2, plan.program_samples)
+    if start >= end { return }
+    for e in plan.entries {
+        let from = std.num.max<u64>(start, e.output_start)
+        let to = std.num.min<u64>(end, e.output_end())
+        if from >= to { continue }
+        b.block.clear()
+        let fd = match (try std.sys.Fs.open(b.raw, .ReadNonBlockNoFollow)) { .Ok(f) => f, .Err(x) => fail io_error("open music", x) }
+        let got = try std.sys.Fs.read_at(fd, (from - e.output_start) * 8, (to - from) * 8, mut b.block)
+        std.sys.Fs.close_quiet(move fd)
+        if got is .Err(x) { fail io_error("read music", x) }
+        if b.block.len() != (to - from) * 8 { fail ReplayIoError.State { detail: "the decoded music is incomplete" } }
+        for at in from..to {
+            let gain = e.fade_gain(at).scale(plan.envelope_gain(at)).scale(plan.end_fade_gain(at))
+                .scale(freemix.replay.bed_ramp(freemix.replay.BED_GAIN_SILENCE, freemix.replay.BED_GAIN_UNITY, 0, b.fade_in, at))
+            let level = gain.q16.to_f32() / 65_536.0
+            for c in 0..2 {
+                let x = std.f32.from_bits(std.bytes.load_u32_le(b.block.view_of(), ((at - from) * 2 + c) * 4))
+                let n = (at - start) * 2 + c
+                out[n] = std.num.max<f32>(-1.0, std.num.min<f32>(1.0, out[n] + x * level))
+            }
+        }
+    }
+}
+
+priv fn drop_bed(mut e: ReplayExporter) needs { std.sys.Fs } {
+    if e.bed.take() is .Some(b) { let _ = try std.sys.Fs.remove(b.raw) }
+}
+
+/// A regular file of the music directory, found through no link.
+pub fn find_music(dir: Option<str>, path: str) -> Option<str> needs { std.sys.Fs } {
+    let root = dir ?? return .None
+    let file = freemix.replay.music_file(root, path) ?? return .None
+    let .Ok(real) = (try std.sys.Fs.resolve(file)) else { return .None }
+    let .Ok(st) = (try std.sys.Fs.lstat(file)) else { return .None }
+    if real != file || st.kind != .File { return .None }
+    .Some(file)
+}
+
+/// Music that the running job waits for.
+pub fn ReplayExporter.wanted_music(e: ReplayExporter) -> Option<MusicWant> {
+    if e.bed is .Some(b) { return b.want.clone() }
+    .None
+}
+
+pub fn ReplayExporter.music_answered(e: ReplayExporter) -> bool { e.music_answer is .Some(_) }
+
+/// Says that `MusicWant.raw` is complete, or why it never will be. The job goes on or fails at the next step.
+pub fn ReplayExporter.music_done(mut e: ReplayExporter, job: u64, failed: Option<str>) {
+    if e.wanted_music() is .Some(w) && w.job == job { e.music_answer = .Some(failed.clone()) }
+}

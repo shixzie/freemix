@@ -187,9 +187,10 @@ priv fn social_title_pictures(mut m: SocialState, launch: SocialLaunch, link: So
     out
 }
 
-/// Keeps what the title shows, and what the write under way will show.
+/// Holds what the title shows, what the write under way will show and what is
+/// on disk, so that a kept picture is never read from its address again.
 priv fn social_pin(mut m: SocialState) {
-    let keys: Vec<str> = []
+    let keys = m.kept.clone()
     for key in m.title.pictures { if !key.is_empty() && !keys.contains(key) { keys.push(key.clone()) } }
     for key in m.title.issuing { if !key.is_empty() && !keys.contains(key) { keys.push(key.clone()) } }
     m.pictures.pin(keys)
@@ -273,12 +274,12 @@ priv fn social_picture_reply(caller: freemix.ingress.CallerContext, req: http.Re
 
 priv fn social_picture_html(report: SocialPictureReport, what: str) -> str {
     if report.key is .Some(key) { return "<img src='/social/picture?key=${social_esc(key)}' alt='${what}' height='64'> " }
-    "<small>${what}: ${social_esc(report.state)}</small> "
+    "<small>${what}: ${social_state_words(report.state)}</small> "
 }
 
 priv fn social_pictures_html(row: SocialRow) -> str {
     let out: str = ""
-    if row.pictures.avatar is .Some(report) { out.push(social_picture_html(report, "Profile picture")) }
-    for i in 0..row.pictures.photos.len() { out.push(social_picture_html(row.pictures.photos[i], "Photo ${i + 1}")) }
+    if row.pictures.avatar is .Some(report) { out.push(social_picture_html(report, social_tr("Profile picture", "Foto de perfil"))) }
+    for i in 0..row.pictures.photos.len() { out.push(social_picture_html(row.pictures.photos[i], social_tr("Photo ${i + 1}", "Foto ${i + 1}"))) }
     if out.is_empty() { "" } else { "<p>${out}</p>" }
 }

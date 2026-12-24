@@ -1,0 +1,120 @@
+namespace freemix.protocol
+
+// Capture nodes of the station (IN-012): which are paired, which ask to be,
+// pairing and ending it. Only for native administrators, because a paired
+// node's pictures can go on air. Like control surfaces, the list belongs to
+// the station: it lives in the private folder that the daemon's launch named,
+// outside every project, so nothing here moves the project's revision, is
+// saved with a show or can be undone.
+//
+// A code is the node's whole public key. It is not secret. Whoever approves
+// must compare it with the one that the node itself shows, so every change
+// names the code it was made for and is refused if that is another by now.
+
+pub const MAX_RELAY_NODES: u64 = 32
+pub const MAX_RELAY_WAITING: u64 = 16
+pub const MAX_RELAY_REVOKED: u64 = 128
+pub const RELAY_CODE_BYTES: u64 = 71
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RelaySource { Camera, Screen, ApplicationAudio }
+
+pub fn RelaySource.token(s: RelaySource) -> str {
+    match s { .Camera => "camera", .Screen => "screen", .ApplicationAudio => "application_audio" }
+}
+
+pub fn RelaySource.from_token(text: str) -> Option<RelaySource> {
+    match text { "camera" => .Some(.Camera), "screen" => .Some(.Screen), "application_audio" => .Some(.ApplicationAudio), _ => .None }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RelayDeskAction {
+    List
+    /// Pairs a node that has asked, or changes what a paired one may send.
+    /// `replace` gives the name of another node to this one, which ends the
+    /// other's pairing.
+    Approve { node: str, code: str, sources: Vec<RelaySource>, replace: bool }
+    Revoke { node: str, code: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RelayDeskRequest { pub request_id: str, pub action: RelayDeskAction }
+
+@derive(Eq, Show, std.Json)
+pub struct RelayDeskNode {
+    pub node: str
+    pub code: str
+    pub sources: Vec<RelaySource>
+    pub paired_at_ms: u64
+    pub online: bool
+    /// What the node calls itself, while it is online.
+    @std.Json(omit_empty: true) pub name: str = ""
+    /// Sources that it offers now.
+    pub offers: u32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RelayDeskKnock { pub code: str, pub seen_at_ms: u64 }
+
+/// The whole list, also after a change.
+@derive(Eq, Show, std.Json)
+pub struct RelayDeskMessage {
+    pub server: ServerIdentity
+    pub request_id: str
+    /// This studio's own code, for `freemix-capture-node relay --studio-code`.
+    pub code: str
+    pub nodes: Vec<RelayDeskNode> = []
+    /// Unknown nodes that have proved their key and wait. The latest is last.
+    pub waiting: Vec<RelayDeskKnock> = []
+    /// Codes that stay refused until they are approved again.
+    pub revoked: Vec<str> = []
+}
+
+priv fn bad_relay(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid capture node" } }
+
+/// Eight groups of eight lowercase hex digits.
+pub fn valid_relay_code(text: str) -> bool {
+    if text.len() != RELAY_CODE_BYTES { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if i % 9 == 8 { if b != '-' { return false } }
+        else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn valid_relay_node(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for b in std.bytes.of_str(text) { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false } }
+    true
+}
+
+priv fn check_relay_row(node: str, code: str, sources: Vec<RelaySource>) fails { WireError } {
+    if !valid_relay_node(node) { fail bad_relay("node") }
+    if !valid_relay_code(code) { fail bad_relay("code") }
+    if sources.is_empty() || sources.len() > 3 { fail bad_relay("sources") }
+    for i in 0..sources.len() { for j in 0..i { if sources[i] == sources[j] { fail bad_relay("sources") } } }
+}
+
+pub fn RelayDeskRequest.validate(r: RelayDeskRequest) fails { WireError } {
+    validate_request_id(r.request_id)?
+    match r.action {
+        .List => (),
+        .Approve { node, code, sources, .. } => check_relay_row(node, code, sources)?,
+        .Revoke { node, code } => if !valid_relay_node(node) || !valid_relay_code(code) { fail bad_relay("node") },
+    }
+}
+
+pub fn RelayDeskMessage.validate(m: RelayDeskMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    if !valid_relay_code(m.code) { fail bad_relay("code") }
+    if m.nodes.len() > MAX_RELAY_NODES || m.waiting.len() > MAX_RELAY_WAITING || m.revoked.len() > MAX_RELAY_REVOKED { fail bad_relay("rows") }
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        check_relay_row(n.node, n.code, n.sources)?
+        if !printable(n.name, 256) || n.offers > 1_024 { fail bad_relay("name") }
+        for j in 0..i { if m.nodes[j].node == n.node || m.nodes[j].code == n.code { fail bad_relay("nodes") } }
+    }
+    for k in m.waiting { if !valid_relay_code(k.code) { fail bad_relay("waiting") } }
+    for code in m.revoked { if !valid_relay_code(code) { fail bad_relay("revoked") } }
+}

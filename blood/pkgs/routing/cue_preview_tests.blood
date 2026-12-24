@@ -1,0 +1,33 @@
+namespace freemix.routing
+
+priv fn cp_in(id: u64) -> Option<freemix.protocol.WireInputId> { .Some(freemix.protocol.WireInputId { value: id }) }
+
+test "go preview: the console line asks for it, and the text lists steps, pictures and refusals" {
+    assert cb_parse("cue preview 1") == .Some(.Query(.Preview { list: 1, cue: .None, selected: .None }))
+    assert cb_parse("cue preview 1 4 selected:7") == .Some(.Query(.Preview { list: 1, cue: .Some(4), selected: cp_in(7) }))
+    assert cb_parse("cue preview").is_none() && cb_parse("cue preview 1 in:3s").is_none()
+    let at = freemix.protocol.CueGoPicture { preview: cp_in(4), program: cp_in(1), overlays: [] }
+    let p = freemix.protocol.CueGoPreview { list: 1, cue: .Some(2), refused: .None, needs: freemix.protocol.CueDeskNeeds {},
+        steps: [freemix.protocol.CueGoStep { in_frames: 0, list: 1, cue: 2, step: 0, does: .Take, input: cp_in(4) },
+            freemix.protocol.CueGoStep { in_frames: 50, list: 3, cue: 1, step: 1, does: .Overlay, input: cp_in(6) }],
+        more: false, fault: .None, before: at.clone(), now: freemix.protocol.CueGoPicture { program: cp_in(4), ..at.clone() },
+        after: freemix.protocol.CueGoPicture { overlays: [freemix.protocol.CueGoOverlay { channel: 2, input: freemix.protocol.WireInputId { value: 6 } }], program: cp_in(4), ..at.clone() },
+        standby: .Some(3) }
+    p.validate()?
+    let text = cue_preview_text(p)
+    for part in ["list 1 cue=2", "+0 frames: list 1 cue 2 step 0: take input:4", "+50 frames: list 3 cue 1 step 1: overlay input:6", "GO:    preview=input:4 program=input:4", "overlay2=input:6 standby=3"] {
+        assert text.contains(part)
+    }
+    p.steps = []
+    p.refused = .Some("unbound")
+    p.validate()?
+    assert cue_preview_text(p).contains("refused=unbound") && !cue_preview_text(p).contains("  GO:")
+    p.more = true
+    assert (try p.validate()).is_err()
+}
+
+test "cue session: hold and release are console words, and a hold needs a running timer" {
+    assert cb_parse("cue hold 1") == .Some(.Run(.Hold { list: 1 })) && cb_parse("cue release 1") == .Some(.Run(.Confirm { list: 1 }))
+    assert cb_parse("cue hold").is_none() && cb_parse("cue hold 1 2").is_none()
+    assert cue_board_words("nothing_running").0 != cue_board_words("nothing_running").1
+}

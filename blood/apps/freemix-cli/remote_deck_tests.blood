@@ -137,7 +137,7 @@ priv fn FakeDesk.apply(mut d: FakeDesk, payload: freemix.protocol.CommandPayload
                 .Err(e) => return .Some(freemix.live_replay.replay_error_text(e)),
             }
             match operation {
-                .Edit { .. } | .Clip { .. } | .Undo | .Redo => return .Some("unexpected reel edit"),
+                .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo => return .Some("unexpected reel edit"),
                 .Set { spec } => {
                     d.reels.retain { r => r.id != spec.id }
                     d.reels.push(freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .Some(100), error: .None })
@@ -518,4 +518,37 @@ test "replay and reel control over loopback: one command each, roles, exports an
             assert remote_as(OPERATOR, port, "reel export 2 d.mp4")?.exit_code == 1 && deck_commands(desk) == sent + 1
         }
     }
+}
+
+test "replay bins: the command line reads tags, marks, bins, filters, built reels and music" {
+    assert deck_op("tag 1,2 +goal -draft")? == .Library { change: .Tag { events: [1, 2], add: ["goal"], remove: ["draft"] } }
+    assert deck_op("mark 3 rating=4 colour=none keeper=on")? == .Library { change: .Mark { events: [3], rating: .Some(4), colour: .Some(.Clear), keeper: .Some(true) } }
+    assert deck_op("main-angle 3 2")? == .Library { change: .MainAngle { event: 3, angle: deck_id(2) } }
+    assert deck_op("bin add Goals")? == .Library { change: .AddBin { name: "Goals" } }
+    assert deck_op("bin place 2 events=1,3 reels=9 from=1")? == .Library { change: .Place { bin: 2, from: .Some(1), events: [1, 3], reels: [9] } }
+    let find = remote_parsed("127.0.0.1:9 replay find tag=goal angle=2 rating=3 from=100 to=200 --json")?
+    assert find.json && find.action == .ReplayFind { filter: freemix.protocol.ReplayEventFilter {
+        tags: ["goal"], angle: .Some(deck_id(2)), rating: .Some(3), from_frame: .Some(100), to_frame: .Some(200)
+    } }
+    // Looking needs no more than looking, and building a reel is an edit of the show.
+    assert remote_role(find.action) == .Viewer
+    let build = remote_parsed("127.0.0.1:9 reel build Best tag=goal play=2 speed=50 dissolve=5")?
+    assert build.action is .Reel { edit: .Build { build: b } } && b.name == "Best" && b.angle == .Some(deck_id(2)) && b.speed_percent == 50 && b.dissolve_frames == 5
+    assert remote_role(build.action) == .Graphics
+    let music = remote_parsed("127.0.0.1:9 reel music 4 /music/bed.wav level=60 duck=20 in-ms=500 fade-out-ms=0 repeat")?
+    assert music.action is .Reel { edit: .Music { reel: 4, music: .Some(m) } } && m.level_percent == 60 && m.duck_percent == 20 && m.in_ms == .Some(500) && m.repeat == .Some(true)
+    assert remote_parsed("127.0.0.1:9 reel music 4 off")?.action == .Reel { edit: .Music { reel: 4, music: .None } }
+    let accepted: Vec<str> = []
+    for bad in ["replay tag 1", "replay tag 1 goal", "replay tag 1,1 +goal", "replay mark 1", "replay mark 1 rating=6", "replay mark 1 colour=plaid", "replay main-angle 1",
+        "replay bin", "replay bin add", "replay bin place 1", "replay bin take 1 events=1 from=2", "replay find goal", "replay find from=5 to=5", "replay find --expect-revision 1",
+        "reel build", "reel build Best speed=30", "reel music 4", "reel music 4 /etc/passwd", "reel music 4 /music/../a.wav", "reel music 4 /music/a.wav level=101"] {
+        if !remote_refused("127.0.0.1:9 ${bad}") { accepted.push(bad.clone()) }
+    }
+    std.test.assert_eq("accepted", "accepted: ${std.text.join(accepted, "|")}", "accepted: ")
+}
+
+test "replay bins: a music path of the daemon's machine is never printed" {
+    let m = freemix.protocol.ReelMusic { path: "/private/bed.wav", level_percent: 50, duck_percent: 20 }
+    assert deck_music(.Some(m.clone())) is .Some(a) && a.path == "withheld"
+    assert deck_music(.Some(freemix.protocol.ReelMusic { path: "/music/bed.wav", ..m })) is .Some(b) && b.path == "/music/bed.wav"
 }

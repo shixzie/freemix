@@ -1,0 +1,29 @@
+namespace freemix.catalog
+
+priv fn speech_of(rows: [(str, str)], tag: str = "de") -> CatalogSpeech {
+    let text = "msgid \"\"\nmsgstr \"\"\n\"Language: ${tag}\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n"
+    for row in rows { text.push("\nmsgctxt \"${catalog_id("studio", row.0)}\"\nmsgid \"${row.0}\"\nmsgstr \"${row.1}\"\n") }
+    let (loaded, bad) = catalog_from_po("${tag}.po", tag, text)
+    assert bad == []
+    let .Some(c) = loaded else { return CatalogSpeech {} }
+    catalog_speech(c, "studio")
+}
+
+test "catalogs: a window's text finds its message whole, by pattern, by its English half or in parts" {
+    let s = speech_of([("Mute", "Stumm"), ("Off air", "Nicht auf Sendung"), ("Not saved: {why}", "Nicht gespeichert: {why}"), ("Choose a file.", "Datei wählen."),
+        ("{n} inputs", "{n} Eingänge"), ("Input {name} is {state}", "Eingang {name} ist {state}"), ("live", "live auf Sendung")])
+    assert s.say("Mute") == "Stumm" && s.say("Mute") == "Stumm"
+    assert s.say("Choose a file. / Elegir un archivo.") == "Datei wählen."
+    assert s.say("Not saved: Choose a file.") == "Nicht gespeichert: Datei wählen."
+    assert s.say("Mute   ·   Off air") == "Stumm   ·   Nicht auf Sendung"
+    assert s.say("Choose a file. Mute") == "Datei wählen. Stumm" && s.say("Mute (⌘3)") == "Stumm (⌘3)"
+    assert s.say("12.5 inputs") == "12,5 Eingänge"
+    // The operator's name stays, although it is also a word of the window.
+    assert s.say("Input Mute is live") == "Eingang Mute ist live auf Sendung"
+    for same in ["", "12", "01:02:03:04", "Camera 7", "⌘"] { assert s.say(same) == same }
+}
+
+test "catalogs: a window's text in a right-to-left language isolates its values" {
+    let s = speech_of([("Recorder {n}", "المسجل {n}")], "ar")
+    assert s.rtl && s.say("Recorder 2") == "المسجل \u{2068}2\u{2069}"
+}

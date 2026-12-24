@@ -1,0 +1,229 @@
+namespace freemixd_main
+
+// What stays open while a new Studio takes over: control over WebSocket, the
+// tally stream and the drawing pages, through the daemon's own HTTP server.
+// Everything else authenticates each request, or never had one of these keys
+// (LiveLAN, HLS, guests and the vMix listener).
+
+priv fn rst_state() -> std.sync.Mutex<RejoinState> {
+    std.sync.Mutex.new(RejoinState { enabled: true, user: 1, instance: "i",
+        keys: StaticDigests { operator: freemix.auth.TokenDigest.from_token(RJ_OPERATOR), viewer: freemix.auth.TokenDigest.from_token(RJ_VIEWER),
+            admin: .Some(freemix.auth.TokenDigest.from_token(RJ_ADMIN)) },
+        peers: [RejoinPeer { raw: -1, rx: std.bytes.Bytes.new(), until: 1_000_000 }] })
+}
+
+/// What the desk does when the socket says `attach`.
+priv fn rst_attach(state: std.sync.Mutex<RejoinState>) -> bool
+    needs { std.sys.Clock, std.sys.Random, freemix.server.SessionServer, freemix.ingress.Authority } {
+    state.with { mut s => rejoin_decide(mut s, 0, freemix.daemon_arguments.RejoinRequest { version: 1, ask: "attach", proof: "" }, 5).ok }
+}
+
+priv fn rst_socket(token: str) -> str {
+    let own = freemix.server.web_base64url_encode(std.bytes.of_str("operator").view_of())
+    wt_upgrade(true).replace(own, freemix.server.web_base64url_encode(std.bytes.of_str(token).view_of()))
+}
+
+priv fn rst_sign_in(server: http.TestServer, token: str) -> str needs { http.Exchange } {
+    let door = server.get("/tally")
+    let html = door.body_text() ?? ""
+    let key = std.text.split(std.text.split(html, "name='csrf' value='")[1], "'")[0].clone()
+    let res = server.call(http.TestReq.post("/login").header("Cookie", wtl_cookie(door)).header("Origin", "https://localhost")
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text("token=${token}&csrf=${key}&page=%2Ftally"))
+    wtl_cookie(res)
+}
+
+/// The control records that a WebSocket received, and its close code.
+priv fn rst_records(i: u64) -> (u64, u16) needs { Browsers } {
+    let .Some((_, _, frames)) = wt_response(Browsers.heard(i)) else { return (0, 0) }
+    let (records, code) = wt_records(frames)
+    (records.len(), code)
+}
+
+priv fn rst_mark() -> std.sync.Mutex<(u64, u64, u64)> { std.sync.Mutex.new((0u64, 0u64, 0u64)) }
+
+priv layer RejoinStory(state: std.sync.Mutex<RejoinState>, old: str, paired: str, device: str): http.Ticker
+    needs { Story, Browsers, Pipes, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, freemix.server.SessionServer, freemix.ingress.Authority, std.sys.Clock, std.sys.Random } {
+    let mark: std.sync.Mutex<(u64, u64, u64)> = rst_mark()
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Browsers.pump()
+        freemix.session_io.seat_callers(now_ms)
+        let _ = freemix.session_io.SessionIo.poll_once(now_ms)
+        if Story.ticks() > 8_000 { return .Stop }
+        match Story.step() {
+            0 => {
+                for token in [RJ_OPERATOR.clone(), device.clone()] {
+                    let i = Browsers.open(false)
+                    Browsers.say(i, std.bytes.of_str(rst_socket(token)).view_of())
+                    Browsers.say(i, wt_frame(true, 1, std.bytes.of_str(wt_hello()).view_of()))
+                }
+                for jar in [old.clone(), paired.clone()] { Browsers.say(Browsers.open(false), std.bytes.of_str(wtl_request(jar)).view_of()) }
+                Story.advance(1, "")
+            }
+            1 => {
+                if rst_records(0).0 < 2 || rst_records(1).0 < 2 { return .Continue }
+                if !wtl_heard(2).contains("event: state") || !wtl_heard(3).contains("event: state") { return .Continue }
+                Story.advance(2, "${freemix.server.SessionServer.session_count()} open, attached ${rst_attach(state)}")
+                mark.with { mut m => m = (now_ms, 0, 0) }
+            }
+            2 => {
+                if now_ms - (mark.with { m => m.0 }) < freemix.gateway.TALLY_CHECK_MS + 200 { return .Continue }
+                Story.advance(3, "old key: socket ${rst_records(0).1 != 0}, tally ${wtl_heard(2).contains("signed_out")}")
+                let seen = (now_ms, rst_records(1).0, wtl_heard(3).len())
+                mark.with { mut m => m = seen }
+                // The old socket may still speak, but no session hears it.
+                Browsers.say(0, wt_frame(true, 1, std.bytes.of_str(wt_cut("late")).view_of()))
+                Browsers.say(1, wt_frame(true, 1, std.bytes.of_str(wt_cut("after")).view_of()))
+            }
+            3 => {
+                let (_, records, bytes) = mark.with { m => m }
+                if rst_records(1).0 <= records || wtl_heard(3).len() <= bytes { return .Continue }
+                Story.advance(4, "paired: ${rst_records(1).1} ${Browsers.server_closed(1)} ${wtl_heard(3).contains("signed_out")}, ${freemix.server.SessionServer.session_count()} open")
+                return .Stop
+            }
+            _ => return .Stop,
+        }
+        .Continue
+    }
+}
+
+priv fn rst_streams(callers: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>, state: std.sync.Mutex<RejoinState>)
+    needs { Pipes, Story, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.r#test.Asserts, freemix.ingress.Authority, freemix.gateway.TallySource }
+    fails { std.sys.IoError, http.RouteConflict, freemix.web_access.StoreError, freemix.web_access.InvalidReach, freemix.web_access.PairRefusal } {
+    let seed = freemix.web_access.open_web_access(.None)?
+    provide { WebBrowsers(callers), freemix.web_access.WebAccess.Live(seed), RejoinTokens(state) } {
+        provide { freemix.web_access.DeviceTokens, freemix.server.NoMediaHost } {
+            provide { freemix.api.ControlApiLive, freemix.api.ControlApi.App, freemix.web_access.ClientAddress.Shared, freemix.ingress.Editors.Unavailable,
+                freemix.gateway.TallyDesk.Live, freemix.gateway.WebPreviews.Off, freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory,
+                freemix.session_io.ControlDoor.Live, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } { rst_story(state)? }
+        }
+    }
+}
+
+priv fn rst_pair(role: freemix.protocol.WebDeviceRole) -> str needs { freemix.web_access.WebAccess }
+    fails { freemix.web_access.InvalidReach, freemix.web_access.PairRefusal } {
+    freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://localhost" }))?
+    let answer = freemix.web_access.WebAccess.manage(.Pair { role })
+    let code = if answer.gateway is .Some(g) && g.pairing is .Some(offer) { offer.code.clone() } else { "" }
+    freemix.web_access.WebAccess.redeem(code, "Phone", "10.0.0.2")?.token
+}
+
+priv fn rst_story(state: std.sync.Mutex<RejoinState>)
+    needs { Browsers, Pipes, Story, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.r#test.Asserts, freemix.ingress.Authority, freemix.ingress.Editors,
+        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.api.TokenAuthenticator, freemix.api.ControlApi, http.App,
+        freemix.server.ReplayHost, freemix.server.SessionServer, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, freemix.gateway.TallyDesk, freemix.gateway.TallySource, freemix.gateway.WebPreviews } fails { std.sys.IoError, http.RouteConflict, freemix.web_access.InvalidReach, freemix.web_access.PairRefusal } {
+    let device = rst_pair(.Operator)?
+    provide { freemix.gateway.PairedBrowser } {
+        provide { http.Exchange.FromApp, freemix.gateway.TallyPush, ControlUpgrade(["example.test"].to_vec(), 8443, true),
+            http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let page = http.TestServer.new()?
+            let old = rst_sign_in(page, RJ_OPERATOR)
+            let paired = rst_sign_in(page, device)
+            assert !old.is_empty() && !paired.is_empty() && old != paired
+            assert (try freemix.server.SessionServer.mark_ready()).is_ok()
+            provide { RejoinStory(state, old, paired, device), freemix.gateway.TallyTicker } {
+                let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: 8443, tick_ms: .Some(1), drain_ms: 50 })?
+                handle.release()
+                server.run()?
+            }
+            freemix.session_io.SessionIo.close()
+            assert std.text.join(Story.notes(), "; ") == "; 2 open, attached true; old key: socket true, tally true; paired: 0 false false, 1 open"
+            assert (try freemix.ingress.Authority.snapshot()) is .Ok(shot) && shot.revision == 1
+            // The browser that had signed in with the old key has to sign in again.
+            assert page.call(http.TestReq.get("/tally/events").header("Cookie", old)).status == 401
+            assert page.call(http.TestReq.get("/tally/events?check=1").header("Cookie", paired)).status != 401
+        }
+    }
+}
+
+test "studio rejoin: new keys end the open control socket and tally stream of the old ones, not a paired device's" {
+    provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, LampSource } {
+        provide { PipeNet, PipePoll } {
+            let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
+            defer hang_up(move callers)
+            let state = rst_state()
+            let done: Option<()> = try rst_streams(callers, state)
+            let _ = std.sync.Mutex.into_inner(move state)
+            assert done.is_some()
+        }
+    }
+}
+test "studio rejoin: the drawing pages take no Studio key, and a paired device keeps drawing" {
+    let seed = provide { std.sys.MemFs } { freemix.web_access.open_web_access(.None)? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { SocialInnerApp, freemix.web_access.WebAccess.Live(seed), TelestratorDesk.Live(telestrator_seed(draw_launch(), draw_project()?, 1_000)) } {
+            let state = rst_state()
+            let done: Option<()> = try rst_drawing(state)
+            let _ = std.sync.Mutex.into_inner(move state)
+            assert done.is_some()
+        }
+    }
+}
+
+priv fn rst_program(token: str) -> http.TestReq {
+    http.TestReq.get("/v1/telestrator").header("Host", DRAW_HOST).header("Authorization", "Bearer ${token}")
+}
+
+priv fn rst_drawing(state: std.sync.Mutex<RejoinState>)
+    needs { http.App, TelestratorDesk, freemix.web_access.WebAccess, freemix.ingress.Authority, std.sys.Clock, std.sys.Random, std.r#test.Asserts }
+    fails { http.RouteConflict, freemix.web_access.InvalidReach, freemix.web_access.PairRefusal, std.Malformed, std.NotFound } {
+    provide { RejoinTokens(state) } { provide { freemix.web_access.DeviceTokens, freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory } {
+        provide { TelestratorRoutes(true) } { provide { http.Exchange.FromApp } {
+            let device = rst_pair(.Graphics)?
+            let server = http.TestServer.new()?
+            let html = server.call(draw_open("/draw", device)).body_text()?
+            let at = std.text.find(html, "data-key='")? + 10
+            let key = html[at..at + 64].clone()
+            for token in [RJ_OPERATOR, RJ_ADMIN] { assert server.call(draw_open("/draw/events", token).header("X-FreeMix-Draw", key)).status == 401 }
+            assert server.call(rst_program(RJ_OPERATOR)).status == 200
+            assert rst_attach(state)
+            assert server.call(draw_open("/draw/state", device).header("X-FreeMix-Draw", key)).status == 200
+            // A program that drew with the old key does not go on.
+            assert server.call(rst_program(RJ_OPERATOR)).status == 401 && server.call(rst_program(device)).status == 200
+        } }
+    } }
+}
+
+/// Stops the first file call until it is let go.
+priv layer RstStuckDisk: std.sys.Fs needs { std.sys.Fs, Hold } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        Hold.enter()
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "studio rejoin: a disk that does not answer delays log lines, never the show" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Null, std.sys.MemFs, HoldGate, freemix.control.ControlMemoryRig } {
+        provide { freemix.server.SessionServer.Memory, freemix.server.RolePolicy.DenyAll } {
+            std.sys.Fs.make_dir_all("run")?
+            let state = rst_state()
+            state.with { mut s => {
+                s.paths = freemix.daemon_arguments.RejoinPaths { dir: "run", socket: "run/a", log: "run/a.log" }
+                s.stop_after_ms = 60_000
+                s.peers = []
+            } }
+            let kept = 0u64
+            let empty = false
+            let ended = false
+            scope {
+                let writer = fork { provide { RstStuckDisk } { rejoin_writer(state) } }
+                state.with { mut s => rejoin_record(mut s, "controller") }
+                Hold.wait_entered()
+                // The writer is inside the file system. The desk still turns, and
+                // many more lines than it keeps cost it nothing.
+                for _ in 0..100 { state.with { mut s => rejoin_lose(mut s); s.lost = false } }
+                kept = state.with { s => s.notes.len() }
+                empty = (try std.sys.Fs.list("run")) is .Ok(files) && files.is_empty()
+                state.with { mut s => rejoin_record(mut s, "last") }
+                Hold.release()
+                rejoin_writer_end(state)
+                ended = std.tasks.Task.join(move writer).is_ok()
+            }
+            assert kept == REJOIN_NOTES && empty && ended
+            let _ = std.sync.Mutex.into_inner(move state)
+            assert freemix.daemon_arguments.rejoin_last("run/a.log") == .Some(("i", "last"))
+            let lines = std.text.split(std.sys.Fs.read_text("run/a.log")?, "\n")
+            assert lines[0].ends_with(" i controller") && lines.len() == REJOIN_NOTES + 2
+        }
+    }
+}

@@ -328,7 +328,7 @@ priv fn paint_cell(mut dst: [u8], width: u64, cell: freemix.compositor.GridCell,
 priv fn cell_frame(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], source: freemix.compositor.MultiviewSource, width: u64, height: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     match source {
         .Program | .Mix { number: 1 } => render_on(mut cache, show, project, sources, .Program, width, height)?
         .Preview => render_on(mut cache, show, project, sources, .Preview, width, height)?
@@ -341,7 +341,7 @@ priv fn multiview_on(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
     clock: Option<str>, audio: Option<MultiviewAudio>,
-) -> MultiviewPicture needs { Raster } fails { MultiviewRenderError } {
+) -> MultiviewPicture needs { Raster, Bands } fails { MultiviewRenderError } {
     let plan = multiview_plan(project, slot, view, width, height)?
     // Refuse a bad clock or canvas here; only cell faults are isolated below.
     let c = try { begin(mut cache, show, project, width, height)? } catch { e => fail MultiviewRenderError.Video(e) }
@@ -384,6 +384,15 @@ pub fn render_multiview_local(
     sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
     clock: Option<str>, audio: Option<MultiviewAudio>,
 ) -> MultiviewPicture needs { freemix.metal.MetalCompositor } fails { MultiviewRenderError } {
+    provide { Bands.Inline } { render_multiview_banded(mut cache, show, project, sources, slot, view, width, height, clock, audio)? }
+}
+
+/// `render_multiview_local` with the work on light wherever `Bands` puts it.
+pub fn render_multiview_banded(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
+    clock: Option<str>, audio: Option<MultiviewAudio>,
+) -> MultiviewPicture needs { freemix.metal.MetalCompositor, Bands } fails { MultiviewRenderError } {
     provide { Raster.Cpu, Raster.Accelerated } {
         multiview_on(mut cache, show, project, sources, slot, view, width, height, clock, audio)?
     }
@@ -395,7 +404,7 @@ pub fn render_multiview(
     sources: [freemix.render.SourceFrame], slot: u8, view: freemix.model.MultiviewView, width: u64, height: u64,
     clock: Option<str>, audio: Option<MultiviewAudio>,
 ) -> MultiviewPicture fails { MultiviewRenderError } {
-    provide { Raster.Cpu } {
+    provide { Raster.Cpu, Bands.Inline } {
         multiview_on(mut cache, show, project, sources, slot, view, width, height, clock, audio)?
     }
 }

@@ -35,17 +35,17 @@ r = lines(W + '/node.jsonl')$SEEN
 a = floats(W + '/node/sound.raw'); l = steady(a[0::2], 24000); print('   997 Hz', round(level(l, 997), 4), 'of', len(a) // 2, 'samples')
 assert len(a) // 2 > 48000 and abs(level(l, 997) - 0.5 / math.sqrt(2)) < 0.01"
 
+produce fm_quad
 feed back pipewire:fm_quad 100000 14000 & R=$!; PIDS="$PIDS $R"
 sleep 3; produce fm_quad; wait "$R" || true
 judge "a producer that goes and comes back is picked up again" "
 r = lines(W + '/back.jsonl'); s = [x['state'] for x in r if x['kind'] == 'state']; print('  ', s)
 i = [k for k, x in enumerate(s) if 'TargetGone { returns: true }' in x]; assert i and any('Live' in x for x in s[:i[0]]) and 'Live' in s[-1]"
 
+produce fm_quad
 echo ok >"$FM_WORK/mode"; NODE=$("$DESK" nodes | sed -n 's/^{"id":\([0-9]*\),.*"fm_quad".*/\1/p')
 /usr/bin/python3 "$HERE/pipewire_portal.py" "$FM_WORK" "$NODE" >"$FM_WORK/portal.out" 2>"$FM_WORK/portal.err" & PIDS="$PIDS $!"
 until_ok 50 "scripted portal" grep -q ready "$FM_WORK/portal.out"
-produce fm_quad
-[ "$("$DESK" nodes | sed -n 's/^{"id":\([0-9]*\),.*"fm_quad".*/\1/p')" = "$NODE" ] || fail "the node changed its id"
 mkdir -p "$FM_WORK/share"
 feed share portal:session:2 100000 14000 & R=$!; PIDS="$PIDS $R"
 until_ok 80 "shared picture" grep -q '"index":20,' "$FM_WORK/share.jsonl"

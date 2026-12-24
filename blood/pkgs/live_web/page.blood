@@ -5,7 +5,8 @@ namespace freemix.live_web
 priv const PAGE_SCRIPT: str = r##"
 (()=>{
   const v=document.getElementById('v'), f=document.getElementById('f');
-  const say=t=>document.getElementById('m').textContent=t;
+  const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en);
+  const say=x=>document.getElementById('m').textContent=x;
   const native=!!v.canPlayType('application/vnd.apple.mpegurl');
   const need=document.body.dataset.pin==='1';
   let pin='', timer, active, url;
@@ -65,7 +66,7 @@ priv const PAGE_SCRIPT: str = r##"
     const mime='video/mp4; codecs="avc1.'+profile+',mp4a.40.2"';
     if(!MediaSource.isTypeSupported(mime)){
       stop();
-      say('This browser cannot play the H.264 and AAC stream.');
+      say(t('This browser cannot play the H.264 and AAC stream.','Este navegador no puede reproducir la transmisión H.264 y AAC.'));
       return;
     }
     const buffer=source.addSourceBuffer(mime);
@@ -108,44 +109,95 @@ priv const PAGE_SCRIPT: str = r##"
       if(signal.aborted) return;
       if(r.status===401){
         if(!need) return location.reload();
-        return ask('That PIN is not right.');
+        return ask(t('That PIN is not right.','Ese PIN no es correcto.'));
       }
-      if(r.status===429) return ask('Too many wrong PINs. Try again in '+(r.headers.get('Retry-After')||60)+' seconds.');
+      if(r.status===429) return ask(t('Too many wrong PINs. Seconds to wait: {n}','Demasiados PIN incorrectos. Segundos de espera: {n}').replace('{n}',r.headers.get('Retry-After')||60));
       if(r.status!==204){
         const full=(await r.text())==='full';
-        if(!signal.aborted) retry(full?'All viewer places are taken. Trying again…':'The stream is off. Trying again…',5);
+        if(!signal.aborted) retry(full?t('All viewer places are taken. Trying again…','Todos los puestos de espectador están ocupados. Reintentando…'):t('The stream is off. Trying again…','La transmisión está apagada. Reintentando…'),5);
         return;
       }
       f.hidden=true;
       v.hidden=false;
-      say('Waiting for the stream…');
-      v.onerror=()=>retry('Waiting for the stream…',2);
+      say(t('Waiting for the stream…','Esperando la transmisión…'));
+      v.onerror=()=>retry(t('Waiting for the stream…','Esperando la transmisión…'),2);
       if(native){
         v.src='/live/index.m3u8';
-        v.play().catch(()=>{if(!signal.aborted) say('Press play to watch.');});
+        v.play().catch(()=>{if(!signal.aborted) say(t('Press play to watch.','Pulsa reproducir para ver.'));});
       }else await mse(signal);
     }catch(e){
-      if(!signal.aborted) retry('Waiting for the stream…',2);
+      if(!signal.aborted) retry(t('Waiting for the stream…','Esperando la transmisión…'),2);
     }
   }
   v.onplaying=()=>say('');
   f.onsubmit=e=>{e.preventDefault();pin=f.pin.value;f.pin.value='';join();};
-  if(!native && !window.MediaSource) say('This browser cannot play the stream. Try Safari or a browser with Media Source Extensions.');
-  else if(need) ask('Enter the PIN to watch.');
+  if(!native && !window.MediaSource) say(t('This browser cannot play the stream. Try Safari or a browser with Media Source Extensions.','Este navegador no puede reproducir la transmisión. Prueba Safari o un navegador con Media Source Extensions.'));
+  else if(need) ask(t('Enter the PIN to watch.','Escribe el PIN para ver.'));
   else join();
 })();
 "##
 
 priv const PAGE_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;gap:1rem;padding:1rem}video{width:100%;max-height:85vh;background:#000}[hidden]{display:none}form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}input,button{font:inherit;min-height:2.8rem;padding:.5rem .8rem;border-radius:.5rem;border:1px solid #39465d}button{background:#85dfff;color:#0b1019;border:0;font-weight:600}"
 
-priv fn viewer_page(pin: bool) -> str {
+/// The texts of this page in one loaded language.
+@derive(Eq, Show)
+pub struct ViewerLanguage {
+    pub tag: str
+    /// English, Spanish and the text to show.
+    pub texts: Vec<(str, str, str)>
+}
+
+priv fn viewer_words() -> [(str, str); 3] { [("Live", "En directo"), ("Watch", "Ver"), ("Turn on JavaScript to watch.", "Activa JavaScript para ver.")] }
+
+/// What the page needs of the files with languages.
+pub fn viewer_languages(files: [freemix.catalog.Catalog]) -> Vec<ViewerLanguage> {
+    let pairs: Vec<(str, str)> = viewer_words().to_vec()
+    for row in freemix.catalog.catalog_script_texts(PAGE_SCRIPT) { pairs.push(row.clone()) }
+    let out: Vec<ViewerLanguage> = []
+    for file in files {
+        let texts: Vec<(str, str, str)> = []
+        for row in pairs {
+            // Braces in the script are filled in there; here they are only characters.
+            texts.push((row.0.clone(), row.1.clone(), freemix.catalog.catalog_said(files, file.tag, "web", row.0, row.1)))
+        }
+        out.push(ViewerLanguage { tag: file.tag.clone(), texts })
+    }
+    out
+}
+
+/// `?lang=` of the address, or what the browser asks for.
+priv fn viewer_tag(path: str, accept: str, languages: [ViewerLanguage]) -> str {
+    let have: Vec<str> = []
+    for l in languages { have.push(l.tag.clone()) }
+    let from = std.text.find(path, "?lang=") ?? path.len()
+    let wanted = accept.clone()
+    if from < path.len() {
+        let rest: str = path[from + 6..path.len()].clone()
+        wanted = rest.split("&")[0].clone()
+    }
+    let tag = freemix.catalog.catalog_accept(wanted, have.view_of())
+    if tag.is_empty() { "en" } else { tag }
+}
+
+priv fn viewer_page(pin: bool, tag: str = "en", languages: [ViewerLanguage] = []) -> str {
+    let language = freemix.catalog.catalog_language(tag)
+    let texts: Vec<(str, str, str)> = []
+    for l in languages { if l.tag == tag { texts = l.texts.clone() } }
+    let said = [""].to_vec()
+    said.clear()
+    for row in viewer_words() {
+        let text = if language == "es" { row.1.clone() } else { row.0.clone() }
+        for own in texts { if own.0 == row.0 { text = own.2.clone() } }
+        said.push(freemix.catalog.catalog_html_escape(text))
+    }
+    let shown = if texts.is_empty() { language.clone() } else { tag.clone() }
     let flag = if pin { "1" } else { "0" }
-    let s = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Live</title><style>"
+    let s = "<!doctype html><html lang=\"${shown}\" dir=\"${if freemix.catalog.catalog_rtl(shown) { "rtl" } else { "ltr" }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${said[0]}</title><style>"
     s.push(PAGE_STYLE)
-    s.push("</style></head><body data-pin=\"${flag}\"><video id=\"v\" controls autoplay muted playsinline hidden></video><form id=\"f\" hidden><label for=\"pin\">PIN</label><input id=\"pin\" name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]*\" maxlength=\"12\" autocomplete=\"off\"><button>Watch</button></form><p id=\"m\" role=\"status\"></p><noscript>Turn on JavaScript to watch.</noscript><script>")
+    s.push("</style></head><body data-pin=\"${flag}\"><video id=\"v\" controls autoplay muted playsinline hidden></video><form id=\"f\" hidden><label for=\"pin\">PIN</label><input id=\"pin\" name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]*\" maxlength=\"12\" autocomplete=\"off\"><button>${said[1]}</button></form><p id=\"m\" role=\"status\"></p><noscript>${said[2]}</noscript><script>")
     s.push(PAGE_SCRIPT)
     s.push("</script></body></html>")
-    s
+    if texts.is_empty() { s } else { freemix.catalog.catalog_script_table(s, texts.view_of()) }
 }
 
 /// Allows exactly the page's own script and style, by hash.

@@ -1,0 +1,160 @@
+namespace freemix_studio_main
+
+// The Capture Nodes page and its session over the scripted in-memory
+// transport. There is no daemon, node or window. `td_*` are its records.
+
+priv const RPT_STUDIO: str = "aaaaaaaa-00000002-00000003-00000004-00000005-00000006-00000007-00000008"
+priv const RPT_ONE: str = "1234abcd-00000002-00000003-00000004-00000005-00000006-00000007-00000008"
+priv const RPT_TWO: str = "5678abcd-00000002-00000003-00000004-00000005-00000006-00000007-00000008"
+
+priv struct RptRig { link: RelayPageLink, page: RelayPageMount = RelayPageMount {}, now: u64 = 1_000, nodes: Vec<freemix.protocol.RelayDeskNode> = [],
+    waiting: Vec<str> = [RPT_ONE], refuse: str = "" }
+
+priv fn rpt_node(name: str, code: str, online: bool = false) -> freemix.protocol.RelayDeskNode {
+    freemix.protocol.RelayDeskNode { node: name.clone(), code: code.clone(), sources: [.Camera], paired_at_ms: 5, online, name: if online { "Edit\u{202E} Suite" } else { "" }, offers: if online { 2 } else { 0 } }
+}
+
+priv fn rpt_pass(mut r: RptRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 250
+    relay_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        relay_mount_take(mut r.page, relay_link_frame(r.link), r.now)
+        r.link.changed = false
+        r.link.answers = []
+    }
+}
+
+priv fn rpt_reply(r: RptRig, id: str) needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let page = freemix.protocol.RelayDeskMessage { server: td_server(), request_id: id.clone(), code: RPT_STUDIO, nodes: r.nodes.clone() }
+    for code in r.waiting { page.waiting.push(freemix.protocol.RelayDeskKnock { code: code.clone(), seen_at_ms: 3 }) }
+    td_inject(.RelayDesk(page))?
+}
+
+priv fn rpt_refuse(id: str, code: str) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError, freemix.client.ClientTransportError, freemix.protocol.WireError } {
+    td_answer(.Rejected { id: id.clone(), code: code.clone(), message: "no", fields: [], current_revision: 5, retryable: false, reason: .None })?
+}
+
+// Answers every read. The changes sent are returned.
+priv fn rpt_serve(mut r: RptRig, passes: u64 = 12) -> Vec<(str, freemix.protocol.RelayDeskAction)> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<(str, freemix.protocol.RelayDeskAction)> = []
+    for _ in 0..passes {
+        rpt_pass(mut r)?
+        for message in td_sent()? {
+            let .RelayDeskRequest(request) = message else { continue }
+            if request.action != .List { out.push((request.request_id.clone(), request.action.clone())) }
+            else if r.refuse.is_empty() { rpt_reply(r, request.request_id)? } else { rpt_refuse(request.request_id, r.refuse)? }
+        }
+    }
+    rpt_pass(mut r)?
+    out
+}
+
+priv fn rpt_open(role: freemix.protocol.Role) -> RptRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = RptRig { link: new_relay_page_link("run1") }
+    r.link.scrub = false
+    relay_link_job(mut r.link, .Show { visible: true }, r.now)
+    rpt_pass(mut r)?
+    td_hello(role)?
+    move r
+}
+
+priv fn rpt_press(mut r: RptRig, tag: i64) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(order) = relay_page_press(mut r.page.state, r.page.data, tag, r.now) else { return false }
+    relay_link_job(mut r.link, .Send { epoch, order: move order }, r.now)
+    true
+}
+
+test "relay desk: Studio approves a node only after its code was typed, and sends the whole code once" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = rpt_open(.Admin)?
+        assert rpt_serve(mut r)?.is_empty()
+        assert r.page.data.current && r.page.state.code == RPT_ONE && relay_mount_reported(r.page)
+        assert relay_page_line(r.page.data).en == "This studio: ${RPT_STUDIO}" && relay_page_chosen(r.page.state, r.page.data).es == "Este nodo: ${RPT_ONE}"
+        r.page.state.name = "edit"
+        // Another node's code, too little of this one, and nothing.
+        for typed in ["", "1234abcd", RPT_TWO, "1234abcd 0000000", "${RPT_ONE}0"] {
+            r.page.state.typed = typed.clone()
+            assert !rpt_press(mut r, RN_APPROVE) && r.page.state.note.en.starts_with("Type at least 16 digits")
+        }
+        r.page.state.typed = "1234ABCD 00000002"
+        assert !rpt_press(mut r, RN_CAMERA) && !rpt_press(mut r, RN_APPROVE) && r.page.state.note.en == "Allow at least one kind of source."
+        assert !rpt_press(mut r, RN_SCREEN) && rpt_press(mut r, RN_APPROVE) && !rpt_press(mut r, RN_APPROVE)
+        let sent = rpt_serve(mut r, 2)?
+        assert sent.len() == 1 && sent[0].1 == .Approve { node: "edit", code: RPT_ONE, sources: [.Screen], replace: false }
+        r.nodes = [rpt_node("edit", RPT_ONE, true)]
+        r.waiting = []
+        rpt_reply(r, sent[0].0)?
+        assert rpt_serve(mut r)?.is_empty() && r.page.state.note.en == "Approved." && r.page.state.typed.is_empty()
+        assert relay_page_lines(r.page.data, 4)[0].en == "edit   1234abcd-00000002… · ONLINE “Edit  Suite”, offers 2 · may send cameras"
+    }
+}
+
+test "relay desk: Studio revokes and replaces on the second press only, and never repeats a change" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = rpt_open(.Admin)?
+        r.nodes = [rpt_node("edit", RPT_ONE)]
+        r.waiting = [RPT_TWO]
+        assert rpt_serve(mut r)?.is_empty() && r.page.state.code == RPT_TWO && !rpt_press(mut r, RN_REVOKE)
+        r.page.state.name = "edit"
+        r.page.state.typed = RPT_TWO
+        assert !rpt_press(mut r, RN_APPROVE) && r.page.state.note.en.starts_with("Another node has this name")
+        r.now += RELAY_PAGE_CONFIRM_MS
+        assert !rpt_press(mut r, RN_APPROVE) && rpt_press(mut r, RN_APPROVE)
+        let sent = rpt_serve(mut r, 2)?
+        assert sent.len() == 1 && sent[0].1 == .Approve { node: "edit", code: RPT_TWO, sources: [.Camera], replace: true }
+        rpt_refuse(sent[0].0, "not_waiting")?
+        assert rpt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("no longer waits")
+
+        relay_page_choose(mut r.page.state, r.page.data, RPT_ONE)
+        assert r.page.state.name == "edit" && r.page.state.typed.is_empty() && !rpt_press(mut r, RN_APPROVE) && r.page.state.note.en == "Nothing to change."
+        assert !rpt_press(mut r, RN_REVOKE) && rpt_press(mut r, RN_REVOKE)
+        let ended = rpt_serve(mut r, 2)?
+        assert ended.len() == 1 && ended[0].1 == .Revoke { node: "edit", code: RPT_ONE }
+        // The connection breaks with it out: it is not sent again.
+        freemix.client.ClientTransport.reset()
+        rpt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.note.en.contains("may have been done") && r.page.state.out.is_none()
+        assert r.page.data.nodes.is_empty()
+    }
+}
+
+test "relay desk: Studio asks nothing without an administrator key and says why there is no relay" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = rpt_open(.Operator)?
+        for _ in 0..12 {
+            rpt_pass(mut r)?
+            for message in td_sent()? { assert !(message is .RelayDeskRequest(_)) }
+        }
+        assert relay_mount_reported(r.page) && r.page.data.code.is_empty()
+        for row in RELAY_PAGE_IDS { if row.1 != RN_REFRESH { assert !rpt_press(mut r, row.1) && r.page.state.note.en == "Needs an administrator key." } }
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = rpt_open(.Admin)?
+        r.refuse = "unavailable"
+        assert rpt_serve(mut r)?.is_empty() && relay_page_line(r.page.data).en.contains("--capture-relay") && relay_mount_reported(r.page)
+        assert !rpt_press(mut r, RN_APPROVE)
+    }
+}
+
+test "relay desk: Studio's page has a tag, title, help and reason in both languages for every control" {
+    let actions = guide_actions()
+    for row in RELAY_PAGE_IDS {
+        assert native_tag_page(row.1) == .Some(.Nodes)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != RN_REFRESH { mpt_known(row.0, guide_relay_reason(RelayPageMount {}, row.1)) }
+        let (title, help) = relay_page_button(row.1)
+        assert title.en != title.es && help.en != help.es
+    }
+    for code in ["node_taken", "code_used", "relay_full", "not_found", "not_waiting", "conflict", "relay_storage", "unavailable", "permission_denied", "resource_exhausted", "other"] {
+        let why = relay_page_refusal(code)
+        assert why.en != why.es && (code == "other") == (why.en == relay_page_refusal("").en)
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in relay_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert guide_menu_title(es, "Capture Nodes", 0) != "Capture Nodes"
+    assert t_options(["--project", "a.freemix", "--capture-nodes"].to_vec())?.page == .Nodes
+}

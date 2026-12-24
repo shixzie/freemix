@@ -181,7 +181,7 @@ priv fn hold_source(cache: Cache, show: freemix.engine.ShowState, sources: [free
 }
 
 priv fn paused_picture(holds: [PausedPicture], show: freemix.engine.ShowState, row: freemix.engine.ShowInput, c: Canvas)
-    -> Option<freemix.types.RawVideo> fails { VideoError } {
+    -> Option<freemix.types.RawVideo> needs { Bands } fails { VideoError } {
     for held in holds {
         if held.declined || !same_pause(held, show, row) { continue }
         match held.image {
@@ -194,7 +194,7 @@ priv fn paused_picture(holds: [PausedPicture], show: freemix.engine.ShowState, r
 
 priv fn hold_picture(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64)
-    -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let d = project.settings.video.dims
     let c = begin(mut cache, show, project, d.width, d.height)?
     if row.lifecycle.paused { c.frame = std.num.min(row.held_at, c.frame) }
@@ -220,6 +220,11 @@ priv fn hold_bytes(cache: Cache, show: freemix.engine.ShowState, dims: freemix.t
 /// generation also retires its holds, even if the input ID was reused.
 pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame]) {
+    provide { Bands.Inline } { reconcile_holds_on(mut cache, show, project, sources) }
+}
+
+priv fn reconcile_holds_on(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame]) needs { Bands } {
     let i = 0u64
     let left = 134_217_728u64
     let d = project.settings.video.dims

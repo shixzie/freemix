@@ -40,6 +40,34 @@ priv fn track_value(
     found
 }
 
+/// The curve a saved key leaves with. A key without one moves in a line.
+priv fn saved_curve(easing: Option<freemix.model.SavedTitleEasing>) -> freemix.animation.KeyCurve {
+    let .Some(own) = easing else { return .Linear }
+    match own {
+        .Linear => .Linear,
+        .Smoothstep => .Smoothstep,
+        .QuadIn => .QuadIn,
+        .QuadOut => .QuadOut,
+        .QuadInOut => .QuadInOut,
+        .CubicIn => .CubicIn,
+        .CubicOut => .CubicOut,
+        .CubicInOut => .CubicInOut,
+        .SineIn => .SineIn,
+        .SineOut => .SineOut,
+        .SineInOut => .SineInOut,
+        .ExpoIn => .ExpoIn,
+        .ExpoOut => .ExpoOut,
+        .ExpoInOut => .ExpoInOut,
+        .BackIn => .BackIn,
+        .BackOut => .BackOut,
+        .BackInOut => .BackInOut,
+        .ElasticIn => .ElasticIn,
+        .ElasticOut => .ElasticOut,
+        .ElasticInOut => .ElasticInOut,
+        .Hold => .Hold,
+    }
+}
+
 priv fn track_color(
     scene: freemix.model.Scene, layer: freemix.types.LayerId, at: freemix.animation.ClipPosition,
 ) -> Option<freemix.animation.Rgba> fails { VideoError } {
@@ -52,11 +80,7 @@ priv fn track_color(
             if k.frame > 4_294_967_295 { fail VideoError.InvalidLayer(layer.value) }
             if keys.len() > 0 && keys[keys.len() - 1].frame.to_u64() >= k.frame { fail VideoError.InvalidLayer(layer.value) }
             let .Some(color) = k.color else { fail VideoError.InvalidLayer(layer.value) }
-            let curve: freemix.animation.KeyCurve = match k.easing {
-                .None => .Linear,
-                .Some(.Hold) => .Hold,
-                .Some(easing) => freemix.animation.key_curve_saved("${easing}") ?? .Linear,
-            }
+            let curve = saved_curve(k.easing)
             keys.push(freemix.animation.ColorKey { frame: k.frame.to_u32(), color: freemix.animation.rgba_of(color.rgba), curve })
         }
         found = freemix.animation.sample_colors(keys, at)

@@ -24,7 +24,7 @@ priv struct AgentCueTimer {
     /// 0 for an armed cue.
     step: u32
     due_frame: Option<str>
-    /// On hold since a restart until `cues.confirm`.
+    /// On hold until `cues.confirm`.
     held_frames_left: Option<str>
 }
 
@@ -104,6 +104,59 @@ priv fn agent_cue_status(s: freemix.protocol.CueDeskStatus) -> AgentCueStatus {
     }
 }
 
+@derive(std.Json)
+priv struct AgentCuePicture { preview: Option<str>, program: Option<str>, overlays: Vec<AgentCueOverlay> }
+
+@derive(std.Json)
+priv struct AgentCueOverlay { channel: u8, input: str }
+
+@derive(std.Json)
+priv struct AgentCueGoStep { in_frames: str, list: str, cue: str, step: u32, does: str, input: Option<str> }
+
+@derive(std.Json)
+priv struct AgentCueGoFault { in_frames: str, list: str, cue: str, step: u32, issue: str }
+
+@derive(std.Json)
+priv struct AgentCuePreview {
+    frame: str
+    list: str
+    cue: Option<str>
+    refused: Option<str>
+    needs: freemix.protocol.CueDeskNeeds
+    steps: Vec<AgentCueGoStep>
+    more: bool
+    fault: Option<AgentCueGoFault>
+    before: AgentCuePicture
+    now: AgentCuePicture
+    after: AgentCuePicture
+    standby: Option<str>
+}
+
+priv fn agent_cue_picture(p: freemix.protocol.CueGoPicture) -> AgentCuePicture {
+    AgentCuePicture {
+        preview: agent_input_text(p.preview), program: agent_input_text(p.program),
+        overlays: p.overlays.map { o => AgentCueOverlay { channel: o.channel, input: "${o.input.value}" } },
+    }
+}
+
+/// `now` is the picture once the GO's first actions are over, `after` the one at its end.
+priv fn agent_cue_preview(msg: freemix.protocol.CueDeskMessage, list: u64) -> AgentReply fails { AgentError } {
+    let .Preview { preview: p } = msg.reply else { fail agent_wrong_reply() }
+    if p.list != list { fail agent_wrong_reply() }
+    let fault: Option<AgentCueGoFault> = .None
+    if p.fault is .Some(f) {
+        fault = .Some(AgentCueGoFault { in_frames: "${f.in_frames}", list: "${f.list}", cue: "${f.cue}", step: f.step, issue: f.issue.clone() })
+    }
+    let out = AgentCuePreview {
+        frame: "${msg.frame}", list: "${p.list}", cue: agent_decimal(p.cue), refused: p.refused.clone(), needs: p.needs.clone(),
+        steps: p.steps.map { s => AgentCueGoStep {
+            in_frames: "${s.in_frames}", list: "${s.list}", cue: "${s.cue}", step: s.step, does: s.does.token(), input: agent_input_text(s.input) } },
+        more: p.more, fault, before: agent_cue_picture(p.before), now: agent_cue_picture(p.now), after: agent_cue_picture(p.after),
+        standby: agent_decimal(p.standby),
+    }
+    AgentReply { revision: msg.revision, data: agent_value(out)? }
+}
+
 priv fn agent_cue_reply(path: str, args: std.json.Value, msg: freemix.protocol.CueDeskMessage) -> AgentReply fails { AgentError } {
     if path == "cues.list" {
         let .Index { lists } = msg.reply else { fail agent_wrong_reply() }
@@ -113,6 +166,7 @@ priv fn agent_cue_reply(path: str, args: std.json.Value, msg: freemix.protocol.C
     }
     let list = agent_id(args, "list")?
     if msg.reply is .UnknownList { list: other } && other == list { fail agent_error("not_found", "There is no cue list with this ID.") }
+    if path == "cues.preview" { return agent_cue_preview(msg, list)? }
     let .List { status, cues } = msg.reply else { fail agent_wrong_reply() }
     if status.list != list { fail agent_wrong_reply() }
     let offset = agent_page_start(args, "offset", freemix.protocol.MAX_CUES)?
@@ -523,7 +577,7 @@ priv fn agent_iso_reply(s: freemix.protocol.IsoDeskStatus) -> AgentReply fails {
 priv fn agent_production_reply(path: str, args: std.json.Value, id: str, server: freemix.protocol.ServerIdentity,
     msg: freemix.protocol.ServerMessage) -> Option<AgentReply> fails { AgentError } {
     match msg {
-        .CueDesk(m) if path is "cues.list" | "cues.get" && m.request_id == id => {
+        .CueDesk(m) if path is "cues.list" | "cues.get" | "cues.preview" && m.request_id == id => {
             m.validate() catch { _ => fail agent_wrong_reply() }
             if m.server != server { fail agent_wrong_reply() }
             .Some(agent_cue_reply(path, args, m)?)

@@ -47,6 +47,7 @@ priv fn script_policy(paired: bool, path: str) -> str {
         else if path == "/titles" || path == "/titles/action" { PREVIEW_SCRIPT.clone() } else { "" }
     if !own.is_empty() { hashes.push(script_hash(own)) }
     if hashes.is_empty() { return "" }
+    hashes.push(script_hash(GUIDE_SCRIPT))
     "; script-src${hashes}${if own.is_empty() { "" } else { "; connect-src 'self'" }}"
 }
 
@@ -90,7 +91,7 @@ priv fn title(path: str, es: bool) -> str {
 priv fn document(status: u16, es: bool, heading: str, refresh: str, body: str) -> http.Response {
     let lang = "${tr(es, "en", "es")}' dir='${tr(es, "ltr", "ltr")}"
     let reload = if refresh.is_empty() { "" } else { "<meta http-equiv='refresh' content='3;url=${esc(refresh)}'>" }
-    let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}</style></head><body>${body}</body></html>"
+    let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}${guide_style()}</style></head><body>${guided(body)}</body></html>"
     http.Response.text(status, move html).with_content_type("text/html; charset=utf-8")
 }
 
@@ -100,7 +101,7 @@ pub fn start_page(ca: bool, es: bool) -> http.Response { spoken(marked_start_pag
 
 priv fn marked_start_page(ca: bool, es: bool) -> http.Response {
     let heading = tr(es, "Web console", "Consola web")
-    let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link("/", es, false)}</header><h1>${heading}</h1>"
+    let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link("/", es, false)}${help_link(es)}</header><h1>${heading}</h1>"
     body.push("<nav>")
     for page in ["/operator", "/tally", "/inputs", "/status", "/whoami"] {
         body.push("<a href='${esc(url(page, es, page == "/tally"))}'>${title(page, es)}</a>")
@@ -125,7 +126,7 @@ priv fn problem(status: u16, es: bool, back: str = "/") -> http.Response {
         503 => tr(es, "Service unavailable. Try again later.", "Servicio no disponible. Inténtalo más tarde."),
         _ => tr(es, "Request rejected. Check your selection.", "Solicitud rechazada. Comprueba tu selección."),
     }
-    document(status, es, msg, "", "<main class='narrow'><b>FreeMix / ${status}</b><h1 role='alert'>${msg}</h1><a href='${esc(url(back, es, false))}'>${title(back, es)}</a></main>")
+    document(status, es, msg, "", "<main class='narrow'><b>FreeMix / ${status}</b><div role='alert'><h1>${msg}</h1></div><a href='${esc(url(back, es, false))}'>${title(back, es)}</a></main>")
 }
 
 priv fn hidden(key: str, value: str) -> str {
@@ -139,35 +140,35 @@ priv fn lang_link(path: str, es: bool, live: bool) -> str {
 priv fn signin(es: bool, csrf: str, path: str, live: bool, paired: bool, focus: u64, ended: bool = false) -> http.Response {
     let heading = tr(es, "Sign in", "Iniciar sesión")
     let follow = if focus != 0 { hidden("follow", "${focus}") } else { "" }
-    let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link(path, es, live)}</header><h1>${heading}</h1>"
+    let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link(path, es, live)}${help_link(es)}</header><h1>${heading}</h1>"
     if ended { body.push("<p class='note' role='alert'>${tr(es, "This sign-in has ended. Sign in or pair again.", "Esta sesión ha terminado. Inicia sesión o empareja de nuevo.")}</p>") }
     body.push("<p>${tr(es, "Use HTTPS or localhost. Your session lasts eight hours.", "Usa HTTPS o localhost. Tu sesión dura ocho horas.")}</p>")
     if paired {
         body.push("<form id='pair' method='post' action='${esc(url("/login", es, false))}'>${hidden("csrf", csrf)}${hidden("page", path)}${hidden("live", if live { "1" } else { "0" })}${follow}")
         body.push("<label>${tr(es, "Pairing code", "Código de emparejamiento")} <input name='code' inputmode='numeric' maxlength='64' required autocomplete='one-time-code' spellcheck='false'></label>")
-        body.push("<label>${tr(es, "Device name (optional)", "Nombre del dispositivo (opcional)")} <input name='name' maxlength='48' autocomplete='off'></label><button>${tr(es, "Pair this device", "Emparejar este dispositivo")}</button></form>")
+        body.push("<label>${tr(es, "Device name (optional)", "Nombre del dispositivo (opcional)")} <input name='name' data-guide='session.name' maxlength='48' autocomplete='off'></label><button data-guide='session.pair'>${tr(es, "Pair this device", "Emparejar este dispositivo")}</button></form>")
     }
     body.push("<form method='post' action='${esc(url("/login", es, false))}'>${hidden("csrf", csrf)}${hidden("page", path)}${hidden("live", if live { "1" } else { "0" })}${follow}")
-    body.push("<label>${tr(es, "Access token", "Token de acceso")} <input type='password' name='token' maxlength='1024' required autocomplete='off' spellcheck='false'></label><button>${heading}</button></form></main>${script(paired)}")
+    body.push("<label>${tr(es, "Access token", "Token de acceso")} <input type='password' name='token' maxlength='1024' required autocomplete='off' spellcheck='false'></label><button data-guide='session.in'>${heading}</button></form></main>${script(paired)}")
     document(if ended { 401 } else { 200 }, es, heading, "", body)
 }
 
 priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     let es = ctx.es
     let heading = title(ctx.path, es)
-    let out = "<a class='skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
+    let out = "<a class='skip' data-guide='link.skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
     for path in ["/operator", "/replay", "/titles", "/mixer", "/inputs", "/tally", "/status", "/whoami"] {
         if (path == "/replay" || path == "/titles" || path == "/mixer") && !ctx.deck { continue }
         // The page of buses is part of the mixer, not the linked page itself.
         let active = if path == ctx.path { "aria-current='page'" } else if path == "/mixer" && mixer_path(ctx.path) { "aria-current='true'" } else { "" }
         out.push("<a ${active} href='${esc(url(path, es, path == "/tally"))}'>${title(path, es)}</a>")
     }
-    out.push("</nav><a lang='${tr(es, "es", "en")}' href='${esc(here(ctx, !es, ctx.live))}'>${tr(es, "Español", "English")}</a><form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
+    out.push("</nav><a lang='${tr(es, "es", "en")}' href='${esc(here(ctx, !es, ctx.live))}'>${tr(es, "Español", "English")}</a>${help_link(es, if ctx.live && !ctx.push { here(ctx, es, false) } else { "" })}<form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button data-guide='session.out'>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
     out.push("<main id='main'><div class='row'><h1>${heading}</h1>")
     // The title page has its own links, which do not discard a draft.
     if ctx.path != "/whoami" && ctx.path != "/titles" && !ctx.push {
         let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
-        out.push("<a href='${esc(here(ctx, es, !ctx.live))}'>${label}</a><a href='${esc(here(ctx, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
+        out.push("<a data-guide='link.${if ctx.live { "pause" } else { "live" }}' href='${esc(here(ctx, es, !ctx.live))}'>${label}</a><a data-guide='link.refresh' href='${esc(here(ctx, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
     }
     out.push("</div>")
     if ctx.done {

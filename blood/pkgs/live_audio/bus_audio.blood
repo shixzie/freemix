@@ -41,6 +41,19 @@ priv struct BusVoice {
     controls: freemix.engine.EngineStripDsp
     alignment: freemix.audio.SampleDelay
     processor: Processor
+    swap: Option<StripSwap> = .None
+}
+
+priv fn change_voice(mut v: BusVoice, move next: Processor) { change_strip(mut v.alignment, mut v.processor, mut v.swap, move next) }
+
+priv fn move_voice(mut v: BusVoice, frames: u64) { change_alignment(mut v.alignment, v.processor, mut v.swap, frames) }
+
+priv fn carry_voice(mut v: BusVoice, old: BusVoice, same: bool) {
+    carry_strip(mut v.alignment, mut v.processor, mut v.swap, old.alignment, old.processor, old.swap, same)
+}
+
+priv fn run_voice(mut v: BusVoice, mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    run_strip(mut v.alignment, mut v.processor, mut v.swap, mut block, mut scratch)?
 }
 
 /// Empty, and free to run, in a show without feed inputs.
@@ -117,10 +130,12 @@ priv fn carry_bus_audio(mut next: BusAudio, channels: [Channel], old: BusAudio, 
             let was = before[v.channel]
             if v.minus != voice.minus || was.id != ch.id || was.generation != ch.generation || was.heard != ch.heard ||
                 was.source_generation != ch.source_generation || v.reads != voice.reads { continue }
-            if v.alignment.delay_frames == voice.alignment.delay_frames { voice.alignment = v.alignment.clone() }
-            if v.controls == voice.controls && was.dsp == ch.dsp && was.plugins == ch.plugins {
-                voice.processor = v.processor.clone()
+            if was.plugins != ch.plugins {
+                if v.alignment.delay_frames == voice.alignment.delay_frames { voice.alignment = v.alignment.clone() }
+                break
             }
+            let same = v.controls == voice.controls && was.dsp == ch.dsp
+            carry_voice(mut voice, v, same)
             break
         }
     }
@@ -135,12 +150,19 @@ priv fn begin_buses(mut b: BusAudio, channels: [Channel], show: freemix.engine.S
     for voice in mut b.voices {
         let ch = channels[voice.channel]
         let moved = voice.reads != ch.patch.reads
-        if moved || voice.controls != ch.controls {
+        if moved {
             voice.processor = prepare(effective(ch.dsp, ch.controls), ch.plugins)?
             voice.controls = ch.controls
-        }
-        if moved || voice.alignment.delay_frames != ch.alignment.delay_frames {
             voice.alignment = delay(ch.alignment.delay_frames)?
+            voice.swap = .None
+        }
+        if voice.controls != ch.controls {
+            let next = prepare(effective(ch.dsp, ch.controls), ch.plugins)?
+            change_voice(mut voice, move next)
+            voice.controls = ch.controls
+        }
+        if voice.alignment.delay_frames != ch.alignment.delay_frames {
+            move_voice(mut voice, ch.alignment.delay_frames)
         }
         voice.reads = ch.patch.reads
     }
@@ -263,8 +285,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
         if excludes(minus, ch.heard, ch.patch.reads) { continue }
         read_bus(b, feed, g, ch.patch, mut block)
         if g == 0 {
-            delayed(mut ch.alignment, mut block, mut scratch)?
-            process(mut ch.processor, mut block, mut scratch)?
+            run_strip(mut ch.alignment, mut ch.processor, mut ch.swap, mut block, mut scratch)?
             if frozen { continue }
             for h in mut phones { cue_headphones(mut h, k, block, level) }
             if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
@@ -276,8 +297,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
             let at = 0u64
             while at < b.voices.len() && (b.voices[at].channel != k || b.voices[at].group != g) { at += 1 }
             if at == b.voices.len() { fail RenderError.Topology }
-            delayed(mut b.voices[at].alignment, mut block, mut scratch)?
-            process(mut b.voices[at].processor, mut block, mut scratch)?
+            run_voice(mut b.voices[at], mut block, mut scratch)?
         }
         if muted { continue }
         glide_block(block, level, mut scratch)

@@ -1,0 +1,34 @@
+namespace freemix.server
+
+/// Presenter notes are for the people who run the show, as turning the pages is.
+priv fn dispatch_paged_page(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.PagedPageRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.role != .Admin && caller.role != .Operator {
+        return media_refusal(mut core, index, session, id, "permission_denied", "presenter notes need an operator", now_ms)
+    }
+    let .Some(answer) = ProductionHost.paged_page(caller, request) else {
+        return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
+    }
+    match answer {
+        .Ok(message) => {
+            if message.request_id != id || message.input != request.input ||
+                enqueue_server_message_at(mut core, index, .PagedPage(message), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid page answer", now_ms)
+            }
+        },
+        .Err(result) => {
+            if !result_answers(result, id) {
+                return media_refusal(mut core, index, session, id, "internal", "invalid page refusal", now_ms)
+            }
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}

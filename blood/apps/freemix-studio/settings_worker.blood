@@ -60,13 +60,13 @@ priv fn settings_wires_release(move w: SettingsWires) {
 }
 
 /// Answers jobs until `jobs` closes. Never fork it for a snapshot.
-priv fn settings_worker(jobs: std.sync.Channel<SettingsAsk>, replies: std.sync.Channel<SettingsReply>) needs { std.sys.Fs } {
+priv fn settings_worker(jobs: std.sync.Channel<SettingsAsk>, replies: std.sync.Channel<SettingsReply>) needs { std.sys.Fs, std.os.Libc } {
     while (try jobs.recv()) is .Ok(ask) {
         if replies.try_send(SettingsReply { id: ask.id, answer: settings_io(ask.task) }) is .Err(_) { return }
     }
 }
 
-priv fn settings_io(task: SettingsTask) -> SettingsAnswer needs { std.sys.Fs } {
+priv fn settings_io(task: SettingsTask) -> SettingsAnswer needs { std.sys.Fs, std.os.Libc } {
     match task {
         .Load { path } => .Loaded(settings_io_load(path)),
         .Open { path } => .Opened(freemix.studio.settings_open(path)),
@@ -144,47 +144,91 @@ priv fn settings_io_taken(target: str) -> SettingsWrote needs { std.sys.Fs } {
 
 // Writes the whole text beside its place and then links it there. Making a
 // link fails if the name is taken, so no file can be lost to a race.
-priv fn settings_io_create(target: str, text: str) -> SettingsWrote needs { std.sys.Fs } {
+priv fn settings_io_create(target: str, text: str) -> SettingsWrote needs { std.sys.Fs } { new_file(target, std.bytes.of_str(text)) }
+
+priv fn new_file(target: str, bytes: [u8]) -> SettingsWrote needs { std.sys.Fs } {
     if (try std.sys.Fs.exists(target)) == .Ok(true) { return settings_io_taken(target) }
-    let staged = std.sys.AtomicFile.create(target, 0o644) catch { _ => return .Refused("the folder cannot be written") }
-    let whole = (try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text))).is_ok()
-    let (part, fd) = std.sys.AtomicFile.into_parts(move staged)
-    let safe = whole && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
-    std.sys.Fs.close_quiet(move fd)
-    if !safe {
-        let _ = try std.sys.Fs.remove_os(part)
-        return .Refused("the disk did not take the file")
-    }
+    let part = match staged_file(target, bytes, 0o644) { .Ok(p) => p, .Err(why) => return .Refused(why) }
     let linked = try std.sys.Fs.link_os(part, std.path.OsPath.from_str(target))
     let _ = try std.sys.Fs.remove_os(part)
     match linked {
         .Ok(_) => .Done,
         .Err(std.sys.IoError { kind: .Exists, .. }) => settings_io_taken(target),
         // Some disks have no links.
-        .Err(_) => settings_io_exclusive(target, text),
+        .Err(_) => settings_io_exclusive(target, bytes),
     }
+}
+
+/// The whole of a file beside its place, safe on the disk.
+priv fn staged_file(target: str, bytes: [u8], mode: u32) -> Result<std.path.OsPath, str> needs { std.sys.Fs } {
+    let staged = std.sys.AtomicFile.create(target, mode) catch { _ => return .Err("the folder cannot be written") }
+    let whole = (try std.sys.AtomicFile.write_all(staged, bytes)).is_ok()
+    let (part, fd) = std.sys.AtomicFile.into_parts(move staged)
+    let safe = whole && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if safe { return .Ok(part) }
+    let _ = try std.sys.Fs.remove_os(part)
+    .Err("the disk did not take the file")
 }
 
 // Also never opens a file that exists, but another program may see this one
 // before it is complete. The reader refuses such a file.
-priv fn settings_io_exclusive(target: str, text: str) -> SettingsWrote needs { std.sys.Fs } {
+priv fn settings_io_exclusive(target: str, bytes: [u8]) -> SettingsWrote needs { std.sys.Fs } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, 0o644) catch {
         std.sys.IoError { kind: .Exists, .. } => return settings_io_taken(target),
         _ => return .Refused("the folder cannot be written"),
     }
-    let safe = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok() && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+    let safe = (try std.sys.Fs.write_all(fd, bytes)).is_ok() && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
     std.sys.Fs.close_quiet(move fd)
     if safe { return .Done }
     let _ = try std.sys.Fs.remove(target)
     .Refused("the disk did not take the file")
 }
 
-priv fn settings_io_replace(target: str, text: str, stamp: SettingsStamp) -> SettingsWrote needs { std.sys.Fs } {
+/// The same file with the same contents. Its change time moves with its name.
+priv fn same_file(a: SettingsStamp, b: SettingsStamp) -> bool { SettingsStamp { changed: b.changed, ..a } == b }
+
+priv fn stamp_of(path: str) -> Option<SettingsStamp> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) { .Some(settings_stamp(info)) } else { .None }
+}
+
+// Over the file the operator was asked about and no other.
+priv fn settings_io_replace(target: str, text: str, stamp: SettingsStamp) -> SettingsWrote needs { std.sys.Fs, std.os.Libc } {
     if (try std.sys.Fs.exists(target)) == .Ok(false) { return settings_io_create(target, text) }
     let now = settings_io_taken(target)
     if now != .Exists(stamp) { return now }
-    match freemix.studio.settings_write(target, text, true) { .Ok(_) => .Done, .Err(why) => .Refused(why) }
+    put_over(target, std.bytes.of_str(text), stamp)
 }
+
+// Looking first and replacing then would lose a file that came in between.
+// So the two files trade names in one step, and what came out must be the
+// file with that stamp. Anything else goes back, and `.Exists` tells what is
+// there now.
+priv fn put_over(target: str, bytes: [u8], stamp: SettingsStamp) -> SettingsWrote needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(old) = (try std.sys.Fs.stat(target)) else { return .Refused("the folder changed; try again") }
+    let part = match staged_file(target, bytes, old.mode.to_u32() & 0o777) { .Ok(p) => p, .Err(why) => return .Refused(why) }
+    let beside = part.to_str() catch { _ => { let _ = try std.sys.Fs.remove_os(part); return .Refused("the folder cannot be used") } }
+    let ours = stamp_of(beside)
+    if !trade_names(beside, target) {
+        let _ = try std.sys.Fs.remove(beside)
+        // Some disks cannot trade names. There, only what `now` saw protects.
+        if settings_io_taken(target) != .Exists(stamp) { return settings_io_taken(target) }
+        return if (try std.sys.Fs.write_durable(target, bytes, .Ordered)).is_ok() { .Done } else { .Refused("the disk did not take the file") }
+    }
+    if stamp_of(beside) is .Some(out) && same_file(out, stamp) {
+        let _ = try std.sys.Fs.remove(beside)
+        let (folder, _) = settings_split(target)
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))
+        return .Done
+    }
+    // Never remove what is not our own text: a third file may have come.
+    if trade_names(beside, target) && stamp_of(beside) is .Some(back) && ours is .Some(mine) && same_file(back, mine) {
+        let _ = try std.sys.Fs.remove(beside)
+    }
+    settings_io_taken(target)
+}
+
+priv fn trade_names(a: str, b: str) -> bool needs { std.os.Libc } { (try std.os.exchange(a, b)).is_ok() }
 
 // ---- Preferences ---------------------------------------------------------
 
@@ -212,10 +256,29 @@ priv fn settings_io_load(path: str) -> Result<freemix.studio.StudioPreferences, 
     match settings_io_real(path) { .Ok(real) => settings_io_read(real), .Err(why) => .Err(why) }
 }
 
-priv fn settings_io_save(path: str, base: freemix.studio.StudioPreferences, next: freemix.studio.StudioPreferences) -> SettingsSaved needs { std.sys.Fs } {
+priv fn settings_io_save(path: str, base: freemix.studio.StudioPreferences, next: freemix.studio.StudioPreferences) -> SettingsSaved needs { std.sys.Fs, std.os.Libc } {
     let real = match settings_io_real(path) { .Ok(found) => found, .Err(why) => return .Refused(why) }
+    let seen = stamp_of(real)
     let now = match settings_io_read(real) { .Ok(found) => found, .Err(why) => return .Refused(why) }
     if now != base.clamped() { return .Changed(now) }
-    if (try freemix.studio.studio_save_preferences(real, next)).is_err() { return .Refused("the preferences cannot be written") }
-    .Done(next.clamped())
+    settings_io_keep(real, seen, next)
+}
+
+// `seen` is the file the operator's changes were made to; none if there was
+// no file. Another console may have saved since.
+priv fn settings_io_keep(real: str, seen: Option<SettingsStamp>, next: freemix.studio.StudioPreferences) -> SettingsSaved needs { std.sys.Fs, std.os.Libc } {
+    let text = freemix.studio.studio_preferences_text(next)
+    let wrote = match seen {
+        .Some(stamp) => put_over(real, std.bytes.of_str(text), stamp),
+        .None => {
+            let (folder, _) = settings_split(real)
+            let _ = try std.sys.Fs.make_dir_all(folder)
+            new_file(real, std.bytes.of_str(text))
+        },
+    }
+    match wrote {
+        .Done => .Done(next.clamped()),
+        .Exists(_) => match settings_io_read(real) { .Ok(now) => .Changed(now), .Err(why) => .Refused(why) },
+        .Refused(_) => .Refused("the preferences cannot be written"),
+    }
 }

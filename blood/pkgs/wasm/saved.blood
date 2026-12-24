@@ -1,0 +1,167 @@
+namespace freemix.wasm
+
+// An instance as bytes, taken where it stands inside a host call that was
+// answered. The bytes come back from a file, so nothing in them is trusted:
+// the call chain is walked again through the code, and every number that the
+// loop uses unchecked must be one the compiler could have made. What a slot
+// or the memory holds needs no check, because the loop takes any value there.
+// Whoever restores must pass the program with the same `fingerprint`.
+
+/// Changes with the layout below and with what the compiler emits.
+priv const WASM_SAVED_VERSION: u64 = 1
+priv const WASM_SAVED_BLOCK: u64 = 1_024
+
+/// Tells two compiled programs apart. Not for telling who made one.
+@overflow(wrap)
+pub fn WasmProgram.fingerprint(p: WasmProgram) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325 + WASM_SAVED_VERSION
+    for i in p.code {
+        hash = (hash ^ (i.a.to_u64() | (i.b.to_u64() << 16) | (i.c.to_u64() << 32))) * 0x100_0000_01b3
+        hash = (hash ^ i.imm) * 0x100_0000_01b3
+    }
+    for f in p.funcs { hash = (hash ^ (f.entry.to_u64() | (f.frame.to_u64() << 32))) * 0x100_0000_01b3 }
+    hash
+}
+
+/// `None` unless it stands right after a host call that was answered, or when it would
+/// take more than `most` bytes.
+pub fn WasmInstance.save(m: WasmInstance, p: WasmProgram, most: u64) -> Option<Vec<u8>> {
+    let .Some(func) = m.running else { return .None }
+    if m.host.is_some() || m.frames.is_empty() || m.st.pc >= p.code.len() { return .None }
+    let .Some(top) = p.function_at(m.st.pc) else { return .None }
+    let live = m.st.fp + p.funcs[top].frame.to_u64()
+    if live > m.slots.len() || !p.chain_holds(m.frames, func.to_u64(), m.st.pc, m.st.fp, live) { return .None }
+    let fixed = 8 * (9 + m.globals.len() + live) + 4 * m.table.len() + 8 * m.frames.len() + m.dropped.len()
+    if fixed > most { return .None }
+    let out = std.bytes.Bytes.with_capacity(fixed)
+    for n in [m.memory.len() / WASM_PAGE_BYTES, m.globals.len(), m.table.len(), m.dropped.len(), m.frames.len(), live, m.st.pc,
+        m.st.fp, (func.to_u64() << 32) | (m.spent & 0xffff_ffff)] { out.push_u64_le(n) }
+    for g in m.globals { out.push_u64_le(g) }
+    for e in m.table { out.push_u32_le(e) }
+    for d in m.dropped { out.push_byte(if d { 1u8 } else { 0u8 }) }
+    for f in m.frames {
+        out.push_u32_le(f.pc)
+        out.push_u32_le(f.fp)
+    }
+    for i in 0..live { out.push_u64_le(m.slots[i]) }
+    // Most of a memory was never written. Only the other blocks go along.
+    let at: u64 = 0
+    while at < m.memory.len() {
+        let block: [u8] = m.memory[at..at + WASM_SAVED_BLOCK]
+        if block.any({ b => b != 0 }) {
+            if out.len() + 4 + WASM_SAVED_BLOCK > most { return .None }
+            out.push_u32_le((at / WASM_SAVED_BLOCK).to_u32())
+            out.push_bytes(block)
+        }
+        at += WASM_SAVED_BLOCK
+    }
+    .Some(out.into_vec())
+}
+
+/// The function whose code holds `pc`. Entries rise with the function number.
+priv fn WasmProgram.function_at(p: WasmProgram, pc: u64) -> Option<u64> {
+    let low = p.imported_funcs
+    let high = p.funcs.len()
+    if low >= high || pc < p.funcs[low].entry.to_u64() || pc >= p.code.len() { return .None }
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if p.funcs[mid].entry.to_u64() <= pc { low = mid } else { high = mid }
+    }
+    .Some(low)
+}
+
+priv struct WasmSavedReader { at: u64 = 0, short: bool = false }
+
+priv fn WasmSavedReader.number(mut r: WasmSavedReader, bytes: [u8], size: u64) -> u64 {
+    if r.short || bytes.len() - r.at < size {
+        r.short = true
+        return 0
+    }
+    let from = r.at
+    r.at += size
+    if size == 8 { std.bytes.load_u64_le(bytes, from) } else if size == 4 { std.bytes.load_u32_le(bytes, from).to_u64() } else { bytes[from].to_u64() }
+}
+
+/// The instance that `save` was called on, or `None` for anything else.
+/// `given` is what the instance was linked to.
+pub fn wasm_restore(p: WasmProgram, given: WasmImports, bytes: [u8]) -> Option<WasmInstance> {
+    let .Ok(.Ok(fresh)) = (try wasm_instantiate(p, given)) else { return .None }
+    let m = fresh.clone()
+    let r = WasmSavedReader {}
+    let head: Vec<u64> = []
+    for _ in 0..9u64 { head.push(r.number(bytes, 8)) }
+    let (pages, depth, live, pc, fp) = (head[0], head[4], head[5], head[6], head[7])
+    let func = head[8] >> 32
+    if r.short || pages > m.st.max_pages || pages * WASM_PAGE_BYTES < m.memory.len() || head[1] != m.globals.len() ||
+        head[2] != m.table.len() || head[3] != m.dropped.len() || depth == 0 || depth > p.limits.frames ||
+        live > p.limits.slots || live * 8 > bytes.len() { return .None }
+    for i in 0..m.globals.len() {
+        let value = r.number(bytes, 8)
+        // The imports come first and are as the embedder gave them.
+        let own = m.globals.len() - p.globals.len()
+        let fixed = i < own || !p.globals[i - own].ty.mutable
+        if fixed && value != m.globals[i] { return .None }
+        m.globals[i] = value
+    }
+    for i in 0..m.table.len() {
+        let entry = r.number(bytes, 4)
+        if entry > p.funcs.len() { return .None }
+        m.table[i] = entry.to_u32()
+    }
+    for i in 0..m.dropped.len() {
+        let flag = r.number(bytes, 1)
+        if flag > 1 || (flag == 0 && m.dropped[i]) { return .None }
+        m.dropped[i] = flag == 1
+    }
+    for _ in 0..depth { m.frames.push(WasmFrame { pc: r.number(bytes, 4).to_u32(), fp: r.number(bytes, 4).to_u32() }) }
+    if r.short || !p.chain_holds(m.frames, func, pc, fp, live) { return .None }
+    grow_slots(mut m.slots, live)
+    for i in 0..live { m.slots[i] = r.number(bytes, 8) }
+    let memory = std.bytes.Bytes.zeroed(pages * WASM_PAGE_BYTES)
+    let next: u64 = 0
+    while !r.short && r.at < bytes.len() {
+        let block = r.number(bytes, 4)
+        if r.short || block < next || block * WASM_SAVED_BLOCK >= memory.len() || bytes.len() - r.at < WASM_SAVED_BLOCK { return .None }
+        memory.copy_from_slice(block * WASM_SAVED_BLOCK, bytes, r.at, WASM_SAVED_BLOCK)
+        r.at += WASM_SAVED_BLOCK
+        next = block + 1
+    }
+    if r.short { return .None }
+    m.memory = memory.into_vec()
+    m.st.pc = pc
+    m.st.fp = fp
+    m.running = .Some(func.to_u32())
+    m.spent = head[8] & 0xffff_ffff
+    .Some(m)
+}
+
+/// Whether calls through the code lead from `func` to a host call that ends
+/// at `pc`, with each frame where its caller puts it.
+priv fn WasmProgram.chain_holds(p: WasmProgram, frames: Vec<WasmFrame>, func: u64, pc: u64, fp: u64, live: u64) -> bool {
+    if func < p.imported_funcs || func >= p.funcs.len() || frames[0] != (WasmFrame { pc: WASM_HOST_ENTRY, fp: 0 }) { return false }
+    let here = func
+    let base: u64 = 0
+    for depth in 1..=frames.len() {
+        let last = depth == frames.len()
+        let back = if last { pc } else { frames[depth].pc.to_u64() }
+        if (if last { fp } else { frames[depth].fp.to_u64() }) != base || back == 0 { return false }
+        if p.function_at(back) != .Some(here) || p.function_at(back - 1) != .Some(here) { return false }
+        let call = p.code[back - 1]
+        if last {
+            let outside = call.op is .CallHost
+            // A host function called through the table.
+            if call.op is .CallIndirect { for f in 0..p.imported_funcs { if p.funcs[f].ty.to_u64() == call.imm { outside = true } } }
+            return outside && live == base + p.funcs[here].frame.to_u64()
+        }
+        let below = if depth + 1 == frames.len() { pc } else { frames[depth + 1].pc.to_u64() }
+        let .Some(callee) = p.function_at(below) else { return false }
+        match call.op {
+            .Call => if call.imm != callee { return false },
+            .CallIndirect => if call.imm != p.funcs[callee].ty.to_u64() { return false },
+            _ => return false,
+        }
+        base += call.a.to_u64()
+        here = callee
+    }
+    false
+}

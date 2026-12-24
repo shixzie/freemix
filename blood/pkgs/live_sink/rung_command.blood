@@ -1,0 +1,100 @@
+namespace freemix.live_sink
+
+// One encoder of an adaptive ladder. Several of these must agree on the time
+// of every picture, sample and segment, also when one of them starts in the
+// middle of the show. By itself each FFmpeg would count from its own start and
+// then shift its file by its own encoder's delay:
+//
+// - Every rung's times are lifted by the same second, so nothing is negative
+//   and the transport stream writer has no reason to shift anything.
+// - A rung that starts later is told how much of the show came before it.
+
+/// What a rung carries. Its pipes still take both; the other is thrown away.
+@derive(Copy, Eq, Show)
+pub enum SinkParts { Both, Picture, Sound }
+
+@derive(Copy, Eq, Show)
+pub struct SinkRung {
+    pub parts: SinkParts = .Both
+    /// How many frames the ladder had been given before this encoder's first.
+    pub first_frame: u64 = 0
+    /// The number of the segment that begins with that frame.
+    pub first_segment: u64 = 0
+}
+
+/// The first frame at or after the start of segment `n`: where it is cut.
+priv fn rung_boundary(n: u64, seconds: u64, num: u64, den: u64) -> u64 { (n * seconds * num + den - 1) / den }
+
+/// The segment that begins exactly with frame `n`.
+priv fn rung_segment_at(n: u64, seconds: u64, num: u64, den: u64) -> Option<u64> {
+    if seconds == 0 || num == 0 || den == 0 { return .None }
+    let k = n * den / (seconds * num)
+    for s in [k, k + 1] { if rung_boundary(s, seconds, num, den) == n { return .Some(s) } }
+    .None
+}
+
+priv fn check_rung(spec: SinkSpec) fails { SinkError } {
+    let .Some(r) = spec.rung else { return }
+    let .Hls { seconds, .. } = spec.target else { fail SinkError.InvalidSpec { detail: "only HLS has rungs" } }
+    if spec.keyframe_s != seconds || spec.tracks.is_some() || spec.deep.is_some() { bad("a rung has one keyframe in each segment, two channels and 8 bits")? }
+    if r.first_segment > 1_000_000_000 || r.first_frame != rung_boundary(r.first_segment, seconds, spec.fps_num, spec.fps_den) {
+        bad("a rung starts at the start of a segment")?
+    }
+}
+
+/// Microseconds as seconds.
+priv fn rung_time(us: u64) -> str {
+    let part = "${us % 1_000_000}"
+    while part.len() < 6 { part = "0${part}" }
+    "${us / 1_000_000}.${part}"
+}
+
+priv fn rung_args(spec: SinkSpec, r: SinkRung) -> Vec<str> fails { SinkError } {
+    let .Hls { seconds, window, .. } = spec.target else { fail SinkError.InvalidSpec { detail: "only HLS has rungs" } }
+    let (width, height) = spec.encoded_size()
+    let rate = "${spec.fps_num}/${spec.fps_den}"
+    let start_us = (r.first_frame * spec.fps_den * 1_000_000 + spec.fps_num / 2) / spec.fps_num
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-stats_period", "0.5", "-y"]
+    let shift: Vec<str> = if r.first_frame > 0 { ["-itsoffset", rung_time(start_us)] } else { [] }
+    add(mut args, shift)
+    add(mut args, [
+        "-f", "rawvideo", "-pixel_format", raw_format(spec), "-video_size", "${spec.width}x${spec.height}",
+        "-framerate", rate.clone(), "-probesize", RAW_PROBE, "-i", "pipe:0",
+    ])
+    add(mut args, shift)
+    add(mut args, ["-f", "wav", "-ignore_length", "1", "-max_size", "${AUDIO_PACKET_SAMPLES * 8}", "-probesize", RAW_PROBE, "-i", "pipe:3"])
+    if r.parts != .Sound {
+        add(mut args, ["-map", "0:v:0", "-vf", picture_filter(spec), "-s", "${width}x${height}", "-pix_fmt", coded_format(spec)])
+        // A constant rate would fill the time before a late start with copies.
+        if r.first_frame > 0 { add(mut args, ["-fps_mode", "passthrough"]) } else { add(mut args, ["-r", rate, "-fps_mode", "cfr"]) }
+        add_encoder(mut args, spec)
+        let gop = (seconds * spec.fps_num + spec.fps_den - 1) / spec.fps_den
+        // The expression's clock starts at zero in every process. The first
+        // frame of a late one is up to a frame after its segment's exact time.
+        let late = start_us - std.num.min<u64>(start_us, r.first_segment * seconds * 1_000_000)
+        let clock = if late > 0 { "t+${rung_time(late + 1)}" } else { "t" }
+        add(mut args, [
+            "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k", "-bufsize:v", "${spec.video_kbps}k", "-g", "${gop}",
+            "-force_key_frames", "expr:gte(${clock},n_forced*${seconds})",
+        ])
+    }
+    if r.parts != .Picture { add(mut args, ["-map", "1:a:0", "-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2"]) }
+    let flags = if window == 0 { "independent_segments+temp_file" } else { "independent_segments+temp_file+delete_segments" }
+    // A cut needs a keyframe, and a rung with a picture has one per segment.
+    // Asking for a little less than that interval keeps rounding from ever
+    // joining two segments. Sound alone can be cut anywhere, so it is exact.
+    let least = if r.parts == .Sound { "${seconds}" } else { rung_time(seconds * 1_000_000 - 500_000) }
+    add(mut args, [
+        "-output_ts_offset", "1", "-f", "hls", "-hls_time", least, "-hls_list_size", "${window}", "-hls_flags", flags,
+        "-start_number", "${r.first_segment}",
+    ])
+    if window == 0 { add(mut args, ["-hls_playlist_type", "event"]) }
+    add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", "index.m3u8"])
+    // What nobody reads would fill its pipe and stop the other one.
+    match r.parts {
+        .Both => (),
+        .Picture => add(mut args, ["-map", "1:a:0", "-c:a", "copy", "-f", "null", "-"]),
+        .Sound => add(mut args, ["-map", "0:v:0", "-c:v", "copy", "-f", "null", "-"]),
+    }
+    args
+}

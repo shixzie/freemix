@@ -48,7 +48,7 @@ priv fn feed_frame(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, bus: Bus, move channels: Vec<bool>,
     width: u64, height: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if cache.linear.enabled {
         match (try float_feed(mut cache, show, project, sources, id, bus, channels.clone(), width, height, live_float())) {
             .Ok(frame) => {
@@ -86,7 +86,7 @@ priv fn feed_frame(
 priv fn output_frame(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, path: [u64], width: u64, height: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let scene: Option<freemix.types.SceneId> = .None
     for output in project.outputs {
         if output.id == id { scene = .Some(output.video_source) }
@@ -142,7 +142,7 @@ priv fn output_grid(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, cells: [freemix.model.LogicalMultiViewCell],
     path: [u64], width: u64, height: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if cells.len() == 0 || cells.len() > OUTPUT_CELLS { fail VideoError.InvalidOutput(id.value) }
     for i in 0..cells.len() {
         for j in 0..i { if cells[i] == cells[j] { fail VideoError.InvalidOutput(id.value) } }
@@ -199,6 +199,14 @@ pub fn render_output_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor } fails { VideoError } {
+    provide { Bands.Inline } { render_output_banded(mut cache, show, project, frames, id, width, height)? }
+}
+
+/// `render_output_local` with the work on light wherever `Bands` puts it.
+pub fn render_output_banded(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, Bands } fails { VideoError } {
     provide { Raster.Cpu, Raster.Accelerated } {
         output_frame(mut cache, show, project, frames, id, [], width, height)?
     }
@@ -209,5 +217,5 @@ pub fn render_output(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64,
 ) -> freemix.types.RawVideo fails { VideoError } {
-    provide { Raster.Cpu } { output_frame(mut cache, show, project, frames, id, [], width, height)? }
+    provide { Raster.Cpu, Bands.Inline } { output_frame(mut cache, show, project, frames, id, [], width, height)? }
 }

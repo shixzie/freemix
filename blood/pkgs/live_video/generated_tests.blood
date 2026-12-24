@@ -1,0 +1,98 @@
+namespace freemix.live_video
+
+// What color and test pattern layers cost once they are on air, counted in raster copies and heap bytes.
+// GPU residency needs a real device and is not covered here.
+
+priv const GEN_W: u64 = 640
+priv const GEN_H: u64 = 360
+priv const GEN_RASTER: u64 = GEN_W * GEN_H * 4
+
+/// A full-canvas color under a smaller test pattern.
+priv fn gen_show() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let under = box(0, 0, 640, 360)
+    under.source = .Input { id: freemix.switcher.input(1) }
+    let over = box(100, 40, 320, 180)
+    over.id = freemix.types.LayerId { value: 2 }
+    let (show, project) = rig([move under, move over])
+    project.settings.video.dims = freemix.types.VideoDimensions { width: GEN_W, height: GEN_H }
+    show.inputs[0].source = .Color { r: 12, g: 200, b: 77, a: 128 }
+    show.inputs[1].source = .Bars
+    (show, project)
+}
+
+priv fn gen_scene(mut cache: Cache, mut show: freemix.engine.ShowState, project: freemix.model.Project, frame: u64)
+    -> freemix.types.RawVideo fails { VideoError } {
+    show.current_frame = frame
+    render(mut cache, show, project, [], .Scene(freemix.types.SceneId { value: 1 }), GEN_W, GEN_H)?
+}
+
+/// Buffer copies and heap bytes of one read of an input as a scene does it, giving the raster back.
+priv fn gen_read(mut cache: Cache, mut show: freemix.engine.ShowState, project: freemix.model.Project, id: u64, frame: u64)
+    -> (u64, u64) fails { VideoError } {
+    show.current_frame = frame
+    let c = begin(mut cache, show, project, GEN_W, GEN_H)?
+    let copies = std.perf.buffer_copies()
+    let bytes = std.perf.heap_bytes()
+    let input = freemix.switcher.input(id)
+    let picture = provide { Raster.Cpu, Bands.Inline } { source_frame(mut cache, c, show, project, [], input, 0)? }
+    let cost = (std.perf.buffer_copies() - copies, std.perf.heap_bytes() - bytes)
+    give_back(mut cache, c, show, input, move picture)
+    cost
+}
+
+test "generated sources: a scene paints its color and test pattern once and then neither paints nor copies them" {
+    let (show, project) = gen_show()
+    let cache = Cache.new()
+    let before = std.perf.heap_bytes()
+    let _ = gen_scene(mut cache, mut show, project, 0)?
+    let first = std.perf.heap_bytes() - before
+    for frame in 1..30u64 {
+        before = std.perf.heap_bytes()
+        let _ = gen_scene(mut cache, mut show, project, frame)?
+        // At least the two source rasters are gone from the cost.
+        assert std.perf.heap_bytes() - before + 2 * GEN_RASTER <= first
+        assert cache.generated.len() == 2
+        for id in [1u64, 2] {
+            let (copies, bytes) = gen_read(mut cache, mut show, project, id, frame)?
+            assert copies == 0 && bytes < 16 * 1024
+        }
+    }
+}
+
+test "generated sources: reused rasters draw the same scene as new ones on every frame" {
+    let (show, project) = gen_show()
+    let cache = Cache.new()
+    // The marker wraps to the left and steps down on the way, and the clock also jumps.
+    for frame in [0u64, 1, 2, 7, 8, 9, 100, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 3, 2839, 2840, 0, 5000] {
+        assert gen_scene(mut cache, mut show, project, frame)? == gen_scene(mut Cache.new(), mut show, project, frame)?
+    }
+    // The raw pattern against its generator, mark for mark.
+    for frame in [5001u64, 5002, 16, 17] {
+        show.current_frame = frame
+        let c = begin(mut cache, show, project, GEN_W, GEN_H)?
+        assert cache.generated.any({ g => g.color is .None })
+        let got = bars(mut cache, c, project, 2)?
+        let want = freemix.sim.sim_render_video_sized(frame, project.settings.video.rate, GEN_W, GEN_H, 2) catch { _ => fail VideoError.InvalidCanvas }
+        assert got == want
+        give_back(mut cache, c, show, freemix.switcher.input(2), move got)
+    }
+}
+
+test "generated sources: edits show at once, changed layers are not kept, and few rasters are" {
+    let (show, project) = gen_show()
+    let cache = Cache.new()
+    for i in 0..20u64 {
+        show.inputs[0].source = .Color { r: (i * 9).to_u8(), g: 0, b: 0, a: 255 }
+        assert gen_scene(mut cache, mut show, project, i)?.data[0] == (i * 9).to_u8()
+        assert cache.generated.len() <= GENERATED_KEPT
+    }
+    let fresh = Cache.new()
+    let c = begin(mut fresh, show, project, GEN_W, GEN_H)?
+    let layer = show.scenes[0].layers[0].clone()
+    let scene = freemix.types.SceneId { value: 1 }
+    assert gives_back(fresh, c, show, project, [], scene, layer)
+    layer.key = .Some(.Luma(freemix.model.LumaLayerKey {}))
+    assert !gives_back(fresh, c, show, project, [], scene, layer)
+    show.inputs[0].lifecycle.paused = true
+    assert !gives_back(fresh, c, show, project, [], scene, show.scenes[0].layers[0])
+}

@@ -3,7 +3,7 @@ namespace freemixd_main
 // Launch approvals for OMT. Only the command line can open a connection or a
 // listener: a project may hold an OMT-bound input or output, never its address.
 
-pub const OMT_HELP: str = "  --omt-input ID=IP:PORT         receive one approved OMT source into a network input\n                                (repeat up to 8; needs --native-media; the project's own URL is not used)\n  --omt-input ID=NAME@IP         the same, with the port taken from --omt-discovery\n  --omt-input-preview ID         ask that source for its small preview pictures\n  --omt-input-quality ID=low|medium|high\n  --omt-output ID=IP:PORT        publish a project output, or `program`, on this address\n                                (repeat up to 24); ID may also be input-ID, guest-ID for a guest's\n                                return feed, or master or bus-A to bus-G for sound alone\n  --omt-output-name ID=NAME      its source name (default: Output ID)\n  --omt-output-mode ID=MODE      opaque (default) or alpha for transparency; the same in 16 bits:\n                                p216, pa16; compressed, which most other OMT software needs:\n                                vmx, vmx-alpha, vmx10, vmx10-alpha; or audio for only sound\n  --omt-allow-peer IP            a machine that may receive; required unless listening on loopback\n  --omt-discovery IP:PORT        list and announce sources on this OMT discovery server\n  --omt-advertise                also announce outputs on the local network by DNS-SD\n"
+pub const OMT_HELP: str = "  --omt-input ID=IP:PORT         receive one approved OMT source into a network input\n                                (repeat up to 8; needs --native-media; the project's own URL is not used)\n  --omt-input ID=NAME@IP         the same, with the port taken from --omt-discovery\n  --omt-input-preview ID         ask that source for its small preview pictures\n  --omt-input-quality ID=low|medium|high\n  --omt-input-ptz ID=PORT        control that source's camera through its OMT connection: passes\n                                VISCA over IP on from 127.0.0.1:PORT, as for --ptz ID=127.0.0.1:PORT\n  --omt-output ID=IP:PORT        publish a project output, or `program`, on this address\n                                (repeat up to 24); ID may also be input-ID, guest-ID for a guest's\n                                return feed, or master or bus-A to bus-G for sound alone\n  --omt-output-name ID=NAME      its source name (default: Output ID)\n  --omt-output-mode ID=MODE      vmx (default), vmx-alpha with transparency, or vmx10, vmx10-alpha\n                                in 10 bits: compressed, which other OMT software needs. Without\n                                compression, which few receivers take: opaque or alpha in 8 bits,\n                                p216 or pa16 in 16. audio sends only sound\n  --omt-allow-peer IP            a machine that may receive; required unless listening on loopback\n  --omt-discovery IP:PORT        list and announce sources on this OMT discovery server\n  --omt-advertise                also announce outputs on the local network by DNS-SD\n"
 
 pub const OMT_MAX_ROUTES: u64 = 8
 pub const OMT_MAX_SOURCES: u64 = 24
@@ -25,6 +25,8 @@ pub struct OmtInputGrant {
     pub name: Option<str> = .None
     pub preview: bool = false
     pub quality: OmtQualityChoice = .Default
+    /// The UDP port on this machine that its camera answers on.
+    pub ptz: Option<u16> = .None
 }
 
 @derive(Eq)
@@ -33,7 +35,7 @@ pub struct OmtOutputGrant {
     pub output: u64
     pub listen: std.sys.SocketAddr
     pub name: str
-    pub mode: OmtOutputMode = .Opaque
+    pub mode: OmtOutputMode = .Vmx
 }
 
 /// Nothing here may be persisted, advertised or repeated in an error.
@@ -52,6 +54,7 @@ priv struct OmtWords {
     qualities: Vec<(u64, OmtQualityChoice)> = []
     names: Vec<(u64, str)> = []
     modes: Vec<(u64, OmtOutputMode)> = []
+    cameras: Vec<(u64, u16)> = []
 }
 
 priv fn omt_refuse(message: str) -> freemix.daemon_arguments.ArgError {
@@ -60,7 +63,7 @@ priv fn omt_refuse(message: str) -> freemix.daemon_arguments.ArgError {
 
 priv fn is_omt_option(name: str) -> bool {
     match name {
-        "--omt-input" | "--omt-input-preview" | "--omt-input-quality" | "--omt-output" | "--omt-output-name"
+        "--omt-input" | "--omt-input-preview" | "--omt-input-quality" | "--omt-input-ptz" | "--omt-output" | "--omt-output-name"
             | "--omt-output-mode" | "--omt-allow-peer" | "--omt-discovery" | "--omt-advertise" => true,
         _ => false,
     }
@@ -149,6 +152,13 @@ priv fn omt_word(mut w: OmtWords, name: str, value: str) fails { freemix.daemon_
             }
             w.qualities.push((omt_number(name, id)?, quality))
         }
+        "--omt-input-ptz" => {
+            let (id, text) = omt_pair(name, value)?
+            let port = osc_number(text) ?? 0
+            if port == 0 || port > 65_535 { fail omt_refuse("${name} needs a port from 1 to 65535") }
+            if (w.cameras.any { c => c.1.to_u64() == port }) { fail omt_refuse("${name} needs a different port each time") }
+            w.cameras.push((omt_number(name, id)?, port.to_u16()))
+        }
         "--omt-output" => {
             let (id, place) = omt_pair(name, value)?
             let output = omt_route(name, id)?
@@ -160,7 +170,7 @@ priv fn omt_word(mut w: OmtWords, name: str, value: str) fails { freemix.daemon_
                 fail omt_refuse("${name} needs a different output and port each time")
             }
             w.launch.outputs.push(OmtOutputGrant {
-                output, listen, name: omt_source(output).title(), mode: if omt_source(output).sound_only() { .Audio } else { .Opaque }
+                output, listen, name: omt_source(output).title(), mode: if omt_source(output).sound_only() { .Audio } else { .Vmx }
             })
         }
         "--omt-output-name" => {
@@ -173,7 +183,7 @@ priv fn omt_word(mut w: OmtWords, name: str, value: str) fails { freemix.daemon_
             let mode: OmtOutputMode = match word {
                 "alpha" => .Alpha, "opaque" => .Opaque, "audio" => .Audio, "p216" => .Deep, "pa16" => .DeepAlpha,
                 "vmx" => .Vmx, "vmx-alpha" => .VmxAlpha, "vmx10" => .VmxDeep, "vmx10-alpha" => .VmxDeepAlpha,
-                _ => fail omt_refuse("${name} takes alpha, opaque, p216, pa16, vmx, vmx-alpha, vmx10, vmx10-alpha or audio"),
+                _ => fail omt_refuse("${name} takes vmx, vmx-alpha, vmx10, vmx10-alpha, opaque, alpha, p216, pa16 or audio"),
             }
             w.modes.push((omt_route(name, id)?, mode))
         }
@@ -204,6 +214,11 @@ priv fn omt_settle(move words: OmtWords) -> OmtLaunch fails { freemix.daemon_arg
         let known = false
         for g in mut w.launch.inputs { if g.input == id { g.quality = quality; known = true } }
         if !known { fail omt_refuse("--omt-input-quality has no matching --omt-input") }
+    }
+    for (id, port) in w.cameras {
+        let known = false
+        for g in mut w.launch.inputs { if g.input == id && g.ptz.is_none() { g.ptz = .Some(port); known = true } }
+        if !known { fail omt_refuse("--omt-input-ptz needs one --omt-input for each camera") }
     }
     for (id, name) in w.names {
         let known = false

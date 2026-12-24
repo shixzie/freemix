@@ -17,7 +17,7 @@ priv struct SettingsPane {
     buttons: Vec<(i64, Ref)>
 }
 
-priv fn build_settings_pane(root: Ref, picks: Ref) -> SettingsPane needs { OutputKit } {
+priv fn build_settings_pane(root: Ref, picks: Ref) -> SettingsPane needs { OutputKit, StudioWords } {
     let source = picker<str>(root, "Import from", "A settings file, or starter shortcuts for this show's inputs.", 16.0, 66.0, 316.0)
     let merge = picker<str>(root, "Conflicts", "What happens where the file and yours differ.", 340.0, 66.0, 320.0)
     let path = input_field(root, "Settings file", "Full path of a .fmsettings or .fmshortcuts file.", 20.0, 102.0, 636.0)
@@ -38,7 +38,7 @@ priv fn build_settings_pane(root: Ref, picks: Ref) -> SettingsPane needs { Outpu
 
 priv fn settings_pane_language(mut p: SettingsPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
 
-priv fn settings_pane_names(mut p: SettingsPane, s: SettingsDesk) needs { OutputKit } {
+priv fn settings_pane_names(mut p: SettingsPane, s: SettingsDesk) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     let sources: Vec<(str, str)> = [
@@ -87,7 +87,7 @@ priv fn settings_pane_collect(p: SettingsPane, mut s: SettingsDesk) needs { Outp
     })
 }
 
-priv fn paint_settings_pane(mut p: SettingsPane, s: SettingsDesk, d: SettingsDeskData) needs { OutputKit } {
+priv fn paint_settings_pane(mut p: SettingsPane, s: SettingsDesk, d: SettingsDeskData) needs { OutputKit, StudioWords } {
     if p.named.is_none() { put_field(p.name, s.choice.name) }
     settings_pane_names(mut p, s)
     let free = !settings_desk_running(s)

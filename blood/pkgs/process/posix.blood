@@ -12,6 +12,8 @@ priv const NS_PER_MS: u64 = 1_000_000
 /// How far to look for inheritable descriptors on a Linux without /proc.
 priv const INHERIT_SCAN: u64 = 65_536
 priv const F_GETFD: i32 = 1
+/// Linux only.
+priv const F_SETPIPE_SZ: i32 = 1031
 
 /// Milliseconds the end of a table waits for killed guards.
 priv const GUARD_LOOKS: u64 = 250
@@ -19,15 +21,27 @@ priv const GUARD_LOOKS: u64 = 250
 /// HUP, INT, QUIT, PIPE, ALRM and TERM: bit n - 1 for signal n.
 priv const ASKING_SIGNALS: u64 = 28679
 
+/// Names a guarded child to its guard. Everything the child starts inherits it, also across a new
+/// session, a double fork and an exec, where no group reaches and a parent link is cut. A subreaper
+/// would not do: it ends with this process, just when the guard is needed.
+priv const MARK_NAME: str = "FREEMIX_CHILD="
+
+/// Defines `e`: kills every process with one of the marks in `$$k`, one to a line, and looks again for
+/// what they started meanwhile. A mark ends in a dot, so none is the start of another. Linux tells the
+/// environment of our own processes in /proc. Elsewhere ps does, except for programs the system
+/// protects; the last filter is for the search itself.
+priv const SWEEP: str = "m() { if [ -r /proc/self/environ ]; then grep -lsF -e \"$$k\" /proc/[0-9]*/environ | tr -dc '0-9\\n'; else ps -axEww -o pid= -o command= | grep -F -e \"$$k\" | grep -vF 'grep -F' | awk '{print $$1}'; fi; }; e() { i=0; while [ $$i -lt 5 ]; do l=$$(m); [ -n \"$$l\" ] || break; kill -s KILL $$l; i=$$((i+1)); sleep 0.01 || break; done; }; "
+
 /// The guard of one child, run by /bin/sh. It leads the child's process group and holds nothing but
 /// the lifeline, whose other end only this process has. Whatever ends this process closes that end.
 ///
-/// The first line is the child's number, missing if this process died in between. After it the guard
-/// sleeps until end of file, asks the group to end, and kills it, itself included, once the child
-/// has gone or `$1` tenths of a second are over. Being the leader, it keeps the group's number from
-/// being reused for as long as it lives. It ignores the asking signals. They are also
-/// blocked when it starts, for a shell that keeps its mask (dash does not) until the trap is set.
-priv const GUARD: str = "trap '' HUP INT QUIT PIPE ALRM TERM; read -r p; read -r x; kill -s TERM 0; i=0; while [ $$i -lt $$1 ]; do [ -z \"$$p\" ] || kill -0 $$p || break; sleep 0.1 || sleep 1; i=$$((i+1)); done; kill -s KILL 0"
+/// Its own number and `$2` make the mark. The first line is the child's number, missing if this process died in between. After it the guard
+/// sleeps until end of file, asks the group to end, and kills it, whoever left it and itself
+/// included, once the child has gone or `$1` tenths of a second are over. Being the leader, it keeps
+/// the group's number from being reused for as long as it lives. It ignores the asking signals. They
+/// are also blocked when it starts, for a shell that keeps its mask (dash does not) until the trap
+/// is set.
+priv const GUARD: str = "trap '' HUP INT QUIT PIPE ALRM TERM; t=$$1; k=\"FREEMIX_CHILD=$$$$-$$2.\"; read -r p; read -r x; kill -s TERM 0; i=0; while [ $$i -lt $$t ]; do [ -z \"$$p\" ] || kill -0 $$p || break; sleep 0.1 || sleep 1; i=$$((i+1)); done; e; kill -s KILL 0"
 
 priv struct Child {
     id: u64
@@ -36,6 +50,8 @@ priv struct Child {
     group: i32 = 0
     /// Our child too, until it is reaped; -1 for none. Never reaped before the child it guards.
     guard: i32 = -1
+    /// What every process that came from it has in its environment; empty without a guard.
+    mark: str = ""
     /// Our end of the guard's lifeline.
     line: i32 = -1
     stdin: i32 = -1
@@ -57,7 +73,7 @@ priv struct Table {
     next: u64
     children: Vec<Child>
     ending: Ending = Ending {}
-    /// Killed guards of forgotten children, not reaped yet.
+    /// Killed guards of forgotten children and sweepers, not reaped yet.
     guards: Vec<i32> = []
 }
 
@@ -133,6 +149,9 @@ priv fn open_pipe(mut read: i32, mut write: i32, parent_reads: bool)
 
 priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
     if spec.stdin { open_pipe(mut e.in_child, mut e.in_parent, false)? }
+    if spec.stdin && spec.stdin_bytes > 0 && std.os.linux() {
+        let _ = try std.os.Libc.fcntl(e.in_parent, F_SETPIPE_SZ, std.num.min<u64>(spec.stdin_bytes, 1_048_576).to_i32())
+    }
     if spec.stdout { open_pipe(mut e.out_parent, mut e.out_child, true)? }
     open_pipe(mut e.err_parent, mut e.err_child, true)?
     match spec.extra {
@@ -207,13 +226,23 @@ priv fn fill_attrs(mut attrs: std.sys.SpawnAttrs, group: i32, blocked: bool) nee
     checked(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
 }
 
-priv fn spawn_with(spec: ProcSpec, e: Ends, group: i32, blocked: bool, mut actions: std.sys.SpawnActions, mut attrs: std.sys.SpawnAttrs) -> i32
+/// The environment `spec` asks for with `mark`, never with the mark of our own guard: what may
+/// outlive us must not be ended with us.
+priv fn marked_env(spec: ProcSpec, mark: str) -> Vec<str> needs { std.sys.ProcSys } {
+    let given: Vec<str> = if spec.env is .Some(e) { e.clone() } else { std.sys.inherited_env() }
+    let out: Vec<str> = []
+    for e in given { if !e.starts_with(MARK_NAME) { out.push(e.clone()) } }
+    if !mark.is_empty() { out.push("${MARK_NAME}${mark}") }
+    out
+}
+
+priv fn spawn_with(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: bool, mut actions: std.sys.SpawnActions, mut attrs: std.sys.SpawnAttrs) -> i32
     needs { std.sys.ProcSys } fails { std.os.Errno } {
     fill_actions(spec, e, mut actions)?
     fill_attrs(mut attrs, group, blocked)?
     let argv: Vec<str> = [spec.program.clone()]
     for a in spec.args { argv.push(a.clone()) }
-    let env: Vec<str> = if spec.env is .Some(given) { given.clone() } else { std.sys.inherited_env() }
+    let env = marked_env(spec, mark)
     let pid = std.sys.SpawnPid { value: 0 }
     let acts: std.sys.SpawnActions = actions
     let set: std.sys.SpawnAttrs = attrs
@@ -222,7 +251,7 @@ priv fn spawn_with(spec: ProcSpec, e: Ends, group: i32, blocked: bool, mut actio
     pid.value
 }
 
-priv fn spawn_child(spec: ProcSpec, e: Ends, group: i32, blocked: bool) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+priv fn spawn_child(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: bool) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
     let actions = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     checked(std.sys.ProcSys.actions_init(mut actions))?
@@ -231,7 +260,7 @@ priv fn spawn_child(spec: ProcSpec, e: Ends, group: i32, blocked: bool) -> i32 n
         let _ = std.sys.ProcSys.actions_destroy(mut actions)
         fail std.os.Errno { code: ready }
     }
-    let got: Result<i32, i32> = try { .Ok(spawn_with(spec, e, group, blocked, mut actions, mut attrs)?) } catch {
+    let got: Result<i32, i32> = try { .Ok(spawn_with(spec, mark, e, group, blocked, mut actions, mut attrs)?) } catch {
         std.os.Errno { code } => .Err(code),
     }
     let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
@@ -243,17 +272,17 @@ priv fn spawn_child(spec: ProcSpec, e: Ends, group: i32, blocked: bool) -> i32 n
 }
 
 /// Starts the guard of a child that is yet to come, so that no moment is left without one.
-priv fn spawn_guard(terminate_ms: u64, mut line: i32) -> i32
+priv fn spawn_guard(terminate_ms: u64, id: u64, mut line: i32) -> i32
     needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
     let mine = -1
     let theirs = -1
     let tenths = (std.num.min<u64>(terminate_ms, 86_400_000) + 99) / 100
     let spec = ProcSpec {
-        program: "/bin/sh", args: ["-c", GUARD, "freemix-guard", "${tenths}"], env: .Some(["PATH=/usr/bin:/bin"])
+        program: "/bin/sh", args: ["-c", "${SWEEP}${GUARD}", "freemix-guard", "${tenths}", "${id}"], env: .Some(["PATH=/usr/bin:/bin"])
     }
     let got: Result<i32, i32> = try {
         open_pipe(mut theirs, mut mine, false)?
-        .Ok(spawn_child(spec, Ends { in_child: theirs }, 0, true)?)
+        .Ok(spawn_child(spec, "", Ends { in_child: theirs }, 0, true)?)
     } catch {
         std.os.Errno { code } => .Err(code),
     }
@@ -268,6 +297,23 @@ priv fn spawn_guard(terminate_ms: u64, mut line: i32) -> i32
             fail std.os.Errno { code }
         }
     }
+}
+
+/// Kills what ended children left behind outside their groups, by a process that finishes even if
+/// this one dies now. It is ours to reap later.
+priv fn sweep_marked(mut t: Table, marks: Vec<str>) needs { std.sys.ProcSys } {
+    let wanted = ""
+    for mark in marks {
+        if mark.is_empty() { continue }
+        if !wanted.is_empty() { wanted.push("\n") }
+        wanted.push("${MARK_NAME}${mark}")
+    }
+    if wanted.is_empty() { return }
+    let spec = ProcSpec {
+        program: "/bin/sh", args: ["-c", "${SWEEP}k=$$1; e", "freemix-guard", wanted], env: .Some(["PATH=/usr/bin:/bin"])
+    }
+    let swept: Option<i32> = try { .Some(spawn_child(spec, "", Ends {}, 0, false)?) } catch { _ => .None }
+    if swept is .Some(pid) { t.guards.push(pid) }
 }
 
 /// Kills `guard`, our own unreaped child, and leaves it to `sweep`.
@@ -298,8 +344,10 @@ priv fn forget(mut t: Table, i: u64) needs { std.os.Libc, std.sys.ProcSys } {
     close_child(mut t.children[i])
     shut(mut t.children[i].line)
     let guard = t.children[i].guard
+    let mark = t.children[i].mark.clone()
     let _ = t.children.try_remove(i)
     drop_guard(mut t, guard)
+    sweep_marked(mut t, [mark])
     sweep(mut t)
 }
 
@@ -316,15 +364,17 @@ priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
     let guard = -1
     let line = -1
     let guarding = false
+    let mark = ""
     let got: Result<i32, i32> = try {
         keep_private()?
         open_ends(spec, mut e)?
         if spec.orphan is .End { terminate_ms } {
             guarding = true
-            guard = spawn_guard(terminate_ms, mut line)?
+            guard = spawn_guard(terminate_ms, t.next, mut line)?
+            mark = "${guard}-${t.next}."
             guarding = false
         }
-        .Ok(spawn_child(spec, e, if guard > 0 { guard } else { 0 }, false)?)
+        .Ok(spawn_child(spec, mark, e, if guard > 0 { guard } else { 0 }, false)?)
     } catch {
         std.os.Errno { code } => .Err(code),
     }
@@ -343,7 +393,7 @@ priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
             let id = t.next
             t.next += 1
             t.children.push(Child {
-                id, pid, group: if guard > 0 { guard } else { pid }, guard, line, stdin: e.in_parent, stdout: e.out_parent, errors: e.err_parent, extra: e.extra_parent,
+                id, pid, group: if guard > 0 { guard } else { pid }, guard, mark, line, stdin: e.in_parent, stdout: e.out_parent, errors: e.err_parent, extra: e.extra_parent,
                 has_stdin: spec.stdin, has_stdout: spec.stdout, extra_kind: spec.extra, limit: spec.stderr_limit
             })
             id
@@ -653,8 +703,11 @@ priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcS
                 t.guards.push(c.guard)
             }
         }
+        // One look for all of them, if there was anyone to leave something behind.
+        let marks: Vec<str> = t.children.map { c => c.mark.clone() }
+        sweep_marked(mut t, marks)
         t.children = []
-        // A killed shell ends within a few milliseconds.
+        // A killed shell ends within a few milliseconds, a sweeper after one more look.
         for _ in 0..GUARD_LOOKS {
             sweep(mut t)
             if t.guards.is_empty() { break }

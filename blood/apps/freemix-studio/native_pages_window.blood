@@ -22,7 +22,7 @@ priv struct NativePreview { cover: Ref, picture: Ref, text: TextLine, button: Re
     lang: freemix.ui.GuideLanguage = .En }
 
 /// Call after the Titles page is built, so that it lies above its list.
-priv fn build_native_preview(root: Ref, picks: Ref) -> NativePreview needs { OutputKit } {
+priv fn build_native_preview(root: Ref, picks: Ref) -> NativePreview needs { OutputKit, StudioWords } {
     let cover = text_line(root, 412.0, 116.0, 252.0)
     OutputKit.frame(cover.view, spot(412.0, 116.0, 252.0, 154.0))
     OutputKit.background(cover.view, OutputKit.window_color(OutputKit.color_class()))
@@ -40,7 +40,7 @@ priv fn build_native_preview(root: Ref, picks: Ref) -> NativePreview needs { Out
     NativePreview { cover: cover.view, picture, text, button }
 }
 
-priv fn paint_native_preview(mut p: NativePreview, n: NativeState) needs { OutputKit } {
+priv fn paint_native_preview(mut p: NativePreview, n: NativeState) needs { OutputKit, StudioWords } {
     if p.on != n.preview {
         p.on = n.preview
         for view in [p.cover, p.text.view] { OutputKit.hide(view, !p.on) }
@@ -70,7 +70,7 @@ priv fn paint_native_preview(mut p: NativePreview, n: NativeState) needs { Outpu
 }
 
 /// Fills the empty pages that `build_board` made.
-priv fn build_native_panes(b: Board) -> NativePanes needs { OutputKit, freemix.desktop.AppKit } fails { OutputsError } {
+priv fn build_native_panes(b: Board) -> NativePanes needs { OutputKit, StudioWords, freemix.desktop.AppKit } fails { OutputsError } {
     let designer = match (try build_designer_pane(b.win, b.natives[1], b.picks)) {
         .Ok(pane) => pane,
         .Err(_) => fail OutputsError.WindowUnavailable,
@@ -113,6 +113,11 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
         ("Settings", settings_desk_menu())].to_vec()
     for group in guide_author_menus() { out.push(group.clone()) }
     out.push(("Browser Pages", browser_desk_menu()))
+    out.push(("Data Feeds", feed_page_menu()))
+    out.push(("Control Surfaces", surface_page_menu()))
+    out.push(("Capture Nodes", relay_page_menu()))
+    out.push(("Statistics & Alerts", station_menu()))
+    out.push(("Scripts", scripts_page_menu()))
     out
 }
 
@@ -122,6 +127,7 @@ priv fn native_event(mut p: NativePanes, mut n: NativeState, page: WindowPage, v
     needs { OutputKit, freemix.desktop.AppKit } {
     if page == .Designer { return designer_event(mut p.designer, mut n.designer, win, app, event) }
     if page == .Keyframes { return keyframes_event(mut p.media.keys, mut n.keys.state, win, app, event) }
+    if page == .Browser { return browser_desk_event(mut n.browser, win, app, event) }
     if page != .Mixer { return false }
     let kind = OutputKit.kind(event)
     if kind != 1 && kind != 2 && kind != 6 { return false }
@@ -131,7 +137,7 @@ priv fn native_event(mut p: NativePanes, mut n: NativeState, page: WindowPage, v
 /// Offers a key or an extra mouse button to the saved shortcuts, on every
 /// page. Send the event on only for `Pass`.
 priv fn native_key(mut p: NativePanes, n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, chosen: u64, win: Ref, event: Ref, now: u64)
-    -> KeyAnswer needs { OutputKit, KeyKit } {
+    -> KeyAnswer needs { OutputKit, StudioWords, KeyKit } {
     if event_reading(OutputKit.kind(event)) == .Nothing { return .Pass }
     // Another window, sheet or panel keeps its own keys.
     let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
@@ -149,7 +155,7 @@ priv fn native_shortcut(request: KeymapRequest) -> freemix.studio_admin.OutputAc
 /// Handles one tag that `take_input` left to these pages and `media_press` did
 /// not take.
 priv fn native_press(mut p: NativePanes, mut n: NativeState, view: freemix.studio_admin.OutputView, chosen: u64, win: Ref, tag: i64, now: u64)
-    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit, KeyKit } {
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit, StudioWords, KeyKit } {
     if tag == TAG_UNDO || tag == TAG_REDO {
         native_history(mut n, view, tag == TAG_REDO)
         return .None
@@ -204,7 +210,7 @@ priv fn native_let_go(mut p: NativePanes, mut n: NativeState) {
 /// One pass: leaves the old page, lets hidden pages finish and paints the one
 /// on screen. Commands are added to `n.out`.
 priv fn native_pass(mut p: NativePanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, chosen: u64, now: u64)
-    needs { OutputKit, freemix.desktop.AppKit } {
+    needs { OutputKit, StudioWords, freemix.desktop.AppKit } {
     if p.page != page {
         media_collect(mut p.media, mut n, p.page)
         if p.page == .Designer {

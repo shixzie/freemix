@@ -1,0 +1,41 @@
+namespace freemix_studio_main
+
+// The one way from a text to the screen. Pages write English, or Spanish, or
+// both; `words` asks `StudioWords` for the language of a file, which is chosen
+// when Studio starts. What the operator typed and what devices are called
+// goes through `given` and is never translated.
+//
+// A choice in the Help menu switches every window to English or Spanish at
+// once. A language from a file takes effect at the next launch with `--lang`.
+
+pub service StudioWords default StudioWords.BuiltIn {
+    fn say(text: str) -> str;
+    /// The operator chose a built-in language: the file is not used any more,
+    /// but numbers are written as that language does.
+    fn built_in(tag: str);
+}
+
+pub layer StudioWords.BuiltIn: StudioWords {
+    fn say(text: str) -> str { text.clone() }
+    fn built_in(tag: str) {}
+}
+
+// A layer's step is one call, not a call in a call.
+priv fn studio_held(speech: freemix.catalog.CatalogSpeech) -> std.sync.Mutex<freemix.catalog.CatalogSpeech> { std.sync.Mutex.new(speech.clone()) }
+
+// A layer's step calls a named fn; the closure lives there.
+priv fn studio_say(state: std.sync.Mutex<freemix.catalog.CatalogSpeech>, text: str) -> str { state.with { mut s => s.say(text) } }
+priv fn studio_built_in(state: std.sync.Mutex<freemix.catalog.CatalogSpeech>, tag: str) { state.with { mut s => { s = freemix.catalog.catalog_numbers(tag) } } }
+
+pub layer StudioWords.Loaded(speech: freemix.catalog.CatalogSpeech): StudioWords {
+    let state: std.sync.Mutex<freemix.catalog.CatalogSpeech> = studio_held(speech)
+
+    fn say(text: str) -> str { studio_say(state, text) }
+    fn built_in(tag: str) { studio_built_in(state, tag) }
+}
+
+/// The speech for a loaded file in use, or one that only knows the numbers of
+/// the language Studio starts in.
+priv fn studio_speech(f: GuideFiles, language: freemix.ui.GuideLanguage = .En) -> freemix.catalog.CatalogSpeech {
+    if f.at is .Some(at) { freemix.catalog.catalog_speech(f.files[at], "studio") } else { freemix.catalog.catalog_numbers(if language == .Es { "es" } else { "en" }) }
+}

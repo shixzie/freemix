@@ -1,10 +1,10 @@
 namespace freemix.social
 
 // Reads one picture's bytes. Wire it over `http.ClientFetch` with
-// `social_https_config()`: that client resolves the name, refuses the request
-// if any answer is a private address, and then connects to one of the very
-// addresses it checked, so a name cannot change in between. It follows no
-// redirect; each one is checked here and becomes a request of its own.
+// `social_https_config()`, `SocialNet` and `SocialLookup`: they refuse the
+// request if any answer for the name is not public, and connect only to the
+// very addresses checked, so a name cannot change in between. The client
+// follows no redirect; each is checked here and becomes a request of its own.
 
 pub const PICTURE_MAX_BYTES: u64 = 5_242_880
 /// For the whole read, redirects included.

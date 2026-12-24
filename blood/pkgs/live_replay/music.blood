@@ -1,0 +1,69 @@
+namespace freemix.live_replay
+
+// Decodes the music of an export into the raw file that the exporter mixes
+// from. One child at a time, started and polled from the worker's loop.
+
+pub enum MusicStep {
+    Working
+    Done
+    Failed { detail: str }
+}
+
+/// What may be a music file. Playlists are not, because they name other files.
+priv const MUSIC_FORMATS: str = "wav,w64,aiff,caf,mp3,aac,flac,ogg,mov,mp4,m4a,matroska,webm"
+
+/// Starts writing the first sound track of `want.path`, resampled to 48 kHz stereo and cut to the exact
+/// samples, to `want.raw`.
+priv fn start_music(want: freemix.replay_io.MusicWant) -> Option<u64> needs { freemix.process.Processes } {
+    let args: Vec<str> = [
+        "-hide_banner", "-nostats", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", MUSIC_FORMATS.clone(),
+        "-i", "file:${want.path}", "-map", "0:a:0", "-vn", "-sn", "-dn", "-af",
+        "aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo,atrim=start_sample=${want.first}:end_sample=${want.first + want.count},asetpts=N/SR/TB",
+        "-f", "f32le", "-y", "file:${want.raw}",
+    ]
+    match (try freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args })) { .Ok(id) => .Some(id), .Err(_) => .None }
+}
+
+priv fn poll_music(id: u64) -> MusicStep needs { freemix.process.Processes } {
+    if (try freemix.process.Processes.poll_once(id)) is .Ok(st) {
+        match st.phase {
+            .Exited { exit: .Code { code: 0 } } => {
+                let _ = try freemix.process.Processes.release(id)
+                return .Done
+            }
+            .Exited { .. } => (),
+            _ => return .Working,
+        }
+    }
+    let _ = try freemix.process.Processes.abort(id)
+    .Failed { detail: "the file cannot be decoded" }
+}
+
+/// True while an export waits for its music.
+priv fn music_turn(mut w: Worker) -> bool needs { RecordingReader } {
+    let want = w.exporter.wanted_music()
+    if w.music is .Some((job, id)) {
+        if !(want is .Some(x) && x.job == job) {
+            RecordingReader.music_stop(id)
+            w.music = .None
+            return want.is_some()
+        }
+        match RecordingReader.music_poll(id) {
+            .Working => return true,
+            .Done => w.exporter.music_done(job, .None),
+            .Failed { detail } => w.exporter.music_done(job, .Some(detail)),
+        }
+        w.music = .None
+        return true
+    }
+    let .Some(x) = want else { return false }
+    if w.exporter.music_answered() { return true }
+    if RecordingReader.music_start(x) is .Some(id) { w.music = .Some((x.job, id)) }
+        else { w.exporter.music_done(x.job, .Some("the decoder cannot be started")) }
+    true
+}
+
+priv fn stop_music(mut w: Worker) needs { RecordingReader } {
+    if w.music is .Some((_, id)) { RecordingReader.music_stop(id) }
+    w.music = .None
+}

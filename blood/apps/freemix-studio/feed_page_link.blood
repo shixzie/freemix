@@ -1,0 +1,452 @@
+namespace freemix_studio_main
+
+// The Data Feeds page's session and its mount. The session has a connection of
+// its own, like Browser Pages. It reads the mappings, the sources and one
+// preview in turn, and sends every order at most once.
+
+priv const FEED_PAGE_JOB_ROOM: u64 = 8
+priv const FEED_PAGE_FRAME_ROOM: u64 = 2
+priv const FEED_LINK_COMMAND_MS: u64 = 8_000
+priv const FEED_LINK_POLL_MS: u64 = 1_000
+/// While the server's feed worker has not answered a preview or an order yet.
+priv const FEED_LINK_SOON_MS: u64 = 200
+
+priv enum FeedLinkJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Refresh
+    Look { look: Option<FeedPageLook> }
+    /// `epoch` is that of the picture the order was made on.
+    Send { epoch: u64, order: FeedPageOrder }
+}
+
+priv struct FeedLinkAnswer { token: u64, outcome: FeedPageOutcome }
+
+priv struct FeedLinkFrame { data: FeedPageData, answers: Vec<FeedLinkAnswer> = [] }
+
+priv struct FeedLinkSent { token: u64, request: freemix.protocol.FeedDeskRequest, until_ms: u64 }
+
+priv struct FeedLink {
+    nonce: str
+    phase: PluginLinkPhase = .Idle
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    serial: u64 = 0
+    // The last whole round of answers.
+    run: u64 = 0
+    mappings: Vec<freemix.protocol.FeedDeskMapping> = []
+    sources: Vec<freemix.protocol.FeedDeskSource> = []
+    preview: Option<freemix.protocol.FeedDeskPreview> = .None
+    current: bool = false
+    look: Option<FeedPageLook> = .None
+    // The round under way. `next` is what to ask after `ask` is answered.
+    next: Option<freemix.protocol.FeedDeskAsk> = .None
+    ask: Option<(freemix.protocol.FeedDeskRequest, u64)> = .None
+    part: Vec<freemix.protocol.FeedDeskMapping> = []
+    part_sources: Vec<freemix.protocol.FeedDeskSource> = []
+    part_run: u64 = 0
+    poll_at: u64 = 0
+    sent: Option<FeedLinkSent> = .None
+    last_token: u64 = 0
+    answers: Vec<FeedLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line. A live session drops them at once:
+    // one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every request's name.
+priv fn new_feed_link(nonce: str) -> FeedLink { FeedLink { nonce: nonce.clone() } }
+
+priv fn feed_link_report(mut s: FeedLink, token: u64, outcome: FeedPageOutcome) {
+    s.answers.push(FeedLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+priv fn feed_link_write(s: FeedLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn feed_link_offline(mut s: FeedLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.mappings = []
+    s.sources = []
+    s.preview = .None
+    s.run = 0
+    s.current = false
+    s.ask = .None
+    s.next = .None
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= PLUGIN_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = freemix.ui.guide_text(en, es)
+    s.changed = true
+}
+
+priv fn feed_link_lost(mut s: FeedLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    feed_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn feed_link_greet(mut s: FeedLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext, so it stays on this computer.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return feed_link_offline(mut s, "Data feeds work only over local control.", "Las fuentes de datos solo funcionan con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return feed_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return feed_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !feed_link_write(s, "Bearer ${target.token}\n") || !feed_link_write(s, hello) { feed_link_lost(mut s, now_ms) }
+}
+
+/// Begins a new round of reads at `at_ms`. What was half read is dropped.
+priv fn feed_link_again(mut s: FeedLink, at_ms: u64) {
+    s.ask = .None
+    s.next = .None
+    s.part = []
+    s.part_sources = []
+    s.poll_at = at_ms
+}
+
+/// Advances the session without waiting. Call it every few milliseconds.
+priv fn feed_link_step(mut s: FeedLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        feed_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PLUGIN_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return feed_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            feed_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            if s.phase == .Greeting && s.server.is_none() {
+                return feed_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return feed_link_lost(mut s, now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= PLUGIN_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= PLUGIN_LINK_GREET_MS) {
+        return feed_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && now_ms >= sent.until_ms { feed_link_settle(mut s, .Unknown, now_ms) }
+    if s.sent.is_some() { return }
+    if !s.wanted {
+        if now_ms.saturating_sub(s.hidden_at) >= PLUGIN_LINK_HIDDEN_MS {
+            feed_link_offline(mut s, "", "", now_ms)
+            s.attempts = 0
+            s.stopped = false
+        }
+        return
+    }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.1) < PLUGIN_LINK_ASK_MS { return }
+        feed_link_again(mut s, now_ms)
+    }
+    if s.next.is_none() {
+        if now_ms < s.poll_at { return }
+        s.part = []
+        s.part_sources = []
+        s.next = .Some(.Mappings { start: 0 })
+    }
+    let .Some(ask) = s.next.take() else { return }
+    s.serial += 1
+    let request = freemix.protocol.FeedDeskRequest { request_id: "${s.nonce}-feeds-read-${s.serial}", ask }
+    let line = freemix.protocol.encode_client_line(.FeedDeskRequest(request.clone())) catch { _ => return feed_link_again(mut s, now_ms.saturating_add(PLUGIN_LINK_REST_MS)) }
+    s.ask = .Some((request, now_ms))
+    if !feed_link_write(s, line) { feed_link_lost(mut s, now_ms) }
+}
+
+/// The round is over: the page gets all of it at once.
+priv fn feed_link_round(mut s: FeedLink, preview: Option<freemix.protocol.FeedDeskPreview>, now_ms: u64) {
+    let waits = preview is .Some(p) && !p.ready
+    for row in s.part { if row.detail is .Some(d) && d.waiting { waits = true } }
+    // The old preview stays until the new one is ready.
+    if preview is .Some(p) && p.ready { s.preview = .Some(p.clone()) } else if preview.is_none() { s.preview = .None }
+    s.run = s.part_run
+    s.mappings = s.part.clone()
+    s.sources = s.part_sources.clone()
+    s.current = true
+    s.problem = freemix.ui.guide_text("", "")
+    s.changed = true
+    feed_link_again(mut s, now_ms.saturating_add(if waits { FEED_LINK_SOON_MS } else { FEED_LINK_POLL_MS }))
+}
+
+priv fn feed_link_read(mut s: FeedLink, message: freemix.protocol.FeedDeskMessage, now_ms: u64) {
+    s.ask = .None
+    match message.reply {
+        .Mappings { start, rows, .. } => {
+            // The pages of one round are from one run of the feeds.
+            if start == 0 { s.part_run = message.run } else if s.part_run != message.run { return feed_link_again(mut s, now_ms) }
+            for row in rows { s.part.push(row.clone()) }
+            s.next = .Some(if message.next_start() is .Some(at) { .Mappings { start: at } } else { .Sources { start: 0 } })
+        }
+        .Sources { rows, .. } => {
+            if s.part_run != message.run { return feed_link_again(mut s, now_ms) }
+            for row in rows { s.part_sources.push(row.clone()) }
+            if message.next_start() is .Some(at) {
+                s.next = .Some(.Sources { start: at })
+                return
+            }
+            if s.look is .Some(look) {
+                for row in s.part {
+                    if row.id == look.mapping {
+                        s.next = .Some(.Preview { mapping: look.mapping.clone(), row: look.row })
+                        return
+                    }
+                }
+            }
+            feed_link_round(mut s, .None, now_ms)
+        }
+        .Preview { preview } => feed_link_round(mut s, .Some(preview.clone()), now_ms),
+        .Refused { fault } => {
+            // The states are good even when a preview cannot be had.
+            if s.part_run != 0 && !s.part.is_empty() && fault != .Denied { return feed_link_round(mut s, .None, now_ms) }
+            s.current = false
+            s.problem = feed_page_fault(fault)
+            s.changed = true
+            feed_link_again(mut s, now_ms.saturating_add(PLUGIN_LINK_REST_MS))
+        }
+        .Taken { .. } => feed_link_again(mut s, now_ms.saturating_add(FEED_LINK_POLL_MS)),
+    }
+}
+
+priv fn feed_link_accept(mut s: FeedLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => return feed_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms)
+    }
+    let .Server(message) = frame else { return }
+    match move message {
+        .HandshakeResponse(response) => {
+            if response.outcome is .Rejected { .. } {
+                return feed_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+            }
+            if s.phase != .Greeting || s.server.is_some() { return feed_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms) }
+            s.role = .Some(response.granted_role)
+            s.server = .Some(response.server.clone())
+        }
+        .Snapshot(_) => {
+            if s.phase == .Live { return }
+            if s.server.is_none() { return feed_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+            s.phase = .Live
+            s.problem = freemix.ui.guide_text("", "")
+            s.changed = true
+            feed_link_again(mut s, 0)
+        }
+        .Heartbeat(beat) => {
+            if s.server != .Some(beat.server.clone()) { return feed_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+            if s.phase == .Live { s.attempts = 0 }
+            let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                freemix.protocol.HeartbeatAcknowledgementMessage {
+                    server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                })) catch { _ => return }
+            if !feed_link_write(s, answer) { feed_link_lost(mut s, now_ms) }
+        }
+        .FeedDesk(reply) => {
+            if s.server != .Some(reply.server.clone()) || (try reply.validate()).is_err() { return }
+            if s.sent is .Some(sent) && reply.answers(sent.request) {
+                match reply.reply {
+                    .Taken { serial, .. } => feed_link_settle(mut s, .Taken { serial }, now_ms),
+                    .Refused { fault } => feed_link_settle(mut s, .Refused { fault }, now_ms),
+                    _ => (),
+                }
+                return
+            }
+            if s.ask is .Some(ask) && reply.answers(ask.0) { feed_link_read(mut s, reply, now_ms) }
+        }
+        .Error(error) => {
+            if s.phase == .Greeting {
+                return feed_link_offline(mut s, "The server refused the data feed session.", "El servidor rechazó la sesión de fuentes de datos.", now_ms, true)
+            }
+            let .Some(id) = error.request_id else { return }
+            let code = error.error.code
+            if s.sent is .Some(sent) && sent.request.request_id == id {
+                // Only these are answered before the order is looked at.
+                let outcome: FeedPageOutcome = if code == "permission_denied" { .Refused { fault: .Denied } } else if code == "resource_exhausted" { .Unsent } else { .Unknown }
+                return feed_link_settle(mut s, outcome, now_ms)
+            }
+            if s.ask is .Some(ask) && ask.0.request_id == id {
+                feed_link_again(mut s, now_ms.saturating_add(PLUGIN_LINK_REST_MS))
+                if code == "resource_exhausted" { return }
+                s.current = false
+                s.problem = freemix.ui.guide_text("The server does not answer about data feeds.", "El servidor no responde sobre fuentes de datos.")
+                s.changed = true
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn feed_link_settle(mut s: FeedLink, outcome: FeedPageOutcome, now_ms: u64) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds.
+    s.current = false
+    feed_link_again(mut s, now_ms)
+    feed_link_report(mut s, sent.token, outcome)
+}
+
+priv fn feed_link_send(mut s: FeedLink, epoch: u64, order: FeedPageOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke, or sent already.
+    if epoch != s.epoch || order.token <= s.last_token { return }
+    s.last_token = order.token
+    if s.phase != .Live || s.sent.is_some() { return feed_link_report(mut s, order.token, .Unsent) }
+    let request = freemix.protocol.FeedDeskRequest { request_id: "${s.nonce}-feeds-${order.token}", ask: .Change { order: order.order.clone() } }
+    let line = freemix.protocol.encode_client_line(.FeedDeskRequest(request.clone())) catch { _ => return feed_link_report(mut s, order.token, .Unsent) }
+    // An answer to a read that is out describes the time before the order.
+    feed_link_again(mut s, now_ms)
+    s.sent = .Some(FeedLinkSent { token: order.token, request, until_ms: now_ms.saturating_add(FEED_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !feed_link_write(s, line) { feed_link_lost(mut s, now_ms) }
+}
+
+priv fn feed_link_job(mut s: FeedLink, job: FeedLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let retry = false
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            retry = visible
+        }
+        .Refresh => {
+            retry = true
+            if s.sent.is_none() { feed_link_again(mut s, now_ms) }
+        }
+        .Look { look } => {
+            if s.look == look { return }
+            s.look = look.clone()
+            if s.sent.is_none() { feed_link_again(mut s, now_ms) }
+        }
+        .Send { epoch, order } => feed_link_send(mut s, epoch, order, now_ms),
+    }
+    if retry && s.phase == .Idle {
+        s.stopped = false
+        s.attempts = 0
+        s.retry_at = now_ms
+        s.problem = freemix.ui.guide_text("", "")
+    }
+    s.changed = true
+}
+
+priv fn feed_link_frame(s: FeedLink) -> FeedLinkFrame {
+    let answers: Vec<FeedLinkAnswer> = []
+    for a in s.answers { answers.push(FeedLinkAnswer { token: a.token, outcome: a.outcome.clone() }) }
+    FeedLinkFrame { data: FeedPageData { online: s.phase == .Live, epoch: s.epoch, role: s.role, problem: s.problem.clone(), current: s.current, run: s.run,
+        mappings: s.mappings.clone(), sources: s.sources.clone(), preview: s.preview.clone() }, answers }
+}
+
+/// Owns the session until `jobs` is closed. Nothing that still waits then is sent.
+priv fn feed_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<FeedLinkJob>, frames: std.sync.Channel<FeedLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_feed_link(nonce)
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..FEED_PAGE_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => feed_link_job(mut s, job, now),
+                    .Err(.Closed) => {
+                        freemix.client.ClientTransport.reset()
+                        return
+                    }
+                    .Err(.Empty) => break,
+                }
+            }
+            feed_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(feed_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch {
+                _ => {
+                    freemix.client.ClientTransport.reset()
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The page and what it knows of its session. Main thread.
+priv struct FeedPageMount {
+    state: FeedPageState = FeedPageState {}
+    data: FeedPageData = FeedPageData {}
+    told: bool = false
+    looked: Option<FeedPageLook> = .None
+}
+
+priv fn feed_mount_take(mut m: FeedPageMount, move frame: FeedLinkFrame, now_ms: u64) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
+        for answer in frame.answers { feed_page_answer(mut m.state, m.data, answer.token, answer.outcome, now_ms) }
+    }
+    m.data = frame.data.clone()
+    feed_page_sync(mut m.state, m.data, now_ms)
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+priv fn feed_mount_pull(mut m: FeedPageMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<FeedLinkJob>, frames: std.sync.Channel<FeedLinkFrame>) {
+    while frames.try_recv() is .Ok(frame) { feed_mount_take(mut m, move frame, now_ms) }
+    feed_page_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || feed_page_open(m.state)
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+    let look = feed_page_wanted(m.state, m.data)
+    if look != m.looked && jobs.try_send(.Look { look: look.clone() }) is .Ok(_) { m.looked = look }
+}
+
+priv fn feed_mount_press(mut m: FeedPageMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<FeedLinkJob>) {
+    if tag == DF_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let .Some(order) = feed_page_press(mut m.state, m.data, tag, now_ms) else { return }
+    let token = order.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, order: move order }) is .Err(_) { feed_page_answer(mut m.state, m.data, token, .Unsent, now_ms) }
+}
+
+/// Call after the worker has ended. Nothing here is saved, so nothing is lost.
+priv fn feed_mount_end(mut m: FeedPageMount, frames: std.sync.Channel<FeedLinkFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.state = FeedPageState {}
+    m.data = FeedPageData {}
+}
+
+priv fn feed_mount_reported(m: FeedPageMount) -> bool {
+    if !m.data.problem.en.is_empty() { return true }
+    m.data.online && m.data.current && (feed_page_wanted(m.state, m.data).is_none() || feed_page_preview(m.state, m.data).is_some())
+}

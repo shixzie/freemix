@@ -29,18 +29,18 @@ priv fn picker_face(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, b
     faces.push(Face { view: line.view, text: freemix.ui.guide_text(en, es) })
 }
 
-priv fn picker_button(root: Ref, picks: Ref, mut buttons: Vec<(ProjectPickerPress, Ref)>, press: ProjectPickerPress, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn picker_button(root: Ref, picks: Ref, mut buttons: Vec<(ProjectPickerPress, Ref)>, press: ProjectPickerPress, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     buttons.push((press, push_button(root, picks, "", picker_press_tag(press), spot(x, top, w, 28.0))))
 }
 
-priv fn picker_check(root: Ref, picks: Ref, mut buttons: Vec<(ProjectPickerPress, Ref)>, press: ProjectPickerPress, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn picker_check(root: Ref, picks: Ref, mut buttons: Vec<(ProjectPickerPress, Ref)>, press: ProjectPickerPress, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = check_box(root, picks, "", spot(x, top, w, 22.0))
     OutputKit.set_tag(view, picker_press_tag(press))
     buttons.push((press, view))
 }
 
 // Views join the window in reading order, which is also the Tab order.
-priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit } fails { OutputsError } {
+priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit, StudioWords } fails { OutputsError } {
     let area = Box { x: 0.0, y: 0.0, w: OUT_W, h: OUT_H }
     let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
         fail OutputsError.WindowUnavailable
@@ -95,10 +95,10 @@ priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit } fails 
 }
 
 /// Menu rows: the title of the menu, then its presses with their keys.
-priv fn picker_menus(lang: freemix.ui.GuideLanguage, picks: Ref) -> Ref needs { OutputKit } {
+priv fn picker_menus(lang: freemix.ui.GuideLanguage, picks: Ref) -> Ref needs { OutputKit, StudioWords } {
     let command = 0x100000u64
     let shift = 0x20000u64
-    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
+    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
     let files: [(ProjectPickerPress, str, u64); 9] = [
         (.New, "n", command), (.FromTemplate, "n", command | shift), (.Open, "o", command), (.SaveAs, "s", command | shift), (.SaveTemplate, "", 0),
         (.Recheck, "r", command | shift), (.Relink, "l", command), (.Launch, "r", command), (.Cancel, ".", command),
@@ -109,7 +109,7 @@ priv fn picker_menus(lang: freemix.ui.GuideLanguage, picks: Ref) -> Ref needs { 
             1 => freemix.ui.guide_text("File", "Archivo"),
             _ => freemix.ui.guide_text("Edit", "Edición"),
         }
-        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title.pick(lang)), select_name("addObject:"), words(""))
+        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title.pick(lang)), select_name("addObject:"), given(""))
         let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(title.pick(lang))))
         OutputKit.submenu(holder, menu)
         OutputKit.add_item(bar, holder)
@@ -134,13 +134,13 @@ priv fn picker_menus(lang: freemix.ui.GuideLanguage, picks: Ref) -> Ref needs { 
     bar
 }
 
-priv fn picker_describe(view: Ref, spoken: freemix.ui.GuideText, hint: freemix.ui.GuideText, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn picker_describe(view: Ref, spoken: freemix.ui.GuideText, hint: freemix.ui.GuideText, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     OutputKit.speak(view, words(spoken.pick(lang)))
     OutputKit.tip(view, words(hint.pick(lang)))
 }
 
 // Fixed words, only when the language changes.
-priv fn picker_name_controls(mut w: ProjectPickerWindow, app: Ref, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn picker_name_controls(mut w: ProjectPickerWindow, app: Ref, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     if w.named == .Some(lang) { return }
     w.named = .Some(lang)
     for face in w.faces { OutputKit.set_text(face.view, words(face.text.pick(lang))) }
@@ -161,7 +161,7 @@ priv fn picker_name_controls(mut w: ProjectPickerWindow, app: Ref, lang: freemix
     OutputKit.main_menu(app, picker_menus(lang, w.picks))
 }
 
-priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: ProjectPicker) needs { OutputKit } {
+priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: ProjectPicker) needs { OutputKit, StudioWords } {
     let lang = state.form.lang
     picker_name_controls(mut w, app, lang)
     pick_value(w.language, lang)
@@ -209,7 +209,7 @@ priv fn picker_presses(w: ProjectPickerWindow) -> Vec<ProjectPickerPress> needs 
 }
 
 priv fn picker_pump(app: Ref, first_wait: f64) needs { OutputKit } {
-    let mode = words("kCFRunLoopDefaultMode")
+    let mode = given("kCFRunLoopDefaultMode")
     let wait = first_wait
     for _ in 0..32 {
         let until = OutputKit.until(OutputKit.date_class(), wait)
@@ -222,7 +222,7 @@ priv fn picker_pump(app: Ref, first_wait: f64) needs { OutputKit } {
 /// Runs the window until it ends, or until a cancelled operation has answered.
 /// Closing a channel is final, so the next operation then needs a new `stop`.
 priv fn drive_project_picker(mut d: ProjectPickerDrive, mut w: ProjectPickerWindow, app: Ref, orders: std.sync.Channel<ProjectPickerOrder>,
-    answers: std.sync.Channel<ProjectPickerAnswer>, stop: std.sync.Channel<bool>) needs { OutputKit, ProjectPanels } {
+    answers: std.sync.Channel<ProjectPickerAnswer>, stop: std.sync.Channel<bool>) needs { OutputKit, StudioWords, ProjectPanels } {
     loop {
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
@@ -261,7 +261,7 @@ priv fn drive_project_picker(mut d: ProjectPickerDrive, mut w: ProjectPickerWind
 /// nothing is remembered. When this returns, no project is locked, no file work
 /// runs and the window is closed. Main thread only.
 priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
-    needs { OutputKit, ProjectPanelKit, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { OutputsError } {
+    needs { OutputKit, StudioWords, ProjectPanelKit, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let pool = OutputKit.pool()
@@ -299,7 +299,7 @@ priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
         OutputKit.close(w.win)
         // Menu items do not keep their target. The next window brings its own
         // menus; until then none may point at the array released here.
-        OutputKit.main_menu(app, OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(""))))
+        OutputKit.main_menu(app, OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given(""))))
         // Lets the closed window leave the screen while the daemon starts.
         picker_pump(app, 0.0)
         if d.end is .Some(end) { end.launch.clone() } else { .None }

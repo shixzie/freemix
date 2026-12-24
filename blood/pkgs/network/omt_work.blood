@@ -9,8 +9,10 @@ namespace freemix.network
 // newest picture, so a slow machine drops pictures and never queues them up.
 // An answer from before a new connection, `renew` or `retire` is thrown away.
 
-/// Pictures of one input that wait for the show.
-priv const OMT_READY_PICTURES: u64 = 3
+/// Pictures of one input that wait for the show, which may tick four times
+/// slower than the source. Large ones are fewer.
+priv const OMT_READY_PICTURES: u64 = 8
+priv const OMT_READY_LARGE: u64 = 3
 
 /// What a shown picture becomes. Outputs that want the same share the work.
 @derive(Copy, Eq)
@@ -219,7 +221,7 @@ priv fn omt_keep_picture(mut row: OmtHubInput, ticket: OmtTicket, move picture: 
         row.unsupported += 1
         return
     }
-    if row.ready.len() >= OMT_READY_PICTURES {
+    if row.ready.len() >= (if p.data.len() > 16_777_216 { OMT_READY_LARGE } else { OMT_READY_PICTURES }) {
         let _ = row.ready.try_remove(0)
         row.late += 1
     }

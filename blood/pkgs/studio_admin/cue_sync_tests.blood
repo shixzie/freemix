@@ -354,6 +354,7 @@ priv fn ct_reply(show: CtShow, query: freemix.protocol.CueDeskQuery) -> freemix.
             .Some(i) => .List { status: show.lists[i].0.clone(), cues: ct_cues(show.lists[i].0.cues.to_u64(), show.lists[i].1) },
             .None => .UnknownList { list },
         },
+        .Preview { list, .. } => .UnknownList { list },
     }
 }
 

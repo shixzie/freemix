@@ -1,0 +1,312 @@
+namespace freemix.replay_io
+
+// What editors get besides movies: a cut list of every exported reel, and for
+// each recording session two files beside its manifest that name the events,
+// tags, bins and reels made from it. The session's own manifest and list have
+// another writer and are never touched.
+
+/// Frames `[first, end)` of a file, for `count` frames of the output that begin at `at`.
+priv struct CutRun { recording: u64, first: u64, end: u64, at: u64, count: u64, held: bool = false }
+
+priv fn colour_word(c: Option<freemix.replay.EventColour>) -> str {
+    match c {
+        .Some(.Red) => "RED", .Some(.Orange) => "ORANGE", .Some(.Yellow) => "YELLOW", .Some(.Green) => "GREEN", .Some(.Blue) => "BLUE"
+        .Some(.Purple) => "PURPLE", .Some(.Pink) => "PINK", _ => "WHITE"
+    }
+}
+
+priv fn bin_names(s: ReplayStore, ids: Vec<freemix.replay.FolderId>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids { if freemix.replay.EventDatabase.folder(s.state.events, id) is .Some(f) { out.push(f.name.clone()) } }
+    out
+}
+
+/// What the list says of an event. One note for each tag, since a tag may hold any separator.
+priv fn event_notes(s: ReplayStore, e: freemix.replay.ReplayEvent) -> Vec<str> {
+    let out: Vec<str> = ["FREEMIX EVENT ID: ${e.id.value}"]
+    let g = e.graded()
+    for t in e.tags { out.push("FREEMIX TAG: ${t}") }
+    if g.rating > 0 { out.push("FREEMIX RATING: ${g.rating}") }
+    if g.keeper { out.push("FREEMIX KEEPER") }
+    for b in bin_names(s, e.folders) { out.push("FREEMIX BIN: ${b}") }
+    out
+}
+
+/// The label in the file itself, whose timecode runs on over frames that it lacks.
+priv fn loose_notes(r: freemix.replay.RecordingRef, notes: Vec<str>) -> Vec<str> {
+    let out = notes.clone()
+    if r.loose is .Some(n) { out.push("FREEMIX APPROXIMATE: UP TO ${n} FRAMES EARLY OR LATE") }
+    out
+}
+
+/// Files with the sender's own clock carry no label, so theirs begins at zero.
+priv fn file_label(r: freemix.replay.RecordingRef, frame: u64) -> u64 { if r.loose is .Some(_) { frame } else { r.zero_timecode + r.start + frame } }
+
+/// Which file frame each output frame shows. In real time, a run ends where the file lacks frames.
+priv fn clip_runs(s: ReplayStore, c: freemix.replay.CompiledClip, rate: freemix.replay.ReelFrameRate, frames: u64) -> Vec<CutRun> {
+    let real_time = c.speed.is_real_time() && !c.reverse
+    let out: Vec<CutRun> = []
+    for k in 0..frames {
+        let at = freemix.replay.CompiledClip.source_time(c, k, rate)
+        let found: Option<(u64, u64, bool)> = .None
+        for i in 0..s.state.recordings.len() {
+            let r = s.state.recordings[i]
+            if freemix.replay.recorded_camera(r.input) != .Some(c.angle) || at < r.range().start_ns || at >= r.range().end_ns { continue }
+            let offset = r.offset_at(at)
+            let first = offset
+            while first > r.start && r.frame_of(first).is_none() { first -= 1 }
+            found = .Some((i, r.frame_of(first) ?? 0, first != offset))
+        }
+        let .Some((i, frame, held)) = found else { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].recording == i && out[last - 1].at + out[last - 1].count == k {
+            let run = out[last - 1]
+            if !real_time || (if held { run.held && run.first == frame } else { !run.held && run.end == frame }) {
+                out[last - 1].count += 1
+                out[last - 1].first = std.num.min<u64>(run.first, frame)
+                out[last - 1].end = std.num.max<u64>(run.end, frame + 1)
+                continue
+            }
+        }
+        out.push(CutRun { recording: i, first: frame, end: frame + 1, at: k, count: 1, held })
+    }
+    out
+}
+
+/// The reel as an editor would cut it from the recordings. Clips from the replay store have reel AX.
+priv fn reel_rows(s: ReplayStore, reel: freemix.replay.CompiledReel) -> Vec<freemix.record.CutRow> {
+    let rows: Vec<freemix.record.CutRow> = []
+    for i in 0..reel.clips.len() {
+        let c = reel.clips[i]
+        // A dissolve belongs to the clip that comes in.
+        let end = if i + 1 < reel.clips.len() { reel.clips[i + 1].output_start } else { c.output_end() }
+        let frames = end - c.output_start
+        if frames == 0 { continue }
+        let event = freemix.replay.EventDatabase.event(s.state.events, c.event_id)
+        let name = if event is .Some(e) { e.name.clone() } else { "" }
+        let notes: Vec<str> = ["FREEMIX CLIP ID: ${c.id.value}"]
+        if event is .Some(e) { for n in event_notes(s, e) { notes.push(n.clone()) } }
+        let marker = ("WHITE", "EVENT ${c.event_id.value} ${name}")
+        if event is .Some(e) { marker = (colour_word(e.graded().colour), "EVENT ${c.event_id.value} ${name}") }
+        let percent = (c.speed.numerator * 100 / c.speed.denominator).to_i64()
+        if c.reverse { percent = -percent }
+        let runs = clip_runs(s, c, reel.frame_rate, frames)
+        if runs.is_empty() {
+            rows.push(freemix.record.CutRow {
+                reel: "AX", source_in: 0, source_out: std.num.max<u64>(1, frames * c.speed.numerator / c.speed.denominator), record_in: c.output_start, record_out: end
+                clip: name.clone(), speed: percent, dissolve: c.transition_in_frames, marker: .Some(marker.clone()), notes: notes.clone()
+            })
+            continue
+        }
+        for k in 0..runs.len() {
+            let run = runs[k]
+            let r = s.state.recordings[run.recording]
+            rows.push(freemix.record.CutRow {
+                reel: r.reel.clone(), source_in: file_label(r, run.first), source_out: file_label(r, run.end)
+                record_in: c.output_start + run.at, record_out: c.output_start + run.at + run.count, clip: name.clone(), file: std.path.file_name(r.path) ?? ""
+                speed: if run.held { 0 } else { percent }, dissolve: if k == 0 { c.transition_in_frames } else { 0 }
+                marker: if k == 0 { .Some(marker.clone()) } else { .None }, notes: loose_notes(r, notes)
+            })
+        }
+    }
+    rows
+}
+
+pub fn export_list_path(output: str) -> str { "${output}.edl" }
+
+/// Lies beside the movie, as the record does. A rate that CMX lists cannot say has none.
+priv fn write_export_list(s: ReplayStore, j: freemix.replay.RecordExportJob, output: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let title = std.path.file_name(output) ?? ""
+    if j.library is .Some(l) { if !l.name.is_empty() { title = l.name.clone() } }
+    let text: Option<str> = try freemix.record.cut_list(title, reel_rows(s, j.reel), j.reel.frame_rate.numerator, j.reel.frame_rate.denominator)
+    if text is .Some(t) { std.sys.Fs.write_durable(export_list_path(output), std.bytes.of_str(t), std.os.SyncMode.Stable)? }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SheetAngle {
+    pub input: u64
+    pub files: Vec<ExportedSource>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SheetEvent {
+    pub event: u64
+    pub name: str
+    pub in_timecode: str
+    pub out_timecode: str
+    pub frames: u64
+    pub main_input: u64
+    pub angles: Vec<SheetAngle>
+    pub tags: Vec<str>
+    pub rating: u64
+    pub colour: Option<freemix.replay.EventColour>
+    pub keeper: bool
+    pub bins: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SheetClip {
+    pub clip: u64
+    pub event: u64
+    pub input: u64
+    /// Session timecode of what it shows, the end exclusive.
+    pub in_timecode: str
+    pub out_timecode: str
+    pub speed_percent: u64
+    pub reverse: bool
+    pub dissolve_frames: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SheetReel {
+    pub reel: u64
+    pub name: str
+    pub bins: Vec<str>
+    /// `/music/` and the file's place in the music directory.
+    pub music: Option<str>
+    pub clips: Vec<SheetClip>
+}
+
+/// `freemix-replay-ID.json`: what operators marked in one recording session.
+@derive(Eq, Show, std.Json)
+pub struct ReplaySheet {
+    pub version: u64
+    pub session: str
+    pub fps_num: u64
+    pub fps_den: u64
+    pub events: Vec<SheetEvent>
+    pub reels: Vec<SheetReel>
+}
+
+/// The last text written to a path, so that nothing is written twice.
+priv struct SheetNote { path: str, text: str }
+
+priv fn session_label(r: freemix.replay.RecordingRef, at_ns: i64) -> str {
+    let day = freemix.record.timecode_day(r.fps_num, r.fps_den)
+    if day == 0 { return "" }
+    freemix.record.timecode_text((r.zero_timecode + r.offset_at(at_ns)) % day, r.fps_num, r.fps_den) ?? ""
+}
+
+priv fn sheet_event(s: ReplayStore, e: freemix.replay.ReplayEvent, r: freemix.replay.RecordingRef) -> SheetEvent {
+    let g = e.graded()
+    let angles: Vec<SheetAngle> = []
+    for a in e.angles {
+        if !a.is_recorded() { continue }
+        let files: Vec<ExportedSource> = []
+        for f in exported_sources(s, a, e.timeline) { if f.session == r.session { files.push(f.clone()) } }
+        if !files.is_empty() { angles.push(SheetAngle { input: a.input(), files }) }
+    }
+    SheetEvent {
+        event: e.id.value, name: e.name.clone(), in_timecode: session_label(r, e.timeline.start_ns), out_timecode: session_label(r, e.timeline.end_ns)
+        frames: r.offset_at(e.timeline.end_ns) - r.offset_at(e.timeline.start_ns), main_input: e.preferred_angle.input(), angles
+        tags: e.tags.clone(), rating: g.rating, colour: g.colour, keeper: g.keeper, bins: bin_names(s, e.folders)
+    }
+}
+
+/// The recording of `session` that shows a part of the event, its main angle's if there is one.
+priv fn event_recording(s: ReplayStore, e: freemix.replay.ReplayEvent, session: str) -> Option<freemix.replay.RecordingRef> {
+    let out: Option<freemix.replay.RecordingRef> = .None
+    for r in s.state.recordings {
+        let .Some(camera) = freemix.replay.recorded_camera(r.input) else { continue }
+        if r.session != session || !e.has_angle(camera) || !r.range().overlaps(e.timeline) { continue }
+        if camera == e.preferred_angle { return .Some(r.clone()) }
+        if out is .None { out = .Some(r.clone()) }
+    }
+    out
+}
+
+/// The events one after another, each from its main angle.
+priv fn event_rows(s: ReplayStore, events: Vec<freemix.replay.ReplayEvent>, session: str) -> Vec<freemix.record.CutRow> {
+    let rows: Vec<freemix.record.CutRow> = []
+    let at: u64 = 0
+    for e in events {
+        let .Some(shown) = event_recording(s, e, session) else { continue }
+        let first = true
+        for r in s.state.recordings {
+            if r.input != shown.input || r.session != session || !r.range().overlaps(e.timeline) { continue }
+            let from = std.num.max<u64>(r.offset_at(e.timeline.start_ns), r.start)
+            let to = std.num.min<u64>(r.offset_at(e.timeline.end_ns), r.end)
+            // Frames that the file lacks are left out here; the manifest names them.
+            while from < to && r.frame_of(from).is_none() { from += 1 }
+            while to > from && r.frame_of(to - 1).is_none() { to -= 1 }
+            if from >= to { continue }
+            let a = r.frame_of(from) ?? 0
+            let count = (r.frame_of(to - 1) ?? a) + 1 - a
+            rows.push(freemix.record.CutRow {
+                reel: r.reel.clone(), source_in: file_label(r, a), source_out: file_label(r, a + count), record_in: at, record_out: at + count
+                clip: e.name.clone(), file: std.path.file_name(r.path) ?? "", notes: loose_notes(r, event_notes(s, e))
+                marker: if first { .Some((colour_word(e.graded().colour), "EVENT ${e.id.value} ${e.name}")) } else { .None }
+            })
+            first = false
+            at += count
+        }
+    }
+    rows
+}
+
+priv fn sheet_reels(s: ReplayStore, session: str) -> Vec<SheetReel> {
+    let out: Vec<SheetReel> = []
+    for reel in s.state.reels {
+        let compiled = match (try freemix.replay.ReelTimeline.compile(reel.timeline, s.state.events)) { .Ok(x) => x, .Err(_) => continue }
+        let clips: Vec<SheetClip> = []
+        for c in compiled.clips {
+            let .Some(e) = freemix.replay.EventDatabase.event(s.state.events, c.event_id) else { continue }
+            let .Some(r) = event_recording(s, e, session) else { continue }
+            clips.push(SheetClip {
+                clip: c.id.value, event: c.event_id.value, input: c.angle.input(), in_timecode: session_label(r, c.source.start_ns)
+                out_timecode: session_label(r, c.source.end_ns), speed_percent: c.speed.numerator * 100 / c.speed.denominator, reverse: c.reverse
+                dissolve_frames: c.transition_in_frames
+            })
+        }
+        if clips.is_empty() { continue }
+        let music: Option<str> = .None
+        if reel.music is .Some(m) { music = .Some(m.path.clone()) }
+        out.push(SheetReel { reel: reel.id.value, name: reel.name.clone(), bins: bin_names(s, reel.folders), music, clips })
+    }
+    out
+}
+
+/// Writes a sidecar if its text changed. True if it is there as it should be.
+priv fn write_sheet(mut s: ReplayStore, path: str, text: str) -> bool needs { std.sys.Fs } {
+    for n in s.sheets { if n.path == path && n.text == text { return true } }
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_err() { return false }
+    s.sheets.retain { n => n.path != path }
+    s.sheets.push(SheetNote { path: path.clone(), text: text.clone() })
+    true
+}
+
+/// Brings the sidecars of every session that events refer to up to date. False if a disk refused one;
+/// the next call tries again. The replay store itself never depends on them.
+pub fn ReplayStore.write_sheets(mut s: ReplayStore) -> bool needs { std.sys.Fs } {
+    let sessions: Vec<(str, str)> = []
+    for r in s.state.recordings {
+        let plain = !r.session.is_empty()
+        for b in std.bytes.of_str(r.session) {
+            if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-') { plain = false }
+        }
+        let known = false
+        for (id, _) in sessions { if id == r.session { known = true } }
+        if plain && !known { sessions.push((r.session.clone(), std.path.parent(r.path) ?? "")) }
+    }
+    let good = true
+    for (session, dir) in sessions {
+        let found: Option<freemix.replay.RecordingRef> = .None
+        for x in s.state.recordings { if x.session == session { found = .Some(x.clone()) } }
+        let .Some(r) = found else { continue }
+        let events: Vec<freemix.replay.ReplayEvent> = []
+        for e in s.state.events.events { if event_recording(s, e, session) is .Some(_) { events.push(e.clone()) } }
+        let sheet = ReplaySheet {
+            version: 1, session: session.clone(), fps_num: r.fps_num, fps_den: r.fps_den, events: events.map { e => sheet_event(s, e, r) }, reels: sheet_reels(s, session)
+        }
+        if !write_sheet(mut s, "${dir}/freemix-replay-${session}.json", "${std.json.encode<ReplaySheet>(sheet)}\n") { good = false }
+        let rows = event_rows(s, events, session)
+        let list: Option<str> = try freemix.record.cut_list("Events of ${session}", rows, r.fps_num, r.fps_den)
+        let path = "${dir}/freemix-replay-${session}.edl"
+        if list is .Some(text) { if !write_sheet(mut s, path, text) { good = false } } else {
+            // No event is left, so a list of old ones would be wrong.
+            s.sheets.retain { n => n.path != path }
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+    good
+}

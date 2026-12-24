@@ -31,7 +31,7 @@ pub enum VmixListAct { Add, Remove, Shuffle, AutoNext(VmixWant), AutoFirst(VmixW
 pub enum VmixCountdown { Start, Stop, PauseOrResume, Suspend, SetLength, Change, Adjust }
 
 @derive(Copy, Eq, Show)
-pub enum VmixPlace { PanX, PanY, Zoom, X, Y, Width, Height, Rectangle }
+pub enum VmixPlace { PanX, PanY, Zoom, X, Y, Width, Height, Rectangle, Crop, CropX1, CropX2, CropY1, CropY2 }
 
 @derive(Copy, Eq, Show)
 pub enum VmixTint { Master, Red, Green, Blue }
@@ -48,12 +48,30 @@ pub enum VmixScriptAct { Start, Stop, StopAll }
 @derive(Copy, Eq, Show)
 pub enum VmixBrowserAct { Navigate, Reload, Back, Forward }
 
-/// Decks count from 1. None is the first deck.
+/// Which events a replay deck plays.
+@derive(Copy, Eq, Show)
+pub enum VmixReplayPlay { Number, Last, Selected, All, Ids }
+
+@derive(Copy, Eq, Show)
+pub enum VmixPick { First, Last, Next, Previous, Scroll }
+
+/// Decks count from 1. None is the deck that the client selected.
 @derive(Copy, Eq, Show)
 pub enum VmixReplay {
-    MarkIn, MarkOut, CaptureLast, Play, Pause, PlayPause, PlayEvent, PlayLast, Speed, Step, DeleteLast, NameLast
+    MarkIn, MarkOut, CaptureLast, Play, Pause, PlayPause, Next, Previous, Speed, SpeedChange, Step, JumpIn, JumpOut
+    /// True also takes the deck to Program.
+    Event(VmixReplayPlay, bool)
     Live(VmixWant)
     Camera(Option<u8>, u8)
+    /// These four act on the selected event if true, or else on the newest.
+    Delete(bool)
+    Name(bool)
+    Append(bool)
+    MainCamera(bool)
+    Pick(VmixPick)
+    /// 0 is A, 1 is B and 2 is both.
+    Channel(u8)
+    FastJumps(bool)
 }
 
 /// What a mapped function does. Bus 0 is Master, 1 to 7 are A to G.
@@ -68,6 +86,7 @@ pub enum VmixOp {
     PreviewStep(bool)
     Overlay(u8, VmixOverlayAct)
     OverlayAllOff
+    OverlayZoom(u8)
     Play, Pause, PlayPause, Restart, Position, Rate
     Loop(VmixWant)
     Mark(VmixMark)
@@ -83,6 +102,9 @@ pub enum VmixOp {
     BusAudio(Option<u8>, VmixWant)
     BusVolume(u8)
     SendVolume(Option<u8>)
+    Plugin(VmixWant)
+    /// 0 takes the channel from Value.
+    ChannelVolume(u8)
     Record(VmixWant)
     Stream(VmixWant)
     MultiCorder(VmixWant)
@@ -92,6 +114,7 @@ pub enum VmixOp {
     AddInput, RemoveInput, MoveInput, RenameInput
     LayerSource, LayerMove
     LayerShow(VmixWant)
+    /// Layer 0 is the one that dynamic value 1 names.
     LayerPlace(u8, VmixPlace)
     Grade(VmixGrade)
     GradeReset
@@ -103,6 +126,7 @@ pub enum VmixOp {
     PtzFocus(bool)
     PtzRecall, PtzStop
     Replay(VmixReplay)
+    SlowMotion, SaveDelay
     KeyPress, Undo
     DynamicInput(u8)
     DynamicValue(u8)
@@ -128,24 +152,41 @@ pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
     }
 }
 
-/// FreeMix has something close, which this adapter does not reach yet.
+/// FreeMix has something close, but nothing that would do this.
 @derive(Copy, Eq, Show)
 pub enum VmixGap {
-    VolumeFade, Fader, Plugin, Crop, DynamicLayer, Fullscreen, DataPlay, Replay, PtzVirtual, Channel, General
+    VolumeFade, Fader, Plugin, Gain, Headphones, MasterSend, ChannelPreset, Crop, LayerMotion, Fullscreen, Still, Srt, DataPlay, AutoPlay, EmptyList
+    Delay, DelayRecord, PtzVirtual, Replay, ReplayDirection, ReplayAngles, ReplayText, ReplayLists, ReplayMarks, ReplaySpeed, ReplayRecord, General
 }
 
 pub fn VmixGap.reason(gap: VmixGap) -> str {
     match gap {
-        .VolumeFade => "timed volume fades are not mapped",
+        .VolumeFade => "FreeMix moves no fader over time by itself; set the volume in steps",
         .Fader => "the main T-bar has no control command",
-        .Plugin => "audio plugin switches are not mapped",
-        .Crop => "layer crops are not mapped",
-        .DynamicLayer => "animated and dynamic layers are not mapped",
-        .Fullscreen => "display outputs are not mapped",
-        .DataPlay => "data source playback is not mapped",
-        .Replay => "this replay function is not mapped",
-        .PtzVirtual => "PTZ virtual inputs are not mapped",
-        .Channel => "this channel or gain control is not mapped",
+        .Plugin => "only the audio plugins of inputs can be switched, not those of buses",
+        .Gain => "a FreeMix strip has one fader and no input gain beside it",
+        .Headphones => "FreeMix has no headphone level or pre-fader listening to set",
+        .MasterSend => "the Master send has no level of its own",
+        .ChannelPreset => "FreeMix keeps no named channel presets",
+        .Crop => "an input is cropped as a layer of a scene, not by itself",
+        .LayerMotion => "layers change at once and are not animated over this API",
+        .Fullscreen => "a display output needs the display's own name, which this function does not carry",
+        .Still => "no control command saves a still picture",
+        .Srt => "SRT destinations are streams; use StartStreaming and StopStreaming",
+        .DataPlay => "a data source moves when it is told to and does not play by itself",
+        .AutoPlay => "inputs have no setting to play or pause as they go on or off air",
+        .EmptyList => "a media list keeps at least one item",
+        .Delay => "the video delay of an input has no control command",
+        .DelayRecord => "a live delay records all the time; use SaveVideoDelay",
+        .PtzVirtual => "PTZ cameras recall presets and have no home position or virtual inputs here",
+        .Replay => "no replay command does this",
+        .ReplayDirection => "replay decks play forwards, at full speed at most",
+        .ReplayAngles => "the cameras of a replay event are fixed when it is made",
+        .ReplayText => "a replay event has one name, not one for each camera",
+        .ReplayLists => "replay events stay in one list, in the order they were made",
+        .ReplayMarks => "replay marks are set at the live picture and not changed later",
+        .ReplaySpeed => "a replay event has no speed of its own",
+        .ReplayRecord => "replay records as long as the show has replay inputs",
         .General => "this function is not mapped",
     }
 }

@@ -32,12 +32,12 @@ priv fn playlist_idle(p: freemix.protocol.PlaylistStatus) -> bool {
 }
 
 priv fn playlist_time(frames: u64, rate: freemix.types.FrameRate) -> str {
-    if rate.num == 0 || rate.den == 0 { return "${frames} frames" }
+    if rate.num == 0 || rate.den == 0 { return freemix.ui.guide_count(frames, "{n} frame", "{n} frames", "{n} fotograma", "{n} fotogramas").en }
     let ticks = frames.saturating_mul(rate.den)
     let seconds = ticks / rate.num + (if ticks % rate.num == 0 { 0u64 } else { 1u64 })
     let s = seconds % 60
     let pad = if s < 10 { "0" } else { "" }
-    "${seconds / 60}:${pad}${s}  ·  ${frames} frames"
+    "${seconds / 60}:${pad}${s}  ·  ${freemix.ui.guide_count(frames, "{n} frame", "{n} frames", "{n} fotograma", "{n} fotogramas").en}"
 }
 
 priv fn playlist_summary(p: freemix.protocol.PlaylistStatus, frame: u64, rate: freemix.types.FrameRate) -> str {

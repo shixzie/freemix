@@ -66,13 +66,13 @@ priv struct InputPage {
     local_until: u64 = 0
 }
 
-priv fn input_field(root: Ref, name: str, help: str, x: f64, top: f64, w: f64, h: f64 = 22.0) -> Ref needs { OutputKit } {
+priv fn input_field(root: Ref, name: str, help: str, x: f64, top: f64, w: f64, h: f64 = 22.0) -> Ref needs { OutputKit, StudioWords } {
     let view = route_field(root, name, help, x, top, w)
     OutputKit.frame(view, spot(x, top, w, h))
     view
 }
 
-priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit } {
+priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, StudioWords } {
     let faces: Vec<Face> = []
     let made: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
@@ -175,7 +175,7 @@ priv fn files_text(view: Ref) -> str needs { OutputKit } {
 
 // Setting unchanged text would move the insertion point.
 priv fn put_field(view: Ref, text: str) needs { OutputKit } {
-    if exact_text(view) != text { OutputKit.set_text(view, words(text)) }
+    if exact_text(view) != text { OutputKit.set_text(view, given(text)) }
 }
 
 priv fn read_details(p: InputPage) -> InputDraft needs { OutputKit } {
@@ -237,7 +237,7 @@ priv fn load_group(mut p: InputPage, view: freemix.studio_admin.OutputView, id: 
 }
 
 // Popup titles must be unique, so each has a position or an ID.
-priv fn list_groups(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn list_groups(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     let filters: Vec<(InputFilter, str)> = [(InputFilter.All, "All inputs"), (.Ungrouped, "No category")]
     let choices: Vec<(u64, str)> = [(0, "No category")]
     let edits: Vec<(u64, str)> = [(0, "+  New category")]
@@ -252,7 +252,7 @@ priv fn list_groups(mut p: InputPage, view: freemix.studio_admin.OutputView) nee
     fill_picker(mut p.group, edits)
 }
 
-priv fn list_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn list_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     let shown = filtered_inputs(view, selected(p.filter) ?? .All)
     let items: Vec<(u64, str)> = []
     for i in 0..view.catalogue.len() {
@@ -263,7 +263,7 @@ priv fn list_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) nee
 }
 
 // What to select or clear once this window's own command is in the catalogue.
-priv fn finish_input(mut p: InputPage, view: freemix.studio_admin.OutputView, sent: InputSent) needs { OutputKit } {
+priv fn finish_input(mut p: InputPage, view: freemix.studio_admin.OutputView, sent: InputSent) needs { OutputKit, StudioWords } {
     let after = 0u64
     let form = sent.form
     match sent.operation {
@@ -275,7 +275,7 @@ priv fn finish_input(mut p: InputPage, view: freemix.studio_admin.OutputView, se
         .Import { items } => {
             let (text, left) = import_outcome(view, items, form.files)
             tool_line(mut p.feedback, text)
-            if files_text(p.files) == form.files { OutputKit.set_text(p.files, words(left)) }
+            if files_text(p.files) == form.files { OutputKit.set_text(p.files, given(left)) }
             for item in items { if after == 0 && catalogue_row(view, item.input.value).is_some() { after = item.input.value } }
         }
         .Categories { categories } => if form.group == 0 && !categories.is_empty() { load_group(mut p, view, categories[categories.len() - 1].id) },
@@ -290,7 +290,7 @@ priv fn finish_input(mut p: InputPage, view: freemix.studio_admin.OutputView, se
     }
 }
 
-priv fn sync_catalogue(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn sync_catalogue(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     // An early event is not judged until its receipt says whose it is.
     if p.sent.is_some() && view.busy { return }
     let ours = p.sent is .Some(sent) && view.catalogue_revision == sent.revision + 1 && view.accepted_revision == view.catalogue_revision
@@ -317,7 +317,7 @@ priv fn sync_catalogue(mut p: InputPage, view: freemix.studio_admin.OutputView) 
     } else if !read_source(p).is_empty() { p.source_stale = true }
 }
 
-priv fn sync_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn sync_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     if !view.online { p.confirm = 0; return }
     if p.seen.is_none() {
         list_groups(mut p, view)
@@ -383,7 +383,7 @@ priv fn label_ink(token: str) -> Ref needs { OutputKit } {
     }
 }
 
-priv fn paint_roster(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn paint_roster(mut p: InputPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     tool_line(mut p.summary, roster_summary(view))
     let ids = filtered_inputs(view, selected(p.filter) ?? .All)
     let at = 0u64
@@ -425,7 +425,7 @@ priv fn paint_roster(mut p: InputPage, view: freemix.studio_admin.OutputView) ne
     }
 }
 
-priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     sync_inputs(mut p, view)
     if p.local_until == 0 { p.local_until = now.saturating_add(CONFIRM_NS) }
     else if now >= p.local_until { p.local = "" }
@@ -517,7 +517,7 @@ priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: In
 }
 
 priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
-    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit, StudioWords } {
     p.local = ""
     let until = p.confirm
     let armed = p.confirm_for.take()

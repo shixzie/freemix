@@ -5,7 +5,7 @@ namespace freemix.routing
 // text. The daemon checks every command again.
 
 pub const GUEST_BOARD_USAGE: str = "guests | guest open|close | guest invite [for:TIME] [slot:1-8] [pin] name:TEXT | guest revoke INVITE | guest admit|allow ID GRANT | guest mic|camera|chat|talk ID on|off | guest return ID PICTURE SOUND | guest remove ID | guest say ID|all|group:N TEXT | guest group ID [ID...] | guest ungroup N | guest withdraw MESSAGE"
-pub const GUEST_BOARD_VALUES: str = "TIME = 30m or 24h, 1h if absent. GRANT = none, or mic,camera,chat. PICTURE = none, program, preview or input:N. SOUND = master, headphones, output:1-4 or aux:A-G."
+pub const GUEST_BOARD_VALUES: str = "TIME = 30m or 24h, 1h if absent. GRANT = none, or mic,camera,chat,screen=INPUT. PICTURE = none, program, preview or input:N. SOUND = master, headphones, output:1-4 or aux:A-G."
 
 @derive(Copy, Eq, Show)
 pub enum GuestSwitch { Mic, Camera, Chat }

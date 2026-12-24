@@ -51,12 +51,14 @@ pub fn reduce_engine(
     mut events: Vec<EngineEvent>,
 ) -> Result<EngineOutcome, freemix.command.Rejection> {
     show.action_budget_used = 0
+    note_id_marks(mut show)
     let before = events.len()
     let outputs: Vec<OutputGroupResult> = []
     let meta = if command is .OutputGroup { action, outputs: group } {
         outputs = run_output_group(mut show, action, group, mut events)?
         ApplyMeta { class: .LiveOperation, scheduled_frame: .None }
     } else { reduce_command(mut show, command, mut events, true)? }
+    note_id_marks(mut show)
     let produced = events.len() - before
     .Ok(EngineOutcome {
         class: meta.class
@@ -115,7 +117,7 @@ pub fn reduce_command(
         } else if queue is .Some((channel, before)) {
             record_overlay_queue(mut show, channel, before.clone())
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
-            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } |
+            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } | .Intercom { .. } | .SetAudioPatch { .. } |
             .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
@@ -395,6 +397,9 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.master_muted = source.master_muted
     target.bus_dsp = source.bus_dsp.clone()
     target.mic_automix = source.mic_automix.clone()
+    target.intercom = source.intercom.clone()
+    target.intercom_keys = []
+    target.audio_patch = source.audio_patch.clone()
     target.scenes = source.scenes.clone()
     target.scene_flatten = source.scene_flatten.clone()
     target.virtual_sets = source.virtual_sets.clone()
@@ -429,6 +434,8 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.next_grade_id = source.next_grade_id
     target.next_lut_id = source.next_lut_id
     target.next_edit = source.next_edit
+    target.id_marks = source.id_marks
+    target.edits_before_start = source.edits_before_start
 }
 
 fn apply_command_body(
@@ -872,6 +879,7 @@ fn apply_command_body(
                 show.mic_automix = move microphones
                 events.push(.MicAutomixChanged)
             }
+            drop_intercom_input(mut show, input, mut events)
             .Ok(.None)
         }
         .RenameInput { input, name } => {
@@ -1435,6 +1443,14 @@ fn apply_command_body(
                 show.mic_automix = edit.config.clone()
                 events.push(.MicAutomixChanged)
             }
+            .Ok(.None)
+        }
+        .SetAudioPatch { patch } => {
+            apply_audio_patch(mut show, patch, mut events)?
+            .Ok(.None)
+        }
+        .Intercom { edit } => {
+            apply_intercom(mut show, edit, mut events)?
             .Ok(.None)
         }
         .EditProductionClock { edit } => {
@@ -2552,6 +2568,7 @@ fn apply_cue_control(
             events.push(EngineEvent.CueStateChanged { list })
         }
         .Confirm => return .Err(reject_conflict("list", "nothing_held", "this cue list has no timer to confirm")),
+        .Hold => return .Err(reject_conflict("list", "nothing_running", "this cue list has no timer to hold")),
         .Advance => {
             let next = try {
                 stack.advance(state, frame)?
@@ -2724,6 +2741,7 @@ fn apply_history(
     }
     match command {
         .Undo { expected_edit } => {
+            check_edit_is_of_this_run(show, expected_edit)?
             let count = show.history.undo.len()
             if count == 0 {
                 return .Err(reject_nothing_to_undo())
@@ -2743,6 +2761,7 @@ fn apply_history(
             .Ok(())
         }
         .Redo { expected_edit } => {
+            check_edit_is_of_this_run(show, expected_edit)?
             let count = show.history.redo.len()
             if count == 0 {
                 return .Err(reject_nothing_to_redo())

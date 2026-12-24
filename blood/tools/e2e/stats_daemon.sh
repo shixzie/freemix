@@ -1,0 +1,108 @@
+#!/bin/sh
+# Statistics, alert rules, the signed webhook and the support bundle of the real daemon on this machine's kernel.
+. tools/e2e/lib.sh
+need curl python3 openssl unshare
+need_binary freemixd
+need_binary freemix-cli
+pick_ports
+make_tokens
+HOOK_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+FM_HOOK_SECRET="hook-$(random_token)"
+export FM_HOOK_SECRET
+OUT="$FM_WORK/out.json"
+HEARD="$FM_WORK/heard.jsonl"
+RULES="$FM_WORK/station/alerts.json"
+mkdir -p "$FM_WORK/station"
+
+# A root of our own, seen only by the daemon: a private mount covers the system's list.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=e2e root" -keyout "$FM_WORK/ca.key" -out "$FM_WORK/ca.pem" \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null || fail "making a root"
+openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout "$FM_WORK/hook.key" -out "$FM_WORK/hook.csr" 2>/dev/null
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n' >"$FM_WORK/ext"
+openssl x509 -req -in "$FM_WORK/hook.csr" -CA "$FM_WORK/ca.pem" -CAkey "$FM_WORK/ca.key" -CAcreateserial -days 2 -extfile "$FM_WORK/ext" -out "$FM_WORK/hook.pem" 2>/dev/null || fail "signing the receiver"
+STORE=/etc/ssl/certs/ca-certificates.crt
+[ -f "$STORE" ] || fail "this script expects $STORE"
+unshare -rm mount --bind "$FM_WORK/ca.pem" "$STORE" 2>"$FM_WORK/unshare.err" || fail "no private mount here: $(cat "$FM_WORK/unshare.err")"
+
+python3 tools/e2e/stats_receiver.py "$HOOK_PORT" "$FM_WORK/hook.pem" "$FM_WORK/hook.key" "$HEARD" &
+GUARD=$!
+printf '{"version":1,"webhook":{"url":"https://localhost:%s/alerts","secret_env":"FREEMIXD_ALERT_HOOK","allow_private":true}}\n' "$HOOK_PORT" >"$RULES"
+
+run_daemon() {
+    mkdir -p "$FM_WORK/home"
+    HOME="$FM_WORK/home" FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" FREEMIX_ADMIN_TOKEN="$ADMIN" FREEMIXD_ALERT_HOOK="$FM_HOOK_SECRET" \
+        unshare -rm sh -c 'mount --bind "$1" "$2"; shift 2; exec "$@"' sh "$FM_WORK/ca.pem" "$STORE" \
+        "$FM_BIN/freemixd" serve "$BUNDLE" --sim --port "$HTTP_PORT" --control-listen "$CONTROL" --alerts "$RULES" >>"$LOG" 2>&1 &
+    DAEMON=$!
+    tries=0
+    while [ "$(api "$VIEWER" GET /api/status)" != 200 ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 100 ] || fail "the daemon did not start"
+        kill -0 "$DAEMON" 2>/dev/null || fail "the daemon ended before it was ready"
+        sleep 0.2
+    done
+}
+end_daemon() { kill -TERM "$DAEMON"; wait "$DAEMON" || true; DAEMON=""; }
+cli() { FREEMIX_CONTROL_TOKEN="$OPERATOR" "$FM_BIN/freemix-cli" remote "$CONTROL" "$@" --json >"$OUT" 2>"$FM_WORK/err" || fail "remote $1: $(cat "$FM_WORK/err")"; }
+heard() { # EXPRESSION over `rows`, waiting up to 20 s
+    tries=0
+    until [ -s "$HEARD" ] && python3 -c 'import json,sys; rows=[json.loads(l) for l in open(sys.argv[1])]; sys.exit(0 if eval(sys.argv[2]) else 1)' "$HEARD" "$1"; do
+        tries=$((tries + 1)); [ "$tries" -lt 100 ] || return 1; sleep 0.2
+    done
+}
+
+run_daemon
+sleep 8
+cli stats
+check "the counters are this machine's, and none that is missing reads zero" "$OUT" '(lambda r: r["memory.total"]["value"] == int(open("/proc/meminfo").read().split()[1]) * 1024 and r["memory.resident"]["value"] > 1000000 and r["gpu.busy"].get("value") is None and r["gpu.busy"]["missing"] == "no_reader" and all((x.get("value") is None) != (x.get("missing") is None) for x in d["rows"]))({x["metric"]: x for x in d["rows"]})'
+check "the show's frames are timed" "$OUT" '(lambda r: r["show.budget"]["value"] > 10000 and r["show.used"].get("value") is not None and r["cpu.show_thread"].get("value") is not None)({x["metric"]: x for x in d["rows"]})'
+python3 -c 'import json,sys
+d=json.load(open(sys.argv[1])); print("one sample costs", d["cost_us"], "us; one more encode:", d["extra"]["answer"], d["extra"]["reason"])
+for x in d["rows"]: print("  ", x["metric"], x.get("subject",""), x.get("value"), x["unit"], x.get("missing") or "")' "$OUT"
+
+cli alerts test
+heard 'len(rows) >= 2 and rows[0]["status"] == 503 and rows[1]["status"] == 204 and rows[0]["id"] == rows[1]["id"]' || fail "the refused test message is tried again under its own number"
+pass "a refused message is tried again under the same number"
+cli alerts set memory_high trigger=0.001 clear=0 hold=0
+heard 'any(r["body"].get("rule") == "memory_high" and r["body"]["event"] == "firing" for r in rows)' || fail "a rule that fires reaches the receiver"
+heard 'all(r["signed"] and r["fresh"] for r in rows)' || fail "every message is signed and fresh"
+pass "a firing rule reaches the receiver, signed and fresh"
+cli alerts
+check "the alert is active and the edit is kept" "$OUT" 'd["saved"] is True and any(a["rule"] == "MemoryHigh" for a in d["health"]["alerts"]) and d["webhook"]["delivered"] >= 2'
+
+before=$(ps -o rss= -p "$DAEMON")
+FREEMIX_CONTROL_TOKEN="$OPERATOR" "$FM_BIN/freemix-cli" support-bundle "$FM_WORK/support.zip" --control "$CONTROL" || fail "making the bundle"
+FM_PLANTED="$OPERATOR $VIEWER $ADMIN $FM_HOOK_SECRET $FM_WORK" python3 - "$FM_WORK/support.zip" <<'P' || fail "the bundle"
+import hashlib, json, os, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None
+manifest = json.loads(z.read("manifest.json"))
+for f in manifest["files"]:
+    assert hashlib.sha256(z.read(f["name"])).hexdigest() == f["sha256"], f["name"]
+everything = b"".join(z.read(n) for n in z.namelist())
+for planted in os.environ["FM_PLANTED"].split():
+    assert planted.encode() not in everything, "a planted secret or path"
+print("files", " ".join(z.namelist()))
+print("launch", z.read("launch.json").decode())
+P
+pass "the bundle matches its manifest and holds no token, secret or path"
+
+end_daemon
+grep -q '"memory_high"' "$RULES" || fail "the edited rule is in the station's file"
+! grep -q "$FM_HOOK_SECRET" "$RULES" || fail "the secret stays out of the station's file"
+[ "$(stat -c %a "$RULES")" = 600 ] || fail "the station's file stays private"
+run_daemon
+sleep 3
+cli alerts
+check "the rule survives a restart and the history does not" "$OUT" 'any(r["rule"] == "MemoryHigh" and r["trigger_milli"] == 1 for r in d["rules"]) and all(n["at_ms"] < 20000 for n in d["history"])'
+
+# A receiver that is gone costs the show nothing.
+kill "$GUARD"; wait "$GUARD" 2>/dev/null || true; GUARD=""
+for n in 1 2 3 4 5 6; do cli alerts test; done
+sleep 4
+cli stats
+check "the show keeps its pace with the receiver gone" "$OUT" '(lambda r: r["show.skipped"]["value"] == 0)({x["metric"]: x for x in d["rows"]})'
+cli alerts
+check "undelivered messages wait and say why" "$OUT" 'd["webhook"]["queued"] >= 1 and d["webhook"]["last_error"] == "unreachable"'
+echo "resident before the bundle ${before} KiB, now $(ps -o rss= -p "$DAEMON") KiB (another run)"
+end_daemon

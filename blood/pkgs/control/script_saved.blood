@@ -1,0 +1,162 @@
+namespace freemix.control
+
+// What the authority hands to a disk worker about script runs, and takes back
+// when a project opens (RC-010, RC-011): the lines of the log, and the memory
+// of module runs that stand at a long `wait`. None of it is on the way of a
+// commit. A saved run counts only when the journal shows that very run at
+// that very `wait`. Until somebody resumes it, it stands still.
+
+/// A shorter `wait` is over before the disk has the run.
+priv const MIN_SAVED_WAIT_SECONDS: u64 = 1
+/// Lines wait this long for company, unless there are many.
+priv const SCRIPT_LOG_GATHER_FRAMES: u64 = 30
+priv const SCRIPT_LOG_GATHER_LINES: u64 = 48
+priv const SAVED_RUNS_HEAD: str = "freemix-script-runs 1\n"
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedModuleHead {
+    /// As the project has it.
+    row: freemix.model.ScriptRun
+    sha256: str
+    /// Fingerprint of the compiled module.
+    code: str
+    public_only: bool
+    /// What is left of the `wait` of a run that is held already.
+    left: Option<u32> = .None
+    bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct SavedModuleRun { priv head: SavedModuleHead, priv state: Vec<u8> }
+
+pub struct ScriptDiskWork {
+    /// Whole lines of JSON, or nothing.
+    pub log: str
+    /// The file's new content, when it changed.
+    pub runs: Option<Vec<SavedModuleRun>>
+}
+
+pub struct ScriptSaves {
+    priv runs: Vec<SavedModuleRun> = []
+    priv changed: bool = false
+    /// Number of the last log line handed over, and when.
+    priv logged: u64 = 0
+    priv log_frame: u64 = 0
+}
+
+/// The file. The worker calls it, not the authority.
+pub fn encode_saved_runs(runs: Vec<SavedModuleRun>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(SAVED_RUNS_HEAD)
+    for run in runs {
+        if run.state.is_empty() { continue }
+        out.push_str(std.json.encode(run.head))
+        out.push_byte(10)
+        out.push_bytes(run.state.view_of())
+    }
+    let sum = freemix.persistence.sha256_hex(out.view_of().to_vec())
+    out.push_str(sum)
+    out.into_vec()
+}
+
+/// Everything or nothing. The digest finds a damaged file, not a forged one.
+priv fn decode_saved_runs(bytes: Vec<u8>) -> Vec<SavedModuleRun> {
+    let out: Vec<SavedModuleRun> = []
+    if bytes.len() < SAVED_RUNS_HEAD.len() + 64 { return [] }
+    let end = bytes.len() - 64
+    let .Ok(sum) = (try std.text.from_utf8(bytes[end..bytes.len()].to_vec())) else { return [] }
+    let .Ok(head) = (try std.text.from_utf8(bytes[0..SAVED_RUNS_HEAD.len()].to_vec())) else { return [] }
+    if head != SAVED_RUNS_HEAD || sum != freemix.persistence.sha256_hex(bytes[0..end].to_vec()) { return [] }
+    let at = SAVED_RUNS_HEAD.len()
+    while at < end && out.len() < freemix.script.MAX_SCRIPT_RUNS {
+        let stop = at
+        while stop < end && stop - at < 1_024 && bytes[stop] != 10 { stop += 1 }
+        if stop == end || bytes[stop] != 10 { return [] }
+        let .Ok(line) = (try std.text.from_utf8(bytes[at..stop].to_vec())) else { return [] }
+        let .Ok(one) = (try std.json.decode<SavedModuleHead>(line)) else { return [] }
+        if one.bytes == 0 || one.bytes > end - stop - 1 { return [] }
+        out.push(SavedModuleRun { state: bytes[stop + 1..stop + 1 + one.bytes].to_vec(), head: one.clone() })
+        at = stop + 1 + one.bytes
+    }
+    out
+}
+
+/// What there is to write after this frame. It copies the memory of at most
+/// one run, so eight at once do not add up on one frame. `last` takes the
+/// lines of the log however few they are.
+pub fn ControlCore.script_disk_work(mut core: ControlCore, last: bool = false) -> Option<ScriptDiskWork> {
+    if core.bundle_root.is_none() { return .None }
+    save_module_runs(mut core)
+    let out = ScriptDiskWork { log: core.script_log.unsaved(mut core.script_saves, core.now_frame, last), runs: .None }
+    if core.script_saves.changed {
+        core.script_saves.changed = false
+        out.runs = .Some(core.script_saves.runs.clone())
+    }
+    if out.log.is_empty() && out.runs.is_none() { .None } else { .Some(out) }
+}
+
+priv fn save_module_runs(mut core: ControlCore) {
+    if core.script_modules.runs.is_empty() && core.script_saves.runs.is_empty() { return }
+    let rate = core.project_template.settings.frame_rate
+    let least = std.num.max(MIN_SAVED_WAIT_SECONDS * rate.num / std.num.max(rate.den, 1u64), 1u64)
+    let wanted: Vec<freemix.model.ScriptRun> = []
+    if !core.script_modules.runs.is_empty() {
+        for row in freemix.engine.interrupted_script_runs(freemix.engine.authority_show_view(core.engine)) {
+            if row.due_frame >= row.started_frame + least { wanted.push(row) }
+        }
+    }
+    let active = wanted.len()
+    for run in core.script_held.rows { if run.module is .Some(kept) { wanted.push(kept.saved) } }
+    let kept: Vec<SavedModuleRun> = []
+    for run in core.script_saves.runs { if wanted.contains(run.head.row) { kept.push(run.clone()) } }
+    if kept.len() < core.script_saves.runs.len() {
+        // The file may keep a run that is over: the journal no longer has it.
+        core.script_saves.runs = kept
+    }
+    for i in 0..active {
+        let row = wanted[i]
+        if (core.script_saves.runs.any { run => run.head.row == row }) { continue }
+        let .Some(g) = core.script_grants.index(row.run) else { continue }
+        let grant = core.script_grants.rows[g]
+        let .Some(reference) = freemix.script.wasm_reference(grant.source) else { continue }
+        let .Some(m) = core.script_modules.index(reference.sha256) else { continue }
+        for held in core.script_modules.runs {
+            if held.run != row.run { continue }
+            // One that is too large is noted without bytes, so that it is
+            // not tried again on each frame.
+            let state = core.script_modules.loaded[m].save(held.state) ?? []
+            core.script_saves.runs.push(SavedModuleRun { head: SavedModuleHead { row, sha256: reference.sha256.clone(),
+                code: "${core.script_modules.loaded[m].code}", public_only: grant.public_only, bytes: state.len() }, state })
+            core.script_saves.changed = true
+        }
+        return
+    }
+}
+
+/// Takes back what the files beside the journal hold. Call it once, after
+/// recovery and before anybody can send a command. Bad bytes change nothing.
+pub fn ControlCore.open_script_files(mut core: ControlCore, runs: Vec<u8>, log: Vec<str>) {
+    core.script_log.reopen(log)
+    core.script_saves.logged = core.script_log.last
+    let project = core.project_template.clone()
+    project.playlist.observed_frame = core.now_frame
+    let opening = script_opening(core.server, core.revision(), core.now_ms)
+    for saved in decode_saved_runs(runs) {
+        let code = std.num.parse_u64(saved.head.code) ?? 0
+        let left = core.script_held.hold_module(project, opening, core.script_modules, freemix.engine.ScriptModuleClaim {
+            row: saved.head.row, sha256: saved.head.sha256.clone(), code, public_only: saved.head.public_only, left: saved.head.left,
+        }, saved.state)
+        if left is .Some(frames) {
+            // From here on no time passes for it, over any number of restarts.
+            let next = saved.clone()
+            if next.head.left != .Some(frames) { core.script_saves.changed = true }
+            next.head.left = .Some(frames)
+            core.script_saves.runs.push(next)
+        }
+    }
+    for lost in project.script_run.runs {
+        let held = core.script_held.index(lost.script).is_some()
+        core.script_log.note(lost.run, lost.script, core.now_frame, if held { "held" } else { "interrupted" }, "the daemon ended")
+    }
+}

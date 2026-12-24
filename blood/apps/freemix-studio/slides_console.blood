@@ -1,0 +1,187 @@
+namespace freemix_studio_main
+
+// Slides for the presenter's console: the page on air, its title and notes, and turning pages. One
+// short control session for each command, so nothing here polls or keeps notes.
+
+@derive(Eq, Show)
+pub enum SlidesCommand {
+    Help
+    Usage(str)
+    Show { input: u64, page: Option<u32> }
+    Turn { input: u64, navigation: freemix.protocol.PagedNavigation }
+}
+
+pub const SLIDES_USAGE: str = "  slides <input> [page]              the page on air, or another one, with its notes\n                                     (needs --control and operator access)\n  slides <input> next | previous | first | last | go <page>\n                                     turn the pages of a slideshow or presentation\n"
+
+pub fn parse_slides_line(line: str) -> Option<SlidesCommand> {
+    let words = std.text.trim(line).split(" ").filter { w => !w.is_empty() }
+    if words.is_empty() || words[0] != "slides" { return .None }
+    if words.len() == 1 || (words.len() == 2 && words[1] == "help") { return .Some(.Help) }
+    let usage: Option<SlidesCommand> = .Some(.Usage("see `slides help`"))
+    let most = freemix.protocol.MAX_PAGED_PAGES.to_u64()
+    let .Some(input) = deck_num(words, 1) else { return usage }
+    if words.len() == 2 { return .Some(.Show { input, page: .None }) }
+    if words.len() == 4 && words[2] == "go" {
+        let .Some(page) = deck_num(words, 3, most) else { return usage }
+        return .Some(.Turn { input, navigation: .Goto((page - 1).to_u32()) })
+    }
+    if words.len() != 3 { return usage }
+    match words[2] {
+        "next" => .Some(.Turn { input, navigation: .Next })
+        "previous" | "prev" => .Some(.Turn { input, navigation: .Previous })
+        "first" => .Some(.Turn { input, navigation: .First })
+        "last" => .Some(.Turn { input, navigation: .Last })
+        _ => match deck_num(words, 2, most) {
+            .Some(page) => .Some(.Show { input, page: .Some((page - 1).to_u32()) })
+            .None => usage
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SlidesPhase { Greeting, Turning, Reading }
+
+priv struct SlidesSession {
+    command: SlidesCommand
+    nonce: str
+    phase: SlidesPhase = .Greeting
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    done: Option<Result<str, str>> = .None
+    // The transport keeps every sent line. A real session drops them at once: one is the credential.
+    scrub: bool = true
+}
+
+priv fn slides_input(c: SlidesCommand) -> freemix.protocol.WireInputId {
+    deck_wire(match c { .Show { input, .. } => input, .Turn { input, .. } => input, _ => 0 })
+}
+
+priv fn slides_fail(mut s: SlidesSession, why: str) { if s.done is .None { s.done = .Some(.Err(why.clone())) } }
+
+priv fn slides_send(mut s: SlidesSession, line: str) needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    if !ok { slides_fail(mut s, "the control connection was lost") }
+}
+
+priv fn slides_say(mut s: SlidesSession, message: freemix.protocol.ClientMessage) needs { freemix.client.ClientTransport } {
+    let line = freemix.protocol.encode_client_line(message) catch { _ => return slides_fail(mut s, "this request cannot be sent") }
+    slides_send(mut s, line)
+}
+
+priv fn slides_greet(mut s: SlidesSession, target: DeckTarget) needs { freemix.client.ClientTransport } {
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() { return slides_fail(mut s, "the daemon's control port is unreachable") }
+    slides_send(mut s, "Bearer ${target.token}\n")
+    slides_say(mut s, .Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0", client_type: .Studio, desired_role: .Operator, resume_cursor: .None,
+    }))
+}
+
+priv fn slides_read(mut s: SlidesSession) needs { freemix.client.ClientTransport } {
+    s.phase = .Reading
+    let page: Option<u32> = if s.command is .Show { page, .. } { page } else { .None }
+    slides_say(mut s, .PagedPageRequest(freemix.protocol.PagedPageRequest {
+        request_id: "${s.nonce}-read", input: slides_input(s.command), page: page ?? 0, thumbnail: false
+        slide: .Some(if page.is_some() { .Page } else { .Current })
+    }))
+}
+
+priv fn slides_accept(mut s: SlidesSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch { _ => return slides_fail(mut s, "the daemon sent an invalid record") }
+    if frame is .CommandResult(result) {
+        match result {
+            .Accepted { id, .. } => if s.phase == .Turning && id == "${s.nonce}-turn" { slides_read(mut s) }
+            .Rejected { id, message, .. } => if id == "${s.nonce}-turn" || id == "${s.nonce}-read" { slides_fail(mut s, message) }
+        }
+        return
+    }
+    let .Server(message) = move frame else { return }
+    match move message {
+        .HandshakeResponse(response) => {
+            if response.outcome is .Rejected { .. } { return slides_fail(mut s, "the daemon rejected this Studio version") }
+            s.server = .Some(response.server.clone())
+        }
+        .Snapshot(_) => {
+            if s.phase != .Greeting || s.server.is_none() { return }
+            if s.command is .Turn { navigation, .. } {
+                s.phase = .Turning
+                slides_say(mut s, .Command(freemix.protocol.CommandMessage {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "${s.nonce}-turn", idempotency_key: "${s.nonce}-turn"
+                    expected_revision: .None, deadline_ms: .None, payload: .PageNavigate { input: slides_input(s.command), navigation }
+                }))
+            } else { slides_read(mut s) }
+        }
+        .Heartbeat(beat) => slides_say(mut s, .HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage {
+            server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+        }))
+        .PagedPage(page) => {
+            if s.phase != .Reading || page.request_id != "${s.nonce}-read" || page.input != slides_input(s.command) { return }
+            if page.content is .Slide(slide) { s.done = .Some(.Ok(slide_text(page.page, slide))) }
+            else { slides_fail(mut s, "this input has no pages") }
+        }
+        .Error(error) => if s.phase == .Greeting { slides_fail(mut s, "the daemon refused the session") }
+            else if error.request_id == .Some("${s.nonce}-turn") || error.request_id == .Some("${s.nonce}-read") { slides_fail(mut s, error.error.message) }
+        _ => ()
+    }
+}
+
+priv fn slides_step(mut s: SlidesSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    for _ in 0..256 {
+        if s.done.is_some() { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return slides_fail(mut s, "the control connection was lost") }
+        if line is .Some(text) { slides_accept(mut s, text, now_ms); continue }
+        if !freemix.client.ClientTransport.is_connected() {
+            slides_fail(mut s, if s.server.is_none() { "the daemon refused the credential" } else { "the daemon closed the control session" })
+        }
+        return
+    }
+}
+
+/// Text from a deck cannot move the cursor or turn the reading direction of the line around.
+priv fn slides_plain(text: str) -> str {
+    let out: str = ""
+    for c: u32 in text.chars() {
+        let hidden = c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+        if !hidden { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// Pages count from 1 for people.
+pub fn slide_text(page: u32, slide: freemix.protocol.PagedSlide) -> str {
+    let out: str = "Page ${page + 1} of ${slide.count}"
+    out.push(if page == slide.current { ", on air" } else { "; page ${slide.current + 1} is on air" })
+    if !slide.title.is_empty() { out.push(": ${slides_plain(slide.title)}") }
+    out.push("\n")
+    if !slide.next.is_empty() { out.push("Next: ${slides_plain(slide.next)}\n") }
+    if !slide.notice.is_empty() { out.push("Notice: ${slides_plain(slide.notice)}\n") }
+    if slide.notes.is_empty() { out.push("No notes.\n") }
+    else { for line in slide.notes.split("\n") { out.push("  ${slides_plain(line)}\n") } }
+    out
+}
+
+/// Runs one command over its own control session. Exit codes match `--once`.
+pub fn run_slides_command(command: SlidesCommand, control: Option<DeckTarget>) -> StudioRunResult
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if command is .Help { return StudioRunResult { exit_code: 0, stdout: SLIDES_USAGE.clone(), stderr: "" } }
+    if command is .Usage(text) { return failed(2, text) }
+    let .Some(target) = control else {
+        return failed(1, "slides needs --control 127.0.0.1:PORT and FREEMIX_ADMIN_TOKEN or FREEMIX_OPERATOR_TOKEN")
+    }
+    let nonce = std.Uuid.v4() catch { _ => return failed(1, "no random numbers available") }
+    let s = SlidesSession { command: command.clone(), nonce: nonce.text() }
+    let until = std.sys.Clock.now() / 1_000_000 + 5_000
+    slides_greet(mut s, target)
+    while s.done.is_none() {
+        let now = std.sys.Clock.now() / 1_000_000
+        slides_step(mut s, now)
+        if s.done.is_some() { break }
+        if now >= until { slides_fail(mut s, if s.phase == .Turning { "the daemon did not confirm the turn in time; look before you turn again" } else { "the daemon did not answer in time" }) }
+        else { std.tasks.sleep(std.time.millis(3)) catch { _ => slides_fail(mut s, "cancelled") } }
+    }
+    freemix.client.ClientTransport.close()
+    match s.done {
+        .Some(.Ok(text)) => StudioRunResult { exit_code: 0, stdout: text.clone(), stderr: "" }
+        .Some(.Err(why)) => failed(1, slides_plain(why))
+        .None => failed(1, "cancelled")
+    }
+}

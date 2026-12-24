@@ -156,7 +156,7 @@ priv fn stinger_playback(c: Canvas, live: freemix.titles.TitlePlayback, ordinal:
 
 priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], input: freemix.types.InputId, ordinal: u32, duration: u32, depth: u64)
-    -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let .Some(i) = show.input_index(input) else { fail VideoError.MissingInput(input.value) }
     if is_alias(show.inputs[i]) {
         return alias_stinger(mut cache, c, show, project, sources, i, ordinal, duration, depth)?

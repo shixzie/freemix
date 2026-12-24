@@ -12,6 +12,8 @@ pub const RENDITION_MAX: u64 = 8
 priv const RENDITION_MAX_PICTURE: u64 = 36_864
 priv const RENDITION_MAX_RATE: u64 = 2_073_600
 
+/// Either every rung carries the sound, at its own rate, or the first rung is
+/// the sound alone and the others are pictures alone, with no `audio_kbps`.
 @derive(Copy, Eq, Show)
 pub struct Rendition {
     pub width: u64
@@ -19,6 +21,15 @@ pub struct Rendition {
     pub video_kbps: u64
     pub audio_kbps: u64 = 128
 }
+
+pub fn Rendition.sound(audio_kbps: u64) -> Rendition { Rendition { width: 0, height: 0, video_kbps: 0, audio_kbps } }
+
+pub fn Rendition.parts(r: Rendition) -> SinkParts {
+    if r.width == 0 { .Sound } else if r.audio_kbps == 0 { .Picture } else { .Both }
+}
+
+/// A rung of sound alone still paces its encoder with pictures of this size.
+priv const RUNG_BLANK: u64 = 16
 
 @derive(Eq, Show)
 pub struct RenditionLadder {
@@ -82,6 +93,10 @@ pub struct RenditionStatus {
     pub rung: u64
     pub phase: RenditionPhase
     pub end: Option<RenditionEnd>
+    /// It starts again with the next segment.
+    pub returning: bool = false
+    /// Encoders started for it after the first.
+    pub restarts: u64 = 0
     /// Everything it was given is in a finished playlist.
     pub complete: bool
     pub ticks: u64
@@ -107,7 +122,12 @@ priv struct RenditionRow {
     directory_id: Option<std.sys.FileId> = .None
     end: Option<RenditionEnd> = .None
     sink: Option<SinkStatus> = .None
+    /// Of the current encoder.
     ticks: u64 = 0
+    returning: bool = false
+    restarts: u64 = 0
+    /// It is the sound without a picture.
+    alone: bool = false
     /// Ticks in a row it had no room for.
     blocked: u64 = 0
 }
@@ -117,7 +137,9 @@ priv struct RenditionRow {
 /// sinks' own bounded queues. Finish with `stop`, then pump and `poll` until
 /// `finished`, or `abort`.
 pub struct RenditionGroup {
+    ladder: RenditionLadder
     rows: Vec<RenditionRow> = []
+    blank: Vec<u8> = []
     frame_bytes: u64
     queue_frames: u64
     num: u64
@@ -137,15 +159,19 @@ priv fn rendition_bad(detail: str) fails { RenditionError } { fail RenditionErro
 /// on values that are the same for all rungs.
 pub fn RenditionLadder.spec(l: RenditionLadder, i: u64) -> SinkSpec {
     let r = l.rungs[i]
+    let parts = r.parts()
+    let (width, height) = if parts == .Sound { (RUNG_BLANK, RUNG_BLANK) } else { (l.width, l.height) }
     SinkSpec {
         target: .Hls { dir: "${l.dir}/${i}", seconds: l.seconds, window: l.window }
-        width: l.width, height: l.height, fps_num: l.fps_num, fps_den: l.fps_den, encoder: l.encoder
+        width, height, fps_num: l.fps_num, fps_den: l.fps_den, encoder: l.encoder
         // `check_renditions` allows only a rounding error between the two
         // shapes, which is better spread out than shown as a thin bar.
-        picture: .Some(SinkPicture { width: r.width, height: r.height, fit: .Stretch })
-        video_kbps: r.video_kbps, audio_kbps: r.audio_kbps
-        keyframe_s: if l.seconds % 2 == 0 { 2 } else { 1 }
+        picture: if parts == .Sound { .None } else { .Some(SinkPicture { width: r.width, height: r.height, fit: .Stretch }) }
+        // A part that is not encoded only has to pass the shared checks.
+        video_kbps: if parts == .Sound { 64 } else { r.video_kbps }, audio_kbps: if parts == .Picture { 64 } else { r.audio_kbps }
+        keyframe_s: l.seconds
         queue_frames: l.queue_frames
+        rung: .Some(SinkRung { parts })
     }
 }
 
@@ -162,9 +188,14 @@ pub fn check_renditions(l: RenditionLadder) fails { RenditionError } {
     if l.encoder.codec() != .H264 { rendition_bad("HLS renditions are H.264")? }
     if l.seconds == 0 || l.seconds > 10 { rendition_bad("segments must be 1 to 10 seconds")? }
     if l.window < 3 || l.window > 60 { rendition_bad("a live window has 3 to 60 segments")? }
+    let apart = l.rungs[0].parts() == .Sound
     for i in 0..n {
         let r = l.rungs[i]
+        let parts = r.parts()
+        if apart && i > 0 && parts != .Picture { rendition_bad("with a rendition of sound alone, the others are pictures alone")? }
+        if !apart && parts != .Both { rendition_bad("sound alone comes first and once, and only then are there pictures alone")? }
         check_sink_spec(l.spec(i)) catch { error => fail RenditionError.InvalidRung { rung: i, error } }
+        if parts == .Sound { continue }
         if r.width > l.width || r.height > l.height { rendition_bad("a rendition is larger than its source")? }
         // Within two pixels of the source's shape.
         let a = r.width * l.height
@@ -175,7 +206,7 @@ pub fn check_renditions(l: RenditionLadder) fails { RenditionError } {
         if blocks > RENDITION_MAX_PICTURE || blocks * l.fps_num > RENDITION_MAX_RATE * l.fps_den {
             rendition_bad("a rendition exceeds H.264 level 5.2")?
         }
-        if i == 0 { continue }
+        if i == 0 || (apart && i == 1) { continue }
         let below = l.rungs[i - 1]
         if r.video_kbps <= below.video_kbps { rendition_bad("video bitrates must increase from rendition to rendition")? }
         if r.width < below.width || r.height < below.height || r.audio_kbps < below.audio_kbps {
@@ -191,11 +222,12 @@ pub fn check_renditions(l: RenditionLadder) fails { RenditionError } {
 pub fn RenditionGroup.start(l: RenditionLadder) -> RenditionGroup needs { Sinks } fails { RenditionError } {
     check_renditions(l)?
     let g = RenditionGroup {
+        ladder: l.clone(), blank: Vec.filled(RUNG_BLANK * RUNG_BLANK * 4, 0u8),
         frame_bytes: l.width * l.height * 4, queue_frames: l.queue_frames, num: l.fps_num, den: l.fps_den,
         patience: std.num.max<u64>(1, l.fps_num / (2 * l.fps_den)),
     }
     for i in 0..l.rungs.len() {
-        let row = RenditionRow {}
+        let row = RenditionRow { alone: l.rungs[i].parts() == .Sound }
         match (try Sinks.open(l.spec(i))) {
             .Ok(handle) => {
                 row.handle = .Some(handle)
@@ -338,15 +370,17 @@ pub fn RenditionGroup.offer(mut g: RenditionGroup, tick: u64, rgba: [u8], master
         return .Dropped
     }
 
+    rendition_return(mut g)
     let samples = rendition_samples(g.skew, g.num, g.den, master.len() / 2)
     if !rendition_sound(mut g.sound, master, samples) { g.counts.silent += 1 }
     let sound = std.mem.take(mut g.sound)
+    let blank = std.mem.take(mut g.blank)
     let taken = false
     for r in mut g.rows {
         if r.end is .Some(_) { continue }
         let .Some(handle) = r.handle else { continue }
-        match (try Sinks.push(handle, rgba, sound)) {
-            .Ok(.Queued) => {
+        match (try Sinks.push(handle, if r.alone { blank.view_of() } else { rgba }, sound)) {
+            .Ok(.Queued | .Repeated) => {
                 r.ticks += 1
                 taken = true
             },
@@ -360,10 +394,44 @@ pub fn RenditionGroup.offer(mut g: RenditionGroup, tick: u64, rgba: [u8], master
         }
     }
     g.sound = move sound
+    g.blank = move blank
     if !taken { return .Ended }
     g.skew += (samples * g.num).to_i64() - (SINK_AUDIO_RATE * g.den).to_i64()
     g.counts.ticks += 1
     .Queued
+}
+
+/// Starts a rung that has ended again, with the first tick of the next
+/// segment, so that its numbers and times go on where the others' are. Its old
+/// directory must be gone by then. False if it is not at rest.
+pub fn RenditionGroup.rejoin(mut g: RenditionGroup, rung: u64) -> bool {
+    if g.stopping || rung >= g.rows.len() || g.live() == 0 { return false }
+    let r = g.rows[rung].clone()
+    if r.handle is .Some(_) || r.end is .None { return false }
+    g.rows[rung].returning = true
+    true
+}
+
+/// Launches what waits, if the tick about to be given begins a segment. This
+/// may block for as long as starting a process does.
+priv fn rendition_return(mut g: RenditionGroup) needs { Sinks } {
+    if !(g.rows.any { r => r.returning }) { return }
+    let l = g.ladder.clone()
+    let .Some(segment) = rung_segment_at(g.counts.ticks, l.seconds, l.fps_num, l.fps_den) else { return }
+    for i in 0..g.rows.len() {
+        if !g.rows[i].returning { continue }
+        let spec = l.spec(i)
+        spec.rung = .Some(SinkRung { parts: l.rungs[i].parts(), first_frame: g.counts.ticks, first_segment: segment })
+        let row = RenditionRow { restarts: g.rows[i].restarts + 1, alone: g.rows[i].alone }
+        match (try Sinks.open(spec)) {
+            .Ok(handle) => {
+                row.handle = .Some(handle)
+                row.directory_id = handle.directory_id
+            },
+            .Err(error) => row.end = .Some(.NotOpened { error }),
+        }
+        g.rows[i] = move row
+    }
 }
 
 /// Takes one rung out of the ladder, for a publisher that cannot use it.
@@ -408,7 +476,7 @@ pub fn RenditionGroup.status(g: RenditionGroup) -> Vec<RenditionStatus> {
         let complete = phase == .Ended && r.ticks > 0 && r.sink is .Some(st) && st.phase == .Finished &&
             st.accepted_frames == r.ticks
         out.push(RenditionStatus {
-            rung: i, phase, end: r.end.clone(), complete, ticks: r.ticks, directory_id: r.directory_id, sink: r.sink,
+            rung: i, phase, end: r.end.clone(), returning: r.returning, restarts: r.restarts, complete, ticks: r.ticks, directory_id: r.directory_id, sink: r.sink,
         })
     }
     out

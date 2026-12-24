@@ -1,0 +1,170 @@
+namespace freemix.raw_midi
+
+// Jog and shuttle wheels that are not MIDI devices: Contour's ShuttlePRO and
+// ShuttleXpress, over the kernel's `/dev/hidraw*`. Their reports become MIDI
+// messages here, so that learning, binding and profiles need to know nothing
+// else. Only these products are ever opened: a keyboard is a HID device too.
+//
+// The assumed report, from public descriptions of these products and not from
+// a unit: five bytes without a report number.
+//   0     the sprung ring, signed, -7 to 7
+//   1     the jog wheel's counter, which goes round
+//   2     unused
+//   3, 4  buttons 1 to 16, the lowest bit first
+//
+// On channel 1 they are: note N for button N, controller 1 for jog ticks in
+// twos-complement, and controller 2 for where the ring is, 64 in the middle.
+
+priv const HID_MAX_NODES: u64 = 64
+priv const HID_REPORT_BYTES: u64 = 5
+/// The kernel's own limit for a descriptor.
+priv const HID_MAX_DESCRIPTOR: u64 = 4_096
+/// Above every id that a MIDI device can have.
+priv const HID_FIRST_ID: u32 = 10_001
+priv const HID_VENDOR: u32 = 0x0B33
+
+pub const SHUTTLE_JOG: u8 = 1
+pub const SHUTTLE_RING: u8 = 2
+
+/// The size of the one input report in bits. None: the descriptor is broken,
+/// has numbered reports, or is longer than any that is meant here.
+pub fn hid_input_bits(descriptor: [u8]) -> Option<u64> {
+    if descriptor.len > HID_MAX_DESCRIPTOR { return .None }
+    let at: u64 = 0
+    let size: u64 = 0
+    let count: u64 = 0
+    let bits: u64 = 0
+    while at < descriptor.len {
+        let head = descriptor[at]
+        // A long item has its own length and means nothing here.
+        if head == 0xFE { return .None }
+        let bytes: u64 = match head & 3 { 0 => 0, 1 => 1, 2 => 2, _ => 4 }
+        if at + 1 + bytes > descriptor.len { return .None }
+        let value: u64 = 0
+        for i in 0..bytes { value |= descriptor[at + 1 + i].to_u64() << (8 * i).to_u32() }
+        match head & 0xFC {
+            0x74 => size = value
+            0x94 => count = value
+            0x84 | 0xA4 | 0xB4 => return .None
+            0x80 => {
+                if size > 32 || count > 1_024 { return .None }
+                bits += size * count
+                if bits > 65_536 { return .None }
+            }
+            _ => ()
+        }
+        at += 1 + bytes
+    }
+    if bits == 0 { .None } else { .Some(bits) }
+}
+
+/// Up to eight hexadecimal digits.
+priv fn hid_hex(text: str) -> Option<u32> {
+    if text.is_empty() || text.len() > 8 { return .None }
+    let out: u32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+        out = (out << 4) | digit.to_u32()
+    }
+    .Some(out)
+}
+
+/// `HID_ID=0003:00000B33:00000030` of a `uevent` file.
+priv fn hid_is_shuttle(text: str) -> bool {
+    let id: str = ""
+    for line in std.text.split(text, "\n") { if line.starts_with("HID_ID=") { id = line[7..].clone() } }
+    let words = std.text.split(id, ":")
+    if words.len() != 3 { return false }
+    let vendor = hid_hex(words[1])
+    let product = hid_hex(words[2])
+    vendor == .Some(HID_VENDOR) && product is .Some(0x0010) | .Some(0x0020) | .Some(0x0030)
+}
+
+priv fn hid_name(text: str) -> Option<str> {
+    for line in std.text.split(text, "\n") {
+        if !line.starts_with("HID_NAME=") { continue }
+        let name = line[9..].trim().clone()
+        if name.is_empty() || name.len() > RAW_MAX_NAME { return .None }
+        for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return .None } }
+        return .Some(name)
+    }
+    .None
+}
+
+/// Shuttles that are plugged in. Two of a kind are told apart by their place.
+pub fn hid_endpoints(place: RawPlace) -> Vec<RawEndpoint> needs { std.sys.Fs } {
+    let out: Vec<RawEndpoint> = []
+    let nodes = std.sys.Fs.list(place.hid) catch { _ => return out }
+    for entry in nodes {
+        let .Some(node) = raw_after(entry.name, "hidraw", HID_MAX_NODES) else { continue }
+        let folder = "${place.hid}/hidraw${node}/device"
+        let .Some(text) = raw_text("${folder}/uevent") else { continue }
+        if !hid_is_shuttle(text) { continue }
+        let .Some(name) = hid_name(text) else { continue }
+        let descriptor = std.sys.Fs.read("${folder}/report_descriptor") catch { _ => continue }
+        if hid_input_bits(descriptor.view_of()) != .Some(HID_REPORT_BYTES * 8) { continue }
+        let path = "${place.nodes}/hidraw${node}"
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        out.push(RawEndpoint { id: HID_FIRST_ID + node.to_u32(), name, input: true, path })
+    }
+    let names: Vec<str> = []
+    for row in out { names.push(row.name.clone()) }
+    for i in 0..out.len() {
+        let same: u64 = 0
+        for name in names { if name == names[i] { same += 1 } }
+        if same > 1 { out[i].name = "${names[i]} (${out[i].id - HID_FIRST_ID})" }
+    }
+    out
+}
+
+/// What the last whole report said.
+priv struct HidShuttle {
+    part: Vec<u8> = []
+    ring: i32 = 0
+    jog: Option<u8> = .None
+    buttons: u32 = 0
+}
+
+/// The shorter way round the counter.
+priv fn hid_jog_steps(from: u8, to: u8) -> i32 {
+    let ahead = (to.to_i32() - from.to_i32() + 256) % 256
+    if ahead <= 128 { ahead } else { ahead - 256 }
+}
+
+/// Reads reports and says what changed. The device sends its whole state, so
+/// a dropped report loses no button and no jog tick.
+priv fn hid_feed(mut s: HidShuttle, tag: u64, bytes: [u8], mut queue: Vec<RawEvent>) -> u64 {
+    let garbage: u64 = 0
+    for b in bytes {
+        s.part.push(b)
+        if s.part.len() < HID_REPORT_BYTES { continue }
+        let r = s.part.clone()
+        s.part.clear()
+        let ring = if r[0] < 128 { r[0].to_i32() } else { r[0].to_i32() - 256 }
+        if ring < -7 || ring > 7 {
+            garbage += HID_REPORT_BYTES
+            continue
+        }
+        if ring != s.ring {
+            s.ring = ring
+            queue.push(.Short { tag, count: 3, first: 0xB0, second: SHUTTLE_RING, third: (64 + ring * 9).to_u8() })
+        }
+        // The counter means nothing until it was seen once.
+        let steps = if s.jog is .Some(last) { hid_jog_steps(last, r[1]) } else { 0 }
+        s.jog = .Some(r[1])
+        while steps != 0 {
+            let now = std.num.max(-63, std.num.min(steps, 63))
+            steps -= now
+            queue.push(.Short { tag, count: 3, first: 0xB0, second: SHUTTLE_JOG, third: (if now > 0 { now } else { 128 + now }).to_u8() })
+        }
+        let buttons = r[3].to_u32() | (r[4].to_u32() << 8)
+        for i in 0..16u32 {
+            let bit: u32 = 1 << i
+            if (buttons & bit) == (s.buttons & bit) { continue }
+            queue.push(.Short { tag, count: 3, first: 0x90, second: (i + 1).to_u8(), third: if (buttons & bit) != 0 { 127 } else { 0 } })
+        }
+        s.buttons = buttons
+    }
+    garbage
+}

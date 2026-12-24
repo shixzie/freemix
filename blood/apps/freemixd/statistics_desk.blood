@@ -110,7 +110,9 @@ priv fn post_alert(url: str, headers: Vec<(str, str)>, body: str) -> freemix.obs
         timeout: .Some(http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, idle_ms: 5_000, total_ms: 10_000 }) }
     let response = http.Client.post(url, .Json { data: body.clone() }, options) catch {
         http.ClientError.Response { kind, status, .. } =>
-            return if kind is .BodyTooLarge { .. } { freemix.observability.outbox_status(status) } else { .Retry("bad_answer") }
+            // An answer that cannot be read, such as a 204 that names a length, still
+            // came after the message. Sending it again would repeat it and hold the rest.
+            return if kind is .BodyTooLarge { .. } { freemix.observability.outbox_status(status) } else { .Refused("bad_answer") }
         http.ClientError.Request { kind, .. } => return match kind {
             .Timeout { .. } => .Retry("timeout"),
             .Tls { .. } => .Retry("tls"),
@@ -199,6 +201,7 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         stat_row("gpu.busy", "permille", h.gpu_permille),
         stat_row("show.budget", "microseconds", .Value(show.budget_us)), stat_row("show.work_p50", "microseconds", show.work_p50_us),
         stat_row("show.work_p95", "microseconds", show.work_p95_us), stat_row("show.work_p99", "microseconds", show.work_p99_us),
+        stat_row("show.work_max", "microseconds", show.work_max_us),
         stat_row("show.media_p99", "microseconds", show.io_p99_us), stat_row("show.used", "permille", show.used_permille),
         stat_row("show.jitter_p95", "microseconds", show.jitter_p95_us), stat_row("show.jitter_p99", "microseconds", show.jitter_p99_us),
         stat_row("show.late", "count", .Value(show.late)), stat_row("show.skipped", "count", .Value(show.skipped)),

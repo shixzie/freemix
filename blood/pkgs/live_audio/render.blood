@@ -90,12 +90,15 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     for i in 0..a.channels.len() {
         let controls = show.inputs[i].strip.dsp
         if controls != a.channels[i].controls {
-            let d = effective(a.channels[i].dsp, controls)
-            a.channels[i].processor = prepare(d, a.channels[i].plugins)?
+            let next = prepare(effective(a.channels[i].dsp, controls), a.channels[i].plugins)?
+            change_channel(mut a.channels[i], move next)
             a.channels[i].controls = controls
         }
         let frames = show.inputs[i].strip.delay_samples.to_u64()
-        if frames != a.channels[i].alignment.delay_frames { a.channels[i].alignment = delay(frames)? }
+        if frames != a.channels[i].alignment.delay_frames {
+            let _ = delay(frames)?
+            move_channel(mut a.channels[i], frames)
+        }
     }
     solo
 }
@@ -115,8 +118,7 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     mut mixes: Vec<Mix>, mut lanes: Vec<Lane>, mut buses: BusAudio, mut phones: Vec<Headphones>, mut monitor: [f32],
     mode: freemix.model.AudioSoloMode, solo: bool, gate: Ramp, auto: AutoStrip) fails { RenderError } {
     if !auto.ready {
-        delayed(mut ch.alignment, mut block, mut scratch)?
-        process(mut ch.processor, mut block, mut scratch)?
+        run_strip(mut ch.alignment, mut ch.processor, mut ch.swap, mut block, mut scratch)?
     }
     if frozen {
         ch.stereo = StereoPeaks {}
@@ -223,8 +225,7 @@ priv fn share_microphones(mut a: LiveAudio, show: freemix.engine.ShowState, sour
             continue
         }
         load_strip(a.channels[k], sources, indices[a.channels[k].source], a.position, mut a.block[0..n])
-        delayed(mut a.channels[k].alignment, mut a.block[0..n], mut a.scratch[0..n])?
-        process(mut a.channels[k].processor, mut a.block[0..n], mut a.scratch[0..n])?
+        run_channel(mut a.channels[k], mut a.block[0..n], mut a.scratch[0..n])?
         let base = a.automix.strips[k].slot * n
         for i in 0..n { a.automix.stage[base + i] = a.block[i] }
         let strip = show.inputs[k].strip
@@ -290,6 +291,7 @@ pub fn LiveAudio.render_with_headphones(mut a: LiveAudio, show: freemix.engine.S
 priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock],
     tracks: [StingerSound], generated: bool, mut phones: Vec<Headphones>) -> RenderReport fails { RenderError } {
     for h in mut phones { drop_headphones(mut h) }
+    for c in mut a.carried { c.fresh = false }
     if !a.matches_inputs(show) { fail RenderError.Topology }
     let frames = a.next_frames()
     let n = frames * 2

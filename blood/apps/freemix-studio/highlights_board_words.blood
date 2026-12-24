@@ -36,8 +36,9 @@ priv fn hb_header(s: HbState, data: HbData) -> freemix.ui.GuideText {
     let state = if draft.conflict { freemix.ui.guide_text("CHANGED ELSEWHERE", "CAMBIÓ EN OTRO SITIO") }
         else if highlights_unsaved(s) { freemix.ui.guide_text("NOT SAVED", "SIN GUARDAR") }
         else { freemix.ui.guide_text("Saved", "Guardado") }
-    let en = "Highlights   ·   ${draft.clips.len()} clips   ·   ${state.en}"
-    let es = "Resúmenes   ·   ${draft.clips.len()} clips   ·   ${state.es}"
+    let clips = freemix.ui.guide_count(draft.clips.len(), "{n} clip", "{n} clips", "{n} clip", "{n} clips")
+    let en = "Highlights   ·   ${clips.en}   ·   ${state.en}"
+    let es = "Resúmenes   ·   ${clips.es}   ·   ${state.es}"
     if draft.base.music.is_some() {
         en.push("   ·   Backing track, view only")
         es.push("   ·   Pista de fondo, solo lectura")

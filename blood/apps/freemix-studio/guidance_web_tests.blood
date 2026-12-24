@@ -1,0 +1,21 @@
+namespace freemix_studio_main
+
+// Studio and the web pages say the same about the same thing. This program is
+// the one that may see both tables.
+
+test "guidance web: a sentence shared with the web pages is Studio's own" {
+    let actions = guide_actions()
+    let fields = guide_fields()
+    let shared = freemix.catalog.shared_guides()
+    assert shared.len() > 20
+    for row in shared {
+        if row.id.starts_with("why.") {
+            std.test.assert_eq(row.id, guide_say(row.en).es, row.es)
+            continue
+        }
+        let action = guide_entry(actions, row.id)
+        let own = if action is .Some(_) { action } else { guide_entry(fields, row.id) }
+        let said = if own is .Some(e) { "${e.what.en} / ${e.what.es}" } else { "nothing" }
+        std.test.assert_eq(row.id, said, "${row.en} / ${row.es}")
+    }
+}

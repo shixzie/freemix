@@ -89,7 +89,7 @@ priv fn panel_path(text: Ref) -> Option<str> needs { OutputKit } {
     match (try out.to_str()) { .Ok(value) => if value.is_empty() { .None } else { .Some(value.clone()) }, .Err(_) => .None }
 }
 
-pub layer ProjectPanels.Mac: ProjectPanels needs { OutputKit, ProjectPanelKit } {
+pub layer ProjectPanels.Mac: ProjectPanels needs { OutputKit, StudioWords, ProjectPanelKit } {
     fn choose(request: ProjectPanelRequest) -> ProjectPanelAnswer {
         if std.os.target() is .MacOs {
             if OutputKit.main_thread() == 0 { return .Failed }
@@ -101,7 +101,7 @@ pub layer ProjectPanels.Mac: ProjectPanels needs { OutputKit, ProjectPanelKit } 
             ProjectPanelKit.prompt(panel, words(request.button))
             ProjectPanelKit.new_folders(panel, saving)
             if saving {
-                ProjectPanelKit.file_name(panel, words(request.suggested))
+                ProjectPanelKit.file_name(panel, given(request.suggested))
             } else {
                 let project = request.kind == .OpenProject
                 ProjectPanelKit.files(panel, !project)

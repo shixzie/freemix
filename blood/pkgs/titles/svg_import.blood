@@ -173,18 +173,21 @@ fn layers_of(
         }
         let text = w.layer(queue[at], view)
         let name = w.name(node)
+        // Text can only be edited on its own, so a plain group around it is opened.
+        if editable && layering == .PerObject && nodes[node].name is "g" | "a" && svg_plain(nodes[node]) && holds_text(nodes, node) {
+            let inner = w.opened(queue[at])
+            if queue.len() + inner.len() <= most {
+                queue = replaced(queue, at, inner)
+                continue
+            }
+        }
         let part = check_part(text, fonts) catch { e => {
             // Too much for one element: take a plain group apart instead.
             if !(e is .Limit { .. }) || layering == .One || !(nodes[node].name is "g" | "a" | "svg") || !svg_plain(nodes[node]) ||
                 nodes[node].name == "svg" && node != 0 { fail e }
             let inner = w.opened(queue[at])
             if inner.is_empty() || queue.len() + inner.len() > most { fail e }
-            let next: Vec<SvgObject> = []
-            for i in 0..queue.len() {
-                if i == at { for o in inner { next.push(SvgObject { around: o.around.clone(), node: o.node }) } }
-                else { next.push(SvgObject { around: queue[i].around.clone(), node: queue[i].node }) }
-            }
-            queue = next
+            queue = replaced(queue, at, inner)
             continue
         } }
         at += 1
@@ -213,6 +216,21 @@ fn layers_of(
     }
     if out.elements.is_empty() { fail svg_bad("the file draws nothing") }
     out
+}
+
+fn holds_text(nodes: [XamlNode], index: u64) -> bool {
+    for i in index + 1..nodes[index].end { if nodes[i].name == "text" && nodes[i].space == .Svg { return true } }
+    false
+}
+
+/// The queue with the object at `at` taken apart into `inner`.
+fn replaced(queue: [SvgObject], at: u64, inner: [SvgObject]) -> Vec<SvgObject> {
+    let next: Vec<SvgObject> = []
+    for i in 0..queue.len() {
+        if i == at { for o in inner { next.push(SvgObject { around: o.around.clone(), node: o.node }) } }
+        else { next.push(SvgObject { around: queue[i].around.clone(), node: queue[i].node }) }
+    }
+    next
 }
 
 fn check_part(text: str, fonts: TitleAssets) -> VectorArt fails { SvgError } {
@@ -313,7 +331,11 @@ fn SvgWriter.name(w: SvgWriter, index: u64) -> str {
     for a in node.attrs { if a.space == .Foreign && a.name == "label" { name = psd_clean_name(a.value) } }
     if name.is_empty() && index + 2 < w.nodes.len() && index + 1 < node.end && w.nodes[index + 1].name == "title" { name = psd_clean_name(w.nodes[index + 2].text) }
     if name.is_empty() { name = psd_clean_name(svg_attr(node, "id") ?? "") }
-    if name.is_empty() { return if index == 0 { "Drawing" } else { "${node.name} ${index}" } }
+    if name.is_empty() {
+        // A group around one object is that object to whoever named the group.
+        if node.parent is .Some(p) && p != 0 && w.nodes[p].name is "g" | "a" && svg_attr(w.nodes[p], "id").is_some() && svg_inside(w.nodes, [], p).len() == 1 { return w.name(p) }
+        return if index == 0 { "Drawing" } else { "${node.name} ${index}" }
+    }
     let kept: str = ""
     for ch: u32 in name.chars() {
         let next = "${kept}${std.text.from_scalar(ch)}"

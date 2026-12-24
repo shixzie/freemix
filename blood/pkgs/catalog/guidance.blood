@@ -1,0 +1,46 @@
+namespace freemix.catalog
+
+// Sentences that Studio and the web pages both say about the same control or
+// the same refusal. Studio keeps its own tables; a test there compares them
+// with these, so that an operator reads the same words in both places.
+
+/// `id` is the one of Studio's guidance table, or `why.` and a short name for
+/// a reason. A reason without a closing period is a part of a sentence.
+@derive(Eq, Show)
+pub struct SharedGuide { pub id: str, pub en: str, pub es: str }
+
+priv fn shared_guide(mut out: Vec<SharedGuide>, id: str, en: str, es: str) {
+    out.push(SharedGuide { id: id.clone(), en: en.clone(), es: es.clone() })
+}
+
+pub fn shared_guides() -> Vec<SharedGuide> {
+    let o: Vec<SharedGuide> = []
+    shared_guide(mut o, "undo", "Takes back the last edit of the show, by any operator.", "Revierte la última edición del proyecto, de cualquier operador.")
+    shared_guide(mut o, "redo", "Makes the edit that was last undone again.", "Repite la última edición deshecha.")
+    shared_guide(mut o, "input.rename", "Saves the name for every operator.", "Guarda el nombre para todos los operadores.")
+    shared_guide(mut o, "input.up", "Moves this input one place up for everyone.", "Sube esta entrada un puesto para todos.")
+    shared_guide(mut o, "input.down", "Moves this input one place down for everyone.", "Baja esta entrada un puesto para todos.")
+    shared_guide(mut o, "title.save", "Saves the changed fields. A title on air changes at once.", "Guarda los campos cambiados. Un título al aire cambia al instante.")
+    shared_guide(mut o, "title.take", "Puts this title on air, together with its unsaved fields.", "Saca este título al aire con sus campos sin guardar.")
+    shared_guide(mut o, "title.off", "Takes this title off its overlay.", "Quita este título de su superposición.")
+    shared_guide(mut o, "title.next", "Shows the next page of titles.", "Muestra la página de títulos siguiente.")
+    shared_guide(mut o, "title.back", "Shows the page of titles before.", "Muestra la página de títulos anterior.")
+    shared_guide(mut o, "title.row", "Opens this title.", "Abre este título.")
+    shared_guide(mut o, "title.channel", "The channel that Take uses.", "El canal que usa Al aire.")
+    shared_guide(mut o, "audio.back", "Shows the channels before.", "Muestra los canales anteriores.")
+    shared_guide(mut o, "audio.next", "Shows the next channels.", "Muestra los canales siguientes.")
+    shared_guide(mut o, "audio.clear", "Turns off the solo of every input, on all pages.", "Quita el solo de todas las entradas, en todas las páginas.")
+    shared_guide(mut o, "audio.louder", "Raises the chosen fader at once.", "Sube el fader elegido al instante.")
+    shared_guide(mut o, "audio.softer", "Lowers the chosen fader at once.", "Baja el fader elegido al instante.")
+    shared_guide(mut o, "audio.mute", "Silences this channel at once.", "Silencia este canal al instante.")
+    shared_guide(mut o, "audio.solo", "Solos this input. In place, this changes Program.", "Pone en solo esta entrada. En modo directo cambia Programa.")
+    // Why a control is off.
+    shared_guide(mut o, "why.transition", "this session lacks the transition permission", "esta sesión no puede hacer transiciones")
+    shared_guide(mut o, "why.edit", "this session lacks the edit_project permission", "esta sesión no puede editar el proyecto")
+    shared_guide(mut o, "why.project", "the project is locked against edits", "el proyecto está bloqueado")
+    shared_guide(mut o, "why.input", "this input is locked against edits", "esta entrada está bloqueada")
+    shared_guide(mut o, "why.program", "this input is on Program", "esta entrada está en Programa")
+    shared_guide(mut o, "why.order", "The order cannot change while an input is locked.", "El orden no puede cambiar con una entrada bloqueada.")
+    shared_guide(mut o, "why.end", "This input is already at that end of the list.", "Esta entrada ya está en ese extremo de la lista.")
+    o
+}

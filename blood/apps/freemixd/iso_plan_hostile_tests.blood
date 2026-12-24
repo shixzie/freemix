@@ -1,0 +1,6 @@
+namespace freemixd_main
+
+test "hostile: a recording place with accents near its end has a stem" {
+    for leaf in ["/a/xéabc", "/a/日本", "/a/😀abc", "/a/é.ts", "/a/日", "/", ""] { let _ = iso_place(leaf) }
+    assert iso_place("/A/Café.MP4").stem == iso_place("/a/café.mkv").stem
+}

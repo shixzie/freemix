@@ -23,7 +23,7 @@ priv fn mix_check_view() -> freemix.studio_admin.OutputView {
     }
 }
 
-priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit } {
+priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
     OutputKit.choose(b.pages, 2)
     let _ = take_input(mut b, view, 1)
     paint_board(mut b, view, 2)
@@ -66,7 +66,7 @@ priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) ->
     if to.number != 16 || from.number != 5 { return false }
     let .Bank { operation: .SetMixOverlay { targets, channel, .. }, .. } = second.actions[1] else { return false }
     if targets.len() != 2 || !targets[0].is_main() || targets[1].number != 16 || channel.number != 8 { return false }
-    OutputKit.set_text(b.mixes.name, words("Direct rename"))
+    OutputKit.set_text(b.mixes.name, given("Direct rename"))
     paint_board(mut b, view, 10)
     if !OutputKit.enabled(b.mixes.edit.save) { return false }
     let changed = view.clone()
@@ -75,7 +75,7 @@ priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) ->
     !OutputKit.enabled(b.mixes.edit.save) && deck_typed(b.mixes.name) == .Some("Direct rename")
 }
 
-priv fn check_mix_pages() -> bool needs { OutputKit } fails { OutputsError } {
+priv fn check_mix_pages() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
     let b = build_board()?
     defer {
         OutputKit.close(b.win)
@@ -92,10 +92,10 @@ priv fn check_mix_pages() -> bool needs { OutputKit } fails { OutputsError } {
     if OutputKit.enabled(b.stingers.fire) { return false }
     OutputKit.set_state(b.stingers.targets[15], 0)
     OutputKit.set_state(b.stingers.targets[4], 1)
-    OutputKit.set_text(b.stingers.duration, words("11"))
+    OutputKit.set_text(b.stingers.duration, given("11"))
     paint_board(mut b, view, 15)
     if OutputKit.enabled(b.stingers.fire) { return false }
-    OutputKit.set_text(b.stingers.duration, words("12"))
+    OutputKit.set_text(b.stingers.duration, given("12"))
     paint_board(mut b, view, 16)
     OutputKit.click(b.stingers.fire, .None)
     let out = take_input(mut b, view, 17)

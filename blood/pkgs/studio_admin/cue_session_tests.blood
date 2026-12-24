@@ -14,7 +14,7 @@ priv fn qs_open(mut s: OutputSession, now: u64) -> bool needs { freemix.client.C
     for i in 0..4u64 {
         s.step(target()?, now + i * 250)
         let .Some(.CueDeskRequest(request)) = es_client()? else { break }
-        let reply = match request.query { .Index => ct_index([1, 2]), .List { list } => ct_list(ct_status(list)) }
+        let reply = match request.query { .Index => ct_index([1, 2]), .List { list } => ct_list(ct_status(list)), .Preview { list, .. } => freemix.protocol.CueDeskReply.UnknownList { list } }
         let message = ct_answer(request, s.model.revision, reply)
         message.server = identity()
         inject(.CueDesk(message))?

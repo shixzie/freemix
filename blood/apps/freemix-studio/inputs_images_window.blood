@@ -19,20 +19,20 @@ priv struct ImagePanel {
     slides: Vec<Ref>
 }
 
-priv fn image_caption(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, title: str) -> Ref needs { OutputKit } {
+priv fn image_caption(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, title: str) -> Ref needs { OutputKit, StudioWords } {
     let line = text_line(root, x, top, w)
     put(mut line, title)
     faces.push(Face { view: line.view, text: guide_label_text(title) })
     line.view
 }
 
-priv fn build_image_panel(root: Ref, mut faces: Vec<Face>) -> ImagePanel needs { OutputKit } {
+priv fn build_image_panel(root: Ref, mut faces: Vec<Face>) -> ImagePanel needs { OutputKit, StudioWords } {
     let fit = picker<freemix.types.OutputScaling>(root, "Image fit", "How each image fills the picture. / Cómo llena el cuadro cada imagen.", 382.0, 505.0, 142.0)
     fill_picker(mut fit, [(freemix.types.OutputScaling.Fit, "Fit inside"), (.Fill, "Fill and crop"), (.Stretch, "Stretch"), (.OneToOne, "Original size")].to_vec())
 
     let rate_name = image_caption(root, mut faces, 20.0, 508.0, 108.0, "Frames a second")
     let rate = input_field(root, "Sequence frame rate", "1 to 1000, such as 25, 29.97 or 30000/1001. / Fotogramas por segundo, de 1 a 1000.", 130.0, 506.0, 82.0)
-    OutputKit.set_text(rate, words("25"))
+    OutputKit.set_text(rate, given("25"))
     let gaps = picker<freemix.protocol.WireSequenceGaps>(root, "Missing numbers", "What to do when a number is missing. / Qué hacer si falta un número.", 214.0, 505.0, 166.0)
     fill_picker(mut gaps, [(freemix.protocol.WireSequenceGaps.HoldPrevious, "Gaps: hold image"), (.Skip, "Gaps: skip"), (.Reject, "Gaps: do not load")].to_vec())
     let end = picker<freemix.protocol.WireSequenceEnd>(root, "At the end", "After the last image. / Después de la última imagen.", 526.0, 505.0, 136.0)
@@ -40,12 +40,12 @@ priv fn build_image_panel(root: Ref, mut faces: Vec<Face>) -> ImagePanel needs {
 
     let hold_name = image_caption(root, mut faces, 20.0, 508.0, 76.0, "Frames each")
     let hold = input_field(root, "Frames for each image", "1 to 1000000 output frames. / De 1 a 1000000 fotogramas por imagen.", 98.0, 506.0, 66.0)
-    OutputKit.set_text(hold, words("150"))
+    OutputKit.set_text(hold, given("150"))
     let transition = picker<freemix.protocol.WireSlideTransition>(root, "Slide transition", "Change between images. / Cambio entre imágenes.", 166.0, 505.0, 104.0)
     fill_picker(mut transition, [(freemix.protocol.WireSlideTransition.Fade, "Fade"), (.Cut, "Cut"), (.Wipe, "Wipe"), (.Slide, "Slide")].to_vec())
     let over_name = image_caption(root, mut faces, 274.0, 508.0, 44.0, "taking")
     let over = input_field(root, "Transition frames", "0 to 3600 output frames. / De 0 a 3600 fotogramas.", 320.0, 506.0, 58.0)
-    OutputKit.set_text(over, words("30"))
+    OutputKit.set_text(over, given("30"))
     let repeat = picker<bool>(root, "Repeat slideshow", "Start again after the last image, or hold it. / Repetir o mantener la última imagen.", 526.0, 505.0, 136.0)
     fill_picker(mut repeat, [(true, "Repeat"), (false, "Play once")].to_vec())
     let order = picker<bool>(root, "Image order", "Listed or natural name order, or shuffled. / En orden o al azar.", 16.0, 532.0, 122.0)

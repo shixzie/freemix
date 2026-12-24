@@ -7,10 +7,9 @@ namespace freemix.color
 
 /// Steps between two entries of a curve table over 0..1.
 priv const CURVE_STEPS: u64 = 4_096
-/// Steps of the table that stands for a power.
-priv const POWER_STEPS: u64 = 65_536
-/// Below this a power is steeper than a table follows, and is computed.
-priv const POWER_EXACT: f64 = 0.00390625
+/// Steps of a hue table round the circle: one a tenth of a degree, so that
+/// every point of a curve is an entry.
+priv const HUE_STEPS: u64 = 3_600
 
 /// The samples of one LUT as pictures read them. A project's LUT is held once,
 /// however many grades use it: 65 points a side are 4.2 MiB.
@@ -99,8 +98,12 @@ pub struct DeepGrade {
     priv has_curves: bool
     /// Red, green and blue after the master curve.
     priv curves: Vec<f32>
-    /// Powers of red, green and blue, or nothing where the power is 1.
-    priv powers: Vec<Vec<f32>>
+    priv has_hues: bool
+    /// Turn in sixths of the circle, by hue. Empty: no turn.
+    priv turns: Vec<f32>
+    /// Factors of saturation by hue and by luma. Empty: 1.
+    priv hue_factors: Vec<f32>
+    priv luma_factors: Vec<f32>
     priv mix: f32
     // For 8-bit pictures: every code after the steps up to `folded`.
     priv codes: Vec<f32>
@@ -127,6 +130,86 @@ priv fn deep_curve_exact(master: Option<MonotoneCubic>, own: Option<MonotoneCubi
     y
 }
 
+/// `scale` times what a hue curve holds at every step round the circle.
+priv fn deep_hue_table(curve: Option<GradeHueCurve>, base: f32, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let .Some(c) = curve else { return out }
+    if c.is_identity() { return out }
+    let knots: Vec<(f32, f32)> = []
+    // Three turns of a curve that never overshoots, of which the middle one is
+    // read: so it closes, and a hue between two zeros is left alone.
+    for turn in 0..3 {
+        for p in c.points() { knots.push((p.position.to_f32() / HUE_STEPS.to_f32() + turn.to_f32() - 1.0, p.value.to_f32())) }
+    }
+    let .Some(spline) = MonotoneCubic.new(knots) else { return out }
+    for n in 0..HUE_STEPS { out.push(base + scale * spline.evaluate(n.to_f32() / HUE_STEPS.to_f32())) }
+    out.push(out[0])
+    move out
+}
+
+priv fn deep_luma_table(curve: Option<GradeHueCurve>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let .Some(c) = curve else { return out }
+    if c.is_identity() { return out }
+    let knots: Vec<(f32, f32)> = []
+    for p in c.points() { knots.push((p.position.to_f32() / MAX_CURVE_COORDINATE.to_f32(), p.value.to_f32())) }
+    let .Some(spline) = MonotoneCubic.new(knots) else { return out }
+    for n in 0..=CURVE_STEPS { out.push(1.0 + spline.evaluate(n.to_f32() / CURVE_STEPS.to_f32()) / 1_000.0) }
+    move out
+}
+
+/// Where the hue of a colour lies, 0 to 6 with red at 0. `span`, its largest
+/// less its smallest channel, is above 0.
+@inline @budget(max_heap_allocs: 0)
+priv fn deep_hue(c: color.Rgb, high: f32, span: f32) -> f32 {
+    let at = if high == c.r { (c.g - c.b) / span } else if high == c.g { (c.b - c.r) / span + 2.0 } else { (c.r - c.g) / span + 4.0 }
+    if at < 0.0 { at + 6.0 } else { at }
+}
+
+/// Channel of a pure hue, 0 to 1.
+@inline @budget(max_heap_allocs: 0)
+priv fn deep_pure(at: f32, shift: f32) -> f32 {
+    let x = at + shift
+    if x >= 6.0 { x -= 6.0 }
+    std.f32.clamp((x - 3.0).abs() - 1.0, 0.0, 1.0)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deep_between(table: [f32], at: f32) -> f32 {
+    let n = at.to_u64()
+    let low = table[n]
+    low + (table[n + 1] - low) * (at - n.to_f32())
+}
+
+/// Step 6. Works on differences from grey alone, so light above white keeps
+/// its luma, and a grey is returned to the bit.
+@inline @budget(max_heap_allocs: 0)
+priv fn DeepGrade.hues(d: DeepGrade, c: color.Rgb) -> color.Rgb {
+    let high = std.f32.max(std.f32.max(c.r, c.g), c.b)
+    let span = high - std.f32.min(std.f32.min(c.r, c.g), c.b)
+    // Also passes on what is not a number.
+    if !(span > 0.0) || !std.f32.is_finite(span) { return c }
+    let hue = deep_hue(c, high, span)
+    let y = grade_luma(c)
+    let place = std.f32.clamp(hue * (HUE_STEPS / 6).to_f32(), 0.0, HUE_STEPS.to_f32() - 0.001)
+    let factor: f32 = 1.0
+    if !d.hue_factors.is_empty() { factor = deep_between(d.hue_factors, place) }
+    if !d.luma_factors.is_empty() {
+        factor *= if !(y > 0.0) { d.luma_factors[0] } else if y >= 1.0 { d.luma_factors[CURVE_STEPS] }
+            else { deep_between(d.luma_factors, y * CURVE_STEPS.to_f32()) }
+    }
+    let from = c
+    let grey = y
+    if !d.turns.is_empty() {
+        let at = hue + deep_between(d.turns, place)
+        if at < 0.0 { at += 6.0 }
+        if at >= 6.0 { at -= 6.0 }
+        from = color.Rgb.new(deep_pure(at, 0.0) * span, deep_pure(at, 4.0) * span, deep_pure(at, 2.0) * span)
+        grey = grade_luma(from)
+    }
+    color.Rgb.new(y + (from.r - grey) * factor, y + (from.g - grey) * factor, y + (from.b - grey) * factor)
+}
+
 /// `grade` with its `depth`. Without depth it draws what `CompiledGrade` does.
 pub fn DeepGrade.new(grade: Grade) -> DeepGrade fails { GradeError } {
     let basic = CompiledGrade.new(grade.clone(), .None)?
@@ -144,7 +227,11 @@ pub fn DeepGrade.new(grade: Grade) -> DeepGrade fails { GradeError } {
             for n in 0..=CURVE_STEPS { curves.push(deep_curve_exact(master, own[i], n.to_f32() / CURVE_STEPS.to_f32())) }
         }
     }
-    let powers: Vec<Vec<f32>> = []
+    let hues = depth.hues ?? GradeHueCurves {}
+    let turns = deep_hue_table(hues.hue_hue, 0.0, 1.0 / 600.0)
+    let hue_factors = deep_hue_table(hues.hue_saturation, 1.0, 0.001)
+    let luma_factors = deep_luma_table(hues.luma_saturation)
+    let has_hues = !turns.is_empty() || !hue_factors.is_empty() || !luma_factors.is_empty()
     let mix: f32 = if depth.lut is .Some(l) { l.mix.to_f32() / 1_000.0 } else { 0.0 }
     let mixes = !basic.identity && basic.direct.is_none()
     let codes: Vec<f32> = []
@@ -169,30 +256,13 @@ pub fn DeepGrade.new(grade: Grade) -> DeepGrade fails { GradeError } {
             }
         }
     }
-    // Pixels need a power of their own only where it could not be folded in.
-    for i in 0..3 {
-        let table: Vec<f32> = []
-        if has_cdl && cdl.power[i] != 1.0 {
-            for n in 0..=POWER_STEPS { table.push(std.f64.pow(n.to_f64() / POWER_STEPS.to_f64(), cdl.power[i]).to_f32()) }
-        }
-        powers.push(move table)
-    }
     let bytes: Vec<u8> = []
-    if folded == 2 && mix == 0.0 { for v in codes { bytes.push(quantize_channel(v)) } }
-    DeepGrade { basic, mixes, has_cdl, cdl, has_curves, curves, powers, mix, codes, folded, bytes }
+    if folded == 2 && mix == 0.0 && !has_hues { for v in codes { bytes.push(quantize_channel(v)) } }
+    DeepGrade { basic, mixes, has_cdl, cdl, has_curves, curves, has_hues, turns, hue_factors, luma_factors, mix, codes, folded, bytes }
 }
 
 @inline @budget(max_heap_allocs: 0)
-priv fn DeepGrade.sop(d: DeepGrade, i: u64, value: f32, clamped: bool) -> f32 {
-    let v = value.to_f64() * d.cdl.slope[i] + d.cdl.offset[i]
-    if clamped { v = cdl_clamp(v) }
-    if d.powers[i].is_empty() { return v.to_f32() }
-    if !(v >= POWER_EXACT) || v >= 1.0 { return if v <= 0.0 || v == 1.0 { v.to_f32() } else { std.f64.pow(v, d.cdl.power[i]).to_f32() } }
-    let at = v * POWER_STEPS.to_f64()
-    let n = at.to_u64()
-    let low = d.powers[i][n]
-    low + (d.powers[i][n + 1] - low) * (at - n.to_f64()).to_f32()
-}
+priv fn DeepGrade.sop(d: DeepGrade, i: u64, value: f32, clamped: bool) -> f32 { d.cdl.sop(i, value.to_f64(), clamped).to_f32() }
 
 /// Outside 0..1 a curve goes on at the slope of 1, so that highlights above
 /// white keep their differences.
@@ -219,6 +289,10 @@ priv fn DeepGrade.rest(d: DeepGrade, lut: LutTable, value: color.Rgb, done: u64,
         }
     }
     if d.has_curves && done < 2 { v = color.Rgb.new(d.curve(0, v.r, clamped), d.curve(1, v.g, clamped), d.curve(2, v.b, clamped)) }
+    if d.has_hues {
+        v = d.hues(v)
+        if clamped { v = clamp01_rgb(v) }
+    }
     if d.mix == 0.0 || lut.is_empty() { return v }
     let own = std.simd.f32x4.from_array([v.r, v.g, v.b, 0.0])
     let out = own + (lut.sample(own) - own) * std.simd.f32x4.splat(d.mix)
@@ -241,7 +315,7 @@ pub fn DeepGrade.evaluate(d: DeepGrade, lut: LutTable, rgb: color.Rgb, clamped: 
 /// that step out.
 pub fn DeepGrade.apply_rgba8(d: DeepGrade, lut: LutTable, mut pixels: [u8]) {
     let count = pixels.len() / 4
-    let plain = d.folded == 2 && (d.mix == 0.0 || lut.is_empty())
+    let plain = d.folded == 2 && !d.has_hues && (d.mix == 0.0 || lut.is_empty())
     if plain && !d.bytes.is_empty() {
         for p in 0..count {
             let i = p * 4
@@ -251,29 +325,21 @@ pub fn DeepGrade.apply_rgba8(d: DeepGrade, lut: LutTable, mut pixels: [u8]) {
         }
         return
     }
-    // Neighbours are often the same colour.
-    let known = false
-    let last: [u8; 3] = [0, 0, 0]
-    let made: [u8; 3] = [0, 0, 0]
+    if d.basic.simple() { return d.lanes_rgba8(lut, mut pixels) }
     for p in 0..count {
         let i = p * 4
-        let code = [pixels[i], pixels[i + 1], pixels[i + 2]]
-        if !known || code != last {
-            let v = color.Rgb.new(d.codes[code[0].to_u64()], d.codes[256 + code[1].to_u64()], d.codes[512 + code[2].to_u64()])
-            if d.mixes { v = compiled_secondary(d.basic, v) }
-            let out = d.rest(lut, v, d.folded, true)
-            made = [quantize_channel(out.r), quantize_channel(out.g), quantize_channel(out.b)]
-            last = code
-            known = true
-        }
-        pixels[i] = made[0]
-        pixels[i + 1] = made[1]
-        pixels[i + 2] = made[2]
+        let v = color.Rgb.new(d.codes[pixels[i].to_u64()], d.codes[256 + pixels[i + 1].to_u64()], d.codes[512 + pixels[i + 2].to_u64()])
+        if d.mixes { v = compiled_secondary(d.basic, v) }
+        let out = d.rest(lut, v, d.folded, true)
+        pixels[i] = quantize_channel(out.r)
+        pixels[i + 1] = quantize_channel(out.g)
+        pixels[i + 2] = quantize_channel(out.b)
     }
 }
 
 /// `CompiledGrade.apply_working_row` for a grade with depth.
 pub fn DeepGrade.apply_working_row(d: DeepGrade, lut: LutTable, signal: FloatSignal, mut row: [f32]) {
+    if d.basic.simple() { return d.lanes_working(lut, signal, mut row) }
     signal.encode_row(mut row)
     let i: u64 = 0
     while i + 4 <= row.len() {

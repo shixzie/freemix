@@ -1,0 +1,87 @@
+namespace freemix.engine
+
+priv fn ict_show() -> ShowState {
+    let show = ShowState.demo()
+    show.project_locked = false
+    show
+}
+
+priv fn ict_channel(show: ShowState, number: u8) -> freemix.model.IntercomChannel {
+    freemix.model.IntercomChannel {
+        number, name: "Cameras", feed: .Master, listener: .Some(show.inputs[1].id),
+        members: [freemix.model.IntercomMember { input: show.inputs[2].id }],
+    }
+}
+
+priv fn ict_put(channel: freemix.model.IntercomChannel) -> EngineCommand { .Intercom { edit: .Put { channel: channel.clone() } } }
+
+priv fn ict_key(show: ShowState, row: u64, down: bool, hold: Option<u64> = .None) -> EngineCommand {
+    let input = show.inputs[row]
+    .Intercom { edit: .Key { channel: 2, input: input.id, generation: input.generation, down, hold_frames: hold } }
+}
+
+test "intercom: a channel is one undo step and the project padlock holds it, but not a key" {
+    let show = ict_show()
+    let made = ok(show, ict_put(ict_channel(show, 2)))
+    assert made.events == [EngineEvent.IntercomChanged { channel: 2 }] && made.show.intercom.len() == 1
+    assert ok(made.show, ict_put(ict_channel(show, 2))).show.history.undo.len() == made.show.history.undo.len()
+    let back = ok(made.show, .Undo { expected_edit: .None })
+    assert back.show.intercom.is_empty()
+    let again = ok(back.show, .Redo { expected_edit: .None }).show
+    assert again.intercom == made.show.intercom
+    again.project_locked = true
+    assert refused(again, .Intercom { edit: .Remove { channel: 2 } }).show == again
+    let steps = again.history.undo.len()
+    let talking = ok(again, ict_key(again, 0, true)).show
+    assert intercom_talkers(talking, 2).len() == 1 && talking.history.undo.len() == steps
+}
+
+test "intercom: a held key ends by itself, a latched one stays, and neither outlives its source" {
+    let show = ict_show()
+    show = ok(show, ict_put(ict_channel(show, 2))).show
+    show = ok(show, ict_key(show, 0, true, .Some(10))).show
+    show.current_frame += 9
+    assert intercom_talkers(show, 2).len() == 1
+    // Pressing on is no news, but moves the end.
+    let kept = ok(show, ict_key(show, 0, true, .Some(10)))
+    assert kept.events.is_empty()
+    show = kept.show
+    show.current_frame += 9
+    assert intercom_talkers(show, 2).len() == 1
+    show.current_frame += 1
+    assert intercom_talkers(show, 2).is_empty()
+    show = ok(show, ict_key(show, 0, true)).show
+    show.current_frame += 100_000
+    assert intercom_talkers(show, 2).len() == 1 && intercom_talkers(show, 1).is_empty()
+    show.inputs[0].generation += 1
+    assert intercom_talkers(show, 2).is_empty()
+    let _ = refused(show, ict_key(ict_show(), 0, true, .Some(MAX_INTERCOM_HOLD_FRAMES + 1)))
+    let released = ok(show, ict_key(show, 0, false)).show
+    assert released.intercom_keys.is_empty()
+}
+
+test "intercom: a removed input leaves its channels, its keys and the undo history" {
+    let show = ict_show()
+    show = ok(show, .AddInput { input: freemix.types.InputId { value: 90 }, name: "Camera talk", source: .Bars }).show
+    let row = show.inputs.len() - 1
+    let channel = ict_channel(show, 2)
+    channel.members.push(freemix.model.IntercomMember { input: show.inputs[row].id })
+    show = ok(show, ict_put(channel)).show
+    show = ok(show, ict_key(show, row, true)).show
+    let gone = ok(show, .RemoveInput { input: freemix.types.InputId { value: 90 } })
+    assert gone.events.contains(.IntercomChanged { channel: 2 })
+    assert gone.show.intercom == [ict_channel(show, 2)] && gone.show.intercom_keys.is_empty()
+    for entry in gone.show.history.undo { if entry.forward is .Intercom { edit: .Put { channel: c } } { assert !c.names_input(freemix.types.InputId { value: 90 }) } }
+}
+
+test "intercom: a project keeps its channels and never who was talking" {
+    let show = ict_show()
+    show = ok(show, ict_put(ict_channel(show, 2))).show
+    let channel = show.intercom[0].clone()
+    let ids = show.inputs.map { row => row.id }
+    freemix.model.validate_intercom([channel.clone()], ids, [])?
+    assert (try freemix.model.validate_intercom([channel.clone(), channel.clone()], ids, [])).is_err()
+    assert std.json.decode<freemix.model.IntercomChannel>(std.json.encode(channel))? == channel
+    // A project without channels keeps its bytes.
+    assert !std.json.encode(freemix.model.Project {}).contains("intercom")
+}

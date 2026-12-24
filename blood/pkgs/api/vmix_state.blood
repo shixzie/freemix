@@ -152,7 +152,7 @@ pub fn vmix_state(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
         state.inputs[at].looping = row.looping
         if row.list {
             state.inputs[at].selected_index = row.item
-            if detail { state.inputs[at].items = vmix_read_items(caller, row.input) }
+            if detail { vmix_add_items(caller, mut state.inputs[at]) }
         }
     }
     if detail { vmix_add_details(mut state, desks) }
@@ -194,7 +194,8 @@ priv fn vmix_add_replay(mut state: VmixCompatState) needs { freemix.server.Repla
     for player in status.players {
         let deck = VmixReplayDeck {
             live: player.live, playing: player.playing, events: status.events.len(), camera: 0,
-            speed_milli: if player.rate_milli > 0 { player.rate_milli.to_u64() } else { 1_000 },
+            // The rate is stated only while it is none of the four speeds.
+            speed_milli: if player.rate_milli > 0 { player.rate_milli.to_u64() } else { player.speed.percent().to_u64() * 10 },
         }
         for i in 0..status.settings.sources.len() { if player.angle == .Some(status.settings.sources[i]) { deck.camera = i + 1 } }
         state.decks.push(deck)
@@ -230,10 +231,31 @@ priv fn vmix_add_details(mut state: VmixCompatState, desks: VmixDesks) {
         let .Some(number) = state.ordinal(scene.input) else { continue }
         let layers: Vec<VmixInputLayer> = []
         for i in 0..scene.layers.len() {
-            if scene.layers[i].source is .Input { input } { layers.push(VmixInputLayer { index: i, input }) }
+            if scene.layers[i].source is .Input { input } { layers.push(vmix_layer_row(i, input, scene.layers[i], scene.width, scene.height)) }
         }
         state.inputs[number - 1].layers = layers
     }
+}
+
+priv fn vmix_layer_row(index: u64, input: freemix.protocol.WireInputId, layer: freemix.protocol.WireSceneLayer, width: u32, height: u32)
+    -> VmixInputLayer {
+    let row = VmixInputLayer { index, input }
+    let g = vmix_whole_layer(layer.geometry, layer.crop, width, height)
+    let (w, h) = (std.num.max(width, 1u32).to_i64(), std.num.max(height, 1u32).to_i64())
+    let (wide, high) = (g.width.to_i64(), g.height.to_i64())
+    if g.x != 0 || g.y != 0 || wide != w || high != h {
+        row.position = .Some(VmixLayerPosition {
+            pan_x: (2 * g.x.to_i64() + wide - w) * 1_000_000 / w, pan_y: (h - high - 2 * g.y.to_i64()) * 1_000_000 / h,
+            zoom_x: wide * 1_000_000 / w, zoom_y: high * 1_000_000 / h, x: g.x, y: g.y, width: g.width, height: g.height,
+        })
+    }
+    if layer.crop is .Some(c) {
+        row.crop = .Some(VmixLayerCrop {
+            x1: c.x.to_i64() * 1_000_000 / w, y1: c.y.to_i64() * 1_000_000 / h,
+            x2: (c.x + c.width).to_i64() * 1_000_000 / w, y2: (c.y + c.height).to_i64() * 1_000_000 / h,
+        })
+    }
+    row
 }
 
 priv fn vmix_hex(value: u8) -> str {
@@ -244,20 +266,26 @@ priv fn vmix_hex(value: u8) -> str {
     out.to_str()
 }
 
-/// The first page of a media list, by the name that this caller may see.
-priv fn vmix_read_items(caller: freemix.ingress.CallerContext, input: freemix.protocol.WireInputId) -> Vec<VmixListEntry>
-    needs { freemix.server.ProductionHost } {
-    let out: Vec<VmixListEntry> = []
+/// The items of a media list, by the names that this caller may see.
+priv fn vmix_add_items(caller: freemix.ingress.CallerContext, mut input: VmixCompatInput) needs { freemix.server.ProductionHost } {
+    let before = true
     let at: Option<u64> = .None
     for _ in 0..VMIX_PAGES {
         let request = freemix.protocol.ListEditRequest {
-            request_id: VMIX_READ.clone(), part: .Items { input: input.value, search: "" }, offset: out.len().to_u32(), at,
+            request_id: VMIX_READ.clone(), part: .Items { input: input.id.value, search: "" }, offset: input.items.len().to_u32(), at,
         }
-        let .Some(.Ok(page)) = freemix.server.ProductionHost.list_edit(caller, request) else { return out }
-        let .Items { sheet } = page.reply else { return out }
+        let .Some(.Ok(page)) = freemix.server.ProductionHost.list_edit(caller, request) else { return }
+        let .Items { sheet } = page.reply else { return }
         at = .Some(page.revision)
-        for row in sheet.rows { out.push(VmixListEntry { label: row.label.clone(), selected: row.item == sheet.active }) }
-        if sheet.rows.is_empty() || out.len() >= sheet.total.to_u64() { break }
+        input.total_duration_ms = sheet.known_ms
+        for row in sheet.rows {
+            if row.item == sheet.active {
+                before = false
+                input.total_position_ms += input.position_ms
+            }
+            if before { input.total_position_ms += row.played_ms ?? 0 }
+            input.items.push(VmixListEntry { label: row.label.clone(), selected: row.item == sheet.active })
+        }
+        if sheet.rows.is_empty() || input.items.len() >= sheet.total.to_u64() { break }
     }
-    out
 }

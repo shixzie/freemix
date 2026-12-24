@@ -2,7 +2,7 @@ namespace freemix_studio_main
 
 // Exercise real popup menus and buttons without touching the live session.
 // The checks run only when an offscreen snapshot is requested.
-priv fn check_routes() -> bool needs { OutputKit } fails { OutputsError } {
+priv fn check_routes() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
     let b = build_board()?
     defer {
         OutputKit.close(b.win)
@@ -32,11 +32,11 @@ priv fn check_routes() -> bool needs { OutputKit } fails { OutputsError } {
     pick_value(b.panel.routes.source, "grid")
     pick_value(b.panel.routes.audio, "bus:5000000000")
     pick_value(b.panel.routes.overlays, "channels")
-    OutputKit.set_text(b.panel.routes.channels, words("2,8"))
-    OutputKit.set_text(b.panel.routes.cells, words("program,output:4"))
+    OutputKit.set_text(b.panel.routes.channels, given("2,8"))
+    OutputKit.set_text(b.panel.routes.cells, given("program,output:4"))
     paint_board(mut b, view, 4, .Some(info.clone()))
     if OutputKit.enabled(b.panel.routes.edit.save) { return false }
-    OutputKit.set_text(b.panel.routes.cells, words("preview,mix:2"))
+    OutputKit.set_text(b.panel.routes.cells, given("preview,mix:2"))
     paint_board(mut b, view, 5, .Some(info.clone()))
     OutputKit.click(b.panel.routes.edit.save, .None)
     let logical = take_input(mut b, view, 6)

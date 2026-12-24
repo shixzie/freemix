@@ -42,12 +42,12 @@ priv struct OverlayBoardPane {
     seen: ObSeen = ObSeen {}
 }
 
-priv fn ob_button(mut buttons: Vec<ObButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn ob_button(mut buttons: Vec<ObButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     buttons.push(ObButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_overlay_board_pane(root: Ref, picks: Ref) -> OverlayBoardPane needs { OutputKit } {
+priv fn build_overlay_board_pane(root: Ref, picks: Ref) -> OverlayBoardPane needs { OutputKit, StudioWords } {
     let b: Vec<ObButton> = []
     let summary = text_line(root, 20.0, 66.0, 530.0, true)
     ob_button(mut b, root, picks, OB_REFRESH, 564.0, 60.0, 100.0)
@@ -144,7 +144,7 @@ priv fn overlay_board_collect(mut p: OverlayBoardPane, mut s: OverlayBoardState)
 }
 
 // Names that stay the same until the language changes.
-priv fn paint_overlay_names(mut p: OverlayBoardPane) needs { OutputKit } {
+priv fn paint_overlay_names(mut p: OverlayBoardPane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     let fields: Vec<GuideEntry> = []
@@ -166,7 +166,7 @@ priv fn paint_overlay_names(mut p: OverlayBoardPane) needs { OutputKit } {
     fill_picker(mut p.border, borders)
 }
 
-priv fn paint_overlay_channels(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+priv fn paint_overlay_channels(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit, StudioWords } {
     for i in 0..p.channels.len() {
         let number = (i + 1).to_u8()
         let (air, source, more) = ("", "", "")
@@ -197,7 +197,7 @@ priv fn paint_overlay_channels(mut p: OverlayBoardPane, s: OverlayBoardState) ne
     }
 }
 
-priv fn paint_overlay_queue(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+priv fn paint_overlay_queue(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit, StudioWords } {
     tool_line(mut p.queue, ob_queue_text(s).pick(p.lang))
     let rows = ob_queue_shown(s)
     for i in 0..p.entries.len() {
@@ -222,7 +222,7 @@ priv fn paint_overlay_queue(mut p: OverlayBoardPane, s: OverlayBoardState) needs
     }
 }
 
-priv fn paint_overlay_form(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+priv fn paint_overlay_form(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit, StudioWords } {
     tool_line(mut p.editor, ob_editor_text(s).pick(p.lang))
     tool_line(mut p.saved, ob_saved_text(s).pick(p.lang))
     let form = ob_shown(s)
@@ -237,7 +237,7 @@ priv fn paint_overlay_form(mut p: OverlayBoardPane, s: OverlayBoardState) needs 
     for view in [p.kind.view, p.frames, p.position.view, p.border.view] { OutputKit.enable(view, on) }
 }
 
-priv fn paint_overlay_inputs(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+priv fn paint_overlay_inputs(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit, StudioWords } {
     let rows: Vec<(u64, str)> = []
     // The number keeps titles apart: a menu drops one of two that are equal.
     if s.rows is .Some(held) { for row in held.sources { rows.push((row.input.value, ob_entry_text(row).pick(p.lang))) } }
@@ -248,7 +248,7 @@ priv fn paint_overlay_inputs(mut p: OverlayBoardPane, s: OverlayBoardState) need
     OutputKit.enable(p.inputs.view, some)
 }
 
-priv fn paint_overlay_outputs(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+priv fn paint_overlay_outputs(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit, StudioWords } {
     let rows: Vec<(u64, str)> = []
     for row in ob_outputs(s) { rows.push((row.output.value, ob_output_text(s, row).pick(p.lang))) }
     let some = !rows.is_empty()
@@ -258,7 +258,7 @@ priv fn paint_overlay_outputs(mut p: OverlayBoardPane, s: OverlayBoardState) nee
     OutputKit.enable(p.outputs.view, some)
 }
 
-priv fn paint_overlay_board(mut p: OverlayBoardPane, s: OverlayBoardState, data: OverlayBoardData) needs { OutputKit } {
+priv fn paint_overlay_board(mut p: OverlayBoardPane, s: OverlayBoardState, data: OverlayBoardData) needs { OutputKit, StudioWords } {
     paint_overlay_names(mut p)
     tool_line(mut p.summary, ob_header(s, data).pick(p.lang))
     paint_overlay_channels(mut p, s)
@@ -287,7 +287,7 @@ priv fn paint_overlay_board(mut p: OverlayBoardPane, s: OverlayBoardState, data:
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 priv fn overlay_board_turn(mut p: OverlayBoardPane, mut m: OverlayBoardMount, shown: bool, now_ms: u64,
-    jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) needs { OutputKit, StudioWords } {
     if shown { overlay_board_collect(mut p, mut m.state) }
     overlay_board_pull(mut m, shown, now_ms, jobs, frames)
     if shown { paint_overlay_board(mut p, m.state, m.data) }

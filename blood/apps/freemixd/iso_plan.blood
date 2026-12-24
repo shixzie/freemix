@@ -31,7 +31,7 @@ priv fn iso_fold(text: str) -> str { std.text.ascii_lower_str(text) }
 
 priv fn iso_place(path: str) -> IsoPlace {
     let leaf = freemix.persistence.path_leaf(path)
-    let stem = if leaf.len() > 4 { leaf[0..leaf.len() - 4].clone() } else { leaf.clone() }
+    let stem = if leaf.len() > 4 { leaf[0..leaf.floor_char_boundary(leaf.len() - 4)].clone() } else { leaf.clone() }
     IsoPlace { dir: iso_fold(freemix.persistence.path_parent(path)), stem: iso_fold(stem) }
 }
 

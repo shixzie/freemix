@@ -1,0 +1,96 @@
+namespace freemix.live_source
+
+test "url transports: a queue grows for bursts that repeat, not for one, and gives unused delay back" {
+    let s = Source { id: 1, spec: SourceSpec { input: .Url("srt://h:1"), video: .Some(SMALL), audio: true }, repeat: false, paused: false, probes: Map.new() }
+    s.sound = Vec.zeroed_u8(48_000 * 8)
+    s.burst.spare = 5 * frame_bytes(s.spec)
+    note_gap(mut s.burst)
+    // A read that finds nothing again is still the same gap.
+    note_gap(mut s.burst)
+    assert s.burst.gaps == 1 && !widen(mut s)
+    assert note_tick(mut s.burst, 3) == 0
+    note_gap(mut s.burst)
+    for _ in 0..5 { assert widen(mut s) }
+    assert !widen(mut s) && run_places(s) == s.spec.buffer_frames + 5
+    // Never beyond two seconds, however many bytes are left.
+    s.burst.spare = std.u64.MAX
+    while widen(mut s) {}
+    assert run_places(s) == 2 * SMALL.rate.num / SMALL.rate.den
+    // One low moment in a window shows that the delay is needed.
+    let room = s.burst.room
+    for i in 1..BURST_WINDOW { assert note_tick(mut s.burst, if i == 9 { 1 } else { 40 }) == 0 }
+    assert s.burst.room == room && s.burst.gaps == 0
+    for _ in 1..BURST_WINDOW { assert note_tick(mut s.burst, 12) == 0 }
+    assert note_tick(mut s.burst, 12) == 10 && s.burst.room == room - 10
+    // Sound that comes later than its pictures is waited for at once.
+    assert !widen(mut s)
+    s.sound = []
+    assert widen(mut s)
+    let file = Source { id: 2, spec: SourceSpec { input: clips(["a"], false), video: .Some(SMALL), audio: true }, repeat: false, paused: false, probes: Map.new() }
+    file.burst = Burst { spare: std.u64.MAX, gaps: 9 }
+    assert !widen(mut file)
+}
+
+/// Reads once every 40 ms, as the show does, with `serve` pieces of `body` sent once a second.
+priv struct Paced { ticks: u64 = 0, dry: u64 = 0 }
+
+priv fn pace(id: u64, count: u64) -> Paced needs { Sources, std.sys.Clock } fails { SourceError } {
+    let out = Paced {}
+    let next = std.sys.Clock.now()
+    for _ in 0..count {
+        Sources.poll(8)
+        if Sources.read(id, 1920)?.state == .Playing { out.ticks += 1 } else { out.dry += 1 }
+        next += 40 * NS_PER_MS
+        let now = std.sys.Clock.now()
+        if now < next { std.sys.Clock.sleep(std.time.nanos(next - now)) }
+    }
+    out
+}
+
+test "url transports: a stream sent in bursts of a second plays without gaps once its nature is known" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmburst")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_stream(std.path.join(root, "whole.ts"), 16)? { return }
+        let body = std.sys.Fs.read(std.path.join(root, "whole.ts"))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/live"), video: .Some(SMALL), audio: true, retries: 0 })?
+        for _ in 0..20 { Sources.poll(5) }
+        let fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        let held = std.bytes.Bytes.new()
+        assert url_request(fd, mut held).is_some()
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"))?
+        let late = Paced {}
+        for second in 0..14u64 {
+            std.sys.Net.send(fd, body[body.len() * second / 16..body.len() * (second + 1) / 16])?
+            let got = pace(id, 25)?
+            if second >= 6 { late.ticks += got.ticks; late.dry += got.dry }
+        }
+        // Eight seconds of 25 ticks.
+        assert late.ticks >= 190 && late.dry <= 10
+        Sources.close(id)?
+    } } }
+}
+
+test "url transports: a playlist waits for its reader, so nothing of it is lost" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmpace")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_stream(std.path.join(root, "whole.ts"), 6)? { return }
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", std.path.join(root, "whole.ts"), "-c", "copy", "-f", "hls", "-hls_time", "2",
+            "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
+        let port = free_port()?
+        let server = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root) catch { _ => return }
+        std.sys.Clock.sleep(std.time.millis(700))
+        let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/a.m3u8"), video: .Some(SMALL), audio: true, retries: 0 })?
+        assert drain(id, 1920, 1)?.ticks == 1
+        let got = pace(id, 120)?
+        assert got.ticks >= 118 && Sources.status(id)?.dropped == 0
+        Sources.close(id)?
+        freemix.process.Processes.abort(server)?
+    } } }
+}

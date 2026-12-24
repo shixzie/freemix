@@ -80,42 +80,126 @@ priv fn light_strength(layer: PlannedLayer, y: f64) -> f64 {
     if y <= start { opacity } else if y >= end { 0.0 } else { opacity * (end - y) / (end - start) }
 }
 
-/// Draws every planned layer in order over transparent black. The result has
-/// the planned output size and is premultiplied f32 RGBA.
-pub fn composite_light(plan: FramePlan, sources: [LightSource]) -> Vec<f32> fails { CompositeError } {
+/// A planned layer of light with everything that does not depend on the row.
+priv struct LightLayer {
+    priv layer: PlannedLayer
+    priv map: QuadMap
+    priv win: Window
+    priv source: u64
+    priv soft: Option<SoftMatte>
+    /// Of an upright rectangle; empty for any other shape.
+    priv columns: Vec<AxisStep>
+    priv upright: bool
+}
+
+/// A frame ready to be drawn in bands of rows, in any order or at once.
+pub struct LightPlan {
+    priv width: u64
+    priv height: u64
+    priv layers: Vec<LightLayer>
+}
+
+/// `sources` have to be the same ones when it is drawn.
+pub fn LightPlan.new(plan: FramePlan, sources: [LightSource]) -> LightPlan fails { CompositeError } { light_plan(plan, sources, false)? }
+
+/// `general` keeps upright rectangles on the projective path, for tests.
+priv fn light_plan(plan: FramePlan, sources: [LightSource], general: bool) -> LightPlan fails { CompositeError } {
     let width = plan.output.width()
     let height = plan.output.height()
     if !surface_size_is_valid(width, height) { fail CompositeError.InvalidSurface { width, height, bytes: 0 } }
-    let target: Vec<f32> = Vec.filled<f32>(width * height * 4, 0.0)
+    let layers: Vec<LightLayer> = []
     for layer in plan.layers {
         let found: Option<u64> = .None
         for i in 0..sources.len() { if found.is_none() && sources[i].input == layer.source { found = .Some(i) } }
         let .Some(at) = found else { fail CompositeError.MissingSource(layer.source) }
         if element_key(layer.element) is .Some(.ExternalMatte(input)) { fail CompositeError.MissingSource(input) }
         let .Some(q) = quad_map(layer.quad) else { fail CompositeError.InvalidQuad(layer.layer_id) }
-        if layer.element is .Shadow { blur_radius_px, .. } {
-            let soft = light_matte(width, height, layer, q, sources[at], blur_radius_px.round_half_up().to_u64())
-            draw_shadow(mut target, width, 0, height.to_i64(), layer, soft)
-            continue
-        }
         let win = quad_window(q, 1, width, height, 0)
-        let y = win.top
-        while y < win.bottom {
-            let cy = y.to_f64() + 0.5
-            let strength = std.simd.f32x4.splat(light_strength(layer, cy).to_f32())
-            let i = (y.to_u64() * width + win.left.to_u64()) * 4
+        let soft: Option<SoftMatte> = .None
+        let columns: Vec<AxisStep> = []
+        let straight = false
+        if layer.element is .Shadow { blur_radius_px, .. } {
+            soft = .Some(light_matte(width, height, layer, q, sources[at], blur_radius_px.round_half_up().to_u64()))
+        } else if !general && upright(q, layer) {
+            straight = true
             let x = win.left
             while x < win.right {
-                let s = light_shade(layer, q, sources[at], x.to_f64() + 0.5, cy) * strength
-                if s.lane(3) > 0.0 {
-                    let keep = std.simd.f32x4.splat(1.0 - s.lane(3))
-                    (s + std.simd.f32x4.load_slice(target, i) * keep).store_slice(mut target, i)
-                }
-                i += 4
+                columns.push(upright_step(q, x.to_f64() + 0.5, true, false, sources[at].width))
                 x += 1
             }
-            y += 1
+        }
+        layers.push(LightLayer { layer, map: q, win, source: at, soft, columns, upright: straight })
+    }
+    LightPlan { width, height, layers }
+}
+
+/// Draws output rows from `from` on into `band`, which holds whole rows of
+/// premultiplied f32 RGBA. What was in it is lost.
+pub fn LightPlan.draw(l: LightPlan, sources: [LightSource], from: u64, mut band: [f32]) {
+    for i in 0..band.len() { band[i] = 0.0 }
+    let first = from.to_i64()
+    let end = first + (band.len() / (l.width * 4)).to_i64()
+    for n in 0..l.layers.len() {
+        if l.layers[n].soft is .Some(soft) { draw_shadow(mut band, l.width, first, end, l.layers[n].layer, soft) }
+        else if l.layers[n].upright { light_upright(mut band, l.width, first, end, l.layers[n], sources[l.layers[n].source]) }
+        else { light_general(mut band, l.width, first, end, l.layers[n], sources[l.layers[n].source]) }
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn light_over(mut band: [f32], i: u64, s: simd<f32, 4>) {
+    if s.lane(3) > 0.0 {
+        let keep = std.simd.f32x4.splat(1.0 - s.lane(3))
+        (s + std.simd.f32x4.load_slice(band, i) * keep).store_slice(mut band, i)
+    }
+}
+
+priv fn light_general(mut band: [f32], width: u64, first: i64, end: i64, d: LightLayer, s: LightSource) {
+    let y = std.num.max(d.win.top, first)
+    while y < std.num.min(d.win.bottom, end) {
+        let cy = y.to_f64() + 0.5
+        let strength = std.simd.f32x4.splat(light_strength(d.layer, cy).to_f32())
+        let i = ((y - first).to_u64() * width + d.win.left.to_u64()) * 4
+        let x = d.win.left
+        while x < d.win.right {
+            light_over(mut band, i, light_shade(d.layer, d.map, s, x.to_f64() + 0.5, cy) * strength)
+            i += 4
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// `light_general` with the map split into columns and rows: the same bits.
+priv fn light_upright(mut band: [f32], width: u64, first: i64, end: i64, d: LightLayer, s: LightSource) {
+    let y = std.num.max(d.win.top, first)
+    while y < std.num.min(d.win.bottom, end) {
+        let cy = y.to_f64() + 0.5
+        let strength = std.simd.f32x4.splat(light_strength(d.layer, cy).to_f32())
+        let row = upright_step(d.map, cy, false, d.layer.flip_vertical, s.height)
+        let i = ((y - first).to_u64() * width + d.win.left.to_u64()) * 4
+        y += 1
+        if row.cover <= 0.0 { continue }
+        for c in 0..d.columns.len() {
+            let col = d.columns[c]
+            if col.cover > 0.0 {
+                let upper = light_between(light_texel(s, col.low, row.low), light_texel(s, col.high, row.low), col.weight)
+                let lower = light_between(light_texel(s, col.low, row.high), light_texel(s, col.high, row.high), col.weight)
+                light_over(mut band, i, light_between(upper, lower, row.weight) * std.simd.f32x4.splat((row.cover * col.cover).to_f32()) * strength)
+            }
+            i += 4
         }
     }
+}
+
+/// The samples of a source, for whoever keeps buffers.
+pub fn LightSource.into_pixels(move s: LightSource) -> Vec<f32> { move s.pixels }
+
+/// Draws every planned layer in order over transparent black. The result has
+/// the planned output size and is premultiplied f32 RGBA.
+pub fn composite_light(plan: FramePlan, sources: [LightSource]) -> Vec<f32> fails { CompositeError } {
+    let ready = LightPlan.new(plan, sources)?
+    let target: Vec<f32> = Vec.filled<f32>(ready.width * ready.height * 4, 0.0)
+    ready.draw(sources, 0, mut target)
     move target
 }

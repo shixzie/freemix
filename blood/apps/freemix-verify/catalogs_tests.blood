@@ -3,7 +3,7 @@ namespace freemix_verify
 test "catalogs: export and check of a folder" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("r/blood/pkgs/gateway")?
-        for dir in ["apps/freemix-cli", "pkgs/webui", "apps/freemixd", "pkgs/telestrator_web", "apps/freemix-studio", "pkgs/ui", "pkgs/desktop", "pkgs/routing"] { std.sys.Fs.make_dir_all("r/blood/${dir}")? }
+        for dir in ["apps/freemix-cli", "pkgs/webui", "apps/freemixd", "pkgs/telestrator_web", "apps/freemix-studio", "pkgs/ui", "pkgs/desktop", "pkgs/routing", "pkgs/catalog", "pkgs/live_web"] { std.sys.Fs.make_dir_all("r/blood/${dir}")? }
         let source = "fn tr(es: bool, english: str, spanish: str) {}\nfn a() { tr(es, \"<b>Stop $${s.n}</b>\", \"<b>Parar $${s.n}</b>\") }\n"
         std.sys.Fs.write("r/blood/pkgs/gateway/pages.blood", std.bytes.of_str(source).view_of().to_vec())?
         assert catalogs(["export", "out", "r"])?.contains("web: 1 messages, 1 in Spanish\n")

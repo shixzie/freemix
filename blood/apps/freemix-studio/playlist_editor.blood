@@ -22,14 +22,14 @@ priv fn sheet_draft(page: PlaylistPage) -> Option<freemix.protocol.WirePlaylistE
 }
 
 /// What the fields hold for a timed start.
-priv fn sheet_timed(page: PlaylistPage) -> TimedForm needs { OutputKit } {
+priv fn sheet_timed(page: PlaylistPage) -> TimedForm needs { OutputKit, StudioWords } {
     let grace = selected(page.start_late) ?? 300
-    TimedForm { id: page.start_loaded, at: field_text(page.start_at), zone: field_text(page.start_zone), days: field_text(page.start_days),
+    TimedForm { id: page.start_loaded, at: field_text(page.start_at), zone: field_text(page.start_zone), days: timed_days_typed(field_text(page.start_days)),
         entry: selected(page.start_entry) ?? 0, busy: selected(page.start_busy) ?? .Cut, enabled: page.start_base.enabled,
         late: if grace == TIMED_SKIP { .Skip } else { .Join }, grace_seconds: if grace == TIMED_SKIP { page.start_base.grace_seconds } else { grace } }
 }
 
-priv fn load_sheet_timed(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, chosen: u64) needs { OutputKit } {
+priv fn load_sheet_timed(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, chosen: u64) needs { OutputKit, StudioWords } {
     let p = view.playlist
     let rows = timed_rows(p)
     let list: Vec<(u64, str)> = []
@@ -53,15 +53,15 @@ priv fn load_sheet_timed(mut page: PlaylistPage, view: freemix.studio_admin.Outp
     if !(grace.any { g => g.0 == held }) { grace.push((held, "Late: join ${held} s")) }
     fill_picker(mut page.start_late, grace)
     pick_value(page.start_late, if form.late is .Skip { TIMED_SKIP } else { held })
-    OutputKit.set_text(page.start_at, words(form.at))
-    OutputKit.set_text(page.start_zone, words(form.zone))
-    OutputKit.set_text(page.start_days, words(form.days))
+    OutputKit.set_text(page.start_at, given(form.at))
+    OutputKit.set_text(page.start_zone, given(form.zone))
+    OutputKit.set_text(page.start_days, given(timed_days_shown(form.days, page.lang)))
     page.start_loaded = form.id
     page.start_base = form
     page.start_base = sheet_timed(page)
 }
 
-priv fn load_sheet_entry(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, chosen: u64) needs { OutputKit } {
+priv fn load_sheet_entry(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, chosen: u64) needs { OutputKit, StudioWords } {
     let p = view.playlist
     let entries: Vec<(u64, str)> = []
     for i in 0..p.entries.len() {
@@ -87,9 +87,9 @@ priv fn load_sheet_entry(mut page: PlaylistPage, view: freemix.studio_admin.Outp
     pick_value(page.source, row.input.value)
     pick_value(page.effect, row.effect)
     pick_value(page.mode, p.loop_mode)
-    OutputKit.set_text(page.id, words("${row.id}"))
-    OutputKit.set_text(page.length, words("${row.duration_frames}"))
-    OutputKit.set_text(page.fade, words(if row.effect == .Cut { "12" } else { "${row.transition_frames}" }))
+    OutputKit.set_text(page.id, given("${row.id}"))
+    OutputKit.set_text(page.length, given("${row.duration_frames}"))
+    OutputKit.set_text(page.fade, given(if row.effect == .Cut { "12" } else { "${row.transition_frames}" }))
     OutputKit.set_state(page.enabled, if row.enabled { 1 } else { 0 })
     OutputKit.set_state(page.media, if row.follow_media { 1 } else { 0 })
     page.revision = .Some(view.revision)
@@ -102,7 +102,7 @@ priv fn load_sheet_entry(mut page: PlaylistPage, view: freemix.studio_admin.Outp
     load_sheet_timed(mut page, view, start)
 }
 
-priv fn sync_sheet(mut page: PlaylistPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn sync_sheet(mut page: PlaylistPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     if !view.online { page.confirm = 0; return }
     let p = view.playlist
     if page.revision.is_none() {
@@ -138,7 +138,7 @@ priv fn sync_sheet(mut page: PlaylistPage, view: freemix.studio_admin.OutputView
     }
 }
 
-priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     sync_sheet(mut page, view)
     paint_order(mut page, view)
     let p = view.playlist
@@ -212,7 +212,7 @@ priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.Output
 }
 
 priv fn playlist_button(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
-    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit, StudioWords } {
     if tag < PL_START || tag > PL_TIME_REMOVE || !OutputKit.enabled(page.buttons[(tag-PL_START).to_u64()]) { return .None }
     let chosen = selected(page.selection) ?? 0
     if !view.online || view.busy || chosen != page.loaded { return .None }

@@ -1,0 +1,92 @@
+namespace freemix.control
+
+priv fn cs_preview(core: ControlCore, list: u64, cue: Option<u64> = .None, selected: Option<freemix.protocol.WireInputId> = .None, web: bool = false)
+    -> freemix.protocol.CueGoPreview fails { freemix.protocol.WireError } {
+    let ask = freemix.protocol.CueDeskRequest { request_id: "look", query: .Preview { list, cue, selected } }
+    let line = freemix.protocol.encode_client_line(.CueDeskRequest(ask))?
+    let .CueDeskRequest(found) = freemix.protocol.decode_client_line(line)? else { fail freemix.protocol.WireError.InvalidField { field: "test", value: "request" } }
+    let .Some(msg) = editor_cue(core, found, web) else { fail freemix.protocol.WireError.InvalidField { field: "test", value: "no answer" } }
+    msg.validate()?
+    let back = freemix.protocol.decode_server_line(freemix.protocol.encode_server_line(.CueDesk(msg.clone()))?)?
+    let .CueDesk(got) = back else { fail freemix.protocol.WireError.InvalidField { field: "test", value: "reply" } }
+    assert got == msg && got.revision == core.revision() && got.frame == core.now_frame
+    let .Preview { preview } = got.reply else { fail freemix.protocol.WireError.InvalidField { field: "test", value: "kind" } }
+    preview
+}
+
+test "cue session: hold and release over the wire keep rights, revisions, retries and the time left" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = cc_core([cc_wait_take(30, 4)])?
+        let operator = pc_caller(.Operator)
+        let _ = tick_control(mut core, 10, 400)
+        let early = live_cue("early", 0, .Hold { list: 1 })?
+        assert sc_issue(control_submit_at(mut core, operator, early, 401)?) == "conflict:list:nothing_running"
+        assert pc_accepted_revision(control_submit_at(mut core, operator, live_cue("go", 0, cw_go(1))?, 402)?) == 1
+        let _ = tick_control(mut core, 16, 500)
+        let hold = live_cue("hold", 1, .Hold { list: 1 })?
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Viewer), hold, 501)?) == "forbidden"
+        let stale = live_cue("stale", 0, .Hold { list: 1 })?
+        assert control_submit_at(mut core, operator, stale, 502)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        let ack = control_submit_at(mut core, operator, hold, 503)?
+        assert pc_accepted_revision(ack) == 2 && control_submit_at(mut core, operator, hold, 504)? == ack && core.revision() == 2
+        assert live_cue_change(core, 1, 1) is .Some(s) && s.waiting is .Some(w) && w.due == .Held { frames_left: 24 }
+        // Far past the first due frame nothing has run.
+        for frame in 17..80 { let _ = tick_control(mut core, frame, 500 + frame * 33) }
+        assert cc_program(core.show()) != 4 && core.revision() == 2 && cc_held(core.show(), 1) == .Some(24)
+        assert pc_accepted_revision(control_submit_at(mut core, operator, live_cue("release", 2, .Confirm { list: 1 })?, 4_000)?) == 3
+        assert freemix.engine.next_cue_frame(core.show()) == .Some(103)
+        let _ = tick_control(mut core, 102, 4_100)
+        assert cc_program(core.show()) != 4
+        let _ = tick_control(mut core, 103, 4_133)
+        assert cc_program(core.show()) == 4 && core.revision() == 4
+    }
+}
+
+test "cue session: a hold outlives a crash with exactly the time it had left" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = cc_core([cc_wait_take(300, 4)])?
+        let operator = pc_caller(.Operator)
+        let _ = tick_control(mut core, 10, 400)
+        assert pc_accepted_revision(control_submit_at(mut core, operator, live_cue("go", 0, cw_go(1))?, 401)?) == 1
+        let _ = tick_control(mut core, 60, 2_000)
+        assert pc_accepted_revision(control_submit_at(mut core, operator, live_cue("hold", 1, .Hold { list: 1 })?, 2_001)?) == 2
+        // The daemon runs on for a while, saves idle progress, and dies.
+        for frame in 61..260 { let _ = tick_control(mut core, frame, 2_000 + (frame - 60) * 33) }
+        let back = cc_recover()?
+        let _ = tick_control(mut back, 900, 90_000)
+        assert back.revision() == 2 && cc_held(back.show(), 1) == .Some(250) && freemix.engine.next_cue_frame(back.show()).is_none()
+        assert pc_accepted_revision(control_submit_at(mut back, operator, live_cue("release", 2, .Confirm { list: 1 })?, 90_001)?) == 3
+        assert freemix.engine.next_cue_frame(back.show()) == .Some(1_150)
+        let _ = tick_control(mut back, 1_150, 99_000)
+        assert cc_program(back.show()) == 4
+    }
+}
+
+test "go preview: over the wire it tells the steps and pictures of the GO that follows, and touches nothing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = cc_core([[cw_cue(1, [.Overlay { channel: 1, input: cw_fix(3) }, .Wait { frames: 6 }, .Take { input: .Selected }]), cw_cue(2, [.Cut])]])?
+        let _ = tick_control(mut core, 10, 400)
+        let before = core.show().clone()
+        std.test.assert_eq("", cs_preview(core, 1)?.refused, .Some("unbound"))
+        let seen = cs_preview(core, 1, .None, cw_wire(4))?
+        assert core.show() == before && core.revision() == 0 && core.batches.is_empty()
+        assert seen.cue == .Some(1) && seen.refused.is_none() && seen.needs.selection && !seen.more
+        assert seen.steps.map { s => (s.step, s.in_frames, s.does.token()) } == [(0, 0, "overlay"), (2, 6, "take")]
+        assert seen.steps[0].input == cw_wire(3) && seen.steps[1].input == cw_wire(4)
+        assert seen.now.program == seen.before.program && seen.now.overlays == [freemix.protocol.CueGoOverlay { channel: 1, input: freemix.protocol.WireInputId { value: 3 } }]
+        assert seen.after.program == cw_wire(4) && seen.standby == .Some(2)
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), live_cue("go", 0, cw_go(1, .None, cw_wire(4)))?, 401)?) == 1
+        let _ = tick_control(mut core, 16, 600)
+        assert cc_program(core.show()) == 4 && cue_wire_picture(freemix.engine.cue_picture(core.show())) == seen.after
+        let .Some(gone) = editor_cue(core, freemix.protocol.CueDeskRequest { request_id: "x", query: .Preview { list: 9, cue: .None, selected: .None } }) else { assert false; return }
+        assert gone.reply == .UnknownList { list: 9 }
+    }
+}
+
+test "go preview: no title text leaves with it" {
+    let show = tk_show()
+    show.cues = cw_show([[cw_cue(1, [.TitleText { input: cw_fix(2), field: 1, text: "hold-for-air" }])]]).cues
+    let .Some(seen) = cue_go_preview(show, 1, .None, .None, 10) else { assert false; return }
+    std.test.assert_eq("", seen.refused, .None)
+    assert seen.steps.len() == 1 && seen.steps[0].input == cw_wire(2) && !std.json.encode(seen).contains("hold-for-air")
+}

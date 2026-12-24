@@ -122,6 +122,11 @@ priv struct SocialState {
     stamp: u64 = 0
     now_ms: u64 = 0
     closed: bool = false
+    /// Counts what a restart should not lose; `saved` is the count on disk.
+    changes: u64 = 0
+    saved: u64 = 0
+    /// Keys of the pictures on disk or on their way there.
+    kept: Vec<str> = []
 }
 
 pub shareable service SocialDesk default SocialDesk.Off {
@@ -151,6 +156,13 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn pins(have: [str]) -> Option<SocialPins>
     fn picture(caller: freemix.ingress.CallerContext, key: str) -> freemix.social.Picture fails { SocialRefusal }
     fn close()
+    /// Takes over an earlier run. Call it before `open`.
+    fn resume(kept: SocialKept)
+    /// What to save, or `None` if nothing has changed. `stored` names the
+    /// pictures on disk. Works after `close` too.
+    fn keep(stored: [str]) -> Option<SocialKeep>
+    /// The last `keep` did not reach the disk.
+    fn unsaved()
 }
 
 pub layer SocialDesk.Off: SocialDesk {
@@ -176,6 +188,9 @@ pub layer SocialDesk.Off: SocialDesk {
     fn pins(have: [str]) -> Option<SocialPins> { .None }
     fn picture(caller: freemix.ingress.CallerContext, key: str) -> freemix.social.Picture fails { SocialRefusal } { fail SocialRefusal.Unavailable }
     fn close() {}
+    fn resume(kept: SocialKept) {}
+    fn keep(stored: [str]) -> Option<SocialKeep> { .None }
+    fn unsaved() {}
 }
 
 /// Graphics decides what goes on a title, so it also decides here. An operator
@@ -259,6 +274,7 @@ priv fn social_ingest(mut m: SocialState, launch: SocialLaunch, source: u64, rea
     let now = social_now(mut m, now_ms)
     let provider = freemix.social.ProviderId.new(launch.sources[source].place.platform())
     let account = freemix.social.AccountId.new(launch.sources[source].id)
+    if read.cleared || !read.messages.is_empty() || !read.withdrawn.is_empty() || !read.removed_authors.is_empty() { m.changes += 1 }
     if read.cleared { let _ = try m.desk.withdraw_account(provider, account, now) }
     let messages = read.messages.clone()
     // Some platforms answer newest first; the queue shows the oldest first.
@@ -347,6 +363,60 @@ priv fn social_state(launch: SocialLaunch) -> std.sync.Mutex<SocialState> {
     })
 }
 
+/// The title may still show the message that is on air. Then nothing is
+/// written to it, and only its pixels go back to the renderer.
+priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept) {
+    m.desk = kept.archive.desk.clone()
+    m.stamp = m.desk.last_time().ms
+    for row in kept.archive.pictures {
+        for (key, picture) in kept.pictures { if key == row.key { let _ = m.pictures.restore(row, picture) } }
+        if !m.kept.contains(row.key) { m.kept.push(row.key.clone()) }
+    }
+    if launch.title is .Some(link) && kept.archive.title is .Some(title) && title.input == link.input.value
+        && title.template == link.template_uri && title.pictures.len() == link.pictures.len() {
+        m.title.held = title.held
+        m.title.pictures = title.pictures.clone()
+        // No desk ever counts this far, so an old title is written again.
+        m.title.shown = if title.current { m.desk.on_air_generation() } else { 0xffff_ffff_ffff_ffff }
+    }
+    social_pin(mut m)
+}
+
+priv fn social_kept_title(m: SocialState, launch: SocialLaunch) -> Option<freemix.social.KeptTitle> {
+    let .Some(link) = launch.title else { return .None }
+    .Some(freemix.social.KeptTitle {
+        input: link.input.value, template: link.template_uri.clone(), current: m.title.shown == m.desk.on_air_generation()
+        held: m.title.held, pictures: m.title.pictures.clone()
+    })
+}
+
+/// A copy, so that the text is made outside the lock.
+priv fn social_keep(mut m: SocialState, launch: SocialLaunch, stored: [str]) -> SocialKeep {
+    let pictures = m.pictures.keepers(m.desk)
+    let kept: Vec<str> = []
+    let fresh: Vec<(str, freemix.social.Picture)> = []
+    for row in pictures {
+        if kept.contains(row.key) { continue }
+        kept.push(row.key.clone())
+        if (stored.any { have => have == row.key }) { continue }
+        if m.pictures.picture(row.key) is .Some(picture) { fresh.push((row.key.clone(), picture.clone())) }
+    }
+    m.kept = kept
+    social_pin(mut m)
+    m.saved = m.changes
+    SocialKeep { archive: freemix.social.SocialArchive { desk: m.desk.clone(), pictures, title: social_kept_title(m, launch) }, fresh }
+}
+
+/// Reads the pictures of a message that was just chosen, so that they are
+/// kept even if nobody opens the page.
+priv fn social_chosen(mut m: SocialState, launch: SocialLaunch, command: freemix.social.DeskCommand, now_ms: u64) {
+    let key = match command {
+        .Approve(key) | .Feature(key) | .AddToRotation(key) => key.clone()
+        _ => return
+    }
+    if m.desk.social().message(key) is .Some(message) { let _ = social_want(mut m, launch, message, false, now_ms) }
+}
+
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     let state: std.sync.Mutex<SocialState> = social_state(launch)
 
@@ -354,7 +424,13 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     fn closed() -> bool { state.with { m => m.closed } }
 
     fn open(wall_ms: u64, now_ms: u64) {
-        state.with { mut m => if m.opened is .None { m.opened = .Some((wall_ms, now_ms)) } }
+        state.with { mut m =>
+            if m.opened is .None {
+                m.opened = .Some((wall_ms, now_ms))
+                // Receipts outlive a run, so a number must never come back.
+                m.title.batches = wall_ms % 4_000_000_000_000 * 1_000
+            }
+        }
     }
 
     fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob> {
@@ -394,7 +470,9 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
         state.with { mut m =>
             if !m.closed && m.opened.is_some() && (now_ms >= m.now_ms.saturating_add(SOCIAL_TICK_GAP_MS) || m.stamp == 0) {
                 let now = social_now(mut m, now_ms)
+                let before = m.desk.on_air_generation()
                 let _ = try m.desk.tick(now)
+                if m.desk.on_air_generation() != before { m.changes += 1 }
             }
         }
     }
@@ -433,6 +511,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             let .Some((id, generation)) = m.title.issued else { return false }
             if id != batch { return false }
             m.title.issued = .None
+            m.changes += 1
             match outcome {
                 .Applied { revision } => {
                     m.title.revision = revision
@@ -462,6 +541,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 if !m.title.held { return Option<SocialRefusal>.Some(.NotHeld) }
                 // The next frame binds again and reads the title's revision.
                 m.title.held = false
+                m.changes += 1
                 m.title.slot = .Sealed { generation }
                 Option<SocialRefusal>.None
             }
@@ -472,7 +552,11 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 if m.closed || m.opened is .None { return Option<SocialRefusal>.Some(.Unavailable) }
                 let now = social_now(mut m, now_ms)
                 match (try m.desk.execute_as(who, role, command, now)) {
-                    .Ok(_) => Option<SocialRefusal>.None
+                    .Ok(_) => {
+                        m.changes += 1
+                        social_chosen(mut m, launch, command, now_ms)
+                        Option<SocialRefusal>.None
+                    }
                     .Err(error) => Option<SocialRefusal>.Some(social_refusal(error))
                 }
             }
@@ -507,7 +591,10 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     }
 
     fn finish_picture(id: str, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64) {
-        state.with { mut m => m.pictures.finish(id, result, now_ms) }
+        state.with { mut m =>
+            if result.is_ok() { m.changes += 1 }
+            m.pictures.finish(id, result, now_ms)
+        }
     }
 
     fn pins(have: [str]) -> Option<SocialPins> { state.with { m => social_pins(m, have) } }
@@ -519,6 +606,17 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     }
 
     fn close() { state.with { mut m => m.closed = true } }
+
+    fn resume(kept: SocialKept) { state.with { mut m => if m.opened is .None { social_resume(mut m, launch, kept) } } }
+
+    fn keep(stored: [str]) -> Option<SocialKeep> {
+        state.with { mut m =>
+            if m.saved == m.changes { return Option<SocialKeep>.None }
+            Option<SocialKeep>.Some(social_keep(mut m, launch, stored))
+        }
+    }
+
+    fn unsaved() { state.with { mut m => m.changes += 1 } }
 }
 
 /// Pin the original input generation before a peer can edit the catalogue.

@@ -62,6 +62,7 @@ priv struct Channel {
     controls: freemix.engine.EngineStripDsp
     processor: Processor
     alignment: freemix.audio.SampleDelay
+    swap: Option<StripSwap> = .None
     meter: freemix.audio.MeterState
     stereo: StereoPeaks = StereoPeaks {}
     /// Fader, pan and balance at the end of the last block it was heard in.
@@ -136,6 +137,8 @@ pub struct LiveAudio {
     bank: Bank
     /// Program and Preview as inputs; empty without feed inputs.
     buses: BusAudio
+    /// Outputs that carry an intercom channel instead of their own sound.
+    carried: Vec<CarriedOutput> = []
     /// Microphone gain sharing; empty until `set_automix`.
     automix: Automix
     /// Program's Fade to Black over the last block.
@@ -493,12 +496,12 @@ pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: f
                 ch.meter = old.meter
                 // Nor may a repatched strip play its former channels.
                 if ch.patch.reads != old.patch.reads { break }
-                if ch.alignment.delay_frames == old.alignment.delay_frames {
-                    ch.alignment = old.alignment.clone()
+                if ch.plugins != old.plugins {
+                    if ch.alignment.delay_frames == old.alignment.delay_frames { ch.alignment = old.alignment.clone() }
+                    break
                 }
-                if ch.controls == old.controls && ch.dsp == old.dsp && ch.plugins == old.plugins {
-                    ch.processor = old.processor.clone()
-                }
+                let same = ch.controls == old.controls && ch.dsp == old.dsp
+                carry_channel(mut ch, old, same)
                 break
             }
         }
@@ -533,6 +536,9 @@ pub fn LiveAudio.aux(a: LiveAudio, bus: u64) -> Option<[f32]> {
 }
 
 pub fn LiveAudio.output(a: LiveAudio, id: freemix.types.OutputId) -> Option<[f32]> {
+    for i in 0..a.carried.len() {
+        if a.carried[i].id == id && a.carried[i].fresh { return .Some(a.carried[i].samples[0..a.length]) }
+    }
     for d in a.destinations {
         if d.id != id { continue }
         if d.lane is .Some(i) { return .Some(a.lanes[i].samples[0..a.length]) }

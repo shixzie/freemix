@@ -154,14 +154,17 @@ pub enum TitleDesignCommand {
     /// have a place for one.
     Create { input: WireInputId, name: str, preset: WireTitlePreset, width: u32, height: u32, logo: Option<str> }
     Edit { input: WireInputId, edits: Vec<WireDesignEdit> }
+    /// The same with edits that are too large for one message. They were sent
+    /// before, as `DesignPiece`s of their JSON list.
+    EditSent { input: WireInputId, sha256: str, bytes: u64 }
 }
 
 pub fn TitleDesignCommand.token(cmd: TitleDesignCommand) -> str {
-    match cmd { .Create { .. } => "title_design_create", .Edit { .. } => "title_design_edit" }
+    match cmd { .Create { .. } => "title_design_create", .Edit { .. } | .EditSent { .. } => "title_design_edit" }
 }
 
 pub fn TitleDesignCommand.input(cmd: TitleDesignCommand) -> WireInputId {
-    match cmd { .Create { input, .. } | .Edit { input, .. } => input }
+    match cmd { .Create { input, .. } | .Edit { input, .. } | .EditSent { input, .. } => input }
 }
 
 priv fn bad_design(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid title design" } }
@@ -217,7 +220,14 @@ priv fn check_design_canvas(width: u32, height: u32) fails { WireError } {
     if width == 0 || height == 0 || width > MAX_DESIGN_SIDE || height > MAX_DESIGN_SIDE { fail bad_design("canvas") }
 }
 
+/// Whether the command can travel in one message.
 pub fn TitleDesignCommand.validate(cmd: TitleDesignCommand) fails { WireError } {
+    cmd.check()?
+    check_design_size("edits", std.json.encode(cmd).len())?
+}
+
+/// Everything but the size.
+pub fn TitleDesignCommand.check(cmd: TitleDesignCommand) fails { WireError } {
     if cmd.input().value == 0 { fail bad_design("input") }
     match cmd {
         .Create { name, width, height, logo, .. } => {
@@ -243,8 +253,38 @@ pub fn TitleDesignCommand.validate(cmd: TitleDesignCommand) fails { WireError } 
                 }
             }
         },
+        .EditSent { sha256, bytes, .. } => check_design_sent(sha256, bytes)?,
     }
-    check_design_size("edits", std.json.encode(cmd).len())?
+}
+
+// ------------------------------- pieces -------------------------------
+
+/// The longest list of edits that may be sent in pieces, as JSON.
+pub const MAX_DESIGN_SENT_BYTES: u64 = 320 * 1024
+/// Raw bytes of one piece. In base64 it leaves room for the rest of a line.
+pub const MAX_DESIGN_PIECE: u64 = 32 * 1024
+
+/// A part of a list of edits. Sending it changes no show: `EditSent` does,
+/// at once and as one change.
+@derive(Eq, Show, std.Json)
+pub struct DesignPiece {
+    /// Of the whole list, in small hexadecimal digits.
+    pub sha256: str
+    /// Size of the whole list.
+    pub bytes: u64
+    /// Where this piece belongs. Pieces come in order, from 0.
+    pub offset: u64
+    /// Standard base64.
+    pub data: str
+}
+
+priv fn check_design_sent(sha256: str, bytes: u64) fails { WireError } {
+    if !script_module_digest(sha256) || bytes == 0 || bytes > MAX_DESIGN_SENT_BYTES { fail bad_design("edits") }
+}
+
+priv fn DesignPiece.check(piece: DesignPiece) fails { WireError } {
+    check_design_sent(piece.sha256, piece.bytes)?
+    if piece.offset >= piece.bytes || piece.data.is_empty() || piece.data.len() > (MAX_DESIGN_PIECE + 2) / 3 * 4 { fail bad_design("piece") }
 }
 
 // ------------------------------- reading -------------------------------
@@ -266,6 +306,8 @@ pub struct TitleDesignQuery {
 pub struct TitleDesignRequest {
     pub request_id: str
     pub query: TitleDesignQuery
+    /// Instead of reading: a part of the edits that `EditSent` will name.
+    @std.Json(omit_empty: true) pub piece: Option<DesignPiece> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -289,6 +331,8 @@ pub enum TitleDesignReply {
     UnknownTitle
     /// The title plays a template file, which has no editable design here.
     NotDesigned
+    /// To a piece: how much of the list is here. Go on from there.
+    Received { bytes: u64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -303,6 +347,10 @@ pub struct TitleDesignMessage {
 pub fn TitleDesignRequest.validate(req: TitleDesignRequest) fails { WireError } {
     validate_request_id(req.request_id)?
     if req.query.input.value == 0 { fail bad_design("input") }
+    if req.piece is .Some(piece) {
+        piece.check()?
+        if req.query.part != .Overview { fail bad_design("piece") }
+    }
     if req.query.offset.to_u64() > MAX_DESIGN_ELEMENTS { fail bad_design("offset") }
     if req.query.part == .Overview && req.query.offset != 0 { fail bad_design("offset") }
     if req.query.part != .Overview && req.query.at.is_none() { fail bad_design("at") }
@@ -333,6 +381,7 @@ pub fn TitleDesignMessage.validate(msg: TitleDesignMessage) fails { WireError } 
             for row in rows { row.check()? }
         },
         .UnknownTitle | .NotDesigned => {},
+        .Received { bytes } => if bytes > MAX_DESIGN_SENT_BYTES { fail bad_design("bytes") },
     }
 }
 

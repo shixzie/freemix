@@ -40,8 +40,23 @@ def free_port():
         return s.getsockname()[1]
 
 
+MADE = []
+
+
+def server():
+    """What FM_WEB_SERVER names: the probe, or the real daemon over HTTP or HTTPS."""
+    if MADE:
+        return MADE.pop()
+    kind = os.environ.get("FM_WEB_SERVER", "probe")
+    if kind == "probe":
+        return Probe()
+    import web_daemon
+    return web_daemon.Daemon(tls=kind == "daemon-tls")
+
+
 class Probe:
     """The server under test."""
+    kind, tls, title, inputs = "probe", False, 4, 4
 
     def __init__(self, name="probe", port=None):
         self.name, self.port = name, port or free_port()
@@ -76,6 +91,9 @@ class Probe:
         if not got["ok"]:
             raise Failed("the probe refused %r" % order)
         return got
+
+    def enter(self, page, url, role):
+        page.sign_in(url, self.hello[role])
 
     def kill(self):
         self.child.kill()
@@ -140,14 +158,23 @@ class Socket:
 
 
 class Browser:
-    def __init__(self, name="chromium"):
+    def __init__(self, name="chromium", trust=None, relay=None):
         self.profile = os.path.join(WORK, name + ".profile")
         shutil.rmtree(self.profile, ignore_errors=True)
-        env = dict(os.environ, HOME=WORK)
+        home = os.path.join(WORK, name + ".home")
+        shutil.rmtree(home, ignore_errors=True)
+        store = os.path.join(home, ".pki", "nssdb")
+        os.makedirs(store)
+        if trust:
+            # As if the operator had installed it: a trusted root for web sites, in this home only.
+            for step in (["-N", "--empty-password"], ["-A", "-t", "C,,", "-n", "FreeMix", "-i", trust]):
+                subprocess.run(["certutil", "-d", "sql:" + store] + step, check=True, capture_output=True)
+        env = dict(os.environ, HOME=home)
         self.child = subprocess.Popen(
             ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--disable-extensions",
              "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-dev-shm-usage",
-             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+             "--host-resolver-rules=" + ("MAP 127.0.0.1:%d %s:%d, MAP * ~NOTFOUND" % (relay.port, relay.address, relay.port) if relay
+                                         else "MAP mixer.local 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"),
              "--user-data-dir=" + self.profile, "--remote-debugging-port=0", "about:blank"],
             env=env, stdout=subprocess.DEVNULL, stderr=open(os.path.join(WORK, name + ".log"), "ab"), start_new_session=True)
         ports = os.path.join(self.profile, "DevToolsActivePort")
@@ -201,6 +228,11 @@ class Browser:
 
     def page(self, context, width=390, height=844, phone=True):
         return Page(self, context, width, height, phone)
+
+    def sleep(self, on):
+        """Stops or wakes every page process, as a phone does with a locked screen."""
+        for pid in subprocess.run(["pgrep", "-g", str(self.child.pid), "-f", "type=renderer"], capture_output=True, text=True).stdout.split():
+            os.kill(int(pid), signal.SIGSTOP if on else signal.SIGCONT)
 
     def close(self):
         try:
@@ -287,11 +319,20 @@ class Page:
         self.call("Page.navigate", {"url": url})
         wait("the page loads", 20, lambda: self.safe("document.readyState==='complete'&&location.href!=='about:blank'"))
 
+    def signed_in(self):
+        wait("signed in", 10, lambda: self.safe("document.readyState==='complete'&&!!document.querySelector(\"form[action^='/logout']\")"))
+
     def sign_in(self, url, token):
         self.open(url)
         self.run("document.querySelector(\"input[name=token]\").value=%s" % json.dumps(token))
         self.press("form:not(#pair) button")
-        wait("signed in", 10, lambda: self.safe("document.readyState==='complete'&&!!document.querySelector(\"form[action^='/logout']\")"))
+        self.signed_in()
+
+    def sign_in_wrong(self, url):
+        self.open(url)
+        self.run("document.querySelector(\"input[name=token]\").value='wrong'")
+        self.press("form:not(#pair) button")
+        wait("the refusal", 10, lambda: self.safe("document.readyState==='complete'&&!!document.querySelector('[role=alert] h1')"))
 
     def spot(self, css):
         return self.run("(()=>{const e=document.querySelector(%s);e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();"
@@ -310,6 +351,13 @@ class Page:
             if gap:
                 time.sleep(gap)
 
+    def key(self, name):
+        """Tab or Enter, by hand."""
+        code, text = {"Tab": (9, None), "Enter": (13, "\r")}[name]
+        more = {"key": name, "code": name, "windowsVirtualKeyCode": code}
+        self.call("Input.dispatchKeyEvent", dict(more, type="keyDown" if text else "rawKeyDown", **({"text": text} if text else {})))
+        self.call("Input.dispatchKeyEvent", dict(more, type="keyUp"))
+
     def picture(self, path):
         with open(path, "wb") as f:
             f.write(base64.b64decode(self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 40})["data"]))
@@ -324,15 +372,38 @@ class Page:
         bad = [m for m in self.logs if not (faults and m[0] == "network")]
         bad += [("csp", s["csp"]) for s in self.seen if "csp" in s]
         check(name + ": no console errors or policy violations", not bad, "; ".join("%s: %s" % m for m in bad[:5]) if bad else "")
-        away = [u for _, _, u in self.requests if not re.match(r"http://127\.0\.0\.1:\d+/|about:|data:", u)]
-        check(name + ": every request stays on 127.0.0.1", not away and self.requests, away[:3] if away else "%d requests" % len(self.requests))
+        away = [u for _, _, u in self.requests if not re.match(r"http://127\.0\.0\.1:\d+/|https://mixer\.local:\d+/|about:|data:", u)]
+        check(name + ": every request goes to this server", not away and self.requests, away[:3] if away else "%d requests" % len(self.requests))
 
 
 def story(run):
     """Runs one script's story and prints its verdict."""
     held = []
     try:
-        browser = Browser()
+        made = None
+        if os.environ.get("FM_WEB_SERVER") == "daemon-tls":
+            made = server()
+            held.append(made.stop)
+            MADE.append(made)
+        kind = os.environ.get("FM_WEB_BROWSER", "chromium")
+        if kind == "firefox":
+            import web_bidi
+            make = web_bidi.Firefox
+        elif kind == "webkit":
+            import web_webkit
+            make = web_webkit.WebKit
+        else:
+            make = Browser
+        more = {}
+        if os.environ.get("FM_WEB_RELAY") == "1":
+            import web_relay
+            made = server()
+            held.append(made.stop)
+            MADE.append(made)
+            made.relay = web_relay.Relay(made.port)
+            held.append(made.relay.stop)
+            more["relay"] = made.relay
+        browser = make(trust=made.ca if made and made.tls else None, **more)
         held.append(browser.close)
         print("browser %s" % browser.version, flush=True)
         line = run(browser, held)

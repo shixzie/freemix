@@ -141,7 +141,12 @@ priv fn prepare_one(request: InputRequest) -> PreparedInput
             }
             .Capture { device, mic }
         },
-        .SystemAudio { config } => .Capture { device: probe_input(id, .SystemAudio, config.device)?, mic: .None },
+        // The whole key names one device: the sound a computer plays, or the
+        // inputs of a sound interface. Neither ever stands in for the other.
+        .SystemAudio { config } => {
+            if (try probe_input(id, .SystemAudio, config.device)) is .Ok(device) { return .Capture { device, mic: .None } }
+            .Capture { device: probe_input(id, .Microphone, config.device)?, mic: .None }
+        },
         _ => fail input_error(id, "unsupported source"),
     }
 }

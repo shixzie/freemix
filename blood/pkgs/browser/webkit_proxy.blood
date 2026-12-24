@@ -178,6 +178,9 @@ priv enum ProxyNote {
 
 priv struct WebkitProxy {
     secret: str
+    /// The engine cannot send the password, so `accept` returns only its own
+    /// connections. The host judges private addresses.
+    holds: bool = false
     tunnels: Vec<Tunnel> = []
     /// Response bytes the host still allows. Nothing before its first verdict.
     left: u64 = 0
@@ -252,20 +255,21 @@ priv fn tunnel_ask(mut t: Tunnel, mut notes: Vec<ProxyNote>, mut ids: u64) {
 /// Reads the SOCKS greeting and request and the first bytes to send. WebKit
 /// hears "connected" before the question is asked, because only then does it
 /// reveal whether it speaks TLS. Those bytes stay here until the verdict.
-priv fn tunnel_open(mut t: Tunnel, secret: str, probing: bool, mut probed: bool, mut notes: Vec<ProxyNote>, mut ids: u64) -> bool
+priv fn tunnel_open(mut t: Tunnel, secret: str, holds: bool, probing: bool, mut probed: bool, mut notes: Vec<ProxyNote>, mut ids: u64) -> bool
     needs { WebkitNet } {
     if t.phase == .Greeting {
         if t.to_remote.len() < 2 { return true }
         let n = t.to_remote[1].to_u64()
         if t.to_remote[0] != 5 || n == 0 { return false }
         if t.to_remote.len() < 2 + n { return true }
-        // Method two, a password, must be on offer. No other is accepted.
+        // Method two is a password, and zero is none. No other is accepted.
         let offered = false
-        for i in 2..2 + n { if t.to_remote[i] == 2 { offered = true } }
+        let method: u8 = if holds { 0 } else { 2 }
+        for i in 2..2 + n { if t.to_remote[i] == method { offered = true } }
         if !offered { return false }
         t.to_remote.consume(2 + n)
-        t.to_engine.push_bytes(b"\x05\x02")
-        t.phase = .Proof
+        t.to_engine.push_bytes([5u8, method])
+        t.phase = if holds { .Request } else { .Proof }
     }
     if t.phase == .Proof {
         match socks_proof(t.to_remote, secret) {
@@ -289,7 +293,7 @@ priv fn tunnel_open(mut t: Tunnel, secret: str, probing: bool, mut probed: bool,
                 }
                 // Refused before its name is looked up.
                 let asked = UrlHost.parse(host) catch { _ => return false }
-                if !connection_host(asked) { return false }
+                if !holds && !connection_host(asked) { return false }
                 t.host = host.clone()
                 t.port = port
                 if address is .Some(ip) { t.addresses = [ip] }
@@ -323,7 +327,7 @@ priv fn public_addresses(addresses: Vec<std.sys.IpAddr>) -> bool {
 }
 
 /// Moves one connection along. False ends it.
-priv fn tunnel_step(mut t: Tunnel, secret: str, mut p_left: u64, probing: bool, mut probed: bool, mut notes: Vec<ProxyNote>,
+priv fn tunnel_step(mut t: Tunnel, secret: str, holds: bool, mut p_left: u64, probing: bool, mut probed: bool, mut notes: Vec<ProxyNote>,
     mut scratch: Vec<u8>, mut ids: u64, now_ms: u64) -> bool needs { WebkitNet } {
     let age = now_ms.saturating_sub(t.opened_ms)
     if t.phase != .Open && age >= WEBKIT_OPEN_MS { return false }
@@ -331,7 +335,7 @@ priv fn tunnel_step(mut t: Tunnel, secret: str, mut p_left: u64, probing: bool, 
     match t.phase {
         .Greeting | .Proof | .Request | .Peek => {
             let _ = tunnel_read(t.engine, mut t.to_remote, mut scratch, mut t.engine_ended)
-            if !tunnel_open(mut t, secret, probing, mut probed, mut notes, mut ids) { return false }
+            if !tunnel_open(mut t, secret, holds, probing, mut probed, mut notes, mut ids) { return false }
             if t.engine_ended && t.phase != .Resolving && t.phase != .Asking { return false }
         }
         .Resolving => {
@@ -342,7 +346,7 @@ priv fn tunnel_step(mut t: Tunnel, secret: str, mut p_left: u64, probing: bool, 
                 .Done { addresses } => {
                     WebkitNet.forget(lookup)
                     t.lookup = .None
-                    if !public_addresses(addresses) { return false }
+                    if addresses.is_empty() || (!holds && !public_addresses(addresses)) { return false }
                     for i in 0..std.num.min<u64>(addresses.len(), MAX_ASK_ADDRESSES) { t.addresses.push(addresses[i]) }
                     tunnel_ask(mut t, mut notes, mut ids)
                 }
@@ -397,7 +401,7 @@ priv fn proxy_step(mut p: WebkitProxy, mut ids: u64, now_ms: u64) needs { Webkit
     while i < p.tunnels.len() {
         let probed = p.probed
         let secret = p.secret.clone()
-        let alive = tunnel_step(mut p.tunnels[i], secret, mut p.left, p.probing, mut probed, mut p.notes, mut p.scratch, mut ids, now_ms)
+        let alive = tunnel_step(mut p.tunnels[i], secret, p.holds, mut p.left, p.probing, mut probed, mut p.notes, mut p.scratch, mut ids, now_ms)
         p.probed = probed
         if alive {
             i += 1

@@ -1,0 +1,115 @@
+namespace freemix.render
+
+// Titles that stand still, counted in renders, raster copies and heap bytes.
+
+priv fn ts_scene(kind: str) -> freemix.titles.TitleScene fails { freemix.titles.InstantiateError } {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(9), "Third", 64, 32, freemix.titles.COLOR_TRANSPARENT)
+    let one = freemix.titles.ElementId.new(1)
+    let area = freemix.titles.Bounds.new(0, 0, 40, 12)
+    template.elements = [match kind {
+        "clock" => freemix.titles.Element.new_clock(one, "Clock", area, freemix.titles.ClockSpec {
+            direction: .CountUp, start_value_ms: 0, starts_at_ms: 0, format: .MinutesSeconds }, freemix.titles.TextStyle.default())
+        _ => freemix.titles.Element.new_drawing(one, "Box", area, "<svg viewBox='0 0 40 12'><rect width='40' height='12' fill='#fff'/></svg>")
+    }]
+    if kind == "slide" {
+        template.animation = freemix.titles.TitleAnimation { in_duration_ms: 200, out_duration_ms: 100, stagger_ms: 0,
+            tracks: [freemix.titles.AnimationTrack.slide_x(one, -10, 0, 100, .Linear)] }
+    }
+    template.instantiate(freemix.titles.TitleId.new(4))?
+}
+
+test "title cache: a title that stands still is drawn once, and so is one that has slid in" {
+    let cache = TitleRenderCache.new()
+    let scene = ts_scene("box")?
+    for frame in 0..100u64 {
+        let (picture, hit) = render_title_cached(mut cache, scene, frame * 40, if frame < 20 { .In } else { .Hold }, 64, 32)?
+        assert hit == (frame > 0)
+        assert picture == render_title_overlay_frame(scene, frame * 40, .Hold, 64, 32)?
+    }
+    assert cache.renders == 1 && cache.entries.len() == 1
+    let slide = ts_scene("slide")?
+    let moving = TitleRenderCache.new()
+    for ms in [0u64, 40, 80, 100, 120, 160, 200] {
+        let (picture, _) = render_title_cached(mut moving, slide, ms, .In, 64, 32)?
+        assert picture == render_title_overlay_frame(slide, ms, .In, 64, 32)?
+    }
+    assert moving.renders == 4
+    for ms in [0u64, 50, 5_000] { let _ = render_title_cached(mut moving, slide, ms, .Hold, 64, 32)? }
+    assert moving.renders == 4
+    // On its way out, it stands still again when it has left.
+    for ms in [0u64, 50, 100, 140, 9_000] {
+        let (picture, _) = render_title_cached(mut moving, slide, ms, .Out, 64, 32)?
+        assert picture == render_title_overlay_frame(slide, ms, .Out, 64, 32)?
+    }
+    assert moving.renders == 7
+}
+
+test "title cache: a clock is drawn when its text changes, and a change to the title shows at once" {
+    let cache = TitleRenderCache.new()
+    let clock = ts_scene("clock")?
+    for frame in 0..75u64 {
+        let (picture, _) = render_title_cached(mut cache, clock, frame * 40, .Hold, 64, 32)?
+        assert picture == render_title_overlay_frame(clock, frame * 40, .Hold, 64, 32)?
+    }
+    assert cache.renders == 3
+    let scene = ts_scene("box")?
+    let _ = render_title_cached(mut cache, scene, 0, .Hold, 64, 32)?
+    // Other assets, another size, another title: none of them is the same picture.
+    let assets = freemix.titles.TitleAssets.empty()
+    let (_, again) = render_title_cached_with(mut cache, scene, assets, 1, 40, .Hold, 64, 32)?
+    let (_, small) = render_title_cached(mut cache, scene, 40, .Hold, 32, 16)?
+    let other = scene.clone()
+    other.id = freemix.titles.TitleId.new(5)
+    let (_, twin) = render_title_cached(mut cache, other, 40, .Hold, 64, 32)?
+    assert !again && !small && !twin
+}
+
+test "title cache: a picture that is lent is neither copied nor lost" {
+    let cache = TitleRenderCache.new()
+    let scene = ts_scene("box")?
+    let wide: u64 = 1_280
+    let high: u64 = 720
+    let first = render_title_cached(mut cache, scene, 0, .Hold, wide, high)?.0
+    let _ = render_title_cached(mut cache, scene, 0, .Hold, wide, high)?
+    let .Some(name) = cache.picture_key else { assert false; return }
+    for frame in 1..50u64 {
+        let copies = std.perf.buffer_copies()
+        let bytes = std.perf.heap_bytes()
+        cache.lend = true
+        let (picture, hit) = render_title_cached(mut cache, scene, frame * 40, .Hold, wide, high)?
+        assert hit && cache.picture_key == .Some(name) && picture.data.len() == wide * high * 4 && picture.data[0] == first.data[0]
+        cache.give_back(name, move picture)
+        assert std.perf.buffer_copies() == copies && std.perf.heap_bytes() - bytes < 16 * 1024
+    }
+    assert cache.renders == 1
+    // One that never came back is drawn again, as is one that is wanted twice at once.
+    cache.lend = true
+    let kept = render_title_cached(mut cache, scene, 0, .Hold, wide, high)?.0
+    cache.lend = true
+    let twice = render_title_cached(mut cache, scene, 0, .Hold, wide, high)?.0
+    assert cache.renders == 2 && kept.data == first.data && twice.data == first.data
+    cache.give_back(name, move kept)
+    for _ in 0..3 {
+        cache.lend = true
+        let one = render_title_cached(mut cache, scene, 0, .Hold, wide, high)?.0
+        cache.lend = true
+        let two = render_title_cached(mut cache, scene, 0, .Hold, wide, high)?.0
+        assert one.data == first.data && two.data == first.data
+    }
+    assert cache.renders == 2
+}
+
+test "title cache: equal pictures have one name in every cache, and different ones do not" {
+    let names: Vec<freemix.compositor.PictureKey> = []
+    for kind in ["box", "box", "clock"] {
+        let cache = TitleRenderCache.new()
+        let scene = ts_scene(kind)?
+        let _ = render_title_cached(mut cache, scene, 0, .Hold, 64, 32)?
+        // A picture that is seen for the first time has none yet.
+        assert cache.picture_key is .None
+        let _ = render_title_cached(mut cache, scene, 40, .Hold, 64, 32)?
+        let .Some(name) = cache.picture_key else { assert false; return }
+        names.push(name)
+    }
+    assert names[0] == names[1] && names[0] != names[2]
+}

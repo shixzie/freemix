@@ -44,16 +44,16 @@ priv struct CaPane {
     seen: CaSeen = CaSeen {}
 }
 
-priv fn ca_button(mut buttons: Vec<CaButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn ca_button(mut buttons: Vec<CaButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     buttons.push(CaButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
-priv fn ca_entry(mut entries: Vec<CaEntry>, root: Ref, field: CaField, x: f64, top: f64, caption: f64, w: f64) needs { OutputKit } {
+priv fn ca_entry(mut entries: Vec<CaEntry>, root: Ref, field: CaField, x: f64, top: f64, caption: f64, w: f64) needs { OutputKit, StudioWords } {
     let label = text_line(root, x, top + 2.0, caption)
     entries.push(CaEntry { field, view: input_field(root, "", "", x + caption, top, w), caption: label })
 }
 
-priv fn ca_lines(root: Ref, picks: Ref, first: i64, x: f64, w: f64) -> Vec<CaLine> needs { OutputKit } {
+priv fn ca_lines(root: Ref, picks: Ref, first: i64, x: f64, w: f64) -> Vec<CaLine> needs { OutputKit, StudioWords } {
     let lines: Vec<CaLine> = []
     for i in 0..CA_ROWS {
         let top = 154.0 + i.to_f64() * 25.0
@@ -64,7 +64,7 @@ priv fn ca_lines(root: Ref, picks: Ref, first: i64, x: f64, w: f64) -> Vec<CaLin
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_ca_pane(root: Ref, picks: Ref) -> CaPane needs { OutputKit } {
+priv fn build_ca_pane(root: Ref, picks: Ref) -> CaPane needs { OutputKit, StudioWords } {
     let b: Vec<CaButton> = []
     let boxes: Vec<CaButton> = []
     let entries: Vec<CaEntry> = []
@@ -187,13 +187,13 @@ priv fn ca_collect(mut p: CaPane, mut s: CaState, data: CaData) needs { OutputKi
     }
 }
 
-priv fn paint_ca_field(view: Ref, field: CaField, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn paint_ca_field(view: Ref, field: CaField, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     let (name, help) = ca_field_text(field)
     OutputKit.speak(view, words(name.pick(lang)))
     OutputKit.tip(view, words(help.pick(lang)))
 }
 
-priv fn paint_ca_lines(mut lines: Vec<CaLine>, rows: Vec<(str, str)>, chosen: Option<u64>, live: bool) needs { OutputKit } {
+priv fn paint_ca_lines(mut lines: Vec<CaLine>, rows: Vec<(str, str)>, chosen: Option<u64>, live: bool) needs { OutputKit, StudioWords } {
     for i in 0..lines.len() {
         let gone = i >= rows.len()
         OutputKit.hide(lines[i].pick, gone)
@@ -212,7 +212,7 @@ priv fn paint_ca_lines(mut lines: Vec<CaLine>, rows: Vec<(str, str)>, chosen: Op
     }
 }
 
-priv fn paint_ca_rows(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit } {
+priv fn paint_ca_rows(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit, StudioWords } {
     let rows: Vec<(str, str)> = []
     let chosen: Option<u64> = .None
     let cues = ca_rows(s)
@@ -228,7 +228,7 @@ priv fn paint_ca_rows(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str
     paint_ca_lines(mut p.steps, rows, .Some(s.step - first), true)
 }
 
-priv fn paint_ca_step(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit } {
+priv fn paint_ca_step(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit, StudioWords } {
     let some = ca_step(s).is_some()
     let step = ca_step(s) ?? CaStep {}
     let live = ca_field_off(s, data, .Kind).en.is_empty()
@@ -254,7 +254,7 @@ priv fn paint_ca_step(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str
     OutputKit.enable(p.play.view, live)
 }
 
-priv fn paint_ca_entries(mut p: CaPane, s: CaState, data: CaData) needs { OutputKit } {
+priv fn paint_ca_entries(mut p: CaPane, s: CaState, data: CaData) needs { OutputKit, StudioWords } {
     for i in 0..p.entries.len() {
         let field = p.entries[i].field
         let caption = ca_text("Name", "Nombre")
@@ -274,7 +274,7 @@ priv fn paint_ca_entries(mut p: CaPane, s: CaState, data: CaData) needs { Output
     }
 }
 
-priv fn paint_ca_buttons(mut p: CaPane, s: CaState, data: CaData) needs { OutputKit } {
+priv fn paint_ca_buttons(mut p: CaPane, s: CaState, data: CaData) needs { OutputKit, StudioWords } {
     let form = ca_shown(s) ?? CaForm {}
     let step = ca_step(s) ?? CaStep { kind: .Cut }
     for i in 0..p.boxes.len() {
@@ -307,7 +307,7 @@ priv fn paint_ca_buttons(mut p: CaPane, s: CaState, data: CaData) needs { Output
     }
 }
 
-priv fn paint_ca(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit } {
+priv fn paint_ca(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit, StudioWords } {
     if p.named != .Some(p.lang) {
         p.named = .Some(p.lang)
         for field in CA_FIELDS { paint_ca_field(ca_view(p, field), field, p.lang) }
@@ -334,7 +334,7 @@ priv fn paint_ca(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) n
 /// The whole page, once per pass of the window's loop, after the events that
 /// were heard went to `ca_mount_take`. It reads and paints only when `shown`.
 /// `names` are the show's inputs. Write what it returns, once.
-priv fn ca_turn(mut p: CaPane, mut m: CaMount, shown: bool, now_ms: u64, names: [(u64, str)]) -> Option<CaSend> needs { OutputKit } {
+priv fn ca_turn(mut p: CaPane, mut m: CaMount, shown: bool, now_ms: u64, names: [(u64, str)]) -> Option<CaSend> needs { OutputKit, StudioWords } {
     if shown { ca_collect(mut p, mut m.state, m.link.data) }
     let send = ca_mount_poll(mut m, shown, now_ms)
     if shown { paint_ca(mut p, m.state, m.link.data, names) }

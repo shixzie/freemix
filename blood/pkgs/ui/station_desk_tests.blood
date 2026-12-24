@@ -1,0 +1,120 @@
+namespace freemix.ui
+
+priv fn sdt_alerts(active: bool = false) -> freemix.protocol.AlertPage {
+    let rules: Vec<freemix.protocol.AlertRuleConfig> = []
+    for rule in freemix.protocol.HealthAlertRule.all() { rules.push(freemix.protocol.default_alert_rule(rule)) }
+    let alerts: Vec<freemix.protocol.HealthAlert> = []
+    if active {
+        alerts.push(freemix.protocol.HealthAlert { rule: .CpuSaturated, severity: .Warning, since_ms: 5, value_milli: .Some(955), acknowledged_until_ms: .None })
+        alerts.push(freemix.protocol.HealthAlert { rule: .DiskLow, severity: .Critical, since_ms: 9, value_milli: .Some(536_870_912_000), acknowledged_until_ms: .Some(90) })
+    }
+    freemix.protocol.AlertPage { health: freemix.protocol.DaemonHealth { uptime_ms: 10, cpu_permille: .None, gpu_permille: .None, alerts, notifications: [], silences: [] },
+        rules, history: [], saved: true, webhook: freemix.protocol.AlertWebhookStatus {} }
+}
+
+priv fn sdt_data(role: freemix.protocol.Role = .Operator, active: bool = false) -> StationData {
+    let rows: Vec<freemix.protocol.StatisticsRow> = []
+    for i in 0..23u64 { rows.push(freemix.protocol.StatisticsRow { metric: "cpu.system", unit: "permille", value: .Some(i) }) }
+    let page = freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 2, rows, extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    StationData { online: true, epoch: 1, role: .Some(role), page: .Some(page), alerts: .Some(sdt_alerts(active)) }
+}
+
+test "alerts: Studio shows every rule in the unit people use and reads it back exactly" {
+    for rule in freemix.protocol.HealthAlertRule.all() {
+        let row = freemix.protocol.default_alert_rule(rule)
+        for value in [row.trigger_milli, row.clear_milli] { assert station_typed(rule, station_shown(rule, value)) == .Some(value) }
+        let name = station_rule_name(rule)
+        assert !name.en.is_empty() && !name.es.is_empty() && name.en != name.es
+    }
+    assert station_shown(.CpuSaturated, 905) == "90.5" && station_shown(.DiskLow, 1_073_741_824_000) == "1" && station_shown(.DiskFilling, 900_000) == "15"
+    assert station_typed(.CertificateExpiring, "7") == .Some(604_800_000) && station_typed(.CpuSaturated, "90,5") == .Some(905)
+    for bad in ["", ".", "1.", "-1", "1e3", "1.2345", "1000001", "99999999999999999999", "1.2.3", "x"] { assert station_typed(.DiskLow, bad).is_none() }
+}
+
+test "alerts: Studio saves one checked rule and keeps what is being typed" {
+    let s = StationState {}
+    let data = sdt_data()
+    station_sync(mut s, data, 1)
+    assert s.trigger == "90" && s.clear == "75" && s.hold == "10"
+    assert station_off(s, data, .Save).en == "Nothing was changed."
+    s.trigger = "95.5"
+    // Another sample arrives and the typed value stays.
+    station_sync(mut s, data, 2)
+    assert s.trigger == "95.5"
+    s.clear = "99"
+    assert station_press(mut s, data, .Save, 3).is_none() && s.note.en.contains("same value or below")
+    s.clear = "75"
+    let .Some(sent) = station_press(mut s, data, .Save, 4) else { assert false; return }
+    let .Rule(.SetRule { config }) = sent.work else { assert false; return }
+    assert config.trigger_milli == 955 && config.clear_milli == 750 && config.hold_ms == 10_000 && config.enabled
+    // Nothing else goes out until the answer.
+    assert station_press(mut s, data, .Toggle, 5).is_none()
+    assert !station_answer(mut s, sent.token + 1, .Done) && station_answer(mut s, sent.token, .Done)
+    let .Some(off) = station_press(mut s, data, .Toggle, 6) else { assert false; return }
+    let .Rule(.SetRule { config: switched }) = off.work else { assert false; return }
+    assert !switched.enabled && switched.trigger_milli == 900
+    station_sync(mut s, data, 6 + STATION_WAIT_MS)
+    assert s.note.en.contains("may have been done")
+}
+
+test "alerts: Studio explains every control that is off" {
+    let s = StationState {}
+    let offline = StationData {}
+    for act in [StationAct.Save, .Toggle, .Reset, .Acknowledge, .Test, .Bundle, .Earlier, .Later] {
+        let why = station_off(s, offline, act)
+        assert !why.en.is_empty() && !why.es.is_empty()
+    }
+    let viewer = sdt_data(.Viewer, true)
+    station_sync(mut s, viewer, 1)
+    for act in [StationAct.Toggle, .Reset, .Acknowledge, .Test, .Bundle] { assert station_off(s, viewer, act).en.contains("operator") }
+    let calm = sdt_data()
+    assert station_off(s, calm, .Acknowledge).en.contains("not active") && station_off(s, calm, .Test).en.contains("webhook") && station_off(s, calm, .Reset).en.contains("first values")
+    let busy = sdt_data(.Operator, true)
+    let .Some(seen) = station_press(mut s, busy, .Acknowledge, 1) else { assert false; return }
+    assert seen.work == .Acknowledge { rule: .CpuSaturated, minutes: 15 }
+    s = StationState {}
+    station_choose(mut s, .DiskLow)
+    station_sync(mut s, busy, 1)
+    assert station_off(s, busy, .Acknowledge).en.contains("seen this alert") && s.trigger == "1" && s.clear == "2"
+    assert station_alert_lines(busy)[0].en == "Critical: Disk space low, 0.5 GiB, seen" && station_alert_lines(busy)[1].es == "Aviso: Procesador ocupado, 95.5 %"
+    assert station_alert_lines(calm).len() == 1
+}
+
+test "counters: Studio says unavailable and why, never zero" {
+    let row = freemix.protocol.StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }
+    assert station_row_text(row).en == "Graphics processor: unavailable: FreeMix cannot measure this"
+    row = freemix.protocol.StatisticsRow { metric: "disk.free", unit: "bytes", subject: "project", value: .Some(5_905_580_032) }
+    assert station_row_text(row).es == "Espacio libre project: 5.5 GiB"
+    assert station_row_text(freemix.protocol.StatisticsRow { metric: "show.work_p99", unit: "microseconds", value: .Some(1_250) }).en == "Frame work, 99 of 100: 1.2 ms"
+    assert station_row_text(freemix.protocol.StatisticsRow { metric: "new.thing", unit: "count", value: .Some(3) }).en == "new.thing: 3"
+    let s = StationState {}
+    let data = sdt_data()
+    assert station_rows(s, data).len() == 10 && !station_off(s, data, .Earlier).en.is_empty()
+    for _ in 0..5 { let _ = station_press(mut s, data, .Later, 1) }
+    assert s.first == 20 && station_rows(s, data).len() == 3
+}
+
+test "capacity: Studio never calls an unmeasured encoder free" {
+    let data = sdt_data()
+    assert station_capacity(data).en.starts_with("Unknown") && station_capacity(StationData {}).en.is_empty()
+    for reason in ["encoder_behind", "hardware_encoder", "not_measured", "uncertain"] {
+        let extra = freemix.protocol.ExtraEncodeRow { answer: if reason == "encoder_behind" { "no" } else { "unknown" }, reason: reason.clone() }
+        let said = station_capacity(StationData { page: .Some(freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 2, extra }) })
+        assert !said.en.contains("encode fits.") && !said.es.is_empty()
+    }
+}
+
+test "support bundle: Studio asks for a new zip file by its full path" {
+    let s = StationState {}
+    let data = sdt_data()
+    station_sync(mut s, data, 1)
+    for bad in ["", "a.zip", "/tmp/a", "/tmp/.zip", "/tmp/a\nb.zip"] {
+        s.path = bad.clone()
+        assert station_off(s, data, .Bundle).en.contains("full path")
+    }
+    s.path = "/tmp/help.zip"
+    let .Some(sent) = station_press(mut s, data, .Bundle, 1) else { assert false; return }
+    assert sent.work == .Bundle { path: "/tmp/help.zip", keep_addresses: false }
+    data.bundle = .Gathering
+    assert station_off(s, data, .Bundle).en.contains("being made") && station_off(s, data, .Toggle).en.is_empty()
+}

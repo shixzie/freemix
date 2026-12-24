@@ -37,23 +37,23 @@ priv struct MicBoardPane {
     seen: MicBoardSeen = MicBoardSeen {}
 }
 
-priv fn mic_board_button(mut buttons: Vec<MicBoardButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn mic_board_button(mut buttons: Vec<MicBoardButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     buttons.push(MicBoardButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
-priv fn mic_board_check(mut buttons: Vec<MicBoardButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn mic_board_check(mut buttons: Vec<MicBoardButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = check_box(root, picks, "", spot(x, top, w, 22.0))
     OutputKit.set_tag(view, tag)
     buttons.push(MicBoardButton { tag, view })
 }
 
-priv fn mic_board_field(mut fields: Vec<MicBoardField>, root: Ref, at: u64, x: f64, label: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn mic_board_field(mut fields: Vec<MicBoardField>, root: Ref, at: u64, x: f64, label: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let (name, help) = (mic_board_field_name(at), mic_board_field_help(at))
     fields.push(MicBoardField { label: text_line(root, x, label, w + 24.0), view: input_field(root, name.en, help.en, x, top, w) })
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_mic_board_pane(root: Ref, picks: Ref) -> MicBoardPane needs { OutputKit } {
+priv fn build_mic_board_pane(root: Ref, picks: Ref) -> MicBoardPane needs { OutputKit, StudioWords } {
     let b: Vec<MicBoardButton> = []
     let groups: Vec<MicBoardButton> = []
     let fields: Vec<MicBoardField> = []
@@ -148,7 +148,7 @@ priv fn mic_board_lines(text: str) -> (str, str) {
 }
 
 // Names that stay the same until the language changes.
-priv fn paint_mic_names(mut p: MicBoardPane) needs { OutputKit } {
+priv fn paint_mic_names(mut p: MicBoardPane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     for at in 0..p.fields.len() {
@@ -161,7 +161,7 @@ priv fn paint_mic_names(mut p: MicBoardPane) needs { OutputKit } {
     OutputKit.tip(p.joining.view, words(freemix.ui.guide_text("Inputs that are not in this group.", "Entradas que no están en este grupo.").pick(p.lang)))
 }
 
-priv fn paint_mic_groups(mut p: MicBoardPane, s: MicBoardState) needs { OutputKit } {
+priv fn paint_mic_groups(mut p: MicBoardPane, s: MicBoardState) needs { OutputKit, StudioWords } {
     let config = mic_board_config(s)
     for i in 0..p.groups.len() {
         let number = i + 1
@@ -186,7 +186,7 @@ priv fn paint_mic_groups(mut p: MicBoardPane, s: MicBoardState) needs { OutputKi
     }
 }
 
-priv fn paint_mic_rows(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+priv fn paint_mic_rows(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit, StudioWords } {
     let rows = mic_board_rows(s)
     for i in 0..p.lines.len() {
         let gone = i >= rows.len()
@@ -228,7 +228,7 @@ priv fn paint_mic_rows(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData
     }
 }
 
-priv fn paint_mic_joining(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+priv fn paint_mic_joining(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit, StudioWords } {
     let rows: Vec<(u64, str)> = [(0u64, freemix.ui.guide_text("Choose an input to add", "Elige una entrada que añadir").pick(p.lang).clone())].to_vec()
     // The number keeps titles apart: a menu drops one of two that are equal.
     for row in mic_board_joiners(s, data) {
@@ -243,7 +243,7 @@ priv fn paint_mic_joining(mut p: MicBoardPane, s: MicBoardState, data: MicBoardD
     OutputKit.enable(p.joining.view, some && mic_board_blocked(s, data).en.is_empty())
 }
 
-priv fn paint_mic_buttons(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+priv fn paint_mic_buttons(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit, StudioWords } {
     let group = mic_board_group(s)
     for i in 0..p.buttons.len() {
         let tag = p.buttons[i].tag
@@ -265,7 +265,7 @@ priv fn paint_mic_buttons(mut p: MicBoardPane, s: MicBoardState, data: MicBoardD
     }
 }
 
-priv fn paint_mic_board(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+priv fn paint_mic_board(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit, StudioWords } {
     paint_mic_names(mut p)
     tool_line(mut p.summary, mic_board_header(s, data).pick(p.lang))
     paint_mic_groups(mut p, s)
@@ -290,7 +290,7 @@ priv fn paint_mic_board(mut p: MicBoardPane, s: MicBoardState, data: MicBoardDat
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 priv fn mic_board_turn(mut p: MicBoardPane, mut m: MicMount, shown: bool, stage: MicBoardStage, now_ms: u64,
-    jobs: std.sync.Channel<MicLinkJob>, frames: std.sync.Channel<MicLinkFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<MicLinkJob>, frames: std.sync.Channel<MicLinkFrame>) needs { OutputKit, StudioWords } {
     if shown { mic_board_collect(mut p, mut m) }
     mic_mount_pull(mut m, shown, stage, now_ms, jobs, frames)
     if shown { paint_mic_board(mut p, m.state, m.data) }

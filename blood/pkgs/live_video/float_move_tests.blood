@@ -50,29 +50,31 @@ priv fn mv_gap(light: freemix.compositor.FloatPicture, old: freemix.types.RawVid
 }
 
 test "float motion: every shape lands where the reference renderer lands it" {
-    let shapes: [freemix.video.TransitionShape; 6] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge]
-    let sizes: [(u64, u64); 4] = [(1, 1), (7, 5), (16, 9), (3, 12)]
-    let steps: [(u32, u32); 7] = [(0, 5), (1, 65535), (1, 4), (1, 2), (13, 17), (65534, 65535), (5, 5)]
-    let run = float_run(FloatOptions {})
-    for size in sizes {
-        let (w, h) = size
-        let dims = freemix.types.VideoDimensions { width: w, height: h }
-        let c = Canvas { width: w, height: h, design: dims, rate: freemix.types.FPS_30, frame: 0 }
-        let a = mv_noise(w, h, 3)
-        let b = mv_noise(w, h, 90_001)
-        for shape in shapes {
-            for step in steps {
-                let old = geometric_frame(c, shape, a.clone(), b.clone(), step.0, step.1)?
-                let new = float_moving(run, c, shape, mv_light(a, w, h), mv_light(b, w, h), step.0, step.1)?
-                // The reference steps by 1/256 pixel on two axes, then rounds;
-                // a fly does so for both its colour and its cover.
-                let tolerance: f32 = match shape {
-                    .Merge => 0.001
-                    .Fly | .FlyRotate => 5.6
-                    _ => 3.1
+    provide { Bands.Inline } {
+        let shapes: [freemix.video.TransitionShape; 6] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge]
+        let sizes: [(u64, u64); 4] = [(1, 1), (7, 5), (16, 9), (3, 12)]
+        let steps: [(u32, u32); 7] = [(0, 5), (1, 65535), (1, 4), (1, 2), (13, 17), (65534, 65535), (5, 5)]
+        let run = float_run(FloatOptions {})
+        for size in sizes {
+            let (w, h) = size
+            let dims = freemix.types.VideoDimensions { width: w, height: h }
+            let c = Canvas { width: w, height: h, design: dims, rate: freemix.types.FPS_30, frame: 0 }
+            let a = mv_noise(w, h, 3)
+            let b = mv_noise(w, h, 90_001)
+            for shape in shapes {
+                for step in steps {
+                    let old = geometric_frame(c, shape, a.clone(), b.clone(), step.0, step.1)?
+                    let new = float_moving(run, c, shape, mv_light(a, w, h), mv_light(b, w, h), step.0, step.1)?
+                    // The reference steps by 1/256 pixel on two axes, then rounds;
+                    // a fly does so for both its colour and its cover.
+                    let tolerance: f32 = match shape {
+                        .Merge => 0.001
+                        .Fly | .FlyRotate => 5.6
+                        _ => 3.1
+                    }
+                    assert new.data.len() == old.len()
+                    for i in 0..old.len() { assert (new.data[i] * 255.0 - old[i].to_f32()).abs() <= tolerance }
                 }
-                assert new.data.len() == old.len()
-                for i in 0..old.len() { assert (new.data[i] * 255.0 - old[i].to_f32()).abs() <= tolerance }
             }
         }
     }
@@ -133,32 +135,36 @@ test "float motion: overlays enter and leave as render moves them, bordered, pla
 }
 
 test "float motion: faint light survives a move that rounds to nothing in codes" {
-    let (show, project) = mv_show()
-    show.inputs[1].source = .Color { r: 1, g: 1, b: 1, a: 255 }
-    show.inputs[2].source = .Color { r: 0, g: 0, b: 0, a: 255 }
-    let run = freemix.switcher.TransitionRun.for_mix(.CrossZoom, .Input(freemix.switcher.input(2)), .Input(freemix.switcher.input(3)), 4)
-    run.elapsed_frames = 3
-    show.switcher.mixes[0].transition = .Some(run)
-    assert render(mut Cache.new(), show, project, [], .Program, W, H)?.data[(9 * W + 9) * 4] == 0
-    // A quarter of code 1 on the BT.709 toe.
-    let light = render_light(mut Cache.new(), show, project, [], .Program, W, H, FloatOptions {})?.data[(9 * W + 9) * 4]
-    assert (light * 255.0 * 4.5 * 4.0 - 1.0).abs() < 1.0e-3
+    provide { Bands.Inline } {
+        let (show, project) = mv_show()
+        show.inputs[1].source = .Color { r: 1, g: 1, b: 1, a: 255 }
+        show.inputs[2].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+        let run = freemix.switcher.TransitionRun.for_mix(.CrossZoom, .Input(freemix.switcher.input(2)), .Input(freemix.switcher.input(3)), 4)
+        run.elapsed_frames = 3
+        show.switcher.mixes[0].transition = .Some(run)
+        assert render(mut Cache.new(), show, project, [], .Program, W, H)?.data[(9 * W + 9) * 4] == 0
+        // A quarter of code 1 on the BT.709 toe.
+        let light = render_light(mut Cache.new(), show, project, [], .Program, W, H, FloatOptions {})?.data[(9 * W + 9) * 4]
+        assert (light * 255.0 * 4.5 * 4.0 - 1.0).abs() < 1.0e-3
+    }
 }
 
 test "float motion: bad progress, other shapes and oversized work are refused by name" {
-    let (show, project) = mv_show()
-    let run = float_run(FloatOptions {})
-    let c = begin(mut Cache.new(), show, project, 2, 1)?
-    let p = freemix.compositor.FloatPicture.solid(2, 1, [1.0, 1.0, 1.0, 1.0])
-    assert (try float_moving(run, c, .Cube, p.clone(), p, 1, 0)) is .Err(.InvalidTime)
-    assert (try float_moving(run, c, .Merge, p.clone(), p, 3, 2)) is .Err(.InvalidTime)
-    assert (try float_moving(run, c, .DiagonalWipe, p.clone(), p, 1, 2)) is .Err(.Composite(.UnsupportedPixelFormat { .. }))
-    run.held = 8
-    let large = begin(mut Cache.new(), show, project, 3840, 2160)?
-    assert (try float_moving(run, large, .Fly, p.clone(), p, 1, 2)) is .Err(.GraphLimit)
-    // A Stinger with no clip is still the caller's to handle.
-    let sting = freemix.switcher.TransitionRun.for_mix(.Stinger { slot: 1 }, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(1)), 30)
-    sting.elapsed_frames = 7
-    show.switcher.mixes[0].transition = .Some(sting)
-    assert (try fl_draw(show, project, [], .Program, FloatOptions {})) is .Err(.UnsupportedTransition(.Stinger { .. }))
+    provide { Bands.Inline } {
+        let (show, project) = mv_show()
+        let run = float_run(FloatOptions {})
+        let c = begin(mut Cache.new(), show, project, 2, 1)?
+        let p = freemix.compositor.FloatPicture.solid(2, 1, [1.0, 1.0, 1.0, 1.0])
+        assert (try float_moving(run, c, .Cube, p.clone(), p.clone(), 1, 0)) is .Err(.InvalidTime)
+        assert (try float_moving(run, c, .Merge, p.clone(), p.clone(), 3, 2)) is .Err(.InvalidTime)
+        assert (try float_moving(run, c, .DiagonalWipe, p.clone(), p.clone(), 1, 2)) is .Err(.Composite(.UnsupportedPixelFormat { .. }))
+        run.held = 8
+        let large = begin(mut Cache.new(), show, project, 3840, 2160)?
+        assert (try float_moving(run, large, .Fly, p.clone(), p.clone(), 1, 2)) is .Err(.GraphLimit)
+        // A Stinger with no clip is still the caller's to handle.
+        let sting = freemix.switcher.TransitionRun.for_mix(.Stinger { slot: 1 }, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(1)), 30)
+        sting.elapsed_frames = 7
+        show.switcher.mixes[0].transition = .Some(sting)
+        assert (try fl_draw(show, project, [], .Program, FloatOptions {})) is .Err(.UnsupportedTransition(.Stinger { .. }))
+    }
 }

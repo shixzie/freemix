@@ -26,6 +26,9 @@ priv fn grade_board_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "grade.luts.next", GB_LUTS_NEXT, 1, .Open, "Next LUTs", "LUT siguientes", "Shows the next LUTs.", "Muestra las LUT siguientes.")
     guide_add(mut o, "grade.deep", GB_DEEP, 1, .Open, "Wheels, curves and LUT", "Ruedas, curvas y LUT", "Shows those parts of the draft in place of the lists.", "Muestra esas partes del borrador en lugar de las listas.")
     guide_add(mut o, "grade.deep.clear", GB_DEEP_CLEAR, 1, .Open, "Clear wheels, curves and LUT", "Vaciar ruedas, curvas y LUT", "Takes them out of the draft and keeps the other values.", "Las quita del borrador y conserva los demás valores.")
+    guide_add(mut o, "grade.hues", GB_HUES, 1, .Open, "Curves by hue or channel", "Curvas por tono o por canal", "Shows the curves by hue in place of the curves by channel, or back.", "Muestra las curvas por tono en lugar de las curvas por canal, o al revés.")
+    guide_add(mut o, "grade.cdl.open", GB_CDL_OPEN, 1, .Open, "Open CDL file", "Abrir archivo CDL", "Puts the wheels of a .cc, .ccc or .cdl file in the draft. Apply sends it.", "Pone en el borrador las ruedas de un archivo .cc, .ccc o .cdl. Aplicar las envía.")
+    guide_add(mut o, "grade.cdl.save", GB_CDL_SAVE, 1, .Open, "Save CDL file", "Guardar archivo CDL", "Saves the wheels of the draft as an ASC CDL on this Mac.", "Guarda en este Mac las ruedas del borrador como ASC CDL.")
     guide_add(mut o, "grade.lut.none", GB_LUT_NONE, 1, .Open, "Draft without LUT", "Borrador sin LUT", "Takes the LUT out of the draft.", "Quita la LUT del borrador.")
     guide_add(mut o, "grade.lut.use", GB_LUT_USE, 1, .Open, "LUT to draft", "LUT al borrador", "Puts the chosen LUT in the draft. Apply sends it.", "Pone en el borrador la LUT elegida. Aplicar la envía.")
     guide_add(mut o, "grade.lut.import", GB_LUT_IMPORT, 1, .Open, "Import LUT", "Importar LUT", "Keeps a copy of a .cube file of the project in the show.", "Guarda en el proyecto una copia de un archivo .cube suyo.")
@@ -49,6 +52,7 @@ priv fn grade_board_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "grade.picture.left", GP_LESS, 1, .Open, "Split left", "División a la izquierda", "Shows more of the draft.", "Muestra más del borrador.")
     guide_add(mut o, "grade.picture.right", GP_MORE, 1, .Open, "Split right", "División a la derecha", "Shows more of the saved grade.", "Muestra más del color guardado.")
     guide_add(mut o, "grade.picture.again", GP_AGAIN, 1, .Open, "Take grade picture again", "Tomar otra vez la imagen", "Takes a new still. An open picture also renews itself every two seconds.", "Toma otra imagen fija. La imagen abierta también se renueva cada dos segundos.")
+    guide_add(mut o, "grade.picture.meter", GP_METER, 1, .Open, "Other grade scopes", "Otras medidas del color", "Changes between waveform with vectorscope and RGB parade with histograms.", "Cambia entre forma de onda con vectorscopio y parade RGB con histogramas.")
 }
 
 /// The entry of a text field on the page.
@@ -56,7 +60,7 @@ priv fn grade_board_field_id(field: GbField) -> str {
     match field {
         .Exposure => "grade.exposure", .Contrast => "grade.contrast", .Saturation => "grade.saturation", .Temperature => "grade.temperature", .Tint => "grade.tint",
         .Name => "grade.name", .Scene => "grade.scene",
-        .Wheel(n) => "grade.wheel.${n}", .WheelSaturation => "grade.wheel.saturation", .Curve(n) => "grade.curve.${n}",
+        .Wheel(n) => "grade.wheel.${n}", .WheelSaturation => "grade.wheel.saturation", .Curve(n) => "grade.curve.${n}", .Hue(n) => "grade.hue.${n}",
         .LutMix => "grade.lut.mix", .LutAsset => "grade.lut.asset", .LutName => "grade.lut.name",
     }
 }

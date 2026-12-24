@@ -19,10 +19,27 @@ priv fn journal_position(core: ControlCore) -> Option<freemix.persistence.Journa
     }
     let mark = freemix.persistence.JournalProgress {
         sequence: core.journal_sequence, revision: core.revision(),
-        project_sha256: core.project_sha256.clone(), frame, movie,
+        project_sha256: core.project_sha256.clone(), frame, movie, timers: moved_timers(core.project_template, show),
     }
     freemix.persistence.verify_progress(core.project_template, mark)?
     .Some(move mark)
+}
+
+/// Timers that count from another wall time than the project says, because the
+/// machine's clock was set. Without this a restart would count the step.
+priv fn moved_timers(base: freemix.model.Project, show: freemix.engine.ShowState) -> Vec<freemix.persistence.ProgressTimer> {
+    let out: Vec<freemix.persistence.ProgressTimer> = []
+    if base.production_clock_runs.is_empty() { return out }
+    for now in freemix.engine.saved_production_clock_runs(show) {
+        let .Some(utc_ms) = now.utc_ms else { continue }
+        if !now.running || out.len() >= freemix.persistence.MAX_PROGRESS_TIMERS { continue }
+        for old in base.production_clock_runs {
+            if old.clock == now.clock && old.running && old != now {
+                out.push(freemix.persistence.ProgressTimer { clock: now.clock, value_ms: now.value_ms, utc_ms })
+            }
+        }
+    }
+    out
 }
 
 pub fn ControlCore.idle_position(core: ControlCore) -> Option<freemix.persistence.JournalProgress>
@@ -42,8 +59,7 @@ pub fn ControlCore.publish_idle(mut core: ControlCore, checkpoint: freemix.persi
     let mark = checkpoint.position()
     if mark.frame > core.now_frame { return false }
     freemix.persistence.ProjectPersistence.publish_idle(checkpoint)?
-    core.project_template.playlist.observed_frame = mark.frame
-    core.project_template.playlist.movie = mark.movie
+    mark.apply(mut core.project_template)
     core.project_sha256 = checkpoint.digest()
     core.pending_manifest_sync = true
     true

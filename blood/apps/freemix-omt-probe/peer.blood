@@ -11,6 +11,10 @@ priv struct PeerOptions {
     name: str = "Probe"
     quality: str = "default"
     preview: bool = false
+    /// Two fields to a frame.
+    interlaced: bool = false
+    num: u64 = 30
+    den: u64 = 1
     /// Announce by DNS-SD, through the same responder as the daemon.
     announce: bool = false
     /// An OMT discovery server on this machine.
@@ -24,6 +28,7 @@ priv fn read_peer(args: Vec<str>) -> Option<PeerOptions> {
     let i: u64 = 1
     while i < args.len() {
         match args[i] {
+            "--interlaced" => { o.interlaced = true; i += 1; continue }
             "--preview" => { o.preview = true; i += 1; continue }
             "--announce" => { o.announce = true; i += 1; continue }
             _ => (),
@@ -33,6 +38,8 @@ priv fn read_peer(args: Vec<str>) -> Option<PeerOptions> {
         let number = (try std.num.parse_u64(value)).ok() ?? 0
         match args[i] {
             "--port" => { o.port = number.to_u16() }
+            "--rate" => { o.num = number }
+            "--rate-den" => { o.den = number }
             "--seconds" => { o.seconds = number }
             "--width" => { o.width = number }
             "--height" => { o.height = number }
@@ -44,7 +51,8 @@ priv fn read_peer(args: Vec<str>) -> Option<PeerOptions> {
         }
         i += 2
     }
-    if o.port == 0 || o.seconds == 0 || o.seconds > 120 || o.width < 64 || o.height < 64 { return .None }
+    if o.port == 0 || o.seconds == 0 || o.seconds > 120 || o.width < 64 || o.height < 64
+        || o.num == 0 || o.den == 0 || o.num > 240_000 || o.den > 1_001 { return .None }
     .Some(o)
 }
 
@@ -94,20 +102,21 @@ priv fn send(o: PeerOptions) -> u8 needs {
         work(mut hub)
         hub.pump(at)
         if advert is .Some(id) { let _ = try freemix.discovery.Responder.poll_once(id) }
-        if shown * 1_000 / 30 <= at {
-            let pts = (shown * 1_000_000_000 / 30).to_i64()
+        if shown * 1_000 * o.den / o.num <= at {
+            let pts = (shown * 1_000_000_000 * o.den / o.num).to_i64()
+            let block = (shown + 1) * 48_000 * o.den / o.num - samples
             let picture = freemix.types.RawVideo {
                 data: bars(o.width, o.height, shown)
                 format: freemix.types.VideoFormat {
-                    dims: freemix.types.VideoDimensions { width: o.width, height: o.height }, rate: freemix.types.FrameRate { num: 30, den: 1 },
-                    pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+                    dims: freemix.types.VideoDimensions { width: o.width, height: o.height }, rate: freemix.types.FrameRate { num: o.num, den: o.den },
+                    pixel: .Rgba8, scan: if o.interlaced { .InterlacedTff } else { .Progressive }, color: freemix.types.BT709_LIMITED,
                 }
                 pts_ns: pts, duration_ns: 0,
             }
             if (try hub.show(0, picture)).is_err() { missed += 1 }
-            if (try hub.play(0, tones(samples, 1_600), 4, pts)).is_err() { missed += 1 }
+            if (try hub.play(0, tones(samples, block), 4, pts)).is_err() { missed += 1 }
             shown += 1
-            samples += 1_600
+            samples += block
         }
         if hub.output_status(0) is .Some(s) {
             preview = preview || s.tally.preview

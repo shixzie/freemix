@@ -14,7 +14,7 @@ test "omt publish: launch options name inputs, guests and buses and cap them" {
     ]) else { assert false; return }
     let rows = l.outputs.map { g => (omt_source(g.output).word(), g.name.clone(), g.mode) }
     assert rows == [
-        ("input-3", "Input 3", OmtOutputMode.DeepAlpha), ("guest-2", "Remote Host", .Opaque), ("master", "Master", .Audio),
+        ("input-3", "Input 3", OmtOutputMode.DeepAlpha), ("guest-2", "Remote Host", .Vmx), ("master", "Master", .Audio),
         ("bus-B", "Bus B", .Audio), ("3", "Output 3", .Deep),
     ]
     for source in [OmtSource.Program, .Output { id: 9 }, .Input { id: 4_294_967_295 }, .Guest { id: 2 }, .Master, .Bus { number: 7 }] {
@@ -23,13 +23,14 @@ test "omt publish: launch options name inputs, guests and buses and cap them" {
     for bad in ["input-", "input-0", "input-x", "guest-4294967296", "bus-H", "bus-", "bus-AB", "Master", "0", "input-1 "] {
         assert omt_source_word(bad) is .None && omt_args(["--omt-output", "${bad}=127.0.0.1:6400"]) is .Err(_)
     }
-    // Every compressed mode says what is in the stream.
+    // Every mode says what is in the stream. Without the option it is vmx.
     for (word, mode, alpha, deep) in [
-        ("vmx", OmtOutputMode.Vmx, false, false), ("vmx-alpha", .VmxAlpha, true, false),
+        ("opaque", OmtOutputMode.Opaque, false, false), ("alpha", .Alpha, true, false),
+        ("vmx", .Vmx, false, false), ("vmx-alpha", .VmxAlpha, true, false),
         ("vmx10", .VmxDeep, false, true), ("vmx10-alpha", .VmxDeepAlpha, true, true),
     ] {
         let .Ok(packed) = omt_args(["--omt-output", "3=127.0.0.1:6404", "--omt-output-mode", "3=${word}"]) else { assert false; return }
-        assert packed.outputs[0].mode == mode && mode.vmx() && mode.alpha() == alpha && mode.deep() == deep
+        assert packed.outputs[0].mode == mode && mode.vmx() == word.starts_with("vmx") && mode.alpha() == alpha && mode.deep() == deep
     }
     assert !OmtOutputMode.Opaque.vmx() && !OmtOutputMode.DeepAlpha.vmx()
     assert omt_args(["--omt-output", "3=127.0.0.1:6404", "--omt-output-mode", "3=vmx8"]) is .Err(_)
@@ -170,4 +171,17 @@ test "omt deep: linear outputs are drawn in float and others keep the shared pic
         // Sixteen bytes a pixel for the 16-bit output, and it is sent once.
         assert OmtBook.shown() == [(0, 33_333_333, 4_096), (key, 33_333_333, 1_024)]
     } }
+}
+
+test "omt cameras: each needs its own source and port, and errors hold no value" {
+    let (rest, l) = take_omt_options([
+        "--omt-input", "3=10.0.0.4:6400", "--omt-input-ptz", "3=52381", "--ptz", "3=127.0.0.1:52381",
+    ])?
+    assert rest == ["--ptz", "3=127.0.0.1:52381"] && l.inputs[0].ptz == .Some(52_381)
+    let refused: Vec<Vec<str>> = [
+        ["--omt-input-ptz", "3=52381"], ["--omt-input", "3=10.0.0.4:6400", "--omt-input-ptz", "4=52381"],
+        ["--omt-input", "3=10.0.0.4:6400", "--omt-input-ptz", "3=0"], ["--omt-input", "3=10.0.0.4:6400", "--omt-input-ptz", "3=65536"],
+        ["--omt-input", "3=10.0.0.4:6400", "--omt-input-ptz=3=77", "--omt-input-ptz=3=78"],
+    ]
+    for bad in refused { assert (try take_omt_options(bad)) is .Err(e) && !e.message.contains("65536") && !e.message.contains("52381") }
 }

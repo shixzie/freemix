@@ -39,7 +39,7 @@ priv fn keep_token(path: str, token: str) needs { std.sys.Fs } {
     if path.is_empty() { return }
     if token.is_empty() { let _ = try std.sys.Fs.remove(path); return }
     let .Ok(end) = (try std.text.rfind(path, "/")) else { return }
-    let _ = try std.sys.Fs.make_dir_all(path[0..end])
+    let _ = try std.sys.Fs.make_dir_all(path[0..end].clone())
     let .Ok(f) = (try std.sys.AtomicFile.create(path, 0o600)) else { return }
     if (try f.write_all(std.bytes.of_str(token))).is_err() { f.abort(); return }
     let _ = try f.commit()

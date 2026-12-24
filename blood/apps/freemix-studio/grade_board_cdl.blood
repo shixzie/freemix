@@ -1,0 +1,152 @@
+namespace freemix_studio_main
+
+// "Open CDL" and "Save CDL" on the Grade page (SW-019). The Mac's own panel
+// asks for the file, the page's worker reads or writes it, and what was read
+// becomes one step of the draft. Nothing goes to the show before Apply.
+
+/// Where a file stands.
+@derive(Eq, Show)
+priv enum GbCdl {
+    Idle
+    /// The host is to open a file panel and call `gb_cdl_file`.
+    AskOpen
+    AskSave
+    /// `text` is what to write. Without it the file is read.
+    Ready { path: str, text: Option<str> }
+    Busy
+}
+
+/// What the worker did. `why` is empty if it worked.
+@derive(Eq, Show)
+priv struct GbCdlDone {
+    wheels: Option<freemix.color.GradeWheels> = .None
+    /// Corrections in the file that was read.
+    found: u64 = 0
+    why: str = ""
+}
+
+priv const GB_CDL_OPEN_FAILED: str = "This file cannot be opened. / No se puede abrir este archivo."
+priv const GB_CDL_SAVE_FAILED: str = "The file could not be saved. / No se pudo guardar el archivo."
+priv const GB_CDL_BUSY: str = "A CDL file is being read or saved. / Se está leyendo o guardando un archivo CDL."
+
+// ---- The page ---------------------------------------------------------------
+
+priv fn gb_cdl_refusal(s: GbState, tag: i64) -> str {
+    if s.cdl != .Idle { return GB_CDL_BUSY.clone() }
+    let why = gb_edit_refusal(s)
+    if !why.is_empty() { return why }
+    if tag == GB_CDL_SAVE && !(s.values.depth is .Some(depth) && depth.wheels.is_some()) {
+        return "The draft has no wheels to save. / El borrador no tiene ruedas que guardar."
+    }
+    ""
+}
+
+/// The host's answer to `.AskOpen` or `.AskSave`: the file, or `None` after Cancel.
+priv fn gb_cdl_file(mut s: GbState, path: Option<str>) {
+    let saving = s.cdl == .AskSave
+    if !saving && s.cdl != .AskOpen { return }
+    s.cdl = .Idle
+    let .Some(file) = path else { return }
+    if !saving {
+        s.cdl = .Ready { path: file.clone(), text: .None }
+        s.note = "Reading the CDL file… / Leyendo el archivo CDL…"
+        return
+    }
+    // The draft cannot have changed behind the panel.
+    let .Some(depth) = s.values.depth else { return }
+    let .Some(wheels) = depth.wheels else { return }
+    s.cdl = .Ready { path: file.clone(), text: .Some(freemix.color.write_cdl_file("freemix", wheels)) }
+    s.note = "Saving the CDL file… / Guardando el archivo CDL…"
+}
+
+/// After a press on one of the two buttons.
+priv fn grade_board_ask_file(p: GradeBoardPane, mut s: GbState) needs { ProjectPanels } {
+    let saving = s.cdl == .AskSave
+    if !saving && s.cdl != .AskOpen { return }
+    let request = if saving {
+        ProjectPanelRequest { kind: .SaveProject, message: vs_say("Save the wheels of the draft as an ASC CDL. / Guardar las ruedas del borrador como ASC CDL.", p.lang),
+            button: vs_say("Save / Guardar", p.lang), suggested: "grade.cc" }
+    } else {
+        ProjectPanelRequest { kind: .OpenMedia, message: vs_say("Choose a .cc, .ccc or .cdl file. / Elige un archivo .cc, .ccc o .cdl.", p.lang), button: vs_say("Open / Abrir", p.lang) }
+    }
+    let answer = ProjectPanels.choose(request)
+    gb_cdl_file(mut s, if answer is .Chosen { path } { .Some(path.clone()) } else { .None })
+    if answer == .Failed { s.note = "The file panel did not open. / No se abrió el panel de archivos." }
+}
+
+/// The job for the worker, once a file was chosen.
+priv fn gb_cdl_next(mut s: GbState) -> Option<GbJob> {
+    let .Ready { path, text } = s.cdl else { return .None }
+    let job: GbJob = .Cdl { path: path.clone(), text: text.clone() }
+    s.cdl = .Busy
+    .Some(move job)
+}
+
+/// The wheels of the file as one step of the draft. Its curves, LUT and basic
+/// values stay: a CDL says nothing of them.
+priv fn gb_cdl_take(mut s: GbState, done: GbCdlDone) {
+    if s.cdl != .Busy { return }
+    s.cdl = .Idle
+    if !done.why.is_empty() {
+        s.note = done.why.clone()
+        return
+    }
+    let .Some(wheels) = done.wheels else {
+        s.note = "The CDL file is saved. / El archivo CDL está guardado."
+        return
+    }
+    // The target may have gone, or another role come, while the disk worked.
+    let why = gb_edit_refusal(s)
+    if !why.is_empty() {
+        s.note = why
+        return
+    }
+    let .Some(e) = s.editor.clone() else { return }
+    let depth = s.values.depth ?? freemix.color.GradeDepth {}
+    depth.wheels = .Some(wheels)
+    let .Ok(next) = e.take(freemix.ui.grade_set_depth(e.document, .Some(depth))) else {
+        s.note = "This draft cannot be saved in a show. / Este borrador no se puede guardar en un proyecto."
+        return
+    }
+    s.bad = []
+    s.fill += 1
+    gb_hold(mut s, .Some(move next))
+    s.note = if done.found > 1 { "The file has ${done.found} corrections; the first is in the draft. / El archivo tiene ${done.found} correcciones; la primera está en el borrador." }
+        else { "The wheels of the file are in the draft. Apply sends them. / Las ruedas del archivo están en el borrador. Aplicar las envía." }
+}
+
+// ---- The worker -------------------------------------------------------------
+
+priv fn gb_cdl_failed(why: str) -> GbCdlDone { GbCdlDone { why: why.clone() } }
+
+priv fn gb_cdl_read(path: str) -> GbCdlDone needs { std.sys.Fs } {
+    let first = std.sys.Fs.lstat(path) catch { _ => return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
+    if first.kind != .File || first.len == 0 { return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
+    if first.len > freemix.color.MAX_CDL_FILE_BYTES { return gb_cdl_failed("A CDL file is at most 1 MB. / Un archivo CDL ocupa 1 MB como máximo.") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
+    let bytes = std.bytes.Bytes.with_capacity(first.len)
+    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
+    if count != first.len { return gb_cdl_failed(GB_CDL_OPEN_FAILED) }
+    let broken = "This is not a CDL file that a grade can use. / Este no es un archivo CDL que un color pueda usar."
+    let text = bytes.to_str() catch { _ => return gb_cdl_failed(broken) }
+    let found = freemix.color.read_cdl_file(text) catch { _ => return gb_cdl_failed(broken) }
+    GbCdlDone { wheels: .Some(found[0].wheels), found: found.len() }
+}
+
+priv fn gb_cdl_write(path: str, text: str) -> GbCdlDone needs { std.sys.Fs } {
+    let file = path.clone()
+    let parts = path.split("/")
+    if !parts[parts.len() - 1].contains(".") {
+        file.push(".cc")
+        // The panel asked about the name without the ending.
+        if (try std.sys.Fs.lstat(file)).is_ok() { return gb_cdl_failed("A file with this name and .cc is there already. / Ya hay un archivo con ese nombre y .cc.") }
+    }
+    if (try std.sys.Fs.write_atomic(file, std.bytes.of_str(text))).is_err() { return gb_cdl_failed(GB_CDL_SAVE_FAILED) }
+    GbCdlDone {}
+}
+
+priv fn gb_cdl_work(path: str, text: Option<str>) -> GbCdlDone needs { std.sys.Fs } {
+    if text is .Some(whole) { gb_cdl_write(path, whole) } else { gb_cdl_read(path) }
+}

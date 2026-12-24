@@ -1,0 +1,235 @@
+namespace freemix.devices
+
+// A scripted server at the other end of a real socket, with real shared
+// memory and real eventfds. What a real server does is in tools/e2e/pipewire_*.sh.
+
+priv const PWS_POSITION: u64 = 4096
+priv const PWS_IO: u64 = 8192
+priv const PWS_BUFFER: u64 = 12_288
+priv const PWS_PEER: u64 = 32_768
+
+priv struct PwServer {
+    port: PipewirePort
+    memory: i32
+    map: PipewireMap
+    /// Signals the node, and is signalled by it.
+    wake: i32
+    peer: i32
+}
+
+priv fn PwServer.say(s: PwServer, opcode: u64, mut w: freemix.io.PipewireWriter, fds: [i32], id: u64 = 3)
+    needs { PipewireSys } fails { PipewireSysError } {
+    w.end()
+    let _ = s.port.send(freemix.io.pipewire_frame(id, opcode, 0, w.bytes, fds.len()), fds)?
+}
+
+priv fn pws_ints(values: [u64]) -> freemix.io.PipewireWriter {
+    let w = freemix.io.PipewireWriter {}
+    w.begin()
+    for v in values { w.int(v) }
+    w
+}
+
+/// Everything a server says before the first cycle of a node with one port and two buffers of 256 bytes.
+priv fn PwServer.start(s: PwServer, output: bool, shared: bool) needs { PipewireSys } fails { PipewireSysError } {
+    let side = if output { 1u64 } else { 0u64 }
+    let memory = pws_ints([0])
+    memory.id(2)
+    memory.fd(0)
+    memory.int(3)
+    s.say(6, mut memory, [s.memory], 0)?
+    let transport = pws_ints([])
+    transport.fd(0)
+    transport.fd(1)
+    for v in [0u64, 0, 2312] { transport.int(v) }
+    s.say(0, mut transport, [s.wake, s.peer])?
+    let position = pws_ints([])
+    position.id(7)
+    for v in [0u64, PWS_POSITION, 1688] { position.int(v) }
+    s.say(2, mut position, [])?
+    // An output port gets its buffers for all links together.
+    let buffers = pws_ints([side, 0, if shared { freemix.io.PIPEWIRE_NONE } else { 0 }, 0, 2])
+    for i in 0..2 {
+        for v in [0u64, PWS_BUFFER + i * 1024, 1024, 0, 1] { buffers.int(v) }
+        buffers.id(1)
+        for v in [64u64, 3, 0, 256] { buffers.int(v) }
+    }
+    s.say(8, mut buffers, [])?
+    let area = pws_ints([side, 0, 0])
+    area.id(1)
+    for v in [0u64, PWS_IO, 8] { area.int(v) }
+    s.say(9, mut area, [])?
+    let peer = pws_ints([77])
+    peer.fd(0)
+    for v in [0u64, PWS_PEER, 2312] { peer.int(v) }
+    s.say(10, mut peer, [s.peer])?
+    s.command(2)?
+}
+
+priv fn PwServer.command(s: PwServer, id: u32) needs { PipewireSys } fails { PipewireSysError } {
+    let w = pws_ints([])
+    let pod: Vec<u8> = []
+    for word in [8u32, 15, 0x3_0002, id] { pod.push_u32_le(word) }
+    w.pod(pod)
+    s.say(4, mut w, [])?
+}
+
+/// Handles all that has arrived. The commands that the caller sees.
+priv fn pws_serve(mut s: PipewireStream) -> Vec<u64> needs { PipewireSys } fails { PipewireTrouble } {
+    let seen: Vec<u64> = []
+    // One read ends where descriptors were sent, so all of it takes several.
+    for _ in 0..12 {
+        let rows: Vec<PipewireWait> = []
+        let at = s.watch(mut rows)
+        let _ = try pipewire_wait(mut rows, 5)
+        let _ = s.served(rows, at)?
+        while s.next()? is .Some(event) { if event is .Command { id } { seen.push(id) } }
+    }
+    seen
+}
+
+priv fn pws_pair(output: bool) -> (PipewireStream, PwServer) needs { PipewireSys, std.sys.Unix, std.mem.Arena }
+    fails { PipewireTrouble, PipewireSysError, freemix.io.PipewireFault, std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair_nonblocking()?
+    let one = std.os.into_raw(move a)
+    let two = std.os.into_raw(move b)
+    let s = pipewire_adopt(one, [("application.name", "test")])?
+    s.client.create_node(freemix.io.PipewireNodeSpec { output, props: [("node.name", "test")],
+        ports: [freemix.io.PipewirePortSpec { name: "p", offers: [freemix.io.pipewire_sound_offer(3)] }] })?
+    let memory = pwt_memory(65_536)
+    let server = PwServer { port: pipewire_port(two)?, memory, map: pipewire_map(memory, 0, 65_536, true)?,
+        wake: PipewireSys.pws_event(0, 0x8_0800) catch { std.os.Errno { code } => fail pws_error(code) },
+        peer: PipewireSys.pws_event(0, 0x8_0800) catch { std.os.Errno { code } => fail pws_error(code) } }
+    (s, server)
+}
+
+priv fn PwServer.close(mut s: PwServer) needs { PipewireSys } {
+    s.map.close()
+    for fd in [s.memory, s.wake, s.peer] { pipewire_close(fd) }
+    s.port.shut()
+}
+
+/// One cycle: this node is triggered and the peer waits for it alone.
+priv fn PwServer.trigger(s: PwServer) needs { PipewireSys } {
+    s.map.store(ACT_STATUS, 1)
+    s.map.store(PWS_PEER + ACT_PENDING, 1)
+    s.map.store(PWS_PEER + ACT_STATUS, 0)
+    s.map.store(PWS_PEER + ACT_SERVER_VERSION, 1)
+    pipewire_signal(s.wake)
+}
+
+/// The lowest free descriptor: the same number again means that none was left open.
+priv fn pws_lowest() -> i32 needs { PipewireSys } {
+    let fd = PipewireSys.pws_event(0, 0x8_0800) catch { std.os.Errno { .. } => return -1 }
+    pipewire_close(fd)
+    fd
+}
+
+test "pipewire: buffers are read once each, hostile numbers in them stay inside, and a new server works like the first" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let lowest = pws_lowest()
+        for _ in 0..3 {
+            let (s, server) = pws_pair(false)?
+            server.start(false, false)?
+            server.map.store(PWS_POSITION + 4, 31)
+            assert pws_serve(mut s)? == [2u64].to_vec() && s.running
+            assert server.map.load(ACT_CLIENT_VERSION) == 1 && server.map.load(ACT_ACTIVE_DRIVER) == 31 && server.map.load(ACT_STATUS) == 3
+            // The second buffer holds eight bytes.
+            let chunk = PWS_BUFFER + 1024
+            assert server.map.write(chunk + 64, [1u8, 2, 3, 4, 5, 6, 7, 8])
+            for i in 0..4 { server.map.store(chunk + i * 4, [0u32, 8, 4, 0][i]) }
+            server.map.store(PWS_IO + 4, 1)
+            server.map.store(PWS_IO, 2)
+            server.trigger()
+            assert s.begin(1000)
+            let blocks = s.take(0)
+            assert blocks.len() == 1 && blocks[0].stride == 4 && blocks[0].bytes == [1u8, 2, 3, 4, 5, 6, 7, 8].to_vec()
+            // Asked for more, and the next in line is woken exactly once.
+            assert server.map.load(PWS_IO) == 1 && s.take(0).is_empty()
+            s.finish(2000)
+            assert server.map.load(ACT_STATUS) == 3 && server.map.load(PWS_PEER + ACT_STATUS) == 1 && pipewire_signals(server.peer) == 1
+            assert !s.begin(3000)
+            // An offset and a size far outside, a broken picture, and a buffer that does not exist.
+            for (offset, size, flags, id, want) in [(250u32, 0xffff_ffffu32, 0u32, 1u32, 6u64), (0xffff_ffffu32, 8, 0, 1, 1), (0, 8, 1, 1, 0), (0, 8, 0, 9, 0)] {
+                server.map.store(chunk, offset)
+                server.map.store(chunk + 4, size)
+                server.map.store(chunk + 12, flags)
+                server.map.store(PWS_IO + 4, id)
+                server.map.store(PWS_IO, 2)
+                server.trigger()
+                assert s.begin(1)
+                let got = s.take(0)
+                s.finish(2)
+                assert (if got.is_empty() { 0u64 } else { got[0].bytes.len() }) == want
+            }
+            // A producer that is much too fast costs cycles, not memory.
+            for _ in 0..500 { server.trigger() }
+            assert s.begin(1) && s.missed == 499
+            s.finish(2)
+            assert !s.begin(3)
+            // Without a format there are no buffers, and the old ones are not read any more.
+            let clear = pws_ints([0, 0])
+            clear.id(4)
+            clear.int(0)
+            clear.none()
+            server.say(7, mut clear, [])?
+            server.command(1)?
+            assert pws_serve(mut s)? == [1u64].to_vec() && !s.running
+            server.map.store(PWS_IO, 2)
+            assert s.take(0).is_empty()
+            // The server dies.
+            server.close()
+            assert (try pws_serve(mut s)) is .Err(.Closed)
+            s.close()
+            assert pws_lowest() == lowest
+        }
+    }
+}
+
+test "pipewire: a published buffer reaches every link of its port, and none while nobody listens" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let (s, server) = pws_pair(true)?
+        assert s.room(0).is_none() && !s.put(0, [1u8, 2], 4)
+        server.start(true, true)?
+        let _ = pws_serve(mut s)?
+        assert s.room(0) == .Some(256)
+        for turn in 0..3 {
+            server.trigger()
+            assert s.begin(1) && s.put(0, [9u8, 8, 7, 6], 4)
+            s.finish(2)
+            let chunk = PWS_BUFFER + turn % 2 * 1024
+            let out: [u8; 4] = [0u8; 4]
+            assert server.map.load(PWS_IO) == 2 && server.map.load(PWS_IO + 4).to_u64() == turn % 2 && server.map.load(chunk + 4) == 4
+            assert server.map.read(chunk + 64, mut out) && out[0] == 9 && out[3] == 6
+        }
+        assert !s.put(0, Vec.filled(257, 1u8), 4)
+        server.close()
+        s.close()
+    }
+}
+
+test "pipewire: areas outside their memory and unknown memory end the connection, not the process" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let lowest = pws_lowest()
+        for (memory, offset, size) in [(0u64, 60_000u64, 65_536u64), (5u64, 0u64, 2312u64), (0u64, 0u64, 100u64), (0u64, 0u64, 0xffff_ff00u64)] {
+            let (s, server) = pws_pair(false)?
+            let add = pws_ints([0])
+            add.id(2)
+            add.fd(0)
+            add.int(3)
+            server.say(6, mut add, [server.memory], 0)?
+            let transport = pws_ints([])
+            transport.fd(0)
+            transport.fd(1)
+            for v in [memory, offset, size] { transport.int(v) }
+            server.say(0, mut transport, [server.wake, server.peer])?
+            assert (try pws_serve(mut s)) is .Err(.System(_) | .Protocol(_))
+            s.close()
+            server.close()
+            assert pws_lowest() == lowest
+        }
+    }
+}

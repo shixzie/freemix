@@ -1,57 +1,7 @@
 namespace freemix.live_replay
 
-// Reel clips by their IDs: edits of one clip, what an edit keeps of a clip it
-// names, and the undo history of all reels.
-
-/// Reel changes that can be taken back.
-pub const REEL_HISTORY: u64 = 32
-
-/// One change of one reel. Nothing before means it was new, nothing after that
-/// it was deleted.
-priv struct ReelStep {
-    reel: freemix.replay.ReelId
-    before: Option<freemix.replay.NamedReel>
-    after: Option<freemix.replay.NamedReel>
-}
-
-priv struct ReelHistory {
-    done: Vec<ReelStep> = []
-    undone: Vec<ReelStep> = []
-}
-
-/// Call after a reel changed, with what it was.
-priv fn note_reel(mut w: Worker, reel: freemix.replay.ReelId, before: Option<freemix.replay.NamedReel>) {
-    let after = freemix.replay.ReplayState.reel(w.store.state, reel)
-    if after == before { return }
-    w.reels.undone = []
-    if w.reels.done.len() >= REEL_HISTORY { let _ = w.reels.done.try_remove(0) }
-    w.reels.done.push(ReelStep { reel, before: before.clone(), after })
-}
-
-/// Puts a reel back as it was, with the clip IDs it had then.
-priv fn step_reel_history(mut w: Worker, forward: bool) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
-    let steps = if forward { w.reels.undone.len() } else { w.reels.done.len() }
-    if steps == 0 { refuse(if forward { "there is no reel change to redo" } else { "there is no reel change to undo" })? }
-    let (id, from, to) = if forward {
-        let s = w.reels.undone[steps - 1].clone()
-        (s.reel, s.before, s.after)
-    } else {
-        let s = w.reels.done[steps - 1].clone()
-        (s.reel, s.after, s.before)
-    }
-    if freemix.replay.ReplayState.reel(w.store.state, id) != from { refuse("reel ${id.value} was changed since")? }
-    if to is .Some(reel) {
-        // An event may have been deleted while no reel used it.
-        if (try freemix.replay.ReelTimeline.compile(reel.timeline, w.store.state.events)) is .Err(e) { refuse(reel_text(e))? }
-        check_reel_room(w.store.state.reels, id, reel.timeline.clips.len())?
-        let put: Option<()> = try freemix.replay.ReplayState.put_reel(mut w.store.state, reel)
-        if put is .None { refuse("the reel cannot be put back")? }
-    } else if (try freemix.replay.ReplayState.remove_reel(mut w.store.state, id)).is_err() { refuse("there is no reel ${id.value}")? }
-    if forward {
-        if w.reels.undone.try_pop() is .Some(s) { w.reels.done.push(move s) }
-    } else if w.reels.done.try_pop() is .Some(s) { w.reels.undone.push(move s) }
-    save_done(mut w, .Reel(id))?
-}
+// Reel clips by their IDs: edits of one clip, and what an edit keeps of a clip
+// it names.
 
 /// True when whoever made this reel version knows clip IDs.
 priv fn names_clips(t: freemix.replay.ReelTimeline) -> bool {

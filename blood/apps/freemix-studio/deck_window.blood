@@ -15,6 +15,11 @@ priv const TAG_DROP_EVENT: i64 = 305
 priv const TAG_EXPORT: i64 = 306
 priv const TAG_DROP_REEL: i64 = 307
 priv const TAG_LINK: i64 = 308
+priv const TAG_KEEP: i64 = 320
+priv const TAG_TAG: i64 = 321
+priv const TAG_REEL_OF_TAG: i64 = 322
+priv const TAG_DECK_UNDO: i64 = 323
+priv const TAG_DECK_REDO: i64 = 324
 // Export row i ends or forgets its job.
 priv const TAG_JOB: i64 = 340
 // Player i uses 400 + 100 * i and one of these.
@@ -68,6 +73,9 @@ priv struct DeckBoard {
     priv event: TextLine
     priv rename: Ref
     priv drop_event: Ref
+    priv keep: Ref
+    priv tag: Ref
+    priv reel_of_tag: Ref
     priv players: Vec<PlayerBox>
     priv join: Ref
     priv reels: IdMenu
@@ -87,30 +95,30 @@ priv struct DeckBoard {
     priv local_for: str = ""
 }
 
-priv fn deck_line(root: Ref, x: f64, top: f64, w: f64, text: str = "", bold: bool = false) -> TextLine needs { OutputKit } {
+priv fn deck_line(root: Ref, x: f64, top: f64, w: f64, text: str = "", bold: bool = false) -> TextLine needs { OutputKit, StudioWords } {
     let line = text_line(root, x, top, w, bold, DECK_H)
     put(mut line, text)
     line
 }
 
-priv fn deck_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+priv fn deck_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit, StudioWords } {
     let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0, DECK_H))
     if spoken.len() > 0 { OutputKit.speak(view, words(spoken)) }
     view
 }
 
-priv fn deck_field(root: Ref, spoken: str, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+priv fn deck_field(root: Ref, spoken: str, x: f64, top: f64, w: f64) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.field_class()), spot(x, top, w, 22.0, DECK_H)))
     OutputKit.speak(view, words(spoken))
     OutputKit.add(root, view)
     view
 }
 
-priv fn id_menu(root: Ref, spoken: str, x: f64, top: f64, w: f64) -> IdMenu needs { OutputKit } {
+priv fn id_menu(root: Ref, spoken: str, x: f64, top: f64, w: f64) -> IdMenu needs { OutputKit, StudioWords } {
     IdMenu { view: pop_up(root, spoken, spot(x, top, w, 26.0, DECK_H)) }
 }
 
-priv fn build_player(root: Ref, picks: Ref, at: u64) -> PlayerBox needs { OutputKit } {
+priv fn build_player(root: Ref, picks: Ref, at: u64) -> PlayerBox needs { OutputKit, StudioWords } {
     let x = 20.0 + 490.0 * at.to_f64()
     let who = "player ${at + 1}"
     let base = TAG_PLAYER + 100 * at.to_i64()
@@ -145,7 +153,7 @@ priv fn build_player(root: Ref, picks: Ref, at: u64) -> PlayerBox needs { Output
     PlayerBox { name, state, playlist, angle, speed, back, buttons, cue, live, take_back }
 }
 
-priv fn build_deck() -> DeckBoard needs { OutputKit } fails { OutputsError } {
+priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { OutputsError } {
     let area = Box { x: 0.0, y: 0.0, w: DECK_W, h: DECK_H }
     let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
         fail OutputsError.WindowUnavailable
@@ -180,6 +188,9 @@ priv fn build_deck() -> DeckBoard needs { OutputKit } fails { OutputsError } {
     let rename = deck_button(root, picks, "Rename Event", "", TAG_RENAME, 504.0, 158.0, 140.0)
     let drop_event = deck_button(root, picks, "Delete Event", "", TAG_DROP_EVENT, 640.0, 158.0, 170.0)
     let join = deck_button(root, picks, "Link Players", "", TAG_LINK, 806.0, 158.0, 178.0)
+    let keep = deck_button(root, picks, "Keep", "Keep event", TAG_KEEP, 504.0, 190.0, 140.0)
+    let tag = deck_button(root, picks, "Tag as Name", "Tag event with the text of the name field, or remove that tag", TAG_TAG, 640.0, 190.0, 170.0)
+    let reel_of_tag = deck_button(root, picks, "Reel of Tag", "Make a reel of all events tagged with the text of the name field", TAG_REEL_OF_TAG, 806.0, 190.0, 178.0)
     let players = [build_player(root, picks, 0), build_player(root, picks, 1)].to_vec()
     let _ = deck_line(root, 20.0, 468.0, 300.0, "Reels", true)
     let reels = id_menu(root, "Reel", 17.0, 488.0, 476.0)
@@ -198,16 +209,16 @@ priv fn build_deck() -> DeckBoard needs { OutputKit } fails { OutputsError } {
     let settings = deck_line(root, 20.0, 632.0, 960.0)
     let _ = deck_line(root, 20.0, 652.0, 960.0, "Change them with `replay settings` in the Studio console.")
     let note = deck_line(root, 20.0, 684.0, 960.0)
-    DeckBoard { win, picks, header, link, storage, marks, capture, name, events, event, rename, drop_event, players, join, reels, reel,
+    DeckBoard { win, picks, header, link, storage, marks, capture, name, events, event, rename, drop_event, keep, tag, reel_of_tag, players, join, reels, reel,
         file, export, drop_reel, jobs, settings, note }
 }
 
-priv fn build_deck_menus(picks: Ref) -> Ref needs { OutputKit } {
-    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
+priv fn build_deck_menus(picks: Ref) -> Ref needs { OutputKit, StudioWords } {
+    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
     let command = 0x100000u64
     let shift = 0x20000u64
     for name in ["FreeMix Studio", "Edit", "Replay"] {
-        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(name), select_name("addObject:"), words(""))
+        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(name), select_name("addObject:"), given(""))
         let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(name)))
         OutputKit.submenu(holder, menu)
         OutputKit.add_item(bar, holder)
@@ -223,6 +234,8 @@ priv fn build_deck_menus(picks: Ref) -> Ref needs { OutputKit } {
                 item(menu, "Select All", "selectAll:", "a", command, .None, 0)
             }
             _ => {
+                item(menu, "Undo Replay Change", "addObject:", "z", command, .Some(picks), TAG_DECK_UNDO)
+                item(menu, "Redo Replay Change", "addObject:", "Z", command | shift, .Some(picks), TAG_DECK_REDO)
                 item(menu, "Mark In", "addObject:", "i", command, .Some(picks), TAG_MARK_IN)
                 item(menu, "Mark Out", "addObject:", "o", command, .Some(picks), TAG_MARK_OUT)
                 item(menu, "Capture Marks", "addObject:", "k", command, .Some(picks), TAG_CAPTURE)
@@ -253,7 +266,7 @@ priv fn menu_pick(m: IdMenu, id: u64) needs { OutputKit } {
 }
 
 // Keeps the chosen ID while it exists. Otherwise the first item is chosen.
-priv fn menu_fill(mut m: IdMenu, ids: Vec<u64>, titles: Vec<str>) needs { OutputKit } {
+priv fn menu_fill(mut m: IdMenu, ids: Vec<u64>, titles: Vec<str>) needs { OutputKit, StudioWords } {
     if m.ids == ids && m.titles == titles { return }
     let kept = menu_id(m)
     OutputKit.clear_choices(m.view)
@@ -290,7 +303,7 @@ priv fn deck_reason(view: DeckView) -> str {
     text
 }
 
-priv fn paint_menus(mut b: DeckBoard, view: DeckView, status: freemix.protocol.ReplayStatusMessage) needs { OutputKit } {
+priv fn paint_menus(mut b: DeckBoard, view: DeckView, status: freemix.protocol.ReplayStatusMessage) needs { OutputKit, StudioWords } {
     // Newest first. A new capture is chosen if the newest event was.
     let ids: Vec<u64> = []
     let titles: Vec<str> = []
@@ -339,7 +352,7 @@ priv fn paint_menus(mut b: DeckBoard, view: DeckView, status: freemix.protocol.R
     }
 }
 
-priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit } {
+priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit, StudioWords } {
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
     put(mut b.link, deck_reason(view))
     if view.status is .Some(status) { paint_menus(mut b, view, status) }
@@ -366,11 +379,15 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
     let detail = if !ready { "" } else { "No events yet" }
     if view.status is .Some(status) && deck_event(view, event) is .Some(e) {
         let angles = e.angles.map { id => "${id.value}" }
-        detail = "Started ${deck_ago(view, status.live_frame, .Some(e.in_frame))}, angles ${std.text.join(angles, ", ")}${if e.complete { "" } else { ", INCOMPLETE" }}"
+        detail = "Started ${deck_ago(view, status.live_frame, .Some(e.in_frame))}, angles ${std.text.join(angles, ", ")}${if e.complete { "" } else { ", INCOMPLETE" }}${deck_marks_of(status, e)}"
+        OutputKit.title(b.keep, words(if e.keeper == .Some(true) { "Do Not Keep" } else { "Keep" }))
     }
     put(mut b.event, detail)
     OutputKit.enable(b.rename, run && event > 0)
     OutputKit.enable(b.drop_event, run && event > 0)
+    OutputKit.enable(b.keep, run && event > 0)
+    OutputKit.enable(b.tag, run && event > 0)
+    OutputKit.enable(b.reel_of_tag, edit && event > 0)
     OutputKit.title(b.drop_event, words(if b.armed == "event ${event}" { "Confirm Delete" } else { "Delete Event" }))
     let count: u64 = 0
     let linked = false
@@ -549,6 +566,25 @@ priv fn press_deck(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Pres
             if event == 0 || !deck_confirm(mut b, "event ${event}", now) { return .Armed }
             .Act(.Replay(.DeleteEvent { event: event.to_u32() }))
         }
+        TAG_KEEP => {
+            let .Some(e) = deck_event(view, event) else { return .Not("there is no event to keep") }
+            .Act(.Replay(.Library { change: .Mark { events: [e.id], rating: .None, colour: .None, keeper: .Some(e.keeper != .Some(true)) } }))
+        }
+        TAG_TAG => {
+            let .Some(e) = deck_event(view, event) else { return .Not("there is no event to tag") }
+            if !freemix.protocol.replay_tag_is_valid(typed) { return .Not("enter a tag of 1 to 32 bytes as the name") }
+            let has = e.tags.contains(typed)
+            .Act(.Replay(.Library { change: .Tag { events: [e.id], add: if has { [] } else { [typed.clone()] }, remove: if has { [typed.clone()] } else { [] } } }))
+        }
+        TAG_REEL_OF_TAG => {
+            let .Some(reels) = view.reels else { return .Not("the reels are not known yet") }
+            if !freemix.protocol.replay_tag_is_valid(typed) { return .Not("enter a tag of 1 to 32 bytes as the name") }
+            .Act(.Reel(.Build { build: freemix.protocol.ReelBuild {
+                reel: deck_new_reel(reels), name: typed.clone(), filter: freemix.protocol.ReplayEventFilter { tags: [typed.clone()] }
+            } }))
+        }
+        TAG_DECK_UNDO => .Act(.Reel(.Undo)),
+        TAG_DECK_REDO => .Act(.Reel(.Redo)),
         TAG_LINK => {
             if status.players.len() != 2 { return .Not("linking needs two Replay inputs") }
             let first = status.players[0].clone()
@@ -625,7 +661,7 @@ priv fn check_status(server: freemix.protocol.ServerIdentity) -> freemix.protoco
 }
 
 // Presses the real controls of an offscreen window that has no session.
-priv fn check_deck() -> bool needs { OutputKit } fails { OutputsError } {
+priv fn check_deck() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
     let b = build_deck()?
     defer {
         OutputKit.close(b.win)
@@ -643,7 +679,7 @@ priv fn check_deck() -> bool needs { OutputKit } fails { OutputsError } {
     // Only the player on Program can return it.
     if !OutputKit.enabled(b.players[0].take_back) || OutputKit.enabled(b.players[1].take_back) || OutputKit.enabled(b.export) { return false }
     OutputKit.click(b.capture[0], .None)
-    OutputKit.set_text(b.name, words("Best of"))
+    OutputKit.set_text(b.name, given("Best of"))
     OutputKit.click(b.capture[2], .None)
     OutputKit.choose(b.players[1].speed, 2)
     OutputKit.click(b.players[1].buttons[0], .None)
@@ -661,6 +697,16 @@ priv fn check_deck() -> bool needs { OutputKit } fails { OutputsError } {
         OutputKit.click(button, .None)
         if take_deck(mut b, view, 4).actions.len() != 1 { return false }
     }
+    OutputKit.click(b.keep, .None)
+    OutputKit.set_text(b.name, given("goal"))
+    OutputKit.click(b.tag, .None)
+    OutputKit.click(b.reel_of_tag, .None)
+    let organised: Vec<DeckAction> = [
+        .Replay(.Library { change: .Mark { events: [3], rating: .None, colour: .None, keeper: .Some(true) } }),
+        .Replay(.Library { change: .Tag { events: [3], add: ["goal"], remove: [] } }),
+        .Reel(.Build { build: freemix.protocol.ReelBuild { reel: 1, name: "goal", filter: freemix.protocol.ReplayEventFilter { tags: ["goal"] } } }),
+    ]
+    if take_deck(mut b, view, 5).actions != organised { return false }
     OutputKit.click(b.players[1].cue, .None)
     let cue = DeckAction.Replay(.Cue { input: deck_wire(6), event: 3, angle: .Some(deck_wire(2)) })
     if take_deck(mut b, view, 5).actions != [cue].to_vec() { return false }
@@ -715,9 +761,9 @@ priv fn deck_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<DeckA
 
 // Returns why the live view was incomplete, or empty text.
 priv fn drive_deck(mut b: DeckBoard, app: Ref, offscreen: bool, jobs: std.sync.Channel<DeckAction>,
-    views: std.sync.Channel<DeckView>) -> str needs { OutputKit, std.sys.Clock } {
+    views: std.sync.Channel<DeckView>) -> str needs { OutputKit, StudioWords, std.sys.Clock } {
     let view = DeckView {}
-    let mode = words("kCFRunLoopDefaultMode")
+    let mode = given("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
     loop {
         let pool = OutputKit.pool()
@@ -751,7 +797,7 @@ priv fn drive_deck(mut b: DeckBoard, app: Ref, offscreen: bool, jobs: std.sync.C
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
 pub fn run_deck_window(target: DeckTarget, picture: Option<str>)
-    needs { OutputKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+    needs { OutputKit, StudioWords, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }

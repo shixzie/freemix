@@ -1,16 +1,19 @@
 namespace freemix_cli_main
 
 // Slide pages and DVD navigation. Both act live and leave the project alone.
+// `show` only reads: where the show is, and what the presenter wrote down.
 // The daemon remembers each key, so an exact repeat never turns two pages.
 
 @derive(Eq, Show)
 pub enum PageAction {
     Turn { input: u64, navigation: freemix.protocol.PagedNavigation }
+    /// Counted from zero; `None` is the page on air.
+    Show { input: u64, page: Option<u32> }
     /// In the daemon's own form, such as `title:2:5`.
     Disc { input: u64, operation: str }
 }
 
-pub const PAGE_USAGE: str = "page INPUT next|previous|first|last|NUMBER"
+pub const PAGE_USAGE: str = "page INPUT next|previous|first|last|NUMBER | page INPUT show [NUMBER]"
 pub const DISC_USAGE: str = "disc INPUT play|pause|stop|next|previous|resume|up|press|skip-still | disc INPUT title N [CHAPTER] | disc INPUT chapter|button N | disc INPUT menu title|root|subtitles|audio|angle|chapters | disc INPUT move up|down|left|right | disc INPUT point X Y | disc INPUT audio|subtitles N|off"
 
 /// `title 2 5` and the daemon's `title:2:5` are the same, and so are `title 2`
@@ -19,6 +22,11 @@ priv fn disc_operation(words: Vec<str>) -> Option<str> {
     let text = std.text.join(words, ":")
     if text.starts_with("title:") && text.ends_with(":1") && text.split(":").len() == 3 { text = text[0..text.len() - 2].clone() }
     if freemix.protocol.valid_disc_operation(text) { .Some(text) } else { .None }
+}
+
+/// Pages count from 1 for people and from 0 on the wire.
+priv fn page_number(word: str) -> u32 fails { CliUsageError } {
+    (remote_number(word, "page", 1, freemix.protocol.MAX_PAGED_PAGES.to_u64())? - 1).to_u32()
 }
 
 priv fn page_action(words: Vec<str>) -> PageAction fails { CliUsageError } {
@@ -30,10 +38,13 @@ priv fn page_action(words: Vec<str>) -> PageAction fails { CliUsageError } {
         let .Some(operation) = disc_operation(words[2..].to_vec()) else { fail remote_usage(usage) }
         return .Disc { input, operation }
     }
+    if words[2] == "show" && words.len() <= 4 {
+        return .Show { input, page: if words.len() == 4 { .Some(page_number(words[3])?) } else { .None } }
+    }
     if words.len() != 3 { fail remote_usage(usage) }
     let navigation: freemix.protocol.PagedNavigation = match words[2] {
         "next" => .Next, "previous" => .Previous, "first" => .First, "last" => .Last,
-        _ => .Goto((remote_number(words[2], "page", 1, freemix.protocol.MAX_PAGED_PAGES.to_u64())? - 1).to_u32()),
+        _ => .Goto(page_number(words[2])?),
     }
     .Turn { input, navigation }
 }
@@ -41,6 +52,7 @@ priv fn page_action(words: Vec<str>) -> PageAction fails { CliUsageError } {
 priv fn parse_page(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
     let o = remote_options(args)?
     let action = page_action(o.words)?
+    if action is .Show { .. } && (o.key.is_some() || o.expected.is_some()) { fail remote_usage("page show only reads; it takes no --key or --expect-revision") }
     if o.repeat.is_some() { fail remote_usage("pages and discs take no --repeat; the --key alone repeats a command") }
     RemoteInvocation {
         endpoint: endpoint.clone(), action: .Page { action }, json: o.json, timeout_ms: o.timeout_ms,
@@ -58,11 +70,13 @@ pub struct PageReceipt {
 priv fn page_session(
     fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: PageAction, snapshot: freemix.protocol.SnapshotMessage, until: u64,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
-    let id: u64 = match action { .Turn { input, .. } => input, .Disc { input, .. } => input }
+    let id: u64 = match action { .Turn { input, .. } => input, .Show { input, .. } => input, .Disc { input, .. } => input }
     let input = freemix.protocol.WireInputId { value: id }
     if call.retry_key.is_none() { desk_known(snapshot, input)? }
+    if action is .Show { page, .. } { return page_show(fd, mut w, call, input, page, until)? }
     let payload: freemix.protocol.CommandPayload = match action {
         .Turn { navigation, .. } => .PageNavigate { input, navigation },
+        .Show { .. } => fail CliFailure.domain("a page read changes nothing"),
         .Disc { operation, .. } => .Disc { input, operation: operation.clone() },
     }
     let command = if action is .Disc { .. } { "disc" } else { "page_navigate" }
@@ -78,11 +92,74 @@ priv fn page_session(
     "${command} accepted input=${id} revision=${revision}\n"
 }
 
+priv fn page_request(id: str, input: freemix.protocol.WireInputId, page: Option<u32>) -> freemix.protocol.ClientMessage {
+    .PagedPageRequest(freemix.protocol.PagedPageRequest {
+        request_id: id.clone(), input, page: page ?? 0, thumbnail: false, slide: .Some(if page.is_some() { .Page } else { .Current })
+    })
+}
+
+/// Pages count from 1 here.
+@derive(Eq, Show, std.Json)
+pub struct PageShown {
+    pub input: str
+    pub page: u32
+    pub on_air: u32
+    pub pages: u32
+    pub title: str
+    pub notes: str
+    pub next: str
+    pub notice: str
+}
+
+priv fn page_shown(message: freemix.protocol.PagedPageMessage) -> Option<PageShown> {
+    let .Slide(slide) = message.content else { return .None }
+    .Some(PageShown {
+        input: "${message.input.value}", page: message.page + 1, on_air: slide.current + 1, pages: slide.count,
+        title: slide.title.clone(), notes: slide.notes.clone(), next: slide.next.clone(), notice: slide.notice.clone()
+    })
+}
+
+priv fn page_text(p: PageShown) -> str {
+    let out: str = "input=${p.input} page=${p.page}/${p.pages} on-air=${p.on_air}\n"
+    if !p.title.is_empty() { out.push("title: ${remote_clean(p.title)}\n") }
+    if !p.next.is_empty() { out.push("next: ${remote_clean(p.next)}\n") }
+    if !p.notice.is_empty() { out.push("notice: ${remote_clean(p.notice)}\n") }
+    if !p.notes.is_empty() { for line in p.notes.split("\n") { out.push("| ${remote_clean(line)}\n") } }
+    out
+}
+
+priv fn page_show(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, input: freemix.protocol.WireInputId, page: Option<u32>, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(page_request(id, input, page)) catch { _ => fail CliFailure.domain("invalid page request") }
+    w.only_read = true
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .Server(.PagedPage(message)) if message.request_id == id => {
+                let .Some(shown) = page_shown(message) else { fail CliFailure.domain("this input has no pages") }
+                return if call.json { "${std.json.encode(shown)}\n" } else { page_text(shown) }
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            _ => desk_refusal(w, frame, id)?,
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+priv fn agent_page_reply(message: freemix.protocol.PagedPageMessage) -> AgentReply fails { AgentError } {
+    let .Some(shown) = page_shown(message) else { fail agent_unsupported() }
+    AgentReply { revision: 0, data: agent_value(shown)? }
+}
+
 priv fn page_remote_help() -> str {
     let out: str = "\nSlides and DVDs of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
     out.push("  R ${PAGE_USAGE}\n  R ${DISC_USAGE}\n")
     out.push("  Both need operator access. Pages count from 1 and stop at both ends. On a DVD they are the chapters of the\n")
     out.push("  title on air. Accepted means taken: the daemon does not report the page or place here.\n")
+    out.push("  `page INPUT show` tells the page on air, and the title and presenter notes of a slide deck.\n")
     out.push("  After exit code 3 it prints the --key that repeats the command without turning twice, as long as the\n")
     out.push("  daemon was not restarted.\n")
     out

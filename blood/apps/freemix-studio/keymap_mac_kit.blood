@@ -84,7 +84,7 @@ priv fn event_press(event: Ref) -> Option<KeyPress> needs { OutputKit, KeyKit } 
 /// page. Send the event on only for `Pass`. The focus is read here, so
 /// `source.focus` may be from the last paint.
 priv fn keymap_event(mut p: KeymapPage, win: Ref, page: OutputPage, source: KeymapSource, event: Ref, now: u64) -> KeyAnswer
-    needs { OutputKit, KeyKit } {
+    needs { OutputKit, StudioWords, KeyKit } {
     if std.os.target() is .MacOs {
         if win.raw == 0 || event.raw == 0 || OutputKit.main_thread() == 0 { return .Pass }
         if event_reading(OutputKit.kind(event)) == .Nothing { return .Pass }

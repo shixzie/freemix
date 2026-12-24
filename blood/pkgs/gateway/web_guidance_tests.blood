@@ -1,0 +1,414 @@
+namespace freemix.gateway
+
+// The guidance of the pages, read back from the bytes that are served.
+
+priv struct WgControl { name: str, tag: str, label: str, at: u64 }
+
+/// Every link, button, field and disclosure of a page, in document order.
+priv fn wg_controls(html: str) -> Vec<WgControl> {
+    let out: Vec<WgControl> = []
+    let from: u64 = 0
+    while from < html.len() {
+        let open = std.text.find_from(html, "<", from) ?? html.len()
+        if open == html.len() { break }
+        let end = std.text.find_from(html, ">", open) ?? html.len()
+        let tag = html[open + 1..end].clone()
+        let name = tag.split(" ")[0].clone()
+        from = end + 1
+        if name == "script" || name == "style" {
+            from = std.text.find_from(html, "</${name}>", end) ?? html.len()
+            continue
+        }
+        if !(["a", "button", "input", "select", "textarea", "summary"].any({ n => n == name })) { continue }
+        if tag.contains(" type='hidden'") || tag == "button disabled hidden" { continue }
+        let close = std.text.find_from(html, "</${name}>", end) ?? end
+        out.push(WgControl { name: name.clone(), tag, label: if name == "a" || name == "button" || name == "summary" { html[end + 1..close].clone() } else { "" }, at: open })
+    }
+    out
+}
+
+/// Words without tags.
+priv fn wg_plain(html: str) -> str {
+    let out = ""
+    let inside = false
+    for part in html.split("<") {
+        let at = if inside { (std.text.find(part, ">") ?? 0) + 1 } else { 0 }
+        if at <= part.len() { out.push(part[at..part.len()]) }
+        inside = true
+    }
+    out.trim().clone()
+}
+
+/// The words of the element with this id, or "" if there is not exactly one.
+priv fn wg_by_id(html: str, id: str) -> str {
+    let parts = html.split(" id='${id}'")
+    if parts.len() != 2 { return "" }
+    let before = parts[0].split("<")
+    let name = before[before.len() - 1].split(" ")[0].clone()
+    let rest = parts[1].clone()
+    let from = (std.text.find(rest, ">") ?? 0) + 1
+    wg_plain(rest[from..std.text.find_from(rest, "</${name}>", from) ?? from])
+}
+
+/// What a screen reader calls the control.
+priv fn wg_name(html: str, c: WgControl) -> str {
+    if tag_value(c.tag, "aria-label") is .Some(name) { return name }
+    if c.name == "a" || c.name == "button" || c.name == "summary" { return wg_plain(c.label) }
+    let head = html[0..c.at].clone()
+    let before = head.split("<label>")
+    let last = before[before.len() - 1].clone()
+    if before.len() < 2 || last.contains("</label>") { "" } else { wg_plain(last) }
+}
+
+/// A tag without the values of its attributes.
+priv fn wg_bare(tag: str) -> str {
+    let out = ""
+    let value = false
+    for part in tag.split("'") {
+        if !value { out.push(part) }
+        value = !value
+    }
+    out
+}
+
+/// Only a complaint is written out: pages are long.
+priv fn wg_say(page: str, what: str, ok: bool) needs { std.test.Asserts } { if !ok { std.test.assert_eq("${page}: ${what}", "", "ok") } }
+
+priv fn wg_check(page: str, html: str) -> u64 needs { std.test.Asserts } {
+    wg_say(page, "a mark or an unserved attribute is left", !freemix.catalog.catalog_marked(html) && !html.contains("data-guide") && !html.contains("data-why"))
+    let ids: Vec<str> = []
+    for part in html.split(" id='") {
+        let id = part.split("'")[0].clone()
+        if ids.is_empty() {
+            ids.push("")
+            continue
+        }
+        wg_say(page, "two elements are ${id}", !ids.contains(id))
+        ids.push(id)
+    }
+    let controls = wg_controls(html)
+    for c in controls {
+        wg_say(page, "no name: ${c.tag}", !wg_name(html, c).is_empty())
+        let refs = (tag_value(c.tag, "aria-describedby") ?? "").split(" ")
+        for id in refs { wg_say(page, "no description ${id}: ${c.tag}", !id.is_empty() && !wg_by_id(html, id).is_empty()) }
+        wg_say(page, "no tooltip: ${c.tag}", !(tag_value(c.tag, "title") ?? "").is_empty())
+        wg_say(page, "a positive tab order: ${c.tag}", tag_value(c.tag, "tabindex") is .None)
+        wg_say(page, "scripts or styles in: ${c.tag}", !wg_bare(c.tag).contains(" on") && !wg_bare(c.tag).contains(" style="))
+        // A tally button waits for the live light, whose line says why.
+        if c.tag.contains("aria-disabled='true'") { wg_say(page, "no reason: ${c.tag}", refs.len() == 2 && refs[1].starts_with("g_why.")) }
+        if c.tag.contains(" disabled") && !c.tag.contains("aria-disabled") { wg_say(page, "no reason: ${c.tag}", refs.contains("link")) }
+    }
+    for part in html.split(" tabindex='") { if !part.starts_with("<!doctype") { wg_say(page, "tabindex", part.starts_with("-1'")) } }
+    controls.len()
+}
+
+priv fn wg_key_name(row: str) -> str { row.split("</kbd>")[0].clone() }
+
+/// The keys that the help lists, and those that stand on the controls.
+priv fn wg_keys(html: str) -> (Vec<str>, Vec<str>) {
+    let listed: Vec<str> = []
+    if html.contains("<ul id='help-list'>") {
+        let rows = html.split("<ul id='help-list'>")[1].split("</ul>")[0].split("<kbd>")
+        for i in 1..rows.len() { listed.push(wg_key_name(rows[i])) }
+    }
+    let held: Vec<str> = []
+    for c in wg_controls(html) {
+        let key = tag_value(c.tag, "aria-keyshortcuts") ?? tag_value(c.tag, "accesskey") ?? ""
+        if !key.is_empty() { held.push(std.text.ascii_upper_str(key)) }
+    }
+    listed.sort()
+    (listed, held)
+}
+
+priv fn wg_help(page: str, html: str) needs { std.test.Asserts } {
+    let (listed, held) = wg_keys(html)
+    let scripted = html.contains("<script>")
+    if scripted { held.push("Esc") }
+    held.sort()
+    wg_say(page, "help lists ${listed.len()} keys of ${held.len()}", listed == held)
+    wg_say(page, "help", std.text.count(html, "<dialog id='help'") == 1 && html.contains("href='#help-link'") && html.contains("#help'>"))
+    for c in wg_controls(html) { if tag_value(c.tag, "accesskey") is .Some(key) && scripted { wg_say(page, "key ${key}", tag_value(c.tag, "aria-keyshortcuts") == .Some(key)) } }
+}
+
+/// Each script of a page is named by the policy, and nothing else may run.
+priv fn wg_policy(page: str, res: http.TestRes, html: str) needs { std.test.Asserts } {
+    let policy = tt_policy(res)
+    let parts = html.split("<script>")
+    for i in 1..parts.len() {
+        let hash = std.enc.base64_str(std.crypto.sha256(parts[i].split("</script>")[0].clone()), .Standard)
+        wg_say(page, "script ${i} is not in the policy", policy.contains("'sha256-${hash}'"))
+    }
+    let run = if policy.contains("script-src") { policy.split("script-src")[1].split(";")[0].clone() } else { "" }
+    wg_say(page, "policy", policy.starts_with("default-src 'none'") && !run.contains("unsafe") && (parts.len() == 1) == (std.text.count(html, "<script") == 0))
+}
+
+test "guidance web: every control of every served page has a name, a description and unique ids in both languages" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let seed = freemix.web_access.open_web_access(.Some("state"))?
+        provide { freemix.control.ControlMemoryRig, TitleFixture(""), freemix.web_access.WebAccess.Live(seed), freemix.web_access.ClientAddress.Shared, DeskFixture,
+            freemix.api.TokenAuthenticator.Memory(staff()), freemix.web_access.DeviceTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.App, TallyDesk.Live, WebPreviews.Live } {
+            provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+                freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://localhost" }))?
+                let server = http.TestServer.new()?
+                for lang in ["en", "es"] {
+                    for path in ["/operator", "/pair?page=%2Ftitles", "/tally/3"] {
+                        let page = "sign-in ${path} ${lang}"
+                        let res = server.get("${path}${if path.contains("?") { "&" } else { "?" }}lang=${lang}")
+                        let html = res.body_text()?
+                        // Two links, the help, its two controls, four fields and buttons of pairing and two of the token.
+                        wg_say(page, "controls", wg_check(page, html) >= 9 && html.contains("id='pair'"))
+                        wg_help(page, html)
+                        wg_policy(page, res, html)
+                    }
+                    let start = spoken(marked_start_page(true, lang == "es"), lang == "es")
+                    let first = mix_text(start)
+                    assert wg_check("start ${lang}", first) == 9 && !first.contains("<script")
+                    wg_help("start ${lang}", first)
+                }
+                for token in ["director", "secret%2Bkey", "editor", "read-only", "replayer", "mixer"] {
+                    let jar = extract(authenticate(server, token), COOKIE)
+                    for lang in ["en", "es"] {
+                        for path in ["/operator?", "/operator?live=1&", "/operator?done=1&", "/inputs?", "/inputs?live=1&", "/status?", "/whoami?", "/tally?", "/tally/3?", "/tally?plain=1&",
+                            "/tally/3?plain=1&", "/tally/99?plain=1&", "/replay?", "/replay?done=1&", "/titles?", "/titles?offset=64&", "/titles?input=3&", "/titles?input=4&", "/titles?input=99&", "/mixer?"] {
+                            let page = "${token} ${path} ${lang}"
+                            let res = server.call(get("${path}lang=${lang}", jar))
+                            let html = res.body_text()?
+                            wg_say(page, "page", html.contains("<html lang='${lang}'") && html.contains("class='skip'") && html.contains(if lang == "es" { ">Ayuda</a>" } else { ">Help</a>" }))
+                            let _ = wg_check(page, html)
+                            wg_help(page, html)
+                            wg_policy(page, res, html)
+                        }
+                    }
+                }
+                // Refusals and a draft that is not valid.
+                let jar = extract(authenticate(server, "director"), COOKIE)
+                let old = page_text(server, "/titles?input=3", jar)
+                let bad = title_send(server, jar, title_body(old, "title-save", [(1, "Kept"), (3, "many"), (4, "%23ff0010&a4=999")]))
+                assert bad.status == 422 && wg_check("refused title", bad.body_text()?) > 15
+                let refused = act(server, jar, csrf_value(server.call(get("/operator", jar))), "revision=77&op=cut")
+                assert refused.status == 409 && wg_check("problem", refused.body_text()?) == 1
+            } }
+        }
+    }
+}
+
+test "guidance web: the mixer explains every fader, also after a refusal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { MixerMeters } {
+            for es in [false, true] {
+                for (path, offset, live) in [("/mixer", 0u64, false), ("/mixer", 16u64, false), ("/mixer", 0u64, true), ("/mixer/buses", 0u64, false), ("/mixer/buses", 16u64, true)] {
+                    let html = mix_read(mix_open(mix_ctx(path, es, offset, live), .Audio)?, es)
+                    let page = "${path} ${offset} ${es} ${live}"
+                    wg_say(page, "controls", wg_check(page, html) > 40)
+                    wg_help(page, html)
+                }
+                // 18 dB is above the fader, so both steps are off and say why.
+                let loud = mix_part(mix_read(mix_open(mix_ctx("/mixer", es), .Audio)?, es), "strip-3")
+                assert std.text.count(loud, "aria-disabled='true'") == 2 && loud.contains("aria-label='+1 dB: ")
+                assert loud.contains(if es { "este fader está al final de su recorrido." } else { "this fader is at the end of its range." })
+            }
+            let html = mix_read(mix_open(mix_ctx("/mixer"), .Audio)?)
+            let wrong = mix_send(mix_ctx("/mixer"), mix_body(html, "strip-1", "mixer-set", "loud"))?
+            assert wrong.status == 422 && wg_check("refused level", mix_read(wrong)) > 40
+        }
+    }
+}
+
+priv fn wg_off(html: str, label: str) -> str {
+    for c in wg_controls(html) {
+        if c.label != label || !c.tag.contains("aria-disabled='true'") { continue }
+        let refs = (tag_value(c.tag, "aria-describedby") ?? "").split(" ")
+        // It is no command: nothing would be sent.
+        if refs.len() != 2 || !c.tag.contains("type='button'") || c.tag.contains(" name=") || c.tag.contains(" value=") { return "bad" }
+        return wg_by_id(html, refs[1])
+    }
+    ""
+}
+
+test "guidance web: a control that is off says why" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].locked = true
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.ingress.Authority.ControlLive(freemix.control.ControlConfig.demo().with_initial_show(show)),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let viewer = extract(authenticate(server, "read-only"), COOKIE)
+            let html = page_text(server, "/operator", viewer)
+            for label in ["Cut", "Fade", "Fade to black", "Show", "Hide", "Record", "Stop recording", "Go live", "Stop stream"] {
+                if wg_off(html, label) != "Not available: this session lacks the transition permission." { assert wg_off(html, label) == label }
+            }
+            assert wg_off(page_text(server, "/operator?lang=es", viewer), "Corte") == "No disponible: esta sesión no puede hacer transiciones."
+            // Everyone sees the reason, not only a screen reader.
+            assert html.contains("<p class='note'>Not available: this session lacks the transition permission.</p>")
+            let operator = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            assert !page_text(server, "/operator", operator).contains("aria-disabled='true'")
+            assert page_text(server, "/inputs", operator).contains("<p class='note'>Not available: this session lacks the edit_project permission.</p>")
+
+            let editor = extract(authenticate(server, "editor"), COOKIE)
+            let inputs = page_text(server, "/inputs", editor)
+            assert wg_off(mix_part(inputs, "input-1"), "Move up") == "" && inputs.contains(">Move up</button>")
+            let cards: Vec<str> = []
+            for part in inputs.split("<section class='") { cards.push(part.clone()) }
+            let off = wg_controls(inputs)
+            let reasons: Vec<str> = []
+            for c in off {
+                if !c.tag.contains("aria-disabled='true'") { continue }
+                let refs = (tag_value(c.tag, "aria-describedby") ?? "").split(" ")
+                reasons.push("${c.label}: ${refs[1]}")
+            }
+            // Input 2 is locked, so neither it nor its neighbors can trade places with it.
+            assert reasons == ["Undo last edit: g_why.undo", "Redo: g_why.redo", "Move up: g_why.end", "Move down: g_why.order", "Move up: g_why.order", "Move down: g_why.order",
+                "Rename: g_why.input", "Move up: g_why.order", "Move down: g_why.end"].to_vec()
+            let key = csrf_value(server.call(get("/inputs", editor)))
+            // The page tells the truth: the show refuses each of these too.
+            for body in ["op=down&input=1", "op=up&input=2", "op=rename&input=2&name=X", "op=up&input=3", "op=up&input=1"] { assert act(server, editor, key, "revision=0&${body}").status != 303 }
+            assert act(server, editor, key, "revision=0&op=down&input=3").status == 303
+        } }
+    }
+}
+
+priv struct WgAsked { body: str, action: str }
+
+/// The form of a page that asks, as a browser would send it.
+priv fn wg_asked(html: str) -> WgAsked {
+    if !html.contains("<section id='confirm'") { return WgAsked { body: "", action: "" } }
+    let part = html.split("<section id='confirm'")[1].split("</section>")[0].clone()
+    let body = "op=${std.text.split(std.text.split(part, "name='op' value='")[1], "'")[0]}"
+    let rows = part.split("<input type='hidden' name='")
+    for i in 1..rows.len() {
+        let name = rows[i].split("'")[0].clone()
+        body.push("&${name}=${rows[i].split(" value='")[1].split("'")[0]}")
+    }
+    WgAsked { body, action: part.split(" action='")[1].split("'")[0].replace("&amp;", "&") }
+}
+
+test "guidance web: what stops, blackens or deletes asks first and acts once confirmed" {
+    let show = freemix.engine.ShowState.demo()
+    let armed = freemix.engine.step(show, .ArmRecorder { slot: 1, armed: true })
+    let stream = freemix.engine.step(armed.show, .AddStream { target: 1, name: "Primary" })
+    let ready = freemix.engine.step(stream.show, .SetStreamArmed { target: 1, armed: true })
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.ingress.Authority.ControlLive(freemix.control.ControlConfig.demo().with_initial_show(ready.show)),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            let csrf = csrf_value(server.call(get("/operator", jar)))
+            let viewer = extract(authenticate(server, "read-only"), COOKIE)
+            let theirs = csrf_value(server.call(get("/operator", viewer)))
+            // Cut and Fade stay single actions, and so do starts.
+            for op in ["cut", "fade&ms=500", "record&slot=1", "stream&slot=1"] {
+                assert act(server, jar, csrf, "revision=${freemix.ingress.Authority.snapshot()?.revision}&op=${op}").status == 303
+            }
+            for (op, title) in [("black&ms=700", "¿Fundir Programa a negro?"), ("stop-record&slot=1", "¿Detener la grabación? Grabador 1"), ("stop-stream&slot=1", "¿Detener la transmisión? Destino 1")] {
+                let before = freemix.ingress.Authority.snapshot()?.revision
+                let first = "csrf=${csrf}&revision=${before}&page=%2Foperator&live=1&op=${op}"
+                let ask = server.call(post("/action?lang=es&live=0", jar, first))
+                let html = ask.body_text()?
+                assert ask.status == 200 && html.contains(title) && freemix.ingress.Authority.snapshot()?.revision == before
+                assert wg_check("ask ${op}", html) > 12 && !html.contains("http-equiv='refresh'") && html.contains("tabindex='-1' autofocus")
+                wg_help("ask ${op}", html)
+                // Cancel leads back to where the button was.
+                assert html.contains("href='/operator?lang=es&amp;live=1#${if op.starts_with("black") { "switcher" } else { "outputs" }}'>Cancelar</a>")
+                let sent = wg_asked(html)
+                assert sent.action == "/action?lang=es&live=0" && sent.body.contains("revision=${before}") && sent.body.contains("confirm=yes")
+                // The second request passes every check of the first one.
+                assert server.call(post(sent.action, jar, sent.body, "https://evil.test")).status == 403
+                assert server.call(post(sent.action, jar, sent.body.replace(csrf, theirs))).status == 403
+                assert server.call(post(sent.action, viewer, sent.body.replace(csrf, theirs))).status == 403
+                assert server.call(post(sent.action, "", sent.body)).status == 401
+                assert server.call(post(sent.action, jar, sent.body.replace("confirm=yes", "confirm=no"))).status == 200
+                assert server.call(post(sent.action, jar, sent.body.replace("revision=${before}", "revision=${before + 9}"))).status == 409
+                assert freemix.ingress.Authority.snapshot()?.revision == before
+                let done = server.call(post(sent.action, jar, sent.body))
+                assert done.status == 303 && (done.header("Location") ?? "").starts_with("/operator?lang=es&live=1&done=1#")
+                assert freemix.ingress.Authority.snapshot()?.revision == before + 1
+                // The same page again is late.
+                assert server.call(post(sent.action, jar, sent.body)).status == 409
+            }
+            assert freemix.ingress.Authority.snapshot()?.desired_fade_to_black.target_active
+            // A question is not asked where the answer would be refused.
+            let now = freemix.ingress.Authority.snapshot()?.revision
+            assert act(server, viewer, theirs, "revision=${now}&op=black&ms=500").status == 403 && act(server, jar, csrf, "revision=${now + 1}&op=black&ms=500").status == 409
+            assert act(server, jar, csrf, "revision=${now}&op=black&ms=99999").status == 400 && act(server, jar, "x", "revision=${now}&op=black&ms=500").status == 403
+            // Coming back from black is urgent, so it is one press.
+            assert act(server, jar, csrf, "revision=${now}&op=restore&ms=500").status == 303
+
+            let count = DeskProbe.sent().len()
+            let ask = act(server, jar, csrf, "revision=0&page=%2Freplay&op=replay-event-delete&event=7")
+            assert ask.status == 200 && DeskProbe.sent().len() == count && ask.body_text()?.contains("Delete this event? #7") && ask.body_text()?.contains("#capture'>Cancel</a>")
+            assert act(server, viewer, theirs, "revision=0&op=replay-event-delete&event=7").status == 403 && act(server, jar, csrf, "revision=0&op=replay-event-delete&event=0").status == 400
+            let sent = wg_asked(ask.body_text()?)
+            let _ = server.call(post(sent.action, jar, sent.body))
+            assert DeskProbe.sent().len() == count + 1 && DeskProbe.sent()[count].payload == .Replay { operation: .DeleteEvent { event: 7 } }
+        } }
+    }
+}
+
+test "guidance web: clearing solos asks first, on both mixer pages and in both languages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(20, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        let ctx = mix_ctx("/mixer", true, 16)
+        mix_other("solo", .Strip { input: wire(20), change: .Solo { soloed: true } })?
+        let html = mix_read(mix_open(ctx, .Audio)?, true)
+        let first = "op=mixer-clear-solo&target=desk&seen=0&csrf=${mix_value(html, "csrf")}&page=/mixer&live=0&server=${mix_value(html, "server")}&once=${mix_value(html, "once")}"
+        let ask = mix_read(mix_send(ctx, first)?, true)
+        assert ask.contains("¿Quitar todos los solos?") && wg_check("clear", ask) > 10 && MixerProbe.show().inputs[19].strip.soloed && MixerProbe.sent().is_empty()
+        let sent = wg_asked(ask)
+        assert sent.action == "/mixer/action?lang=es&live=0&offset=16" && sent.body.contains("confirm=yes")
+        let done = mix_send(ctx, sent.body)?
+        assert done.status == 303 && done.header("Location") == .Some("/mixer?lang=es&live=0&offset=16&done=1#desk") && !MixerProbe.show().inputs[19].strip.soloed
+        // It names only the desk.
+        assert mix_send(ctx, first.replace("target=desk", "target=master"))?.status == 400
+    }
+}
+
+test "guidance web: the help lists exactly the keys that the scripts handle" {
+    // The live tally page has its own keys: what its script compares is what its buttons and its help say.
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Live, WebPreviews.Live } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            let html = page_text(server, "/tally/3", jar)
+            let handled: Vec<str> = ["?", "Esc"].to_vec()
+            let script = tt_script(html, "EventSource")
+            for part in script.split("if(k==='") { if !part.starts_with("(()=>") { handled.push(std.text.ascii_upper_str(part.split("'")[0])) } }
+            handled.sort()
+            assert handled.len() == 5 && wg_keys(html).0 == handled
+            // Without scripts there are only access keys, and the help says so.
+            let plain = page_text(server, "/operator", jar)
+            assert !plain.contains("<script") && !plain.contains("aria-keyshortcuts") && plain.contains("access-key shortcut") && !plain.contains("id='help-keys'")
+            let access = wg_keys(plain).0
+            assert access == ["1", "2", "3", "4", "B", "C", "F"].to_vec()
+            // A page that reloads itself leads to a still one for its help.
+            assert page_text(server, "/operator?live=1", jar).contains("href='/operator?lang=en&amp;live=0#help'>Help</a>") && plain.contains("href='#help'>Help</a>")
+        } }
+    }
+    // The other pages: any control's access key, `?`, and Escape, which a dialog handles by itself.
+    assert GUIDE_SCRIPT.contains("querySelectorAll('[accesskey]')") && GUIDE_SCRIPT.contains("e.key==='?'") && std.text.count(GUIDE_SCRIPT, "e.key===") == 2
+    assert GUIDE_SCRIPT.contains("e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return") && GUIDE_SCRIPT.contains("showModal()")
+}
+
+test "guidance web: the table is complete, bilingual and says each thing once" {
+    let rows = web_guides()
+    let keys: Vec<str> = []
+    for row in rows {
+        wg_say(row.key, "twice", !keys.contains(row.key))
+        keys.push(row.key.clone())
+        wg_say(row.key, "languages", !row.en.is_empty() && !row.es.is_empty() && row.en != row.es && !row.en.contains("<") && !row.es.contains("<"))
+        if !row.key.starts_with("why.") { wg_say(row.key, "sentence", row.en.ends_with(".") && row.es.ends_with(".")) }
+    }
+    for (key, id) in WEB_SHARED { wg_say(key, "no shared sentence ${id}", keys.contains(key)) }
+    for shared in freemix.catalog.shared_guides() { wg_say(shared.id, "is not used", WEB_SHARED.any({ w => w.1 == shared.id })) }
+    // An apostrophe in a sentence cannot end an attribute, and a name from the show cannot add a control.
+    let g = GuideWork { rows: [WebGuide { key: "op.x", en: "It's \"on\".", es: "¿Sí?" }], scripted: false }
+    let out = guide_walk(mut g, "<p>${esc("<button value='cut'>")}</p><button name='op' value='x'>X</button>")
+    let read = freemix.catalog.catalog_unmark(out, false)
+    assert wg_controls(read).len() == 1 && read.contains(" title='It&#39;s &quot;on&quot;.'")
+    assert guide_id("page./mixer/buses") == "g_page._mixer_buses" && guide_place("/tally?lang=en#x") == "/tally"
+}

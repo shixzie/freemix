@@ -223,3 +223,12 @@ test "surface profiles: rows are bound, replaced and taken out, and a refused ed
     assert d.remove("desk")? && d.rows().is_empty() && !d.remove("desk")?
     assert d.text() == SurfaceDocument.empty().text()
 }
+
+test "surface profiles: a shuttle's ring, jog and middle buttons drive the replay" {
+    let plan = pf_use(.Shuttle, 0)?.plan()?
+    assert plan.wheels.len() == 2 && plan.wheels[0].work is .Jog { .. } && plan.wheels[1].code == .Absolute && plan.wheels[1].work is .Shuttle { .. }
+    // The driver's ends and middle of the ring.
+    for (raw, speed) in [(64u16, 0i64), (127u16, 4_000i64), (1u16, -4_000i64)] {
+        assert surface_shuttle_speed(surface_ring_at(.Absolute, raw, 127), 100, 4_000) == speed
+    }
+}

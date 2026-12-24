@@ -6,6 +6,15 @@ namespace freemix_studio_main
 
 priv const GB_WHEEL_NAMES: [str; 4] = ["Lift / Negros", "Power / Potencia", "Gain / Ganancia", "Offset / Desplazamiento"]
 priv const GB_CHANNEL_NAMES: [str; 4] = ["master / general", "red / rojo", "green / verde", "blue / azul"]
+/// The two above as one name each: other languages order and inflect them.
+priv const GB_WHEEL_FIELDS: [str; 16] = [
+    "Lift master / Negros general", "Lift red / Negros rojo", "Lift green / Negros verde", "Lift blue / Negros azul",
+    "Power master / Potencia general", "Power red / Potencia rojo", "Power green / Potencia verde", "Power blue / Potencia azul",
+    "Gain master / Ganancia general", "Gain red / Ganancia rojo", "Gain green / Ganancia verde", "Gain blue / Ganancia azul",
+    "Offset master / Desplazamiento general", "Offset red / Desplazamiento rojo", "Offset green / Desplazamiento verde", "Offset blue / Desplazamiento azul",
+]
+
+priv const GB_HUE_NAMES: [str; 3] = ["Hue by hue / Tono por tono", "Sat. by hue / Sat. por tono", "Sat. by luma / Sat. por luma"]
 
 priv fn gb_wheel_get(w: freemix.color.GradeWheels, n: u8) -> i32 {
     let wheel = match n / 4 { 0 => w.lift, 1 => w.power, 2 => w.gain, _ => w.offset }
@@ -24,6 +33,10 @@ priv fn gb_curve_get(c: freemix.color.GradeCurveSet, n: u8) -> Option<freemix.co
     match n { 0 => c.master, 1 => c.red, 2 => c.green, _ => c.blue }
 }
 
+priv fn gb_hue_get(h: freemix.color.GradeHueCurves, n: u8) -> Option<freemix.color.GradeHueCurve> {
+    match n { 0 => h.hue_hue, 1 => h.hue_saturation, _ => h.luma_saturation }
+}
+
 priv fn gb_deep_text(field: GbField, v: freemix.protocol.GradeDeskValues) -> str {
     let depth = v.depth ?? freemix.color.GradeDepth {}
     let wheels = depth.wheels ?? freemix.color.GradeWheels.neutral()
@@ -31,6 +44,7 @@ priv fn gb_deep_text(field: GbField, v: freemix.protocol.GradeDeskValues) -> str
         .Wheel(n) => designer_decimal(gb_wheel_get(wheels, n).to_i64(), 6),
         .WheelSaturation => designer_decimal(wheels.saturation.to_i64(), 4),
         .Curve(n) => (gb_curve_get(depth.curves ?? freemix.color.GradeCurveSet {}, n) ?? freemix.color.GradeCurve.identity()).text(),
+        .Hue(n) => if gb_hue_get(depth.hues ?? freemix.color.GradeHueCurves {}, n) is .Some(c) { c.text() } else { "" },
         .LutMix => if depth.lut is .Some(chosen) { designer_decimal(chosen.mix.to_i64(), 1) } else { "" },
         _ => "",
     }
@@ -54,6 +68,14 @@ priv fn gb_deep_typed(field: GbField, text: str, now: freemix.protocol.GradeDesk
             let set = depth.curves ?? freemix.color.GradeCurveSet {}
             match n { 0 => { set.master = made }, 1 => { set.red = made }, 2 => { set.green = made }, _ => { set.blue = made } }
             depth.curves = .Some(set)
+        }
+        .Hue(n) => {
+            // Nothing is no curve.
+            let made: Option<freemix.color.GradeHueCurve> = .None
+            if !text.trim().is_empty() { made = .Some(freemix.color.grade_hue_curve(text.trim().clone())?) }
+            let set = depth.hues ?? freemix.color.GradeHueCurves {}
+            match n { 0 => { set.hue_hue = made }, 1 => { set.hue_saturation = made }, _ => { set.luma_saturation = made } }
+            depth.hues = .Some(set)
         }
         .LutMix => {
             let value = designer_parse(text, 1)?
@@ -80,6 +102,11 @@ priv fn gb_deep_need(field: GbField) -> str {
         },
         .WheelSaturation => "This saturation is 0 to 400 percent. / Esta saturación va de 0 a 400 por ciento.",
         .Curve(_) => "A curve is 2 to 16 points such as 0,0 5000,6000 10000,10000, from input 0 to input 10000. / Una curva son de 2 a 16 puntos como 0,0 5000,6000 10000,10000, de la entrada 0 a la 10000.",
+        .Hue(n) => match n {
+            0 => "Points such as 0,0 1200,300 2400,0: a hue from 0 to 3599, then a turn from -1800 to 1800, in tenths of a degree. / Puntos como 0,0 1200,300 2400,0: un tono de 0 a 3599 y un giro de -1800 a 1800, en décimas de grado.",
+            1 => "Points such as 0,0 1200,-500 2400,0: a hue from 0 to 3599, then a change from -1000 to 1000. / Puntos como 0,0 1200,-500 2400,0: un tono de 0 a 3599 y un cambio de -1000 a 1000.",
+            _ => "Points such as 0,-1000 2000,0 10000,0: a luma from 0 to 10000, then a change from -1000 to 1000. / Puntos como 0,-1000 2000,0 10000,0: una luma de 0 a 10000 y un cambio de -1000 a 1000.",
+        },
         .LutMix => "The LUT's part is 0 to 100 percent. / La parte de la LUT va de 0 a 100 por ciento.",
         _ => "The text is too long. / El texto es demasiado largo.",
     }
@@ -87,9 +114,13 @@ priv fn gb_deep_need(field: GbField) -> str {
 
 priv fn gb_deep_name(field: GbField) -> str {
     match field {
-        .Wheel(n) => gb_both(GB_WHEEL_NAMES[(n / 4).to_u64()], GB_CHANNEL_NAMES[(n % 4).to_u64()]),
+        .Wheel(n) => GB_WHEEL_FIELDS[n.to_u64()].clone(),
         .WheelSaturation => "Saturation of the wheels, percent / Saturación de las ruedas, por ciento",
         .Curve(n) => gb_both("Curve, / Curva,", GB_CHANNEL_NAMES[n.to_u64()]),
+        .Hue(n) => match n {
+            0 => "Curve, hue by hue / Curva, tono por tono", 1 => "Curve, saturation by hue / Curva, saturación por tono",
+            _ => "Curve, saturation by luma / Curva, saturación por luma",
+        },
         .LutMix => "Part of the LUT, percent / Parte de la LUT, por ciento",
         .LutAsset => "LUT file in the project / Archivo LUT del proyecto",
         _ => "Name for the LUT / Nombre para la LUT",
@@ -106,6 +137,11 @@ priv fn gb_deep_help(field: GbField) -> str {
         },
         .WheelSaturation => "0 to 400, where 100 is neutral. It follows the wheels. / De 0 a 400; 100 es neutro. Va después de las ruedas.",
         .Curve(_) => "Points as input,output in hundredths of a percent, with spaces between them. Empty for no curve. / Puntos como entrada,salida en centésimas de por ciento, separados por espacios. Vacío, sin curva.",
+        .Hue(n) => match n {
+            0 => "Points as hue,turn in tenths of a degree: red 0, green 1200, blue 2400. Empty for no curve. / Puntos como tono,giro en décimas de grado: rojo 0, verde 1200, azul 2400. Vacío, sin curva.",
+            1 => "Points as hue,change: -1000 is grey, 1000 is double. Red 0, green 1200, blue 2400. Empty for no curve. / Puntos como tono,cambio: -1000 es gris, 1000 es el doble. Rojo 0, verde 1200, azul 2400. Vacío, sin curva.",
+            _ => "Points as luma,change: luma 0 to 10000, -1000 is grey, 1000 is double. Empty for no curve. / Puntos como luma,cambio: luma de 0 a 10000, -1000 es gris, 1000 es el doble. Vacío, sin curva.",
+        },
         .LutMix => "0 to 100. The LUT is the last step. / De 0 a 100. La LUT es el último paso.",
         .LutAsset => "A .cube file among the assets of the project, as asset://looks/film.cube. / Un archivo .cube entre los recursos del proyecto, como asset://looks/film.cube.",
         _ => "Shown in the list of LUTs. / Se muestra en la lista de LUT.",
@@ -164,6 +200,7 @@ priv fn gb_deep_summary(v: freemix.protocol.GradeDeskValues, lang: freemix.ui.Gu
     let .Some(depth) = v.depth else { return "" }
     let out = ""
     if depth.wheels.is_some() { out.push(" · ${vs_say("wheels / ruedas", lang)}") }
+    if depth.hues.is_some() { out.push(" · ${vs_say("hue curves / curvas de tono", lang)}") }
     if depth.curves.is_some() { out.push(" · ${vs_say("curves / curvas", lang)}") }
     if depth.lut is .Some(chosen) { out.push(" · LUT ${chosen.lut}, ${designer_decimal(chosen.mix.to_i64(), 1)} %") }
     out

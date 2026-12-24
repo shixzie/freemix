@@ -1,0 +1,125 @@
+namespace freemix.color
+
+priv fn gc_deep(hues: GradeHueCurves) -> DeepGrade fails { GradeError } {
+    let grade = Grade.identity()
+    grade.depth = .Some(GradeDepth { hues: .Some(hues) })
+    DeepGrade.new(grade)?
+}
+
+priv fn gc_draw(d: DeepGrade, r: f32, g: f32, b: f32, clamped: bool) -> color.Rgb {
+    d.evaluate(LutTable.empty(), color.Rgb.new(r, g, b), clamped)
+}
+
+priv fn gc_near(a: color.Rgb, r: f32, g: f32, b: f32) -> bool {
+    (a.r - r).abs() < 2.0e-5 && (a.g - g).abs() < 2.0e-5 && (a.b - b).abs() < 2.0e-5
+}
+
+test "grade curves: hue against saturation reaches the chosen hue alone and keeps luma" {
+    let d = gc_deep(GradeHueCurves { hue_saturation: grade_hue_curve("0,0 900,0 1200,-1000 1500,0") })?
+    // Green has no saturation left: all that remains is its luma.
+    assert gc_near(gc_draw(d, 0.0, 0.5, 0.0, true), 0.3576, 0.3576, 0.3576)
+    // Between two points at 0 nothing moves, on either side and round the circle.
+    for (r, g, b) in [(0.8f32, 0.1f32, 0.1f32), (0.7, 0.6, 0.1), (0.1, 0.2, 0.9), (0.6, 0.1, 0.5), (0.8, 0.1, 0.15)] {
+        assert gc_near(gc_draw(d, r, g, b, true), r, g, b)
+    }
+    // Half of the way in the hue is less than all of the change.
+    let half = gc_draw(d, 0.1, 0.5, 0.2, true)
+    assert half.g < 0.5 && half.g > half.b && (grade_luma(half) - grade_luma(color.Rgb.new(0.1, 0.5, 0.2))).abs() < 1.0e-5
+    // Double, by hand: luma of (0.6, 0.4, 0.4) is 0.44252.
+    let more = gc_deep(GradeHueCurves { hue_saturation: grade_hue_curve("0,1000") })?
+    assert gc_near(gc_draw(more, 0.6, 0.4, 0.4, true), 0.75748, 0.35748, 0.35748)
+}
+
+test "grade curves: hue against hue turns a hue, round the circle, at the same luma" {
+    // A third of a turn takes red to green, whose luma of 0.7152 a unit is
+    // brought to that of the red, 0.10630: 0.1063 - 0.3576 below, 0.5 more above.
+    let d = gc_deep(GradeHueCurves { hue_hue: grade_hue_curve("0,1200") })?
+    assert gc_near(gc_draw(d, 0.5, 0.0, 0.0, false), -0.2513, 0.2487, -0.2513)
+    // In 8 bits the same is held at black.
+    assert gc_near(gc_draw(d, 0.5, 0.0, 0.0, true), 0.0, 0.2487, 0.0)
+    // Backwards over red: a red with a little yellow goes to magenta's side.
+    let back = gc_deep(GradeHueCurves { hue_hue: grade_hue_curve("0,-600") })?
+    let c = gc_draw(back, 0.6, 0.3, 0.3, false)
+    assert (c.r - c.b).abs() < 2.0e-5 && (c.r - c.g - 0.3).abs() < 2.0e-5 && (grade_luma(c) - 0.36378).abs() < 2.0e-5
+    // The last tenth of a degree runs on into the first.
+    let seam = gc_deep(GradeHueCurves { hue_hue: grade_hue_curve("100,300 1800,0 3500,300") })?
+    let under = gc_draw(seam, 0.8, 0.2, 0.2002, false)
+    let over = gc_draw(seam, 0.8, 0.2002, 0.2, false)
+    assert (under.r - over.r).abs() < 2.0e-3 && (under.g - over.g).abs() < 2.0e-3 && (under.b - over.b).abs() < 2.0e-3
+}
+
+test "grade curves: luma against saturation, and all three read the same colour" {
+    let d = gc_deep(GradeHueCurves { luma_saturation: grade_hue_curve("0,-1000 5000,0 10000,-1000") })?
+    // The middle keeps its colour. Above white the end of the curve holds.
+    let mid = color.Rgb.new(0.7, 0.45, 0.4)
+    let lift = 0.5 - grade_luma(mid)
+    assert gc_near(gc_draw(d, mid.r + lift, mid.g + lift, mid.b + lift, true), mid.r + lift, mid.g + lift, mid.b + lift)
+    let bright = gc_draw(d, 3.0, 2.0, 2.5, false)
+    assert (bright.r - bright.g).abs() < 1.0e-5 && (bright.r - 2.2487).abs() < 1.0e-4
+    // Red is turned to green, and it is red's own saturation that is taken.
+    let both = gc_deep(GradeHueCurves { hue_hue: grade_hue_curve("0,1200"), hue_saturation: grade_hue_curve("0,-500 1200,1000 2400,1000") })?
+    let c = gc_draw(both, 0.5, 0.3, 0.3, false)
+    assert (c.g - c.r - 0.1).abs() < 2.0e-5 && (c.r - c.b).abs() < 2.0e-5
+}
+
+test "grade curves: greys stay to the bit, and 8-bit pictures equal the computed steps" {
+    let hues = GradeHueCurves { hue_hue: grade_hue_curve("0,300 1200,-450 2400,100"), hue_saturation: grade_hue_curve("300,500 2100,-700"),
+        luma_saturation: grade_hue_curve("0,-1000 3000,200 10000,-300") }
+    let d = gc_deep(hues)?
+    let greys: Vec<u8> = []
+    for v in 0..256 { for _ in 0..3 { greys.push(v.to_u8()) }; greys.push(9) }
+    let same = greys.clone()
+    d.apply_rgba8(LutTable.empty(), mut same)
+    assert same == greys
+    for v in [-0.5f32, 0.25, 7.0] { assert gc_draw(d, v, v, v, false) == color.Rgb.new(v, v, v) }
+    // With the basic values and wheels before them, and a curve that is folded in.
+    let grade = gd_basic()
+    grade.depth = .Some(GradeDepth { wheels: .Some(GradeWheels { gain: GradeWheel.of(1_050_000), ..GradeWheels.neutral() }),
+        curves: .Some(GradeCurveSet { green: .Some(gd_curve([(0, 300), (10_000, 9_500)])) }), hues: .Some(hues) })
+    let all = DeepGrade.new(grade)?
+    let pixels = gd_picture()
+    let raw = gd_picture()
+    all.apply_rgba8(LutTable.empty(), mut pixels)
+    for p in 0..pixels.len() / 4 {
+        let i = p * 4
+        let want = all.evaluate(LutTable.empty(), color.Rgb.new(normalize_code(raw[i]), normalize_code(raw[i + 1]), normalize_code(raw[i + 2])), true)
+        for (n, v) in [(0u64, want.r), (1u64, want.g), (2u64, want.b)] { assert (v * 255.0 - pixels[i + n].to_f32()).abs() < 0.51 }
+        assert pixels[i + 3] == raw[i + 3]
+    }
+}
+
+test "grade curves: they come before the LUT and after the other curves" {
+    // The curve swaps nothing but red's level; the hue it gives is what counts.
+    let grade = Grade.identity()
+    grade.depth = .Some(GradeDepth { curves: .Some(GradeCurveSet { red: .Some(gd_curve([(0, 0), (10_000, 0)])) }),
+        hues: .Some(GradeHueCurves { hue_saturation: grade_hue_curve("0,0 900,0 1200,-1000 1500,0") }), lut: .Some(GradeLutUse { lut: 1, mix: 1_000 }) })
+    let square = LutTable.new(gd_cube(65, |r, g, b| color.Rgb.new(r * r, g * g, b * b))?)
+    // (0.9, 0.5, 0) loses its red and is green, then grey 0.3576, then squared.
+    let out = DeepGrade.new(grade)?.evaluate(square, color.Rgb.new(0.9, 0.5, 0.0), true)
+    assert (out.r - 0.12788).abs() < 2.0e-4 && (out.g - out.r).abs() < 2.0e-5 && (out.b - out.r).abs() < 2.0e-5
+}
+
+test "grade curves: one spelling, ranges by kind, and none for an old grade" {
+    let c = grade_hue_curve("0,-1000 1200,0 3599,250") ?? GradeHueCurve { count: 1, places: [HuePoint { position: 0, value: 1 }; 16] }
+    assert c.text() == "0,-1000 1200,0 3599,250" && std.json.decode<GradeHueCurve>(std.json.encode(c))? == c
+    for bad in ["", "0", "0,1801", "0,-1801", "0,-0", "0,+5", "5,1 5,2", "9,1 5,2", "10001,0", "0,1  5,2", "0,01", "0,--1", "-1,5"] {
+        assert grade_hue_curve(bad).is_none()
+    }
+    let many = "0,5"
+    for n in 1..17 { many.push(" ${n},5") }
+    assert grade_hue_curve(many).is_none()
+    let wrong: [(GradeHueCurves, GradeDepthError); 4] = [
+        (GradeHueCurves { hue_hue: grade_hue_curve("3600,5") }, .HueHue), (GradeHueCurves { hue_saturation: grade_hue_curve("0,1001") }, .HueSaturation),
+        (GradeHueCurves { hue_saturation: grade_hue_curve("3600,1") }, .HueSaturation), (GradeHueCurves { luma_saturation: grade_hue_curve("0,-1001") }, .LumaSaturation)]
+    for (hues, why) in wrong { assert (try GradeDepth { hues: .Some(hues) }.validate()) is .Err(found) && found == why }
+    GradeDepth { hues: .Some(GradeHueCurves { hue_hue: grade_hue_curve("3599,1800"), luma_saturation: grade_hue_curve("10000,1000") }) }.validate()?
+    let flat = GradeDepth { hues: .Some(GradeHueCurves { hue_hue: grade_hue_curve("0,0 1200,0") }) }
+    assert flat.tidy().is_none() && flat.is_identity()
+    let kept = GradeDepth { hues: .Some(GradeHueCurves { hue_hue: grade_hue_curve("0,0"), luma_saturation: grade_hue_curve("0,5") }) }
+    assert std.json.encode(kept.tidy() ?? GradeDepth {}) == "{\"hues\":{\"luma_saturation\":\"0,5\"}}" && !kept.is_identity()
+}
+
+test "grade curves: a periodic curve closes between its last point and its first" {
+    let .Some(c) = PeriodicCatmullRom.new([(0.0, 0.0), (0.5, 1.0)], 1.0) else { assert false; return }
+    assert (c.evaluate(0.25) - 0.5).abs() < 1.0e-6 && (c.evaluate(0.75) - 0.5).abs() < 1.0e-6 && c.evaluate(0.9) < 0.5 && c.evaluate(0.9) >= 0.0
+}

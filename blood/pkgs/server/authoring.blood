@@ -13,6 +13,7 @@ priv fn authoring_allows(payload: freemix.protocol.CommandPayload, role: freemix
         .SceneLifecycle { .. } | .TitleDesign { .. } => .Some(!web && role.allows_edit()),
         .Grade { .. } => .Some(freemix.protocol.grade_desk_allowed(role, web)),
         .Dsp { .. } => .Some(freemix.protocol.dsp_desk_allowed(role, web)),
+        .AudioRoute { .. } => .Some(freemix.protocol.audio_routes_allowed(role, web)),
         .TriggerEdit { .. } => .Some(freemix.protocol.trigger_edit_allows(role, web)),
         .CueEdit { .. } => .Some(freemix.protocol.cue_edit_allows(role, web)),
         .ListEdit { operation } => .Some(operation.allowed(role, web)),
@@ -40,6 +41,7 @@ priv fn foreign_authoring_result(id: str, revision: u64) -> freemix.protocol.Com
 priv enum AuthorAsk {
     Grade(freemix.protocol.GradeDeskRequest)
     Dsp(freemix.protocol.DspDeskRequest)
+    Routes(freemix.protocol.AudioRoutesRequest)
     Trigger(freemix.protocol.TriggerEditRequest)
     Cue(freemix.protocol.CueEditRequest)
     List(freemix.protocol.ListEditRequest)
@@ -59,6 +61,7 @@ priv fn author_id(ask: AuthorAsk) -> str {
     match ask {
         .Grade(req) => req.request_id.clone(),
         .Dsp(req) => req.request_id.clone(),
+        .Routes(req) => req.request_id.clone(),
         .Trigger(req) => req.request_id.clone(),
         .Cue(req) => req.request_id.clone(),
         .List(req) => req.request_id.clone(),
@@ -71,6 +74,7 @@ priv fn author_allowed(ask: AuthorAsk, role: freemix.protocol.Role, web: bool) -
     match ask {
         .Grade(_) => freemix.protocol.grade_desk_allowed(role, web),
         .Dsp(_) => freemix.protocol.dsp_desk_allowed(role, web),
+        .Routes(_) => freemix.protocol.audio_routes_allowed(role, web),
         .Trigger(req) => req.action.allowed(role, web),
         .Cue(_) => freemix.protocol.cue_edit_allows(role, web),
         .List(req) => req.part.allowed(role, web),
@@ -107,7 +111,9 @@ priv fn design_page_fits(page: freemix.protocol.TitleDesignMessage, request: fre
     let query = request.query
     if page.request_id != request.request_id || page.input != query.input { return false }
     let same = query.at == .Some(page.revision)
+    if request.piece is .Some(piece) { return page.reply is .Received { bytes } && bytes <= piece.bytes }
     match page.reply {
+        .Received { .. } => false,
         .UnknownTitle | .NotDesigned => true,
         .Overview { .. } => query.part == .Overview || !same,
         .Elements { offset, .. } => same && query.part == .Elements && offset == query.offset,
@@ -136,6 +142,11 @@ priv fn ask_author(ask: AuthorAsk, caller: freemix.ingress.CallerContext, server
             .Some(.Ok(page)) => if page.server == server && page.request_id == req.request_id && page.state.input == req.query.input && page.state.bus == req.query.bus {
                 .Page(.DspDesk(page.clone()))
             } else { .Wrong },
+        },
+        .Routes(req) => match ProductionHost.audio_routes(caller, req) {
+            .None => .Missing,
+            .Some(.Err(result)) => author_refusal(result, req.request_id),
+            .Some(.Ok(page)) => if page.server == server && page.request_id == req.request_id { .Page(.AudioRoutes(page.clone())) } else { .Wrong },
         },
         .Trigger(req) => match ProductionHost.trigger_edit(caller, req) {
             .None => .Missing,

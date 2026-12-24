@@ -44,13 +44,13 @@ priv struct TemplateBoardPane {
 }
 
 // The explanation of a button is that of its guide entry.
-priv fn tpl_button(root: Ref, picks: Ref, entries: [GuideEntry], mut out: Vec<VsButton>, title: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn tpl_button(root: Ref, picks: Ref, entries: [GuideEntry], mut out: Vec<VsButton>, title: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let help = if guide_tagged(entries, tag) is .Some(found) { "${found.0.name.en}. ${found.0.what.en} / ${found.0.name.es}. ${found.0.what.es}" } else { "" }
     out.push(VsButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)), title: title.clone(), help })
 }
 
 /// Builds the page inside `root`, which must fill the content view.
-priv fn build_template_board_pane(root: Ref, picks: Ref) -> TemplateBoardPane needs { OutputKit } {
+priv fn build_template_board_pane(root: Ref, picks: Ref) -> TemplateBoardPane needs { OutputKit, StudioWords } {
     let e: Vec<GuideEntry> = []
     template_board_entries(mut e)
     let b: Vec<VsButton> = []
@@ -183,7 +183,7 @@ priv fn template_board_release(mut s: TplState) { if s.grip.is_some() { tpl_canc
 priv fn template_board_language(mut p: TemplateBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
 
 // Names and explanations that change only with the language.
-priv fn paint_template_board_words(mut p: TemplateBoardPane) needs { OutputKit } {
+priv fn paint_template_board_words(mut p: TemplateBoardPane) needs { OutputKit, StudioWords } {
     if p.spoken_in == .Some(p.lang) { return }
     p.spoken_in = .Some(p.lang)
     let lang = p.lang
@@ -202,7 +202,7 @@ priv fn paint_template_board_words(mut p: TemplateBoardPane) needs { OutputKit }
     }
 }
 
-priv fn paint_template_board_buttons(mut p: TemplateBoardPane, s: TplState) needs { OutputKit } {
+priv fn paint_template_board_buttons(mut p: TemplateBoardPane, s: TplState) needs { OutputKit, StudioWords } {
     for i in 0..p.buttons.len() {
         let tag = p.buttons[i].tag
         let title = vs_say(tpl_button_title(s, tag, p.buttons[i].title), p.lang)
@@ -220,7 +220,7 @@ priv fn paint_template_board_buttons(mut p: TemplateBoardPane, s: TplState) need
     }
 }
 
-priv fn paint_template_board_rows(mut p: TemplateBoardPane, s: TplState) needs { OutputKit } {
+priv fn paint_template_board_rows(mut p: TemplateBoardPane, s: TplState) needs { OutputKit, StudioWords } {
     let lang = p.lang
     let rows = tpl_rows(s)
     let what = match s.list { .Elements => "Elements / Elementos", .Groups => "Groups / Grupos", .Fields => "Fields / Campos" }
@@ -238,7 +238,7 @@ priv fn paint_template_board_rows(mut p: TemplateBoardPane, s: TplState) needs {
     }
 }
 
-priv fn paint_template_board_titles(mut p: TemplateBoardPane, s: TplState, data: TplData) needs { OutputKit } {
+priv fn paint_template_board_titles(mut p: TemplateBoardPane, s: TplState, data: TplData) needs { OutputKit, StudioWords } {
     let rows: Vec<(u64, str)> = []
     let listed = false
     for row in data.titles {
@@ -253,7 +253,7 @@ priv fn paint_template_board_titles(mut p: TemplateBoardPane, s: TplState, data:
     OutputKit.enable(p.titles.view, data.online && !s.foreign && !data.titles.is_empty())
 }
 
-priv fn paint_template_board_cells(mut p: TemplateBoardPane, s: TplState) needs { OutputKit } {
+priv fn paint_template_board_cells(mut p: TemplateBoardPane, s: TplState) needs { OutputKit, StudioWords } {
     let force = p.fill != s.fill || p.key != s.key
     p.fill = s.fill
     p.key = s.key
@@ -302,14 +302,14 @@ priv fn paint_template_board_cells(mut p: TemplateBoardPane, s: TplState) needs 
         if s.bad.contains(slot) { continue }
         if !force && !fresh && text == p.cells[i].shown { continue }
         // Long texts do not fit the buffer of `put_field`.
-        if fresh || p.cells[i].typed != text { OutputKit.set_text(field, words(text)) }
+        if fresh || p.cells[i].typed != text { OutputKit.set_text(field, given(text)) }
         p.cells[i].typed = text.clone()
         p.cells[i].shown = move text
     }
 }
 
 /// Paints the page. `now` is in nanoseconds.
-priv fn paint_template_board(mut p: TemplateBoardPane, mut s: TplState, data: TplData, now: u64) needs { OutputKit } {
+priv fn paint_template_board(mut p: TemplateBoardPane, mut s: TplState, data: TplData, now: u64) needs { OutputKit, StudioWords } {
     if s.confirm != 0 && now >= s.confirm_until {
         // The question is over, and so is the sentence that asked it.
         s.confirm = 0
@@ -339,7 +339,7 @@ priv fn paint_template_board(mut p: TemplateBoardPane, mut s: TplState, data: Tp
 /// is shown: a command that is out is followed to its end. `now` is in
 /// nanoseconds. It reads and paints controls only when `shown`.
 priv fn template_board_turn(mut pane: TemplateBoardPane, mut port: TemplateBoardPort, shown: bool, now: u64,
-    jobs: std.sync.Channel<TplJob>, frames: std.sync.Channel<TplFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<TplJob>, frames: std.sync.Channel<TplFrame>) needs { OutputKit, StudioWords } {
     while frames.try_recv() is .Ok(frame) { template_board_port_take(mut port, frame) }
     if shown { template_board_collect(mut pane, mut port.state) } else { template_board_release(mut port.state) }
     tpl_sync(mut port.state, port.data)

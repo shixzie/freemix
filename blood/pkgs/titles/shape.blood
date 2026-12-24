@@ -47,6 +47,8 @@ struct ShapedGlyph {
     paragraph: u8
     /// The scalar to report as undrawable; 0 is none.
     missing: u32
+    /// The script whose rules shaped it; 0 is any.
+    script: u64 = 0
 }
 
 /// Shaped text followed by its shaped ellipsis.
@@ -295,6 +297,8 @@ struct Shaper {
     room: u64
     next_ligature: u64
     issues: Vec<TextShapeIssue>
+    /// Script of the run shaped last.
+    script: u64 = 0
 }
 
 /// Why text may read wrongly although every character was drawn.
@@ -429,7 +433,11 @@ fn Shaper.hang_mark(
         base.advance.to_i64() * span / (assets.fonts[base.face].face.ascent - assets.fonts[base.face].face.descent)
     }
     let dx = advance
-    if s.ink_span(assets, face, glyph) is .Some(ink) {
+    // A face that places glyphs itself draws its marks to the left already.
+    let placed = base.face == face && assets.fonts[face].face.layout.gpos != 0
+    if placed && base.level % 2 == 1 { dx = 0 }
+    let ink_of: Option<(i64, i64)> = if placed { .None } else { s.ink_span(assets, face, glyph) }
+    if ink_of is .Some(ink) {
         if base.level % 2 == 1 || ink.0 >= 0 {
             let middle = advance
             if base.face == face {
@@ -546,6 +554,7 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         if clusters[look].level != start.level || look - from > 32 { break }
         if clusters[look].kind == .Ink { script = script_of(clusters[look].base) }
     }
+    s.script = script
     let chosen = s.plan(assets, face, script)
     if s.plans[chosen].is_empty() && s.plans[chosen].model == MODEL_NONE {
         s.check_script(assets, face, chosen, start)
@@ -693,6 +702,7 @@ fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str)
     set_levels(mut clusters)
     let previous: u32 = 0
     s.base = .None
+    let begun = s.out.len()
     let next: u64 = 0
     while next < clusters.len() {
         let cluster = clusters[next].clone()
@@ -712,6 +722,7 @@ fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str)
         let drawn = s.push_run(assets, faces, clusters, next - 1, previous)
         if cluster.follows { s.report(TextShapeIssue.UnshapedScript { scalar: cluster.base }) }
         if drawn > 0 {
+            for i in at..s.out.len() { s.out[i].script = s.script }
             if cluster.follows && cluster.level % 2 == 0 && at < s.out.len() { s.out[at].joined = true }
             next += drawn - 1
             for k in next - drawn..next {
@@ -727,10 +738,12 @@ fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str)
         } else {
             s.push_cluster(assets, faces, cluster)
         }
+        for i in at..s.out.len() { s.out[i].script = script_of(cluster.base) }
         s.out[at].breaks = previous != 0 && breaks_between(previous, cluster.base)
         if cluster.follows && cluster.level % 2 == 0 { s.out[at].joined = true }
         previous = cluster.base
     }
+    s.close_gaps(assets, begun)
     truncated
 }
 

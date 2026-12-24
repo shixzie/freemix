@@ -8,11 +8,15 @@ priv const CATALOGS_USAGE: str = "usage: freemix-verify catalogs export|check DI
 
 /// Where the texts of each surface stand: a folder, and the start of the
 /// names of its files.
-priv const CATALOG_SOURCES: [(str, str, str); 9] = [
+priv const CATALOG_SOURCES: [(str, str, str); 13] = [
     ("cli", "apps/freemix-cli", "catalog_"),
     ("web", "pkgs/gateway", ""),
+    ("web", "pkgs/catalog", "guidance"),
     ("web", "pkgs/webui", "tally_page"),
+    ("web", "pkgs/live_web", "page"),
+    ("web", "apps/freemixd", "social_"),
     ("guest", "apps/freemixd", "guest_page"),
+    ("guest", "apps/freemixd", "guest_media_script"),
     ("draw", "pkgs/telestrator_web", ""),
     ("studio", "apps/freemix-studio", ""),
     ("studio", "pkgs/ui", ""),

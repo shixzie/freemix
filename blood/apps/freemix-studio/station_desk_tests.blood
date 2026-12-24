@@ -1,0 +1,172 @@
+namespace freemix_studio_main
+
+// The Statistics page's session over the scripted in-memory transport and a
+// file system in memory. There is no daemon or window. `td_*` are the daemon's
+// records.
+
+priv struct SttRig { link: StationLink, page: StationMount = StationMount {}, now: u64 = 1_000 }
+
+priv fn stt_alerts() -> freemix.protocol.AlertPage {
+    let rules: Vec<freemix.protocol.AlertRuleConfig> = []
+    for rule in freemix.protocol.HealthAlertRule.all() { rules.push(freemix.protocol.default_alert_rule(rule)) }
+    let firing = freemix.protocol.HealthAlert { rule: .CpuSaturated, severity: .Warning, since_ms: 5, value_milli: .Some(955), acknowledged_until_ms: .None }
+    freemix.protocol.AlertPage { health: freemix.protocol.DaemonHealth { uptime_ms: 10, cpu_permille: .None, gpu_permille: .None, alerts: [firing], notifications: [], silences: [] },
+        rules, history: [], saved: true, webhook: freemix.protocol.AlertWebhookStatus {} }
+}
+
+priv fn stt_stats() -> freemix.protocol.StatisticsPage {
+    freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 2, rows: [freemix.protocol.StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }],
+        extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+}
+
+priv fn stt_say(id: str, body: freemix.protocol.StatisticsBody) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.Statistics(freemix.protocol.StatisticsMessage { server: td_server(), request_id: id.clone(), body: body.clone() }))?
+}
+
+priv fn stt_pass(mut r: SttRig) needs { freemix.client.ClientTransport, std.sys.Fs } fails { freemix.studio_admin.AdminError } {
+    r.now += 600
+    station_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        station_mount_take(mut r.page, station_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    freemix.ui.station_sync(mut r.page.state, r.page.data, r.now)
+}
+
+// Answers every read. What else was sent is returned.
+priv fn stt_serve(mut r: SttRig, passes: u64 = 4) -> Vec<freemix.protocol.ClientMessage> needs { freemix.client.ClientTransport, std.sys.Fs }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.ClientMessage> = []
+    for _ in 0..passes {
+        stt_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .Handshake(_) => (),
+                .StatisticsRequest(ask) if ask.action == .Read => stt_say(ask.request_id, .Page(stt_stats()))?,
+                .StatisticsRequest(ask) if ask.action == .Alerts => stt_say(ask.request_id, .Alerts(stt_alerts()))?,
+                _ => out.push(message.clone()),
+            }
+        }
+    }
+    stt_pass(mut r)?
+    out
+}
+
+priv fn stt_open(role: freemix.protocol.Role) -> SttRig needs { freemix.client.ClientTransport, std.sys.Fs }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = SttRig { link: new_station_link("run1") }
+    r.link.scrub = false
+    station_link_job(mut r.link, .Show { visible: true }, r.now)
+    stt_pass(mut r)?
+    td_hello(role)?
+    let _ = stt_serve(mut r)?
+    move r
+}
+
+priv fn stt_press(mut r: SttRig, act: freemix.ui.StationAct) -> bool needs { freemix.client.ClientTransport, std.sys.Fs } {
+    let epoch = r.page.data.epoch
+    let .Some(operation) = freemix.ui.station_press(mut r.page.state, r.page.data, act, r.now) else { return false }
+    station_link_job(mut r.link, .Send { epoch, operation: move operation }, r.now)
+    true
+}
+
+test "alerts: Studio reads the counters and alerts and changes one rule at a time" {
+    provide { freemix.client.ClientTransport.Memory, std.sys.MemFs } {
+        let r = stt_open(.Operator)?
+        assert station_mount_reported(r.page) && r.page.state.trigger == "90"
+        r.page.state.trigger = "95"
+        assert stt_press(mut r, .Save) && !stt_press(mut r, .Toggle)
+        let sent = stt_serve(mut r)?
+        assert sent.len() == 1
+        let .StatisticsRequest(change) = sent[0] else { assert false; return }
+        let .SetRule { config } = change.action else { assert false; return }
+        assert config.rule == .CpuSaturated && config.trigger_milli == 950 && config.clear_milli == 750
+        stt_say(change.request_id, .Alerts(stt_alerts()))?
+        assert stt_serve(mut r)?.is_empty() && r.page.state.note.en == "Done."
+        // Marked as seen by the message that shortcuts and the CLI use too.
+        assert stt_press(mut r, .Acknowledge)
+        let seen = stt_serve(mut r)?
+        assert seen.len() == 1 && seen[0] is .HealthAlertRequest(ask) && ask.rule == .CpuSaturated && ask.action == .Acknowledge { duration_ms: 900_000 }
+        // The connection breaks: it is not sent again.
+        freemix.client.ClientTransport.reset()
+        stt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.note.en.contains("may have been done")
+    }
+}
+
+test "alerts: Studio offers a viewer the numbers and nothing else" {
+    provide { freemix.client.ClientTransport.Memory, std.sys.MemFs } {
+        let r = stt_open(.Viewer)?
+        assert station_mount_reported(r.page)
+        r.page.state.path = "/tmp/help.zip"
+        for act in [freemix.ui.StationAct.Toggle, .Acknowledge, .Bundle] { assert !stt_press(mut r, act) }
+        assert stt_serve(mut r)?.is_empty()
+    }
+}
+
+priv fn stt_archive() -> str fails { freemix.observability.SupportError } {
+    let draft = freemix.observability.SupportDraft.new(freemix.observability.SupportSecrets.new(), [], false)
+    draft.add("versions.json", "{\"protocol\":\"2.197\"}")
+    std.json.encode(draft.seal("2026-12-24T00:00:00Z")?)
+}
+
+// Presses the bundle button and plays the daemon with `text` in two parts.
+priv fn stt_bundle(mut r: SttRig, text: str, sha256: str) needs { freemix.client.ClientTransport, std.sys.Fs }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let half = text.len() / 2
+    assert stt_press(mut r, .Bundle)
+    let start = stt_serve(mut r, 1)?
+    assert start.len() == 1 && start[0] is .StatisticsRequest(ask) && ask.action == .SupportStart { keep_addresses: false }
+    stt_say(if start[0] is .StatisticsRequest(first) { first.request_id.clone() } else { "" }, .Support(freemix.protocol.SupportPart { bundle: 4, state: .Gathering }))?
+    for _ in 0..4 {
+        for message in stt_serve(mut r, 1)? {
+            let .StatisticsRequest(ask) = message else { continue }
+            let .SupportRead { bundle, offset } = ask.action else { continue }
+            assert bundle == 4
+            let part = if offset == 0 { text[0..half] } else { text[half..] }
+            stt_say(ask.request_id, .Support(freemix.protocol.SupportPart { bundle: 4, state: .Ready { bytes: text.len(), sha256: sha256.clone() }, offset,
+                data: std.enc.base64_str(std.bytes.of_str(part), .Standard) }))?
+        }
+    }
+}
+
+test "support bundle: Studio writes a zip only after the digest and the manifest agree" {
+    provide { freemix.client.ClientTransport.Memory, std.sys.MemFs } {
+        std.sys.Fs.create_dir("/out")?
+        std.sys.Fs.create_dir("/show.freemix")?
+        std.sys.Fs.write("/show.freemix/project.json", std.bytes.of_str("{}"))?
+        let text = stt_archive()?
+        let r = stt_open(.Admin)?
+        // Never into a project.
+        r.page.state.path = "/show.freemix/help.zip"
+        assert stt_press(mut r, .Bundle)
+        assert stt_serve(mut r)?.is_empty() && freemix.ui.station_bundle_line(r.page.data).en.contains("inside a project")
+        r.page.state.path = "/out/help.zip"
+        stt_bundle(mut r, text, std.text.repeat("0", 64))?
+        assert freemix.ui.station_bundle_line(r.page.data).en.contains("damaged") && !std.sys.Fs.exists("/out/help.zip")?
+        stt_bundle(mut r, text, freemix.observability.support_digest(text))?
+        assert freemix.ui.station_bundle_line(r.page.data).en == "Support bundle written: 2 files."
+        let zip = std.sys.Fs.read("/out/help.zip")?
+        assert zip.len() > 100 && zip[0] == 'P' && zip[1] == 'K'
+        // What is there stays there.
+        assert stt_press(mut r, .Bundle)
+        assert stt_serve(mut r)?.is_empty() && freemix.ui.station_bundle_line(r.page.data).en.contains("exists already")
+        assert std.sys.Fs.read("/out/help.zip")? == zip
+    }
+}
+
+test "alerts: Studio's page has a tag, title, help and reason for every control" {
+    let actions = guide_actions()
+    for row in STATION_IDS {
+        assert native_tag_page(row.1) == .Some(.Statistics)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != ST_ADDRESSES { mpt_known(row.0, guide_station_reason(StationMount {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in station_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert guidance_menu().any { row => row.tag == ST_BUNDLE }
+    assert t_options(["--project", "a.freemix", "--statistics"].to_vec())?.page == .Statistics
+}

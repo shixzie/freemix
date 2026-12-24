@@ -24,6 +24,7 @@ pub struct RemoteReplayStatus {
     pub lists: Vec<freemix.protocol.ReplayListStatus>
     pub players: Vec<freemix.protocol.ReplayPlayerStatus>
     pub storage: Option<freemix.protocol.ReplayStorageStatus>
+    @std.Json(omit_empty: true) pub bins: Vec<freemix.protocol.ReplayBin> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -34,6 +35,9 @@ pub struct RemoteReelRow {
     pub music: bool
     pub total_frames: Option<u64>
     pub error: Option<str>
+    @std.Json(omit_empty: true) pub bins: Vec<u32> = []
+    /// Its path starts with /music/ and is not one of the daemon's machine.
+    @std.Json(omit_empty: true) pub music_cue: Option<freemix.protocol.ReelMusic> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -153,17 +157,23 @@ priv fn deck_replay_view(snapshot: freemix.protocol.SnapshotMessage, s: freemix.
         sources: s.settings.sources.clone(), retention_seconds: s.settings.retention_seconds,
         transition: s.settings.transition, auto_return: s.settings.auto_return,
         live_frame: s.live_frame, mark_in: s.mark_in, mark_out: s.mark_out, recorded: s.recorded.clone(),
-        events: s.events.clone(), lists: s.lists.clone(), players: s.players.clone(), storage: s.storage,
+        events: s.events.clone(), lists: s.lists.clone(), players: s.players.clone(), storage: s.storage, bins: s.bins.clone(),
     }
 }
 
-/// Leaves out music files, and any path in an error or export.
+/// The music as a client may see it.
+priv fn deck_music(m: Option<freemix.protocol.ReelMusic>) -> Option<freemix.protocol.ReelMusic> {
+    let .Some(x) = m else { return .None }
+    .Some(freemix.protocol.ReelMusic { path: if x.path.starts_with("/music/") { remote_clean(x.path) } else { "withheld" }, ..x.clone() })
+}
+
+/// Leaves out any path in an error or export.
 priv fn deck_reel_view(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, s: freemix.protocol.ReelStatusMessage) -> RemoteReelStatus {
     let status = RemoteReelStatus { show: snapshot.show_name.clone(), revision: snapshot.revision, reels: [], exports: [] }
     for r in s.reels {
         status.reels.push(RemoteReelRow {
             reel: r.id, name: r.spec.name.clone(), clips: r.spec.clips.clone(), music: r.spec.music is .Some(_),
-            total_frames: r.total_frames, error: deck_detail(w, r.error),
+            total_frames: r.total_frames, error: deck_detail(w, r.error), bins: r.bins.clone(), music_cue: deck_music(r.spec.music),
         })
     }
     for x in s.exports { status.exports.push(deck_export_row(w, x)) }
@@ -173,10 +183,18 @@ priv fn deck_reel_view(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage
 /// Runs `replay status` or `reel status`.
 priv fn deck_status(
     fd: std.os.Fd, mut w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, reels: bool, json: bool, until: u64,
+    find: Option<freemix.protocol.ReplayEventFilter> = .None,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     match deck_ask(fd, mut w, reels, until)? {
         .Some(.ReplayStatus(s)) => {
             let status = deck_replay_view(snapshot, s)
+            if find is .Some(filter) {
+                let found = filter.pick(s.events)
+                if json { return "${std.json.encode(found)}\n" }
+                let out = "events=${found.len()} of=${s.events.len()}\n"
+                for e in found { out.push(deck_event_text(e)) }
+                return out
+            }
             if json { "${std.json.encode(status)}\n" } else { deck_replay_text(status, snapshot.inputs) }
         }
         .Some(.ReelStatus(s)) => {
@@ -242,6 +260,20 @@ priv fn deck_replay_brief(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.In
     out
 }
 
+priv fn deck_event_text(e: freemix.protocol.ReplayEventStatus) -> str {
+    let out = "event id=${e.id} name=\"${remote_clean(e.name)}\" in=${e.in_frame} out=${e.out_frame} angles=${deck_ids(e.angles)} complete=${if e.complete { "yes" } else { "no" }}"
+    if e.main_angle is .Some(a) { out.push(" main_angle=${a.value}") }
+    if !e.tags.is_empty() { out.push(" tags=\"${remote_clean(std.text.join(e.tags, ", "))}\"") }
+    if e.rating is .Some(n) { out.push(" rating=${n}") }
+    if e.colour is .Some(c) { out.push(" colour=${c.token()}") }
+    if e.keeper == .Some(true) { out.push(" keeper=yes") }
+    if !e.bins.is_empty() { out.push(" bins=${std.text.join(e.bins.map { b => "${b}" }, ",")}") }
+    if e.recorded is .Some(r) { out.push(" session=${remote_clean(r.session)} timecode=${remote_clean(r.in_timecode)}-${remote_clean(r.out_timecode)}") }
+    for x in e.loose { out.push(" approximate=${x.angle.value}:${x.frames}") }
+    out.push("\n")
+    out
+}
+
 pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.InputStatus>) -> str {
     let out: str = "show=\"${remote_clean(s.show)}\" revision=${s.revision} feed=${s.feed} live_frame=${deck_number(s.live_frame)} mark_in=${deck_number(s.mark_in)} mark_out=${deck_number(s.mark_out)}\n"
     let entry: str = match s.transition.kind { .Cut => "cut", .Fade => "fade:${s.transition.duration_frames}" }
@@ -252,11 +284,8 @@ pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.Inpu
         out.push("source input=${r.input.value} name=\"${deck_input_name(inputs, r.input)}\" bytes=${r.bytes} first_frame=${deck_number(r.first_frame)} last_frame=${deck_number(r.last_frame)}\n")
     }
     out.push(deck_players_text(s.players, inputs))
-    for e in s.events {
-        out.push("event id=${e.id} name=\"${remote_clean(e.name)}\" in=${e.in_frame} out=${e.out_frame} angles=${deck_ids(e.angles)} complete=${if e.complete { "yes" } else { "no" }}")
-        if e.recorded is .Some(r) { out.push(" session=${remote_clean(r.session)} timecode=${remote_clean(r.in_timecode)}-${remote_clean(r.out_timecode)}") }
-        out.push("\n")
-    }
+    for b in s.bins { out.push("bin id=${b.id} name=\"${remote_clean(b.name)}\"\n") }
+    for e in s.events { out.push(deck_event_text(e)) }
     for l in s.lists {
         let ids: Vec<str> = []
         for e in l.entries { ids.push("${e.event}") }
@@ -300,6 +329,13 @@ pub fn deck_reel_text(s: RemoteReelStatus) -> str {
         for c in r.clips { clips.push(deck_clip_text(c)) }
         out.push("reel id=${r.reel} name=\"${remote_clean(r.name)}\" frames=${deck_number(r.total_frames)} clips=\"${std.text.join(clips, " ")}\"")
         if r.music { out.push(" music=yes") }
+        if r.music_cue is .Some(m) {
+            out.push(" music_file=\"${m.path}\" level=${m.level_percent} duck=${m.duck_percent}")
+            if m.in_ms is .Some(n) { out.push(" in_ms=${n}") }
+            if m.out_ms is .Some(n) { out.push(" out_ms=${n}") }
+            if m.repeat == .Some(true) { out.push(" repeat=yes") }
+        }
+        if !r.bins.is_empty() { out.push(" bins=${std.text.join(r.bins.map { b => "${b}" }, ",")}") }
         if r.error is .Some(e) { out.push(" error=\"${e}\"") }
         out.push("\n")
     }
@@ -323,6 +359,7 @@ priv fn deck_replay_inputs(op: freemix.protocol.ReplayOperation) -> Vec<freemix.
         .Link { input, linked } => match linked { .Some(x) => [input, x].to_vec(), .None => [input].to_vec() },
         .Return { input, to } => [input, to].to_vec(),
         .CaptureRecorded { inputs, .. } => inputs.clone(),
+        .Library { change: .MainAngle { angle, .. } } => [angle].to_vec(),
         .PlaylistSet { input, entries } => {
             let out: Vec<freemix.protocol.WireInputId> = [input].to_vec()
             for e in entries { if e.angle is .Some(a) { out.push(a) } }
@@ -369,6 +406,19 @@ priv fn deck_reel_operation(
                 if r.id != reel { continue }
                 if position.to_u64() >= r.spec.clips.len() { fail CliFailure.domain("reel ${reel} has no clip at ${position}; nothing was changed") }
                 return .Clip { edit: freemix.protocol.ReelClipEdit { reel, clip: .Position { position, fingerprint: r.spec.fingerprint() }, change } }
+            }
+            fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
+        }
+        .Build { build } => {
+            if build.angle is .Some(a) { deck_known(snapshot, [a].to_vec())? }
+            let used: Vec<u64> = []
+            for r in deck_reels_or_fail(fd, mut w, until)?.reels { used.push(r.id) }
+            .Build { build: freemix.protocol.ReelBuild { reel: deck_next_id(used)?, ..build.clone() } }
+        }
+        .Music { reel, music } => {
+            for r in deck_reels_or_fail(fd, mut w, until)?.reels {
+                if r.id != reel { continue }
+                return .Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint: r.spec.fingerprint(), music: music.clone() } }
             }
             fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
         }
@@ -472,6 +522,8 @@ priv fn deck_change(
             match op {
                 .Edit { edit } => receipt.reel = .Some(edit.reel),
                 .Clip { edit } => receipt.reel = .Some(edit.reel),
+                .Music { edit } => receipt.reel = .Some(edit.reel),
+                .Build { build } => receipt.reel = .Some(build.reel),
                 .Undo | .Redo => (),
                 .Set { spec } => {
                     receipt.reel = .Some(spec.id)

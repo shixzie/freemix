@@ -48,14 +48,14 @@ priv struct MixerDeskPane {
     patch: ChannelPatchPane
 }
 
-priv fn mixer_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+priv fn mixer_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit, StudioWords } {
     let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
     OutputKit.speak(view, words(spoken))
     OutputKit.tip(view, words(spoken))
     view
 }
 
-priv fn mixer_desk_line(root: Ref, picks: Ref, at: u64) -> MixerLine needs { OutputKit } {
+priv fn mixer_desk_line(root: Ref, picks: Ref, at: u64) -> MixerLine needs { OutputKit, StudioWords } {
     let master = at == MD_ROWS
     let top = 148.0 + at.to_f64() * 28.0 + (if master { 6.0 } else { 0.0 })
     let n = at.to_i64()
@@ -84,7 +84,7 @@ priv fn mixer_desk_line(root: Ref, picks: Ref, at: u64) -> MixerLine needs { Out
     MixerLine { top, button, name, level, slider, gain, mute, solo }
 }
 
-priv fn mixer_desk_sheet(root: Ref, picks: Ref, target: MixerTarget, section: MixerSection) -> MixerSheet needs { OutputKit } {
+priv fn mixer_desk_sheet(root: Ref, picks: Ref, target: MixerTarget, section: MixerSection) -> MixerSheet needs { OutputKit, StudioWords } {
     let slots = mixer_slots(target, section)
     let controls: Vec<(bool, Ref)> = []
     let captions: Vec<Option<Ref>> = []
@@ -126,7 +126,7 @@ priv fn mixer_desk_hide(view: Ref, caption: Option<Ref>, hide: bool) needs { Out
 }
 
 /// Builds the page inside `page`, which must fill the window's content view.
-priv fn build_mixer_desk_pane(page: Ref, picks: Ref) -> MixerDeskPane needs { OutputKit } {
+priv fn build_mixer_desk_pane(page: Ref, picks: Ref) -> MixerDeskPane needs { OutputKit, StudioWords } {
     let root = board_page(page)
     let buttons: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
@@ -191,7 +191,7 @@ priv fn mixer_desk_collect(mut p: MixerDeskPane, mut s: MixerDeskState) needs { 
     }
 }
 
-priv fn paint_mixer_lines(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData, open: bool) needs { OutputKit } {
+priv fn paint_mixer_lines(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData, open: bool) needs { OutputKit, StudioWords } {
     let rows = mixer_desk_rows(s)
     for i in 0..p.lines.len() {
         let target: Option<MixerTarget> = if i == MD_ROWS { .Some(.Master) } else { rows.get_cloned(i) }
@@ -272,7 +272,7 @@ priv fn paint_mixer_settings(mut p: MixerDeskPane, s: MixerDeskState, data: Mixe
     p.painted = mixer_desk_read(p, s.chosen, s.section, values.len())
 }
 
-priv fn paint_mixer_desk(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData) needs { OutputKit } {
+priv fn paint_mixer_desk(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData) needs { OutputKit, StudioWords } {
     // Help writes the language of this page into its menus.
     paint_channel_patch(mut p.patch, s, data, p.bank.lang)
     OutputKit.hide(p.root, s.patch.open)
@@ -319,7 +319,7 @@ priv fn paint_mixer_desk(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDes
 
 /// One pass of the page: takes what was typed, follows the server, repaints
 /// and returns the next command. `now` is in nanoseconds.
-priv fn mixer_desk_frame(mut p: MixerDeskPane, mut s: MixerDeskState, data: MixerDeskData, now: u64) -> Option<MixerSubmit> needs { OutputKit } {
+priv fn mixer_desk_frame(mut p: MixerDeskPane, mut s: MixerDeskState, data: MixerDeskData, now: u64) -> Option<MixerSubmit> needs { OutputKit, StudioWords } {
     mixer_desk_collect(mut p, mut s)
     mixer_desk_sync(mut s, data, now / 1_000_000)
     let next = mixer_desk_next(mut s, data)

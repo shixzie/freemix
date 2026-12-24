@@ -1,0 +1,162 @@
+/// Working light straight to the codes of an output, in one pass over a row:
+/// signal, matrix, dither, range and the one rounding.
+///
+/// It writes what `encode_row`, `rgb_row_to_ycbcr`, `dither_signal_row` and
+/// `freemix.video.FloatWriter` write one after the other; that path stays the
+/// reference, and serves the formats that no live output uses.
+namespace freemix.color
+
+@derive(Copy)
+pub struct LightWriter {
+    priv signal: FloatSignal
+    /// R'G'B' to Y'CbCr, or nothing.
+    priv matrix: FloatMatrix
+    priv yuv: bool
+    priv codes: bool
+    /// Codes per unit, the code of zero plus a half, and the ends plus a half.
+    priv scale: [f32; 4]
+    priv zero: [f32; 4]
+    priv low: [f32; 4]
+    priv high: [f32; 4]
+    /// Which channels are dithered.
+    priv nudged: [f32; 4]
+    priv cosited: bool
+}
+
+/// None for a format that is left to the reference. `cosited` puts 4:2:0
+/// chroma on the even columns, otherwise it lies between two.
+pub fn LightWriter.new(pixel: freemix.types.PixelFormat, color: freemix.types.ColorMetadata, dither: bool, cosited: bool) -> Option<LightWriter> {
+    let full = color.range == .Full
+    if !(pixel is .Rgba8 | .P010 | .Rgba32F) || (pixel == .Rgba32F && !full) { return .None }
+    let nudge: f32 = if dither { 1.0 } else { 0.0 }
+    let w = LightWriter {
+        signal: FloatSignal.new(color, .Straight), matrix: FloatMatrix.identity(), yuv: pixel == .P010, codes: pixel != .Rgba32F
+        scale: [1.0, 1.0, 1.0, 1.0], zero: [0.0, 0.0, 0.0, 0.0], low: [0.0, 0.0, 0.0, 0.0], high: [0.0, 0.0, 0.0, 0.0]
+        nudged: [nudge, nudge, nudge, 0.0], cosited
+    }
+    if pixel == .Rgba8 {
+        let (scale, zero, low, high) = if full { (255.0f32, 0.5f32, 0.5f32, 255.5f32) } else { (219.0f32, 16.5f32, 1.5f32, 254.5f32) }
+        w.scale = [scale, scale, scale, 255.0]
+        w.zero = [zero, zero, zero, 0.5]
+        w.low = [low, low, low, 0.5]
+        w.high = [high, high, high, 255.5]
+    }
+    if pixel == .P010 {
+        let (kr, kb) = float_luma_weights(color.matrix)
+        let kg = 1.0 - kr - kb
+        let (u, v) = (2.0 * (1.0 - kb), 2.0 * (1.0 - kr))
+        w.matrix = FloatMatrix { m: [kr, kg, kb, -kr / u, -kg / u, (1.0 - kb) / u, (1.0 - kr) / v, -kg / v, -kb / v] }
+        w.nudged = [nudge, 0.0, 0.0, 0.0]
+        w.scale = if full { [1023.0, 1023.0, 1023.0, 0.0] } else { [876.0, 896.0, 896.0, 0.0] }
+        w.zero = if full { [0.5, 512.5, 512.5, 0.0] } else { [64.5, 512.5, 512.5, 0.0] }
+        let (low, high) = if full { (0.5f32, 1023.5f32) } else { (4.5f32, 1019.5f32) }
+        w.low = [low, low, low, low]
+        w.high = [high, high, high, high]
+    }
+    .Some(w)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lane_pair(a: [f32; 4]) -> simd<f32, 8> { std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], a[0], a[1], a[2], a[3]]) }
+
+/// What is added to a scaled pair before it is cut to codes, for the four
+/// pairs of columns that repeat along line `y`.
+@inline @budget(max_heap_allocs: 0)
+priv fn LightWriter.offsets(w: LightWriter, y: u64) -> [simd<f32, 8>; 4] {
+    let out: [simd<f32, 8>; 4] = [lanes(0.0), lanes(0.0), lanes(0.0), lanes(0.0)]
+    for n in 0..4 {
+        let (p, q) = (dither_offset(n * 2, y).to_f32(), dither_offset(n * 2 + 1, y).to_f32())
+        let g = w.nudged
+        let z = w.zero
+        out[n] = std.simd.f32x8.from_array([z[0] + p * g[0], z[1] + p * g[1], z[2] + p * g[2], z[3],
+            z[0] + q * g[0], z[1] + q * g[1], z[2] + q * g[2], z[3]])
+    }
+    out
+}
+
+/// NaN becomes the lowest code.
+@inline @budget(max_heap_allocs: 0)
+priv fn lane_codes(v: simd<f32, 8>, low: simd<f32, 8>, high: simd<f32, 8>) -> simd<i32, 8> {
+    std.simd.f32x8.min(std.simd.f32x8.max(v, low), high).to_i32()
+}
+
+/// Two pixels of `line` from sample `i`; past the end there is nothing.
+@inline @budget(max_heap_allocs: 0)
+priv fn lane_load(line: [f32], i: u64) -> simd<f32, 8> {
+    if i + 8 <= line.len() { return std.simd.f32x8.load_slice(line, i) }
+    std.simd.f32x8.from_array([line[i], line[i + 1], line[i + 2], line[i + 3], 0.0, 0.0, 0.0, 0.0])
+}
+
+/// Line `y` as packed pixels: four bytes each, or sixteen for `Rgba32F`.
+@budget(max_heap_allocs: 0)
+pub fn LightWriter.packed_row(w: LightWriter, line: [f32], y: u64, mut out: [u8]) {
+    let m = lane_matrix(w.signal.from_working)
+    let i: u64 = 0
+    if !w.codes {
+        while i < line.len() {
+            let v = lane_encoded(w.signal, m, lane_load(line, i))
+            if i + 8 <= line.len() { for k in 0..8 { std.bytes.store_u32_le_slice(mut out, (i + k) * 4, v.lane(k).to_bits()) } } else {
+                for k in 0..4 { std.bytes.store_u32_le_slice(mut out, (i + k) * 4, v.lane(k).to_bits()) }
+            }
+            i += 8
+        }
+        return
+    }
+    let (scale, low, high) = (lane_pair(w.scale), lane_pair(w.low), lane_pair(w.high))
+    let add = w.offsets(y)
+    while i < line.len() {
+        let c = lane_codes(lane_encoded(w.signal, m, lane_load(line, i)) * scale + add[i / 8 & 3], low, high)
+        std.bytes.store_u32_le_slice(mut out, i, (c.lane(0) | (c.lane(1) << 8) | (c.lane(2) << 16)).to_u32() | (c.lane(3).to_u32() << 24))
+        if i + 8 <= line.len() {
+            std.bytes.store_u32_le_slice(mut out, i + 4, (c.lane(4) | (c.lane(5) << 8) | (c.lane(6) << 16)).to_u32() | (c.lane(7).to_u32() << 24))
+        }
+        i += 8
+    }
+}
+
+/// One line of `luma`, and the line's Y'CbCr in `signal` for `chroma_row`.
+@budget(max_heap_allocs: 0)
+pub fn LightWriter.luma_row(w: LightWriter, line: [f32], y: u64, mut luma: [u8], mut signal: [f32]) {
+    let m = lane_matrix(w.signal.from_working)
+    let n = lane_matrix(w.matrix)
+    let (scale, low, high) = (lane_pair(w.scale), lane_pair(w.low), lane_pair(w.high))
+    let add = w.offsets(y)
+    let i: u64 = 0
+    while i < line.len() {
+        let v = lane_turn(n, lane_encoded(w.signal, m, lane_load(line, i)))
+        let c = lane_codes(v * scale + add[i / 8 & 3], low, high)
+        if i + 8 <= line.len() {
+            v.store_slice(mut signal, i)
+            std.bytes.store_u32_le_slice(mut luma, i / 2, (c.lane(0).to_u32() << 6) | (c.lane(4).to_u32() << 22))
+        } else {
+            for k in 0..4 { signal[i + k] = v.lane(k) }
+            luma[i / 2] = ((c.lane(0) << 6) & 255).to_u8()
+            luma[i / 2 + 1] = (c.lane(0) >> 2).to_u8()
+        }
+        i += 8
+    }
+}
+
+/// The chroma line of two `luma_row` signals; give the last line of an odd
+/// picture twice.
+@budget(max_heap_allocs: 0)
+pub fn LightWriter.chroma_row(w: LightWriter, upper: [f32], lower: [f32], mut chroma: [u8]) {
+    let width = upper.len() / 4
+    // Weights of the pixel and of its neighbours, over both lines.
+    let (own, left, right) = if w.cosited { (0.25f32, 0.125f32, 0.125f32) } else { (0.25f32, 0.0f32, 0.25f32) }
+    let (own4, left4, right4) = (std.simd.f32x4.splat(own), std.simd.f32x4.splat(left), std.simd.f32x4.splat(right))
+    let scale = std.simd.f32x4.splat(w.scale[1])
+    let zero = std.simd.f32x4.splat(w.zero[1])
+    let (low, high) = (std.simd.f32x4.splat(w.low[1]), std.simd.f32x4.splat(w.high[1]))
+    for cx in 0..(width + 1) / 2 {
+        let x = cx * 8
+        let next = std.num.min(cx * 2 + 1, width - 1) * 4
+        let before = if x > 0 { x - 4 } else { 0u64 }
+        let at = std.simd.f32x4.load_slice(upper, x) + std.simd.f32x4.load_slice(lower, x)
+        let ahead = std.simd.f32x4.load_slice(upper, next) + std.simd.f32x4.load_slice(lower, next)
+        let behind = std.simd.f32x4.load_slice(upper, before) + std.simd.f32x4.load_slice(lower, before)
+        let v = (at * own4 + ahead * right4 + behind * left4) * scale + zero
+        let c = std.simd.f32x4.min(std.simd.f32x4.max(v, low), high).to_i32()
+        std.bytes.store_u32_le_slice(mut chroma, cx * 4, (c.lane(1).to_u32() << 6) | (c.lane(2).to_u32() << 22))
+    }
+}

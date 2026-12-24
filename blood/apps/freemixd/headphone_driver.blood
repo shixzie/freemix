@@ -74,7 +74,7 @@ priv fn deliver_headphones(mut live: MediaState) {
     }
 }
 
-priv fn service_headphones(mut live: MediaState, now_ms: u64) needs { std.sys.Fs, freemix.process.Processes } {
+priv fn service_headphones(mut live: MediaState, now_ms: u64) needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } {
     if live.headphone_output.take() is .Some(out) {
         pump_headphones(mut out, live.headphone_allowed, now_ms)
         live.headphone_output = .Some(move out)

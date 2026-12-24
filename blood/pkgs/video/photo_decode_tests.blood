@@ -439,12 +439,13 @@ test "photo decode: damaged and unsupported TIFF data is refused" {
     assert refused_photo(photo_tiff(false, with_tag(tags, long_tag(279, 5)), gray))
     assert refused_photo(photo_tiff(false, with_tag(tags, long_tag(273, 0xffff_ffff)), gray))
     assert refused_photo(photo_tiff(false, with_tag(tags, short_tag(262, 3)), gray))
-    // JPEG and fax compression, CMYK, tiles, floats, low-bit-first and odd depths.
-    for (tag, value) in [(259u64, 7u64), (259, 4), (262, 5), (322, 16), (339, 3), (266, 2), (258, 12), (258, 32)] {
+    // JPEG and fax compression, CMYK with one sample, Lab, floats, low-bit-first and odd depths.
+    for (tag, value) in [(259u64, 7u64), (259, 4), (262, 5), (262, 8), (339, 3), (266, 2), (258, 12), (258, 32)] {
         assert unsupported_photo(photo_tiff(false, with_tag(tags, short_tag(tag, value)), gray))
     }
-    let planes = with_tag(picture_tags(2, 1, 8, 2, 3, 1, 6), short_tag(284, 2))
-    assert unsupported_photo(photo_tiff(false, planes, gray))
+    // A tile width without tiles, and three planes in one strip.
+    assert refused_photo(photo_tiff(false, with_tag(tags, short_tag(322, 16)), gray))
+    assert refused_photo(photo_tiff(false, with_tag(picture_tags(2, 1, 8, 2, 3, 1, 6), short_tag(284, 2)), gray))
 
     // Compressed data that ends early, overruns or names an unknown code.
     let early = packed_codes([(256, 9), (7, 9), (257, 9), (0, 9), (0, 9)])

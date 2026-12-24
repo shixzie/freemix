@@ -21,6 +21,10 @@ priv struct RjsScript {
     attach: Vec<str> = [""]
     version: u64 = 1
     mute: bool = false
+    /// It is killed when it is first asked for something.
+    dies_asked: bool = false
+    /// It is dying when it is first looked at.
+    dead: bool = false
     answers: Vec<RejoinAnswer> = []
     /// The daemon's connection ends after so many looks at it.
     dies_after: u64 = 1_000_000
@@ -48,13 +52,16 @@ priv layer RjsWorld(script: RjsScript, door: std.sync.Channel<bool>): DaemonDoor
             let state = script.finds[std.num.min(w.looks, script.finds.len() - 1)]
             w.looks += 1
             w.connected = state == .Open
-            if w.ended { DoorState.Free } else { state }
+            let found = if w.ended { DoorState.Free } else { state }
+            if script.dead { w.ended = true }
+            found
         }
     }
     fn request(what: str, proof: str) -> Option<freemix.daemon_arguments.RejoinReply> {
         world.with { mut w =>
             w.asks.push(what.clone())
             w.proofs.push(proof.clone())
+            if script.dies_asked { w.ended = true }
             if script.mute || !w.connected { return .None }
             if what == "attach" {
                 let why = script.attach[std.num.min(w.attaches, script.attach.len() - 1)].clone()
@@ -211,6 +218,12 @@ test "studio rejoin: a show that cannot be joined ends only when the operator sa
     let (end, seen, _) = rjs_run(RjsScript { finds: [.Open], version: 9, answers: [.Stop] })
     assert end is .Started && seen.asks == ["attach", "stop"].to_vec() && seen.problems.len() == 1
     // A hung daemon cannot be asked, so stopping it is not offered.
+    // One that dies while it is asked leaves the project free: a new one starts.
+    let (fresh, dying, _) = rjs_run(RjsScript { finds: [.Open], mute: true, dies_asked: true })
+    assert fresh is .Started && dying.problems.is_empty()
+    // The same if its socket is closed already and only the lock is left.
+    let (after, dead, _) = rjs_run(RjsScript { finds: [.Locked], dead: true })
+    assert after is .Started && dead.problems.is_empty()
     let (hung, silent, _) = rjs_run(RjsScript { finds: [.Open], mute: true, answers: [.Stop] })
     assert hung is .Quit && silent.problems.len() == 2 && silent.problems[0].contains("is not answering")
     assert !(silent.stoppable.any { can => can }) && !silent.asks.contains("stop") && silent.starts == 0
@@ -230,6 +243,8 @@ test "studio rejoin: only the whole word stops a show" {
     for why in ["busy", "version", "ending", "silent", "denied"] {
         let (text, can_stop) = join_problem(why)
         assert rejoin_text(text, false) == text && rejoin_text(text, true) != text
+        // Each has its own sentence, not the one for an unknown refusal.
+        assert why == "denied" || !rejoin_text(text, true).contains("rechazó")
         assert can_stop == (why is "version" | "denied")
     }
 }

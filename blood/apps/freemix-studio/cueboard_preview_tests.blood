@@ -1,0 +1,26 @@
+namespace freemix_studio_main
+
+priv fn cbp_input(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+test "go preview: the Cue page asks about the cue on standby and says what GO would do" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    let .Some(wish) = cue_board_wish(s) else { assert false; return }
+    let .Some(open) = s.open else { assert false; return }
+    assert wish.cue == open.status.standby && cue_board_preview(s, view).is_empty()
+    let at = freemix.protocol.CueGoPicture { preview: .Some(cbp_input(2)), program: .Some(cbp_input(1)), overlays: [] }
+    let p = freemix.protocol.CueGoPreview { list: s.list, cue: wish.cue, refused: .None, needs: freemix.protocol.CueDeskNeeds {},
+        steps: [freemix.protocol.CueGoStep { in_frames: 0, list: s.list, cue: wish.cue ?? 1, step: 0, does: .Take, input: .Some(cbp_input(2)) }],
+        more: false, fault: .None, before: at.clone(), now: at.clone(), after: freemix.protocol.CueGoPicture { program: .Some(cbp_input(2)), ..at.clone() }, standby: .None }
+    s.preview = .Some(p.clone())
+    let text = cue_board_preview(s, view)
+    assert text.starts_with("GO: take ") && text.contains(" / GO: corte a ") && text.contains("Program ") && !text.contains("Preview ")
+    p.steps = []
+    p.refused = .Some("unbound")
+    s.preview = .Some(p.clone())
+    assert cue_board_preview(s, view).starts_with("GO would be refused: ")
+    // An answer about another cue is not shown.
+    p.cue = .Some(99)
+    s.preview = .Some(p)
+    assert cue_board_preview(s, view).is_empty()
+}

@@ -21,7 +21,7 @@ priv fn recorder_sample(d: DestinationStatus) -> freemix.protocol.RecorderStatus
         recorder: freemix.protocol.WireRecorderSlot { value: d.id.to_u8() },
         realized, elapsed_ms: if realized == .Recording { d.elapsed_ms } else { 0 },
         failure: if realized == .Failed { .Some(d.failure ?? freemix.protocol.OutputFailure.new(.Unknown)) } else { .None },
-        free_bytes: d.free_bytes, remaining_seconds: d.remaining_seconds,
+        free_bytes: d.free_bytes, remaining_seconds: d.remaining_seconds, dropped_frames: d.dropped + d.repeated,
     }
 }
 
@@ -31,10 +31,10 @@ priv fn stream_sample(d: DestinationStatus) -> freemix.protocol.StreamStatusSamp
     freemix.protocol.StreamStatusSample {
         target: freemix.protocol.WireStreamTargetId { value: d.id },
         realized, connected, muxed_bytes: d.muxed_bytes, enqueued_pairs: d.accepted,
-        dropped_pairs: d.dropped, reconnects: d.reconnects,
+        dropped_pairs: d.dropped + d.repeated, reconnects: d.reconnects,
         uptime_ms: if connected { d.elapsed_ms } else { 0 },
         bitrate_kbps: if connected { d.bitrate_kbps } else { 0 },
-        failure: d.failure, local: d.local, srt: d.srt,
+        failure: d.failure, local: d.local, srt: d.srt, renditions: d.renditions.clone(),
     }
 }
 

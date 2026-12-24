@@ -28,3 +28,29 @@ test "light compositing equals the 8-bit compositor on the same numbers, and pas
     assert (try composite_light(busy_plan(64, 64, 0)?, [])) is .Err(.MissingSource(_))
     assert (try LightSource.new(freemix.types.InputId { value: 1 }, 2, 2, [0.0f32])) is .Err(.InvalidSurface { .. })
 }
+
+test "deep speed: upright layers and bands give the bits of the projective path" {
+    for seed in [0u64, 1, 2] {
+        let plan = busy_plan(96, 64, seed, .FillAlpha)?
+        let sources: Vec<LightSource> = []
+        for layer in plan.layers {
+            if (sources.any { s => s.input == layer.source }) { continue }
+            let data: Vec<f32> = []
+            for i in 0..40u64 * 24 {
+                let a = ((i * 7 + layer.source.value) % 11).to_f32() / 10.0
+                for k in 0..3u64 { data.push(((i * 13 + k * 5) % 29).to_f32() / 20.0 * a) }
+                data.push(a)
+            }
+            sources.push(LightSource.new(layer.source, 40, 24, move data)?)
+        }
+        let whole = Vec.filled<f32>(96 * 64 * 4, 0.0)
+        light_plan(plan, sources, true)?.draw(sources, 0, mut whole)
+        assert composite_light(plan, sources)? == whole
+        let ready = LightPlan.new(plan, sources)?
+        assert (ready.layers.any { l => l.upright })
+        // Buffers come back with an older picture in them.
+        let banded = Vec.filled<f32>(96 * 64 * 4, 9.0)
+        for n in 0..8u64 { ready.draw(sources, n * 8, mut banded[n * 8 * 96 * 4..(n + 1) * 8 * 96 * 4]) }
+        assert banded == whole
+    }
+}

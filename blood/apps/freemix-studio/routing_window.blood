@@ -18,7 +18,7 @@ priv struct Picker<T> {
     lang: freemix.ui.GuideLanguage = .En
 }
 
-priv fn picker<T>(root: Ref, title: str, hint: str, x: f64, top: f64, w: f64) -> Picker<T> needs { OutputKit } {
+priv fn picker<T>(root: Ref, title: str, hint: str, x: f64, top: f64, w: f64) -> Picker<T> needs { OutputKit, StudioWords } {
     let view = pop_up(root, title, spot(x, top, w, 26.0))
     OutputKit.tip(view, words(hint))
     Picker<T> { view }
@@ -39,7 +39,7 @@ priv fn pick_value<T: Eq>(m: Picker<T>, value: T) needs { OutputKit } {
     }
 }
 
-priv fn fill_picker<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, str)>) needs { OutputKit } {
+priv fn fill_picker<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, str)>) needs { OutputKit, StudioWords } {
     if m.values.len() == items.len() {
         let same = true
         for i in 0..items.len() {
@@ -72,7 +72,7 @@ priv struct EditButtons {
     lang: freemix.ui.GuideLanguage = .En
 }
 
-priv fn edit_buttons(root: Ref, picks: Ref, what: str, save: i64, top: f64) -> EditButtons needs { OutputKit } {
+priv fn edit_buttons(root: Ref, picks: Ref, what: str, save: i64, top: f64) -> EditButtons needs { OutputKit, StudioWords } {
     let apply = push_button(root, picks, "Save ${what}", save, spot(15.0, top, 131.0, 28.0))
     let revert = push_button(root, picks, "Reload", save + 2, spot(147.0, top, 92.0, 28.0))
     let clear = push_button(root, picks, "Clear", save + 1, spot(240.0, top, 98.0, 28.0))
@@ -85,7 +85,7 @@ priv fn edit_buttons(root: Ref, picks: Ref, what: str, save: i64, top: f64) -> E
 }
 
 priv fn paint_edit(mut b: EditButtons, view: freemix.studio_admin.OutputView, now: u64, saved: bool,
-    changed: bool, issue: str, tip: str) needs { OutputKit } {
+    changed: bool, issue: str, tip: str) needs { OutputKit, StudioWords } {
     let stale = b.revision != view.revision
     let editable = view.online && view.edit_refusal.is_none() && !view.busy
     if now >= b.armed_until || !editable || stale || !saved { b.armed_until = 0 }
@@ -140,7 +140,7 @@ priv struct RouteEditor {
     initial: Option<freemix.protocol.WireLogicalOutputConfig> = .None
 }
 
-priv fn route_field(root: Ref, name: str, help: str, x: f64, top: f64, width: f64) -> Ref needs { OutputKit } {
+priv fn route_field(root: Ref, name: str, help: str, x: f64, top: f64, width: f64) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.field_class()), spot(x, top, width, 22.0)))
     OutputKit.speak(view, words(name))
     OutputKit.tip(view, words(help))
@@ -148,19 +148,19 @@ priv fn route_field(root: Ref, name: str, help: str, x: f64, top: f64, width: f6
     view
 }
 
-priv fn caption_at(root: Ref, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
+priv fn caption_at(root: Ref, x: f64, top: f64, w: f64, title: str) needs { OutputKit, StudioWords } {
     let line = text_line(root, x, top, w)
     put(mut line, title)
 }
 
 /// The same, kept in `faces` so that it follows the window's language.
-priv fn face_at(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
+priv fn face_at(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, title: str) needs { OutputKit, StudioWords } {
     let line = text_line(root, x, top, w)
     put(mut line, title)
     faces.push(Face { view: line.view, text: guide_label_text(title) })
 }
 
-priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit } {
+priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit, StudioWords } {
     let faces: Vec<Face> = []
     heading(root, mut faces, 66.0, "Logical outputs")
     let summaries: Vec<TextLine> = []
@@ -208,7 +208,7 @@ priv fn draft_route(e: RouteEditor) -> Option<freemix.protocol.WireLogicalOutput
 }
 
 priv fn load_route(mut e: RouteEditor, view: freemix.studio_admin.OutputView, number: u8,
-    saved: Option<freemix.protocol.WireLogicalOutputConfig>) needs { OutputKit } {
+    saved: Option<freemix.protocol.WireLogicalOutputConfig>) needs { OutputKit, StudioWords } {
     let outputs: Vec<(u64, str)> = []
     let sources: Vec<(str, str)> = [("program", "Program"), ("preview", "Preview"), ("grid", "Grid")]
     let buses: Vec<(str, str)> = [("master", "Master"), ("follow", "Follow video")]
@@ -252,13 +252,13 @@ priv fn load_route(mut e: RouteEditor, view: freemix.studio_admin.OutputView, nu
     pick_value(e.source, source)
     pick_value(e.audio, audio)
     pick_value(e.overlays, policy)
-    OutputKit.set_text(e.cells, words(cells))
-    OutputKit.set_text(e.channels, words(channels))
+    OutputKit.set_text(e.cells, given(cells))
+    OutputKit.set_text(e.channels, given(channels))
     e.initial = draft_route(e)
     reset_edit(mut e.edit, view.revision)
 }
 
-priv fn paint_logical(mut e: RouteEditor, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_logical(mut e: RouteEditor, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     let number = route_number(e)
     let saved: Option<freemix.protocol.WireLogicalOutputConfig> = .None
     for i in 0..4 {
@@ -307,7 +307,7 @@ priv fn check_grid_choices(view: freemix.studio_admin.OutputView, cells: [freemi
 }
 
 priv fn paint_routes(mut p: RoutePanel, view: freemix.studio_admin.OutputView, inventory: Option<freemix.protocol.DisplayInventory>,
-    problem: str, now: u64) needs { OutputKit } {
+    problem: str, now: u64) needs { OutputKit, StudioWords } {
     paint_logical(mut p.routes, view, now)
     paint_physical(mut p.screens, view, inventory, problem, now)
 }

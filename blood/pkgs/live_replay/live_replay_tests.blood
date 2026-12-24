@@ -252,7 +252,9 @@ test "marks, decks and protected reels" {
             assert again.store.state.reels.len() == 1 && again.store.status().protected_bytes > 0
             assert did(mut again, .RemoveReel { reel: freemix.replay.ReelId { value: 1 } })
             assert did(mut again, .RemoveEvent { event })
-            assert again.store.status().protected_bytes == 0
+            // Undo still holds the media, until the space is needed.
+            assert again.store.status().protected_bytes > 0
+            assert freemix.replay.ReplayState.free_deleted(mut again.store.state) && again.store.status().protected_bytes == 0
         }
     }
 }

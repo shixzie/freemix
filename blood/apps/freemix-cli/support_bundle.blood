@@ -163,7 +163,9 @@ priv fn write_support(out: str, archive: freemix.observability.SupportArchive) n
         let parts: Vec<(str, str)> = []
         for file in archive.files { parts.push((file.name.clone(), file.text.clone())) }
         let bytes = freemix.presentations.write_stored_zip(parts)
-        std.sys.Fs.write_atomic(out, bytes.view_of()) catch { _ => fail CliFailure.domain("cannot write the support bundle") }
+        // A file can have taken the name while the bundle was made.
+        let made = freemix.persistence.create_new_file(out, bytes.view_of()) catch { _ => fail CliFailure.domain("cannot write the support bundle") }
+        if !made { fail CliFailure.domain("the destination already exists; nothing was written") }
         return
     }
     let draft = "${out}.partial"

@@ -179,3 +179,99 @@ test "data live: chat rows from a stream reach the title, newest first, and a lo
         }
     }
 }
+
+test "data live: the desk counts pushes that were refused at the door" {
+    let launch = feed_launch("live")?
+    launch.run = 997
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        fd_open(mut desk, launch, show)
+        let body = std.bytes.of_str(FEED_ROWS)
+        assert DataFeeds.push("live", 6_500, feed_sign("web", 6_500, FEED_ROWS), body.view_of(), 600, 6_500) is .Unauthorized
+        assert DataFeeds.push("live", 6_000, feed_sign("live", 6_000, FEED_ROWS), body.view_of(), 700, 6_500) is .Replayed
+        assert DataFeeds.push("live", 90, feed_sign("live", 90, FEED_ROWS), body.view_of(), 800, 6_500) is .OutOfWindow
+        feed_turn_at(mut desk, launch, 900)
+        let .Some(page) = fd_ask(show, fd_caller(.Graphics), .Sources { start: 0 }) else { return assert false }
+        let .Sources { rows, .. } = page.reply else { return assert false }
+        assert rows[1].id == "live" && rows[1].status == "fresh" && rows[1].detail is .Some(d) && d.refused_pushes == 3
+    }
+}
+
+test "data live: a mapping that waits for an operator still waits after a restart, until it is resumed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let tmp = std.test.TempDir.with_prefix("fm-holds")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = "${std.test.TempDir.path(tmp)}/feeds"
+        let core = fd_core(feed_show(4, 9))
+        let name = freemix.titles.FieldId.new(1)
+        for run in 0..4u64 {
+            let launch = feed_launch("live")?
+            launch.run = 700 + run
+            // A daemon takes a new log identity on every start.
+            core.server.log_id = "log-${run}"
+            restore_feed_holds(mut launch, state)?
+            assert launch.holds.len() == (if run == 1 || run == 2 { 1 } else { 0 })
+            provide { DataFeeds.Live(launch) } {
+                let desk = FeedDesk { holds: launch.holds.clone(), saved: launch.holds.clone() }
+                DataFeeds.open_pushes(0)
+                // Before the title is ready the hold is kept, not dropped.
+                feed_turn_at(mut desk, launch, 0)
+                save_feed_holds(mut desk, launch, 0)
+                assert desk.holds == launch.holds
+                DataFeeds.bind(feed_targets(DataFeeds.wanted(), core.show()))
+                let stamp = 6_000 + run
+                let body = "name,score\nRow${run},3\n"
+                assert DataFeeds.push("live", stamp, feed_sign("live", stamp, body), std.bytes.of_str(body).view_of(), 0, 6_000) is .Queued
+                if run == 0 {
+                    feed_turn_at(mut desk, launch, 10)
+                    // An operator writes between the read and the frame.
+                    let input = freemix.types.InputId { value: 7 }
+                    let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: 9,
+                        fields: [freemix.titles.FieldUpdate.new(name, .Text("Manual"))] }
+                    assert freemix.control.submit_feed_fields(mut core, input, 4, 500, write).is_none()
+                    assert tick_feeds(mut core, 10) == 1
+                }
+                feed_turn_at(mut desk, launch, 200)
+                assert tick_feeds(mut core, 210) == 0
+                let shown = if run == 3 { "Row3" } else { "Manual" }
+                assert core.show().titles[0].runtime.value(name) == .Some(.Text(shown))
+                if run == 2 {
+                    assert DataFeeds.resume("lower", core.show().titles[0].runtime.revision())
+                    feed_turn_at(mut desk, launch, 300)
+                    assert tick_feeds(mut core, 310) == 0
+                    assert core.show().titles[0].runtime.value(name) == .Some(.Text("Row2"))
+                }
+                save_feed_holds(mut desk, launch, 400)
+            }
+        }
+        let launch = feed_launch("live")?
+        restore_feed_holds(mut launch, state)?
+        let .Some(path) = launch.holds_file.clone() else { return assert false }
+        let link = launch.links[0].clone()
+        let kept = FeedHold { mapping: "lower", input: 7, template: link.template_uri.clone(), reason: "conflict" }
+        assert feed_hold_of([kept.clone()], link) is .Some(_)
+        for other in [FeedHold { mapping: "x", ..kept.clone() }, FeedHold { input: 8, ..kept.clone() }, FeedHold { template: "asset://titles/o.fmtitle", ..kept.clone() }] {
+            assert feed_hold_of([other.clone()], link) is .None
+        }
+        for text in ["{", "{\"version\":2,\"held\":[]}", "{\"version\":1,\"held\":[{\"mapping\":\"lower\",\"input\":7,\"template\":\"t\",\"reason\":\"why\"}]}"] {
+            freemix.persistence.replace_private(path, std.bytes.of_str(text).view_of())?
+            assert (try restore_feed_holds(mut launch, state)) is .Err(.Holds)
+        }
+    }
+}
+
+test "data live: a title made in the designer needs no template, and a named one must be an asset" {
+    for (template, wanted) in [("", "ok"), ("\"template\":\"\",", "ok"), ("\"template\":\"asset://titles/a.fmtitle\",", "ok"),
+        ("\"template\":\"/etc/passwd\",", "refused"), ("\"template\":\"asset://../a\",", "refused")] {
+        let text = "{\"version\":1,\"sources\":[{\"id\":\"s\",\"postgres\":{${DLT_DB},\"query\":\"SELECT name FROM game\"}}],\"titles\":[{\"id\":\"lower\",\"source\":\"s\",\"input\":7,${template}\"fields\":[{\"field\":1,\"column\":\"name\",\"kind\":\"text\"}],\"row\":0}]}"
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            feed_env()
+            std.sys.Env.Test.set("FREEMIXD_FEED_DB", "pencil-Pw1")
+            let got = match (try plan_feeds(std.bytes.of_str(text).view_of(), "/show.freemix", feed_logins())) {
+                .Ok(_) => "ok", .Err(.Title { problem: .Template, .. }) => "refused", .Err(_) => "other",
+            }
+            assert got == wanted
+        }
+    }
+}

@@ -20,14 +20,14 @@ pub enum StudioCliCommand {
 
 @derive(Copy, Eq, Show)
 pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts }
 
 // Each also has a `-snapshot` form with a PNG path. The Devices page is
 // `--pairing`, because `--devices` opens the panel of the switcher window.
-priv const OUTPUT_PAGE_FLAGS: [str; 30] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+priv const OUTPUT_PAGE_FLAGS: [str; 35] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
     "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad",
     "--virtual-set", "--plugins", "--pairing", "--clocks", "--mics", "--scoreboard",
-    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser"]
+    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser", "--feeds", "--surfaces", "--capture-nodes", "--statistics", "--scripts"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -64,6 +64,11 @@ priv fn output_page(arg: str) -> OutputPage {
         "--media-lists" | "--media-lists-snapshot" => .MediaLists,
         "--templates" | "--templates-snapshot" => .Templates,
         "--browser" | "--browser-snapshot" => .Browser,
+        "--statistics" | "--statistics-snapshot" => .Statistics,
+        "--feeds" | "--feeds-snapshot" => .Feeds,
+        "--capture-nodes" | "--capture-nodes-snapshot" => .Nodes,
+        "--surfaces" | "--surfaces-snapshot" => .Surfaces,
+        "--scripts" | "--scripts-snapshot" => .Scripts,
         _ => .Controls,
     }
 }
@@ -274,7 +279,7 @@ pub fn bundle_path(path: str) -> str {
 priv fn take_replay_grant(mut grants: freemix.studio.StudioDaemonGrants, args: Vec<str>, at: u64) -> Option<u64> fails { StudioUsageError } {
     let option = args[at].clone()
     let repeats = option == "--allow-replay"
-    if !repeats && option != "--replay-dir" && option != "--replay-export-dir" && option != "--replay-max-mib" { return .None }
+    if !repeats && option != "--replay-dir" && option != "--replay-export-dir" && option != "--replay-music-dir" && option != "--replay-max-mib" { return .None }
     if !repeats && grants.has(option) { fail StudioUsageError { message: "option ${option} was provided more than once" } }
     if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
         fail StudioUsageError { message: "missing value for ${option}" }
@@ -304,7 +309,7 @@ priv fn check_replay_grants(grants: freemix.studio.StudioDaemonGrants) fails { S
                 cameras.push(id)
             }
             "--replay-dir" | "--replay-export-dir" => dirs.push(bundle_path(grants.args[i + 1])),
-            "--replay-max-mib" => any = true,
+            "--replay-max-mib" | "--replay-music-dir" => any = true,
             _ => (),
         }
     }
@@ -633,6 +638,11 @@ pub fn help_text() -> str {
     out.push("  --media-lists      Edit the items of media list inputs and cue them\n")
     out.push("  --templates        Design title templates and their fields\n")
     out.push("  --browser          Control the browser pages approved at launch\n")
+    out.push("  --statistics       Counters, alerts and the support bundle of this station\n")
+    out.push("  --scripts          Run, stop, save and watch the project's scripts\n")
+    out.push("  --feeds            Preview, step and check the data feeds granted at launch\n")
+    out.push("  --capture-nodes    Pair other machines that send cameras or screens, and end it\n")
+    out.push("  --surfaces         Set up MIDI controllers and what their controls do\n")
     out.push("  --shortcuts-snapshot <png> | --designer-snapshot <png> | --titles-snapshot <png>\n")
     out.push("  --mixer-snapshot <png> | --cues-snapshot <png>\n")
     out.push("  --keyframes-snapshot <png> | --guests-snapshot <png> | --quad-snapshot <png>\n")
@@ -641,7 +651,8 @@ pub fn help_text() -> str {
     out.push("  --settings-snapshot <png> | --grades-snapshot <png> | --dsp-snapshot <png>\n")
     out.push("  --triggers-snapshot <png> | --overlays-snapshot <png> | --highlights-snapshot <png>\n")
     out.push("  --cue-author-snapshot <png> | --media-lists-snapshot <png> | --templates-snapshot <png>\n")
-    out.push("  --browser-snapshot <png>\n")
+    out.push("  --browser-snapshot <png> | --feeds-snapshot <png> | --surfaces-snapshot <png> | --scripts-snapshot <png>\n")
+    out.push("  --capture-nodes-snapshot <png> | --statistics-snapshot <png>\n")
     out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
     out.push("                     stays offline and shows no guest. A Devices screenshot asks for\n")
     out.push("                     nothing and shows no code, address or device. A Settings\n")
@@ -687,7 +698,7 @@ pub fn help_text() -> str {
     out.push("    --diagnostic-capture-inventory <tsv> (synthetic cameras; needs --allow-capture),\n")
     out.push("    --camera-helper <absolute-path> (trusted AVFoundation helper; needs --allow-capture),\n")
     out.push("    --allow-replay <id> (up to 8), --replay-dir <dir>, --replay-export-dir <dir>,\n")
-    out.push("    --replay-max-mib <n>. The export directory must exist\n")
+    out.push("    --replay-music-dir <dir>, --replay-max-mib <n>. The export directory must exist\n")
     out.push("  An existing movie is kept: the daemon records to <name>-2, then <name>-3\n")
     out.push("  --web-state-dir also turns on device pairing for --devices\n\n")
     out.push("Session options:\n")
@@ -761,6 +772,7 @@ pub fn operator_help_text() -> str {
     out.push("  lan <on|off> | lan source <program|output> | lan viewers <1-32> | lan pin <set|clear>\n")
     out.push(WALL_USAGE)
     out.push(DECK_USAGE)
+    out.push(SLIDES_USAGE)
     out.push("  undo | redo                        undo or redo the last show edit\n")
     out.push("  help                               this help\n")
     out.push("  quit | exit                        leave the console\n")

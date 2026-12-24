@@ -79,6 +79,7 @@ priv struct SceneDraw {
     slot: u64
     width: u32
     height: u32
+    content: Option<freemix.compositor.PictureKey> = .None
     params: [u32; 29]
 }
 
@@ -146,7 +147,7 @@ priv fn scene_draws(plan: freemix.compositor.RenderPlan, frames: [freemix.types.
             .Deg270 => 3
         }
         draws.push(SceneDraw {
-            slot: layer.source_slot, width: (x1 - x0).to_u32(), height: (y1 - y0).to_u32(),
+            slot: layer.source_slot, content: layer.content, width: (x1 - x0).to_u32(), height: (y1 - y0).to_u32(),
             params: [
                 bits(x0), bits(y0), plan.width.to_u32(),
                 bits(layer.translation_x), bits(layer.translation_y), fw.to_u32(), fh.to_u32(), w.to_u32(), h.to_u32(), turn,
@@ -206,7 +207,8 @@ priv fn scene_render(
                 let need = f.data.len()
                 if need > e.limit { fail MetalError.FrameTooLarge { bytes: need, limit: e.limit } }
                 let dims = MetalSize { width: f.format.dims.width.to_u32(), height: f.format.dims.height.to_u32() }
-                let i = resident(mut e, dims, need, MetalFrame { pixels: f.data }, pinned)?
+                let key: Option<MetalFrameKey> = if draws[end].content is .Some(k) { .Some(MetalFrameKey { source: k.high, generation: k.low }) } else { .None }
+                let i = resident(mut e, dims, need, MetalFrame { pixels: f.data, key }, pinned)?
                 pinned.push(i)
                 placed.push((slot, i))
             }

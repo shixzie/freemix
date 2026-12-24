@@ -1,0 +1,141 @@
+namespace freemix.io
+
+/// The greeting of a little-endian server with one 24-bit screen.
+priv fn x11t_setup(order: u8 = 0, red: u32 = 0xff_0000) -> Vec<u8> {
+    let b: Vec<u8> = [1, 0, 11, 0, 0, 0, 0, 0]
+    for word in [1u32, 0x20_0000, 0x1f_ffff, 256] { b.push_u32_le(word) }
+    b.push_u16_le(3)
+    b.push_u16_le(65535)
+    b.push_bytes([1, 2, order, 0, 32, 32, 8, 255, 0, 0, 0, 0])
+    b.push_bytes([('X'), 'v', 'f', 0, 1, 1, 32, 0, 0, 0, 0, 0, 24, 32, 32, 0, 0, 0, 0, 0])
+    for word in [0x50fu32, 0x20, 0xff_ffff, 0, 0] { b.push_u32_le(word) }
+    for side in [800u16, 600, 200, 150, 1, 1] { b.push_u16_le(side) }
+    b.push_u32_le(0x21)
+    b.push_bytes([0, 0, 24, 1, 24, 0, 1, 0, 0, 0, 0, 0])
+    for word in [0x21u32, 0x100_0804, red, 0xff00, 0xff, 0] { b.push_u32_le(word) }
+    b.put_u16_le(6, ((b.len() - 8) / 4).to_u16())
+    b
+}
+
+priv fn x11t_reply(detail: u8, sequence: u16, head: [u32], data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [1, detail]
+    b.push_u16_le(sequence)
+    b.push_u32_le((data.len() / 4).to_u32())
+    for word in head { b.push_u32_le(word) }
+    while b.len() < 32 { b.push(0) }
+    b.push_bytes(data)
+    b
+}
+
+priv fn x11t_error(code: u8, sequence: u16) -> Vec<u8> {
+    let b: Vec<u8> = [0, code]
+    b.push_u16_le(sequence)
+    while b.len() < 32 { b.push(0) }
+    b
+}
+
+/// A client that is ready to ask, with the pointer extension at 138.
+priv fn x11t_ready(window: u32) -> X11Client fails { X11Fault } {
+    let c = x11_client(0, window, X11Area { x: 10, y: 20, width: 2, height: 2 }, true, .None)
+    c.inbox.push_bytes(x11t_setup())
+    c.inbox.push_bytes(x11t_reply(0, 1, [0x8a01], []))
+    c.inbox.push_bytes(x11t_reply(0, 2, [4, 0], []))
+    c.advance()?
+    c.outbox = []
+    move c
+}
+
+test "x11 capture: one picture is asked for, and the pointer lands on its pixel in a moved window" {
+    let c = x11t_ready(0x20_0000)?
+    assert c.stage == .Idle && c.root == 0x50f
+    c.shoot()
+    c.shoot()
+    // Where the window is, the pointer, and the picture; the second call waits for the first.
+    assert c.outbox.len() == 16 + 4 + 20 && c.outbox[0] == 40 && c.outbox[16] == 138 && c.outbox[20] == 73
+    assert std.bytes.load_u32_le(c.outbox, 24) == 0x20_0000 && std.bytes.load_u16_le(c.outbox, 28) == 10 && std.bytes.load_u16_le(c.outbox, 34) == 2
+    // The window is at 100,50; the pointer's tip at 113,72 with the hot spot at 2,1. So its one pixel
+    // is at 111,71 on the screen, which is 1,1 of the picture.
+    c.inbox.push_bytes(x11t_reply(1, 3, [0, 50u32 << 16 | 100], []))
+    c.inbox.push_bytes(x11t_reply(0, 4, [72u32 << 16 | 113, 1u32 << 16 | 1, 1u32 << 16 | 2, 9], [10, 20, 30, 128]))
+    let pixels: Vec<u8> = Vec.filled(16, 100u8)
+    c.inbox.push_bytes(x11t_reply(24, 5, [0x21], pixels))
+    c.advance()?
+    let .Some(picture) = c.picture.take() else { assert false; return }
+    assert picture[0..12].to_vec() == Vec.filled(12, 100u8) && picture[12..15].to_vec() == [60u8, 70, 80].to_vec()
+    assert c.stage == .Idle && c.inbox.is_empty()
+}
+
+test "x11 capture: a moved window costs one picture and a closed one ends the capture" {
+    let c = x11t_ready(0x20_0000)?
+    c.shoot()
+    // An event may come between the replies.
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 34
+    c.inbox.push_bytes(event)
+    c.inbox.push_bytes(x11t_reply(1, 3, [0, 0], []))
+    c.inbox.push_bytes(x11t_error(8, 4))
+    c.inbox.push_bytes(x11t_error(8, 5))
+    c.advance()?
+    assert c.stage == .Idle && c.missed == 1 && c.picture.is_none()
+    c.shoot()
+    c.inbox.push_bytes(x11t_error(3, 6))
+    assert (try c.advance()) is .Err(.Gone)
+}
+
+test "x11 capture: hostile and foreign servers are refused by kind" {
+    let area = X11Area { x: 0, y: 0, width: 2, height: 2 }
+    let good = x11t_setup()
+    for size in 0..good.len() {
+        let c = x11_client(0, 0, area, false, .None)
+        c.inbox.push_bytes(good[0..size])
+        c.advance()?
+        assert c.stage == .Setup
+        // The same cut, but declared as complete.
+        if size >= 8 && size % 4 == 0 {
+            c.inbox.put_u16_le(6, ((size - 8) / 4).to_u16())
+            assert (try c.advance()) is .Err(.Malformed | .Unsupported)
+        }
+    }
+    for (bytes, fault) in [(x11t_setup(1), X11Fault.Unsupported), (x11t_setup(0, 0xff), X11Fault.Unsupported), ([0u8, 0, 11, 0, 0, 0, 0, 0].to_vec(), X11Fault.Refused)] {
+        let c = x11_client(0, 0, area, false, .None)
+        c.inbox.push_bytes(bytes)
+        assert (try c.advance()) is .Err(e) && e == fault
+    }
+    let second = x11_client(1, 0, area, false, .None)
+    second.inbox.push_bytes(good)
+    assert (try second.advance()) is .Err(.Unsupported)
+    // A reply of 16 GiB for four pixels, a reply to nothing, and one out of turn.
+    let c = x11t_ready(0)?
+    c.shoot()
+    let huge = x11t_reply(0, 3, [], [])
+    huge.put_u32_le(4, 0xffff_ffff)
+    c.inbox.push_bytes(huge)
+    assert (try c.advance()) is .Err(.Oversized)
+    let idle = x11t_ready(0)?
+    idle.inbox.push_bytes(x11t_reply(0, 3, [], []))
+    assert (try idle.advance()) is .Err(.Malformed)
+    let turn = x11t_ready(0)?
+    turn.shoot()
+    turn.inbox.push_bytes(x11t_reply(24, 4, [], Vec.filled(16, 0u8)))
+    assert (try turn.advance()) is .Err(.Malformed)
+}
+
+priv fn x11t_entry(mut out: Vec<u8>, family: u16, host: str, number: str, name: str, data: [u8]) {
+    out.push_u16_be(family)
+    for part in [std.bytes.of_str(host), std.bytes.of_str(number), std.bytes.of_str(name), data.to_vec()] {
+        out.push_u16_be(part.len().to_u16())
+        out.push_bytes(part)
+    }
+}
+
+test "x11 capture: the cookie of this host and display is used, and no other" {
+    let file: Vec<u8> = []
+    x11t_entry(mut file, 256, "elsewhere", "1", "MIT-MAGIC-COOKIE-1", [1, 1])
+    x11t_entry(mut file, 256, "studio", "2", "MIT-MAGIC-COOKIE-1", [2, 2])
+    x11t_entry(mut file, 256, "studio", "1", "XDM-AUTHORIZATION-1", [3, 3])
+    x11t_entry(mut file, 256, "studio", "1", "MIT-MAGIC-COOKIE-1", [4, 5, 6])
+    assert x11_cookie(file, 1, "studio") == .Some([4u8, 5, 6].to_vec()) && x11_cookie(file, 3, "studio").is_none()
+    for size in 0..file.len() { let _ = x11_cookie(file[0..size], 1, "studio") }
+    let c = x11_client(0, 0, X11Area { x: 0, y: 0, width: 2, height: 2 }, false, .Some([4, 5, 6]))
+    assert c.outbox.len() == 12 + 20 + 4 && c.outbox[6] == 18 && c.outbox[8] == 3 && c.outbox[34] == 6
+}

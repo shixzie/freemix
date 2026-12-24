@@ -1,0 +1,94 @@
+namespace freemixd_main
+
+// Intercom channels in the daemon (AU-008): the channels of a show without
+// guests, and the sound that listen-only pages take.
+//
+//   guest_render --> channel lines --> IntercomFeeds --> any number of pages
+//
+// With guests or the talk desk, the lines are among those of `Talkback`. A
+// page only reads: it names a channel and the last packet it has, so a slow
+// or lost page costs nobody else anything, and nothing comes back from it.
+
+/// Packets kept for each channel: 200 ms. A page that is later loses sound.
+priv const INTERCOM_KEEP: u64 = 10
+
+/// 20 ms of interleaved stereo at 48 kHz.
+priv struct IntercomPacket {
+    /// Counts up from 1 without gaps.
+    serial: u64
+    /// In the mixer's own samples; it jumps where a tick failed.
+    first_frame: u64
+    samples: Vec<f32>
+}
+
+priv struct IntercomFeed {
+    channel: u8
+    serial: u64 = 0
+    packets: Vec<IntercomPacket> = []
+    open: Vec<f32> = []
+    open_frame: u64 = 0
+}
+
+priv struct IntercomFeeds { rows: Vec<IntercomFeed> = [] }
+
+priv struct IntercomBooth {
+    lines: freemix.live_audio.Returns = freemix.live_audio.Returns.new()
+    feeds: IntercomFeeds = IntercomFeeds {}
+}
+
+/// The mix of a show without guests and talk desk.
+priv fn render_booth(mut live: MediaState, mut mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState,
+    project: freemix.model.Project, sources: [freemix.live_audio.SourceBlock]) -> freemix.live_audio.RenderReport
+    fails { freemix.live_audio.RenderError } {
+    if show.intercom.is_empty() {
+        live.intercom.lines.clear()
+        return mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
+    }
+    mixer.render_with_intercom(project, show, sources, live.stingers.tracks, mut live.listeners, mut live.intercom.lines, [], [], [])?
+}
+
+/// After a tick that was mixed. A channel that no page may carry has no feed,
+/// and one that loses the permission has none from this tick on.
+priv fn feed_intercom(mut feeds: IntercomFeeds, show: freemix.engine.ShowState, lines: freemix.live_audio.Returns,
+    report: freemix.live_audio.RenderReport) {
+    if feeds.rows.is_empty() && show.intercom.is_empty() { return }
+    feeds.rows.retain { row => show.intercom.any { c => c.number == row.channel && c.page } }
+    for c in show.intercom {
+        if !c.page { continue }
+        if !(feeds.rows.any { row => row.channel == c.number }) { feeds.rows.push(IntercomFeed { channel: c.number }) }
+        for row in mut feeds.rows {
+            if row.channel != c.number { continue }
+            if lines.block(freemix.live_audio.intercom_line(c.number), 0) is .Some(block) { push_intercom(mut row, block, report.first_sample) }
+        }
+    }
+}
+
+priv fn push_intercom(mut row: IntercomFeed, block: [f32], first: u64) {
+    if row.open_frame + row.open.len() / 2 != first {
+        row.open.clear()
+        row.open_frame = first
+    }
+    for v in block { row.open.push(ear_sample(v)) }
+    while row.open.len() >= TALK_PACKET * 2 {
+        row.serial += 1
+        row.packets.push(IntercomPacket { serial: row.serial, first_frame: row.open_frame, samples: row.open[0..TALK_PACKET * 2].to_vec() })
+        row.open.drop_front(TALK_PACKET * 2)
+        row.open_frame += TALK_PACKET
+        if row.packets.len() > INTERCOM_KEEP { let _ = row.packets.try_remove(0) }
+    }
+}
+
+/// The oldest packet after `after` that is still here; 0 starts with the
+/// newest, so a page that joins hears now. `None` also for a channel that no
+/// page may carry.
+priv fn intercom_packet(feeds: IntercomFeeds, channel: u8, after: u64) -> Option<IntercomPacket> {
+    for row in feeds.rows {
+        if row.channel != channel { continue }
+        for p in row.packets {
+            if p.serial > after && (after != 0 || p.serial == row.serial) {
+                return .Some(IntercomPacket { serial: p.serial, first_frame: p.first_frame, samples: p.samples.clone() })
+            }
+        }
+    }
+    .None
+}

@@ -296,7 +296,7 @@ test "browser title: pages list titles and show only exposed fields in both lang
                 assert !std.text.contains(html, "hidden-value") && !std.text.contains(html, "Secret cue") && !std.text.contains(html, "name='v2'")
                 assert !std.text.contains(html, "private-project") && !std.text.contains(html, "director")
                 assert std.text.contains(html, "Guest&#39;s name") && std.text.contains(html, "Lower &lt;third&gt;")
-                assert std.text.contains(html, "<textarea name='v1' rows='2'>\nAna &lt;b&gt;\n&quot;Host&quot;</textarea>")
+                assert std.text.contains(html, " name='v1' rows='2'>\nAna &lt;b&gt;\n&quot;Host&quot;</textarea>")
                 assert std.text.contains(html, "name='v3' value='-7'")
                 assert std.text.contains(html, "type='color' name='v4' value='#ff0010'") && std.text.contains(html, "max='255' value='128'")
                 assert std.text.contains(html, "an image that browsers are not shown")

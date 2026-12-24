@@ -1,0 +1,81 @@
+namespace freemix.protocol
+
+// What a GO would do, shown before it is pressed (RC-017). As in the rows of
+// a list, a step is named by its kind and the input it acts on, never by the
+// title text it writes.
+
+pub const MAX_CUE_PREVIEW_STEPS: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueGoStep {
+    /// Frames after the GO.
+    pub in_frames: u64
+    pub list: u64
+    pub cue: u64
+    /// From 0, as in the rows of the list.
+    pub step: u32
+    pub does: ShortcutStep
+    pub input: Option<WireInputId>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueGoOverlay { pub channel: u8, pub input: WireInputId }
+
+@derive(Eq, Show, std.Json)
+pub struct CueGoPicture {
+    pub preview: Option<WireInputId>
+    pub program: Option<WireInputId>
+    pub overlays: Vec<CueGoOverlay>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueGoFault { pub in_frames: u64, pub list: u64, pub cue: u64, pub step: u32, pub issue: str }
+
+@derive(Eq, Show, std.Json)
+pub struct CueGoPreview {
+    pub list: u64
+    /// The cue it would fire: the one asked for, or the one on standby.
+    pub cue: Option<u64>
+    /// Why the GO would be refused now. Then there are no steps.
+    pub refused: Option<str>
+    pub needs: CueDeskNeeds
+    /// In the order they run.
+    pub steps: Vec<CueGoStep>
+    /// It runs on for longer than `steps` tells.
+    pub more: bool
+    /// A later step that would fail as the show is now.
+    pub fault: Option<CueGoFault>
+    pub before: CueGoPicture
+    /// Once what the GO starts at once is over, or its first wait is.
+    pub now: CueGoPicture
+    /// After the last step.
+    pub after: CueGoPicture
+    /// On standby once every step has run.
+    pub standby: Option<u64>
+}
+
+priv fn bad_go_preview() -> WireError { .InvalidField { field: "preview", value: "invalid cue preview" } }
+
+priv fn CueGoPicture.fits(p: CueGoPicture) -> bool {
+    for id in [p.preview, p.program] { if id is .Some(input) && input.value == 0 { return false } }
+    if p.overlays.len() > 8 { return false }
+    for o in p.overlays { if o.channel == 0 || o.channel > 8 || o.input.value == 0 { return false } }
+    true
+}
+
+pub fn CueGoPreview.validate(p: CueGoPreview) fails { WireError } {
+    if p.list == 0 || p.cue == .Some(0) || p.standby == .Some(0) || p.steps.len() > MAX_CUE_PREVIEW_STEPS { fail bad_go_preview() }
+    check_cue_issue(p.refused)?
+    check_cue_issue(p.needs.blocked)?
+    if p.refused.is_some() && (!p.steps.is_empty() || p.more || p.fault.is_some()) { fail bad_go_preview() }
+    let last = 0u64
+    for s in p.steps {
+        if s.list == 0 || s.cue == 0 || s.step.to_u64() >= MAX_CUE_ACTIONS || s.in_frames < last || s.input == .Some(WireInputId { value: 0 }) { fail bad_go_preview() }
+        last = s.in_frames
+    }
+    if p.fault is .Some(f) {
+        if f.list == 0 || f.step.to_u64() > MAX_CUE_ACTIONS { fail bad_go_preview() }
+        check_cue_issue(.Some(f.issue.clone()))?
+    }
+    if !p.before.fits() || !p.now.fits() || !p.after.fits() { fail bad_go_preview() }
+}

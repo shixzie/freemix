@@ -1,0 +1,78 @@
+namespace freemixd_main
+
+pub const VMIX_ROLE_HELP: str = "  --vmix-tcp-role ROLE           what every local process may do over vMix TCP: operator (default),\n                                viewer, graphics, or operator+graphics to cut and also edit titles,\n                                layers, lists and inputs. Never admin. Needs --vmix-listen\n"
+
+priv const VMIX_ROLE_OPTION: str = "--vmix-tcp-role"
+
+/// A vMix TCP client proves no identity, so whoever starts the daemon says
+/// what the whole listener may do. No single role below Admin both cuts and
+/// edits. Rather than Admin, which would add everything else it may do, a
+/// controller gets the two roles by name: the authority checks each function
+/// as the operator first and, only if that role may not, as graphics. The
+/// listener is bound to 127.0.0.1 and cannot be bound elsewhere, so there is
+/// no list of allowed addresses.
+@derive(Copy, Eq, Show)
+pub enum VmixTcpRole {
+    Viewer
+    Graphics
+    Operator
+    OperatorGraphics
+}
+
+pub fn VmixTcpRole.word(role: VmixTcpRole) -> str {
+    match role {
+        .Viewer => "viewer",
+        .Graphics => "graphics",
+        .Operator => "operator",
+        .OperatorGraphics => "operator+graphics",
+    }
+}
+
+/// The local vMix clients as operator (or viewer), and as graphics.
+pub const VMIX_PRINCIPAL_ID: u64 = 3
+pub const VMIX_GRAPHICS_PRINCIPAL_ID: u64 = 8
+
+priv fn vmix_role_error(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// Takes `--vmix-tcp-role` out of `args` and returns the rest with its value.
+pub fn take_vmix_role_option(args: Vec<str>) -> (Vec<str>, Option<VmixTcpRole>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let role: Option<VmixTcpRole> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${VMIX_ROLE_OPTION}=")
+        if raw != VMIX_ROLE_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        if role.is_some() { fail vmix_role_error("duplicate option `--vmix-tcp-role`") }
+        let value: str = ""
+        if joined {
+            value = raw[VMIX_ROLE_OPTION.len() + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        role = .Some(match value {
+            "" => fail vmix_role_error("missing value for --vmix-tcp-role"),
+            "viewer" => VmixTcpRole.Viewer,
+            "graphics" => .Graphics,
+            "operator" => .Operator,
+            "operator+graphics" => .OperatorGraphics,
+            "admin" => fail vmix_role_error("--vmix-tcp-role never grants admin; operator+graphics both cuts and edits"),
+            _ => fail vmix_role_error("--vmix-tcp-role expects viewer, operator, graphics or operator+graphics"),
+        })
+    }
+    (rest, role)
+}
+
+/// A grant that nothing would use is a mistake in the launch.
+pub fn check_vmix_role_option(role: Option<VmixTcpRole>, ports: freemix.session_io.Ports) fails { freemix.daemon_arguments.ArgError } {
+    if role.is_some() && ports.vmix_tcp is .None {
+        fail vmix_role_error("--vmix-tcp-role requires --vmix-listen or --vmix-port")
+    }
+}

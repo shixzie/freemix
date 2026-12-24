@@ -33,6 +33,34 @@ pub enum BrowserFault {
     Approval
     Unresponsive
     Backlog
+    /// The page's scripts did not give up the processor for several seconds.
+    Hung
+    /// The page used more memory than its input may.
+    Memory
+    /// The browser engine ended by itself.
+    Engine
+    /// No browser engine is installed where the helper looks.
+    NoEngine
+}
+
+/// Why a helper ended, from its exit code. `ChromiumEnd.exit_code` makes these.
+priv fn browser_exit_fault(exit: freemix.process.ProcExit) -> BrowserFault {
+    match exit {
+        .Code { code } => match code { 20 | 21 => .Engine, 22 => .Hung, 23 => .Memory, 24 => .Unsandboxed, 25 => .NoEngine, _ => .Exited },
+        _ => .Exited,
+    }
+}
+
+/// How the host runs its helpers. All of it is the operator's.
+@derive(Eq)
+pub struct BrowserSettings {
+    /// The browser engine, when the helper should not look for one.
+    pub engine: Option<str> = .None
+    /// The folder for profiles, one inside it for each input.
+    pub space: str = ""
+    pub memory_mib: u64 = BROWSER_MEMORY_DEFAULT
+    /// Accepts pages outside the engine's sandbox, for a system without one.
+    pub bare: bool = false
 }
 
 pub fn BrowserFault.token(fault: BrowserFault) -> str {
@@ -41,6 +69,7 @@ pub fn BrowserFault.token(fault: BrowserFault) -> str {
         .Protocol => "protocol", .Handshake => "handshake", .Unsandboxed => "unsandboxed",
         .Approval => "approval_mode",
         .Unresponsive => "stalled", .Backlog => "backlog",
+        .Hung => "page_hung", .Memory => "page_memory", .Engine => "engine_ended", .NoEngine => "no_engine",
     }
 }
 
@@ -74,6 +103,8 @@ pub struct BrowserIsolateStatus {
     pub allowed: u64
     pub denied: u64
     pub stderr_bytes: u64
+    /// Sound was granted and the helper has none to give.
+    pub silent: bool = false
 }
 
 /// One show tick from one page.
@@ -116,6 +147,11 @@ priv struct Isolate {
     /// The helper has not read the newest navigation yet.
     loading: bool = false
     muted: bool = false
+    silent: bool = false
+    /// The next start clears the profile first.
+    wipe: bool = false
+    /// Its process ends at the next poll, by order.
+    leaving: bool = false
     ping_ms: u64 = 0
     ping_sent: Option<u64> = .None
     nonce: u64 = 0
@@ -153,14 +189,15 @@ priv struct Isolate {
 /// Every browser input of one show. Call `shutdown` before dropping it.
 pub struct BrowserIsolates {
     priv program: BrowserProgram
+    priv settings: BrowserSettings
     priv limits: BrowserLimits
     priv rows: Vec<Isolate>
     priv retiring: Vec<u64>
     priv turn: u64
 }
 
-pub fn BrowserIsolates.new(program: BrowserProgram) -> BrowserIsolates {
-    BrowserIsolates { program: program.clone(), limits: default_browser_limits(), rows: [], retiring: [], turn: 0 }
+pub fn BrowserIsolates.new(program: BrowserProgram, settings: BrowserSettings = BrowserSettings {}) -> BrowserIsolates {
+    BrowserIsolates { program: program.clone(), settings: settings.clone(), limits: default_browser_limits(), rows: [], retiring: [], turn: 0 }
 }
 
 /// Reserves an input. Nothing starts until `update` wants it.
@@ -305,6 +342,17 @@ priv fn send_active(mut s: Isolate) fails { BrowserFault } {
     post(mut s, BROWSER_OUT_ACTIVE, body)?
 }
 
+/// `private` opens this network to a page only where it lives, by host and port,
+/// and at the places listed with a port. Other ports of the same machine, such
+/// as this daemon's own, stay shut.
+priv fn private_place(s: Isolate, url: NormalizedUrl, addresses: Vec<std.sys.IpAddr>) -> bool {
+    if !(addresses.any { ip => is_private_ip(ip) }) { return true }
+    let .Some(place) = url_place(url) else { return false }
+    if s.grant.places.contains(place) { return true }
+    let home = NormalizedUrl.parse(s.history[0], DEFAULT_MAX_URL_BYTES) catch { _ => return false }
+    url_place(home) == .Some(place)
+}
+
 /// Applies the policy to one request, following the document's redirects.
 priv fn judge(mut s: Isolate, ask: WireAsk) -> bool {
     let limits = s.grant.network
@@ -341,6 +389,7 @@ priv fn judge(mut s: Isolate, ask: WireAsk) -> bool {
         // A name must arrive resolved, or its addresses could not be checked.
         if ask.addresses.is_empty() { return false }
         let _ = s.policy.check_resolved(url.as_str(), ask.addresses)?
+        if !private_place(s, url, ask.addresses) { return false }
         s.chain = chain
         true
     } catch { _ => false }
@@ -415,16 +464,17 @@ priv fn take_sound(mut s: Isolate, body: [u8], current: bool) fails { BrowserFau
     }
 }
 
-priv fn take_ready(mut s: Isolate, body: [u8], now_ms: u64) fails { BrowserFault } {
+priv fn take_ready(mut s: Isolate, body: [u8], bare: bool, now_ms: u64) fails { BrowserFault } {
     let r = std.bytes.Reader.new(body)
     if s.ready || wire_u32(mut r)? != BROWSER_WIRE_VERSION { fail BrowserFault.Handshake }
     let can = wire_u32(mut r)?
     let asks = can & (BROWSER_CAN_ASK | BROWSER_CAN_ASK_CONNECTION)
-    if can & BROWSER_CAN_SANDBOX == 0 || asks == 0 { fail BrowserFault.Unsandboxed }
+    if (can & BROWSER_CAN_SANDBOX == 0 && !bare) || asks == 0 { fail BrowserFault.Unsandboxed }
     if asks != (if s.grant.connections { BROWSER_CAN_ASK_CONNECTION } else { BROWSER_CAN_ASK }) { fail BrowserFault.Approval }
     if (s.grant.config.transparent_background && can & BROWSER_CAN_ALPHA == 0) ||
-        (s.grant.audio && can & BROWSER_CAN_AUDIO == 0) ||
         (s.grant.config.interaction == .Enabled && can & BROWSER_CAN_INTERACT == 0) { fail BrowserFault.Handshake }
+    // The picture is worth showing without its sound, but not without saying so.
+    s.silent = s.grant.audio && can & BROWSER_CAN_AUDIO == 0
     s.ready = true
     s.ping_ms = now_ms.saturating_add(PING_MS)
     send_config(mut s)?
@@ -432,9 +482,9 @@ priv fn take_ready(mut s: Isolate, body: [u8], now_ms: u64) fails { BrowserFault
     send_active(mut s)?
 }
 
-priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, now_ms: u64) fails { BrowserFault } {
+priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, bare: bool, now_ms: u64) fails { BrowserFault } {
     if head.kind == BROWSER_IN_READY {
-        take_ready(mut s, body, now_ms)?
+        take_ready(mut s, body, bare, now_ms)?
         return
     }
     if !s.ready { fail BrowserFault.Handshake }
@@ -543,21 +593,32 @@ priv fn check_deadlines(mut s: Isolate, now_ms: u64) fails { BrowserFault } {
     if s.reload_ms is .Some(at) && now_ms >= at { load_page(mut s, now_ms)? }
 }
 
+/// What only this helper needs to know. Other users cannot read it there.
+priv fn helper_environment(mut s: Isolate, settings: BrowserSettings) -> Vec<str> {
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C", "${BROWSER_ENV_INPUT}=${s.grant.input}", "${BROWSER_ENV_MEMORY}=${settings.memory_mib}"]
+    if !settings.space.is_empty() { env.push("${BROWSER_ENV_SPACE}=${settings.space}") }
+    if settings.engine is .Some(path) { env.push("${BROWSER_ENV_ENGINE}=${path}") }
+    if settings.bare { env.push("${BROWSER_ENV_SANDBOX}=off") }
+    if s.grant.keep { env.push("${BROWSER_ENV_PROFILE}=${if s.wipe { "renew" } else { "keep" }}") }
+    s.wipe = false
+    env
+}
+
 /// The page is never part of the command line: every helper starts alike.
-priv fn start_isolate(mut s: Isolate, program: BrowserProgram, now_ms: u64)
+priv fn start_isolate(mut s: Isolate, program: BrowserProgram, settings: BrowserSettings, now_ms: u64)
     needs { std.sys.Fs, freemix.process.Processes } fails { BrowserFault } {
     // Checked at every start, so a replaced file is not run.
     if (try std.sys.Fs.lstat(program.path)) != .Ok(program.stamp) { fail BrowserFault.Changed }
     let child = freemix.process.Processes.start(freemix.process.ProcSpec {
         program: program.path.clone(), args: [BROWSER_WIRE_ARGUMENT], cwd: .Some("/"),
-        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]), stdin: true, stdout: true, stderr_limit: 4096,
+        env: .Some(helper_environment(mut s, settings)), stdin: true, stdout: true, stderr_limit: 4096,
     }) catch { _ => fail BrowserFault.Launch }
     s.child = .Some(child)
     s.starts += 1
     s.started_ms = now_ms
 }
 
-priv fn drive(mut s: Isolate, program: BrowserProgram, max_url: u64, now_ms: u64, until: u64)
+priv fn drive(mut s: Isolate, program: BrowserProgram, settings: BrowserSettings, max_url: u64, now_ms: u64, until: u64)
     needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } fails { BrowserFault } {
     let .Some(child) = s.child else {
         match s.supervisor.state {
@@ -568,18 +629,19 @@ priv fn drive(mut s: Isolate, program: BrowserProgram, max_url: u64, now_ms: u64
                 if (try s.supervisor.restart(now_ms.saturating_mul(NS_PER_MS))).is_err() { return }
             }
         }
-        start_isolate(mut s, program, now_ms)?
+        if now_ms < s.retry_ms { return }
+        start_isolate(mut s, program, settings, now_ms)?
         return
     }
     let status = freemix.process.Processes.poll_once(child) catch { _ => fail BrowserFault.Transport }
     s.stderr_bytes = status.stderr_bytes
-    if status.phase is .Exited { .. } { fail BrowserFault.Exited }
+    if status.phase is .Exited { exit } { fail browser_exit_fault(exit) }
     flush_outbox(mut s, child)?
     for _ in 0..64 {
         let .Some(head) = receive(mut s, child, max_url, until)? else { break }
         let body: Vec<u8> = []
         std.mem.swap(mut body, mut s.body)
-        take_record(mut s, head, move body, now_ms)?
+        take_record(mut s, head, move body, settings.bare, now_ms)?
         if head.kind == BROWSER_IN_FRAME { break }
     }
     check_deadlines(mut s, now_ms)?
@@ -608,6 +670,31 @@ pub fn BrowserIsolates.update(mut b: BrowserIsolates, input: u64, wanted: bool, 
     if sent is .Err(fault) { crash_isolate(mut b.rows[i], mut b.retiring, fault, now_ms) }
 }
 
+priv fn exit_reason(child: u64) -> BrowserFault needs { freemix.process.Processes } {
+    for _ in 0..4 {
+        let status = freemix.process.Processes.poll_once(child) catch { _ => break }
+        if status.phase is .Exited { exit } { return browser_exit_fault(exit) }
+        let _ = try freemix.process.Processes.wait(child, false, 1)
+    }
+    .Exited
+}
+
+/// Ends the page's session at every site: its cookies, storage and cache go,
+/// and the page starts anew. The next `poll` ends it.
+pub fn BrowserIsolates.forget(mut b: BrowserIsolates, input: u64, now_ms: u64) fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    b.rows[i].wipe = true
+    b.rows[i].leaving = b.rows[i].child.is_some()
+    // The old engine must have left the profile.
+    if b.rows[i].leaving { b.rows[i].retry_ms = std.num.max<u64>(b.rows[i].retry_ms, now_ms + 1_500) }
+}
+
+priv fn leave_session(mut s: Isolate, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    s.leaving = false
+    end_isolate(mut s, mut retiring)
+    if s.supervisor.state is .Running { s.supervisor.state = .Stopped }
+}
+
 /// Starts, feeds, reads and restarts helpers. Call it on every reactor turn.
 pub fn BrowserIsolates.poll(mut b: BrowserIsolates, now_ms: u64)
     needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
@@ -616,8 +703,11 @@ pub fn BrowserIsolates.poll(mut b: BrowserIsolates, now_ms: u64)
     let count = b.rows.len()
     for j in 0..count {
         let i = (b.turn + j) % count
+        if b.rows[i].leaving { leave_session(mut b.rows[i], mut b.retiring) }
         if !b.rows[i].wanted || b.rows[i].refused { continue }
-        if (try drive(mut b.rows[i], b.program, DEFAULT_MAX_URL_BYTES, now_ms, until)) is .Err(fault) {
+        if (try drive(mut b.rows[i], b.program, b.settings, DEFAULT_MAX_URL_BYTES, now_ms, until)) is .Err(fault) {
+            // A helper closes its pipe just before its exit code can be read.
+            if fault == .Exited && b.rows[i].child is .Some(child) { fault = exit_reason(child) }
             crash_isolate(mut b.rows[i], mut b.retiring, fault, now_ms)
         }
     }
@@ -710,7 +800,7 @@ priv fn isolate_status(s: Isolate) -> BrowserIsolateStatus {
     BrowserIsolateStatus {
         input: s.grant.input, state, fault: s.fault, load_failed: s.load_failed, generation: s.generation,
         starts: s.starts, frames: s.taken, dropped: s.dropped, underruns: s.underruns, trimmed_samples: s.trimmed,
-        allowed: s.allowed, denied: s.denied, stderr_bytes: s.stderr_bytes,
+        allowed: s.allowed, denied: s.denied, stderr_bytes: s.stderr_bytes, silent: s.silent,
     }
 }
 

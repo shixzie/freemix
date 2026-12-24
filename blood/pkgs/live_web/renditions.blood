@@ -8,6 +8,10 @@ priv const RENDITION_HEAD_BYTES: u64 = 32_768
 /// What the encoders' `aac` produces.
 priv const RENDITION_AUDIO_CODEC: str = "mp4a.40.2"
 
+/// What a rung carries.
+@derive(Copy, Eq, Show)
+pub enum RenditionKind { Both, Picture, Sound }
+
 /// One line pair of the master playlist.
 @derive(Eq, Show)
 pub struct RenditionVariant {
@@ -21,6 +25,7 @@ pub struct RenditionVariant {
     pub bandwidth_bps: u64
     pub average_bps: u64
     pub codecs: str
+    pub kind: RenditionKind = .Both
 }
 
 /// What a rung has really published.
@@ -34,16 +39,20 @@ pub struct RenditionSample {
     pub codecs: str
     /// The newest segment's size over its duration.
     pub measured_bps: u64
+    /// The most any listed segment needed, and all of them together.
+    pub peak_bps: u64 = 0
+    pub average_bps: u64 = 0
     /// The encoder has finished this playlist.
     pub ended: bool
 }
 
 /// The rates to declare for an encoder whose maximum is its rate and whose
-/// buffer holds two seconds, as every sink has: a segment may also contain a
-/// whole buffer. A tenth and 40 kb/s cover the transport stream around it.
+/// buffer holds one second, as every rung has: a segment may also contain a
+/// whole buffer. With two seconds, a 6 Mb/s rung had to be declared at 13, and
+/// players that could play it chose a smaller one. A tenth and 40 kb/s cover the transport stream around it.
 pub fn rendition_rates(video_kbps: u64, audio_kbps: u64, seconds: u64) -> (u64, u64) {
     let long = std.num.max<u64>(seconds, 1)
-    let burst = (video_kbps * 2 + long - 1) / long
+    let burst = (video_kbps + long - 1) / long
     ((video_kbps + burst + audio_kbps) * 1100 + 40_000, (video_kbps + audio_kbps) * 1100 + 40_000)
 }
 
@@ -73,6 +82,35 @@ priv fn avc_codec(head: [u8]) -> Option<str> {
     .None
 }
 
+/// The RFC 6381 name of the first ADTS sound in a transport stream's first bytes.
+priv fn aac_codec(head: [u8]) -> Option<str> {
+    if head.len() < 188 || head[0] != 0x47 { return .None }
+    for i in 4..head.len() - 3 {
+        // Twelve ones and layer 0, then a sample rate and a channel count that exist.
+        if head[i] == 0xff && (head[i + 1] & 0xf6) == 0xf0 && ((head[i + 2] >> 2) & 15) < 13 && ((head[i + 2] & 1) != 0 || (head[i + 3] >> 6) != 0) {
+            return .Some("mp4a.40.${(head[i + 2] >> 6) + 1}")
+        }
+    }
+    .None
+}
+
+/// Size over time of the listed segments that are still there: the greatest
+/// and the whole.
+priv fn window_rates(root: Root, rung: str, list: freemix.network.HlsPlaylistMetadata) -> (u64, u64) needs { std.sys.Fs } {
+    let peak = 0u64
+    let bytes = 0u64
+    let time = 0u64
+    for segment in list.segments {
+        let .Some((raw, len)) = open_media(root, .Some(rung.clone()), segment.uri) else { continue }
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        let ms = std.num.max<u64>(segment.duration_ns / 1_000_000, 1)
+        peak = std.num.max<u64>(peak, len * 8000 / ms)
+        bytes += len
+        time += ms
+    }
+    (peak, bytes * 8000 / std.num.max<u64>(time, 1))
+}
+
 priv fn segment_head(root: Root, rung: str, leaf: str) -> Option<(Vec<u8>, u64)> needs { std.sys.Fs } {
     let .Some((raw, len)) = open_media(root, .Some(rung.clone()), leaf) else { return .None }
     let fd = std.os.from_raw(raw)
@@ -85,10 +123,11 @@ priv fn segment_head(root: Root, rung: str, leaf: str) -> Option<(Vec<u8>, u64)>
 }
 
 /// Reads rung `rung` as a viewer would. `.None` until it has a well-formed
-/// playlist of independent segments and the newest one starts with H.264, or
+/// playlist of independent segments and the newest one starts with H.264 (or
+/// AAC, for sound alone), or
 /// if either directory is no longer the one its creator pinned.
-pub fn rendition_sample(directory: str, expected: std.sys.FileId, rung: u64, rung_id: std.sys.FileId)
-    -> Option<RenditionSample> needs { std.sys.Fs } {
+pub fn rendition_sample(directory: str, expected: std.sys.FileId, rung: u64, rung_id: std.sys.FileId,
+    kind: RenditionKind = .Both) -> Option<RenditionSample> needs { std.sys.Fs } {
     if rung > 7 { return .None }
     let .Some(root) = approve(directory) else { return .None }
     if root.id != .Some(expected) { return .None }
@@ -101,17 +140,20 @@ pub fn rendition_sample(directory: str, expected: std.sys.FileId, rung: u64, run
     if list.segments.is_empty() { return .None }
     let durations: Vec<u64> = []
     for segment in list.segments {
-        if media_type(segment.uri) != .Some("video/mp2t") || !segment.independent { return .None }
+        // Sound can always be cut, and FFmpeg does not mark it.
+        if media_type(segment.uri) != .Some("video/mp2t") || (kind != .Sound && !segment.independent) { return .None }
         durations.push(segment.duration_ns)
     }
     let last = list.segments[list.segments.len() - 1]
     let .Some((head, len)) = segment_head(root, name, last.uri) else { return .None }
-    let .Some(video) = avc_codec(head) else { return .None }
+    let found = if kind == .Sound { aac_codec(head) } else { avc_codec(head) }
+    let .Some(codec) = found else { return .None }
+    let (peak_bps, average_bps) = window_rates(root, name, list)
     let ms = std.num.max<u64>(last.duration_ns / 1_000_000, 1)
     .Some(RenditionSample {
         media_sequence: list.media_sequence, durations_ns: move durations,
         target_duration_ms: list.target_duration_ns / 1_000_000,
-        codecs: "${video},${RENDITION_AUDIO_CODEC}", measured_bps: len * 8000 / ms, ended: list.end_list,
+        codecs: if kind == .Both { "${codec},${RENDITION_AUDIO_CODEC}" } else { codec }, measured_bps: len * 8000 / ms, peak_bps, average_bps, ended: list.end_list,
     })
 }
 
@@ -153,20 +195,37 @@ priv fn codec_text(s: str) -> bool {
     s.len() > 0 && s.len() <= 128
 }
 
-/// The master playlist, in the order given, or `.None` for a list no player
+/// The master playlist, in the order given, but sound alone last: many players
+/// begin with the first. If sound is apart, every picture names it as its
+/// group and its rates include it. `.None` for a list no player
 /// should be sent.
 pub fn rendition_master(variants: [RenditionVariant]) -> Option<str> {
     if variants.len() == 0 || variants.len() > freemix.network.HLS_MAX_MASTER_VARIANTS { return .None }
     let out = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n"
     let seen: Vec<u64> = []
+    let sound = variants.find_index { v => v.kind == .Sound }
+    let extra = if sound is .Some(i) { (variants[i].bandwidth_bps, variants[i].average_bps, ",${variants[i].codecs}") } else { (0u64, 0u64, "") }
+    let group = if sound is .Some(_) { ",AUDIO=\"sound\"" } else { "" }
+    if sound is .Some(i) {
+        out.push("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",NAME=\"Program\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",URI=\"${variants[i].rung}/index.m3u8\"\n")
+    }
+    let last = ""
     for v in variants {
+        if v.kind == .Sound {
+            if v.rung > 7 || seen.contains(v.rung) || !last.is_empty() || v.average_bps == 0 || v.bandwidth_bps < v.average_bps || !codec_text(v.codecs) { return .None }
+            seen.push(v.rung)
+            last = "#EXT-X-STREAM-INF:BANDWIDTH=${v.bandwidth_bps},AVERAGE-BANDWIDTH=${v.average_bps},CODECS=\"${v.codecs}\"${group}\n${v.rung}/index.m3u8\n"
+            continue
+        }
+        if v.kind == .Both && sound is .Some(_) { return .None }
         if v.rung > 7 || seen.contains(v.rung) || v.width == 0 || v.height == 0 || v.fps_num == 0 || v.fps_den == 0 ||
             v.average_bps == 0 || v.bandwidth_bps < v.average_bps || !codec_text(v.codecs) { return .None }
         seen.push(v.rung)
-        out.push("#EXT-X-STREAM-INF:BANDWIDTH=${v.bandwidth_bps},AVERAGE-BANDWIDTH=${v.average_bps}")
+        out.push("#EXT-X-STREAM-INF:BANDWIDTH=${v.bandwidth_bps + extra.0},AVERAGE-BANDWIDTH=${v.average_bps + extra.1}")
         out.push(",RESOLUTION=${v.width}x${v.height},FRAME-RATE=${frame_rate_text(v.fps_num, v.fps_den)}")
-        out.push(",CODECS=\"${v.codecs}\"\n${v.rung}/index.m3u8\n")
+        out.push(",CODECS=\"${v.codecs}${extra.2}\"${group}\n${v.rung}/index.m3u8\n")
     }
+    out.push(last)
     .Some(out)
 }
 

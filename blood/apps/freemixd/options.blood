@@ -33,6 +33,7 @@ pub struct DaemonRuntimeOptions {
     pub bind_addr: u32
     pub port: u16
     pub sessions: freemix.session_io.Ports
+    vmix_role: VmixTcpRole = .Operator
     pub web: freemix.daemon_arguments.WebSettings
     pub keys: StaticDigests
     /// The optional UDP listener is always on 127.0.0.1.
@@ -47,6 +48,8 @@ pub struct DaemonRuntimeOptions {
     /// The operator's data feed file. One launch only, like `import_files`.
     data_feeds: Option<str> = .None
     social_file: Option<str> = .None
+    /// The station's alert rules and webhook.
+    alert_file: Option<str> = .None
     telestrator: TelestratorLaunch = TelestratorLaunch {}
     input_triggers: Option<str> = .None
     /// Camera recordings granted for this launch. Empty records none.
@@ -76,6 +79,7 @@ pub struct DaemonRuntimeOptions {
     publishers: RtmpPublishWords = RtmpPublishWords {}
     browser: freemix.browser.BrowserLaunch = freemix.browser.BrowserLaunch.new()
     headphones: HeadphoneGrant = HeadphoneGrant {}
+    patch: PatchGrant = PatchGrant {}
     rejoin: freemix.daemon_arguments.RejoinSettings = freemix.daemon_arguments.RejoinSettings {}
     pub headless: bool
     pub once: bool
@@ -114,6 +118,8 @@ priv struct Credentials {
     imports: Vec<str> = []
     data_feeds: Option<str> = .None
     social_file: Option<str> = .None
+    /// The station's alert rules and webhook.
+    alert_file: Option<str> = .None
     input_triggers: Option<str> = .None
     iso: IsoLaunch = IsoLaunch {}
     direct: DirectLaunch = DirectLaunch {}
@@ -126,6 +132,7 @@ priv struct Credentials {
     virtual_cameras: VirtualLaunch = VirtualLaunch {}
     device_ports: freemix.devices.BridgeGrants = freemix.devices.BridgeGrants {}
     headphones: HeadphoneGrant = HeadphoneGrant {}
+    patch: PatchGrant = PatchGrant {}
 }
 
 /// An absolute path outside every `.freemix` folder. The loader checks links.
@@ -156,8 +163,8 @@ priv fn extract_extra_tokens(
             continue
         }
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
-            name != "--data-feeds" && name != "--input-triggers" && name != "--social" && name != "--replay-audio" &&
-            !is_iso_option(name) && !is_headphone_option(name) &&
+            name != "--data-feeds" && name != "--input-triggers" && name != "--social" && name != "--alerts" && name != "--replay-audio" &&
+            !is_iso_option(name) && !is_headphone_option(name) && !is_patch_option(name) &&
             !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) &&
             !is_live_delay_option(name) && !is_presentation_option(name) && !is_direct_option(name) && !is_disc_option(name) {
             filtered.push(raw.clone())
@@ -187,6 +194,10 @@ priv fn extract_extra_tokens(
         }
         if is_headphone_option(name) {
             headphone_option(mut secrets.headphones, name, value)?
+            continue
+        }
+        if is_patch_option(name) {
+            patch_option(mut secrets.patch, name, value)?
             continue
         }
         if is_iso_option(name) {
@@ -221,10 +232,11 @@ priv fn extract_extra_tokens(
             device_port_option(mut secrets.device_ports, name, value)?
             continue
         }
-        if name == "--data-feeds" || name == "--input-triggers" || name == "--social" {
+        if name == "--data-feeds" || name == "--input-triggers" || name == "--social" || name == "--alerts" {
             let already = match name {
                 "--data-feeds" => secrets.data_feeds.is_some(),
                 "--social" => secrets.social_file.is_some(),
+                "--alerts" => secrets.alert_file.is_some(),
                 _ => secrets.input_triggers.is_some(),
             }
             if already {
@@ -236,6 +248,7 @@ priv fn extract_extra_tokens(
             match name {
                 "--data-feeds" => secrets.data_feeds = .Some(move value),
                 "--social" => secrets.social_file = .Some(move value),
+                "--alerts" => secrets.alert_file = .Some(move value),
                 _ => secrets.input_triggers = .Some(move value),
             }
             continue
@@ -288,6 +301,9 @@ pub fn daemon_help_text() -> str {
     out.push("  --social FILE                  moderate external messages at /social with a paired device\n")
     out.push("                                (--native-media and Admin pairing; protected absolute JSON\n")
     out.push("                                file outside projects, FREEMIXD_SOCIAL_ secrets)\n")
+    out.push("  --alerts FILE                  this station's alert rules and one signed HTTPS webhook\n")
+    out.push("                                (absolute protected JSON file outside projects; its secret\n")
+    out.push("                                comes from a FREEMIXD_ALERT_ variable). Edits are saved here.\n")
     out.push(TELESTRATOR_HELP)
     out.push("  --input-triggers FILE          run saved shortcuts as Operator on input and timer events\n")
     out.push("                                (absolute path to a protected JSON file outside projects)\n")
@@ -302,6 +318,7 @@ pub fn daemon_help_text() -> str {
     out.push(PRESENTATION_HELP)
     out.push(DISC_HELP)
     out.push(GUEST_VOICE_HELP)
+    out.push(TALK_DESK_HELP)
     out.push(LOCALE_HELP)
     out.push(GUEST_RTC_HELP)
     out.push(KEY_FILL_HELP)
@@ -319,6 +336,7 @@ pub fn daemon_help_text() -> str {
     out.push(HEADPHONE_OUTPUT_HELP)
     out.push("  --headphone-source SOURCE      master (default), program, aux:A..G, mix:1..16 or output:ID\n")
     out.push("  --headphone-dim on|off         lower this listener by 20 dB (default off)\n")
+    out.push(PATCH_OUTPUT_HELP)
     out.push("  Pairing uses --web-state-dir or the private per-user web state directory.\n")
     out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
     out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
@@ -335,6 +353,7 @@ pub fn daemon_help_text() -> str {
     out.push("                                choice, decks resume their mode and exports resample.\n")
     out.push("  --recover-to-checkpoint archives the old journal in journal/ before discarding\n")
     out.push("  uncheckpointed edits. It requires an existing, valid project manifest.\n")
+    out.push(VMIX_ROLE_HELP)
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
     out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
     out.push("a free port). TCP control requires a Bearer line before the JSON handshake.\n")
@@ -549,6 +568,7 @@ priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
     let (launch, rejoin) = freemix.daemon_arguments.take_rejoin_options(args)?
+    let (launch, vmix_role) = take_vmix_role_option(launch)?
     let (controllers, osc) = take_osc_option(launch)?
     let (remaining, surface) = take_surface_option(controllers)?
     let (rest, mic) = take_mic_option(remaining)?
@@ -583,6 +603,8 @@ priv fn resolve_options_with_tokens(
                 fail freemix.daemon_arguments.ArgError { message: "--osc-listen requires an operator token of at least 32 bytes" }
             }
             options.osc_listen = osc
+            check_vmix_role_option(vmix_role, options.sessions)?
+            options.vmix_role = vmix_role ?? .Operator
             check_rejoin_option(rejoin, options)?
             options.rejoin = rejoin
             options.surface_file = move surface
@@ -619,6 +641,13 @@ priv fn resolve_options_with_tokens(
                     fail freemix.daemon_arguments.ArgError { message: "--input-triggers needs a separate file" }
                 }
                 options.input_triggers = .Some(file.clone())
+            }
+            if secrets.alert_file is .Some(file) {
+                if options.import_files.contains(file) || options.data_feeds == .Some(file.clone()) || options.input_triggers == .Some(file.clone()) ||
+                    secrets.social_file == .Some(file.clone()) {
+                    fail freemix.daemon_arguments.ArgError { message: "--alerts needs a separate file" }
+                }
+                options.alert_file = .Some(file.clone())
             }
             if secrets.social_file.is_some() {
                 if options.native.is_none() || options.keys.admin.is_none() {
@@ -721,6 +750,8 @@ priv fn resolve_options_with_tokens(
                 fail freemix.daemon_arguments.ArgError { message: "--headphone-output requires --native-media" }
             }
             options.headphones = move secrets.headphones
+            check_patch_grant(secrets.patch, options.native.is_some())?
+            options.patch = move secrets.patch
             DaemonCliCommand.Serve { options }
         },
     }

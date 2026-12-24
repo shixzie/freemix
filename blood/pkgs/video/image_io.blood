@@ -480,6 +480,10 @@ pub struct DecodedStill {
     pub source_has_alpha: bool,
     pub animated: bool,
     pub color_profile: StillColorProfile,
+    /// Set when the picture asks for colours that could not be honoured.
+    pub color_loss: Option<StillColorLoss> = .None,
+    /// Pictures in the file, of which this is the first. Counted for TIFF only.
+    pub pages: u64 = 1,
 }
 
 fn starts_with_bytes(bytes: [u8], signature: [u8]) -> bool {
@@ -505,7 +509,9 @@ pub fn sniff_still_format(bytes: [u8]) -> Option<StillFormat> {
         return .Some(.Webp)
     }
     if bytes.len() >= 2 && bytes[0] == 'B' && bytes[1] == 'M' { return .Some(.Bmp) }
-    if bytes.len() >= 4 && ((bytes[0] == 'I' && bytes[1] == 'I' && bytes[2] == 42 && bytes[3] == 0) || (bytes[0] == 'M' && bytes[1] == 'M' && bytes[2] == 0 && bytes[3] == 42)) {
+    // 43 marks a BigTIFF.
+    if bytes.len() >= 4 && ((bytes[0] == 'I' && bytes[1] == 'I' && (bytes[2] == 42 || bytes[2] == 43) && bytes[3] == 0)
+        || (bytes[0] == 'M' && bytes[1] == 'M' && bytes[2] == 0 && (bytes[3] == 42 || bytes[3] == 43))) {
         return .Some(.Tiff)
     }
     // SVG: ASCII `<svg` within the sniff window.
@@ -620,9 +626,11 @@ pub fn png_encode_rgba8(frame: FrameBuffer) -> Vec<u8> fails { VideoError } {
     }
 }
 
-/// Decodes PNG/JPEG/WebP/GIF/BMP (via `image.decode`), strip TIFF or SVG
+/// Decodes PNG/JPEG/WebP/GIF/BMP (via `image.decode`), TIFF or SVG
 /// into a tightly packed straight-alpha RGBA8 frame, turned as its EXIF
 /// orientation asks. `source_dimensions` is the stored size, before turning.
+/// Colours are converted to sRGB when the file has a usable profile or names
+/// other primaries; see `StillColorLoss` for what cannot be converted.
 pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fails { VideoError } {
     if encoded.len() == 0 { fail VideoError.Decode { detail: "empty input" } }
     if encoded.len() > limits.max_encoded_bytes {
@@ -641,14 +649,11 @@ pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fa
     }
     // The image package never turns pictures, so this is the only place that does.
     let orientation = still_orientation(encoded)
-    let _ = check_still_size(header.w.to_u64(), header.h.to_u64(), orientation, 0, limits)?
-    let decoded = try { image.decode(encoded, image.Caps.default())? } catch {
-        _ => fail VideoError.Decode { detail: "image decode failed" }
-    }
-    let w = decoded.w
-    let h = decoded.h
-    if w != header.w || h != header.h { fail VideoError.Decode { detail: "image size changed while decoding" } }
-    let stored = FrameBuffer.from_packed(w, h, move decoded.pixels)?
+    let bytes = check_still_size(header.w.to_u64(), header.h.to_u64(), orientation, 0, limits)?
+    let w = header.w
+    let h = header.h
+    let (pixels, color_profile, color_loss) = decode_raster(encoded, format, header, orientation, bytes, limits)?
+    let stored = FrameBuffer.from_packed(w, h, move pixels)?
     let frame = orient_frame(move stored, orientation)?
     let has_alpha = format == .Png || format == .Webp || format == .Gif
     DecodedStill {
@@ -658,7 +663,8 @@ pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fa
         orientation_applied: orientation != .Normal,
         source_has_alpha: has_alpha,
         animated: false,
-        color_profile: .None,
+        color_profile,
+        color_loss,
     }
 }
 
@@ -683,5 +689,7 @@ pub fn decode_still_for_output(
         source_has_alpha: still.source_has_alpha,
         animated: still.animated,
         color_profile: still.color_profile,
+        color_loss: still.color_loss,
+        pages: still.pages,
     }
 }

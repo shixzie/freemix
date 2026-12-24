@@ -1,0 +1,289 @@
+namespace freemix.live_replay
+
+// Tags, marks and bins, reels made from a filter, the music under a reel, and
+// undo for all of it. Only the worker calls this, one action at a time.
+
+/// JSON that all tags, marks and bins together may take in a status. What does not fit is refused
+/// when it is made, so that a status never has to leave one out.
+priv const LIBRARY_BUDGET: u64 = 12_000
+
+priv enum MusicChoice {
+    Keep
+    Put(Option<freemix.protocol.ReelMusic>)
+}
+
+priv fn bin_ids(ids: Vec<freemix.replay.FolderId>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in ids { if fits_u32(id.value) { out.push(id.value.to_u32()) } }
+    out
+}
+
+priv fn colour_of(c: freemix.protocol.ReplayColour) -> freemix.replay.EventColour {
+    match c {
+        .Red => .Red, .Orange => .Orange, .Yellow => .Yellow, .Green => .Green, .Blue => .Blue, .Purple => .Purple, .Pink => .Pink, .Grey => .Grey
+    }
+}
+
+priv fn wire_colour(c: freemix.replay.EventColour) -> freemix.protocol.ReplayColour {
+    match c {
+        .Red => .Red, .Orange => .Orange, .Yellow => .Yellow, .Green => .Green, .Blue => .Blue, .Purple => .Purple, .Pink => .Pink, .Grey => .Grey
+    }
+}
+
+/// An event as clients see it.
+priv fn event_row(r: TickRate, e: freemix.replay.ReplayEvent, recordings: Vec<freemix.replay.RecordingRef>, complete: bool)
+    -> freemix.protocol.ReplayEventStatus {
+    let angles: Vec<freemix.protocol.WireInputId> = []
+    for a in e.angles { angles.push(wire_input(a)) }
+    let (from, end) = frames_of(r, e.timeline)
+    let g = e.graded()
+    freemix.protocol.ReplayEventStatus {
+        id: e.id.value.to_u32()
+        name: if freemix.protocol.replay_event_name_is_valid(e.name) { e.name.clone() } else { "Event ${e.id.value}" }
+        in_frame: from, out_frame: end, angles, complete, recorded: recorded_range(recordings, e), loose: loose_angles(recordings, e)
+        // The first one is meant where nothing is said.
+        main_angle: if e.angles.is_empty() || e.angles[0] == e.preferred_angle { .None } else { .Some(wire_input(e.preferred_angle)) }
+        tags: e.tags.clone(), rating: if g.rating == 0 { .None } else { .Some(g.rating.to_u8()) }
+        colour: if g.colour is .Some(c) { .Some(wire_colour(c)) } else { .None }, keeper: if g.keeper { .Some(true) } else { .None }
+        bins: bin_ids(e.folders)
+    }
+}
+
+/// How much of a status the organisation takes.
+priv fn library_size(events: Vec<freemix.replay.ReplayEvent>, bins: Vec<freemix.replay.EventFolder>, reels: Vec<freemix.replay.NamedReel>) -> u64 {
+    let size: u64 = 0
+    for b in bins { size += 24 + std.json.encode<str>(b.name).len() }
+    for e in events {
+        for t in e.tags { size += 1 + std.json.encode<str>(t).len() }
+        if !e.tags.is_empty() { size += 10 }
+        if !e.folders.is_empty() { size += 10 + e.folders.len() * 11 }
+        if e.grade is .Some(_) { size += 52 }
+        if !e.angles.is_empty() && e.angles[0] != e.preferred_angle { size += 46 }
+    }
+    for r in reels { size += r.folders.len() * 11 }
+    size
+}
+
+priv fn mark_events(mut db: freemix.replay.EventDatabase, ids: Vec<u32>, change: freemix.protocol.ReplayLibraryChange) fails { LiveReplayError } {
+    for id in ids {
+        let at: Option<u64> = .None
+        for i in 0..db.events.len() { if db.events[i].id == wire_event(id) { at = .Some(i) } }
+        let .Some(i) = at else { fail LiveReplayError.Refused { detail: "there is no event ${id}" } }
+        let e = db.events[i].clone()
+        match change {
+            .Tag { add, remove, .. } => {
+                e.tags.retain { t => !remove.contains(t) }
+                for t in add { if !e.tags.contains(t) { e.tags.push(t.clone()) } }
+                if e.tags.len() > freemix.protocol.MAX_REPLAY_TAGS { refuse("event ${id} can have at most ${freemix.protocol.MAX_REPLAY_TAGS} tags")? }
+            }
+            .Mark { rating, colour, keeper, .. } => {
+                let g = e.graded()
+                if rating is .Some(x) { g.rating = x.to_u64() }
+                if colour is .Some(c) { g.colour = if c is .Set { colour: x } { .Some(colour_of(x)) } else { .None } }
+                if keeper is .Some(k) { g.keeper = k }
+                e.grade = if g.is_empty() { .None } else { .Some(g) }
+            }
+            .MainAngle { angle, .. } => {
+                let camera = event_angle(db, e.id, angle.value)
+                if !e.has_angle(camera) { refuse("event ${id} has no angle ${angle.value}")? }
+                e.preferred_angle = camera
+            }
+            _ => (),
+        }
+        db.events[i] = e
+    }
+}
+
+priv fn need_bin(s: freemix.replay.ReplayState, bin: u32) -> freemix.replay.FolderId fails { LiveReplayError } {
+    let id = freemix.replay.FolderId { value: bin.to_u64() }
+    if freemix.replay.EventDatabase.folder(s.events, id) is .None { refuse("there is no bin ${bin}")? }
+    id
+}
+
+priv fn other_bins(bins: Vec<freemix.replay.FolderId>, bin: freemix.replay.FolderId) -> Vec<freemix.replay.FolderId> {
+    let out: Vec<freemix.replay.FolderId> = []
+    for b in bins { if b != bin { out.push(b) } }
+    out
+}
+
+/// Puts the named events and reels in a bin, or takes them out.
+priv fn move_in_bin(mut s: freemix.replay.ReplayState, bin: freemix.replay.FolderId, events: Vec<u32>, reels: Vec<u64>, inside: bool)
+    fails { LiveReplayError } {
+    for id in events {
+        let found = false
+        for e in mut s.events.events {
+            if e.id != wire_event(id) { continue }
+            found = true
+            e.folders = other_bins(e.folders, bin)
+            if inside { e.folders.push(bin) }
+        }
+        if !found { refuse("there is no event ${id}")? }
+    }
+    for id in reels {
+        let found = false
+        for r in mut s.reels {
+            if r.id.value != id { continue }
+            found = true
+            r.folders = other_bins(r.folders, bin)
+            if inside { r.folders.push(bin) }
+        }
+        if !found { refuse("there is no reel ${id}")? }
+    }
+}
+
+priv fn organise(mut s: freemix.replay.ReplayState, change: freemix.protocol.ReplayLibraryChange) fails { LiveReplayError } {
+    match change {
+        .Tag { events, .. } | .Mark { events, .. } => mark_events(mut s.events, events, change)?,
+        .MainAngle { event, .. } => mark_events(mut s.events, [event], change)?,
+        .AddBin { name } => {
+            if s.events.folders.len() >= freemix.protocol.MAX_REPLAY_BINS { refuse("there are already ${freemix.protocol.MAX_REPLAY_BINS} bins")? }
+            for f in s.events.folders { if f.name == name { refuse("there is already a bin with this name")? } }
+            let id = freemix.replay.ReplayState.add_bin(mut s, name) catch { _ => fail LiveReplayError.Refused { detail: "the bin's name is not valid" } }
+            if !fits_u32(id.value) { refuse("bin identifiers exhausted")? }
+        }
+        .RenameBin { bin, name } => {
+            let id = need_bin(s, bin)?
+            for f in s.events.folders { if f.name == name && f.id != id { refuse("there is already a bin with this name")? } }
+            for f in mut s.events.folders { if f.id == id { f.name = name.clone() } }
+        }
+        .DeleteBin { bin } => {
+            let id = need_bin(s, bin)?
+            s.events.folders.retain { f => f.id != id }
+            for e in mut s.events.events { e.folders = other_bins(e.folders, id) }
+            for r in mut s.reels { r.folders = other_bins(r.folders, id) }
+        }
+        .Place { bin, from, events, reels } => {
+            let to = need_bin(s, bin)?
+            if from is .Some(old) { move_in_bin(mut s, need_bin(s, old)?, events, reels, false)? }
+            move_in_bin(mut s, to, events, reels, true)?
+        }
+        .Take { bin, events, reels } => move_in_bin(mut s, need_bin(s, bin)?, events, reels, false)?,
+    }
+}
+
+priv fn change_library(mut w: Worker, change: freemix.protocol.ReplayLibraryChange) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    if !change.is_valid() { refuse("the change is not valid")? }
+    let was = freemix.replay.LibraryBefore.of(w.store.state)
+    let next = w.store.state.clone()
+    organise(mut next, change)?
+    let size = library_size(next.events.events, next.events.folders, next.reels)
+    // What was saved with more, by another version, can still be made smaller.
+    if size > LIBRARY_BUDGET && size > library_size(w.store.state.events.events, w.store.state.events.folders, w.store.state.reels) {
+        refuse("tags, marks and bins take too much room; remove some first")?
+    }
+    w.store.state = move next
+    freemix.replay.ReplayState.remember(mut w.store.state, was)
+    save_done(mut w, .Done)?
+}
+
+/// Undo and redo. Media of a deleted event is there again, or the step is refused.
+priv fn step_library(mut w: Worker, forward: bool) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    let .Some(step) = freemix.replay.ReplayState.next_step(w.store.state, forward) else {
+        fail LiveReplayError.Refused { detail: if forward { "there is no change to redo" } else { "there is no change to undo" } }
+    }
+    let new_events: u64 = 0
+    for e in step.events {
+        let (now, then) = if forward { (e.before.is_some(), e.after.is_some()) } else { (e.after.is_some(), e.before.is_some()) }
+        if then && !now { new_events += 1 }
+        if then { continue }
+        for c in [w.decks.a, w.decks.b] { if cued(c) is .Some((shown, _)) { if shown == e.id { refuse("a deck shows event ${e.id.value}")? } } }
+    }
+    if new_events > 0 && w.store.state.events.events.len() + new_events > REPLAY_CLIENT_EVENTS { check_event_room(w)? }
+    let reel: Option<freemix.replay.ReelId> = .None
+    for r in step.reels {
+        let to = if forward { r.after.clone() } else { r.before.clone() }
+        if to is .Some(x) { check_reel_room(w.store.state.reels, r.id, x.timeline.clips.len())? }
+        reel = .Some(r.id)
+    }
+    let kept = w.store.state.clone()
+    // Files whose reference was given up meanwhile, for example because their disk was away.
+    for r in step.recordings {
+        if freemix.replay.ReplayState.recording(w.store.state, r.segment) is .Some(_) { continue }
+        if freemix.replay_io.recording_is_there(w.store.config, r) { let _ = try freemix.replay.ReplayState.put_recording(mut w.store.state, r) }
+    }
+    if (try freemix.replay.ReplayState.apply_step(mut w.store.state, forward)) is .Err(why) {
+        w.store.state = move kept
+        refuse(match why {
+            .Changed => "something in it was changed since",
+            .NoMedia(id) => "the recording of event ${id.value} is no longer there",
+            .Invalid => "it does not fit what is there now",
+        })?
+    }
+    w.store.describe_recordings()
+    save_done(mut w, if reel is .Some(id) { .Reel(id) } else { .Done })?
+}
+
+priv fn wire_music(c: Option<freemix.replay.MusicCue>) -> Option<freemix.protocol.ReelMusic> {
+    let .Some(m) = c else { return .None }
+    .Some(freemix.protocol.ReelMusic {
+        path: m.path.clone(), level_percent: m.level_percent.to_u8(), duck_percent: m.duck_percent.to_u8(), id: .Some(m.id)
+        in_ms: if m.in_ms == 0 { .None } else { .Some(m.in_ms.to_u32()) }, out_ms: if m.out_ms is .Some(x) { .Some(x.to_u32()) } else { .None }
+        fade_in_ms: if m.fade_in_ms == 0 { .None } else { .Some(m.fade_in_ms.to_u32()) }
+        fade_out_ms: if m.fade_out_ms == 1000 { .None } else { .Some(m.fade_out_ms.to_u32()) }, repeat: if m.repeat { .Some(true) } else { .None }
+    })
+}
+
+/// The cue to save for what a client asked. The file has to be there now.
+priv fn music_cue(mut w: Worker, old: Option<freemix.replay.MusicCue>, asked: Option<freemix.protocol.ReelMusic>)
+    -> Option<freemix.replay.MusicCue> needs { std.sys.Fs } fails { LiveReplayError } {
+    let .Some(m) = asked else { return .None }
+    if !m.is_valid() { refuse("the music's times or levels are not valid")? }
+    if w.config.store.music is .None { refuse("this daemon has no music directory; start it with --replay-music-dir")? }
+    if freemix.replay_io.find_music(w.config.store.music, m.path) is .None { refuse("there is no such file in the music directory")? }
+    let cue = freemix.replay.MusicCue {
+        id: 1, path: m.path.clone(), in_ms: (m.in_ms ?? 0).to_u64(), out_ms: if m.out_ms is .Some(x) { .Some(x.to_u64()) } else { .None }
+        level_percent: m.level_percent.to_u64(), duck_percent: m.duck_percent.to_u64(), fade_in_ms: (m.fade_in_ms ?? 0).to_u64()
+        fade_out_ms: (m.fade_out_ms ?? 1000).to_u64(), repeat: m.repeat ?? false
+    }
+    if !cue.is_valid() { refuse("the music's file name or times are not valid")? }
+    cue.id = freemix.replay.ReplayState.cue_id(mut w.store.state, old, m.path)
+    .Some(cue)
+}
+
+priv fn edit_music(mut w: Worker, edit: freemix.protocol.ReelMusicEdit) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    if !edit.is_valid() { refuse("the music's times or levels are not valid")? }
+    let id = freemix.replay.ReelId { value: edit.reel }
+    let .Some(reel) = freemix.replay.ReplayState.reel(w.store.state, id) else {
+        fail LiveReplayError.Refused { detail: "there is no reel ${edit.reel}" }
+    }
+    let same = if reel_spec(w.rate, reel) is .Some(spec) { spec.fingerprint() == edit.fingerprint } else { false }
+    if !same { refuse("reel ${edit.reel} was changed; read it again")? }
+    put_reel(mut w, .Some(id), reel.name, reel.timeline, .Put(edit.music.clone()))?
+}
+
+priv fn build_from_filter(mut w: Worker, b: freemix.protocol.ReelBuild) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    if !b.is_valid() { refuse("the reel's name, filter or speed is not valid")? }
+    let id = freemix.replay.ReelId { value: b.reel }
+    if freemix.replay.ReplayState.reel(w.store.state, id) is .Some(_) { refuse("reel ${b.reel} already exists")? }
+    if b.filter.bin is .Some(bin) { let _ = need_bin(w.store.state, bin)? }
+    let rows: Vec<freemix.protocol.ReplayEventStatus> = []
+    for e in w.store.state.events.events { if fits_u32(e.id.value) { rows.push(event_row(w.rate, e, w.store.state.recordings, true)) } }
+    let picked = b.filter.pick(rows)
+    if picked.is_empty() { refuse("no event matches the filter")? }
+    if picked.len() > freemix.protocol.MAX_REEL_CLIPS { refuse("${picked.len()} events match; a reel holds ${freemix.protocol.MAX_REEL_CLIPS}")? }
+    let speed = freemix.replay.ReelSpeed.new(b.speed_percent.to_u64(), 100) catch { _ => fail LiveReplayError.Refused { detail: "the speed is not valid" } }
+    let rate = freemix.replay.ReelFrameRate.new(w.rate.num, w.rate.den) catch { _ => fail LiveReplayError.Refused { detail: "the frame rate is not valid" } }
+    let t = freemix.replay.ReelTimeline.new(rate)
+    for i in 0..picked.len() {
+        let event = wire_event(picked[i].id)
+        let .Some(e) = freemix.replay.EventDatabase.event(w.store.state.events, event) else { continue }
+        let angle = e.preferred_angle
+        if b.angle is .Some(wanted) {
+            let camera = event_angle(w.store.state.events, event, wanted.value)
+            if e.has_angle(camera) { angle = camera }
+        }
+        let clip = freemix.replay.ReelClipSpec {
+            id: freemix.replay.unnamed_clip(i), event_id: event, angle, trim_in_nanos: 0, trim_out_nanos: 0, speed, reverse: false, program_audio: true
+            transition_in: if i == 0 || b.dissolve_frames == 0 { .Cut } else { .Dissolve { frames: b.dissolve_frames.to_u64() } }
+        }
+        if (try freemix.replay.ReelTimeline.push(mut t, clip)) is .Err(e) { refuse(reel_text(e))? }
+    }
+    check_reel_room(w.store.state.reels, id, t.clips.len())?
+    put_reel(mut w, .Some(id), b.name, t, .Put(.None))?
+}
+
+priv fn reel_label(w: Worker, reel: freemix.replay.NamedReel) -> freemix.replay.ReelLabel {
+    let bins: Vec<str> = []
+    for id in reel.folders { if freemix.replay.EventDatabase.folder(w.store.state.events, id) is .Some(f) { bins.push(f.name.clone()) } }
+    freemix.replay.ReelLabel { reel: reel.id, name: reel.name.clone(), bins }
+}

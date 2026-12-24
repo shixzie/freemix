@@ -51,6 +51,10 @@ pub enum PlayoutNote {
     RepeatedPicture { page: u64, first: u64 }
     /// Titles were cut to fit the project's limit.
     CaptionsShortened
+    /// Pages were drawn by the installed converters, or found drawn from an earlier start.
+    Drawn { pages: u64, kept: bool }
+    /// The converters ran without a network wall around them. Their settings refuse links.
+    NetworkOpen
 }
 
 @derive(Eq, Show)
@@ -80,6 +84,8 @@ pub enum PlayoutError {
     /// Something else already has a page's name in the bundle. It is untouched.
     Collision
     Storage
+    /// The deck needs pictures and the converters did not make them.
+    Render { fault: RenderFault }
 }
 
 pub fn PictureGap.message(gap: PictureGap) -> str {
@@ -106,6 +112,8 @@ pub fn PlayoutNote.message(note: PlayoutNote) -> str {
         .PreviewOnly { source, width, height } => "slide ${source + 1} plays from a ${width}x${height} preview"
         .RepeatedPicture { page, first } => "pages ${first + 1} and ${page + 1} show the same picture"
         .CaptionsShortened => "page captions were shortened"
+        .Drawn { pages, kept } => if kept { "${pages} pages come from an earlier conversion" } else { "${pages} pages were drawn by the installed converters" }
+        .NetworkOpen => "this system offers no network wall for converters; only their settings refuse links"
     }
 }
 
@@ -132,6 +140,7 @@ pub fn PlayoutError.message(e: PlayoutError) -> str {
         .InsufficientSpace { needed } => "importing the pages needs ${needed} more bytes than the free-space reserve allows"
         .Collision => "a different file already has a page's name"
         .Storage => "the pages could not be written"
+        .Render { fault } => fault.message()
     }
 }
 

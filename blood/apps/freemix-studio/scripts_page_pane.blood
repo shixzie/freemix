@@ -1,0 +1,101 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Scripts page. Main thread only. The host builds it in
+// an empty page that fills the window, and calls `scripts_pane_turn` once per
+// pass, also while another page is shown.
+
+priv struct ScriptsPane {
+    lang: freemix.ui.GuideLanguage = .En
+    scripts: Picker<u64>
+    shown: u64 = 0
+    line: TextLine
+    source: TextLine
+    may: TextLine
+    who: TextLine
+    name: Ref
+    path: Ref
+    buttons: Vec<PluginDeskButton>
+    note: TextLine
+    held: TextLine
+    log: Vec<TextLine>
+}
+
+priv fn build_scripts_pane(root: Ref, picks: Ref) -> ScriptsPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let scripts = picker<u64>(root, "Script", "Script to look at. / Guion que se mira.", 16.0, 68.0, 420.0)
+    plugin_desk_button(mut b, root, picks, SR_REFRESH, 530.0, 67.0, 134.0)
+    let line = text_line(root, 20.0, 100.0, 640.0, true)
+    let source = text_line(root, 20.0, 120.0, 640.0)
+    let may = text_line(root, 20.0, 138.0, 640.0)
+    let who = text_line(root, 20.0, 156.0, 640.0)
+    for at in [(SR_RUN, 15.0f64), (SR_STOP, 175.0), (SR_RESUME, 335.0), (SR_DISCARD, 495.0)] { plugin_desk_button(mut b, root, picks, at.0, at.1, 180.0, 164.0) }
+    let held = text_line(root, 20.0, 214.0, 640.0)
+    let name = input_field(root, "Name", "Name of the script. / Nombre del guion.", 20.0, 240.0, 200.0)
+    let path = input_field(root, "File", "Full path of a text script or .wasm module. / Ruta completa de un guion de texto o módulo .wasm.", 230.0, 240.0, 430.0)
+    plugin_desk_button(mut b, root, picks, SR_SAVE, 15.0, 270.0, 190.0)
+    plugin_desk_button(mut b, root, picks, SR_NEW, 205.0, 270.0, 190.0)
+    let note = text_line(root, 20.0, 304.0, 640.0)
+    let log: Vec<TextLine> = []
+    for i in 0..SCRIPTS_LOG_SHOWN { log.push(text_line(root, 20.0, 334.0 + i.to_f64() * 18.0, 640.0)) }
+    ScriptsPane { scripts, line, source, may, who, name, path, buttons: move b, note, held, log: move log }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn scripts_pane_language(mut p: ScriptsPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn scripts_pane_collect(p: ScriptsPane, mut s: ScriptsPageState, d: ScriptsPageData) needs { OutputKit } {
+    // A new choice drops what was typed for the old script, so it comes last.
+    s.name = exact_text(p.name)
+    s.path = exact_text(p.path)
+    if selected(p.scripts) is .Some(id) && id != p.shown { scripts_page_choose(mut s, d, id) }
+}
+
+priv fn paint_scripts(mut p: ScriptsPane, m: ScriptsMount) needs { OutputKit, StudioWords } {
+    let rows: Vec<(u64, str)> = []
+    for row in m.data.rows { rows.push((row.script, "${row.script}   ${scripts_page_plain(row.name)}   ${scripts_page_run(row, m.data.frame).pick(p.lang)}")) }
+    let some = !rows.is_empty()
+    fill_picker(mut p.scripts, rows)
+    pick_value(p.scripts, m.state.script)
+    p.shown = selected(p.scripts) ?? 0
+    OutputKit.enable(p.scripts.view, some)
+    tool_line(mut p.line, scripts_page_line(m.state, m.data).pick(p.lang))
+    tool_line(mut p.source, scripts_page_source(m.state, m.data).pick(p.lang))
+    tool_line(mut p.may, scripts_page_may(m.state, m.data).pick(p.lang))
+    tool_line(mut p.who, scripts_page_who(m.state, m.data).pick(p.lang))
+    tool_line(mut p.held, scripts_page_held(m.state, m.data).pick(p.lang))
+    put_field(p.name, m.state.name)
+    put_field(p.path, m.state.path)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, scripts_page_off(m.state, m.data, tag).en.is_empty())
+        let (title, help) = scripts_page_button(tag)
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.note, m.state.note.pick(p.lang))
+    let log = scripts_page_log(m.state, m.data, p.log.len())
+    for i in 0..p.log.len() { tool_line(mut p.log[i], if i < log.len() { log[i].pick(p.lang) } else { "" }) }
+}
+
+priv fn scripts_pane_turn(mut p: ScriptsPane, mut m: ScriptsMount, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<ScriptsLinkJob>, frames: std.sync.Channel<ScriptsLinkFrame>) needs { OutputKit, StudioWords } {
+    if shown { scripts_pane_collect(p, mut m.state, m.data) }
+    scripts_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_scripts(mut p, m) }
+}
+
+priv fn scripts_pane_pressed(p: ScriptsPane, mut m: ScriptsMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<ScriptsLinkJob>) needs { OutputKit } {
+    scripts_pane_collect(p, mut m.state, m.data)
+    scripts_page_sync(mut m.state, m.data, now_ms)
+    scripts_mount_press(mut m, tag, now_ms, jobs)
+}
+
+priv fn guide_bind_scripts(mut g: GuideDesk, l: GuideLists, p: ScriptsPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Scripts)
+    guide_pair(mut g, l, page, GUIDE_SCRIPTS_FIELDS, [p.scripts.view, p.name, p.path])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

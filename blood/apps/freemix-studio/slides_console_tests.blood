@@ -1,0 +1,65 @@
+namespace freemix_studio_main
+
+// The presenter's console over the scripted in-memory transport. `td_*` are the records of the tests
+// of the replay deck. tools/e2e/presentation_input.sh reads the same answers from a real daemon.
+
+priv fn sct_slide(current: u32) -> freemix.protocol.PagedSlide {
+    freemix.protocol.PagedSlide { current, count: 3, title: "Prices", notes: "Say \u{202E}this\nthen smile", next: "End", notice: "" }
+}
+
+priv fn sct_open(command: SlidesCommand) -> SlidesSession needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = SlidesSession { command: command.clone(), nonce: "n", scrub: false }
+    slides_greet(mut s, td_target()?)
+    td_hello(.Operator)?
+    slides_step(mut s, 10)
+    s
+}
+
+test "presentation input: the console names a page, a turn or its own help" {
+    assert parse_slides_line("slides 40") == .Some(.Show { input: 40, page: .None }) && parse_slides_line(" slides  40  2 ") == .Some(.Show { input: 40, page: .Some(1) })
+    assert parse_slides_line("slides 40 next") == .Some(.Turn { input: 40, navigation: .Next })
+    assert parse_slides_line("slides 40 go 3") == .Some(.Turn { input: 40, navigation: .Goto(2) })
+    assert parse_slides_line("slides") == .Some(.Help) && parse_slides_line("slide 40") == .None
+    for bad in ["slides 0", "slides 40 0", "slides 40 go", "slides 40 go 9999999", "slides 40 up", "slides 40 next 2"] { assert parse_slides_line(bad) is .Some(.Usage(_)) }
+    assert operator_help_text().contains(SLIDES_USAGE)
+}
+
+test "presentation input: Studio turns a page once, then reads the notes of the page it reached" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = sct_open(.Turn { input: 40, navigation: .Next })?
+        let turns: u64 = 0
+        let wanted: freemix.protocol.CommandPayload = .PageNavigate { input: deck_wire(40), navigation: .Next }
+        for m in td_sent()? {
+            let .Command(c) = m else { continue }
+            if c.payload == wanted { turns += 1 }
+        }
+        assert turns == 1 && s.phase == .Turning
+        td_answer(.Accepted { id: "n-turn", revision: 5, scheduled_frame: .None })?
+        slides_step(mut s, 20)
+        let asked = td_sent()?
+        assert asked.any { m => m is .PagedPageRequest(r) && r.slide == .Some(.Current) && r.request_id == "n-read" }
+        // An answer to somebody else's question changes nothing.
+        td_inject(.PagedPage(freemix.protocol.PagedPageMessage { request_id: "other", input: deck_wire(40), page: 2, content: .Slide(sct_slide(2)) }))?
+        slides_step(mut s, 30)
+        assert s.done.is_none()
+        td_inject(.PagedPage(freemix.protocol.PagedPageMessage { request_id: "n-read", input: deck_wire(40), page: 1, content: .Slide(sct_slide(1)) }))?
+        slides_step(mut s, 40)
+        assert s.done is .Some(.Ok(text)) && text.starts_with("Page 2 of 3, on air: Prices\nNext: End\n") && text.contains("then smile") && !text.contains("\u{202E}")
+        assert slide_text(0, sct_slide(1)).starts_with("Page 1 of 3; page 2 is on air")
+    }
+}
+
+test "presentation input: a refused turn reads nothing, and a lost connection says so" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = sct_open(.Turn { input: 40, navigation: .Last })?
+        let _ = td_sent()?
+        td_answer(.Rejected { id: "n-turn", code: "permission_denied", message: "turning pages needs an operator", fields: [], current_revision: 5, retryable: false, reason: .None })?
+        slides_step(mut s, 20)
+        assert s.done == .Some(.Err("turning pages needs an operator")) && td_sent()?.is_empty()
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, freemix.client.ClientTransport.Memory } {
+        assert run_slides_command(.Show { input: 40, page: .None }, .None).stdout.contains("--control")
+        assert run_slides_command(.Help, .None).exit_code == 0 && run_slides_command(.Usage("x"), .None).exit_code == 2
+    }
+}

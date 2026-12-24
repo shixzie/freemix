@@ -639,6 +639,12 @@ priv fn sample_messages() -> Vec<WireMessage> {
         },
     })))
     out.push(WireMessage.Server(ServerMessage.PagedPage(PagedPageMessage {
+        request_id: "slide-1",
+        input: WireInputId { value: 4 },
+        page: 1,
+        content: PagedPageContent.Slide(PagedSlide { current: 0, count: 3, title: "Prices", notes: "Say\nthis", next: "End", notice: "" }),
+    })))
+    out.push(WireMessage.Server(ServerMessage.PagedPage(PagedPageMessage {
         request_id: "req-16",
         input: id1(),
         page: 1,

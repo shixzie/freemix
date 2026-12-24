@@ -1,6 +1,12 @@
 namespace freemix.video
 
+/// Files with more pages than this are counted no further.
+pub const MAX_TIFF_PAGES: u64 = 1024
+
 /// Everything needed to decode the first page, checked against the file and the limits.
+///
+/// The picture is stored in blocks: strips as wide as the picture, or tiles, whose right and bottom
+/// edges may stick out. With separate planes each block holds one sample of every pixel.
 @derive(Copy, Eq, Show)
 struct TiffPlan {
     dir: TiffDirectory,
@@ -8,18 +14,29 @@ struct TiffPlan {
     height: u64,
     bits: u64,
     samples: u64,
+    /// Samples that make the colour. The rest are alpha or ignored.
+    colors: u64,
     photometric: u64,
     compression: u64,
     predictor: u64,
     /// 0 for opaque, 1 for premultiplied and 2 for straight alpha.
     alpha: u64,
-    rows_per_strip: u64,
-    row_bytes: u64,
+    /// Which sample is alpha.
+    alpha_at: u64,
+    /// 1, or `samples` when each has blocks of its own.
+    planes: u64,
+    tiled: bool,
+    block_width: u64,
+    block_height: u64,
+    across: u64,
+    down: u64,
+    /// Bytes in one row of a stored block, and of a block with all samples side by side.
+    block_row: u64,
+    pixel_row: u64,
     offsets: TiffField,
     counts: TiffField,
     palette: u64,
     orientation: PhotoOrientation,
-    has_profile: bool,
 }
 
 fn tiff_bad(detail: str) -> VideoError { VideoError.Decode { detail: "TIFF ${detail}" } }
@@ -47,9 +64,8 @@ fn tiff_plan(data: [u8], limits: StillDecodeLimits) -> TiffPlan fails { VideoErr
     let height = tiff_number(data, dir, 257, .None)?
     let orientation = tiff_orientation(data)
     // Refuse oversized pictures before looking at anything else.
-    let _ = check_still_size(width, height, orientation, 0, limits)?
+    let pixels = check_still_size(width, height, orientation, 0, limits)?
 
-    if tiff_field(data, dir, 322) is .Some(_) || tiff_field(data, dir, 324) is .Some(_) { fail tiff_no("tiles") }
     let compression = tiff_number(data, dir, 259, .Some(1))?
     if compression == 32946 { compression = 8 }
     if compression != 1 && compression != 5 && compression != 8 && compression != 32773 {
@@ -57,11 +73,15 @@ fn tiff_plan(data: [u8], limits: StillDecodeLimits) -> TiffPlan fails { VideoErr
     }
     if tiff_number(data, dir, 266, .Some(1))? != 1 { fail tiff_no("bit order") }
     let photometric = tiff_number(data, dir, 262, .None)?
-    if photometric > 3 { fail tiff_no("color model ${photometric}") }
+    if photometric > 3 && photometric != 5 { fail tiff_no("color model ${photometric}") }
+    // Four inks need not be cyan, magenta, yellow and black.
+    if photometric == 5 && tiff_number(data, dir, 332, .Some(1))? != 1 { fail tiff_no("ink set") }
     let samples = tiff_number(data, dir, 277, .Some(1))?
-    let colors: u64 = if photometric == 2 { 3 } else { 1 }
-    if samples != colors && (samples != colors + 1 || photometric == 3) { fail tiff_no("${samples} samples") }
-    if samples > 1 && tiff_number(data, dir, 284, .Some(1))? != 1 { fail tiff_no("separate planes") }
+    let colors: u64 = match photometric { 2 => 3, 5 => 4, _ => 1 }
+    if samples < colors || samples > colors + 4 || (samples > 1 && photometric == 3) { fail tiff_no("${samples} samples") }
+    let layout = if samples > 1 { tiff_number(data, dir, 284, .Some(1))? } else { 1 }
+    if layout != 1 && layout != 2 { fail tiff_bad("has a bad tag 284") }
+    let planes: u64 = if layout == 2 { samples } else { 1 }
 
     let bits = tiff_number(data, dir, 258, .Some(1))?
     for tag in [258u64, 339] {
@@ -75,13 +95,22 @@ fn tiff_plan(data: [u8], limits: StillDecodeLimits) -> TiffPlan fails { VideoErr
         }
     }
     if tiff_number(data, dir, 339, .Some(1))? != 1 { fail tiff_no("sample format") }
-    let depth_ok = bits == 8 || (bits == 16 && photometric != 3) || (samples == 1 && colors == 1 && (bits == 1 || bits == 2 || bits == 4))
+    let depth_ok = bits == 8 || (bits == 16 && photometric != 3) || (samples == 1 && (bits == 1 || bits == 2 || bits == 4))
     if !depth_ok { fail tiff_no("${bits}-bit samples") }
 
     let alpha: u64 = 0
+    let alpha_at = colors
     if samples > colors {
-        alpha = tiff_number(data, dir, 338, .Some(0))?
-        if alpha > 2 { fail tiff_no("extra samples") }
+        if tiff_field(data, dir, 338) is .Some(extra) {
+            for i in 0..min_u64(extra.count, samples - colors) {
+                let .Some(kind) = tiff_value(data, dir, extra, i) else { fail tiff_bad("has a bad tag 338") }
+                if kind > 2 { fail tiff_no("extra samples") }
+                if alpha == 0 && kind != 0 {
+                    alpha = kind
+                    alpha_at = colors + i
+                }
+            }
+        }
     }
     let predictor: u64 = 1
     if compression == 5 || compression == 8 {
@@ -98,32 +127,60 @@ fn tiff_plan(data: [u8], limits: StillDecodeLimits) -> TiffPlan fails { VideoErr
         palette = map.at
     }
 
-    let row_bytes = (width * samples * bits + 7) / 8
-    let rows_per_strip = min_u64(tiff_number(data, dir, 278, .Some(height))?, height)
-    if rows_per_strip == 0 { fail tiff_bad("has empty strips") }
-    let strips = (height + rows_per_strip - 1) / rows_per_strip
-    let .Some(offsets) = tiff_field(data, dir, 273) else { fail tiff_bad("lacks strip offsets") }
-    let .Some(counts) = tiff_field(data, dir, 279) else { fail tiff_bad("lacks strip sizes") }
-    if offsets.count != strips || counts.count != strips { fail tiff_bad("has the wrong number of strips") }
-    // Compressed strips are expanded one at a time. LZW also keeps two small tables.
-    let scratch: u64 = if compression == 1 { 0 } else { rows_per_strip * row_bytes + 16_384 }
+    let tiled = tiff_field(data, dir, 322) is .Some(_) || tiff_field(data, dir, 324) is .Some(_)
+    let block_width = if tiled { tiff_number(data, dir, 322, .None)? } else { width }
+    let block_height = if tiled { tiff_number(data, dir, 323, .None)? }
+        else { min_u64(tiff_number(data, dir, 278, .Some(height))?, height) }
+    if block_width == 0 || block_height == 0 { fail tiff_bad("has empty blocks") }
+    // Keeps every product below from overflowing.
+    if block_width > 1 << 20 || block_height > 1 << 20 { fail VideoError.Limits { detail: "TIFF tiles are too large" } }
+    let across = (width + block_width - 1) / block_width
+    let down = (height + block_height - 1) / block_height
+    let blocks = across * down * planes
+    let block_row = (block_width * (samples / planes) * bits + 7) / 8
+    let pixel_row = block_row * planes
+    let .Some(offsets) = tiff_field(data, dir, if tiled { 324 } else { 273 }) else { fail tiff_bad("lacks its data offsets") }
+    let .Some(counts) = tiff_field(data, dir, if tiled { 325 } else { 279 }) else { fail tiff_bad("lacks its data sizes") }
+    if offsets.count != blocks || counts.count != blocks { fail tiff_bad("has the wrong number of blocks") }
+    // One block is expanded at a time, and joined with its other planes. LZW also keeps two small tables.
+    let scratch: u64 = if compression == 1 { 0 } else { block_height * block_row + 16_384 }
+    if planes > 1 { scratch += block_height * pixel_row }
     let _ = check_still_size(width, height, orientation, scratch, limits)?
+    // Tiles may be mostly outside the picture, but unpacking them still takes time.
+    let work = if tiled { across * down * block_height } else { height } * pixel_row
+    if work > max_u64(limits.max_decoded_rgba_bytes, pixels) * 4 { fail VideoError.Limits { detail: "TIFF tiles are too large" } }
 
     let used: u64 = 0
-    for i in 0..strips {
-        let .Some(at) = tiff_value(data, dir, offsets, i) else { fail tiff_bad("strip offsets are damaged") }
-        let .Some(count) = tiff_value(data, dir, counts, i) else { fail tiff_bad("strip sizes are damaged") }
-        if !photo_room(data, at, count) { fail tiff_bad("strip is outside the file") }
-        let need = min_u64(rows_per_strip, height - i * rows_per_strip) * row_bytes
-        if count * tiff_expansion(compression) < need { fail tiff_bad("strip is too short") }
+    for i in 0..blocks {
+        let .Some(at) = tiff_value(data, dir, offsets, i) else { fail tiff_bad("data offsets are damaged") }
+        let .Some(count) = tiff_value(data, dir, counts, i) else { fail tiff_bad("data sizes are damaged") }
+        if !photo_room(data, at, count) { fail tiff_bad("data is outside the file") }
+        let row = i / across % down
+        let rows = if tiled { block_height } else { min_u64(block_height, height - row * block_height) }
+        if count * tiff_expansion(compression) < rows * block_row { fail tiff_bad("data is too short") }
         used += count
-        // Strips that share bytes could make a small file cost unbounded work.
-        if used > data.len() { fail tiff_bad("strips overlap") }
+        // Blocks that share bytes could make a small file cost unbounded work.
+        if used > data.len() { fail tiff_bad("data overlaps") }
     }
     TiffPlan {
-        dir, width, height, bits, samples, photometric, compression, predictor, alpha, rows_per_strip, row_bytes,
-        offsets, counts, palette, orientation, has_profile: tiff_field(data, dir, 34675) is .Some(_),
+        dir, width, height, bits, samples, colors, photometric, compression, predictor, alpha, alpha_at, planes, tiled,
+        block_width, block_height, across, down, block_row, pixel_row, offsets, counts, palette, orientation,
     }
+}
+
+/// How many directories follow one another from the first. A chain that loops is counted once around.
+fn tiff_pages(data: [u8], first: TiffDirectory) -> u64 {
+    let seen: Vec<u64> = [first.at]
+    let dir = first
+    while seen.len() < MAX_TIFF_PAGES {
+        let end = dir.at + dir.entries * if dir.wide { 20u64 } else { 12u64 }
+        let .Some(start) = tiff_size(data, end, dir.big_endian, dir.wide) else { break }
+        let .Some(next) = tiff_directory_at(data, start, dir.big_endian, dir.wide) else { break }
+        if seen.contains(next.at) { break }
+        seen.push(next.at)
+        dir = next
+    }
+    seen.len()
 }
 
 /// Fills `out` exactly or fails.
@@ -204,11 +261,11 @@ fn tiff_unpack_lzw(src: [u8], mut starts: [u32], mut sizes: [u32], mut out: [u8]
 }
 
 fn tiff_undo_predictor(mut raw: [u8], plan: TiffPlan) {
-    let step = plan.samples * plan.bits / 8
+    let step = plan.samples / plan.planes * plan.bits / 8
     let row: u64 = 0
     while row < raw.len() {
         let at = row + step
-        let end = row + plan.row_bytes
+        let end = row + plan.block_row
         while at < end {
             if plan.bits == 8 {
                 raw[at] = ((raw[at].to_u64() + raw[at - step].to_u64()) & 0xff).to_u8()
@@ -226,95 +283,178 @@ fn tiff_undo_predictor(mut raw: [u8], plan: TiffPlan) {
     }
 }
 
-/// Converts whole rows to straight RGBA at pixel `to`.
-fn tiff_emit(data: [u8], raw: [u8], plan: TiffPlan, mut pixels: [u8], first: u64) {
-    let to = first * 4
-    let row: u64 = 0
+/// What the page says about colour. Palettes always hold 16-bit numbers.
+fn tiff_color(data: [u8], plan: TiffPlan, limits: StillDecodeLimits) -> StillColor {
+    let .Some(field) = tiff_field(data, plan.dir, 34675) else { return .Plain { profile: .None } }
+    if (field.kind != 1 && field.kind != 7) || !photo_room(data, field.at, field.count) { return .Lost(.Profile(.Damaged)) }
+    let channels: u64 = if plan.photometric == 3 { 3 } else { plan.colors }
+    let top: u64 = if plan.bits == 16 || plan.photometric == 3 { 65535 } else { 255 }
+    still_profile(data[field.at..field.at + field.count], channels, top, limits)
+}
+
+/// The shown colour of every value, for pictures of one sample with up to 8 bits. Otherwise empty.
+fn tiff_table(data: [u8], plan: TiffPlan, t: Option<view freemix.color.IccTransform>) -> Vec<Rgba8> {
+    let out: Vec<Rgba8> = []
+    if plan.samples != 1 || plan.bits > 8 { return out }
+    let size = 1u64 << plan.bits
+    for v in 0..size {
+        let s: [u64; 4] = [0, 0, 0, 0]
+        if plan.photometric == 3 {
+            // `tiff_plan` checked that the whole palette is in the file.
+            for c in 0..3 { s[c] = tiff_u16(data, plan.palette + (c * size + v) * 2, plan.dir.big_endian) ?? 0 }
+        } else {
+            let gray = v * 255 / (size - 1)
+            s[0] = if plan.photometric == 0 { 255 - gray } else { gray }
+        }
+        if t is .Some(found) {
+            let shown = found.pixel(s)
+            out.push(Rgba8.new(shown[0], shown[1], shown[2], 255))
+        } else if plan.photometric == 3 {
+            // 16-bit samples keep their high byte, as PNG does here.
+            out.push(Rgba8.new((s[0] >> 8).to_u8(), (s[1] >> 8).to_u8(), (s[2] >> 8).to_u8(), 255))
+        } else { out.push(Rgba8.new(s[0].to_u8(), s[0].to_u8(), s[0].to_u8(), 255)) }
+    }
+    out
+}
+
+/// Straight RGBA of one pixel that starts at `raw[at]`, without any colour conversion.
+fn tiff_plain_pixel(raw: [u8], at: u64, plan: TiffPlan) -> Rgba8 {
     let bytes = plan.bits / 8
-    // 16-bit samples keep their high byte, as PNG does here.
-    let high: u64 = if plan.bits == 16 && !plan.dir.big_endian { 1 } else { 0 }
-    let colors: u64 = if plan.photometric == 2 { 3 } else { 1 }
-    while row < raw.len() {
-        let x: u64 = 0
-        while x < plan.width {
-            let p = Rgba8.black_opaque()
-            if plan.bits < 8 {
+    // 16-bit samples keep their high byte.
+    let high = at + if plan.bits == 16 && !plan.dir.big_endian { 1u64 } else { 0u64 }
+    let p = Rgba8.black_opaque()
+    if plan.photometric == 2 { p = Rgba8.new(raw[high], raw[high + bytes], raw[high + 2 * bytes], 255) }
+    else {
+        let g = if plan.photometric == 0 { 255 - raw[high] } else { raw[high] }
+        p = Rgba8.new(g, g, g, 255)
+    }
+    if plan.alpha != 0 {
+        p.a = raw[high + plan.alpha_at * bytes]
+        if plan.alpha == 1 { p = unpremultiply_pixel(p) }
+    }
+    p
+}
+
+/// Straight RGBA of one pixel through a profile, or through the plain ink formula without one.
+fn tiff_color_pixel(raw: [u8], at: u64, plan: TiffPlan, t: Option<view freemix.color.IccTransform>) -> Rgba8 {
+    let bytes = plan.bits / 8
+    let top: u64 = if bytes == 2 { 65535 } else { 255 }
+    let alpha = if plan.alpha == 0 { top } else { tiff_sample(raw, at + plan.alpha_at * bytes, plan) }
+    if plan.alpha == 1 && alpha == 0 { return Rgba8.transparent() }
+    let s: [u64; 4] = [0, 0, 0, 0]
+    for c in 0..plan.colors {
+        s[c] = tiff_sample(raw, at + c * bytes, plan)
+        if plan.photometric == 0 { s[c] = top - s[c] }
+        if plan.alpha == 1 { s[c] = min_u64(top, (s[c] * top + alpha / 2) / alpha) }
+    }
+    let shown = if t is .Some(found) { found.pixel(s) } else { still_plain_ink(s, top) }
+    Rgba8.new(shown[0], shown[1], shown[2], if bytes == 2 { (alpha >> 8).to_u8() } else { alpha.to_u8() })
+}
+
+@inline
+fn tiff_sample(raw: [u8], at: u64, plan: TiffPlan) -> u64 {
+    if plan.bits == 8 { return raw[at].to_u64() }
+    if plan.dir.big_endian { std.bytes.load_u16_be(raw, at).to_u64() } else { std.bytes.load_u16_le(raw, at).to_u64() }
+}
+
+/// Writes one block, all samples side by side, to its place in the picture.
+fn tiff_emit(raw: [u8], plan: TiffPlan, left: u64, first: u64, table: [Rgba8], t: Option<view freemix.color.IccTransform>, mut pixels: [u8]) {
+    let shown = min_u64(plan.block_width, plan.width - left)
+    let rows = min_u64(raw.len() / plan.pixel_row, plan.height - first)
+    let size = plan.samples * plan.bits / 8
+    let converts = t is .Some(_) || plan.photometric == 5
+    for y in 0..rows {
+        let row = y * plan.pixel_row
+        let to = ((first + y) * plan.width + left) * 4
+        // Neighbours are often equal, and converting one is slow.
+        let same: u64 = std.u64.MAX
+        let last = Rgba8.transparent()
+        for x in 0..shown {
+            let p = last
+            if table.len() > 0 {
                 let bit = x * plan.bits
-                let top = (1u64 << plan.bits) - 1
-                let v = (raw[row + bit / 8].to_u64() >> (8 - plan.bits - bit % 8)) & top
-                p = if plan.photometric == 3 { tiff_palette(data, plan, v) } else { tiff_gray((v * 255 / top).to_u8(), plan) }
+                p = table[(raw[row + bit / 8].to_u64() >> (8 - plan.bits - bit % 8)) & (table.len() - 1)]
             } else {
-                let at = row + x * plan.samples * bytes + high
-                if plan.photometric == 2 { p = Rgba8.new(raw[at], raw[at + bytes], raw[at + 2 * bytes], 255) }
-                else if plan.photometric == 3 { p = tiff_palette(data, plan, raw[at].to_u64()) }
-                else { p = tiff_gray(raw[at], plan) }
-                if plan.alpha != 0 {
-                    p.a = raw[at + colors * bytes]
-                    if plan.alpha == 1 { p = unpremultiply_pixel(p) }
+                let at = row + x * size
+                if !converts { p = tiff_plain_pixel(raw, at, plan) }
+                else if same == std.u64.MAX || !std.bytes.eq(raw[at..at + size], raw[same..same + size]) {
+                    p = tiff_color_pixel(raw, at, plan, t)
+                    last = p
+                    same = at
                 }
             }
-            pixels[to] = p.r
-            pixels[to + 1] = p.g
-            pixels[to + 2] = p.b
-            pixels[to + 3] = p.a
-            to += 4
-            x += 1
+            pixels[to + x * 4] = p.r
+            pixels[to + x * 4 + 1] = p.g
+            pixels[to + x * 4 + 2] = p.b
+            pixels[to + x * 4 + 3] = p.a
         }
-        row += plan.row_bytes
     }
 }
 
-fn tiff_gray(v: u8, plan: TiffPlan) -> Rgba8 {
-    let g = if plan.photometric == 0 { 255 - v } else { v }
-    Rgba8.new(g, g, g, 255)
+/// Spreads one plane over the samples of `mixed`.
+fn tiff_scatter(block: [u8], plan: TiffPlan, plane: u64, mut mixed: [u8]) {
+    let bytes = plan.bits / 8
+    let to = plane * bytes
+    let from: u64 = 0
+    while from < block.len() {
+        for b in 0..bytes { mixed[to + b] = block[from + b] }
+        from += bytes
+        to += plan.samples * bytes
+    }
 }
 
-/// `tiff_plan` checked that the whole palette is in the file.
-fn tiff_palette(data: [u8], plan: TiffPlan, index: u64) -> Rgba8 {
-    let size = 1u64 << plan.bits
-    let at = plan.palette + index * 2 + if plan.dir.big_endian { 0u64 } else { 1u64 }
-    Rgba8.new(data[at], data[at + size * 2], data[at + size * 4], 255)
+/// Memory for unpacking one block after another.
+struct TiffScratch { raw: Vec<u8>, starts: Vec<u32>, sizes: Vec<u32> }
+
+fn tiff_unpack(src: [u8], plan: TiffPlan, need: u64, mut s: TiffScratch) fails { VideoError } {
+    if plan.compression == 8 {
+        s.raw.truncate(0)
+        // Writers may pad the last strip, so stop at the rows that exist.
+        let options = std.compress.deflate.Options { max_out: need }
+        let _ = std.compress.deflate.inflate_zlib_prefix_into(src, options, mut s.raw) catch { _ => fail tiff_bad("Deflate data is damaged") }
+        if s.raw.len() != need { fail tiff_bad("Deflate data ends early") }
+    } else if plan.compression == 5 {
+        tiff_unpack_lzw(src, mut s.starts, mut s.sizes, mut s.raw[0..need])?
+    } else { tiff_unpack_bits(src, mut s.raw[0..need])? }
+    if plan.predictor == 2 { tiff_undo_predictor(mut s.raw[0..need], plan) }
 }
 
-/// Decodes the first page of a classic TIFF made of strips. See `tiff_plan` for what is refused.
-/// Every size, strip and buffer is checked before the first allocation.
+/// Decodes the first page of a TIFF or BigTIFF. See `tiff_plan` for what is refused.
+/// Every size, block and buffer is checked before the first allocation.
 fn decode_tiff(data: [u8], limits: StillDecodeLimits) -> DecodedStill fails { VideoError } {
     let plan = tiff_plan(data, limits)?
+    let (own, color_profile, color_loss) = still_settle(tiff_color(data, plan, limits))
+    if plan.photometric == 5 && own is .None && color_loss is .None { color_loss = .Some(.NoInkProfile) }
+    let t: Option<view freemix.color.IccTransform> = if own is .Some(found) { .Some(found) } else { .None }
+    let table = tiff_table(data, plan, t)
     let pixels: Vec<u8> = Vec.filled(plan.width * plan.height * 4, 0u8)
-    let packed = plan.compression == 5 || plan.compression == 32773
-    let raw: Vec<u8> = if packed { Vec.filled(plan.rows_per_strip * plan.row_bytes, 0u8) } else { [] }
-    let table: u64 = if plan.compression == 5 { 4096 } else { 0 }
-    let starts: Vec<u32> = Vec.filled(table, 0u32)
-    let sizes: Vec<u32> = Vec.filled(table, 0u32)
-    let strip: u64 = 0
-    let y: u64 = 0
-    while y < plan.height {
-        let rows = min_u64(plan.rows_per_strip, plan.height - y)
-        let need = rows * plan.row_bytes
-        let at = tiff_value(data, plan.dir, plan.offsets, strip) ?? 0
-        let count = tiff_value(data, plan.dir, plan.counts, strip) ?? 0
-        let src: [u8] = data[at..at + count]
-        if plan.compression == 1 {
-            tiff_emit(data, src[0..need], plan, mut pixels, y * plan.width)
-        } else {
-            if plan.compression == 5 {
-                tiff_unpack_lzw(src, mut starts, mut sizes, mut raw[0..need])?
-            } else if plan.compression == 32773 {
-                tiff_unpack_bits(src, mut raw[0..need])?
-            } else {
-                // Free the last strip first, so only one is ever held.
-                raw = []
-                raw = std.compress.deflate.inflate_into_exact(src, need, 65_536) catch {
-                    _ => fail tiff_bad("Deflate data is damaged")
-                }
-            }
-            if plan.predictor == 2 { tiff_undo_predictor(mut raw[0..need], plan) }
-            tiff_emit(data, raw[0..need], plan, mut pixels, y * plan.width)
-        }
-        strip += 1
-        y += rows
+    let codes: u64 = if plan.compression == 5 { 4096 } else { 0 }
+    let scratch = TiffScratch {
+        raw: if plan.compression == 1 { [] } else { Vec.filled(plan.block_height * plan.block_row, 0u8) },
+        starts: Vec.filled(codes, 0u32), sizes: Vec.filled(codes, 0u32),
     }
-    raw = []
+    let mixed: Vec<u8> = if plan.planes == 1 { [] } else { Vec.filled(plan.block_height * plan.pixel_row, 0u8) }
+    for down in 0..plan.down {
+        let first = down * plan.block_height
+        let rows = if plan.tiled { plan.block_height } else { min_u64(plan.block_height, plan.height - first) }
+        let need = rows * plan.block_row
+        for across in 0..plan.across {
+            let left = across * plan.block_width
+            for plane in 0..plan.planes {
+                let index = (plane * plan.down + down) * plan.across + across
+                let at = tiff_value(data, plan.dir, plan.offsets, index) ?? 0
+                let count = tiff_value(data, plan.dir, plan.counts, index) ?? 0
+                let src: [u8] = data[at..at + count]
+                if plan.compression != 1 { tiff_unpack(src, plan, need, mut scratch)? }
+                let block: [u8] = if plan.compression == 1 { src[0..need] } else { scratch.raw[0..need] }
+                if plan.planes == 1 { tiff_emit(block, plan, left, first, table, t, mut pixels) }
+                else { tiff_scatter(block, plan, plane, mut mixed) }
+            }
+            if plan.planes > 1 { tiff_emit(mixed[0..rows * plan.pixel_row], plan, left, first, table, t, mut pixels) }
+        }
+    }
+    scratch.raw = []
+    mixed = []
     let stored = FrameBuffer.from_packed(plan.width.to_u32(), plan.height.to_u32(), move pixels)?
     DecodedStill {
         frame: orient_frame(move stored, plan.orientation)?,
@@ -323,6 +463,8 @@ fn decode_tiff(data: [u8], limits: StillDecodeLimits) -> DecodedStill fails { Vi
         orientation_applied: plan.orientation != .Normal,
         source_has_alpha: plan.alpha != 0,
         animated: false,
-        color_profile: if plan.has_profile { .IgnoredUnsupported } else { .None },
+        color_profile,
+        color_loss,
+        pages: tiff_pages(data, plan.dir),
     }
 }

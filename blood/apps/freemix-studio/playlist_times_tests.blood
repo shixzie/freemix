@@ -3,7 +3,9 @@ namespace freemix_studio_main
 test "timed starts: the page's fields make one complete list, also on air, and refuse what does not fit" {
     let view = playlist_check_view()
     let form = TimedForm { at: " 2028-02-29 20:00 ", zone: "Europe/Madrid", entry: 9, busy: .Wait }
-    let .Some(.Times { starts }) = timed_change(view, 9, form, false) else { assert false; return }
+    let change = timed_change(view, 9, form, false)
+        assert change is .Some(.Times { .. })
+        let .Some(.Times { starts }) = change else { return }
     assert starts.len() == 1 && starts[0].id == 1 && starts[0].entry == .Some(9) && starts[0].busy is .Wait
     assert starts[0].at.date.is_some() && timed_form_row(timed_form(starts[0]), 1) == .Some(starts[0].clone())
     view.playlist.times = .Some(freemix.protocol.PlaylistTimes { starts: starts.clone() })
@@ -30,4 +32,25 @@ test "timed starts: the page counts down to the next start and names missed ones
     assert said.es == "Próximo inicio a las 20:00 Europe/Madrid en 00:12:31   ·   PERDIDOS: 1"
     if p.times is .Some(times) { p.times = .Some(freemix.protocol.PlaylistTimes { waiting: .Some(1), next: .None, ..times.clone() }) }
     assert timed_words(p, 100, freemix.types.FPS_25).es.contains("espera") && timed_words(freemix.protocol.PlaylistStatus {}, 1, freemix.types.FPS_25).en == "No timed starts."
+}
+
+priv layer StudioWords.GermanDays: StudioWords {
+    fn say(text: str) -> str { if text == "mon" { "Mo" } else { text.clone() } }
+    fn built_in(tag: str) {}
+}
+
+test "timed starts: days are read and written in the operator's language, and English always works" {
+    provide { StudioWords.BuiltIn } {
+        assert timed_days_shown("mon+wed+sat", .Es) == "lun+mié+sáb" && timed_days_shown("mon+wed+sat", .En) == "mon+wed+sat"
+        assert timed_days_typed(" Lun + miércoles ") == "mon+miércoles"
+        assert timed_days_typed("lun+mie+sab") == "mon+wed+sat" && timed_days_typed("Mon+DOM") == "mon+sun"
+        assert timed_days_shown("", .Es) == "" && timed_days_typed("") == "" && timed_days_typed("daily") == "daily"
+        let view = playlist_check_view()
+        let form = TimedForm { at: "06:15", days: timed_days_typed("lun+vie") }
+        let .Some(.Times { starts }) = timed_change(view, 9, form, false) else { assert false; return }
+        assert starts[0].days == 17 && timed_days_typed(timed_days_shown(timed_form(starts[0]).days, .Es)) == "mon+fri"
+        assert timed_change(view, 9, TimedForm { days: timed_days_typed("lun+wait") }, false).is_none()
+    }
+    // A language from a file, as with `--lang`.
+    provide { StudioWords.GermanDays } { assert timed_days_shown("mon", .En) == "Mo" && timed_days_typed("Mo") == "mon" }
 }

@@ -128,7 +128,8 @@ pub struct SourceSpec {
     /// Wait for the sender on the URL's address instead of calling it.
     pub srt_listener: bool = false
     pub device_mode: Option<freemix.devices.VideoMode> = .None
-    /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES). For live inputs this bounds latency.
+    /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES). For live inputs this bounds latency, but a URL
+    /// whose media keeps coming in bursts holds up to two seconds for as long as it does.
     pub buffer_frames: u64 = 6
     pub stall_ms: u64 = 10_000
     /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count.
@@ -213,7 +214,8 @@ pub struct SourceStatus {
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither
-/// wall time nor control calls move them. Live inputs keep their newest `buffer_frames`.
+/// wall time nor control calls move them. Live inputs keep their newest `buffer_frames`;
+/// a URL that comes in bursts keeps more, and an HLS stream waits for its reader.
 pub service Sources {
     /// Validates and registers a source. `poll` does the work.
     fn open(spec: SourceSpec) -> u64 fails { SourceError }

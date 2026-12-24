@@ -97,3 +97,9 @@ test "srt live: error text becomes a kind" {
     assert srt_live_classify("Stream map '0:a:0' matches no streams.") == .MissingStream
     assert srt_live_classify("") == .Ended
 }
+
+test "srt live: a refused passphrase and a peer that is not there are told apart, in FFmpeg 7.1's words" {
+    let tail = "[srt @ 0x5] [error] Connection to srt://127.0.0.1:24802 failed: Input/output error\n[error] Error opening input file pipe:0.\n"
+    assert srt_live_classify(tail) == .Unreachable
+    assert srt_live_classify("08:10:00.015765/SRT:RcvQ:w1!W:SRT.cn: @8: processAsyncConnectRequest: REJECT reported from HS processing: Incorrect passphrase - not processing further\n${tail}") == .Rejected
+}

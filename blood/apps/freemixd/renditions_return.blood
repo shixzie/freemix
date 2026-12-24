@@ -1,0 +1,101 @@
+namespace freemixd_main
+
+// How one rendition that failed comes back without disturbing the others
+// (OR-007). Its directory is cleared away, and a new encoder takes its place
+// with the first picture of the next segment, on the same clock and with the
+// same segment number as the rest.
+
+priv const RETURN_FIRST_MS: u64 = 2_000
+priv const RETURN_MOST_MS: u64 = 60_000
+/// Then it stays away until the operator retries it, or the next take.
+priv const RETURN_TRIES: u64 = 6
+/// A rendition that has played this long has earned its tries back.
+priv const RETURN_SETTLED_MS: u64 = 60_000
+
+@derive(Copy, Eq, Show)
+priv struct RungReturn {
+    tries: u64 = 0
+    /// When to try, or zero before the loss was noticed.
+    due_ms: u64 = 0
+    /// When its current encoder was asked for.
+    since_ms: u64 = 0
+}
+
+/// Deletes the directory an ended encoder left at `<root>/<rung>`, which must
+/// still be the one that encoder made. Viewers were sent elsewhere when it
+/// was lost. True if the name is free.
+priv fn clear_rung(root: ViewerRoot, rung: u64, made: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    if !original_root(root) { return false }
+    let path = "${root.path}/${rung}"
+    let old = "${root.path}/old-${rung}"
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(error) => return error.kind == .NotFound,
+        .Ok(st) => if st.kind != .Dir || made is .None || st.file_id() != made { return false },
+    }
+    // Out of the served names first, so nobody reads a half-deleted one.
+    if (try std.sys.Fs.rename(path, old)).is_err() { return false }
+    if (try std.sys.Fs.list(old)) is .Ok(names) {
+        for entry in names { let _ = try std.sys.Fs.remove("${old}/${entry.name}") }
+    }
+    let _ = try std.sys.Fs.remove(old)
+    true
+}
+
+/// Once per sample: asks for every lost rendition again when its time has come.
+priv fn return_renditions(mut r: RenditionRun, mut g: freemix.live_sink.RenditionGroup, root: ViewerRoot, now_ms: u64) needs { std.sys.Fs } {
+    for row in g.status() {
+        let i = row.rung
+        let back = r.returns[i]
+        if row.end is .None {
+            if back.tries > 0 && r.variants[i] is .Some(_) && now_ms.saturating_sub(back.since_ms) >= RETURN_SETTLED_MS { r.returns[i].tries = 0 }
+            continue
+        }
+        if row.end == .Some(.Stopped) || row.phase != .Ended || row.returning || back.tries >= RETURN_TRIES { continue }
+        if back.due_ms == 0 {
+            let wait = RETURN_FIRST_MS
+            for _ in 0..back.tries { wait = std.num.min<u64>(wait * 2, RETURN_MOST_MS) }
+            r.returns[i].due_ms = now_ms.saturating_add(wait)
+            continue
+        }
+        if now_ms < back.due_ms { continue }
+        r.returns[i] = RungReturn { tries: back.tries + 1, due_ms: 0, since_ms: now_ms }
+        if clear_rung(root, i, row.directory_id) && g.rejoin(i) {
+            r.variants[i] = .None
+            r.misses[i] = 0
+        }
+    }
+}
+
+/// The operator's group retry (OR-006). A ladder that failed starts a new take;
+/// one that lost renditions asks for just those, at once.
+priv fn retry_rendition(mut r: RenditionRun, show: freemix.engine.ShowState, now_ms: u64) {
+    let asked = freemix.engine.output_retries(show, .Stream { target: r.plan.target })
+    if asked == r.retries_seen { return }
+    r.retries_seen = asked
+    if !r.desired { return }
+    if r.latched && !r.stopping {
+        r.latched = false
+        r.fault = .None
+        return
+    }
+    for row in r.rows {
+        if row.end is .Some(end) && end != .Stopped && row.rung < r.returns.len() && !row.returning {
+            r.returns[row.rung] = RungReturn { due_ms: std.num.max<u64>(now_ms, 1) }
+        }
+    }
+    r.sample_ms = now_ms
+}
+
+/// Keeps the declared rates true to what was made. The peak only grows: a
+/// viewer who has read a lower one must never meet a higher segment later. The
+/// average follows the last window once it is a quarter off.
+priv fn measure_variant(mut v: freemix.live_web.RenditionVariant, s: freemix.live_web.RenditionSample) {
+    v.bandwidth_bps = std.num.max<u64>(v.bandwidth_bps, s.peak_bps)
+    if s.average_bps == 0 { return }
+    let off = if s.average_bps > v.average_bps { s.average_bps - v.average_bps } else { v.average_bps - s.average_bps }
+    if off * 4 > v.average_bps { v.average_bps = std.num.min<u64>(s.average_bps, v.bandwidth_bps) }
+}
+
+priv fn rendition_kind(r: freemix.live_sink.Rendition) -> freemix.live_web.RenditionKind {
+    match r.parts() { .Both => .Both, .Picture => .Picture, .Sound => .Sound }
+}

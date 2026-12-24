@@ -116,7 +116,7 @@ test "float pipeline: the 8-bit table equals the general decoder bit for bit" (s
         for i in 0..16 { for k in [2u64, 1, 0, 3] { slow.push(src[i * 4 + k].to_f32() / 255.0) } }
         let fast: Vec<f32> = Vec.filled(64, 0.0f32)
         s.decode_codes(table, src, [2, 1, 0, 3], mut fast)
-        s.decode_row(mut slow)
+        s.decode_row_exact(mut slow)
         assert fast == slow
     }
 }

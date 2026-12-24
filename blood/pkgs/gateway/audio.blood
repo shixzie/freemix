@@ -47,7 +47,7 @@ priv fn sound_levels(es: bool, state: freemix.api.ApiStatusView, sound: AudioLev
     if sound.momentary_lufs is .Some(loudness) {
         out.push("<p>${tr(es, "Loudness", "Sonoridad")}: ${whole_db(loudness)} LUFS</p>")
     }
-    out.push("<details><summary>${title("/inputs", es)}</summary>")
+    out.push("<details><summary data-guide='more.levels'>${title("/inputs", es)}</summary>")
     for row in sound.inputs { out.push(level_row(es, source(state, row.input), row.peak_dbfs, row.muted)) }
     out.push("</details></section>")
     out

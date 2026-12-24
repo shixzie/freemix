@@ -166,7 +166,7 @@ test "owned video: keyed, masked and effect layers prepare alike from a borrowed
     shaped.mask = .Some(freemix.model.RectMask { x: 8, y: 4, width: 30, height: 20, invert: true })
     shaped.effects = [freemix.model.LayerEffect { name: "brightness_contrast", parameters: [-100, 0] }].to_vec()
     looks.push(move shaped)
-    provide { Raster.Cpu } {
+    provide { Raster.Cpu, Bands.Inline } {
         for look in looks {
             for crop in [Option<freemix.model.CropRect>.None, .Some(freemix.model.CropRect { x: 5, y: 3, width: 41, height: 23 })] {
                 let layer = look.clone()

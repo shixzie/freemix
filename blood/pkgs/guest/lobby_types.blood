@@ -48,6 +48,8 @@ pub struct LobbyAllows {
     pub audio: bool = false
     pub video: bool = false
     pub chat: bool = true
+    /// Where a shared screen goes. The guest still has to choose one in the browser each time.
+    pub screen: Option<freemix.types.InputId> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -137,6 +139,9 @@ pub struct LobbyMedia {
     pub video_term: u64
     pub return_audio_term: u64
     pub return_video_term: u64
+    /// The shared screen: the input it may go to, and its own term.
+    pub share_in: Option<freemix.types.InputId> = .None
+    pub share_term: u64 = 1
 }
 
 /// What a guest's browser says about itself. Nothing is decided on the

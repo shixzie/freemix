@@ -1,0 +1,51 @@
+namespace freemix_web_probe
+
+// A replay desk without a disk: two cameras in the buffer, one deck and two
+// events. It is scripted, not the daemon's replay worker. It takes each
+// command as the worker's queue does, and deletes and renames events, so that
+// the page of a browser has every control and its effect can be seen.
+
+priv const PROBE_DECK: u64 = 3
+
+priv fn probe_event(id: u32, name: str) -> freemix.protocol.ReplayEventStatus {
+    freemix.protocol.ReplayEventStatus {
+        id, name: name.clone(), in_frame: 300, out_frame: 450, angles: [freemix.protocol.WireInputId { value: 1 }, freemix.protocol.WireInputId { value: 2 }], complete: true,
+    }
+}
+
+priv layer ProbeReplay: freemix.server.ReplayHost {
+    let events: std.sync.Mutex<Vec<freemix.protocol.ReplayEventStatus>> = std.sync.Mutex.new([probe_event(1, "Goal"), probe_event(2, "Save")])
+
+    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> freemix.server.ReplaySubmission {
+        if cmd.payload is .Replay { operation } {
+            events.with { mut list =>
+                match operation {
+                    .DeleteEvent { event } => list.retain { e => e.id != event },
+                    .RenameEvent { event, name } => {
+                        for i in 0..list.len() { if list[i].id == event { list[i].name = name.clone() } }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        .Pending
+    }
+
+    fn completed(now_ms: u64) -> Vec<freemix.server.ReplayReply> { [] }
+
+    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
+        let camera = freemix.protocol.WireInputId { value: 1 }
+        .Some(.ReplayStatus(freemix.protocol.ReplayStatusMessage {
+            server: freemix.control.ControlConfig.default_server(), sequence: 1, request_id: .Some(request_id.clone()),
+            feed: .Recorded, settings: freemix.protocol.ReplaySettings.default(), root: "", live_frame: .Some(900), mark_in: .Some(600), mark_out: .Some(750),
+            recorded: [freemix.protocol.ReplaySourceStatus { input: camera, segments: 3, bytes: 9, first_frame: .Some(1), last_frame: .Some(900) }],
+            events: events.with { list => list.clone() },
+            lists: [],
+            players: [freemix.protocol.ReplayPlayerStatus {
+                input: freemix.protocol.WireInputId { value: PROBE_DECK }, event: .Some(1), angle: .Some(camera), speed: .Half, rate_milli: 0, shuttling: false,
+                playing: false, frame: .Some(300), playlist: [freemix.protocol.ReplayPlaylistEntry { event: 1, angle: .None, speed: .Half }, freemix.protocol.ReplayPlaylistEntry { event: 2, angle: .None, speed: .Half }], playlist_index: .Some(0), linked: .None, live: false,
+            }],
+            storage: .None,
+        }))
+    }
+}

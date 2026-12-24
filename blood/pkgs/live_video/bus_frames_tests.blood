@@ -167,7 +167,7 @@ test "bus input: a stinger reads the bus at show time, not at its own ordinal" {
     tick(mut cache, mut show, project, 40)
     tick(mut cache, mut show, project, 41)
     let c = begin(mut cache, show, project, W, H)?
-    provide { Raster.Cpu } {
+    provide { Raster.Cpu, Bands.Inline } {
         assert rgb(stinger_frame(mut cache, c, show, project, [], vid(30), 3, 10, 0)?, 4, 4) == RED
     }
 }

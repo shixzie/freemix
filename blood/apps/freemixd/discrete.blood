@@ -1,7 +1,7 @@
 namespace freemixd_main
 
-// Saved channel maps decide how wide a movie, media list or network reader
-// decodes. Without a map every reader stays stereo. The foreground calls, per
+// Saved channel maps decide how wide a movie, media list, network reader or
+// sound device is read. Without a map every reader stays stereo. The foreground calls, per
 // media tick and in this order: `prepare_sound` once the mixer has the current
 // roster, `feed_sound` on each block read, and `drop_refused_sound` before
 // anything hands the blocks to the mixer.
@@ -14,6 +14,8 @@ priv struct FeedSound {
     want: freemix.live_source.AudioChannels = .Stereo
     /// A network reader's granted descriptor. Never shown in a report.
     network: Option<freemix.live_source.SourceSpec> = .None
+    /// The granted sound device of a capture.
+    device: Option<freemix.live_source.SourceSpec> = .None
     refused: Option<freemix.live_source.SourceError> = .None
     retry_frame: u64 = 0
 }
@@ -35,16 +37,17 @@ priv fn sound_width(sound: freemix.live_source.AudioChannels) -> u64 {
     if sound is .Discrete { channels } { channels } else { 2 }
 }
 
-/// Only these readers follow the maps. Captures stay stereo.
+/// Only these readers follow the maps. Sound beside camera pictures from a
+/// helper, and shared screens, stay stereo.
 priv fn follows_maps(feed: Feed) -> bool {
-    !feed.closed && (feed.movie.is_some() || feed.list.is_some() || feed.sound.network.is_some())
+    !feed.closed && (feed.movie.is_some() || feed.list.is_some() || feed.sound.network.is_some() || feed.sound.device.is_some())
 }
 
-/// A network reader that is already wide enough keeps its connection: the
+/// A network or device reader that is already wide enough stays open: the
 /// decoder drops channels beyond a bus anyway, so a narrower one sounds alike.
 priv fn sound_settled(feed: Feed) -> bool {
     if feed.sound.now == feed.sound.want { return true }
-    feed.sound.network.is_some() && feed.sound.now is .Discrete { channels: now } &&
+    (feed.sound.network.is_some() || feed.sound.device.is_some()) && feed.sound.now is .Discrete { channels: now } &&
         feed.sound.want is .Discrete { channels: want } && now >= want
 }
 
@@ -56,7 +59,8 @@ priv fn change_sound(mut feed: Feed, show: freemix.engine.ShowState)
     let status = freemix.live_source.Sources.status(feed.handle)?
     if status.state == .Ended { return false }
     let want = feed.sound.want
-    if feed.sound.network is .Some(granted) {
+    let live_spec = if feed.sound.network.is_some() { feed.sound.network.clone() } else { feed.sound.device.clone() }
+    if live_spec is .Some(granted) {
         if status.state is .Failed { .. } { return false }
         let spec = granted.clone()
         spec.audio_channels = want

@@ -1,0 +1,108 @@
+namespace freemixd_main
+
+// VISCA over IP on this machine for cameras that are controlled through their
+// OMT connection. The PTZ desk, or any other controller here, speaks to a UDP
+// port on 127.0.0.1, and what it says goes to the source and back.
+
+priv const OMT_CAMERA_TURN: u64 = 16
+
+/// One loopback port for each approved input.
+pub shareable service OmtCameras default OmtCameras.Off {
+    fn open(input: u64, port: u16) fails { OmtStartError }
+    /// The next datagram from the controller. Whoever spoke last is answered.
+    fn hear(input: u64) -> Option<Vec<u8>>
+    fn answer(input: u64, bytes: [u8])
+}
+
+pub layer OmtCameras.Off: OmtCameras {
+    fn open(_input: u64, _port: u16) fails { OmtStartError } { fail OmtStartError.Listen }
+    fn hear(_input: u64) -> Option<Vec<u8>> { .None }
+    fn answer(_input: u64, _bytes: [u8]) {}
+}
+
+@derive(Copy)
+priv struct OmtCamera { input: u64, raw: i32, from: Option<std.sys.SocketAddr> = .None }
+
+priv fn omt_cameras_shut(state: std.sync.Mutex<Vec<OmtCamera>>) needs { std.sys.Net } {
+    state.with { mut rows =>
+        for row in rows { std.sys.Net.close_quiet(std.os.from_raw(row.raw)) }
+        rows.clear()
+    }
+}
+
+priv fn omt_camera_port(port: u16) -> i32 needs { std.sys.Net } fails { OmtStartError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port)) catch { _ => fail OmtStartError.Listen }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail OmtStartError.Listen
+    }
+    std.os.into_raw(move fd)
+}
+
+pub layer OmtCameras.Live: OmtCameras needs { std.sys.Net } {
+    let state: std.sync.Mutex<Vec<OmtCamera>> = std.sync.Mutex.new<Vec<OmtCamera>>([])
+    defer omt_cameras_shut(state)
+
+    fn open(input: u64, port: u16) fails { OmtStartError } {
+        state.with_try { mut rows => rows.push(OmtCamera { input, raw: omt_camera_port(port)? }) }
+    }
+    fn hear(input: u64) -> Option<Vec<u8>> {
+        state.with { mut rows =>
+            for row in mut rows {
+                if row.input != input { continue }
+                let fd = std.os.from_raw(row.raw)
+                let buffer = std.bytes.Bytes.with_capacity(64)
+                let got = try std.sys.Net.recv_from(fd, mut buffer, 64)
+                let _ = std.os.into_raw(move fd)
+                let .Ok(from) = got else { return .None }
+                row.from = .Some(from.addr)
+                return .Some(std.bytes.Bytes.into_vec(move buffer))
+            }
+            .None
+        }
+    }
+    fn answer(input: u64, bytes: [u8]) {
+        state.with { rows =>
+            for row in rows {
+                if row.input != input { continue }
+                let .Some(to) = row.from else { return }
+                let fd = std.os.from_raw(row.raw)
+                // Like any datagram it may be lost. The controller asks again.
+                let _ = try std.sys.Net.send_to(fd, to, bytes)
+                let _ = std.os.into_raw(move fd)
+            }
+        }
+    }
+}
+
+/// After `ptz_end`: keeps OMT going while the PTZ desk makes sure that every
+/// camera rests, then ends it.
+priv fn omt_let_cameras_rest() needs { OmtPeers, freemix.ptz.PtzDesk, std.sys.Clock } {
+    let from = ptz_now()
+    for _ in 0..200 {
+        let now = ptz_now()
+        OmtPeers.pump_once(now)
+        if freemix.ptz.PtzDesk.settled() || now.saturating_sub(from) >= PTZ_SHUTDOWN_MS + 50 { break }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    OmtPeers.close()
+}
+
+/// Carries what waits, both ways, for every input with a camera port.
+priv fn omt_steer_cameras(mut hub: freemix.network.OmtHub, inputs: [u64]) needs { OmtCameras } {
+    for input in inputs {
+        for _ in 0..OMT_CAMERA_TURN {
+            let .Some(said) = OmtCameras.hear(input) else { break }
+            if freemix.network.omt_ptz_reset(said) is .Some(answer) {
+                // Only a camera that is there answers.
+                if hub.input_status(input) is .Some(s) && s.link.phase == .Connected { OmtCameras.answer(input, answer) }
+                continue
+            }
+            if freemix.network.omt_ptz_text(said) is .Some(xml) { let _ = hub.say(input, xml) }
+        }
+        for _ in 0..OMT_CAMERA_TURN {
+            let .Some(xml) = hub.take_text(input) else { break }
+            if freemix.network.omt_ptz_reply(xml) is .Some(reply) { OmtCameras.answer(input, reply) }
+        }
+    }
+}

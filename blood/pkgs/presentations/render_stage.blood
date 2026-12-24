@@ -1,0 +1,139 @@
+namespace freemix.presentations
+
+// Staging of a deck whose slides have to be drawn. What was drawn stays in the project, and a small
+// list beside the pictures says which deck they belong to, so the same file is converted once.
+
+priv const DRAWN_VERSION: u64 = 1
+priv const MAX_DRAWN_LIST_BYTES: u64 = 262_144
+
+@derive(Eq, Show, std.Json)
+priv struct DrawnPage { source: u64, file: str, sha256: str }
+
+/// `slides` counts all slides, for a PDF, whose number of pages only the drawing tells.
+@derive(Eq, Show, std.Json)
+priv struct DrawnList { version: u64, slides: u64, folder: str, pages: Vec<DrawnPage> }
+
+/// Hidden, so that no slideshow of the folder shows it. The name covers how pages are drawn.
+priv fn drawn_list_path(root: str, deck: str) -> str {
+    let name = freemix.persistence.sha256_text("freemix.drawn.${DRAWN_VERSION} ${RENDER_LONG_SIDE} ${deck}")
+    std.path.join(std.path.join(std.path.join(root, freemix.persistence.ASSETS_DIRECTORY), DECKS_DIRECTORY), ".drawn-${name}.json")
+}
+
+/// Whether a playing slide has neither a named picture nor a whole one of its own.
+priv fn must_draw(page: DeckPage, named: str, settings: PlayoutSettings) -> bool {
+    if (page.hidden && !settings.include_hidden) || !named.is_empty() { return false }
+    match page.picture { .Some(picture) => !picture.opaque, .None => true }
+}
+
+/// The kept pictures of the wanted slides, each compared with its digest. None if anything is off.
+priv fn kept_pages(root: str, list: DrawnList, wanted: Vec<bool>) -> Option<Vec<(u64, PagePicture)>> needs { std.sys.Fs } {
+    if list.version != DRAWN_VERSION || list.slides != wanted.len() || !list.folder.starts_with("${DECKS_DIRECTORY}/") ||
+        !freemix.persistence.is_safe_relative(list.folder) { return .None }
+    let folder = std.path.join(std.path.join(root, freemix.persistence.ASSETS_DIRECTORY), list.folder)
+    if !is_folder(folder) { return .None }
+    let out: Vec<(u64, PagePicture)> = []
+    for i in 0..wanted.len() {
+        if !wanted[i] { continue }
+        let found: Option<PagePicture> = .None
+        for page in list.pages {
+            if page.source != i || page.file != page_leaf(i, "png") { continue }
+            let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, page.file), MAX_PICTURE_BYTES)) else { return .None }
+            if freemix.persistence.asset_digest(bytes.view_of()) != page.sha256 { return .None }
+            let data: Vec<u8> = []
+            data.push_bytes(bytes.view_of())
+            let .Ok(picture) = (try inspect_picture(move data)) else { return .None }
+            found = .Some(move picture)
+        }
+        let .Some(picture) = found else { return .None }
+        out.push((i, picture))
+    }
+    .Some(out)
+}
+
+priv fn read_drawn_list(path: str) -> Option<DrawnList> needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_DRAWN_LIST_BYTES)) else { return .None }
+    (try std.json.decode_bytes<DrawnList>(bytes.view_of())).ok()
+}
+
+/// A list that cannot be written only costs another conversion.
+priv fn write_drawn_list(path: str, staged: StagedPresentation, deck: DeckPages, wanted: Vec<bool>) -> Option<StagedFile> needs { std.sys.Fs } {
+    let list = DrawnList { version: DRAWN_VERSION, slides: deck.pages.len(), folder: "", pages: [] }
+    for page in staged.pages {
+        if !(page.from is .Deck) || !wanted[page.source] { continue }
+        let .Some(picture) = deck.pages[page.source].picture else { continue }
+        list.pages.push(DrawnPage { source: page.source, file: page_leaf(page.source, "png"), sha256: freemix.persistence.asset_digest(picture.bytes.view_of()) })
+    }
+    list.folder = staged.folder.clone()
+    let fresh = (try std.sys.Fs.lstat(path)).is_err()
+    if (try freemix.persistence.replace_private(path, std.bytes.of_str(std.json.encode(list)).view_of())).is_err() || !fresh { return .None }
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
+    .Some(StagedFile { path: path.clone(), id: st.file_id() })
+}
+
+priv fn deck_of_drawn(count: u64, title: str) -> DeckPages {
+    let pages: Vec<DeckPage> = []
+    for i in 0..count { pages.push(DeckPage { source: i, gap: .Some(.NotRendered) }) }
+    DeckPages { format: .Pdf, title: title.clone(), pages }
+}
+
+/// As [[stage_presentation]], and slides without a picture of their own are drawn by LibreOffice
+/// and a PDF tool, once per deck. `scratch` is an existing folder for temporary files.
+pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, settings: PlayoutSettings,
+    budget: freemix.persistence.ImportBudget, scratch: str) -> StagedPresentation
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { PlayoutError } {
+    if !freemix.persistence.is_bundle_root(root) || !is_folder(root) { fail PlayoutError.UnsafeBundle }
+    let bytes = read_deck(grant)?
+    let list_path = drawn_list_path(root, freemix.persistence.asset_digest(bytes.view_of()))
+    let list = read_drawn_list(list_path)
+    let deck: DeckPages = match (try read_deck_pages(grant.format, bytes.view_of(), MAX_PAGED_PAGES, MAX_DECK_CONTENT_BYTES)) {
+        .Ok(found) => found
+        // Pages in compressed objects are only seen by the program that draws them.
+        .Err(.Malformed { .. }) if grant.format == .Pdf => deck_of_drawn(0, "")
+        .Err(error) => { fail PlayoutError.Document { error } }
+    }
+    // Counting the pages of a PDF without drawing it is a guess, good enough only for a limit.
+    if grant.format == .Pdf && assets.is_empty() {
+        if list is .Some(known) && known.slides > 0 && known.slides <= MAX_RENDER_PAGES { deck = deck_of_drawn(known.slides, deck.title) }
+    }
+    let named = assign_assets(deck, assets)?
+    let wanted: Vec<bool> = []
+    for i in 0..deck.pages.len() { wanted.push(must_draw(deck.pages[i], named[i], settings)) }
+    if !(wanted.any { w => w }) && !deck.pages.is_empty() { return stage_pages(root, deck, assets, settings, budget)? }
+    let remarks: Vec<PlayoutNote> = []
+    let ready: Option<Vec<(u64, PagePicture)>> = .None
+    if list is .Some(known) { ready = kept_pages(root, known, wanted) }
+    let kept = ready.is_some()
+    if ready.is_none() {
+        if deck.pages.len() > MAX_RENDER_PAGES { fail PlayoutError.Render { fault: .TooManyPages { count: deck.pages.len() } } }
+        let tools = find_render_tools()
+        if tools.wall is .SettingsOnly { remarks.push(.NetworkOpen) }
+        let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}) catch { fault => fail PlayoutError.Render { fault } }
+        if drawn.len() != deck.pages.len() {
+            if grant.format != .Pdf || !assets.is_empty() {
+                fail PlayoutError.Render { fault: .PageCount { drawn: drawn.len(), wanted: deck.pages.len() } }
+            }
+            deck = deck_of_drawn(drawn.len(), deck.title)
+            wanted = deck.pages.map { _ => true }
+        }
+        let rows: Vec<(u64, PagePicture)> = []
+        let source: u64 = 0
+        for picture in move drawn {
+            if wanted[source] { rows.push((source, picture)) }
+            source += 1
+        }
+        ready = .Some(rows)
+    }
+    let count: u64 = 0
+    if ready is .Some(rows) {
+        count = rows.len()
+        for (source, picture) in move rows {
+            deck.pages[source].picture = .Some(move picture)
+            deck.pages[source].gap = .None
+        }
+    }
+    remarks.push(.Drawn { pages: count, kept })
+    let staged = stage_pages(root, deck, assets, settings, budget)?
+    for remark in remarks { staged.remarks.push(remark) }
+    if !kept { if write_drawn_list(list_path, staged, deck, wanted) is .Some(made) { staged.created.push(made) } }
+    staged
+}

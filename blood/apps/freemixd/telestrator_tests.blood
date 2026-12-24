@@ -326,3 +326,49 @@ test "telestrator live: over Program only the marks cover the picture" {
         assert drawn.data[away..away + 4] == before.data[away..away + 4]
     }
 }
+
+/// Everybody's marks, as an operator's program counts them.
+priv fn draw_count() -> u64 needs { freemix.server.ProductionHost } {
+    let chief = freemix.ingress.CallerContext { web: false, ..draw_caller(8, .Operator) }
+    let .Some(.Ok(boards)) = freemix.server.ProductionHost.draw_boards(chief, freemix.protocol.DrawBoardsRequest { request_id: "n" }) else { return 99 }
+    let count: u64 = 0
+    for person in boards.boards[0].people { count += person.marks.to_u64() }
+    count
+}
+
+test "telestrator live: the mounted authority draws for a native client on the tablets' board, without a revision" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DetachedLiveDesks } { provide {
+        TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), p)?
+        let live = new_media()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        live.telestrator = prepare_telestrator(draw_launch(), show, p, mut frames)?
+        let web = draw_caller(1, .Graphics)
+        let seat = TelestratorDesk.act(web, freemix.telestrator_web.InkAsk { op: "join" }, 0)?.reply.seat
+        let _ = TelestratorDesk.act(web, draw_line(seat, 1, "line", 0x0000ff), 0)?
+        let agent = freemix.ingress.CallerContext { web: false, ..draw_caller(9, .Graphics) }
+        let chief = freemix.ingress.CallerContext { web: false, ..draw_caller(8, .Operator) }
+        provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off,
+            freemix.live_replay.ReplayDesk.Off, freemix.playback.LiveClips.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let .Some(.Ok(boards)) = freemix.server.ProductionHost.draw_boards(chief, freemix.protocol.DrawBoardsRequest { request_id: "q" }) else { assert false; return }
+            assert boards.boards.len() == 1 && boards.boards[0].state == .Live && boards.boards[0].people.map { r => r.principal } == [1]
+            let request = freemix.protocol.DrawOrderRequest { request_id: "r", idempotency_key: "k1", run: boards.run, input: freemix.protocol.WireInputId { value: DRAW_INPUT }
+                order: .Mark { tool: .Line, color: 0xff0000, width: 60, brief: false, points: [6_000, 20_000, 59_000, 20_000], pressure: [] } }
+            // Sent twice, drawn once.
+            for _ in 0..2 { assert freemix.server.ProductionHost.draw_order(agent, request, 1_000) is .Some(.Accepted { revision: 0, .. }) }
+            assert draw_count() == 2
+            // The agent's undo takes the agent's mark, not the tablet's.
+            let undo = freemix.protocol.DrawOrderRequest { idempotency_key: "k2", order: .Undo, ..request.clone() }
+            assert freemix.server.ProductionHost.draw_order(agent, undo, 2_000) is .Some(.Accepted { .. }) && draw_count() == 1
+            let wipe = freemix.protocol.DrawOrderRequest { idempotency_key: "k3", order: .ClearAll, ..request.clone() }
+            assert freemix.server.ProductionHost.draw_order(agent, wipe, 3_000) is .Some(.Rejected { .. }) && draw_count() == 1
+            assert freemix.server.ProductionHost.draw_order(chief, wipe, 3_000) is .Some(.Accepted { revision: 0, .. }) && draw_count() == 0
+            // Once the input is gone the board stays closed.
+            TelestratorDesk.close()
+            let late = freemix.protocol.DrawOrderRequest { idempotency_key: "k4", ..request.clone() }
+            assert freemix.server.ProductionHost.draw_order(agent, late, 4_000) is .Some(.Rejected { .. })
+        }
+    } }
+}

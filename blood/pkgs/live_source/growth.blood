@@ -103,7 +103,7 @@ priv fn note_output(mut w: Watch, data: [u8]) fails { SourceError } {
     }
 }
 
-/// Playable microseconds from the container's start: what every wanted stream has settled, or
+/// Playable microseconds from the source's start: what every wanted stream has settled, or
 /// once complete where the longest one ends.
 priv fn edge_of(w: Watch, found: Streams, video: bool, audio: bool) -> u64 {
     let edge: Option<i64> = .None
@@ -120,8 +120,9 @@ priv fn edge_of(w: Watch, found: Streams, video: bool, audio: bool) -> u64 {
             if w.complete { std.num.max<i64>(e, at) } else { std.num.min<i64>(e, at) }
         } else { at })
     }
-    let e = edge ?? found.start_us
-    if e > found.start_us { (e - found.start_us).to_u64() } else { 0 }
+    let zero = found.start_us + found.shift_us.to_i64()
+    let e = edge ?? zero
+    if e > zero { (e - zero).to_u64() } else { 0 }
 }
 
 /// Applies one finished measurement.

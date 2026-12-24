@@ -1010,8 +1010,7 @@ pub fn recover_bundle(root: str, heal: bool = true) -> RecoveredState needs { st
             } else if record.progress is .Some(mark) {
                 if project_digest(project)? != mark.project_sha256 { fail invalid_progress() }
                 verify_progress(project, mark)?
-                project.playlist.observed_frame = mark.frame
-                project.playlist.movie = mark.movie
+                mark.apply(mut project)
             }
         }
         if record.effect is JournalEffect.IrreversibleActionOutcome {

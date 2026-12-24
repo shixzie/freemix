@@ -1,0 +1,412 @@
+namespace freemix.video
+
+// Which colours a still's numbers stand for, and their conversion to sRGB. Pictures that name no
+// colours, or name sRGB, keep their stored numbers.
+
+/// Why a still is shown without the colours it asks for. Its numbers are then taken as sRGB; CMYK
+/// goes through a plain ink formula instead.
+@derive(Copy, Eq, Show, Hash)
+pub enum StillColorLoss {
+    Profile(freemix.color.IccFault)
+    /// Larger than `StillDecodeLimits.max_icc_bytes`, or it would not unpack.
+    ProfileSize
+    ProfilePacking
+    /// A JPEG profile whose parts are missing, repeated or numbered wrongly.
+    ProfileParts
+    /// For example an RGB profile in a gray picture.
+    ProfileChannels
+    /// PQ, HLG or another signal with no agreed place in SDR.
+    Transfer
+    Primaries
+    /// CMYK without a profile.
+    NoInkProfile
+}
+
+/// One line for an operator.
+pub fn StillColorLoss.text(loss: StillColorLoss) -> str {
+    match loss {
+        .Profile(fault) => fault.text()
+        .ProfileSize => "the colour profile is too large"
+        .ProfilePacking => "the colour profile could not be unpacked"
+        .ProfileParts => "the colour profile has missing or repeated parts"
+        .ProfileChannels => "the colour profile is for another kind of picture"
+        .Transfer => "the picture uses a tone curve that is not supported here"
+        .Primaries => "the picture names colour primaries that are not supported here"
+        .NoInkProfile => "the CMYK picture has no colour profile, so its colours are approximate"
+    }
+}
+
+/// What a container says about colour.
+enum StillColor {
+    /// Nothing, or plainly sRGB.
+    Plain { profile: StillColorProfile }
+    Convert(freemix.color.IccTransform)
+    Lost(StillColorLoss)
+}
+
+/// The conversion to do, if any, and what to report.
+fn still_settle(move color: StillColor) -> (Option<freemix.color.IccTransform>, StillColorProfile, Option<StillColorLoss>) {
+    match move color {
+        .Plain { profile } => (.None, profile, .None)
+        .Lost(why) => (.None, .IgnoredUnsupported, .Some(why))
+        .Convert(t) => (.Some(t), .ConvertedToSrgb, .None)
+    }
+}
+
+/// Opens a profile for a picture with `channels` colours and samples up to `top`.
+fn still_profile(profile: [u8], channels: u64, top: u64, limits: StillDecodeLimits) -> StillColor {
+    if profile.len() > limits.max_icc_bytes { return .Lost(.ProfileSize) }
+    match move (try freemix.color.IccTransform.open(profile, top)) {
+        .Err(fault) => .Lost(.Profile(fault))
+        .Ok(t) => if t.channels != channels { .Lost(.ProfileChannels) }
+            else if t.is_srgb { .Plain { profile: .EmbeddedSrgb } }
+            else { .Convert(move t) }
+    }
+}
+
+/// Converts the colours of a straight RGBA raster and leaves alpha alone. Gray pictures use red.
+fn still_convert_rgba(mut pixels: [u8], t: freemix.color.IccTransform) {
+    let last: u32 = 0
+    let shown = t.pixel([0, 0, 0, 0])
+    let at: u64 = 0
+    while at + 4 <= pixels.len() {
+        let now = std.bytes.load_u32_le(pixels, at) & 0x00ff_ffff
+        // Neighbours are often equal.
+        if now != last {
+            last = now
+            shown = t.pixel([pixels[at].to_u64(), pixels[at + 1].to_u64(), pixels[at + 2].to_u64(), 0])
+        }
+        pixels[at] = shown[0]
+        pixels[at + 1] = shown[1]
+        pixels[at + 2] = shown[2]
+        at += 4
+    }
+}
+
+/// Ink to light without a profile: each ink and black multiply. `top` is full ink.
+fn still_plain_ink(ink: [u64; 4], top: u64) -> [u8; 3] {
+    let out: [u8; 3] = [0, 0, 0]
+    let whole = top * top
+    for i in 0..3 { out[i] = (((top - ink[i]) * (top - ink[3]) * 255 + whole / 2) / whole).to_u8() }
+    out
+}
+
+/// Converts a raster that holds cyan, magenta, yellow and black where RGBA goes, 255 being bare paper
+/// as Adobe stores it. The result is opaque.
+fn still_convert_ink(mut pixels: [u8], t: Option<view freemix.color.IccTransform>) {
+    let last: Option<u32> = .None
+    let shown: [u8; 3] = [0, 0, 0]
+    let at: u64 = 0
+    while at + 4 <= pixels.len() {
+        let now = std.bytes.load_u32_le(pixels, at)
+        if last != .Some(now) {
+            last = .Some(now)
+            let ink: [u64; 4] = [0, 0, 0, 0]
+            for i in 0..4 { ink[i] = 255 - pixels[at + i].to_u64() }
+            shown = if t is .Some(found) { found.pixel(ink) } else { still_plain_ink(ink, 255) }
+        }
+        for i in 0..3 { pixels[at + i] = shown[i] }
+        pixels[at + 3] = 255
+        at += 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PNG
+// ---------------------------------------------------------------------------
+
+/// The colour chunks in front of the pixels, as places in the file. A repeated chunk is ignored.
+@derive(Copy)
+struct PngColorChunks {
+    cicp: Option<(u64, u64)> = .None
+    iccp: Option<(u64, u64)> = .None
+    srgb: bool = false
+    gamma: Option<(u64, u64)> = .None
+    primaries: Option<(u64, u64)> = .None
+}
+
+fn png_color_chunks(data: [u8]) -> PngColorChunks {
+    let out = PngColorChunks {}
+    let at: u64 = 8
+    let seen: u64 = 0
+    while seen < MAX_PHOTO_CHUNKS && photo_room(data, at, 12) {
+        seen += 1
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        if !photo_room(data, at + 12, len) { return out }
+        let kind: [u8] = data[at + 4..at + 8]
+        let body = at + 8
+        if starts_with_bytes(kind, b"IDAT") || starts_with_bytes(kind, b"IEND") { return out }
+        let known = starts_with_bytes(kind, b"cICP") || starts_with_bytes(kind, b"iCCP") || starts_with_bytes(kind, b"sRGB")
+            || starts_with_bytes(kind, b"gAMA") || starts_with_bytes(kind, b"cHRM")
+        if known && std.hash.crc32(data[at + 4..body + len]) == std.bytes.load_u32_be(data, body + len) {
+            let place: Option<(u64, u64)> = .Some((body, len))
+            if kind[0] == 'c' && kind[1] == 'I' { if out.cicp is .None { out.cicp = place } }
+            else if kind[0] == 'i' { if out.iccp is .None { out.iccp = place } }
+            else if kind[0] == 's' { out.srgb = true }
+            else if kind[0] == 'g' { if out.gamma is .None { out.gamma = place } }
+            else if out.primaries is .None { out.primaries = place }
+        }
+        at = body + len + 4
+    }
+    out
+}
+
+const BT2020_PRIMARIES: freemix.color.IccPrimaries = freemix.color.IccPrimaries {
+    white: (0.3127, 0.3290), red: (0.708, 0.292), green: (0.170, 0.797), blue: (0.131, 0.046)
+}
+
+const P3_PRIMARIES: freemix.color.IccPrimaries = freemix.color.IccPrimaries {
+    white: (0.3127, 0.3290), red: (0.680, 0.320), green: (0.265, 0.690), blue: (0.150, 0.060)
+}
+
+fn still_srgb_curve() -> freemix.color.IccCurve {
+    .Formula { kind: 3, p: [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0] }
+}
+
+fn still_from_primaries(p: freemix.color.IccPrimaries, curve: freemix.color.IccCurve, channels: u64, top: u64) -> StillColor {
+    match move (try freemix.color.IccTransform.from_primaries(p, curve, channels, top)) {
+        .Err(_) => .Lost(.Primaries)
+        .Ok(t) => if t.is_srgb { .Plain { profile: .EmbeddedSrgb } } else { .Convert(move t) }
+    }
+}
+
+/// The code points of ITU-T H.273 that make sense in an SDR still.
+fn png_code_points(body: [u8], channels: u64, top: u64) -> StillColor {
+    // The matrix must be the identity, and the range full.
+    if body.len() != 4 || body[2] != 0 || body[3] != 1 { return .Lost(.Transfer) }
+    let primaries = match body[0] {
+        1 => freemix.color.ICC_SRGB_PRIMARIES
+        9 => BT2020_PRIMARIES
+        12 => P3_PRIMARIES
+        _ => return .Lost(.Primaries)
+    }
+    let curve: freemix.color.IccCurve = match body[1] {
+        // The camera curve that BT.601, BT.709 and BT.2020 share, inverted.
+        1 | 6 | 14 | 15 => .Formula { kind: 3, p: [1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081, 0.0, 0.0] }
+        4 => .Power(2.2)
+        5 => .Power(2.8)
+        8 => .Power(1.0)
+        13 => still_srgb_curve()
+        _ => return .Lost(.Transfer)
+    }
+    still_from_primaries(primaries, curve, channels, top)
+}
+
+fn png_profile(body: [u8], channels: u64, top: u64, limits: StillDecodeLimits) -> StillColor {
+    // A name of 1 to 79 bytes, a zero, the packing method and the packed profile.
+    let end: u64 = 0
+    while end < body.len() && end < 80 && body[end] != 0 { end += 1 }
+    if end == 0 || end > 79 || end + 2 > body.len() || body[end] != 0 || body[end + 1] != 0 { return .Lost(.ProfilePacking) }
+    let options = std.compress.deflate.Options { max_out: limits.max_icc_bytes }
+    match (try std.compress.deflate.inflate_zlib(body[end + 2..body.len()], options)) {
+        .Ok(profile) => still_profile(profile, channels, top, limits)
+        .Err(std.compress.deflate.Error.OutputTooLarge) => .Lost(.ProfileSize)
+        .Err(_) => .Lost(.ProfilePacking)
+    }
+}
+
+fn png_number(body: [u8], at: u64) -> f64 { std.bytes.load_u32_be(body, at).to_f64() / 100000.0 }
+
+/// `gAMA` and `cHRM`. Either may stand alone; what is missing is taken from sRGB.
+fn png_gamma(data: [u8], chunks: PngColorChunks, channels: u64, top: u64) -> StillColor {
+    let p = freemix.color.ICC_SRGB_PRIMARIES
+    if chunks.primaries is .Some((at, len)) {
+        if len != 32 { return .Lost(.Primaries) }
+        let v: [f64; 8] = [0.0; 8]
+        for i in 0..8 { v[i] = png_number(data, at + i * 4) }
+        p = freemix.color.IccPrimaries { white: (v[0], v[1]), red: (v[2], v[3]), green: (v[4], v[5]), blue: (v[6], v[7]) }
+    }
+    let s = freemix.color.ICC_SRGB_PRIMARIES
+    let standard = true
+    for (a, b) in [(p.white, s.white), (p.red, s.red), (p.green, s.green), (p.blue, s.blue)] {
+        if std.f64.abs(a.0 - b.0) > 0.001 || std.f64.abs(a.1 - b.1) > 0.001 { standard = false }
+    }
+    let curve = still_srgb_curve()
+    if chunks.gamma is .Some((at, len)) {
+        if len != 4 { return .Lost(.Transfer) }
+        let g = png_number(data, at)
+        if g < 0.1 || g > 10.0 { return .Lost(.Transfer) }
+        // The standard has sRGB files say 1/2.2 beside these primaries, for readers that know no better.
+        if !(standard && std.f64.abs(g - 0.45455) < 0.001) { curve = .Power(1.0 / g) }
+    }
+    still_from_primaries(p, curve, channels, top)
+}
+
+/// cICP, then iCCP, then sRGB, then gAMA with cHRM. One that cannot be used leaves the word to the
+/// next, and is only reported when none is left.
+fn png_color(data: [u8], channels: u64, top: u64, limits: StillDecodeLimits) -> StillColor {
+    let chunks = png_color_chunks(data)
+    let loss: Option<StillColorLoss> = .None
+    if chunks.cicp is .Some((at, len)) {
+        match move png_code_points(data[at..at + len], channels, top) { .Lost(why) => loss = .Some(why), found => return move found }
+    }
+    if chunks.iccp is .Some((at, len)) {
+        match move png_profile(data[at..at + len], channels, top, limits) {
+            .Lost(why) => if loss is .None { loss = .Some(why) }
+            found => return move found
+        }
+    }
+    if chunks.srgb { return .Plain { profile: .EmbeddedSrgb } }
+    if chunks.gamma is .Some(_) || chunks.primaries is .Some(_) {
+        match move png_gamma(data, chunks, channels, top) {
+            .Lost(why) => if loss is .None { loss = .Some(why) }
+            found => return move found
+        }
+    }
+    if loss is .Some(why) { .Lost(why) } else { .Plain { profile: .None } }
+}
+
+/// The 16-bit colours of a PNG as gray or RGB, rows from the top, or None when it cannot be read.
+/// The `image` package keeps only the high bytes, which is too coarse to convert from.
+fn png_deep_samples(data: [u8], width: u64, height: u64) -> Option<Vec<u16>> {
+    // `image` has accepted the header, the chunk order and the checksums.
+    let samples: u64 = match data[25] { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return .None }
+    let colors: u64 = if samples < 3 { 1 } else { 3 }
+    let step = samples * 2
+    // Start and spacing of each pass, across and down.
+    let passes: Vec<[u64; 4]> = if data[28] == 0 { [[0, 0, 1, 1]] } else {
+        [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+    }
+    let total: u64 = 0
+    for p in passes {
+        let (w, h) = ((width + p[2] - 1 - p[0]) / p[2], (height + p[3] - 1 - p[1]) / p[3])
+        if w > 0 { total += h * (w * step + 1) }
+    }
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while photo_room(data, at, 12) {
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        if !photo_room(data, at + 12, len) { return .None }
+        if starts_with_bytes(data[at + 4..at + 8], b"IDAT") { packed.push_bytes(data[at + 8..at + 8 + len]) }
+        at += len + 12
+    }
+    let raw: Vec<u8> = Vec.with_capacity(total)
+    let options = std.compress.deflate.Options { max_out: total }
+    if (try std.compress.deflate.inflate_zlib_prefix_into(packed, options, mut raw)) is .Err(_) { return .None }
+    if raw.len() != total { return .None }
+    let out: Vec<u16> = Vec.filled(width * height * colors, 0u16)
+    let start: u64 = 0
+    for p in passes {
+        let (w, h) = ((width + p[2] - 1 - p[0]) / p[2], (height + p[3] - 1 - p[1]) / p[3])
+        if w == 0 { continue }
+        let row = w * step
+        for y in 0..h {
+            let line = start + 1
+            let filter = raw[start]
+            if filter > 4 { return .None }
+            for i in 0..row {
+                let left: u64 = if i >= step { raw[line + i - step].to_u64() } else { 0 }
+                let up: u64 = if y > 0 { raw[line + i - row - 1].to_u64() } else { 0 }
+                let corner: u64 = if y > 0 && i >= step { raw[line + i - row - 1 - step].to_u64() } else { 0 }
+                let guess = match filter { 0 => 0u64, 1 => left, 2 => up, 3 => (left + up) / 2, _ => png_paeth(left, up, corner) }
+                raw[line + i] = ((raw[line + i].to_u64() + guess) & 0xff).to_u8()
+            }
+            for x in 0..w {
+                let to = ((p[1] + y * p[3]) * width + p[0] + x * p[2]) * colors
+                for c in 0..colors { out[to + c] = std.bytes.load_u16_be(raw, line + x * step + c * 2) }
+            }
+            start = line + row
+        }
+    }
+    .Some(move out)
+}
+
+/// The neighbour nearest to left + up - corner.
+fn png_paeth(left: u64, up: u64, corner: u64) -> u64 {
+    let (a, b) = (std.num.max<u64>(up, corner) - std.num.min<u64>(up, corner), std.num.max<u64>(left, corner) - std.num.min<u64>(left, corner))
+    let c = std.num.max<u64>(left + up, corner * 2) - std.num.min<u64>(left + up, corner * 2)
+    if a <= b && a <= c { left } else if b <= c { up } else { corner }
+}
+
+/// Converts the colours of a decoded PNG. `pixels` holds what `image` made of the file.
+fn png_convert(data: [u8], mut pixels: [u8], width: u64, height: u64, limits: StillDecodeLimits) -> (StillColorProfile, Option<StillColorLoss>) {
+    // `image` has accepted the header.
+    let gray = data[25] == 0 || data[25] == 4
+    let channels: u64 = if gray { 1 } else { 3 }
+    // The samples, the unpacked rows and the joined packed data, next to the raster itself.
+    let deep = data[24] == 16 && width * height * 14 + height * 2 + data.len() + width * height * 4 <= limits.max_image_alloc_bytes
+    match move png_color(data, channels, if deep { 65535 } else { 255 }, limits) {
+        .Plain { profile } => (profile, .None)
+        .Lost(why) => (.IgnoredUnsupported, .Some(why))
+        .Convert(t) => {
+            if deep {
+                if png_deep_samples(data, width, height) is .Some(samples) {
+                    for i in 0..width * height {
+                        let s: [u64; 4] = if gray { [samples[i].to_u64(), 0, 0, 0] }
+                            else { [samples[i * 3].to_u64(), samples[i * 3 + 1].to_u64(), samples[i * 3 + 2].to_u64(), 0] }
+                        let shown = t.pixel(s)
+                        for c in 0..3 { pixels[i * 4 + c] = shown[c] }
+                    }
+                    return (.ConvertedToSrgb, .None)
+                }
+                // Read by `image` but not here: convert from the high bytes instead.
+                return match move png_color(data, channels, 255, limits) {
+                    .Convert(coarse) => {
+                        still_convert_rgba(mut pixels, coarse)
+                        (.ConvertedToSrgb, .None)
+                    }
+                    _ => (.IgnoredUnsupported, .Some(.ProfilePacking))
+                }
+            }
+            still_convert_rgba(mut pixels, t)
+            (.ConvertedToSrgb, .None)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebP
+// ---------------------------------------------------------------------------
+
+/// The profile of an extended WebP file whose profile flag is set.
+fn webp_color(data: [u8], limits: StillDecodeLimits) -> StillColor {
+    if data.len() < 30 || !starts_with_bytes(data[12..16], b"VP8X") || data[20] & 0x20 == 0 { return .Plain { profile: .None } }
+    let end = min_u64(data.len(), std.bytes.load_u32_le(data, 4).to_u64() + 8)
+    let at: u64 = 12
+    let seen: u64 = 0
+    while seen < MAX_PHOTO_CHUNKS && at + 8 <= end {
+        seen += 1
+        let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let body = at + 8
+        if len > end - body { return .Lost(.ProfilePacking) }
+        if starts_with_bytes(data[at..at + 4], b"ICCP") { return still_profile(data[body..body + len], 3, 255, limits) }
+        at = body + len + (len & 1)
+    }
+    // The flag promised one.
+    .Lost(.ProfileParts)
+}
+
+// ---------------------------------------------------------------------------
+// Every format that the `image` package reads
+// ---------------------------------------------------------------------------
+
+/// Straight RGBA in sRGB, `bytes` long, with what became of the file's colours.
+fn decode_raster(encoded: [u8], format: StillFormat, header: image.Header, orientation: PhotoOrientation, bytes: u64, limits: StillDecodeLimits)
+    -> (Vec<u8>, StillColorProfile, Option<StillColorLoss>) fails { VideoError } {
+    let (w, h) = (header.w.to_u64(), header.h.to_u64())
+    let layout: Option<JpegLayout> = if format == .Jpeg { jpeg_layout(encoded) } else { .None }
+    if format == .Jpeg && header.channels == 4 {
+        // Two more rasters while the inks are read.
+        let _ = check_still_size(w, h, orientation, bytes * 2 + encoded.len() + 69, limits)?
+        let .Some(found) = layout else { fail VideoError.Decode { detail: "image header is damaged" } }
+        let inks = jpeg_inks(encoded, found, bytes)?
+        let (t, profile, loss) = still_settle(jpeg_color(encoded, found, limits))
+        still_convert_ink(mut inks, if t is .Some(own) { .Some(own) } else { .None })
+        return (move inks, profile, if t is .None && loss is .None { .Some(.NoInkProfile) } else { loss })
+    }
+    let decoded = try { image.decode(encoded, image.Caps.default())? } catch {
+        _ => fail VideoError.Decode { detail: "image decode failed" }
+    }
+    if decoded.w != header.w || decoded.h != header.h { fail VideoError.Decode { detail: "image size changed while decoding" } }
+    let pixels = move decoded.pixels
+    if format == .Png {
+        let (profile, loss) = png_convert(encoded, mut pixels, w, h, limits)
+        return (move pixels, profile, loss)
+    }
+    let color = if layout is .Some(found) { jpeg_color(encoded, found, limits) }
+        else if format == .Webp { webp_color(encoded, limits) }
+        else { StillColor.Plain { profile: .None } }
+    let (t, profile, loss) = still_settle(move color)
+    if t is .Some(found) { still_convert_rgba(mut pixels, found) }
+    (move pixels, profile, loss)
+}

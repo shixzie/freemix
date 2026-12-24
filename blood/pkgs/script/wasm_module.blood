@@ -134,6 +134,8 @@ pub struct WasmScript {
     pub bytes: u64
     /// The only source a script with this module may have.
     pub manifest: str
+    /// Tells a saved run whether it was made by the same compiled code.
+    pub code: u64
     priv program: freemix.wasm.WasmProgram
     /// What import `i` is.
     priv calls: Vec<WasmCall>
@@ -170,7 +172,7 @@ pub fn load_wasm_script(bytes: Vec<u8>) -> Result<WasmScript, str> {
     }
     let raw: [u8] = bytes
     let sha256 = std.enc.hex_32(std.crypto.sha256(raw))
-    .Ok(WasmScript { manifest: wasm_manifest(sha256, bytes.len(), calls), sha256, bytes: bytes.len(), program, calls, entry })
+    .Ok(WasmScript { manifest: wasm_manifest(sha256, bytes.len(), calls), sha256, bytes: bytes.len(), code: program.fingerprint(), program, calls, entry })
 }
 
 /// A name from a module, made safe to show.

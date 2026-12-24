@@ -8,6 +8,8 @@ namespace freemix.raw_midi
 pub const RAW_TAKE_EVENTS: u64 = 256
 priv const RAW_READ_BYTES: u64 = 512
 priv const RAW_READS: u64 = 4
+/// The kernel gives one report for each read, and keeps this many.
+priv const RAW_HID_READS: u64 = 64
 priv const RAW_WRITES: u64 = 64
 priv const RAW_O_NOCTTY: i32 = 0x100
 
@@ -20,7 +22,7 @@ pub enum RawEvent {
     Changed { id: u32 }
 }
 
-priv struct RawInput { id: u32, fd: i32, tag: u64, parser: freemix.automation.MidiParser }
+priv struct RawInput { id: u32, fd: i32, tag: u64, parser: freemix.automation.MidiParser, shuttle: Option<HidShuttle> = .None }
 priv struct RawOutput { id: u32, fd: i32, box: RawOutbox }
 
 pub struct RawPorts {
@@ -39,13 +41,13 @@ pub struct RawPorts {
     priv replaced_before: u64 = 0
 }
 
-pub fn RawPorts.new(place: RawPlace) -> RawPorts { RawPorts { place: RawPlace { devices: place.devices.clone(), cards: place.cards.clone() } } }
+pub fn RawPorts.new(place: RawPlace) -> RawPorts { RawPorts { place: RawPlace { devices: place.devices.clone(), cards: place.cards.clone(), hid: place.hid.clone(), nodes: place.nodes.clone() } } }
 
-priv fn raw_open(path: str, input: bool) -> Option<i32> needs { std.os.Libc } {
+priv fn raw_open(path: str, input: bool, sized: bool = true) -> Option<i32> needs { std.os.Libc } {
     if !(std.os.target() is .Linux) { return .None }
     let way = if input { std.os.O_RDONLY } else { std.os.O_WRONLY }
     let fd = std.os.Libc.open(path, way | std.os.O_NONBLOCK | std.os.O_CLOEXEC | RAW_O_NOCTTY, 0) catch { _ => return .None }
-    raw_size_buffer(fd, input)
+    if sized { raw_size_buffer(fd, input) }
     .Some(fd)
 }
 
@@ -54,6 +56,7 @@ priv fn raw_shut(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from
 /// What is plugged in now. Ports of what is gone are closed.
 pub fn RawPorts.scan(mut p: RawPorts) -> Vec<RawEndpoint> needs { std.os.Libc, std.sys.Fs } {
     p.endpoints = raw_endpoints(p.place)
+    for row in hid_endpoints(p.place) { p.endpoints.push(row.clone()) }
     let here: Vec<u32> = []
     for row in p.endpoints { here.push(row.id) }
     let at: u64 = 0
@@ -78,8 +81,9 @@ priv fn RawPorts.path(p: RawPorts, id: u32, input: bool) -> Option<str> {
 pub fn RawPorts.connect(mut p: RawPorts, id: u32, tag: u64) -> bool needs { std.os.Libc } {
     p.end_input(id)
     let .Some(path) = p.path(id, true) else { return false }
-    let .Some(fd) = raw_open(path, true) else { return false }
-    p.inputs.push(RawInput { id, fd, tag, parser: freemix.automation.MidiParser.default_parser() })
+    let wheel = id >= HID_FIRST_ID
+    let .Some(fd) = raw_open(path, true, !wheel) else { return false }
+    p.inputs.push(RawInput { id, fd, tag, parser: freemix.automation.MidiParser.default_parser(), shuttle: if wheel { .Some(HidShuttle {}) } else { .None } })
     true
 }
 
@@ -99,6 +103,12 @@ pub fn RawPorts.end_output(mut p: RawPorts, id: u32) needs { std.os.Libc } {
 /// Feeds one read to the parser. System exclusive, clock and other system
 /// messages end here: nothing above uses them.
 priv fn raw_feed(mut input: RawInput, bytes: [u8], mut queue: Vec<RawEvent>) -> u64 {
+    if input.shuttle.is_some() {
+        let state = input.shuttle.take() ?? HidShuttle {}
+        let bad = hid_feed(mut state, input.tag, bytes, mut queue)
+        input.shuttle = .Some(state)
+        return bad
+    }
     let garbage: u64 = 0
     for item in input.parser.feed(bytes) {
         let .Ok(message) = item else {
@@ -129,18 +139,19 @@ pub fn RawPorts.take(mut p: RawPorts) -> Vec<RawEvent> needs { std.os.Libc } {
     let bytes: [u8; 512] = [0u8; 512]
     for i in 0..p.inputs.len() {
         // The kernel's count first: what is read after a gap must not join what came before it.
-        let lost = raw_lost(p.inputs[i].fd)
+        let wheel = p.inputs[i].shuttle.is_some()
+        let lost: u64 = if wheel { 0 } else { raw_lost(p.inputs[i].fd) }
         if lost > 0 {
             p.lost += lost
             gone.push(p.inputs[i].id)
             continue
         }
-        for _ in 0..RAW_READS {
+        for _ in 0..(if wheel { RAW_HID_READS } else { RAW_READS }) {
             if p.queue.len() >= RAW_TAKE_EVENTS { break }
             match raw_read(p.inputs[i].fd, mut bytes) {
                 .Some(count) => {
                     p.garbage += raw_feed(mut p.inputs[i], bytes[0..count], mut p.queue)
-                    if count < RAW_READ_BYTES { break }
+                    if count < RAW_READ_BYTES && !wheel { break }
                 }
                 .Empty => break
                 .Gone => {

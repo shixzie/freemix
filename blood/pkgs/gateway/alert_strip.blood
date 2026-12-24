@@ -1,0 +1,70 @@
+namespace freemix.gateway
+
+// Active alerts on the browser's operator and status pages (RC-015). They come
+// with the page and never hold a value, a name or an address: only what is
+// wrong, how serious it is, and whether somebody has seen it. The numbers and
+// the rules stay with native sessions.
+
+/// The alerts are read this often, whether or not a page is open.
+priv const ALERT_READ_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub struct WebAlert {
+    pub rule: freemix.protocol.HealthAlertRule
+    pub severity: freemix.protocol.HealthSeverity
+    pub seen: bool
+}
+
+pub fn web_alerts(alerts: Vec<freemix.protocol.HealthAlert>) -> Vec<WebAlert> {
+    let out: Vec<WebAlert> = []
+    for a in alerts { out.push(WebAlert { rule: a.rule, severity: a.severity, seen: a.acknowledged_until_ms.is_some() }) }
+    out
+}
+
+/// Nothing at all while there is no alert.
+priv fn alert_strip(es: bool, alerts: Vec<WebAlert>) -> str {
+    if alerts.is_empty() { return "" }
+    let out = "<section role='alert' id='alerts'><h2>${tr(es, "Active alerts", "Alertas activas")} · ${alerts.len()}</h2><ul>"
+    for wanted in [freemix.protocol.HealthSeverity.Critical, .Warning, .Info] {
+        for a in alerts {
+            if a.severity != wanted { continue }
+            out.push("<li><strong>${alert_severity(es, a.severity)}</strong> · ${alert_name(es, a.rule)}")
+            if a.seen { out.push(" · ${tr(es, "Seen", "Vista")}") }
+            out.push("</li>")
+        }
+    }
+    out.push("</ul></section>")
+    out
+}
+
+priv fn alert_severity(es: bool, severity: freemix.protocol.HealthSeverity) -> str {
+    match severity {
+        .Info => tr(es, "Information", "Información"),
+        .Warning => tr(es, "Warning", "Aviso"),
+        .Critical => tr(es, "Critical", "Crítica"),
+    }
+}
+
+/// The same words as on Studio's Statistics & Alerts page.
+priv fn alert_name(es: bool, rule: freemix.protocol.HealthAlertRule) -> str {
+    match rule {
+        .CpuSaturated => tr(es, "Processor busy", "Procesador ocupado"),
+        .DiskLow => tr(es, "Disk space low", "Poco espacio en disco"),
+        .FrameLate => tr(es, "Frames late", "Fotogramas tarde"),
+        .FramesDropped => tr(es, "Frames dropped", "Fotogramas perdidos"),
+        .GpuSaturated => tr(es, "Graphics busy", "Gráficos ocupados"),
+        .OutputFailed => tr(es, "Output failed", "Falló una salida"),
+        .EncoderSaturated => tr(es, "Encoder behind", "Codificador retrasado"),
+        .StreamReconnecting => tr(es, "Stream reconnecting", "Emisión reconectando"),
+        .SyncDegraded => tr(es, "Sync degraded", "Sincronía degradada"),
+        .DiskFilling => tr(es, "Disk full soon", "Disco lleno pronto"),
+        .DiskWriteFailed => tr(es, "Disk write failed", "Falló la escritura en disco"),
+        .InputLost => tr(es, "Input lost", "Entrada perdida"),
+        .ProgramClipping => tr(es, "Program audio clipping", "Audio de Programa saturado"),
+        .ProgramSilent => tr(es, "Program audio silent", "Programa en silencio"),
+        .MemoryHigh => tr(es, "Memory high", "Memoria alta"),
+        .JournalFenced => tr(es, "Project cannot be saved", "No se puede guardar el proyecto"),
+        .HelperRestarted => tr(es, "Helper restarted", "Se reinició un auxiliar"),
+        .CertificateExpiring => tr(es, "Certificate expiring", "Certificado por caducar"),
+    }
+}

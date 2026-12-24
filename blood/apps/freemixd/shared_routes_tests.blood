@@ -23,6 +23,11 @@ priv layer SharedBook.Memory: SharedBook {
 
 /// Patterned frames on a clock of their own: 777 plus the salt.
 priv layer SharedRenderer: PictureRenderer needs { SharedBook } {
+    fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        fail freemix.live_video.VideoError.MissingBus
+    }
     fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
         project: freemix.model.Project, frames: [freemix.render.SourceFrame]) {}
     fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,

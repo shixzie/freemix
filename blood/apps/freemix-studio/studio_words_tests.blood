@@ -1,0 +1,223 @@
+namespace freemix_studio_main
+
+// Studio in a language from a file. The file is made here from the source of
+// today: every message in brackets, with its values outside them. So a letter
+// outside the brackets is a text that no translation can reach.
+
+priv bundle WordsDisk = { std.sys.SystemFs }
+
+priv const WT_SOURCES: [(str, str); 5] = [("blood/apps/freemix-studio", "apps/freemix-studio"), ("blood/pkgs/ui", "pkgs/ui"), ("blood/pkgs/desktop", "pkgs/desktop"),
+    ("blood/pkgs/routing", "pkgs/routing"), ("", "")]
+
+/// The tree beside the test, or none when tests run elsewhere.
+priv fn wt_root() -> Option<str> needs { std.sys.Fs } {
+    for dir in [".", "..", "../..", "../../..", "blood"] {
+        let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${dir}/pkgs/catalog")
+        if rows is .Some(_) { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+priv fn wt_bracket(text: str) -> str {
+    let out = ""
+    for part in freemix.catalog.catalog_parts(text) ?? [] {
+        out.push(if part.slot { "{${part.text}}" } else { "⟦${freemix.catalog.catalog_escape(part.text)}⟧" })
+    }
+    out
+}
+
+priv fn wt_file(root: str) -> str needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = []
+    for source in WT_SOURCES {
+        if source.1.is_empty() { continue }
+        for row in std.sys.Fs.list("${root}/${source.1}") ?? [] {
+            if !row.name.ends_with(".blood") || row.name.ends_with("_tests.blood") || row.name == "package.blood" { continue }
+            files.push(("${source.1}/${row.name}", std.sys.Fs.read_text("${root}/${source.1}/${row.name}") ?? ""))
+        }
+    }
+    let entries = freemix.catalog.catalog_entries(freemix.catalog.scan_catalog("studio", files.view_of()).view_of())
+    let file = freemix.catalog.catalog_file(entries.view_of(), "de")
+    for i in 0..file.entries.len() {
+        let e = file.entries[i].clone()
+        file.entries[i].texts = if e.plural is .Some(many) { [wt_bracket(e.en), wt_bracket(many)].to_vec() } else { [wt_bracket(e.en)].to_vec() }
+    }
+    freemix.catalog.write_po(file)
+}
+
+priv struct WordsCheck { speech: freemix.catalog.CatalogSpeech, names: Vec<str>, seen: u64 = 0, missed: Vec<str> = [] }
+
+/// What stands outside the brackets, without the names that the test made up.
+priv fn wt_outside(text: str, names: Vec<str>) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let open = std.text.find_from(text, "⟦", from) ?? text.len()
+        out.push(text[from..open])
+        if open == text.len() { break }
+        from = (std.text.find_from(text, "⟧", open) ?? text.len() - 3) + 3
+    }
+    for name in names { out = out.replace(name, "") }
+    out
+}
+
+priv fn wt_letters(text: str) -> bool {
+    let run: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        run = if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { run + 1 } else { 0 }
+        // One letter alone is an axis, a player or a key.
+        if run > 1 { return true }
+    }
+    false
+}
+
+priv fn wt_text(mut w: WordsCheck, page: str, text: str) {
+    if text.is_empty() { return }
+    w.seen += 1
+    let left = wt_outside(w.speech.say(text), w.names)
+    if !wt_letters(left) { return }
+    let line = "${page}: ${text}   LEFT ${left.trim()}"
+    if !w.missed.contains(line) { w.missed.push(line) }
+}
+
+priv fn wt_both(mut w: WordsCheck, page: str, text: freemix.ui.GuideText) { wt_text(mut w, page, text.en) }
+
+priv fn wt_tags() -> Vec<i64> {
+    let out: Vec<i64> = []
+    for e in guide_actions() { for i in 0..std.num.min(e.count, 3) { out.push(e.first + i) } }
+    out
+}
+
+priv fn wt_shell(mut w: WordsCheck) {
+    for list in [guide_actions(), guide_fields()] { for e in list {
+        // The pages fill in the number before they show it.
+        wt_text(mut w, e.id, e.name.en.replace("{n}", "2"))
+        wt_text(mut w, e.id, e.what.en.replace("{n}", "2"))
+        wt_text(mut w, e.id, guide_name(e, freemix.ui.guide_locale(.En), 1))
+    } }
+    let buttons = guide_buttons()
+    for tag in wt_tags() { wt_text(mut w, "button", guide_button_title(buttons, tag, .En).replace("{n}", "2")) }
+    for row in guide_menus() { wt_text(mut w, "menu", row.title) }
+    for menu in guide_author_menus() {
+        wt_text(mut w, "menu", menu.0)
+        for row in menu.1 { wt_text(mut w, "menu", row.title) }
+    }
+    for menu in native_menus() {
+        wt_text(mut w, "menu", menu.0)
+        for row in menu.1 { wt_text(mut w, "menu", row.title) }
+    }
+    for page in WINDOW_PAGES { wt_both(mut w, "page", guide_page_name(page)) }
+}
+
+priv const WT_ROLES: [freemix.protocol.Role; 4] = [.Viewer, .Operator, .Graphics, .Admin]
+
+priv fn wt_boards(mut w: WordsCheck, role: freemix.protocol.Role) {
+    let tags = wt_tags()
+    // Each page also after each of its buttons: hints, doubts and refusals.
+    let mic = mbt_data(role, mbt_config())
+    for tag in tags {
+        let s = mbt_state(mic)
+        let _ = mbt_press(mut s, mic, tag)
+        for t in [mic_board_title(s, mic, tag), mic_board_help(tag), mic_board_off(s, mic, tag)] { wt_both(mut w, "mic", t) }
+        for t in [mic_board_header(s, mic), mic_board_group_text(s, mic), mic_board_list_text(s), mic_board_editor_text(s, mic), mic_board_settings_text(s), mic_board_hint(s, mic)] { wt_both(mut w, "mic", t) }
+    }
+    let rules = tbt_data(role, tbt_sheet([tbt_rule(1), tbt_rule(2, 3, 5)], true))
+    for tag in tags {
+        let s = tbt_state(rules)
+        let _ = tbt_press(mut s, rules, tag)
+        for t in [tb_title(s, tag), tb_help(tag), tb_off(s, rules, tag), tb_header(s, rules), tb_list_text(s, rules), tb_editor_text(s), tb_arm_text(s), tb_hint(s, rules)] { wt_both(mut w, "triggers", t) }
+    }
+    for rule in [tbt_rule(1), tbt_rule(2, 3, 1), tbt_rule(2, 3, 5)] { wt_both(mut w, "triggers", tb_rule_text(rule)) }
+    let lists = lbt_data(role, lbt_sheet(lbt_rows([1, 2])))
+    for tag in tags {
+        let s = lbt_state(lists)
+        let _ = lbt_press(mut s, lists, tag)
+        for t in [lb_button_title(s, tag), lb_help(tag), lb_off(s, lists, tag), lb_header(s, lists), lb_playing_text(s, lists), lb_list_text(s), lb_editor_text(s), lb_hint(s, lists)] { wt_both(mut w, "lists", t) }
+    }
+    let over = obt_data(role)
+    for tag in tags {
+        let s = obt_state(over)
+        let _ = obt_press(mut s, over, tag)
+        for t in [ob_title(tag), ob_help(tag), ob_off(s, over, tag), ob_long_title(tag), ob_header(s, over), ob_queue_text(s), ob_editor_text(s), ob_saved_text(s), ob_hint(s, over), ob_output_title(s), ob_output_help(s)] { wt_both(mut w, "overlays", t) }
+    }
+    let dsp = dbt_data(role)
+    for tag in tags {
+        let s = dbt_state(dsp)
+        let _ = dbt_press(mut s, dsp, tag)
+        for t in [dsp_board_title(tag), dsp_board_help(tag), dsp_board_off(s, dsp, tag), dsp_board_header(s, dsp), dsp_board_editor_text(s), dsp_board_status(s), dsp_board_hint(s, dsp)] { wt_both(mut w, "dsp", t) }
+    }
+    let plugins = pdt_data(role)
+    for tag in tags {
+        let s = pdt_state(plugins)
+        let _ = pdt_press(mut s, plugins, tag)
+        for t in [plugin_desk_title(s, tag), plugin_desk_help(tag), plugin_desk_off(s, plugins, tag), plugin_desk_header(s, plugins), plugin_desk_detail(s), plugin_desk_live_text(s), plugin_desk_values_text(s),
+            plugin_desk_editor_text(s), plugin_desk_range_text(s), plugin_desk_hint(s, plugins)] { wt_both(mut w, "plugins", t) }
+    }
+    let clocks = ckt_data(role)
+    for tag in tags {
+        let s = ckt_state(clocks)
+        let _ = ckt_press(mut s, clocks, tag)
+        for t in [clock_page_title(s, tag), clock_page_help(tag), clock_page_off(s, clocks, tag), clock_page_header(s, clocks), clock_page_pages_text(s), clock_page_live_text(s), clock_page_editor_text(s), clock_page_hint(s, clocks)] { wt_both(mut w, "clocks", t) }
+    }
+    let reels = hbt_data(role, hbt_scored())
+    for tag in tags {
+        let s = hbt_state(reels)
+        let _ = hbt_press(mut s, reels, tag)
+        for t in [hb_title(s, tag), hb_help(tag), hb_guide_name(tag), hb_header(s, reels), hb_detail(s), hb_hint(s, reels)] { wt_both(mut w, "highlights", t) }
+    }
+    let cues = cat_open(cat_show(), role)
+    for tag in tags {
+        let m = cues.clone()
+        let _ = cat_press(mut m, tag, 2_000)
+        for t in [ca_title(m.state, tag), ca_help(tag), ca_off(m.state, m.link.data, tag), ca_header(m.state, m.link.data), ca_pages_text(m.state), ca_steps_text(m.state), ca_editor_text(m.state), ca_hint(m.state, m.link.data)] { wt_both(mut w, "cues", t) }
+    }
+}
+
+priv fn wt_pages(mut w: WordsCheck) {
+    let score = ScorePageState {}
+    for tag in SCORE_TAGS { for t in [score_page_title(score, tag), score_page_help(tag), score_page_name(tag), score_page_off(score, tag), score_page_header(score), score_page_hint(score)] { wt_both(mut w, "score", t) } }
+    for tag in wt_tags() {
+        for pair in [scripts_page_button(tag), relay_page_button(tag), feed_page_button(tag), surface_page_words(tag), station_words(tag), browser_desk_words(tag)] {
+            wt_both(mut w, "pages", pair.0)
+            wt_both(mut w, "pages", pair.1)
+        }
+        for t in [scripts_page_off(ScriptsPageState {}, ScriptsPageData {}, tag), relay_page_off(RelayPageState {}, RelayPageData {}, tag), feed_page_off(FeedPageState {}, FeedPageData {}, tag),
+            surface_page_off(SurfacePageState {}, SurfacePageData {}, tag), settings_desk_title(tag), settings_desk_help(tag), channel_patch_title(tag)] { wt_both(mut w, "pages", t) }
+    }
+    for t in [scripts_page_line(ScriptsPageState {}, ScriptsPageData {}), relay_page_line(RelayPageData {}), feed_page_line(FeedPageState {}, FeedPageData {}), surface_page_line(SurfacePageState {}, SurfacePageData {})] { wt_both(mut w, "pages", t) }
+    let data = mixt_data(3)
+    for tag in wt_tags() {
+        let s = mixt_open(data)
+        mixt_press(mut s, data, tag)
+        wt_text(mut w, "mixer", mixer_desk_header(s, data))
+        wt_text(mut w, "mixer", mixt_why(s, data))
+    }
+    for frames in [0u64, 1, 2, 75] { wt_text(mut w, "playlist", playlist_time(frames, freemix.types.FPS_25)) }
+}
+
+test "catalogs: with a file in use, no page of Studio shows a text that the file cannot change" {
+    provide { WordsDisk } {
+        let .Some(root) = wt_root() else { assert false; return }
+        let (loaded, bad) = freemix.catalog.catalog_from_po("de.po", "de", wt_file(root))
+        for i in 0..std.num.min(bad.len(), 5) { assert bad[i].message() == "" }
+        let .Some(c) = loaded else { assert false; return }
+        std.test.assert_msg(c.count > 5_000, "only ${c.count} messages")
+        let w = WordsCheck { speech: freemix.catalog.catalog_speech(c, "studio"), names: ["dB", "Hz", "Ana", "Luis", "Break", "Local", "1.mp4", "2.mp4", "freemix.reference.trim", "English", "Español"] }
+        wt_shell(mut w)
+        for role in WT_ROLES { wt_boards(mut w, role) }
+        wt_pages(mut w)
+        std.test.assert_msg(w.seen > 3_000, "only ${w.seen} texts")
+        let missed = ""
+        for line in w.missed { missed.push("${line}\n") }
+        std.test.assert_eq("of ${w.seen} texts:\n${missed}", missed, "")
+    }
+}
+
+test "catalogs: Studio writes its numbers as the language does, and leaves what people typed" {
+    provide { StudioWords.Loaded(freemix.catalog.catalog_numbers("es")) } {
+        assert StudioWords.say("Gain -6.5 dB, 50%, 01:02:03, 1.2.3") == "Gain -6,5 dB, 50\u{A0}%, 01:02:03, 1.2.3"
+        StudioWords.built_in("en")
+        assert StudioWords.say("-6.5 dB, 50%") == "-6.5 dB, 50%"
+    }
+    provide { StudioWords.BuiltIn } { assert StudioWords.say("Cut 6.5 dB") == "Cut 6.5 dB" }
+}

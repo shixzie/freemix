@@ -73,7 +73,10 @@ priv fn lb_header(s: LbState, data: LbData) -> freemix.ui.GuideText {
 /// An input in the menu. The number keeps equal names apart.
 priv fn lb_input_text(data: LbData, input: u64, name: str) -> freemix.ui.GuideText {
     if data.lists is .Some(lists) {
-        for row in lists { if row.input == input { return lb_text("≡ ${input}   ${name}   (${row.items} items)", "≡ ${input}   ${name}   (${row.items} elementos)") } }
+        for row in lists { if row.input == input {
+            let items = freemix.ui.guide_count(row.items.to_u64(), "{n} item", "{n} items", "{n} elemento", "{n} elementos")
+            return lb_text("≡ ${input}   ${name}   (${items.en})", "≡ ${input}   ${name}   (${items.es})")
+        } }
     }
     lb_text("${input}   ${name}", "${input}   ${name}")
 }
@@ -156,8 +159,8 @@ priv fn lb_clash_text(clash: LbClash) -> freemix.ui.GuideText {
 /// What an edit in doubt was, without what was typed.
 priv fn lb_what(operation: freemix.protocol.ListEditOperation) -> freemix.ui.GuideText {
     match operation {
-        .Create { .. } => lb_text("make the list", "crear la lista"), .Insert { items, .. } => lb_text("add ${items.len()} files", "añadir ${items.len()} archivos"),
-        .ImportM3u { .. } => lb_text("import a playlist", "importar una lista"), .Remove { items } => lb_text("remove ${items.len()} items", "quitar ${items.len()} elementos"),
+        .Create { .. } => lb_text("make the list", "crear la lista"), .Insert { items, .. } => freemix.ui.guide_count(items.len(), "add {n} file", "add {n} files", "añadir {n} archivo", "añadir {n} archivos"),
+        .ImportM3u { .. } => lb_text("import a playlist", "importar una lista"), .Remove { items } => freemix.ui.guide_count(items.len(), "remove {n} item", "remove {n} items", "quitar {n} elemento", "quitar {n} elementos"),
         .Reorder { .. } => lb_text("move an item", "mover un elemento"), .Replace { .. } => lb_text("replace a file", "reemplazar un archivo"),
         .Trim { .. } => lb_text("save marks", "guardar marcas"), .Rename { .. } => lb_text("save a title", "guardar un título"),
         .Options { .. } => lb_text("save the options", "guardar las opciones"), .Select { .. } => lb_text("cue an item", "preparar un elemento"),

@@ -1,0 +1,83 @@
+namespace freemix.live_audio
+
+// A sine at 440 Hz and -6 dBFS. Its own steepest step is 0.0288. An edit may
+// add the crossfade's share, at most twice the level over one block.
+
+priv const SSW_FRAMES: u64 = 960
+
+priv fn ssw_sine(first: u64, input: freemix.types.InputId) -> SourceBlock {
+    let samples: Vec<f32> = []
+    for f in 0..SSW_FRAMES {
+        let v = (std.f64.sin(6.283185307179586 * 440.0 * (first + f).to_f64() / 48000.0) * 0.5).to_f32()
+        samples.push(v)
+        samples.push(v)
+    }
+    SourceBlock { input, samples }
+}
+
+/// The largest step between neighbouring samples of Master, and the largest
+/// of the last block alone.
+priv fn ssw_steps(mut a: LiveAudio, show: freemix.engine.ShowState, mut tick: u64, blocks: u64, mut last: f32) -> (f32, f32) fails { RenderError } {
+    let worst: f32 = 0.0
+    let calm: f32 = 0.0
+    for _ in 0..blocks {
+        let _ = a.render(show, [ssw_sine(tick * SSW_FRAMES, show.inputs[0].id)])?
+        tick += 1
+        calm = 0.0
+        for f in 0..SSW_FRAMES {
+            let v = a.master()[2 * f]
+            let step = std.f32.abs(v - last)
+            worst = std.f32.max(worst, step)
+            // The first sample still belongs to the block before.
+            if f > 0 { calm = std.f32.max(calm, step) }
+            last = v
+        }
+    }
+    (worst, calm)
+}
+
+test "strip swap: no edit of a strip's rack or delay steps further than the sine and one crossfade" {
+    let show = left_show()
+    show.frame_rate = freemix.types.FPS_50
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let tick = 0u64
+    let last: f32 = 0.0
+    let (_, calm) = ssw_steps(mut a, show, mut tick, 6, mut last)?
+    assert calm > 0.005 && calm < 0.03
+    let original = show.inputs[0].strip.dsp
+    for i in 0..9 {
+        let d = original
+        let delay = 0u32
+        match i {
+            0 => d.invert_polarity = true,
+            1 => { d.high_pass_enabled = true; d.high_pass_hz = 400 },
+            2 => d.delay_us = 21_300,
+            3 => d.delay_us = 0,
+            4 => d.compressor_enabled = true,
+            5 => { d.limiter_enabled = true; d.limiter_ceiling_millidb = -20_000 },
+            6 => delay = 1_111,
+            7 => delay = 37,
+            _ => d.bypass = true,
+        }
+        show.inputs[0].strip.dsp = d
+        show.inputs[0].strip.delay_samples = delay
+        let (worst, after) = ssw_steps(mut a, show, mut tick, 8, mut last)?
+        assert worst <= std.f32.max(calm, after) + 2.0 * 0.5 / SSW_FRAMES.to_f32() + 0.0005
+        calm = after
+    }
+}
+
+test "strip swap: an edit that comes with a rebuild of the mixer also fades" {
+    let show = left_show()
+    show.frame_rate = freemix.types.FPS_50
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let tick = 0u64
+    let last: f32 = 0.0
+    let (_, calm) = ssw_steps(mut a, show, mut tick, 6, mut last)?
+    show.inputs[0].strip.dsp.invert_polarity = true
+    show.inputs[0].strip.delay_samples = 480
+    let b = a.rebuild(freemix.model.Project {}, show)?
+    let (worst, _) = ssw_steps(mut b, show, mut tick, 6, mut last)?
+    assert worst < calm + 2.0 * 0.5 / SSW_FRAMES.to_f32() + 0.0005
+    assert b.channels[0].swap.is_none() && b.channels[0].alignment.delay_frames == 480
+}

@@ -170,8 +170,8 @@ priv fn webkit_ask_body(id: u64, purpose: u32, url: str, addresses: Vec<std.sys.
     body
 }
 
-/// Appends a picture record. `pixels` are BGRA with premultiplied alpha.
-priv fn webkit_frame(mut out: Vec<u8>, generation: u64, pixels: [u8], sequence: u64, pts_ns: u64, duration_ns: u64) {
+/// Appends a picture record. By default `pixels` are BGRA with premultiplied alpha.
+priv fn webkit_frame(mut out: Vec<u8>, generation: u64, pixels: [u8], sequence: u64, pts_ns: u64, duration_ns: u64, layout: u32 = 3) {
     out.push_u32_le(WIRE_MAGIC)
     out.push_u32_le(BROWSER_IN_FRAME)
     out.push_u64_le(generation)
@@ -181,6 +181,6 @@ priv fn webkit_frame(mut out: Vec<u8>, generation: u64, pixels: [u8], sequence: 
     out.push_u64_le(sequence)
     out.push_u64_le(pts_ns)
     out.push_u64_le(duration_ns)
-    out.push_u32_le(3)
+    out.push_u32_le(layout)
     out.push_u32_le(0)
 }

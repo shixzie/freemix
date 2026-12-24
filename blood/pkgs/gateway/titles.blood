@@ -82,7 +82,7 @@ priv fn title_badges(es: bool, state: freemix.api.ApiStatusView, input: u64) -> 
 }
 
 priv fn title_notice(ctx: Context, status: u16, message: str) -> http.Response {
-    let all = "<p><a href='${esc(url("/titles", ctx.es, false))}'>${tr(ctx.es, "All titles", "Todos los títulos")}</a></p>"
+    let all = "<p><a data-guide='title.all' href='${esc(url("/titles", ctx.es, false))}'>${tr(ctx.es, "All titles", "Todos los títulos")}</a></p>"
     shell(ctx, "<section role='alert'><h2>${message}</h2></section>${all}", status)
 }
 
@@ -114,16 +114,16 @@ priv fn title_list(ctx: Context, caller: freemix.ingress.CallerContext, state: f
     let offset = std.num.min(ctx.offset, 4_294_967_295).to_u32()
     let .Some(message) = title_ask(caller, .Index { offset }) else { return title_unavailable(ctx, .Down) }
     let .Index { offset: first, total, titles } = message.reply else { return title_unavailable(ctx, .Down) }
-    let out = "<p>${total} ${tr(es, "titles", "títulos")} · <a href='${esc(here(ctx, es, false))}'>${tr(es, "Refresh", "Actualizar")}</a></p>"
+    let out = "<p>${total} ${tr(es, "titles", "títulos")} · <a data-guide='link.refresh' href='${esc(here(ctx, es, false))}'>${tr(es, "Refresh", "Actualizar")}</a></p>"
     if total == 0 {
         out.push("<section><h2>${tr(es, "This show has no titles.", "Esta producción no tiene títulos.")}</h2></section>")
     }
     out.push("<div class='grid'>")
     for row in titles {
         let id = row.input.value
-        out.push("<section><h3>#${id} · ${named(row.name)}</h3><p>${title_badges(es, state, id)}</p>")
+        out.push("<section><h2>#${id} · ${named(row.name)}</h2><p>${title_badges(es, state, id)}</p>")
         if row.ready {
-            out.push("<p>${tr(es, "Fields", "Campos")}: ${row.fields}</p><a href='${esc(title_link(es, id))}'>${tr(es, "Open", "Abrir")} #${id}</a>")
+            out.push("<p>${tr(es, "Fields", "Campos")}: ${row.fields}</p><a data-guide='title.open' href='${esc(title_link(es, id))}'>${tr(es, "Open", "Abrir")} #${id}</a>")
         } else { out.push("<p>${tr(es, "Template not loaded", "Plantilla no cargada")}</p>") }
         out.push("</section>")
     }
@@ -135,11 +135,11 @@ priv fn title_list(ctx: Context, caller: freemix.ingress.CallerContext, state: f
         out.push("<nav aria-label='${tr(es, "Title pages", "Páginas de títulos")}'>")
         if start > 0 {
             let previous = start.saturating_sub(freemix.protocol.MAX_TITLE_INDEX_ROWS)
-            out.push("<a href='${esc("${base}&offset=${previous}")}'>${tr(es, "Previous", "Anterior")}</a>")
+            out.push("<a data-guide='title.back' href='${esc("${base}&offset=${previous}")}'>${tr(es, "Previous", "Anterior")}</a>")
         }
         if !titles.is_empty() {
             out.push("<span>${start + 1}–${end} / ${total}</span>")
-            if end < total.to_u64() { out.push("<a href='${esc("${base}&offset=${end}")}'>${tr(es, "Next", "Siguiente")}</a>") }
+            if end < total.to_u64() { out.push("<a data-guide='title.next' href='${esc("${base}&offset=${end}")}'>${tr(es, "Next", "Siguiente")}</a>") }
         }
         out.push("</nav>")
     }
@@ -211,13 +211,13 @@ priv fn title_control(es: bool, f: freemix.protocol.TitleFieldState, draft: Opti
     let out = "<div class='field' id='field-${id}'>${hidden("s${id}", title_seal(kind, plain))}<label>${name} "
     match kind {
         // The first line break after a textarea's tag is not part of its text.
-        "t" => out.push("<textarea name='v${id}' rows='2'${state}>\n${esc(text)}</textarea></label>"),
-        "n" => out.push("<input name='v${id}' value='${esc(text)}' maxlength='20' pattern='\\s*-?[0-9]+\\s*' required${state}></label>"),
+        "t" => out.push("<textarea name='v${id}' rows='2'${state} data-guide='title.text'>\n${esc(text)}</textarea></label>"),
+        "n" => out.push("<input name='v${id}' value='${esc(text)}' maxlength='20' pattern='\\s*-?[0-9]+\\s*' required${state} data-guide='title.number'></label>"),
         "c" => {
-            out.push("<input type='color' name='v${id}' value='${esc(text)}'${state}></label>")
-            out.push("<label>${name}: ${tr(es, "opacity (0 to 255)", "opacidad (0 a 255)")} <input type='number' name='a${id}' min='0' max='255' value='${esc(alpha)}' required${state}></label>")
+            out.push("<input type='color' name='v${id}' value='${esc(text)}'${state} data-guide='title.color'></label>")
+            out.push("<label>${name}: ${tr(es, "opacity (0 to 255)", "opacidad (0 a 255)")} <input type='number' name='a${id}' min='0' max='255' value='${esc(alpha)}' required${state} data-guide='title.opacity'></label>")
         }
-        _ => out.push("<input name='v${id}' value='${esc(text)}' placeholder='asset://' maxlength='1024' autocapitalize='off' spellcheck='false'${state}></label>"),
+        _ => out.push("<input name='v${id}' value='${esc(text)}' placeholder='asset://' maxlength='1024' autocapitalize='off' spellcheck='false'${state} data-guide='title.image'></label>"),
     }
     if !notes.is_empty() { out.push("<div id='note-${id}'>${notes}</div>") }
     out.push("</div>")
@@ -242,7 +242,7 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
     let take = caller.role.allows_transition()
     let channels = title_channels(state, input)
     let program = title_on_program(state, input)
-    let out = "<p><a href='${esc(url("/titles", es, false))}'>${tr(es, "All titles", "Todos los títulos")}</a></p>"
+    let out = "<p><a data-guide='title.all' href='${esc(url("/titles", es, false))}'>${tr(es, "All titles", "Todos los títulos")}</a></p>"
     out.push("<section id='title'><h2>#${input} · ${named(desk.state.name)}</h2><p>${title_badges(es, state, input)}</p>")
     if !note.is_empty() { out.push("<p class='note' role='alert'>${note}</p>") }
     if desk.state.fields.is_empty() {
@@ -251,7 +251,7 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
     if !edit {
         out.push("<dl>")
         for f in desk.state.fields { out.push("<dt>${named(f.name)}</dt><dd>${title_shown(es, f.value)}</dd>") }
-        out.push("</dl><p><a href='${esc(here(ctx, es, false))}'>${tr(es, "Refresh", "Actualizar")}</a></p>")
+        out.push("</dl><p><a data-guide='link.refresh' href='${esc(here(ctx, es, false))}'>${tr(es, "Refresh", "Actualizar")}</a></p>")
     }
     let .Some(once) = nonce() else { return problem(503, es, "/titles") }
     // The two reads may straddle a change. The older one guards a take.
@@ -271,6 +271,9 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
         if channels.is_empty() { out.push(button("title-save", tr(es, "Save", "Guardar"))) }
         if channels.len() == 1 { out.push(button("title-update", tr(es, "Update on air", "Actualizar al aire"))) }
     }
+    // What this role or the show does not allow now, and why.
+    if !desk.state.fields.is_empty() && (!edit || program) { out.push(off_button("op.title-save", tr(es, "Save", "Guardar"), if edit { "program" } else { "edit" })) }
+    if !take || (program && channels.is_empty()) { out.push(off_button("op.title-take", tr(es, "Take", "Sacar al aire"), if take { "program" } else { "transition" })) }
     if take && !program && channels.is_empty() {
         let chosen = if draft is .Some(form) { form.channel } else { 1 }
         out.push("<label>${tr(es, "Channel", "Canal")} <select name='channel'>")

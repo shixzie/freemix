@@ -1,0 +1,62 @@
+namespace freemix.record
+
+// CMX3600 lists of clips taken out of recordings: exported reels, and the
+// events that operators marked in a session.
+
+/// One stretch of one recording. Numbers are timecode numbers, ends exclusive.
+@derive(Eq, Show)
+pub struct CutRow {
+    /// The file's name in the list, or AX for a source without one.
+    pub reel: str
+    pub source_in: u64
+    pub source_out: u64
+    pub record_in: u64
+    pub record_out: u64
+    pub clip: str = ""
+    pub file: str = ""
+    /// Percent of real time when it is not 100: 0 holds the first frame, negative plays backwards.
+    pub speed: i64 = 100
+    /// Frames of the dissolve from the row before.
+    pub dissolve: u64 = 0
+    /// A marker at the row's start: its colour and text.
+    pub marker: Option<(str, str)> = .None
+    /// Each is a comment line of its own.
+    pub notes: Vec<str> = []
+}
+
+/// CMX lists have two-digit frames and at most 999 rows.
+pub fn cut_list(title: str, rows: Vec<CutRow>, fps_num: u64, fps_den: u64) -> str fails { EdlError } {
+    let rate = tc_rate(fps_num, fps_den) ?? fail EdlError.Rate
+    if rate.fps_nominal() > 100 { fail EdlError.Rate }
+    if rows.is_empty() || rows.len() > 999 { fail EdlError.Empty }
+    let out = "TITLE: ${edl_text(title)}\nFCM: ${if rate.is_drop_frame() { "DROP FRAME" } else { "NON-DROP FRAME" }}\n"
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let event = zero_padded(i + 1, 3)
+        let times = "${cut_label(fps_num, fps_den, r.source_in)} ${cut_label(fps_num, fps_den, r.source_out)} ${cut_label(fps_num, fps_den, r.record_in)} ${cut_label(fps_num, fps_den, r.record_out)}"
+        if r.dissolve > 0 && i > 0 {
+            let old = rows[i - 1].clone()
+            let at = "${cut_label(fps_num, fps_den, old.source_out)} ${cut_label(fps_num, fps_den, old.source_out)} ${cut_label(fps_num, fps_den, r.record_in)} ${cut_label(fps_num, fps_den, r.record_in)}"
+            out.push("\n${event}  ${edl_reel(old.reel)} V     C        ${at}\n")
+            out.push("${event}  ${edl_reel(r.reel)} V     D    ${zero_padded(std.num.min<u64>(r.dissolve, 999), 3)} ${times}\n")
+            if r.speed != 100 { out.push(cut_motion(r, rate.fps_nominal(), cut_label(fps_num, fps_den, r.source_in))) }
+            out.push("* FROM CLIP NAME: ${edl_text(old.clip)}\n* TO CLIP NAME: ${edl_text(r.clip)}\n")
+        } else {
+            out.push("\n${event}  ${edl_reel(r.reel)} V     C        ${times}\n")
+            if r.speed != 100 { out.push(cut_motion(r, rate.fps_nominal(), cut_label(fps_num, fps_den, r.source_in))) }
+            out.push("* FROM CLIP NAME: ${edl_text(r.clip)}\n")
+        }
+        out.push(if r.file.is_empty() { "* NOT RECORDED SEPARATELY\n" } else { "* SOURCE FILE: ${edl_text(r.file)}\n" })
+        if r.marker is .Some((colour, text)) { out.push("* LOC: ${cut_label(fps_num, fps_den, r.record_in)} ${colour} ${edl_text(text)}\n") }
+        for n in r.notes { out.push("* ${edl_text(n)}\n") }
+    }
+    out
+}
+
+priv fn cut_motion(r: CutRow, nominal: u64, at: str) -> str {
+    let tenths = (if r.speed < 0 { -r.speed } else { r.speed }).to_u64() * nominal / 10
+    let speed = "${if r.speed < 0 { "-" } else { "" }}${zero_padded(tenths / 10, 3)}.${tenths % 10}"
+    "M2   ${edl_reel(r.reel)} ${speed}                ${at}\n"
+}
+
+priv fn cut_label(num: u64, den: u64, number: u64) -> str { timecode_text(number, num, den) ?? "" }

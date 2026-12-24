@@ -11,6 +11,10 @@ namespace freemix.engine
 // - Input removal is a project edit without an inverse: it clears redo and
 //   forgets undo entries that name the removed input.
 // - History is bounded at MAX_EDIT_HISTORY (100).
+// - It ends with the process. A step holds the exact inverse for the show it
+//   was made in; a recovered show has other live state, so a saved step could
+//   do something its operator never saw. Edit numbers go on after a restart,
+//   and undoing an older one is refused as `history_ended`.
 // ---------------------------------------------------------------------------
 
 pub fn command_class(command: EngineCommand) -> EngineCommandClass {
@@ -73,6 +77,8 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .StripDsp { .. } | .BusDsp { .. } => .ProjectEdit,
         .EditMediaList { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .OverlayQueue { .. } => .ProjectEdit,
+        .SetAudioPatch { .. } => .ProjectEdit,
+        .Intercom { edit } => if edit is .Key { .. } { .LiveOperation } else { .ProjectEdit },
         .OverlayDesk { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .SetShowName { .. } | .ReplaceProject { .. } | .SetAuxBus { change: .Name { .. }, .. } => .ProjectEdit,
         _ => .LiveOperation,
@@ -80,8 +86,8 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
 }
 
 /// Commands that name a removed input must be forgotten when it is removed.
-/// Not `SetMicAutomix` or `OverlayQueue`: they name many, and `without_microphone`
-/// and `without_queued` rewrite them.
+/// Not `SetMicAutomix`, `OverlayQueue` or `Intercom`: they name many, and
+/// `without_microphone`, `without_queued` and `without_intercom` rewrite them.
 pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId) -> bool {
     if scene_lifecycle_of(command) is .Some(edit) { return edit.names_input(input) }
     match command {
@@ -259,6 +265,8 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
         .SetDrawBoard { board } => .Some(.SetDrawBoard { board: freemix.model.draw_board_of(show.draw_boards, board.input) }),
         .StripDsp { edit } => .Some(.StripDsp { edit: strip_dsp_inverse(show, edit)? }),
         .BusDsp { edit } => .Some(.BusDsp { edit: bus_dsp_inverse(show, edit)? }),
+        .SetAudioPatch { .. } => .Some(.SetAudioPatch { patch: show.audio_patch.clone() }),
+        .Intercom { edit } => .Some(.Intercom { edit: intercom_inverse(show, edit)? }),
         .EditMediaList { edit } => .Some(.EditMediaList { edit: media_list_inverse(show, edit)? }),
         .OverlayDesk { edit } => .Some(.OverlayDesk { edit: overlay_inclusion_inverse(show, edit)? }),
         .EditCues { edit } => .Some(.EditCues { edit: cue_edit_inverse(show, edit)? }),
@@ -445,8 +453,8 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
 /// Removes every undo/redo entry naming `input` (input removal forgets it).
 pub fn forget_input_entries(mut show: ShowState, input: freemix.types.InputId) {
     show.history = ShowHistory {
-        undo: without_queued(without_microphone(without_input(show.history.undo, input), input), input),
-        redo: without_queued(without_microphone(without_input(show.history.redo, input), input), input),
+        undo: without_intercom(without_queued(without_microphone(without_input(show.history.undo, input), input), input), input),
+        redo: without_intercom(without_queued(without_microphone(without_input(show.history.redo, input), input), input), input),
     }
 }
 

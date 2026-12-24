@@ -143,9 +143,9 @@ priv fn check_scene_name(show: ShowState, name: str, except: Option<freemix.type
     .Ok(())
 }
 
-/// The id after the highest, or the first gap once ids run out.
-priv fn free_scene_id(used: Vec<freemix.types.SceneId>) -> freemix.types.SceneId {
-    let highest: u64 = 0
+/// The id after the highest ever, or the first gap once ids run out.
+priv fn free_scene_id(used: Vec<freemix.types.SceneId>, mark: u64 = 0) -> freemix.types.SceneId {
+    let highest = mark
     for id in used { if id.value > highest { highest = id.value } }
     if highest < MAX_ALLOCATED_SCENE_ID { return freemix.types.SceneId { value: highest + 1 } }
     let next: u64 = 1
@@ -153,13 +153,13 @@ priv fn free_scene_id(used: Vec<freemix.types.SceneId>) -> freemix.types.SceneId
     freemix.types.SceneId { value: next }
 }
 
-/// An id no scene has, nor any scene that undo or redo could still bring
-/// back. A late command for a removed scene thus never reaches a new one.
+/// An id no scene has or had, also before a restart, nor any scene that undo
+/// or redo could still bring back. A late command for a removed scene thus never reaches a new one.
 pub fn next_scene_id(show: ShowState) -> freemix.types.SceneId {
     let used: Vec<freemix.types.SceneId> = show.scenes.map { scene => scene.id }
     for entry in show.history.undo { note_entry_scenes(entry, mut used) }
     for entry in show.history.redo { note_entry_scenes(entry, mut used) }
-    free_scene_id(used)
+    free_scene_id(used, show.id_marks.scene)
 }
 
 priv fn note_entry_scenes(entry: HistoryEntry, mut used: Vec<freemix.types.SceneId>) {

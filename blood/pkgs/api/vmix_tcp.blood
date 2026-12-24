@@ -43,6 +43,7 @@ pub enum VmixTcpRequest {
     Acts { activator: str, input: Option<str> }
     Version
     Quit
+    Ping
 }
 
 /// A line that cannot be parsed into a `VmixTcpRequest`.
@@ -131,6 +132,8 @@ pub fn parse_tcp_request(line: str) -> VmixTcpRequest fails { VmixTcpRequestErro
             }
             VmixTcpRequest.Version
         }
+        // Not in the reference, but clients keep their connections alive with it.
+        "PING" => VmixTcpRequest.Ping
         "QUIT" => {
             if rest.len() > 0 {
                 fail VmixTcpRequestError.InvalidArguments {
@@ -333,6 +336,7 @@ pub fn VmixTcpSession.handle_line(
             payload: vmix_tcp_ok_line("VERSION", state.version),
             close: false,
         },
+        .Ping => VmixTcpReply.Respond { payload: vmix_tcp_ok_line("PING", "PONG"), close: false },
         .Quit => {
             this.closed = true
             this.tally_subscribed = false

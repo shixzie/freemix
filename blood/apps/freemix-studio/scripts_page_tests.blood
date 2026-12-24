@@ -1,0 +1,294 @@
+namespace freemix_studio_main
+
+// The Scripts page and its session over the scripted in-memory transport.
+// There is no daemon, file or window here. `td_*` are the daemon's records.
+
+priv struct SrtRig { link: ScriptsLink, page: ScriptsMount = ScriptsMount {}, now: u64 = 1_000, revision: u64 = 5,
+    rows: Vec<freemix.protocol.ScriptDeskRow> = [], source: str = "needs switch\ncut\n", ticket: Option<str> = .Some("t-1"),
+    log: Vec<freemix.protocol.ScriptLogLine> = [], module: Vec<u8> = [], problem: Option<str> = .None }
+
+priv const SRT_SHA: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv fn srt_row(script: u64, name: str) -> freemix.protocol.ScriptDeskRow {
+    freemix.protocol.ScriptDeskRow { script, name: name.clone(), run: .Idle, verbs: ["cut"], needs_edit: false, needs_audio: false, capabilities: ["switch", "wait"], declared: true }
+}
+
+priv fn srt_waiting(run: u64, due_frame: u64) -> freemix.protocol.ScriptRunStatus {
+    .Waiting { run, started_frame: 1, due_frame, waits: 1, wait_frames: 50, line: 2 }
+}
+
+priv fn srt_line(line: u64, script: u64, kind: str, text: str) -> freemix.protocol.ScriptLogLine {
+    freemix.protocol.ScriptLogLine { line, run: 7, script, frame: 100 + line, kind: kind.clone(), text: text.clone() }
+}
+
+priv fn srt_pass(mut r: SrtRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 100
+    scripts_link_job(mut r.link, .Look { script: scripts_page_wanted(r.page.state, r.page.data) }, .None, r.now)
+    scripts_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        scripts_mount_take(mut r.page, scripts_link_frame(r.link), r.now)
+        r.link.changed = false
+        r.link.answers = []
+    }
+}
+
+// Answers like the daemon, with 40 log lines on one page. Returns the commands.
+priv fn srt_serve(mut r: SrtRig, passes: u64 = 16) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..passes {
+        srt_pass(mut r)?
+        for message in td_sent()? {
+            if message is .Command(command) { out.push(command.clone()) }
+            let .ScriptDeskRequest(ask) = message else { continue }
+            let reply: freemix.protocol.ScriptDeskReply = .List { rows: r.rows.clone() }
+            if ask.module is .Some(piece) {
+                if piece.offset == r.module.len() { for b in std.enc.base64_decode_vec(piece.data, .Standard) ?? [] { r.module.push(b) } }
+                let done = r.module.len() == piece.bytes
+                reply = .Module { module: freemix.protocol.ScriptModuleState { sha256: piece.sha256.clone(), received: r.module.len(),
+                    source: if done && r.problem.is_none() { .Some("# freemix-wasm 1 sha256=${piece.sha256} bytes=${piece.bytes}\nneeds switch\ncut\n") } else { .None }, problem: if done { r.problem.clone() } else { .None } } }
+            } else if ask.log is .Some(after) {
+                let lines: Vec<freemix.protocol.ScriptLogLine> = []
+                let more = false
+                for row in r.log { if row.line > after && ask.script == .Some(row.script) { if lines.len() < 40 { lines.push(row.clone()) } else { more = true } } }
+                reply = .Log { log: freemix.protocol.ScriptLogPage { lines, more } }
+            } else if ask.script is .Some(script) {
+                reply = .Unknown { script }
+                for row in r.rows {
+                    if row.script != script { continue }
+                    let reads = r.link.role is .Some(role) && freemix.protocol.script_desk_reads_text(role, false)
+                    let text: Option<freemix.protocol.ScriptDeskText> = if reads && !row.missing { .Some(freemix.protocol.ScriptDeskText { source: r.source.clone(),
+                        variables: if row.held.is_some() { [freemix.protocol.ScriptDeskVariable { name: "laps", value: .Number { value: 3 } }] } else { [] } }) } else { .None }
+                    reply = .Detail { detail: freemix.protocol.ScriptDeskDetail { row: row.clone(), ticket: if row.held.is_some() { r.ticket.clone() } else { .None }, page: 0, pages: 1, text } }
+                }
+            }
+            td_inject(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: ask.request_id.clone(), server: td_server(), revision: r.revision, frame: 120, reply }))?
+        }
+    }
+    out
+}
+
+priv fn srt_open(role: freemix.protocol.Role, rows: Vec<freemix.protocol.ScriptDeskRow>) -> SrtRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = SrtRig { link: new_scripts_link("run1"), rows: rows.clone() }
+    r.link.scrub = false
+    scripts_link_job(mut r.link, .Show { visible: true }, .None, r.now)
+    srt_pass(mut r)?
+    td_hello(role)?
+    let _ = srt_serve(mut r)?
+    move r
+}
+
+/// Presses a control. `file` is what the worker would have read.
+priv fn srt_press(mut r: SrtRig, tag: i64, file: Option<Vec<u8>> = .None) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(order) = scripts_page_press(mut r.page.state, r.page.data, tag, r.now) else { return false }
+    let read: Option<Result<Vec<u8>, freemix.ui.GuideText>> = if file is .Some(bytes) { .Some(.Ok(bytes.clone())) } else { .None }
+    scripts_link_job(mut r.link, .Send { epoch, order: move order }, read, r.now)
+    true
+}
+
+priv fn srt_accept(command: freemix.protocol.CommandMessage, revision: u64) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Accepted { id: command.id.clone(), revision, scheduled_frame: .None })?
+}
+
+priv fn srt_reject(command: freemix.protocol.CommandMessage, code: str, issue: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Rejected { id: command.id.clone(), code: code.clone(), message: "x", fields: if issue.is_empty() { [] } else { [freemix.protocol.FieldIssue { field: "script", code: issue.clone(), message: "x" }] },
+        current_revision: 9, retryable: false, reason: .None })?
+}
+
+test "script page: the list tells state, source, rights and who may run, in both languages" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let module = srt_row(2, "Cutter")
+        module.module = .Some(freemix.protocol.ScriptDeskModule { sha256: SRT_SHA, bytes: 1_234 })
+        module.run = srt_waiting(9, 121)
+        let editor = srt_row(3, "Titles")
+        editor.needs_edit = true
+        editor.capabilities = ["edit"]
+        editor.declared = false
+        editor.issue = .Some("script_interrupted")
+        let waiting = srt_row(4, "Break")
+        waiting.run = srt_waiting(10, 170)
+        let r = srt_open(.Operator, [srt_row(1, "Opening"), module, editor, waiting])?
+        assert r.page.data.current && r.page.state.script == 1 && r.page.state.name == "Opening" && scripts_mount_reported(r.page)
+        std.test.assert_eq("idle", scripts_page_line(r.page.state, r.page.data).en, "Script 1: idle")
+        std.test.assert_eq("text", scripts_page_source(r.page.state, r.page.data).es, "Escrito en texto")
+        std.test.assert_eq("may", scripts_page_may(r.page.state, r.page.data).en, "May: switch inputs, wait (declared)")
+        std.test.assert_eq("who", scripts_page_who(r.page.state, r.page.data).es, "Lo ejecutan: operadores y administradores")
+        scripts_page_choose(mut r.page.state, r.page.data, 2)
+        std.test.assert_eq("running", scripts_page_line(r.page.state, r.page.data).es, "Guion 2: en ejecución")
+        assert scripts_page_source(r.page.state, r.page.data).en == "WebAssembly module, 1234 bytes, SHA-256 ${SRT_SHA}"
+        scripts_page_choose(mut r.page.state, r.page.data, 3)
+        assert scripts_page_line(r.page.state, r.page.data).en.contains("INTERRUPTED") && scripts_page_line(r.page.state, r.page.data).es.contains("INTERRUMPIDO")
+        std.test.assert_eq("undeclared", scripts_page_may(r.page.state, r.page.data).es, "Puede: editar el proyecto (no declarado, leído de su texto)")
+        assert scripts_page_who(r.page.state, r.page.data).en == "Run by: administrators"
+        scripts_page_choose(mut r.page.state, r.page.data, 4)
+        assert scripts_page_line(r.page.state, r.page.data).en == "Script 4: waiting, 50 frames left"
+        // The chosen script goes: the page takes the first one.
+        r.rows = [srt_row(1, "Opening")]
+        let _ = srt_serve(mut r)?
+        assert r.page.state.script == 1
+    }
+}
+
+test "script page: run and stop send one command each, bound to the revision that was checked" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Operator, [srt_row(1, "Opening")])?
+        assert !srt_press(mut r, SR_STOP) && r.page.state.note.en == "The script is not running."
+        assert srt_press(mut r, SR_RUN) && !srt_press(mut r, SR_RUN)
+        let first = srt_serve(mut r)?
+        assert first.len() == 1 && first[0].payload == .RunScript { script: 1 } && first[0].expected_revision == .Some(5)
+        // Somebody cut in between. That refusal proves that nothing ran, so it is checked and sent again.
+        r.revision = 6
+        srt_reject(first[0], "revision_conflict", "")?
+        let second = srt_serve(mut r)?
+        assert second.len() == 1 && second[0].expected_revision == .Some(6) && second[0].id != first[0].id
+        srt_accept(second[0], 7)?
+        r.rows[0].run = srt_waiting(12, 150)
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.en == "Done." && !scripts_page_open(r.page.state)
+        assert !srt_press(mut r, SR_RUN) && srt_press(mut r, SR_STOP)
+        let stop = srt_serve(mut r)?
+        assert stop.len() == 1 && stop[0].payload == .StopScript { runs: [12] }
+        srt_reject(stop[0], "conflict", "script_running")?
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.es == "El guion se está ejecutando. Detenlo primero."
+        // With the command out, a broken connection leaves its end unknown, and it is not sent again.
+        assert srt_press(mut r, SR_STOP) && srt_serve(mut r)?.len() == 1
+        freemix.client.ClientTransport.reset()
+        srt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.note.en.contains("may have been done") && !scripts_page_open(r.page.state)
+    }
+}
+
+test "script page: keys that the CLI would refuse are refused before anything is sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let editor = srt_row(1, "Titles")
+        editor.needs_edit = true
+        let r = srt_open(.Operator, [editor.clone()])?
+        r.page.state.path = "/a.wasm"
+        assert !srt_press(mut r, SR_RUN) && r.page.state.note.en.contains("administrator key")
+        assert !srt_press(mut r, SR_SAVE) && !srt_press(mut r, SR_NEW) && r.page.state.note.es.contains("gráficos")
+        assert srt_serve(mut r)?.is_empty()
+        freemix.client.ClientTransport.reset()
+        let g = srt_open(.Graphics, [editor.clone()])?
+        assert !srt_press(mut g, SR_RUN) && g.page.state.note.en == "Needs an operator or administrator key."
+        freemix.client.ClientTransport.reset()
+        // The script gains a right between the look and the command.
+        let late = srt_open(.Operator, [srt_row(1, "Titles")])?
+        assert srt_press(mut late, SR_RUN)
+        late.rows[0].needs_edit = true
+        assert srt_serve(mut late)?.is_empty() && late.page.state.note.en.contains("administrator key")
+        freemix.client.ClientTransport.reset()
+        let v = srt_open(.Viewer, [])?
+        assert scripts_page_line(v.page.state, v.page.data).en == "Needs an operator, graphics or administrator key." && scripts_page_wanted(v.page.state, v.page.data) == 0
+    }
+}
+
+test "script page: a module goes in pieces and is saved with one command, text with one too" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Admin, [srt_row(1, "Opening"), srt_row(2, "Two")])?
+        let bytes: Vec<u8> = [0, 'a', 's', 'm']
+        while bytes.len() < 70_000 { bytes.push((bytes.len() % 251).to_u8()) }
+        assert !srt_press(mut r, SR_NEW, .Some(bytes.clone())) && r.page.state.note.en.contains("path")
+        r.page.state.path = "/shows/cutter.wasm"
+        r.page.state.name = "Cutter"
+        assert srt_press(mut r, SR_NEW, .Some(bytes.clone()))
+        let sent = srt_serve(mut r, 24)?
+        assert r.module == bytes && sent.len() == 1
+        let .SetScript { script, spec, position } = sent[0].payload else { assert false; return }
+        assert script == 3 && spec.name == "Cutter" && position.is_none() && spec.source.starts_with("# freemix-wasm 1 sha256=")
+        srt_accept(sent[0], 6)?
+        r.rows.push(srt_row(3, "Cutter"))
+        assert srt_serve(mut r)?.is_empty() && r.page.state.script == 3 && r.page.state.path.is_empty() && r.page.state.note.es.contains("Deshacer")
+        // Text replaces the script that is chosen, and the name can change alone.
+        r.page.state.path = "/shows/cut.txt"
+        assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str("cut\n")))
+        let text = srt_serve(mut r)?
+        assert text.len() == 1 && text[0].payload == .SetScript { script: 3, position: .None, spec: freemix.protocol.ScriptSpec { name: "Cutter", source: "cut\n" } }
+        srt_accept(text[0], 7)?
+        assert srt_serve(mut r)?.is_empty() && !srt_press(mut r, SR_SAVE)
+        r.page.state.name = "Cuts"
+        assert srt_press(mut r, SR_SAVE)
+        let renamed = srt_serve(mut r)?
+        assert renamed.len() == 1 && renamed[0].payload == .SetScript { script: 3, position: .None, spec: freemix.protocol.ScriptSpec { name: "Cuts", source: r.source.clone() } }
+    }
+}
+
+test "script page: a refused module, a wrong file and somebody else's edit change nothing" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Admin, [srt_row(1, "Opening")])?
+        r.page.state.path = "/a.wasm"
+        r.problem = .Some("it uses SIMD, which is not supported")
+        assert srt_press(mut r, SR_SAVE, .Some([0, 'a', 's', 'm', 1, 0, 0, 0]))
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("SIMD") && r.page.state.note.es.starts_with("El servidor rechazó el módulo")
+        assert srt_press(mut r, SR_SAVE, .Some([0xff, 0xfe, 1]))
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("neither a .wasm module nor a script")
+        assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str("cut\n")))
+        let first = srt_serve(mut r)?
+        assert first.len() == 1
+        // The edit that came first is not overwritten.
+        r.source = "needs switch\nfade 10\n"
+        r.revision = 8
+        srt_reject(first[0], "revision_conflict", "")?
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.en == "Somebody changed the script first. Check it and press again."
+        assert scripts_page_issue("script_module_missing").es.contains(".wasm") && scripts_page_issue("odd").es == "El servidor lo rechazó (odd)."
+    }
+}
+
+test "script page: a held run goes on only on the second press and with the ticket that was shown" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let held = srt_row(1, "Opening")
+        held.held = .Some(freemix.protocol.ScriptDeskHeld { line: 2, waits: 1, wait_frames: 50, frames_left: 20, actions_used: 3, public_only: false })
+        let r = srt_open(.Admin, [held])?
+        r.ticket = .Some("t-1")
+        let _ = srt_serve(mut r)?
+        assert scripts_page_line(r.page.state, r.page.data).en.contains("HELD") && scripts_page_held(r.page.state, r.page.data).en == "Variables: laps = 3"
+        assert !srt_press(mut r, SR_RUN) && !srt_press(mut r, SR_RESUME)
+        // Another run is held under the same number between the presses.
+        r.ticket = .Some("t-2")
+        let _ = srt_serve(mut r, 6)?
+        assert !srt_press(mut r, SR_RESUME) && srt_press(mut r, SR_RESUME)
+        let sent = srt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].payload == .ScriptRecovery { operation: .Resume { script: 1, ticket: "t-2" } }
+        srt_accept(sent[0], 6)?
+        let _ = srt_serve(mut r)?
+        assert !srt_press(mut r, SR_DISCARD) && srt_press(mut r, SR_DISCARD)
+        r.ticket = .Some("t-3")
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("changed first")
+    }
+}
+
+test "script page: the log follows live, is bounded and belongs to the chosen script" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Operator, [srt_row(1, "Opening"), srt_row(2, "Two")])?
+        for i in 1u64..=300 { r.log.push(srt_line(i, 1 + i % 2, "said", "line ${i}")) }
+        let _ = srt_serve(mut r, 30)?
+        assert r.page.data.log.len() == 150 && r.page.data.log[149].line == 300
+        let shown = scripts_page_log(r.page.state, r.page.data, SCRIPTS_LOG_SHOWN)
+        assert shown.len() == 14 && shown[13].en == "400  run 7 said: line 300" && shown[13].es == "400  ejecución 7 dijo: line 300"
+        for i in 301u64..=500 { r.log.push(srt_line(i, 1, "said", "line ${i}")) }
+        r.log.push(srt_line(501, 1, "failed", "a\u{202E}b"))
+        let _ = srt_serve(mut r, 40)?
+        assert r.page.data.log.len() == SCRIPTS_LOG_KEPT
+        assert scripts_page_log(r.page.state, r.page.data, 1)[0].es == "601  ejecución 7 FALLÓ: a b"
+        scripts_page_choose(mut r.page.state, r.page.data, 2)
+        assert scripts_page_log(r.page.state, r.page.data, 14).is_empty()
+        let _ = srt_serve(mut r, 30)?
+        assert r.page.data.log[0].script == 2 && r.page.data.log.len() == 150
+    }
+}
+
+test "script page: a tag, title, help and reason for every control" {
+    let actions = guide_actions()
+    for row in SCRIPTS_PAGE_IDS {
+        assert native_tag_page(row.1) == .Some(.Scripts)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != SR_REFRESH { mpt_known(row.0, guide_scripts_reason(ScriptsMount {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in scripts_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert guide_menu_title(es, "Scripts", 0) == "Guiones"
+    assert t_options(["--project", "a.freemix", "--scripts"].to_vec())?.page == .Scripts
+}

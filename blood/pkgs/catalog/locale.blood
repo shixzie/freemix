@@ -87,6 +87,51 @@ pub fn DisplayLocale.restyle(l: DisplayLocale, text: str) -> str {
     text.replace(".", ",")
 }
 
+priv const DISPLAY_UNITS: [str; 10] = ["%", "dB", "ms", "s", "h", "LUFS", "Hz", "kHz", "Mb/s", "min"]
+
+/// Writes every number with a unit in a finished line the local way, such as
+/// `-6.5 dB` or `12.5%`. Timecode, versions, addresses and names stay.
+pub fn DisplayLocale.restyle_units(l: DisplayLocale, text: str) -> str {
+    if !l.comma && !l.percent_space { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            i += 1
+            continue
+        }
+        let start = i
+        let mark: u64 = 0
+        let marks: u64 = 0
+        while i < text.len() && (catalog_slot_byte(text.byte(i)) || text.byte(i) == '.' || text.byte(i) == ':') && text.byte(i) < 'A' {
+            if text.byte(i) == '.' || text.byte(i) == ':' {
+                mark = i
+                marks += if text.byte(i) == ':' { 2 } else { 1 }
+            }
+            i += 1
+        }
+        if start > 0 && (catalog_slot_byte(text.byte(start - 1)) || text.byte(start - 1) == '.' || text.byte(start - 1) == ':') { continue }
+        if marks > 1 || mark + 1 == i { continue }
+        let gap = if text[i..text.len()].starts_with("\u{A0}") { 2u64 } else if i < text.len() && text.byte(i) == ' ' { 1u64 } else { 0u64 }
+        let unit = ""
+        for u in DISPLAY_UNITS {
+            let end = i + gap + u.len()
+            if u.len() > unit.len() && end <= text.len() && text[i + gap..text.len()].starts_with(u) && (end == text.len() || !catalog_slot_byte(text.byte(end))) { unit = u.clone() }
+        }
+        if unit.is_empty() { continue }
+        out.push(text[from..start])
+        let number: str = text[start..i].clone()
+        out.push(if l.comma { number.replace(".", ",") } else { number })
+        if unit == "%" { out.push(if l.percent_space { "\u{A0}" } else { "" }) } else { out.push(text[i..i + gap]) }
+        from = i + gap
+        i = from
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
 priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 
 /// Hours only when there are any: `1:02:03`, `2:03`. The same everywhere.

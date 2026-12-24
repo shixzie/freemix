@@ -212,28 +212,30 @@ test "deep pipeline: bus feeds and upstream mixes hand on 10-bit pictures" {
 }
 
 test "deep pipeline: a crowded mix bank keeps some pictures in codes before it drops one" {
-    let hd: u64 = 1920 * 1080 * CODE_PIXEL_BYTES
-    for total in [1u64, 4, 5, 9, 16] {
-        let cache = dp_deep()
-        let left = HELD_PICTURE_LIMIT
-        let deep = 0u64
-        for n in 0..total {
-            let light = light_fits(cache, hd, total - n, left)
-            let bytes = if light { hd * 4 } else { hd }
-            assert bytes <= left
-            left -= bytes
-            if light { deep += 1 }
+    provide { Bands.Inline } {
+        let hd: u64 = 1920 * 1080 * CODE_PIXEL_BYTES
+        for total in [1u64, 4, 5, 9, 16] {
+            let cache = dp_deep()
+            let left = HELD_PICTURE_LIMIT
+            let deep = 0u64
+            for n in 0..total {
+                let light = light_fits(cache, hd, total - n, left)
+                let bytes = if light { hd * 4 } else { hd }
+                assert bytes <= left
+                left -= bytes
+                if light { deep += 1 }
+            }
+            assert (deep == total) == (total <= 4)
+            assert !light_fits(Cache.new(), hd, 1, HELD_PICTURE_LIMIT)
         }
-        assert (deep == total) == (total <= 4)
-        assert !light_fits(Cache.new(), hd, 1, HELD_PICTURE_LIMIT)
+        // A picture kept in codes is the linear picture, rounded once.
+        let (show, project) = dp_scene()
+        let cache = dp_deep()
+        let sources = [dp_camera()]
+        let want = render(mut cache, show, project, sources, .Program, W, H)?
+        let kept = capture_held(mut cache, show, project, sources, .Feed(.Program), false)?
+        assert kept is .Some(.Codes(f)) && f.data == want.data
     }
-    // A picture kept in codes is the linear picture, rounded once.
-    let (show, project) = dp_scene()
-    let cache = dp_deep()
-    let sources = [dp_camera()]
-    let want = render(mut cache, show, project, sources, .Program, W, H)?
-    let kept = capture_held(mut cache, show, project, sources, .Feed(.Program), false)?
-    assert kept is .Some(.Codes(f)) && f.data == want.data
 }
 
 // Straight linear BT.2020 with light far above white and every alpha.
@@ -321,35 +323,37 @@ test "deep pipeline: Stinger media in 8 bits looks the same as before in light, 
 }
 
 test "deep pipeline: MultiView cells are drawn in light and rounded once onto an 8-bit wall" {
-    let (show, project) = out_rig([(grid([.Program, .Preview, .Input { input: vid(3) }, .Output { slot: 2 }]), .All), (.Preview, .Clean)])
-    show.inputs[1].source = .Device { stable_key: "cam" }
-    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(vid(1)), .Input(vid(2)), 30)
-    run.elapsed_frames = 15
-    show.switcher.mixes[0].transition = .Some(run)
-    let sources = [dp_camera()]
-    // A show without linear video reads this camera too, rounded once.
-    assert render(mut Cache.new(), show, project, sources, .Input(vid(2)), W, H)?.data ==
-        render(mut dp_deep(), show, project, sources, .Input(vid(2)), W, H)?.data
-    let cache = dp_deep()
-    let wall = render_output(mut cache, show, project, sources, oid(1), W, H)?
-    assert wall.format.pixel == .Rgba8 && cache.linear.pictures == 4 && cache.linear.fallbacks == 0
-    let w = W / 2
-    let h = H / 2
-    let cells = [Bus.Program, Bus.Preview, Bus.Input(vid(3)), Bus.Preview]
-    for n in 0..4 {
-        let cell = render_float(mut Cache.new(), show, project, sources, cells[n], w, h, live_float())?
-        for y in 0..h {
-            for i in 0..w * 4 { assert wall.data[((n / 2 * h + y) * W + n % 2 * w) * 4 + i] == cell.data[y * w * 4 + i] }
+    provide { Bands.Inline } {
+        let (show, project) = out_rig([(grid([.Program, .Preview, .Input { input: vid(3) }, .Output { slot: 2 }]), .All), (.Preview, .Clean)])
+        show.inputs[1].source = .Device { stable_key: "cam" }
+        let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(vid(1)), .Input(vid(2)), 30)
+        run.elapsed_frames = 15
+        show.switcher.mixes[0].transition = .Some(run)
+        let sources = [dp_camera()]
+        // A show without linear video reads this camera too, rounded once.
+        assert render(mut Cache.new(), show, project, sources, .Input(vid(2)), W, H)?.data ==
+            render(mut dp_deep(), show, project, sources, .Input(vid(2)), W, H)?.data
+        let cache = dp_deep()
+        let wall = render_output(mut cache, show, project, sources, oid(1), W, H)?
+        assert wall.format.pixel == .Rgba8 && cache.linear.pictures == 4 && cache.linear.fallbacks == 0
+        let w = W / 2
+        let h = H / 2
+        let cells = [Bus.Program, Bus.Preview, Bus.Input(vid(3)), Bus.Preview]
+        for n in 0..4 {
+            let cell = render_float(mut Cache.new(), show, project, sources, cells[n], w, h, live_float())?
+            for y in 0..h {
+                for i in 0..w * 4 { assert wall.data[((n / 2 * h + y) * W + n % 2 * w) * 4 + i] == cell.data[y * w * 4 + i] }
+            }
         }
+        project.multiviews.push(freemix.model.MultiviewSlot { slot: 1, definition: mv_plain([.Program, .Preview, mv_input(3), .Mix(1)]) })
+        let desk = render_multiview(mut cache, show, project, sources, 1, .Multiview, W, H, .None, .None)?
+        assert desk.failures.is_empty() && cache.linear.fallbacks == 0
+        for y in 0..h { for i in 0..W * 4 { assert desk.frame.data[y * W * 4 + i] == wall.data[y * W * 4 + i] } }
     }
-    project.multiviews.push(freemix.model.MultiviewSlot { slot: 1, definition: mv_plain([.Program, .Preview, mv_input(3), .Mix(1)]) })
-    let desk = render_multiview(mut cache, show, project, sources, 1, .Multiview, W, H, .None, .None)?
-    assert desk.failures.is_empty() && cache.linear.fallbacks == 0
-    for y in 0..h { for i in 0..W * 4 { assert desk.frame.data[y * W * 4 + i] == wall.data[y * W * 4 + i] } }
 }
 
 /// Buffer copies and heap bytes, in canvases of light, of one bus read.
-priv fn dp_read(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, id: u64) -> (u64, u64) fails { VideoError } {
+priv fn dp_read(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, id: u64) -> (u64, u64) needs { Bands } fails { VideoError } {
     let c = begin(mut cache, show, project, W, H)?
     let run = float_run(live_float())
     let copies = std.perf.buffer_copies()
@@ -361,27 +365,29 @@ priv fn dp_read(mut cache: Cache, show: freemix.engine.ShowState, project: freem
 }
 
 test "deep pipeline: a kept picture is read with one copy, and a clip with none" {
-    let (show, project) = dp_scene()
-    add_alias(mut show, 30, .MixFeed(.Program))
-    show.inputs[2].source = .Media { asset_uri: "asset://key.mov" }
-    let cache = dp_deep()
-    show.current_frame = 0
-    let sources = [dp_camera()]
-    advance_mixes(mut cache, show, project, sources)
-    show.current_frame = 1
-    advance_mixes(mut cache, show, project, sources)
-    show.inputs[0].frozen = true
-    cache.reconcile_holds(show, project, sources)
-    for id in [1u64, 30] {
-        let (copies, canvases) = dp_read(mut cache, show, project, id)?
-        assert copies <= 1 && canvases == 1
+    provide { Bands.Inline } {
+        let (show, project) = dp_scene()
+        add_alias(mut show, 30, .MixFeed(.Program))
+        show.inputs[2].source = .Media { asset_uri: "asset://key.mov" }
+        let cache = dp_deep()
+        show.current_frame = 0
+        let sources = [dp_camera()]
+        advance_mixes(mut cache, show, project, sources)
+        show.current_frame = 1
+        advance_mixes(mut cache, show, project, sources)
+        show.inputs[0].frozen = true
+        cache.reconcile_holds(show, project, sources)
+        for id in [1u64, 30] {
+            let (copies, canvases) = dp_read(mut cache, show, project, id)?
+            assert copies <= 1 && canvases == 1
+        }
+        assert cache.install_stinger(vid(3), [dp_clip_frame(2.5)])
+        let c = begin(mut cache, show, project, W, H)?
+        let run = float_run(live_float())
+        let copies = std.perf.buffer_copies()
+        let bytes = std.perf.heap_bytes()
+        let p = float_stinger(mut cache, mut run, c, show, project, [], vid(3), 0, 4, 0)?
+        assert std.perf.buffer_copies() == copies && (std.perf.heap_bytes() - bytes) / (W * H * LIGHT_PIXEL_BYTES) == 1
+        assert p.data.len() == W * H * 4
     }
-    assert cache.install_stinger(vid(3), [dp_clip_frame(2.5)])
-    let c = begin(mut cache, show, project, W, H)?
-    let run = float_run(live_float())
-    let copies = std.perf.buffer_copies()
-    let bytes = std.perf.heap_bytes()
-    let p = float_stinger(mut cache, mut run, c, show, project, [], vid(3), 0, 4, 0)?
-    assert std.perf.buffer_copies() == copies && (std.perf.heap_bytes() - bytes) / (W * H * LIGHT_PIXEL_BYTES) == 1
-    assert p.data.len() == W * H * 4
 }

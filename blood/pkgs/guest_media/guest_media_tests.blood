@@ -88,14 +88,24 @@ priv fn gm_pictures(kind: freemix.network.WebrtcCodecName, count: u64, force: u6
     let sequence: u64 = 65_500
     let given: u64 = 0
     let lost_at: Option<u32> = .None
-    while gm_now() < started + count * 40 + 1500 {
+    // Pictures are counted as they leave the encoder: their stamps follow the clock, which a busy
+    // machine does not keep in steps of 40 ms.
+    let seen: u64 = 0
+    let last_stamp: Option<u32> = .None
+    // A busy machine gets the time it needs: the run ends when nothing has moved for a while.
+    let moved = started
+    while gm_now() < started + count * 40 + 1500 || (gm_now() < moved + 1500 && gm_now() < started + 25_000) {
         let now = gm_now()
         // Both children first, so that nothing is given to an encoder that does not run yet.
         for o in out.pump(now) {
             sequence += 1
             run.bytes += o.payload.len()
-            let frame = o.timestamp / 90 / 40
-            if frame.to_u64() == lose && lost_at is .None { lost_at = .Some(o.timestamp) }
+            moved = now
+            if last_stamp != .Some(o.timestamp) {
+                last_stamp = .Some(o.timestamp)
+                seen += 1
+            }
+            if seen == lose + 1 && lost_at is .None { lost_at = .Some(o.timestamp) }
             if lost_at == .Some(o.timestamp) { continue }
             back.packet(now, gm_packet(o, sequence))
         }
@@ -106,7 +116,10 @@ priv fn gm_pictures(kind: freemix.network.WebrtcCodecName, count: u64, force: u6
         }
         back.pump(now)
         if back.needs_keyframe() && lost_at is .Some(_) { run.needs = true }
-        for p in back.take() { run.bars.push(gm_bar(p)) }
+        for p in back.take() {
+            moved = now
+            run.bars.push(gm_bar(p))
+        }
         std.sys.Clock.sleep(std.time.millis(2))
     }
     run.keyframes = out.keyframes

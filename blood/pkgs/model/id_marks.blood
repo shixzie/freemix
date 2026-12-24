@@ -1,0 +1,15 @@
+namespace freemix.model
+
+/// The highest number ever given out of each kind, as far as the project no
+/// longer shows it: the newest scene may be gone. A late command, a retry or
+/// a saved reference naming a removed thing must never reach a new one, also
+/// after a restart. Zero says nothing.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct IdMarks {
+    pub scene: u64 = 0
+    pub grade: u64 = 0
+    pub lut: u64 = 0
+    /// The newest undoable edit. Its undo step ends with the process, its
+    /// number is not used again.
+    pub edit: u64 = 0
+}

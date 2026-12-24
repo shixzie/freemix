@@ -122,6 +122,12 @@ pub struct TitleRenderCacheEntry {
     pub diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
     pub shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
     pub drawing_warnings: Vec<freemix.titles.TitleDrawingWarning> = []
+    /// Set once the picture is used again. See `TitleRenderCache.picture_key`.
+    pub content: Option<freemix.compositor.PictureKey> = .None
+    /// The pixels are with a caller that will give them back.
+    priv lent: bool = false
+    /// Wanted twice at once before, so it is copied from then on.
+    priv popular: bool = false
 }
 
 /// One animation that cached frames were drawn with. Its frames share this
@@ -146,6 +152,24 @@ pub struct TitleRenderCache {
     /// Drawings read for earlier frames. A title that moves needs a new frame
     /// each time, but not a new reading of its drawings.
     pub drawings: freemix.titles.DrawingCache = freemix.titles.DrawingCache.new()
+    /// Names the pixels of the title that was asked for last, if they are the
+    /// same as an earlier time: equal keys mean equal pictures, in every cache
+    /// of the process. None for a picture that was just drawn, since a title
+    /// in motion is not worth naming.
+    pub picture_key: Option<freemix.compositor.PictureKey> = .None
+    /// Set by a caller that only reads the next picture and then hands it to
+    /// `give_back`: a picture that is used again then needs no copy.
+    pub lend: bool = false
+}
+
+/// Takes back the pixels that `picture_key` named when they were lent.
+pub fn TitleRenderCache.give_back(mut cache: TitleRenderCache, content: freemix.compositor.PictureKey, move frame: freemix.types.RawVideo) {
+    for i in 0..cache.entries.len() {
+        if !cache.entries[i].lent || cache.entries[i].content != .Some(content) { continue }
+        cache.entries[i].frame = move frame
+        cache.entries[i].lent = false
+        return
+    }
 }
 
 pub fn TitleRenderCache.new() -> TitleRenderCache {
@@ -176,7 +200,7 @@ priv fn drop_unused_title_animations(mut cache: TitleRenderCache) {
 
 pub fn TitleRenderCache.find(cache: TitleRenderCache, key: TitleRenderKey) -> Option<freemix.types.RawVideo> {
     for entry in cache.entries {
-        if entry.key == key { return .Some(entry.frame.clone()) }
+        if entry.key == key && !entry.lent { return .Some(entry.frame.clone()) }
     }
     .None
 }
@@ -294,31 +318,61 @@ pub fn render_title_cached_with(
     time_ms: u64, phase: freemix.titles.AnimationPhase, width: u64, height: u64,
     clock_readings: str = "",
 ) -> (freemix.titles.TitleFrame, bool) fails { RenderError } {
-    let key = title_render_key(scene, time_ms, phase, width, height)
+    // Time passes for a title that stands still too, but does not change it.
+    let moment = scene.moment(time_ms, phase)
+    let key = title_render_key(scene, moment.time_ms, moment.phase, width, height)
     key.asset_revision = asset_revision
     let known = find_title_animation(cache, scene.animation)
     key.animation = known ?? 0
-    for entry in cache.entries {
-        if known.is_some() && entry.key == key && entry.clock_readings == clock_readings {
-            let frame = freemix.titles.TitleFrame {
-                video: entry.frame.clone(), diagnostics: entry.diagnostics.clone(), shape_warnings: entry.shape_warnings.clone(),
-                drawing_warnings: entry.drawing_warnings.clone(),
-            }
-            cache.hits += 1u64
-            return (move frame, true)
+    let readings = if moment.live.is_empty() { clock_readings.clone() } else { "${clock_readings}\n\n${moment.live}" }
+    cache.picture_key = .None
+    let lend = std.mem.replace(mut cache.lend, false)
+    let popular = false
+    for i in 0..cache.entries.len() {
+        if known.is_none() || cache.entries[i].key != key || cache.entries[i].clock_readings != readings { continue }
+        if cache.entries[i].lent {
+            popular = true
+            continue
         }
+        if cache.entries[i].content is .None { cache.entries[i].content = .Some(title_content(cache.entries[i].frame.data)) }
+        let video = if lend && !cache.entries[i].popular {
+            cache.entries[i].lent = true
+            let data = std.mem.take(mut cache.entries[i].frame.data)
+            freemix.types.RawVideo { data, ..cache.entries[i].frame }
+        } else { cache.entries[i].frame.clone() }
+        let entry = cache.entries[i]
+        let frame = freemix.titles.TitleFrame {
+            video: move video, diagnostics: entry.diagnostics.clone(), shape_warnings: entry.shape_warnings.clone(),
+            drawing_warnings: entry.drawing_warnings.clone(),
+        }
+        frame.video.pts_ns = (time_ms % 1_000_000_000).to_i64() * 1_000_000
+        cache.picture_key = entry.content
+        cache.hits += 1u64
+        return (move frame, true)
     }
     let frame = draw_title_overlay(scene, assets, time_ms, phase, width, height, mut cache.drawings)?
     cache.renders += 1u64
     if cache.max_entries > 0 {
         if known.is_none() { key.animation = keep_title_animation(mut cache, scene.animation) }
         store_title(mut cache, TitleRenderCacheEntry {
-            key, clock_readings: clock_readings.clone(), frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
+            key, popular, clock_readings: readings, frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
             shape_warnings: frame.shape_warnings.clone(), drawing_warnings: frame.drawing_warnings.clone(),
         })
         drop_unused_title_animations(mut cache)
     }
     (move frame, false)
+}
+
+/// 128 bits of a digest of the pixels.
+priv fn title_content(data: [u8]) -> freemix.compositor.PictureKey {
+    let hash = std.hash.blake3(data)
+    let high: u64 = 0
+    let low: u64 = 0
+    for i in 0..8u64 {
+        high = high << 8 | hash[i].to_u64()
+        low = low << 8 | hash[8 + i].to_u64()
+    }
+    freemix.compositor.PictureKey { high, low }
 }
 
 // ---------------------------------------------------------------------------

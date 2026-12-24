@@ -273,6 +273,8 @@ test "data adapters: PostgreSQL errors keep their state and drop their text" {
     let end = try pg_play(mut slow, golden(GOLD_PG_SLOW_4))
     let .Err(.Server { state }) = end else { assert false; return }
     assert ProviderFault.Database { state }.code() == "sql_57014"
+    // Codes are lower-case tokens on the wire; this one is 42P01, a missing table.
+    assert ProviderFault.Database { state: ((4 * 36 + 2) * 36 + 25) * 1_296 + 1 }.code() == "sql_42p01"
 }
 
 test "data adapters: a PostgreSQL password leaves only over TLS, and never as MD5" {

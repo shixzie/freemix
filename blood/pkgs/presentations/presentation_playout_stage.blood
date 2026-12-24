@@ -12,6 +12,7 @@ pub const MAX_PAGE_ASSET_BYTES: u64 = 67_108_864
 priv const DECKS_DIRECTORY: str = "decks"
 
 /// Permission to read one exact file. No Show or Json: the path must not reach a log or client.
+@derive(Eq)
 pub struct DeckGrant {
     priv path: str
     priv stat: std.sys.Stat
@@ -28,6 +29,8 @@ pub struct StagedPresentation {
     pub remarks: Vec<PlayoutNote>
     /// Only what this call made, in order.
     priv created: Vec<StagedFile>
+    /// Below the project's assets; holds the deck's own and drawn pictures.
+    priv folder: str = ""
 }
 
 /// Remembers which file `path` names. A final link is refused; links above it are resolved once.
@@ -207,6 +210,12 @@ pub fn stage_presentation(root: str, grant: DeckGrant, assets: Vec<str>, setting
     let deck = read_deck_pages(grant.format, bytes.view_of(), MAX_PAGED_PAGES, MAX_DECK_CONTENT_BYTES) catch {
         error => fail PlayoutError.Document { error }
     }
+    stage_pages(root, deck, assets, settings, budget)?
+}
+
+/// The writing half of staging, once every page has its picture.
+priv fn stage_pages(root: str, deck: DeckPages, assets: Vec<str>, settings: PlayoutSettings,
+    budget: freemix.persistence.ImportBudget) -> StagedPresentation needs { std.sys.Fs } fails { PlayoutError } {
     let plan = plan_playout(deck, assets, settings)?
     for i in 0..plan.pages.len() {
         if plan.pages[i].from is .Asset { uri } { check_page_asset(root, uri, i)? }
@@ -224,7 +233,7 @@ pub fn stage_presentation(root: str, grant: DeckGrant, assets: Vec<str>, setting
         .Ok(config) => {
             let remarks = plan.remarks.clone()
             if shortened { remarks.push(.CaptionsShortened) }
-            StagedPresentation { config, pages: plan.pages.clone(), remarks, created }
+            StagedPresentation { config, pages: plan.pages.clone(), remarks, created, folder: key }
         },
         .Err(error) => {
             let _ = remove_created(created)

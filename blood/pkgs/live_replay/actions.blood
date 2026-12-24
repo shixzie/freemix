@@ -148,6 +148,10 @@ priv fn remove_event(mut w: Worker, id: freemix.replay.EventId) -> ReplayDone ne
 
 priv fn protect_reel(
     mut w: Worker, wanted: Option<freemix.replay.ReelId>, name: str, timeline: freemix.replay.ReelTimeline,
+) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } { put_reel(mut w, wanted, name, timeline, .Keep)? }
+
+priv fn put_reel(
+    mut w: Worker, wanted: Option<freemix.replay.ReelId>, name: str, timeline: freemix.replay.ReelTimeline, music: MusicChoice,
 ) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
     if (try freemix.replay.ReelTimeline.compile(timeline, w.store.state.events)) is .Err(e) { refuse(reel_text(e))? }
     let next: u64 = 1
@@ -157,15 +161,26 @@ priv fn protect_reel(
     }
     let id = wanted ?? freemix.replay.ReelId { value: next }
     let before = freemix.replay.ReplayState.reel(w.store.state, id)
+    let was = freemix.replay.LibraryBefore.of(w.store.state)
     let named = timeline.clone()
     let old: Option<freemix.replay.ReelTimeline> = .None
-    if before is .Some(b) { old = .Some(b.timeline.clone()) }
+    let cue: Option<freemix.replay.MusicCue> = .None
+    if before is .Some(b) {
+        old = .Some(b.timeline.clone())
+        cue = b.music.clone()
+    }
+    // Refused before anything gets an ID.
+    if music is .Put(asked) { cue = music_cue(mut w, cue, asked)? }
     if (try freemix.replay.ReplayState.name_clips(mut w.store.state, old, mut named)) is .Err(e) { refuse(reel_text(e))? }
     let reel = freemix.replay.NamedReel { id, name: name.clone(), timeline: move named }
+    if before is .Some(b) {
+        reel.folders = b.folders.clone()
+    }
+    reel.music = cue
     try { freemix.replay.ReplayState.put_reel(mut w.store.state, reel)? } catch {
         _ => fail LiveReplayError.Refused { detail: "the reel's id or name is not valid, or there are too many reels" }
     }
-    note_reel(mut w, id, before)
+    freemix.replay.ReplayState.remember(mut w.store.state, was)
     save_done(mut w, .Reel(id))?
 }
 
@@ -202,7 +217,7 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
         if ended is .Some(old) { let _ = try freemix.replay.RecordExportQueue.forget(mut w.store.state.exports, old) }
     }
     note_job(mut w, job, id)?
-    if (try w.store.submit_export(job, path, reel.timeline)) is .Err(e) { refuse(store_text(e))? }
+    if (try w.store.submit_reel(job, path, reel.timeline, reel.music, .Some(reel_label(w, reel)))) is .Err(e) { refuse(store_text(e))? }
     .Export(job)
 }
 
@@ -397,9 +412,9 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
         }
         .ProtectReel { id, name, timeline } => protect_reel(mut w, id, name, timeline)?,
         .RemoveReel { reel } => {
-            let before = freemix.replay.ReplayState.reel(w.store.state, reel)
+            let was = freemix.replay.LibraryBefore.of(w.store.state)
             if (try freemix.replay.ReplayState.remove_reel(mut w.store.state, reel)) is .Err(e) { refuse("${e}")? }
-            note_reel(mut w, reel, before)
+            freemix.replay.ReplayState.remember(mut w.store.state, was)
             save_done(mut w, .Done)?
         }
         .Export { reel, path } => export_reel(mut w, reel, path, .None)?,
@@ -419,7 +434,9 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             save_event(mut w, "Last ${seconds} s", range, [])?
         }
         .RenameEvent { event, name } => {
+            let was = freemix.replay.LibraryBefore.of(w.store.state)
             if (try freemix.replay.EventDatabase.rename_event(mut w.store.state.events, event, name)) is .Err(e) { refuse("${e}")? }
+            freemix.replay.ReplayState.remember(mut w.store.state, was)
             save_done(mut w, .Done)?
         }
         .CueAngle { deck, event, angle } => cue_angle(mut w, deck, event, angle)?,
@@ -433,15 +450,22 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
         .StepPlaylist { deck, forward } => step_playlist(mut w, deck, forward)?,
         .SetReel { id, name, timeline } => {
             check_reel_room(w.store.state.reels, id, timeline.clips.len())?
-            protect_reel(mut w, .Some(id), name, timeline)?
+            put_reel(mut w, .Some(id), name, timeline, .Put(.None))?
         }
+        .SetReelMusic { id, name, timeline, music } => {
+            check_reel_room(w.store.state.reels, id, timeline.clips.len())?
+            put_reel(mut w, .Some(id), name, timeline, .Put(.Some(music)))?
+        }
+        .ReelMusic { edit } => edit_music(mut w, edit)?,
+        .BuildReel { build } => build_from_filter(mut w, build)?,
+        .Library { change } => change_library(mut w, change)?,
         // Compared and replaced here, so nothing queued before this can be lost.
         .EditReel { id, base, name, timeline } => {
             let next = edited_reel(w.store.state.reels, w.rate, id, base, name, timeline)?
             protect_reel(mut w, .Some(id), next.name, next.timeline)?
         }
         .EditClip { edit } => edit_clip(mut w, edit)?,
-        .ReelHistory { forward } => step_reel_history(mut w, forward)?,
+        .ReelHistory { forward } => step_library(mut w, forward)?,
         .CaptureRecorded { event } => capture_recorded(mut w, event)?,
         .ExportAs { job, reel, path } => export_reel(mut w, reel, path, .Some(job))?,
         .ForgetExport { job } => {

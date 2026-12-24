@@ -55,6 +55,10 @@ priv const GB_LUT_IMPORT: i64 = 2230
 priv const GB_LUT_USE: i64 = 2236
 priv const GB_LUT_REMOVE: i64 = 2237
 priv const GB_LUT_ROW: i64 = 2286
+/// The hue curves in place of the other curves.
+priv const GB_HUES: i64 = 2288
+priv const GB_CDL_OPEN: i64 = 2289
+priv const GB_CDL_SAVE: i64 = 2290
 priv const GB_LESS: i64 = 2231
 priv const GB_MORE: i64 = 2241
 priv const GB_ZERO: i64 = 2246
@@ -128,13 +132,15 @@ priv enum GbField {
     Wheel(u8), WheelSaturation,
     /// Master, red, green and blue.
     Curve(u8), LutMix, LutAsset, LutName,
+    /// Hue by hue, saturation by hue and saturation by luma.
+    Hue(u8),
 }
 
 /// The first `GB_PARAMS` have buttons beside them.
-priv const GB_FIELDS: [GbField; 31] = [.Exposure, .Contrast, .Saturation, .Temperature, .Tint, .Name, .Scene,
+priv const GB_FIELDS: [GbField; 34] = [.Exposure, .Contrast, .Saturation, .Temperature, .Tint, .Name, .Scene,
     .Wheel(0), .Wheel(1), .Wheel(2), .Wheel(3), .Wheel(4), .Wheel(5), .Wheel(6), .Wheel(7),
     .Wheel(8), .Wheel(9), .Wheel(10), .Wheel(11), .Wheel(12), .Wheel(13), .Wheel(14), .Wheel(15),
-    .WheelSaturation, .Curve(0), .Curve(1), .Curve(2), .Curve(3), .LutMix, .LutAsset, .LutName]
+    .WheelSaturation, .Curve(0), .Curve(1), .Curve(2), .Curve(3), .LutMix, .LutAsset, .LutName, .Hue(0), .Hue(1), .Hue(2)]
 
 @derive(Copy, Eq, Show)
 priv struct GbFlight {
@@ -188,6 +194,10 @@ priv struct GbState {
     look: GpLook = GpLook {}
     /// The page shows wheels, curves and LUT. Not together with the picture.
     deep: bool = false
+    /// Of the curves, the page shows those by hue.
+    hues: bool = false
+    /// A CDL file that is asked for, read or saved.
+    cdl: GbCdl = .Idle
     /// The chosen LUT.
     lut: u64 = 0
     lut_asset: str = ""
@@ -369,6 +379,8 @@ priv fn gb_refusal(s: GbState, tag: i64) -> str {
         }
         GB_OVER | GB_RENAME | GB_REMOVE | GB_FOLLOW | GB_LOAD => gb_grade_refusal(s, tag),
         GB_DEEP => "",
+        GB_HUES => if s.deep { "" } else { "Show the wheels and curves first. / Muestra antes las ruedas y curvas." },
+        GB_CDL_OPEN | GB_CDL_SAVE => gb_cdl_refusal(s, tag),
         GB_DEEP_CLEAR | GB_LUT_NONE | GB_LUT_USE | GB_LUT_IMPORT | GB_LUT_REMOVE => gb_deep_refusal(s, tag),
         GB_SCENE => {
             if s.source.is_none() && !s.foreign { return GB_READING.clone() }
@@ -381,7 +393,7 @@ priv fn gb_refusal(s: GbState, tag: i64) -> str {
         GB_LUTS_BACK => if s.luts_page > 0 { "" } else { last },
         GB_LUTS_NEXT => if (s.luts_page + 1) * GB_LUT_ROWS < count.2 { "" } else { last },
         _ => {
-            if tag >= GP_OPEN && tag <= GP_AGAIN { return gp_refusal(s, tag) }
+            if (tag >= GP_OPEN && tag <= GP_AGAIN) || tag == GP_METER { return gp_refusal(s, tag) }
             if gb_at(tag, GB_LOOK, GB_LOOKS).is_some() { return gb_target_refusal(s, true) }
             if gb_at(tag, GB_LUT_ROW, GB_LUT_ROWS) is .Some(i) { return if s.luts_page * GB_LUT_ROWS + i < count.2 { "" } else { last } }
             if gb_nudge(tag) is .Some(way) {
@@ -700,12 +712,15 @@ priv fn gb_press(mut s: GbState, tag: i64, now: u64) {
             s.deep = !s.deep
             if s.deep { s.look.open = false }
         }
+        GB_HUES => { s.hues = !s.hues }
+        GB_CDL_OPEN => { s.cdl = .AskOpen }
+        GB_CDL_SAVE => { s.cdl = .AskSave }
         GP_OPEN => {
             s.deep = false
             gp_press(mut s, tag)
         }
         _ => {
-            if tag >= GP_OPEN && tag <= GP_AGAIN { return gp_press(mut s, tag) }
+            if (tag >= GP_OPEN && tag <= GP_AGAIN) || tag == GP_METER { return gp_press(mut s, tag) }
             if gb_at(tag, GB_ROW, GB_ROWS) is .Some(i) {
                 let at = s.rows_page * GB_ROWS + i
                 let target: Option<freemix.protocol.GradeDeskTarget> = if s.source is .Some(source) && at < source.rows.len() { Option.Some(source.rows[at].target) } else { Option.None }

@@ -65,10 +65,38 @@ priv fn observe_timed_starts(mut show: ShowState) {
         let due = TimedDue { start: row.id, at_ms, join: !on_time && row.late is .Join }
         // The last of several is the one that would be on air now.
         if best is .Some(b) && (b.at_ms > at_ms || (b.start == row.id && b.at_ms == at_ms)) { continue }
-        if due.join && !timed_still_runs(show.playlist, row, due.late_frames(show)) { continue }
+        if due.join && !timed_still_runs(timed_lengths(show), row, due.late_frames(show)) { continue }
         best = .Some(due)
     }
     show.timed_watch = TimedWatch { last_ms: .Some(utc), due: best }
+}
+
+/// Show frames that a movie runs from its first frame to its end, or `None`
+/// while its length is not known or it has none.
+priv fn movie_show_frames(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    let m = show.media[show.media_index(input)?].playback.clone()
+    if !m.complete || m.end_action is .Loop || m.step_units == 0 { return .None }
+    let start = m.trim_in
+    if show.input_index(input) is .Some(i) && show.inputs[i].playback is .Some(settings) { start = std.num.max(start, settings.start_frame) }
+    let end = std.num.min(m.trim_out ?? m.available, m.available).saturating_sub(m.end_trigger_lead ?? 0)
+    // `MediaPlayback.new` checked that a whole movie fits in these units.
+    let units = end.saturating_sub(start) * m.denominator
+    if units == 0 { return .None }
+    .Some((units - 1) / m.step_units + 1)
+}
+
+/// The same playlist with each movie of a known length as an entry of that
+/// length. Only to work out what would be on air: a real movie still ends
+/// with its last delivered frame.
+priv fn timed_lengths(show: ShowState) -> freemix.model.Playlist {
+    let p = show.playlist.clone()
+    for row in mut p.entries {
+        if row.follow_media && movie_show_frames(show, row.input) is .Some(frames) {
+            row.follow_media = false
+            row.duration_frames = frames
+        }
+    }
+    p
 }
 
 /// Where the run that began `late` frames ago is now.

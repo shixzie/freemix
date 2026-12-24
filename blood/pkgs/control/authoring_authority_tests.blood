@@ -143,7 +143,7 @@ priv fn aat_read(mut core: ControlCore, desk: AatDesk, caller: freemix.ingress.C
         .Title => {
             let request = freemix.protocol.TitleDesignRequest { request_id: "q",
                 query: freemix.protocol.TitleDesignQuery { input: tdc_wire(), part: .Overview, offset: 0 } }
-            let .Ok(msg) = editor_design(core, caller, request) else { return .None }
+            let .Ok(msg) = editor_design(mut core, caller, request) else { return .None }
             .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited: msg.reply is .Overview { .. } })
         },
         .Overlay => {
@@ -447,7 +447,7 @@ test "authoring authority: a created title takes a second edit made from its new
         let _ = aat_commit(mut core, author, "rename", .TitleDesign { operation: tdc_edit([.Rename { name: "Final" }]) })?
         let request = freemix.protocol.TitleDesignRequest { request_id: "q",
             query: freemix.protocol.TitleDesignQuery { input: tdc_wire(), part: .Overview, offset: 0 } }
-        let .Ok(msg) = editor_design(core, author, request) else { assert false; return }
+        let .Ok(msg) = editor_design(mut core, author, request) else { assert false; return }
         assert msg.revision == 2 && msg.reply is .Overview { overview } && overview.name == "Final"
         let batch = aat_batch(core, 1)?
         assert batch.events.any { e => e.event_type == "title_changed" }

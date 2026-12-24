@@ -140,6 +140,7 @@ pub fn recorder_text(row: freemix.studio_admin.RecorderRow) -> str {
         .Failed => "FAILED",
     }
     if sample.failure is .Some(failure) { state.push(" (${failure.token()})") }
+    if sample.dropped_frames > 0 { state.push(", DROPPING FRAMES: ${sample.dropped_frames} lost") }
     if sample.free_bytes is .Some(free) { state.push(", ${bytes_text(free)} free") }
     if sample.remaining_seconds is .Some(left) { state.push(", about ${time_text(left)} left") }
     state
@@ -159,10 +160,11 @@ pub fn stream_text(row: freemix.studio_admin.StreamRow) -> str {
         .Unavailable => "Not allowed for this daemon",
     }
     if sample.failure is .Some(failure) { state.push(" (${failure.token()})") }
-    if sample.dropped_pairs > 0 { state.push(", ${sample.dropped_pairs} frames dropped") }
+    if sample.dropped_pairs > 0 { state.push(", ${freemix.ui.guide_count(sample.dropped_pairs, "{n} frame dropped", "{n} frames dropped", "{n} fotograma perdido", "{n} fotogramas perdidos").en}") }
     if sample.reconnects > 0 { state.push(", ${sample.reconnects} reconnects") }
     if sample.local is .Some(local) { state.push(", ${bytes_text(local.free_bytes)} free") }
     if sample.srt is .Some(link) { state.push(srt_text(link)) }
+    if !sample.renditions.is_empty() { state.push(" [${std.text.join(sample.renditions.map { r => r.text() }, "; ")}]") }
     state
 }
 

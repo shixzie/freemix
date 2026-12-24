@@ -1,0 +1,127 @@
+namespace freemix_cli_main
+
+// What operators call things. Each word also finds the methods that carry one
+// of its other words, so "lower third" leads to titles and "robot" to PTZ.
+
+/// Words that say nothing about a method.
+priv fn agent_filler(word: str) -> bool {
+    word is "a" | "an" | "the" | "to" | "my" | "our" | "of" | "for" | "in" | "is" | "are" | "it" | "its" | "do" | "i" | "me" |
+        "how" | "what" | "which" | "can" | "please" | "with" | "and" | "that" | "this" | "be" | "at" | "from" | "into" | "some" |
+        "who" | "on" | "up" | "down" | "go" | "turn" | "want"
+}
+
+/// Other words for one an operator uses, as they appear in method paths.
+priv fn agent_synonyms(word: str) -> Vec<str> {
+    match word {
+        "record" | "recording" | "tape" => ["recorders.", "iso."],
+        "stream" | "streaming" | "broadcast" | "publish" | "youtube" | "twitch" | "rtmp" | "srt" => ["streams.", "outputs."],
+        "camera" | "cameras" | "cam" | "source" | "sources" | "feed" => ["inputs."],
+        "robot" | "tilt" | "zoom" | "pan" | "joystick" => ["ptz."],
+        "lower" | "third" | "caption" | "graphic" | "graphics" | "strap" | "cg" | "chyron" | "name" | "headline" | "scoreboard" | "score" => ["titles."],
+        "template" | "layout" => ["designs.", "scenes."],
+        "mic" | "mics" | "microphone" | "microphones" => ["mixer.", "mic."],
+        "volume" | "loud" | "louder" | "quieter" | "level" | "fader" | "gain" => ["gain"],
+        "sound" | "audio" => ["mixer.", "dsp."],
+        "silence" | "unmute" => ["mute"],
+        "equalizer" | "equaliser" | "eq" | "bass" | "treble" => ["eq", "setband"],
+        "compress" | "compressor" => ["compressor"],
+        "noise" | "hiss" | "rumble" => ["gate", "highpass", "high_pass"],
+        "lipsync" | "sync" => ["delay"],
+        "macro" | "macros" | "hotkey" | "button" | "shortcut" => ["shortcuts."],
+        "slide" | "slides" | "slideshow" | "powerpoint" | "presentation" | "dvd" | "disc" => ["pages."],
+        "pip" | "picture-in-picture" | "split" | "splitscreen" | "multibox" => ["scenes.addlayer", "overlays.take"],
+        "overlay" => ["overlays.", "overlaydesk."],
+        "take" | "switch" => ["switcher.", "take"],
+        "dissolve" | "crossfade" | "fade" | "wipe" | "mix" => ["transition"],
+        "blackout" | "ftb" => ["switcher.black"],
+        "black" => ["switcher.black"],
+        "stinger" | "sting" => ["stinger"],
+        "multiviewer" | "gallery" | "monitor" => ["multiview."],
+        "delay" | "timeshift" => ["delay"],
+        "iso" | "isolated" => ["iso."],
+        "aux" | "bus" => ["mixes.", "aux"],
+        "countdown" | "timer" | "stopwatch" | "clock" => ["clocks."],
+        "whiteboard" | "annotate" | "draw" | "drawing" | "arrow" => ["telestrator."],
+        "highlight" | "highlights" | "reel" => ["reels."],
+        "slowmo" | "slow" | "motion" => ["replay.play", "replay.cue"],
+        "instant" | "goal" | "rewatch" => ["replay."],
+        "health" | "cpu" | "fps" | "dropped" | "performance" | "load" => ["stats.", "outputs.get"],
+        "alarm" | "warning" | "alert" => ["alerts."],
+        "webpage" | "website" | "web" | "url" | "page" => ["browser."],
+        "revert" | "mistake" => ["undo"],
+        "greenscreen" | "green" | "chromakey" | "chroma" | "keyer" | "keying" => ["setkey"],
+        "color" | "colour" | "lut" | "look" | "correction" => ["grades."],
+        "video" | "clip" | "movie" | "film" | "vt" => ["media.", "medialists."],
+        "rundown" | "sequence" => ["cues.", "cuesheets.", "playlist."],
+        "schedule" | "scheduled" => ["settimes", "playlist."],
+        "program" | "air" | "onair" | "tally" => ["show.get", "switcher."],
+        "live" => ["show.get", "switcher.", "streams."],
+        "next" => ["next", "cues.go", "skip"],
+        "apply" => [".set", ".use"],
+        "spreadsheet" | "csv" | "excel" | "database" => ["data.", "feeds."],
+        "status" | "state" => [".get", ".list", ".status"],
+        "midi" | "controller" | "streamdeck" => ["surfaces."],
+        "diagnostics" | "logs" => ["support."],
+        "add" | "new" | "make" | "create" => ["add", "create", "save"],
+        "delete" | "remove" => ["remove", "clear"],
+        "show" | "display" | "display:" => ["take", "show"],
+        "hide" => ["takeoff", "clear", "off", "hide"],
+        "read" | "see" | "list" | "check" => [".list", ".get", ".status"],
+        "change" | "edit" | "set" | "update" => ["set", "replace"],
+        "start" | "begin" | "run" => ["start", "run", "set", "go"],
+        "stop" | "end" => ["stop", "set", "off"],
+        _ => [],
+    }
+}
+
+/// 0 if the method has neither the word nor another word for it.
+priv fn agent_word_score(path: str, text: str, word: str) -> u64 {
+    if path.contains(word) { return 4 }
+    for other in agent_synonyms(word) { if path.contains(other) { return 3 } }
+    if text.contains(word) { return 1 }
+    // "titles" finds "title" and "cues" finds "cue".
+    if word.len() > 3 && word.ends_with("s") && text.contains(word[..word.len() - 1]) { return 1 }
+    0
+}
+
+priv struct AgentRank { found: u64, words: u64, score: u64 }
+
+priv fn agent_rank(spec: AgentSpec, query: str) -> AgentRank {
+    let path = freemix.model.ascii_lowercase(spec.path)
+    let text = "${path} ${spec.about} ${spec.grant}"
+    for p in spec.params { text.push(" ${p.name}") }
+    text = freemix.model.ascii_lowercase(text)
+    let out = AgentRank { found: 0, words: 0, score: 0 }
+    for word in query.split(" ") {
+        if word.is_empty() || agent_filler(word) { continue }
+        out.words += 1
+        let points = agent_word_score(path, text, word)
+        if points > 0 { out.found += 1 }
+        out.score += points
+    }
+    out
+}
+
+/// Catalogue places, best match first; equal ones keep their order. A method
+/// needs every word. If none has them all, those with the most words count, if
+/// that is at least half of them.
+priv fn agent_find(specs: Vec<AgentSpec>, query: str) -> Vec<u64> {
+    let ranks: Vec<AgentRank> = []
+    let most: u64 = 0
+    let top: u64 = 0
+    for spec in specs {
+        let rank = agent_rank(spec, query)
+        most = std.num.max<u64>(most, rank.found)
+        top = std.num.max<u64>(top, rank.score)
+        ranks.push(rank)
+    }
+    let out: Vec<u64> = []
+    if !ranks.is_empty() && most * 2 < ranks[0].words { return move out }
+    if !ranks.is_empty() && most == 0 && ranks[0].words > 0 { return move out }
+    let score = top + 1
+    while score > 0 {
+        score -= 1
+        for i in 0..ranks.len() { if ranks[i].found == most && ranks[i].score == score { out.push(i) } }
+    }
+    move out
+}

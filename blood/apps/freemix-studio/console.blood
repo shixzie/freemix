@@ -820,6 +820,12 @@ pub fn run_console_session(opts: StudioCliOptions, control: Option<freemix.studi
             return if studio_write_stdout(outcome.stdout) { outcome.exit_code } else { 1u8 }
         }
     }
+    if opts.once is .Some(line) {
+        if parse_slides_line(line) is .Some(command) {
+            let outcome = run_slides_command(command, deck)
+            return if studio_write_stdout(outcome.stdout) { outcome.exit_code } else { 1u8 }
+        }
+    }
     let initial = StudioConsoleState.new(opts.token.clone(), opts.role)
     let connected = studio_connect(initial)
     if !studio_write_stdout(connected.output.clone()) {
@@ -868,6 +874,10 @@ pub fn run_console_session(opts: StudioCliOptions, control: Option<freemix.studi
                         }
                         if parse_deck_line(line) is .Some(command) {
                             if !studio_write_stdout(run_deck_command(command, deck).stdout) { return 1u8 }
+                            continue
+                        }
+                        if parse_slides_line(line) is .Some(command) {
+                            if !studio_write_stdout(run_slides_command(command, deck).stdout) { return 1u8 }
                             continue
                         }
                         let result = handle_operator_line(current.clone(), line)

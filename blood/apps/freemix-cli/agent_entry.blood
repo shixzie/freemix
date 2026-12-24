@@ -14,7 +14,8 @@ Agents:
   Supply FREEMIX_CONTROL_TOKEN in the environment. Default: inspect only.
   Options: --timeout-ms 50..10000 (per call), --project ID, --grant NAME[,NAME...].
   Grant names: graphics-read, switch, edit, media, audio, plugins, clocks, automation,
-  record, stream, replay, history, station. Every write grant needs --project.
+  record, stream, replay, history, station, pairing. Every write grant needs --project.
+  script:ID lets the session run and stop that one script, which it may not replace then.
 "#
 
 @derive(Copy, Eq, Show)
@@ -49,6 +50,9 @@ priv fn agent_grants(mut access: AgentAccess, value: str) fails { AgentError } {
     for grant in value.split(",") {
         let valid = false
         for named in AGENT_GRANTS { if grant == named { valid = true; break } }
+        // Scripts are allowed one at a time.
+        if grant == AGENT_SCRIPT_GRANT { valid = false }
+        if agent_script_grant(grant).is_some() { valid = true }
         if !valid || access.grants.contains(grant) {
             fail agent_error("usage", "Use each named grant once. Wildcards and role overrides are refused.")
         }

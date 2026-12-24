@@ -121,7 +121,7 @@ priv fn sync_readings(live: MediaState) -> Vec<SyncReading> {
     for feed in live.omt.feeds {
         if feed.clock is .Some(clock) {
             let status = FeedStatus { input: feed.id.value, kind: "network", generation: feed.generation }
-            out.push(sync_reading(status, .Stream, clock.left))
+            out.push(sync_reading(status, .Stream, clock.lanes[0]))
         }
     }
     out
@@ -290,7 +290,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
         let row = freemix.daemon_statistics.EncoderCounters { id: d.id, recorder: d.kind == "recorder", generation: d.generation,
-            accepted: d.accepted, encoded: d.encoded, dropped: d.dropped, queued: d.queued, pixels: 0, hardware: false }
+            accepted: d.accepted, encoded: d.encoded, dropped: d.dropped + d.repeated, queued: d.queued, pixels: 0, hardware: false }
         if d.format is .Some(f) {
             row.pixels = f.width * f.height
             row.hardware = hardware_encoder(f.encoder)
@@ -347,6 +347,11 @@ priv fn health_push(health: std.sync.Mutex<DiagnosticWatch>, server: freemix.pro
         watch.pushed_ms = .Some(now_ms)
         .Some(.HealthStatus(watch.desk.report(server, .None, now_ms)))
     }
+}
+
+/// What browsers may see of the alerts, as of the last measurement.
+priv fn health_web_rows(health: std.sync.Mutex<DiagnosticWatch>) -> Vec<freemix.gateway.WebAlert> {
+    health.with { mut watch => if watch.sampled_ms is .Some(last) { freemix.gateway.web_alerts(watch.desk.health(last).alerts) } else { [] } }
 }
 
 priv fn read_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
@@ -439,7 +444,7 @@ priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<
     for d in status.destinations {
         outputs.push(OutputFact { kind: d.kind.clone(), id: d.id, state: d.state.clone(), desired: d.desired,
             failure: if d.failure is .Some(f) { .Some(f.code.token()) } else { .None }, generation: d.generation, reconnects: d.reconnects,
-            accepted: d.accepted, encoded: d.encoded, dropped: d.dropped, queued: d.queued })
+            accepted: d.accepted, encoded: d.encoded, dropped: d.dropped + d.repeated, queued: d.queued })
     }
     let inputs: Vec<InputFact> = []
     for i in status.inputs {

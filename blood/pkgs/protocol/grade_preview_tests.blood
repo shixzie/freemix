@@ -85,3 +85,39 @@ test "grade preview: requests are bounded and only the grade roles get pictures"
     for fault in [GradePreviewFault.Busy, .NotReady, .Stale] { assert fault.retryable() }
     for fault in [GradePreviewFault.Hidden, .NotDrawable, .UnknownTarget, .TooLarge, .Unavailable] { assert !fault.retryable() }
 }
+
+test "grade scopes: a wipe and the detail are asked for, checked and sent, and old bytes stay" {
+    let plain = std.json.encode(gpw_request())
+    assert !plain.contains("wipe")
+    let old = std.json.encode(gpw_picture(100).head)
+    assert !old.contains("wipe")
+    // What was written before there was a detail is still read.
+    let before = std.text.replace(plain, ",\"detail\":false", "")
+    assert before != plain && std.json.decode<GradePreviewRequest>(before)? == gpw_request()
+    let request = gpw_request()
+    request.wipe = .Some(250)
+    request.detail = true
+    request.validate()?
+    assert std.json.decode<GradePreviewRequest>(std.json.encode(request))? == request
+    let picture = gpw_picture(40_000)
+    // The PNG says that it is one picture high.
+    picture.png[23] = 18
+    picture.head.wipe = .Some(250)
+    picture.head.detail = true
+    assert (try picture.parts(gpw_server("log"), "g1")).is_err()
+    for i in 0..2 * GRADE_PREVIEW_DETAIL_BYTES { picture.detail.push((i % 249).to_u8()) }
+    let parts = picture.parts(gpw_server("log"), "g1")?
+    let join = GradePreviewAssembly.new(request, gpw_server("log"))
+    let whole: Option<GradePreviewPicture> = .None
+    for part in parts { whole = join.add(std.json.decode<GradePreviewPart>(std.json.encode(part))?)? }
+    assert whole == .Some(picture.clone())
+    // Another wipe is the answer to another question.
+    request.wipe = .Some(251)
+    let other = GradePreviewAssembly.new(request, gpw_server("log"))
+    assert (try other.add(parts[0])).is_err()
+    let tall = picture.clone()
+    tall.head.wipe = .None
+    assert (try tall.parts(gpw_server("log"), "g1")).is_err()
+    request.wipe = .Some(1_001)
+    assert (try request.validate()).is_err()
+}

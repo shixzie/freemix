@@ -1,0 +1,107 @@
+namespace freemix_studio_main
+
+// The picture of the chosen page on the Browser page. A worker of its own asks
+// the daemon for it, so that a slow picture never delays an order.
+
+priv const BROWSER_VIEW_MS: u64 = 100
+priv const BROWSER_VIEW_RETRY_MS: u64 = 1_000
+/// Older than this, a picture says nothing about the page.
+priv const BROWSER_VIEW_STALE_MS: u64 = 2_000
+
+/// The input to show, or 0 for none.
+priv struct BrowserViewAsk { input: u64 }
+
+/// `bitmap` is empty when there is no picture of `input` now.
+priv struct BrowserViewShot { input: u64, page: u64 = 0, width: u32 = 0, height: u32 = 0, bitmap: Vec<u8> = [] }
+
+/// The window's side. Main thread.
+priv struct BrowserViewState {
+    shot: Option<freemix.ui.BrowserDeskShot> = .None
+    bitmap: Vec<u8> = []
+    serial: u64 = 0
+    at_ms: u64 = 0
+    told: u64 = 0
+    /// A click waits here for the next pass, from the view's top left.
+    aim: Option<(f64, f64)> = .None
+}
+
+priv fn browser_view_drop(mut v: BrowserViewState) {
+    if v.shot.is_none() { return }
+    v.shot = .None
+    v.bitmap = []
+    v.serial += 1
+}
+
+priv fn browser_view_take(mut v: BrowserViewState, move shot: BrowserViewShot, input: u64, now_ms: u64) {
+    if shot.input != input { return }
+    if shot.bitmap.is_empty() { return browser_view_drop(mut v) }
+    v.shot = .Some(freemix.ui.BrowserDeskShot { input, page: shot.page, width: shot.width, height: shot.height })
+    v.bitmap = shot.bitmap.clone()
+    v.serial += 1
+    v.at_ms = now_ms
+}
+
+/// Once per pass. `input` is 0 while the page is hidden.
+priv fn browser_view_pull(mut v: BrowserViewState, input: u64, now_ms: u64, asks: std.sync.Channel<BrowserViewAsk>, shots: std.sync.Channel<BrowserViewShot>) {
+    while shots.try_recv() is .Ok(shot) { browser_view_take(mut v, move shot, input, now_ms) }
+    if v.shot is .Some(shown) && (shown.input != input || now_ms.saturating_sub(v.at_ms) >= BROWSER_VIEW_STALE_MS) { browser_view_drop(mut v) }
+    if input == 0 { v.aim = .None }
+    if v.told != input && asks.try_send(BrowserViewAsk { input }) is .Ok(_) { v.told = input }
+}
+
+/// Checks an answer before anything shows it.
+priv fn browser_view_read(input: u64, status: u16, page: Option<str>, body: [u8]) -> BrowserViewShot {
+    let none = BrowserViewShot { input }
+    if status != 200 || body.len() < 22 || body[0] != 'q' || body[1] != 'o' || body[2] != 'i' || body[3] != 'f' { return move none }
+    let number = std.num.parse_u64(page ?? "") catch { _ => return move none }
+    let picture = image.decode(body, image.Caps { max_pixels: 640 * 360 }) catch { _ => return move none }
+    let (width, height) = (picture.w, picture.h)
+    let bitmap = image.bmp_encode(picture) catch { _ => return move none }
+    BrowserViewShot { input, page: number, width, height, bitmap }
+}
+
+priv fn browser_view_fetch(target: QuadTarget, input: u64) -> BrowserViewShot needs { http.Client } {
+    let plain = http.ClientRequest.get("${target.base}/api/monitor/page?input=${input}")
+        .with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 }).with_max_response_bytes(2_000_000)
+    let req = plain.with_bearer(target.token) catch { _ => return BrowserViewShot { input } }
+    match (try http.Client.execute(req)) {
+        .Ok(reply) => browser_view_read(input, reply.status, reply.header("X-FreeMix-Page"), reply.bytes()),
+        .Err(_) => BrowserViewShot { input },
+    }
+}
+
+/// Returns after `asks` is closed.
+priv fn browser_view_worker(target: QuadTarget, asks: std.sync.Channel<BrowserViewAsk>, shots: std.sync.Channel<BrowserViewShot>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let input: u64 = 0
+    let next: u64 = 0
+    loop {
+        loop {
+            match asks.try_recv() {
+                .Ok(ask) => {
+                    input = ask.input
+                    next = 0
+                }
+                .Err(.Closed) => return,
+                .Err(.Empty) => break,
+            }
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        // At most one picture waits for the window.
+        if input != 0 && now >= next && shots.len() == 0 {
+            let shot = browser_view_fetch(target, input)
+            next = now + if shot.bitmap.is_empty() { BROWSER_VIEW_RETRY_MS } else { BROWSER_VIEW_MS }
+            let _ = shots.try_send(move shot)
+        }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => return }
+    }
+}
+
+/// Carries out the click that waits, on the picture it was made on.
+priv fn browser_view_click(mut m: BrowserMount, now_ms: u64, jobs: std.sync.Channel<BrowserLinkJob>) {
+    let .Some(at) = m.view.aim.take() else { return }
+    let shot = m.view.shot
+    let .Some(operation) = freemix.ui.browser_desk_point(mut m.state, m.data, shot, (BROWSER_VIEW_W, BROWSER_VIEW_H), at, now_ms) else { return }
+    let token = operation.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, operation: move operation }) is .Err(_) { let _ = freemix.ui.browser_desk_answer(mut m.state, token, .Unsent) }
+}

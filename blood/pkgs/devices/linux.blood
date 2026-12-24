@@ -155,26 +155,36 @@ priv const DESKTOP_NODES: u64 = 32
 @derive(std.Json)
 priv struct NodeRow { name: str, description: str, class: str }
 
+/// What the operator picks in the desktop's dialog, kept under one of four numbers.
+pub fn desktop_share(number: u64) -> Option<Device> {
+    if number == 0 || number > DESKTOP_SHARES { return .None }
+    .Some(Device { backend: .Portal, kind: .Screen, key: "portal:session:${number}", label: "Desktop sharing ${number}", source: "${number}" })
+}
+
+/// A video node of the PipeWire server. None for a name that cannot be one, and for our own cameras,
+/// which would show the show inside itself.
+pub fn desktop_node(name: str, title: str) -> Option<Device> {
+    if !valid_text(name) || name.starts_with("-") || name.starts_with("freemix-virtual-") { return .None }
+    .Some(Device { backend: .Pipewire, kind: .Screen, key: "pipewire:${name}",
+        label: if valid_text(title) { title.clone() } else { name.clone() }, source: name.clone() })
+}
+
 /// The shares of the desktop's own dialog, then the video nodes that `freemix-desktop nodes` printed.
 /// The shares come first because their number is fixed.
 priv fn desktop_screens(report: str, portal: bool) -> Vec<Device> fails { DeviceError } {
     let out: Vec<Device> = []
     if portal {
-        for n in 1..DESKTOP_SHARES + 1 {
-            out.push(Device { backend: .Portal, kind: .Screen, key: "portal:session:${n}", label: "Desktop sharing ${n}", source: "${n}" })
-        }
+        for n in 1..DESKTOP_SHARES + 1 { if desktop_share(n) is .Some(d) { out.push(d.clone()) } }
     }
     let names: Vec<str> = []
     for line in report.split("\n") {
         if line.trim().is_empty() { continue }
         let row = std.json.decode<NodeRow>(line) catch { _ => fail DeviceError.MalformedInventory }
-        // Our own cameras would show the show inside itself.
-        if row.class != "Video/Source" || !valid_text(row.name) || row.name.starts_with("-") ||
-            row.name.starts_with("freemix-virtual-") || names.contains(row.name) { continue }
+        if row.class != "Video/Source" || names.contains(row.name) { continue }
+        let .Some(d) = desktop_node(row.name, row.description) else { continue }
         if names.len() >= DESKTOP_NODES { break }
         names.push(row.name.clone())
-        out.push(Device { backend: .Pipewire, kind: .Screen, key: "pipewire:${row.name}",
-            label: if valid_text(row.description) { row.description.clone() } else { row.name.clone() }, source: row.name })
+        out.push(d.clone())
     }
     out
 }

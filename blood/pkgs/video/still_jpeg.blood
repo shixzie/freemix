@@ -1,0 +1,157 @@
+namespace freemix.video
+
+// Colour in JPEG files: the profile, which is cut into segments, and pictures of four inks.
+
+/// Where things are in front of the first scan.
+struct JpegLayout {
+    /// The first component record of the frame header, and how many there are.
+    parts_at: u64 = 0
+    parts: u64 = 0
+    scan_at: u64 = 0
+    adobe_at: Option<u64> = .None
+    /// 0 none, 1 YCbCr and 2 YCbCr with black.
+    adobe_transform: u8 = 0
+    /// Quantisation tables that the file fills in.
+    tables: [bool; 4] = [false, false, false, false]
+    /// Sequence number, count and place of each profile segment.
+    profile: Vec<(u8, u8, u64, u64)> = []
+}
+
+fn jpeg_layout(data: [u8]) -> Option<JpegLayout> {
+    let out = JpegLayout {}
+    let at: u64 = 2
+    let seen: u64 = 0
+    while seen < MAX_PHOTO_CHUNKS && photo_room(data, at, 4) {
+        seen += 1
+        if data[at] != 0xff { return .None }
+        let start = at
+        while at < data.len() && data[at] == 0xff { at += 1 }
+        if at >= data.len() { return .None }
+        let marker = data[at]
+        at += 1
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) { continue }
+        if marker == 0 || marker == 0xd9 { return .None }
+        if marker == 0xda {
+            out.scan_at = start
+            return if out.parts == 0 { .None } else { .Some(move out) }
+        }
+        let len = tiff_u16(data, at, true) ?? 0
+        if len < 2 || !photo_room(data, at, len) { return .None }
+        let body: [u8] = data[at + 2..at + len]
+        if marker >= 0xc0 && marker <= 0xc2 && body.len() >= 6 {
+            out.parts = body[5].to_u64()
+            out.parts_at = at + 8
+            if body.len() != 6 + out.parts * 3 { return .None }
+        } else if marker == 0xdb {
+            let i: u64 = 0
+            while i < body.len() {
+                out.tables[(body[i] & 3).to_u64()] = true
+                i += if body[i] >> 4 == 0 { 65 } else { 129 }
+            }
+        } else if marker == 0xee && body.len() >= 12 && starts_with_bytes(body, b"Adobe") {
+            out.adobe_at = .Some(at + 2)
+            out.adobe_transform = body[11]
+        } else if marker == 0xe2 && body.len() >= 14 && starts_with_bytes(body, b"ICC_PROFILE\0") {
+            out.profile.push((body[12], body[13], at + 16, body.len() - 14))
+        }
+        at += len
+    }
+    .None
+}
+
+/// The profile put back together, or None without one. Parts may come in any order, but each number
+/// from 1 to the count must be there once.
+fn jpeg_profile(data: [u8], layout: JpegLayout, limits: StillDecodeLimits) -> Result<Option<Vec<u8>>, StillColorLoss> {
+    let count = layout.profile.len()
+    if count == 0 { return .Ok(.None) }
+    if count > 255 { return .Err(.ProfileParts) }
+    let total: u64 = 0
+    for (_, claimed, _, size) in layout.profile {
+        if claimed.to_u64() != count { return .Err(.ProfileParts) }
+        total += size
+    }
+    if total > limits.max_icc_bytes { return .Err(.ProfileSize) }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for want in 1..=count {
+        let found = false
+        for (number, _, at, size) in layout.profile {
+            if number.to_u64() != want { continue }
+            out.push_bytes(data[at..at + size])
+            found = true
+            break
+        }
+        if !found { return .Err(.ProfileParts) }
+    }
+    .Ok(.Some(move out))
+}
+
+fn jpeg_color(data: [u8], layout: JpegLayout, limits: StillDecodeLimits) -> StillColor {
+    match jpeg_profile(data, layout, limits) {
+        .Err(why) => .Lost(why)
+        .Ok(.None) => .Plain { profile: .None }
+        .Ok(.Some(profile)) => still_profile(profile, layout.parts, 255, limits)
+    }
+}
+
+/// `image` only gives four-ink pictures as red, green and blue already multiplied by the black ink.
+/// The inks are read back from it exactly: the file is copied so that its fourth component has an
+/// all-zero quantisation table, which makes that component a flat 128. Each of the other three then
+/// comes out as v * 128 / 255, once rounded down and once to nearest, and the two results together
+/// name one v.
+fn jpeg_ink_planes(file: [u8], mut into: [u8], first: bool) fails { VideoError } {
+    let bad = VideoError.Decode { detail: "image decode failed" }
+    let down = image.jpeg_decode(file, image.Caps.default(), 8) catch { _ => fail bad.clone() }
+    let near = image.jpeg_decode_with(file, image.Caps.default(), image.JpegOptions {}) catch { _ => fail bad.clone() }
+    if down.pixels.len() != into.len() || near.pixels.len() != into.len() { fail bad.clone() }
+    let at: u64 = 0
+    while at < into.len() {
+        for c in 0..3 {
+            // The second reading only needs the black ink, which it has in front.
+            if !first && c > 0 { break }
+            let low = down.pixels[at + c].to_u64()
+            let v = if low >= 128 { 255u64 } else { low * 2 + if near.pixels[at + c].to_u64() > low { 1u64 } else { 0 } }
+            into[at + if first { c } else { 3 }] = v.to_u8()
+        }
+        at += 4
+    }
+}
+
+/// The four stored planes of a CMYK or YCCK picture, as cyan, magenta, yellow and black where RGBA
+/// goes. 255 is bare paper: Adobe stores inks that way, and other readers expect it of every file.
+fn jpeg_inks(data: [u8], layout: JpegLayout, bytes: u64) -> Vec<u8> fails { VideoError } {
+    let free: Option<u8> = .None
+    for i in 0..4u8 { if free is .None && !layout.tables[i.to_u64()] { free = .Some(i) } }
+    let .Some(table) = free else { fail VideoError.UnsupportedFormat { detail: "JPEG with four inks and four tables" } }
+    let file: Vec<u8> = Vec.with_capacity(data.len() + 69)
+    file.push_bytes(data[0..layout.scan_at])
+    file.push_bytes([0xffu8, 0xdb, 0, 67, table])
+    for _ in 0..64 { file.push(0) }
+    file.push_bytes(data[layout.scan_at..data.len()])
+    // Without the Adobe marker `image` hands the planes over as they are.
+    if layout.adobe_at is .Some(at) { file[at] = 'a' }
+    let last = layout.parts_at + 9
+    let own = file[last + 2]
+    file[last + 2] = table
+    let out: Vec<u8> = Vec.filled(bytes, 0u8)
+    jpeg_ink_planes(file, mut out, true)?
+    // Again with the first and last component swapped, to read black.
+    file[last + 2] = own
+    for i in 0..3 {
+        let kept = file[last + i]
+        file[last + i] = file[layout.parts_at + i]
+        file[layout.parts_at + i] = kept
+    }
+    file[last + 2] = table
+    jpeg_ink_planes(file, mut out, false)?
+    if layout.adobe_at is .Some(_) && layout.adobe_transform != 0 {
+        let at: u64 = 0
+        while at < out.len() {
+            let (y, cb, cr) = (out[at].to_i64(), out[at + 1].to_i64() - 128, out[at + 2].to_i64() - 128)
+            // The usual 16-bit fixed-point YCbCr formula. The inks are stored as its complement.
+            let rgb: [i64; 3] = [y + ((91881 * cr + 32768) >> 16), y + ((0 - 22554 * cb - 46802 * cr + 32768) >> 16), y + ((116130 * cb + 32768) >> 16)]
+            for c in 0..3 { out[at + c] = (255 - std.num.max<i64>(0, std.num.min<i64>(255, rgb[c]))).to_u8() }
+            at += 4
+        }
+    }
+    out
+}

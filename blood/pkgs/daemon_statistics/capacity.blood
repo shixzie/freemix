@@ -192,6 +192,7 @@ pub struct ShowPace {
     pub work_p50_us: Gauge
     pub work_p95_us: Gauge
     pub work_p99_us: Gauge
+    pub work_max_us: Gauge
     /// The part before the frames: taking in decoded media and feeding encoders.
     pub io_p99_us: Gauge
     /// How far the wakes lie from an even beat.
@@ -255,7 +256,7 @@ pub fn ShowPacer.pace(p: ShowPacer) -> ShowPace {
     drift.sort()
     let p99 = rank_us(work, 99)
     ShowPace {
-        budget_us: p.budget_ns / 1_000, work_p50_us: rank_us(work, 50), work_p95_us: rank_us(work, 95), work_p99_us: p99, io_p99_us: rank_us(io, 99),
+        budget_us: p.budget_ns / 1_000, work_p50_us: rank_us(work, 50), work_p95_us: rank_us(work, 95), work_p99_us: p99, work_max_us: rank_us(work, 100), io_p99_us: rank_us(io, 99),
         jitter_p95_us: rank_us(drift, 95), jitter_p99_us: rank_us(drift, 99),
         used_permille: match p99 { .Value(n) => .Value(n.saturating_mul(1_000_000) / p.budget_ns), other => other },
         late: p.late, skipped: p.skipped,

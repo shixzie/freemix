@@ -289,6 +289,7 @@ priv fn script_board_plain(text: str, quoted: bool) -> str {
 priv fn script_board_row_text(row: freemix.protocol.ScriptDeskRow, frame: u64) -> str {
     let out = "script ${row.script} \"${script_board_plain(row.name, true)}\""
     if row.missing { out.push(" missing") }
+    if row.module is .Some(module) { out.push(" wasm=${module.sha256[0..12]} bytes=${module.bytes}") }
     match row.run {
         .Idle => if row.held.is_none() && !row.missing { out.push(" idle") },
         .Waiting { run, due_frame, line, .. } => out.push(" waiting run=${run} line=${line} left=${due_frame.saturating_sub(frame)}"),

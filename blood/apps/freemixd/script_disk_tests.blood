@@ -1,0 +1,36 @@
+namespace freemixd_main
+
+test "wasm scripts: the disk worker writes what waited, keeps the newest runs and rotates the log" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptDisk.Live } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        ScriptDisk.offer(freemix.control.ScriptDiskWork { log: "{\"a\":1}\n", runs: .None })
+        ScriptDisk.offer(freemix.control.ScriptDiskWork { log: "{\"a\":2}\n", runs: .Some([]) })
+        ScriptDisk.offer(freemix.control.ScriptDiskWork { log: "", runs: .None })
+        ScriptDisk.close()
+        script_disk_worker("show.freemix")
+        assert freemix.persistence.read_script_log("show.freemix") == ["{\"a\":1}", "{\"a\":2}"]
+        assert freemix.persistence.read_script_runs("show.freemix").len() == 22 + 64
+        // Two files at most, and the oldest lines go first.
+        let line = "{\"text\":\"${std.text.repeat("x", 1_000)}\"}\n"
+        for i in 0..2_600 { freemix.persistence.append_script_log("show.freemix", "${i % 10}${line}")? }
+        let sizes = [std.sys.Fs.stat(freemix.persistence.script_log_path("show.freemix"))?.len,
+            std.sys.Fs.stat(freemix.persistence.script_log_old_path("show.freemix"))?.len]
+        assert sizes[0] <= freemix.persistence.MAX_SCRIPT_LOG_FILE_BYTES && sizes[1] <= freemix.persistence.MAX_SCRIPT_LOG_FILE_BYTES
+        assert sizes[0] + sizes[1] > freemix.persistence.MAX_SCRIPT_LOG_FILE_BYTES
+        // A torn last line does not hide the ones before it.
+        freemix.persistence.append_script_log("show.freemix", "{\"b\":1}\n{\"b\":")?
+        let back = freemix.persistence.read_script_log("show.freemix")
+        assert back[back.len() - 1] == "{\"b\":1}"
+        assert freemix.persistence.read_script_log("other.freemix").is_empty() && freemix.persistence.read_script_runs("other.freemix").is_empty()
+    }
+}
+
+test "wasm scripts: a disk that stops answering costs lines, never the offer" {
+    provide { ScriptDisk.Live } {
+        let line = std.text.repeat("x", 9_999)
+        for _ in 0..100 { ScriptDisk.offer(freemix.control.ScriptDiskWork { log: "${line}\n", runs: .None }) }
+        ScriptDisk.close()
+        assert ScriptDisk.next() is .Some(work) && work.log.len() == 260_000 && work.runs.is_none()
+        assert ScriptDisk.next().is_none()
+    }
+}

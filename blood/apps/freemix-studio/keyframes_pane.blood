@@ -44,7 +44,7 @@ priv struct KeyframesPane {
     painted: bool = false
 }
 
-priv fn kf_picture_view(root: Ref, name: str, x: f64, top: f64, w: f64, h: f64) -> Ref needs { OutputKit } {
+priv fn kf_picture_view(root: Ref, name: str, x: f64, top: f64, w: f64, h: f64) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.picture_class()), spot(x, top, w, h)))
     // Fits the picture without changing its shape.
     OutputKit.scale(view, 3)
@@ -53,7 +53,7 @@ priv fn kf_picture_view(root: Ref, name: str, x: f64, top: f64, w: f64, h: f64) 
     view
 }
 
-priv fn kf_caption(root: Ref, text: str, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+priv fn kf_caption(root: Ref, text: str, x: f64, top: f64, w: f64) -> Ref needs { OutputKit, StudioWords } {
     let line = text_line(root, x, top, w)
     put(mut line, text)
     // The field beside it carries the name.
@@ -61,12 +61,12 @@ priv fn kf_caption(root: Ref, text: str, x: f64, top: f64, w: f64) -> Ref needs 
     line.view
 }
 
-priv fn kf_cell(root: Ref, name: str, help: str, x: f64, top: f64, w: f64) -> KfCell needs { OutputKit } {
+priv fn kf_cell(root: Ref, name: str, help: str, x: f64, top: f64, w: f64) -> KfCell needs { OutputKit, StudioWords } {
     KfCell { view: input_field(root, name, help, x, top, w) }
 }
 
 /// Builds the page inside `root`, which must fill the content view.
-priv fn build_keyframes_pane(root: Ref, picks: Ref) -> KeyframesPane needs { OutputKit } {
+priv fn build_keyframes_pane(root: Ref, picks: Ref) -> KeyframesPane needs { OutputKit, StudioWords } {
     let buttons: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let choices = picker<(bool, u64)>(root, "Animation", "Scene or title to animate. / Escena o título que se anima.", 16.0, 88.0, 240.0)
@@ -127,7 +127,7 @@ priv fn build_keyframes_pane(root: Ref, picks: Ref) -> KeyframesPane needs { Out
         points, duration, span, length, leave, stagger, titled: move titled, buttons: move buttons }
 }
 
-priv fn kf_button(root: Ref, picks: Ref, mut buttons: Vec<(i64, Ref)>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn kf_button(root: Ref, picks: Ref, mut buttons: Vec<(i64, Ref)>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
     OutputKit.tip(view, words(help))
     // Signs alone say nothing when read aloud.
@@ -182,7 +182,7 @@ priv fn kf_show(view: Ref, move picture: KfPicture) needs { OutputKit } {
     OutputKit.set_image(view, .None)
 }
 
-priv fn paint_keyframes_menus(mut p: KeyframesPane, s: KeyframesState, data: KeyframesData) needs { OutputKit } {
+priv fn paint_keyframes_menus(mut p: KeyframesPane, s: KeyframesState, data: KeyframesData) needs { OutputKit, StudioWords } {
     let choices: Vec<((bool, u64), str)> = []
     let listed = false
     for c in data.choices {
@@ -221,7 +221,7 @@ priv fn paint_keyframes_menus(mut p: KeyframesPane, s: KeyframesState, data: Key
     OutputKit.enable(p.curves.view, ready && s.edit.can_edit() && !s.edit.marks.is_empty())
 }
 
-priv fn paint_keyframes_fields(mut p: KeyframesPane, s: KeyframesState) needs { OutputKit } {
+priv fn paint_keyframes_fields(mut p: KeyframesPane, s: KeyframesState) needs { OutputKit, StudioWords } {
     let ready = keyframes_ready(s)
     let title = ready && s.kind == .Title
     put(mut p.unit, if title { "ms" } else { "Frame" })
@@ -256,7 +256,7 @@ priv fn paint_keyframes_fields(mut p: KeyframesPane, s: KeyframesState) needs { 
     OutputKit.enable(p.presets.view, open)
 }
 
-priv fn paint_keyframes(mut p: KeyframesPane, s: KeyframesState, data: KeyframesData) needs { OutputKit } {
+priv fn paint_keyframes(mut p: KeyframesPane, s: KeyframesState, data: KeyframesData) needs { OutputKit, StudioWords } {
     tool_line(mut p.summary, keyframes_header(s))
     paint_keyframes_menus(mut p, s, data)
     paint_keyframes_fields(mut p, s)
@@ -295,7 +295,7 @@ priv fn paint_keyframes(mut p: KeyframesPane, s: KeyframesState, data: Keyframes
 
 /// One pass of the page: takes what was chosen, follows the server, repaints
 /// and returns the next request.
-priv fn keyframes_frame(mut p: KeyframesPane, mut s: KeyframesState, data: KeyframesData) -> Option<KeyframesRequest> needs { OutputKit } {
+priv fn keyframes_frame(mut p: KeyframesPane, mut s: KeyframesState, data: KeyframesData) -> Option<KeyframesRequest> needs { OutputKit, StudioWords } {
     keyframes_collect(p, mut s)
     keyframes_sync(mut s, data)
     let next = keyframes_next(mut s, data)

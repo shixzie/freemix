@@ -1,0 +1,138 @@
+namespace freemix_cli_main
+
+priv const AOT_SECRET: str = "s3cret-Marker"
+
+priv fn aot_call(method: str, more: str, revision: u64, grant: str) -> CliOutcome
+    needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    agt_call(method, "{\"project\":\"1\",\"log\":\"log-1\",\"revision\":\"${revision}\",\"retryKey\":\"op.${revision}\"${more}}", grant)?
+}
+
+test "agent operate: a shortcut is saved, listed without its text, run and removed" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let saved = aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Opening","enabled":true,"steps":["cut"]"#, 5, "edit")?
+        let _ = agt_ok(saved)?
+        let list = agt_ok(agt_call("shortcuts.list")?)?
+        let rows = list.get("items")?
+        assert rows.len() >= 1
+        let found = false
+        for i in 0..rows.len() {
+            if agent_text(rows.at(i)?, "shortcut")? == "7" {
+                found = true
+                assert agent_text(rows.at(i)?, "name")? == "Opening" && agent_text(rows.at(i)?, "runs")? == "cut"
+            }
+        }
+        assert found
+        let before = agent_text(agt_ok(agt_call("show.get")?)?, "program")?
+        let _ = agt_ok(aot_call("shortcuts.run", r#","shortcut":"7""#, 6, "automation")?)?
+        assert agent_text(agt_ok(agt_call("show.get")?)?, "program")? != before
+        // A second save under the same new ID is refused, and so is the wrong grant.
+        let _ = agt_err(aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Again","enabled":true,"steps":["cut"]"#, 7, "edit")?, "conflict") catch { _ => .Null }
+        let _ = agt_err(aot_call("shortcuts.run", r#","shortcut":"7""#, 7, "edit")?, "grant_required")?
+        let _ = agt_ok(aot_call("shortcuts.remove", r#","shortcut":"7""#, 7, "edit")?)?
+        assert !agt_ok(agt_call("shortcuts.list")?)?.encode().contains("Opening")
+    }
+}
+
+test "agent operate: inputs are added, copied, labelled and removed" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let _ = agt_ok(aot_call("inputs.add", r#","input":"90","name":"Backdrop","source":"color","color":255"#, 5, "edit")?)?
+        let _ = agt_ok(aot_call("inputs.duplicate", r#","source":"90","input":"91","name":"Copy""#, 6, "edit")?)?
+        let _ = agt_ok(aot_call("inputs.setColor", r#","input":"91","color":"red""#, 7, "edit")?)?
+        let copy = agt_ok(agt_call("inputs.get", r#"{"input":"91"}"#)?)?
+        assert agent_text(copy, "name")? == "Copy" && agent_text(copy, "color")? == "red"
+        let _ = agt_ok(aot_call("inputs.remove", r#","inputs":["90","91"]"#, 8, "edit")?)?
+        let _ = agt_err(agt_call("inputs.get", r#"{"input":"91"}"#)?, "not_found")?
+    }
+}
+
+/// The plan for `json`, or the code of its refusal.
+priv fn aot_refusal(path: str, json: str) -> str {
+    let args = std.json.Value.parse(json) catch { _ => return "bad json" }
+    let _ = agent_plan(path, args, "q") catch { e => return e.code }
+    ""
+}
+
+test "agent operate: arguments that do not fit together are refused before a connection" {
+    let rows: [(str, str); 10] = [
+        ("inputs.add", r#"{"input":"9","name":"A","source":"bars","color":1}"#),
+        ("inputs.add", r#"{"input":"9","name":"A","source":"replay","toneHz":1000}"#),
+        ("inputs.remove", r#"{"inputs":[]}"#), ("inputs.remove", r#"{"inputs":["1","1"]}"#), ("inputs.remove", r#"{"inputs":[1]}"#),
+        ("pages.turn", r#"{"input":"1","to":"page"}"#), ("pages.turn", r#"{"input":"1","to":"next","page":2}"#),
+        ("pages.disc", r#"{"input":"1","operation":"eject"}"#),
+        ("shortcuts.save", r#"{"shortcut":"1","create":true,"name":"A","enabled":true,"steps":["cue:1:go","cut"]}"#),
+        ("shortcuts.save", r#"{"shortcut":"1","create":true,"name":"A","enabled":true,"steps":["explode"]}"#),
+    ]
+    for row in rows { std.r#test.assert_eq("${row.0} ${row.1}", aot_refusal(row.0, row.1), "invalid_argument") }
+}
+
+test "agent operate: a camera move is bound to what was read and a stop is not" {
+    let drive = std.json.Value.parse(r#"{"input":"3","run":"8","generation":"2","epoch":"4","serial":"6","pan":-500,"holdMs":300,"revision":"5"}"#)?
+    let .Page(.Ptz(move_it)) = agent_plan("ptz.nudge", drive, "q")? else { assert false; return }
+    assert move_it.expected_revision == .Some(5)
+    let .Drive { target, serial, pan, tilt, hold_ms, .. } = move_it.command else { assert false; return }
+    assert target.run == 8 && target.epoch == 4 && target.generation == 2 && serial == 6 && pan == -500 && tilt == 0 && hold_ms == 300
+    let .Page(.Ptz(stop)) = agent_plan("ptz.stop", std.json.Value.parse(r#"{"input":"3","revision":"5"}"#)?, "q")? else { assert false; return }
+    assert stop.expected_revision.is_none() && stop.command is .Stop { .. }
+}
+
+test "agent catalogue: no refusal repeats a text that the caller gave" {
+    let bad: Vec<str> = []
+    for spec in agent_catalogue() {
+        for p in agent_parameters(spec) {
+            if !(p.kind is .Text { .. } | .Object | .Array { .. } | .Choice(_)) { continue }
+            for wrong in [r#""${AOT_SECRET}""#, r#"["${AOT_SECRET}"]"#, r#"{"${AOT_SECRET}":"${AOT_SECRET}"}"#] {
+                let out = std.json.object()
+                if agent_example(spec) is .Object { keys, values } {
+                    for i in 0..keys.len() { if keys.get(i) != p.name { out.push(keys.get(i), values.get(i)) } }
+                }
+                out.push(p.name, std.json.Value.parse(wrong)?)
+                let args = out.finish()
+                let failure = try {
+                    agent_validate(agent_parameters(spec), args)?
+                    agent_plan(spec.path, args, "q")?
+                }
+                if failure is .Err(e) && std.json.encode(e).contains(AOT_SECRET) { agent_problem(mut bad, spec.path, p.name) }
+            }
+        }
+    }
+    agent_none("echoes", bad)
+}
+
+test "agent catalogue: a receipt never repeats typed text, not even when the daemon refuses" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let step = r#","shortcut":"7","create":true,"name":"Note","enabled":true,"steps":["title:3:1:${AOT_SECRET}"]"#
+        let first = aot_call("shortcuts.save", step, 5, "edit")?
+        let again = aot_call("shortcuts.save", step, 6, "edit")?
+        let list = agt_call("shortcuts.list")?
+        for out in [first, again, list] { assert !out.stdout.contains(AOT_SECRET) && !out.stderr.contains(AOT_SECRET) }
+    }
+}
+
+test "agent operate: a mix, a Stinger slot and a multiview are set up and read back" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let _ = agt_ok(aot_call("mixes.configure", r#","mix":2,"name":"Stage","program":"3","preview":"4""#, 5, "edit")?)?
+        let mixes = agt_ok(agt_call("mixes.list")?)?.get("items")?
+        assert mixes.len() == 2 && agent_text(mixes.at(1)?, "program")? == "3"
+        let _ = agt_ok(aot_call("mixes.setOverlay", r#","mix":2,"channel":1,"source":"1","frames":0"#, 6, "switch")?)?
+        let _ = agt_ok(aot_call("mixes.remove", r#","mix":2"#, 7, "edit")?)?
+        assert agt_ok(agt_call("mixes.list")?)?.get("items")?.len() == 1
+        let _ = agt_ok(aot_call("multiview.set", r#","slot":1,"name":"Wall","columns":2,"rows":1,"cells":["program","preview"],"labels":true,"tally":true,"clocks":false"#, 8, "edit")?)?
+        let _ = agt_ok(aot_call("multiview.remove", r#","slot":1"#, 9, "edit")?)?
+    }
+}
+
+test "agent operate: takes and delays carry what was read, and a retry is the same request" {
+    let args = std.json.Value.parse(r#"{"run":"8","after":"2","revision":"5","retryKey":"iso.1"}"#)?
+    let .Page(.Live(.Iso(first))) = agent_plan("iso.start", args, "a")? else { assert false; return }
+    let .Page(.Live(.Iso(again))) = agent_plan("iso.start", args, "b")? else { assert false; return }
+    assert first == again && first.command == .Start { run: 8, after: 2 } && first.expected_revision == .Some(5)
+    for bad in [
+        r#"{"input":"1","run":"1","generation":"1","order":"loop","first":"9","end":"3","retryKey":"d"}"#,
+        r#"{"input":"1","run":"1","generation":"1","order":"live","first":"9","retryKey":"d"}"#,
+        r#"{"input":"1","run":"1","generation":"1","order":"cancel","retryKey":"d"}"#,
+    ] { std.r#test.assert_eq(bad, aot_refusal("delays.order", bad), "invalid_argument") }
+    for cells in [r#"["program"]"#, r#"["program","program"]"#, r#"["program","mix:17"]"#, r#"["program","http://x"]"#] {
+        let layout = "{\"slot\":1,\"name\":\"W\",\"columns\":2,\"rows\":1,\"cells\":${cells},\"labels\":true,\"tally\":true,\"clocks\":true}"
+        std.r#test.assert_eq(cells, aot_refusal("multiview.set", layout), "invalid_argument")
+    }
+}

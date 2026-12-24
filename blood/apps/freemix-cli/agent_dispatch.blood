@@ -6,33 +6,43 @@ priv fn agent_catalogue() -> Vec<AgentSpec> {
     let specs: Vec<AgentSpec> = []
     agent_switch_specs(mut specs)
     agent_production_specs(mut specs)
+    agent_script_specs(mut specs)
     agent_graphics_specs(mut specs)
     agent_audio_specs(mut specs)
     agent_replay_specs(mut specs)
     agent_author_specs(mut specs)
     agent_definition_specs(mut specs)
     agent_browser_specs(mut specs)
+    agent_surface_specs(mut specs)
     agent_station_specs(mut specs)
+    agent_relay_specs(mut specs)
     agent_draw_specs(mut specs)
     agent_control_specs(mut specs)
+    agent_operate_specs(mut specs)
+    agent_live_specs(mut specs)
     move specs
 }
 
 @derive(Copy, Eq, Show)
-priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition, Browser, Draw, Control, Station }
+priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition, Browser, Draw, Control, Station, Surface, Relay, Operate, Live }
 
 priv fn agent_family(path: str) -> AgentFamily {
     // Asked first: four `scenes.` methods are the author's, not the layers'.
     if agent_author_owns(path) { return .Author }
     if agent_definition_owns(path) { return .Definition }
+    if agent_operate_owns(path) { return .Operate }
+    if agent_live_owns(path) { return .Live }
     if path.starts_with("browser.") { return .Browser }
+    if path.starts_with("surfaces.") { return .Surface }
     if agent_station_owns(path) { return .Station }
+    if agent_relay_owns(path) { return .Relay }
     if path.starts_with("telestrator.") { return .Draw }
     if path.starts_with("control.") { return .Control }
     if path.starts_with("mixer.") || path.starts_with("plugins.") || path.starts_with("mic.") { return .Audio }
     if path.starts_with("titles.") || path.starts_with("scenes.") || path.starts_with("animation.") ||
         path.starts_with("sets.") { return .Graphics }
     if path.starts_with("cues.") || path.starts_with("clocks.") || path.starts_with("feeds.") ||
+        path.starts_with("data.") ||
         path.starts_with("scripts.") || path.starts_with("iso.") { return .Production }
     if path.starts_with("replay.") || path.starts_with("reels.") { return .Replay }
     .Switch
@@ -48,9 +58,13 @@ priv fn agent_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails 
         .Author => agent_author_plan(path, args, id)?,
         .Definition => agent_definition_plan(path, args, id)?,
         .Browser => agent_browser_plan(path, args, id)?,
+        .Surface => agent_surface_plan(path, args, id)?,
         .Station => agent_station_plan(path, args, id)?,
+        .Relay => agent_relay_plan(path, args, id)?,
         .Draw => agent_draw_plan(path, args, id)?,
         .Control => agent_control_plan(path, id)?,
+        .Operate => agent_operate_plan(path, args, id)?,
+        .Live => agent_live_plan(path, args, id)?,
     }
 }
 
@@ -65,9 +79,13 @@ priv fn agent_reply(path: str, args: std.json.Value, id: str, server: freemix.pr
         .Author => agent_author_reply(path, args, id, server, msg)?,
         .Definition => agent_definition_reply(path, args, id, server, msg)?,
         .Browser => agent_browser_reply(id, server, msg)?,
+        .Surface => agent_surface_reply(id, server, msg)?,
         .Station => agent_station_reply(path, id, server, msg)?,
+        .Relay => agent_relay_reply(id, server, msg)?,
         .Draw => agent_draw_reply(id, server, msg)?,
         .Control => agent_control_reply(id, server, msg)?,
+        .Operate => agent_operate_reply(id, server, msg)?,
+        .Live => agent_live_reply(id, server, msg)?,
     }
 }
 
@@ -87,6 +105,7 @@ priv fn agent_resolve(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str,
 
 priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
     agent_validate_values(agent_parameters(spec), args)?
+    agent_script_guard(access, spec, args)?
     if !spec.write { return }
     if agent_text(args, "project")? != access.project {
         fail agent_error("project_mismatch", "This change is for another project. Read show.get before proceeding.")

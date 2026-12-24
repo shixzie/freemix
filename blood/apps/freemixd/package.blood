@@ -68,7 +68,7 @@ Package {
         Dep { name: "freemix.network" }
         Dep { name: "freemix.capture_node", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.browser", allow_ffi: true }
-        Dep { name: "freemix.presentations" }
+        Dep { name: "freemix.presentations", allow_ffi: true }
         Dep { name: "freemix.plugin_api" }
         Dep { name: "freemix.plugins", allow_ffi: true }
         Dep { name: "freemix.social", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

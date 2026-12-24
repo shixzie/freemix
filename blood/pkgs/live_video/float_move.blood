@@ -7,8 +7,8 @@ namespace freemix.live_video
 /// caller holds both; this makes one more.
 priv fn float_moving(
     run: FloatRun, c: Canvas, shape: freemix.video.TransitionShape, move from: freemix.compositor.FloatPicture,
-    to: freemix.compositor.FloatPicture, num: u32, den: u32,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+    move to: freemix.compositor.FloatPicture, num: u32, den: u32,
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     if den == 0 || num > den { fail VideoError.InvalidTime }
     float_room(run, c)?
     let kind: freemix.compositor.FloatMove = match shape {
@@ -19,19 +19,26 @@ priv fn float_moving(
         .CrossZoom => .CrossZoom
         .Merge => {
             let plan = freemix.compositor.TransitionPlan.compile(.Merge, num.to_u64(), den.to_u64()) catch { e => fail VideoError.Transition(e) }
-            return freemix.compositor.float_transition(plan, move from, to) catch { e => fail float_failure(e) }
+            return float_turned(plan, move from, move to)?
         }
         _ => fail float_unsupported("this transition shape in float")
     }
-    freemix.compositor.float_move(kind, from, to, num, den) catch { e => fail float_failure(e) }
+    let none: [f32; 0] = []
+    freemix.compositor.float_move_band(kind, from, to, num, den, mut none, 0) catch { e => fail float_failure(e) }
+    let out = float_blank(from.width, from.height)
+    let _ = Bands.rows(mut out.data, from.width, .Move { kind, from, to, num, den })
+    float_done(move from)
+    float_done(move to)
+    move out
 }
 
 /// An overlay alone on a transparent canvas. Its source is freed on return.
 priv fn float_placed(
     run: FloatRun, c: Canvas, layer: freemix.compositor.LayerSpec, move p: freemix.compositor.FloatPicture,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let placed = float_solid(run, c, 0, 0, 0, 0)?
     float_paint(c, mut placed, layer, p, 1.0)?
+    float_done(move p)
     move placed
 }
 
@@ -39,8 +46,8 @@ priv fn float_placed(
 priv fn float_overlay_move(
     run: FloatRun, c: Canvas, shape: freemix.video.TransitionShape, motion: freemix.switcher.OverlayMotion,
     move placed: freemix.compositor.FloatPicture,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     let clear = float_solid(run, c, 0, 0, 0, 0)?
-    if motion.entering { return float_moving(run, c, shape, move clear, placed, motion.numerator, motion.denominator)? }
-    float_moving(run, c, shape, move placed, clear, motion.numerator, motion.denominator)?
+    if motion.entering { return float_moving(run, c, shape, move clear, move placed, motion.numerator, motion.denominator)? }
+    float_moving(run, c, shape, move placed, move clear, motion.numerator, motion.denominator)?
 }

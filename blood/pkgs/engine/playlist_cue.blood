@@ -1,0 +1,87 @@
+namespace freemix.engine
+
+// The movie of the next playlist item waits on its first frame. A reader
+// needs a few frames to seek; if it only starts at the take, Program shows
+// where the movie stood before, which is mostly its last picture.
+
+/// How long before the take a movie is put on its first frame.
+priv const PLAYLIST_CUE_SECONDS: u64 = 2
+
+/// A movie that waits. Any other command to it changes `cue`.
+@derive(Copy, Eq, Show)
+pub struct CuedMovie { pub input: freemix.types.InputId, pub cue: u64, pub frame: u64 }
+
+/// The entries that go on air within `lead` frames, as far as that is known.
+priv fn entries_ahead(show: ShowState, frame: u64, lead: u64) -> Vec<u64> {
+    let p = show.playlist
+    let out: Vec<u64> = []
+    if next_timed_start(show) is .Some(start) && start.frame <= frame + lead && p.times is .Some(times) &&
+        times.index_of(start.start) is .Some(row) && playlist_first(p, times.starts[row].entry) is .Ok(i) { out.push(i) }
+    match p.state {
+        .Armed { start_frame, from } if start_frame > frame && start_frame <= frame + lead => if playlist_first(p, from) is .Ok(i) { out.push(i) },
+        .Playing { entry, .. } if p.loop_mode != .One => {
+            let .Ok(at) = enabled_index(p, entry) else { return out }
+            let left = if p.due_frame() is .Some(due) { due.saturating_sub(frame) } else {
+                let .Some(m) = show.media_index(p.entries[at].input) else { return out }
+                movie_frames_left(show.media[m].playback) ?? return out
+            }
+            if left > lead { return out }
+            if enabled_after(p, at + 1) is .Some(i) { out.push(i) }
+            else if p.loop_mode == .All && playlist_first(p, .None) is .Ok(i) { out.push(i) }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn movie_frames_left(m: freemix.playback.MediaPlayback) -> Option<u64> {
+    if !m.complete || m.end_action is .Loop || m.step_units == 0 { return .None }
+    let end = std.num.min(m.trim_out ?? m.available, m.available) * m.denominator
+    .Some(end.saturating_sub(m.units) / m.step_units)
+}
+
+/// Where an entry's movie starts, or `None` while its reader takes over new settings.
+priv fn movie_first_frame(show: ShowState, slot: ShowMedia, row: ShowInput) -> Option<u64> {
+    let start = slot.playback.trim_in
+    if row.playback is .Some(settings) {
+        if slot.provider_clock && media_reload_required(slot, settings) { return .None }
+        start = std.num.max(start, settings.start_frame)
+    }
+    .Some(start)
+}
+
+/// Once a frame, after the takes. Only a reader that nobody sees is moved.
+priv fn cue_next_movies(mut show: ShowState, frame: u64) {
+    if show.playlist.entries.is_empty() || show.frame_rate.den == 0 { return }
+    let ahead = entries_ahead(show, frame, PLAYLIST_CUE_SECONDS * show.frame_rate.num / show.frame_rate.den)
+    if ahead.is_empty() { return }
+    for i in ahead {
+        let entry = show.playlist.entries[i]
+        let input = entry.input
+        if !entry.follow_media || input_on_air(show, input) { continue }
+        let (.Some(m), .Some(k)) = (show.media_index(input), show.input_index(input)) else { continue }
+        if show.inputs[k].lifecycle.paused || movie_waits(show, input).is_some() { continue }
+        let .Some(first) = movie_first_frame(show, show.media[m], show.inputs[k]) else { continue }
+        let slot = show.media[m].clone()
+        slot.playback.pending_events.clear()
+        if (try slot.playback.seek(freemix.playback.FrameIndex.new(first))).is_err() { continue }
+        // `pause` alone leaves a stopped movie stopped, and it would be put there again on every frame.
+        slot.playback.play()
+        slot.playback.pause()
+        slot.playback.pending_events.clear()
+        slot.cue_generation = slot.cue_generation.wrapping_add(1)
+        let kept: Vec<CuedMovie> = [CuedMovie { input, cue: slot.cue_generation, frame: first }]
+        for row in show.movies_cued { if row.input != input && movie_waits(show, row.input).is_some() { kept.push(row) } }
+        show.movies_cued = move kept
+        show.media[m] = move slot
+    }
+}
+
+/// The first frame that `input`'s reader was put on and still waits at.
+priv fn movie_waits(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    let slot = show.media[show.media_index(input)?]
+    for row in show.movies_cued {
+        if row.input == input && row.cue == slot.cue_generation && slot.playback.state == .Paused && slot.playback.position().value == row.frame { return .Some(row.frame) }
+    }
+    .None
+}

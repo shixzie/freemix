@@ -216,6 +216,34 @@ pub fn paint_float_layer(
     }
 }
 
+/// Whether `layer` puts one pixel of `p` on every pixel of the canvas, so that
+/// `float_under` in `p` itself draws it as the first layer of a scene.
+pub fn float_covers(layer: LayerSpec, p: FloatPicture, width: u64, height: u64) -> bool {
+    p.width == width && p.height == height && float_unscaled(layer, layer.crop ?? CropRect.new(0, 0, width, height)) &&
+        (layer.crop ?? CropRect.new(0, 0, width, height)) == CropRect.new(0, 0, width, height) &&
+        layer.translation_x == 0 && layer.translation_y == 0 && layer.rotation_millidegrees == 0 &&
+        layer.key is .None && layer.matte is .None && layer.blend_mode == .Normal && layer.enabled
+}
+
+/// Puts one colour of premultiplied light behind the samples in `band`, which
+/// are scaled by `gain` first: the bits that painting them on it gives.
+@budget(max_heap_allocs: 0)
+pub fn float_under(mut band: [f32], color: [f32; 4], gain: f32) {
+    let d = std.simd.f32x4.from_array(color)
+    let g = std.simd.f32x4.splat(std.f32.clamp(gain, 0.0, 1.0))
+    let one = std.simd.f32x4.splat(1.0)
+    let i: u64 = 0
+    while i + 4 <= band.len() {
+        let s = std.simd.f32x4.load_slice(band, i) * g
+        (s + d * (one - std.simd.f32x4.splat(s.lane(3)))).store_slice(mut band, i)
+        i += 4
+    }
+}
+
+/// Every pixel of `band` as `color`.
+@budget(max_heap_allocs: 0)
+pub fn float_fill(mut band: [f32], color: [f32; 4]) { fill_float(mut band, color) }
+
 /// Lines `[row_start, row_start + n)` of a whole plan. `background` replaces
 /// the plan's own, which is an 8-bit code. Guides are refused for the same
 /// reason; draw them on the finished signal.
@@ -249,23 +277,31 @@ pub fn compose_float(plan: RenderPlan, background: [f32; 4], inputs: [FloatPictu
 
 /// Puts opaque black behind a picture.
 @budget(max_heap_allocs: 0)
-pub fn FloatPicture.over_black(mut p: FloatPicture) {
+pub fn FloatPicture.over_black(mut p: FloatPicture) { float_opaque(mut p.data) }
+
+/// `over_black` for some rows.
+@budget(max_heap_allocs: 0)
+pub fn float_opaque(mut band: [f32]) {
     let i: u64 = 3
-    while i < p.data.len() {
-        p.data[i] = 1.0
+    while i < band.len() {
+        band[i] = 1.0
         i += 4
     }
 }
 
 /// Fade to black in light. `keep` 1 is live and 0 is opaque black.
 @budget(max_heap_allocs: 0)
-pub fn FloatPicture.fade_to_black(mut p: FloatPicture, keep: f32) {
+pub fn FloatPicture.fade_to_black(mut p: FloatPicture, keep: f32) { float_dim(mut p.data, keep) }
+
+/// `fade_to_black` for some rows.
+@budget(max_heap_allocs: 0)
+pub fn float_dim(mut band: [f32], keep: f32) {
     let k = std.f32.clamp(keep, 0.0, 1.0)
     let scale = std.simd.f32x4.splat(k)
     let black = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0 - k])
     let i: u64 = 0
-    while i + 4 <= p.data.len() {
-        (std.simd.f32x4.load_slice(p.data, i) * scale + black).store_slice(mut p.data, i)
+    while i + 4 <= band.len() {
+        (std.simd.f32x4.load_slice(band, i) * scale + black).store_slice(mut band, i)
         i += 4
     }
 }
@@ -313,10 +349,11 @@ priv fn float_moved(plan: TransitionPlan, x: u64, y: u64, w: u64, h: u64) -> (bo
     }
 }
 
-/// A transition in light, in place on the outgoing side for mixes. Geometry
-/// matches `execute_transition`. A dip needs its colour as light, so it is
-/// refused here: fade to and from a solid picture instead.
-pub fn float_transition(plan: TransitionPlan, move from: FloatPicture, to: FloatPicture) -> FloatPicture fails { FloatError } {
+/// Whether the transition moves pixels, and so needs a picture to draw into.
+pub fn float_moves(plan: TransitionPlan) -> bool { plan.kind is .Slide { .. } | .Zoom | .Merge }
+
+/// Refuses what the band functions below cannot draw.
+pub fn float_transition_check(plan: TransitionPlan, from: FloatPicture, to: FloatPicture) -> () fails { FloatError } {
     check_float(from)?
     check_float(to)?
     if from.width != to.width || from.height != to.height {
@@ -326,26 +363,23 @@ pub fn float_transition(plan: TransitionPlan, move from: FloatPicture, to: Float
         fail FloatError.Unsupported { detail: "transition progress outside 0 to 1" }
     }
     if plan.kind is .DipThroughColor { .. } { fail FloatError.Unsupported { detail: "dip through an 8-bit colour" } }
-    if plan.numerator == 0 { return move from }
-    if plan.numerator == plan.denominator || plan.kind == .Cut { return to.clone() }
-    let w = from.width
-    let h = from.height
-    let out = move from
-    if plan.kind is .Slide { .. } | .Zoom | .Merge {
-        let old = move out
-        out = FloatPicture { width: w, height: h, data: Vec.filled(w * h * 4, 0.0f32) }
-        for y in 0..h {
-            for x in 0..w {
-                let (incoming, sx, sy) = float_moved(plan, x, y, w, h)
-                let at = (sy * w + sx) * 4
-                let v = if incoming { std.simd.f32x4.load_slice(to.data, at) } else { std.simd.f32x4.load_slice(old.data, at) }
-                v.store_slice(mut out.data, (y * w + x) * 4)
-            }
-        }
-        return move out
-    }
+}
+
+/// Rows of a mix or a wipe from `row_start` on. `band` holds the outgoing side.
+pub fn float_mix_band(plan: TransitionPlan, to: FloatPicture, mut band: [f32], row_start: u64) {
+    let (w, h) = (to.width, to.height)
     let share = (plan.numerator.to_f64() / plan.denominator.to_f64()).to_f32()
-    for y in 0..h {
+    let base = row_start * w * 4
+    if !(plan.kind is .Wipe { .. }) {
+        let i: u64 = 0
+        while i + 4 <= band.len() {
+            mix_float(std.simd.f32x4.load_slice(band, i), std.simd.f32x4.load_slice(to.data, base + i), share).store_slice(mut band, i)
+            i += 4
+        }
+        return
+    }
+    for line in 0..band.len() / (w * 4) {
+        let y = row_start + line
         for x in 0..w {
             let t = match plan.kind {
                 .Wipe { direction, soft_edge } => match direction {
@@ -356,10 +390,39 @@ pub fn float_transition(plan: TransitionPlan, move from: FloatPicture, to: Float
                 }
                 _ => share
             }
-            let i = (y * w + x) * 4
-            mix_float(std.simd.f32x4.load_slice(out.data, i), std.simd.f32x4.load_slice(to.data, i), t).store_slice(mut out.data, i)
+            let i = (line * w + x) * 4
+            mix_float(std.simd.f32x4.load_slice(band, i), std.simd.f32x4.load_slice(to.data, base + i), t).store_slice(mut band, i)
         }
     }
+}
+
+/// Rows of a transition that moves pixels.
+pub fn float_slide_band(plan: TransitionPlan, from: FloatPicture, to: FloatPicture, mut band: [f32], row_start: u64) {
+    let (w, h) = (from.width, from.height)
+    for line in 0..band.len() / (w * 4) {
+        for x in 0..w {
+            let (incoming, sx, sy) = float_moved(plan, x, row_start + line, w, h)
+            let at = (sy * w + sx) * 4
+            let v = if incoming { std.simd.f32x4.load_slice(to.data, at) } else { std.simd.f32x4.load_slice(from.data, at) }
+            v.store_slice(mut band, (line * w + x) * 4)
+        }
+    }
+}
+
+/// A transition in light, in place on the outgoing side for mixes. Geometry
+/// matches `execute_transition`. A dip needs its colour as light, so it is
+/// refused here: fade to and from a solid picture instead.
+pub fn float_transition(plan: TransitionPlan, move from: FloatPicture, to: FloatPicture) -> FloatPicture fails { FloatError } {
+    float_transition_check(plan, from, to)?
+    if plan.numerator == 0 { return move from }
+    if plan.numerator == plan.denominator || plan.kind == .Cut { return to.clone() }
+    if float_moves(plan) {
+        let out = FloatPicture.solid(from.width, from.height, [0.0, 0.0, 0.0, 0.0])
+        float_slide_band(plan, from, to, mut out.data, 0)
+        return move out
+    }
+    let out = move from
+    float_mix_band(plan, to, mut out.data, 0)
     move out
 }
 

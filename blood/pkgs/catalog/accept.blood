@@ -1,0 +1,48 @@
+namespace freemix.catalog
+
+/// The language of a browser's `Accept-Language` header that is wanted most
+/// among English, Spanish and `have`, or "" when it wants none of them.
+pub fn catalog_accept(header: str, have: [str]) -> str {
+    let best = ""
+    let most: u64 = 0
+    if header.len() > 1_024 { return "" }
+    for part in header.split(",") {
+        let fields = part.split(";")
+        let weight: u64 = 1_000
+        for field in fields {
+            let word = field.trim()
+            if word.starts_with("q=") { weight = accept_weight(word[2..word.len()].clone()) }
+        }
+        if weight <= most { continue }
+        let tag = catalog_tag(fields[0].trim())
+        let language = catalog_language(tag)
+        // Without a file of its own a region reads as its language.
+        let known = if language == "en" || language == "es" || (have.any { h => h == tag }) { tag.clone() } else if (have.any { h => h == language }) { language } else { "" }
+        if known.is_empty() { continue }
+        most = weight
+        best = known
+    }
+    best
+}
+
+/// `0.75` in thousandths; anything else counts as unwanted.
+priv fn accept_weight(text: str) -> u64 {
+    if text.is_empty() || text.len() > 5 || (text.byte(0) != '0' && text.byte(0) != '1') { return 0 }
+    let out: u64 = 0
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if i == 1 {
+            if b != '.' { return 0 }
+            continue
+        }
+        if b < '0' || b > '9' { return 0 }
+        out = out * 10 + (b - '0').to_u64()
+        digits += 1
+    }
+    while digits < 4 {
+        out *= 10
+        digits += 1
+    }
+    if out > 1_000 { 1_000 } else { out }
+}

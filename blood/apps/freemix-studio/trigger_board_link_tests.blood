@@ -148,7 +148,7 @@ test "trigger board: the session connects for the open page, reads names and rul
         // What other sessions arm has no event, so it is read.
         r.sheet = tbt_sheet([tbt_rule(1), tbt_rule(2)], true)
         r.now += TBL_POLL_MS
-        assert tblt_serve(mut r)?.live.is_empty() && tb_arm_text(r.port.state).en.contains("2 ARMED") && tb_header(r.port.state, r.port.data).en.contains("2 ARMED on 1")
+        assert tblt_serve(mut r)?.live.is_empty() && tb_arm_text(r.port.state).en.contains("2 ARMED") && tb_header(r.port.state, r.port.data).en.contains("2 ARMED   ·   on 1 input")
         trigger_board_link_job(mut r.link, .Show { visible: false }, r.now)
         r.link.heard_at = r.now + KS_HIDDEN_MS
         r.now += KS_HIDDEN_MS

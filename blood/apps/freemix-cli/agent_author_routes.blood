@@ -1,0 +1,171 @@
+namespace freemix_cli_main
+
+// Intercom channels, their keys and the patch to a multichannel playback
+// device. Channels and the patch are project edits; a key is live.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuMember { input: str, muted: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuTalker { input: str, held: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuIntercom {
+    channel: u8
+    name: str
+    feed: str
+    feed_gain_millidb: i32
+    talk_gain_millidb: i32
+    dim: bool
+    members: Vec<AuMember>
+    listener: Option<str>
+    output: Option<str>
+    page: bool
+    talking: Vec<AuTalker>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuPatchRoute { bus: str, side: str, channel: u32, gain_millidb: i32 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuPatch { channels: u32, routes: Vec<AuPatchRoute> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuRoutes { locked: bool, intercom: Vec<AuIntercom>, patch: Option<AuPatch> }
+
+priv fn au_route_gain(name: str, about: str) -> AgentParam { agent_param(name, .Int { low: -96_000, high: 12_000 }, about) }
+
+priv fn au_route_channel() -> AgentParam {
+    agent_param("channel", .Int { low: 1, high: freemix.protocol.MAX_AUDIO_ROUTE_CHANNELS.to_i64() }, "Intercom channel.")
+}
+
+priv fn au_member_params() -> Vec<AgentParam> {
+    [agent_param("input", .Id, "Input that carries the guest's voice."), agent_param("muted", .Flag, "True: hears nothing of the channel.")]
+}
+
+priv fn au_patch_buses() -> Vec<str> { ["program", "aux1", "aux2", "aux3", "aux4", "aux5", "aux6", "aux7"] }
+
+priv fn au_patch_params() -> Vec<AgentParam> {
+    [agent_param("bus", .Choice(au_patch_buses()), "Bus."), agent_param("side", .Choice(["left", "right"]), "Side of the bus."),
+        agent_param("channel", .Int { low: 0, high: freemix.protocol.MAX_AUDIO_ROUTE_DEVICE_CHANNELS.to_i64() - 1 }, "Device channel, from 0."),
+        au_route_gain("gainMillidb", "Thousandths of a dB.")]
+}
+
+priv fn au_route_specs(mut out: Vec<AgentSpec>) {
+    out.push(agent_spec("audioRoutes.get", "Reads the intercom channels, who talks on them now, and the patch to the multichannel playback device.",
+        .Audio, "inspect", false, []))
+    out.push(agent_spec("audioRoutes.putChannel", "Adds an intercom channel or replaces the one with its number. A project edit. An output named here carries the channel instead of its own sound.",
+        .Audio, GX_EDIT, true, [au_route_channel(), agent_param("name", .Text { bytes: freemix.protocol.MAX_MIXER_LABEL_BYTES }, "Name of the channel."),
+            agent_param("feed", .Choice(["silent", "master", "aux1", "aux2", "aux3", "aux4", "aux5", "aux6", "aux7"]), "What is heard besides the talkers."),
+            au_route_gain("feedGainMillidb", "Gain of the feed in thousandths of a dB."), au_route_gain("talkGainMillidb", "Gain of the talkers in thousandths of a dB."),
+            agent_param("dim", .Flag, "Lowers the feed by 20 dB while somebody talks."),
+            agent_param("members", .Array { limit: freemix.protocol.MAX_AUDIO_ROUTE_MEMBERS }, "Guests who hear the talkers, as objects with input and muted."),
+            agent_param("listener", .Id, "Input with the voice of whoever hears the output. It is left out.", true),
+            agent_param("output", .Id, "Output that carries the channel.", true),
+            agent_param("page", .Flag, "True lets a listen-only page carry the channel.")]))
+    out.push(agent_spec("audioRoutes.removeChannel", "Removes an intercom channel and lifts its keys. A project edit.", .Audio, GX_EDIT, true, [au_route_channel()]))
+    out.push(agent_spec("audioRoutes.key", "Opens or closes the voice of an input on an intercom channel, live. With holdMs it closes by itself unless it is repeated.",
+        .Audio, "audio", true, [au_route_channel(), agent_param("input", .Id, "Input that talks."),
+            agent_param("generation", .Counter, "The input's generation. Refused if the input was replaced or reopened since."),
+            agent_param("down", .Flag, "True talks, false stops."),
+            agent_param("holdMs", .Int { low: 1, high: freemix.protocol.MAX_AUDIO_ROUTE_HOLD_MS.to_i64() }, "Milliseconds until the key goes up. Without it the key stays down.", true)]))
+    out.push(agent_spec("audioRoutes.setPatch", "Replaces the patch from the buses to the multichannel playback device. A project edit.", .Audio, GX_EDIT, true,
+        [agent_param("channels", .Int { low: 1, high: freemix.protocol.MAX_AUDIO_ROUTE_DEVICE_CHANNELS.to_i64() }, "Exact channel count of the device."),
+            agent_param("routes", .Array { limit: freemix.protocol.MAX_AUDIO_ROUTE_PATCHES }, "Objects with bus, side, channel and gainMillidb.")]))
+    out.push(agent_spec("audioRoutes.clearPatch", "Removes the patch, so the device is silent. A project edit.", .Audio, GX_EDIT, true, []))
+}
+
+/// Every object of an array, checked against `params`.
+priv fn au_rows(args: std.json.Value, name: str, params: Vec<AgentParam>) -> Vec<std.json.Value> fails { AgentError } {
+    let .Some(list) = args.get_view(name) else { fail agent_bad(name) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let .Some(found) = list.at_view(i) else { fail agent_bad(name) }
+        let row = found.to_owned()
+        agent_validate(params.clone(), row)?
+        out.push(move row)
+    }
+    move out
+}
+
+priv fn au_aux_number(word: str) -> u8 {
+    for n in 1..=7u8 { if word == "aux${n}" { return n } }
+    0
+}
+
+priv fn au_route_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "audioRoutes.get" { return .Ask(.AudioRoutesRequest(freemix.protocol.AudioRoutesRequest { request_id: id.clone() })) }
+    let operation: freemix.protocol.AudioRouteCommand = match path {
+        "audioRoutes.putChannel" => {
+            let feed = agent_text(args, "feed")?
+            let members: Vec<freemix.protocol.IntercomMember> = []
+            for row in au_rows(args, "members", au_member_params())? {
+                members.push(freemix.protocol.IntercomMember { input: au_input(row)?, muted: agent_bool(row, "muted")? })
+            }
+            let listener: Option<freemix.protocol.WireInputId> = .None
+            if agent_has(args, "listener") { listener = .Some(freemix.protocol.WireInputId { value: agent_id(args, "listener")? }) }
+            let output: Option<freemix.protocol.WireOutputId> = .None
+            if agent_has(args, "output") { output = .Some(freemix.protocol.WireOutputId { value: agent_id(args, "output")? }) }
+            .PutChannel { channel: freemix.protocol.IntercomChannel {
+                number: au_u32(args, "channel")?.to_u8(), name: agent_text(args, "name")?,
+                feed: match feed { "silent" => .Silent, "master" => .Master, _ => .Aux { number: au_aux_number(feed) } },
+                feed_gain_millidb: au_i32(args, "feedGainMillidb")?, talk_gain_millidb: au_i32(args, "talkGainMillidb")?,
+                dim: agent_bool(args, "dim")?, members: move members, listener, output, page: agent_bool(args, "page")?,
+            } }
+        },
+        "audioRoutes.removeChannel" => .RemoveChannel { number: au_u32(args, "channel")?.to_u8() },
+        "audioRoutes.key" => {
+            let hold_ms: Option<u32> = .None
+            if agent_has(args, "holdMs") { hold_ms = .Some(au_u32(args, "holdMs")?) }
+            .Key { channel: au_u32(args, "channel")?.to_u8(), input: au_input(args)?, generation: agent_counter(args, "generation")?,
+                down: agent_bool(args, "down")?, hold_ms }
+        },
+        "audioRoutes.setPatch" => {
+            let routes: Vec<freemix.protocol.AudioPatchRoute> = []
+            for row in au_rows(args, "routes", au_patch_params())? {
+                routes.push(freemix.protocol.AudioPatchRoute {
+                    bus: au_aux_number(agent_text(row, "bus")?), side: if agent_text(row, "side")? == "left" { .Left } else { .Right },
+                    channel: au_u32(row, "channel")?, gain_millidb: au_i32(row, "gainMillidb")?,
+                })
+            }
+            .SetPatch { patch: .Some(freemix.protocol.AudioPatch { channels: au_u32(args, "channels")?, routes: move routes }) }
+        },
+        "audioRoutes.clearPatch" => .SetPatch { patch: .None },
+        _ => fail agent_unsupported(),
+    }
+    operation.validate() catch { e => fail gx_wire(e) }
+    .Change(.AudioRoute { operation })
+}
+
+priv fn au_feed_word(feed: freemix.protocol.IntercomFeed) -> str {
+    match feed { .Silent => "silent", .Master => "master", .Aux { number } => "aux${number}" }
+}
+
+priv fn au_routes_data(m: freemix.protocol.AudioRoutesMessage) -> std.json.Value fails { AgentError } {
+    let intercom: Vec<AuIntercom> = []
+    for c in m.channels {
+        let talking: Vec<AuTalker> = []
+        for t in m.talkers { if t.channel == c.number { talking.push(AuTalker { input: "${t.input.value}", held: t.held }) } }
+        intercom.push(AuIntercom {
+            channel: c.number, name: au_label(c.name, "Channel ${c.number}"), feed: au_feed_word(c.feed),
+            feed_gain_millidb: c.feed_gain_millidb, talk_gain_millidb: c.talk_gain_millidb, dim: c.dim,
+            members: c.members.map { x => AuMember { input: "${x.input.value}", muted: x.muted } },
+            listener: match c.listener { .Some(id) => .Some("${id.value}"), .None => .None },
+            output: match c.output { .Some(id) => .Some("${id.value}"), .None => .None }, page: c.page, talking: move talking,
+        })
+    }
+    let patch: Option<AuPatch> = .None
+    if m.patch is .Some(p) {
+        patch = .Some(AuPatch { channels: p.channels, routes: p.routes.map { r => AuPatchRoute {
+            bus: if r.bus == 0 { "program" } else { "aux${r.bus}" }, side: match r.side { .Left => "left", .Right => "right" },
+            channel: r.channel, gain_millidb: r.gain_millidb,
+        } } })
+    }
+    agent_value(AuRoutes { locked: m.locked, intercom: move intercom, patch: move patch })?
+}

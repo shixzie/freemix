@@ -4,7 +4,7 @@ namespace freemix_svg_probe
 // each object, draws the title once and writes its pixels as they are: RGBA,
 // eight bits each, color not multiplied by opacity. Losses go to stdout.
 
-priv const USAGE: str = "usage: freemix-svg-probe FILE.svg OUT.rgba WIDTH HEIGHT [FAMILY REGULAR.ttf BOLD.ttf]"
+priv const USAGE: str = "usage: freemix-svg-probe FILE.svg|FILE.swf OUT.rgba WIDTH HEIGHT [FAMILY REGULAR.ttf BOLD.ttf]"
 
 priv struct ProbeError { why: str }
 
@@ -27,16 +27,26 @@ priv fn draw(args: [str]) -> str needs { std.sys.Fs } fails { ProbeError } {
         }
     }
     // Text stays in the drawing, where it is placed to a fraction of a pixel.
-    let title = freemix.titles.import_svg_with(bytes.view_of(), freemix.titles.SvgOptions {
-        id: freemix.titles.TemplateId.new(1), name: "Probe", canvas: .Some(size), editable_text: false }, fonts) catch { e => fail ProbeError { why: "refused: ${std.text.show(e)}" } }
-    let template = title.design.compile() catch { _ => fail ProbeError { why: "the title does not compile" } }
+    let options = freemix.titles.SvgOptions { id: freemix.titles.TemplateId.new(1), name: "Probe", canvas: .Some(size), editable_text: false }
+    let losses: Vec<str> = []
+    let design = if args[0].ends_with(".swf") {
+        let title = freemix.titles.import_swf(bytes.view_of(), options, fonts) catch { e => fail ProbeError { why: "refused: ${e.detail()}" } }
+        for f in title.report.findings { losses.push(f.message()) }
+        let .Some(design) = title.design else { fail ProbeError { why: "the movie gave no design" } }
+        design.clone()
+    } else {
+        let title = freemix.titles.import_svg_with(bytes.view_of(), options, fonts) catch { e => fail ProbeError { why: "refused: ${std.text.show(e)}" } }
+        for w in title.warnings { losses.push(w.message()) }
+        title.design.clone()
+    }
+    let template = design.compile() catch { _ => fail ProbeError { why: "the title does not compile" } }
     let scene = template.instantiate(freemix.titles.TitleId.new(1)) catch { _ => fail ProbeError { why: "the title does not open" } }
     let frame = freemix.titles.render_scene_with(scene, fonts, freemix.titles.RenderOptions.hold(0)) catch {
         _ => fail ProbeError { why: "the title does not render" }
     }
     std.sys.Fs.write_atomic(args[1], frame.video.data.view_of()) catch { _ => fail ProbeError { why: "cannot write ${args[1]}" } }
     let out: str = "elements=${template.elements.len()}\n"
-    for w in title.warnings { out.push("differs: ${w.message()}\n") }
+    for w in losses { out.push("differs: ${w}\n") }
     for w in frame.drawing_warnings { out.push("drawn: ${std.text.show(w)}\n") }
     out
 }

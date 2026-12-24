@@ -1,0 +1,113 @@
+namespace freemix.live_sink
+
+priv fn bl_sink(num: u64, den: u64, queue: u64) -> Sink {
+    Sink {
+        id: 1, proc: 0, frame_bytes: 4, num, den, queue_frames: queue, stall_ns: 1, drain_ns: 1
+        progress_ns: 0, preset: .None, hidden: [], outputs: []
+    }
+}
+
+priv service BlTape { fn taken() -> Vec<u8> }
+
+/// A child that takes whole pictures and all sound, and keeps the first byte of every picture.
+priv layer BlChild: freemix.process.Processes, BlTape {
+    let tape: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    fn taken() -> Vec<u8> { tape.with { t => t.clone() } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } { 1 }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        if port == .Stdin { tape.with { mut t => t.push(bytes[0]) } }
+        .Moved { bytes: bytes.len() }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } { .Blocked }
+    fn close(id: u64, port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } { freemix.process.ProcReady {} }
+    fn stderr(id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn stop(id: u64, policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {}
+    fn abort(id: u64) fails { freemix.process.ProcError } {}
+    fn release(id: u64) fails { freemix.process.ProcError } {}
+}
+
+test "backlog: a slow encoder loses pictures but never a tick or a sample" {
+    provide { BlChild } {
+        let s = bl_sink(30_000, 1001, 3)
+        let total: u64 = 0
+        for n in 0..60 {
+            // The child takes one picture for every third tick.
+            let block: Vec<f32> = Vec.filled(iso_due(n) * 2, 0.25f32)
+            let got = push_tick(mut s, [n.to_u8(), 0, 0, 0], block, 0)?
+            assert got == .Queued || got == .Repeated
+            total += iso_due(n)
+            assert s.video.len() <= 3 && s.times.len() == s.video.len()
+            if n % 3 == 0 { let _ = feed(mut s)? }
+        }
+        assert s.accepted == 60 && s.samples == total && s.dropped == 0 && s.repeated > 20 && s.waiting == 40
+        while s.waiting > 0 { let _ = feed(mut s)? }
+        assert s.video.is_empty() && s.audio.len() == s.audio_at
+        let seen = BlTape.taken()
+        // One written picture per tick, in order, each the newest there was room for.
+        assert seen.len() == 60
+        let changes = 1u64
+        for i in 1..60 {
+            assert seen[i] >= seen[i - 1] && seen[i].to_u64() <= i
+            if seen[i] != seen[i - 1] { changes += 1 }
+        }
+        assert changes == 60 - s.repeated
+    }
+}
+
+test "backlog: missed ticks repeat the last picture in silence and keep the sample clock" {
+    provide { BlChild } {
+        let s = bl_sink(30_000, 1001, 4)
+        assert (try push_tick(mut s, [], [], 0)) is .Err(.BadFrame { .. })
+        let ticks = 0u64
+        let mix = 0u64
+        for round in 0..40 {
+            for _ in 0..3 {
+                let block: Vec<f32> = Vec.filled(iso_due(mix) * 2, 0.5f32)
+                assert push_tick(mut s, [(round + 1).to_u8(), 0, 0, 0], block, 0)? == .Queued
+                mix += 1
+                ticks += 1
+                let _ = feed(mut s)?
+            }
+            // Also right after the queue has emptied.
+            for _ in 0..round % 7 {
+                assert push_tick(mut s, [], [], 0)? == .Repeated
+                ticks += 1
+                let _ = feed(mut s)?
+            }
+            let off = (s.samples * 30_000).to_i64() - (ticks * 48_000 * 1001).to_i64()
+            assert off < 60_000 && off > -60_000
+        }
+        let seen = BlTape.taken()
+        assert seen.len() == ticks && s.accepted == ticks && s.dropped == 0
+        for i in 1..seen.len() { assert seen[i] == seen[i - 1] || seen[i] == seen[i - 1] + 1 }
+    }
+}
+
+test "backlog: a push is refused eight seconds behind and memory stays bounded" {
+    provide { BlChild } {
+        let s = bl_sink(30, 1, 5)
+        let block: Vec<f32> = Vec.filled(3200, 0.0f32)
+        let n = 0u64
+        while push_tick(mut s, [1, 2, 3, 4], block, 0)? != .Dropped { n += 1 }
+        assert n == 8 * 30 + 5 && s.accepted == n && s.dropped == 1 && s.video.len() == 5
+        assert s.audio.len() == audio_header(2).len() + n * 12_800
+    }
+}
+
+test "backlog: the queue follows the size of a picture and x264 the load" {
+    let s = spec_for(.File { path: "/a.mp4", container: .Mp4, wav: .None })
+    for (w, h, fps, queue, threads) in [(1920u64, 1080u64, 30u64, 8u64, "4"), (1920, 1080, 60, 8, "4"), (3840, 2160, 30, 3, "7"),
+        (3840, 2160, 60, 3, "13"), (1280, 720, 30, 15, "4"), (640, 360, 25, 12, "4")] {
+        s.width = w
+        s.height = h
+        s.fps_num = fps
+        s.fps_den = 1
+        s.fit_queue()
+        let args = sink_args(s, .None)?
+        assert s.queue_frames == queue && std.text.join(args, " ").contains("-preset veryfast -sc_threshold 0 -threads:v ${threads} ")
+    }
+    s.quick = true
+    assert std.text.join(sink_args(s, .None)?, " ").contains("-preset ultrafast ")
+}

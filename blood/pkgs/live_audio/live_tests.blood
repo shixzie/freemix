@@ -234,7 +234,10 @@ test "saved strip DSP, alignment delay, parameter trim and live bypass" {
     assert a.master()[0] == 0.0
     assert std.f32.abs(a.master()[2] + l * freemix.audio.db_to_linear(-6000)) < 0.00001
     show.inputs[0].strip.dsp.bypass = true
-    let _ = a.render(show, [])?
+    // The old sound plays on while the new one settles: 480 frames of four.
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert a.master()[0] < 0.0
+    for _ in 0..121 { let _ = a.render(show, [constant(1, 1.0)])? }
     assert a.master()[0] > 0.0
     assert a.strip_meter(show.inputs[0].id) is .Some(m) && m.peak_hold > 0.0
 }

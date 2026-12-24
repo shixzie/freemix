@@ -16,8 +16,8 @@ priv const SOCIAL_RATE_BACKOFF_MS: u64 = 60_000
 priv const SOCIAL_MAX_WAIT_MS: u64 = 86_400_000
 
 /// The only client policy to use: HTTPS, one hop, no private address. Wire it
-/// as `http.ClientFetch(social_https_config())` with `http.DnsLookup`, and
-/// stack no redirecting or retrying client on it.
+/// as `http.ClientFetch(social_https_config())` over `SocialNet` and
+/// `SocialLookup`, and stack no redirecting or retrying client on it.
 pub fn social_https_config() -> http.ClientFetchConfig {
     http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
 }

@@ -23,6 +23,9 @@ pub const MAX_MEDIA_SAMPLES: u64 = 19_200
 pub const MAX_MEDIA_JPEG: u64 = 131_072
 pub const MAX_MEDIA_SIDE: u64 = 1280
 pub const MAX_MEDIA_PIXELS: u64 = 921_600
+/// A shared screen, whose text needs more. It comes over WebRTC only, never in a request.
+pub const MAX_SHARE_JPEG: u64 = 1_048_576
+pub const MAX_SHARE_PIXELS: u64 = 1_638_400
 
 pub const MEDIA_HEARS_GUEST: u8 = 1
 pub const MEDIA_SEES_GUEST: u8 = 2
@@ -100,9 +103,13 @@ pub fn media_picture_answer(picture: MediaPicture) -> Vec<u8> {
 /// The size of a picture that may be decoded: a complete baseline JPEG, which
 /// is what browsers make, within the limits. Reads the headers only, so an
 /// oversized picture costs nothing.
-pub fn media_jpeg_size(b: [u8]) -> Option<(u64, u64)> {
+pub fn media_jpeg_size(b: [u8]) -> Option<(u64, u64)> { media_jpeg_within(b, MAX_MEDIA_JPEG, MAX_MEDIA_PIXELS) }
+/// The same for a shared screen.
+pub fn media_share_size(b: [u8]) -> Option<(u64, u64)> { media_jpeg_within(b, MAX_SHARE_JPEG, MAX_SHARE_PIXELS) }
+
+priv fn media_jpeg_within(b: [u8], bytes: u64, pixels: u64) -> Option<(u64, u64)> {
     let n = b.len()
-    if n < 4 || n > MAX_MEDIA_JPEG || b[0] != 0xff || b[1] != 0xd8 || b[n - 2] != 0xff || b[n - 1] != 0xd9 { return .None }
+    if n < 4 || n > bytes || b[0] != 0xff || b[1] != 0xd8 || b[n - 2] != 0xff || b[n - 1] != 0xd9 { return .None }
     let at = 2u64
     while at + 4 <= n {
         let kind = b[at + 1]
@@ -112,7 +119,7 @@ pub fn media_jpeg_size(b: [u8]) -> Option<(u64, u64)> {
             if size < 11 || b[at + 4] != 8 || (b[at + 9] != 1 && b[at + 9] != 3) { return .None }
             let height = b[at + 5].to_u64() * 256 + b[at + 6].to_u64()
             let width = b[at + 7].to_u64() * 256 + b[at + 8].to_u64()
-            if width == 0 || height == 0 || width > MAX_MEDIA_SIDE || height > MAX_MEDIA_SIDE || width * height > MAX_MEDIA_PIXELS { return .None }
+            if width == 0 || height == 0 || width > MAX_MEDIA_SIDE || height > MAX_MEDIA_SIDE || width * height > pixels { return .None }
             return .Some((width, height))
         }
         // Tables, application data and comments may come first, nothing else.

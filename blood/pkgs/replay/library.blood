@@ -1,0 +1,328 @@
+namespace freemix.replay
+
+// How operators organise a store: marks and bins of events and reels, the
+// music under a reel, and one bounded undo history for all of it. Everything
+// here is part of the saved document.
+
+/// Changes that can be taken back, also after a restart.
+pub const LIBRARY_HISTORY: u64 = 32
+/// The oldest changes go first when all of them together take more than this as JSON.
+pub const LIBRARY_HISTORY_BYTES: u64 = 512 * 1024
+pub const MAX_RATING: u64 = 5
+pub const MAX_CUE_MS: u64 = 7_200_000
+pub const MAX_CUE_FADE_MS: u64 = 60_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EventColour { Red, Orange, Yellow, Green, Blue, Purple, Pink, Grey }
+
+/// An operator's judgement of an event. Rating 0 is unrated.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EventGrade {
+    pub rating: u64 = 0
+    pub colour: Option<EventColour> = .None
+    pub keeper: bool = false
+}
+
+pub fn EventGrade.is_empty(g: EventGrade) -> bool { g.rating == 0 && g.colour is .None && !g.keeper }
+
+pub fn ReplayEvent.graded(e: ReplayEvent) -> EventGrade { e.grade ?? EventGrade {} }
+
+/// The music under a reel. The ID stays while the reel keeps the same file.
+@derive(Eq, Show, std.Json)
+pub struct MusicCue {
+    pub id: u64
+    /// `/music/` and the place below the directory that the host allows. Never a path of the machine.
+    pub path: str
+    pub in_ms: u64 = 0
+    /// The end of the file without one.
+    pub out_ms: Option<u64> = .None
+    pub level_percent: u64 = 80
+    /// Percent of `level_percent` while a clip's own sound plays. 100 does not duck.
+    pub duck_percent: u64 = 25
+    pub fade_in_ms: u64 = 0
+    /// Ends with the reel, or with the music if that is shorter.
+    pub fade_out_ms: u64 = 1000
+    /// Plays the part between in and out again until the reel ends.
+    pub repeat: bool = false
+}
+
+pub const MUSIC_ROOT: str = "/music/"
+
+/// The file below `dir` that a cue's path names, or nothing for a path that leaves it.
+pub fn music_file(dir: str, path: str) -> Option<str> {
+    if !path.starts_with(MUSIC_ROOT) || path.len() > MAX_EXPORT_PATH_BYTES { return .None }
+    let rest = path[MUSIC_ROOT.len()..].clone()
+    for part in std.text.split(rest, "/") { if part.is_empty() || part.starts_with(".") { return .None } }
+    for b in std.bytes.of_str(rest) { if b < 32 || b == 127 || b == '\\' { return .None } }
+    .Some("${dir}/${rest}")
+}
+
+pub fn MusicCue.is_valid(c: MusicCue) -> bool {
+    if c.id == 0 || music_file("", c.path) is .None { return false }
+    if c.in_ms > MAX_CUE_MS || c.level_percent > 100 || c.duck_percent > 100 { return false }
+    if c.fade_in_ms > MAX_CUE_FADE_MS || c.fade_out_ms > MAX_CUE_FADE_MS { return false }
+    !(c.out_ms is .Some(out) && (out <= c.in_ms || out > MAX_CUE_MS))
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EventStep {
+    pub id: EventId
+    /// Where it stands among the events.
+    pub place: u64
+    pub before: Option<ReplayEvent>
+    pub after: Option<ReplayEvent>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BinStep {
+    pub id: FolderId
+    pub before: Option<EventFolder>
+    pub after: Option<EventFolder>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReelStep {
+    pub id: ReelId
+    pub before: Option<NamedReel>
+    pub after: Option<NamedReel>
+}
+
+/// Lists change only when an event in them is deleted.
+@derive(Eq, Show, std.Json)
+pub struct ListStep {
+    pub before: Vec<EventList>
+    pub before_overrides: Vec<ListOverrideEntry>
+    pub after: Vec<EventList>
+    pub after_overrides: Vec<ListOverrideEntry>
+}
+
+/// One operator change with everything that it touched.
+@derive(Eq, Show, std.Json)
+pub struct LibraryStep {
+    pub events: Vec<EventStep> = []
+    pub bins: Vec<BinStep> = []
+    pub reels: Vec<ReelStep> = []
+    pub lists: Option<ListStep> = .None
+    /// Recordings that a deleted event played.
+    pub recordings: Vec<RecordingRef> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LibraryHistory {
+    pub done: Vec<LibraryStep> = []
+    pub undone: Vec<LibraryStep> = []
+}
+
+/// What one change can touch, as it was before.
+pub struct LibraryBefore {
+    events: EventDatabase
+    reels: Vec<NamedReel>
+    recordings: Vec<RecordingRef>
+}
+
+pub fn LibraryBefore.of(s: ReplayState) -> LibraryBefore {
+    LibraryBefore { events: s.events.clone(), reels: s.reels.clone(), recordings: s.recordings.clone() }
+}
+
+priv fn event_place(db: EventDatabase, id: EventId) -> u64 { find_event_index(db, id) ?? db.events.len() }
+
+priv fn library_step(before: LibraryBefore, s: ReplayState) -> LibraryStep {
+    let out = LibraryStep {}
+    for e in before.events.events {
+        let now = EventDatabase.event(s.events, e.id)
+        if now is .Some(x) && x == e { continue }
+        out.events.push(EventStep { id: e.id, place: event_place(before.events, e.id), before: .Some(e.clone()), after: now.clone() })
+        if now is .Some(_) { continue }
+        for r in before.recordings {
+            if recorded_camera(r.input) is .Some(camera) && e.has_angle(camera) && r.range().overlaps(e.timeline) &&
+                !(out.recordings.any { x => x.segment == r.segment }) { out.recordings.push(r.clone()) }
+        }
+    }
+    for f in before.events.folders {
+        let now = EventDatabase.folder(s.events, f.id)
+        let same = if now is .Some(x) { x == f } else { false }
+        if !same { out.bins.push(BinStep { id: f.id, before: .Some(f.clone()), after: now.clone() }) }
+    }
+    for f in s.events.folders {
+        if EventDatabase.folder(before.events, f.id) is .None { out.bins.push(BinStep { id: f.id, before: .None, after: .Some(f.clone()) }) }
+    }
+    for r in before.reels {
+        let now = ReplayState.reel(s, r.id)
+        let same = if now is .Some(x) { x == r } else { false }
+        if !same { out.reels.push(ReelStep { id: r.id, before: .Some(r.clone()), after: now.clone() }) }
+    }
+    for r in s.reels {
+        if !(before.reels.any { x => x.id == r.id }) { out.reels.push(ReelStep { id: r.id, before: .None, after: .Some(r.clone()) }) }
+    }
+    if before.events.lists != s.events.lists || before.events.overrides != s.events.overrides {
+        out.lists = .Some(ListStep {
+            before: before.events.lists.clone(), before_overrides: before.events.overrides.clone()
+            after: s.events.lists.clone(), after_overrides: s.events.overrides.clone()
+        })
+    }
+    move out
+}
+
+priv fn LibraryStep.is_empty(x: LibraryStep) -> bool {
+    x.events.is_empty() && x.bins.is_empty() && x.reels.is_empty() && x.lists is .None
+}
+
+/// Notes a change, before the document is saved. A deleted event keeps its media until its step goes.
+pub fn ReplayState.remember(mut s: ReplayState, before: LibraryBefore) {
+    let step = library_step(before, s)
+    if step.is_empty() { return }
+    s.history.undone = []
+    s.history.done.push(move step)
+    ReplayState.trim_history(mut s)
+}
+
+/// Keeps the history within its limits. Media that only a dropped step held is released.
+pub fn ReplayState.trim_history(mut s: ReplayState) {
+    while s.history.done.len() > LIBRARY_HISTORY { let _ = s.history.done.try_remove(0) }
+    while !(s.history.done.is_empty() && s.history.undone.is_empty()) {
+        if std.json.encode<LibraryHistory>(s.history).len() <= LIBRARY_HISTORY_BYTES { break }
+        if s.history.done.try_remove(0) is .None { let _ = s.history.undone.try_remove(0) }
+    }
+    ReplayState.hold_deleted(mut s)
+}
+
+/// Events that are deleted now and can come back.
+pub fn ReplayState.deleted_events(s: ReplayState) -> Vec<ReplayEvent> {
+    let out: Vec<ReplayEvent> = []
+    for i in 0..s.history.done.len() {
+        // The newest step tells how it was last.
+        for e in s.history.done[s.history.done.len() - 1 - i].events {
+            if e.after is .None && e.before is .Some(old) && find_event_index(s.events, e.id) is .None &&
+                !(out.any { x => x.id == e.id }) { out.push(old.clone()) }
+        }
+    }
+    out
+}
+
+/// Makes protection agree with the history: deleted events hold their media, forgotten ones do not.
+pub fn ReplayState.hold_deleted(mut s: ReplayState) {
+    let deleted = ReplayState.deleted_events(s)
+    let gone: Vec<EventId> = []
+    for segment in s.catalog.segments {
+        for p in segment.protections {
+            let .Event(id) = p else { continue }
+            if find_event_index(s.events, id) is .Some(_) || (deleted.any { e => e.id == id }) || gone.contains(id) { continue }
+            gone.push(id)
+        }
+    }
+    for id in gone { RollingSegmentCatalog.release_reference(mut s.catalog, ProtectionRef.Event(id)) }
+    for e in deleted {
+        for angle in e.angles { let _ = RollingSegmentCatalog.protect_range(mut s.catalog, angle, e.timeline, ProtectionRef.Event(e.id)) }
+    }
+}
+
+/// Gives up the oldest deleted event that still holds media, with every older change. True if there was one.
+pub fn ReplayState.free_deleted(mut s: ReplayState) -> bool {
+    let at: Option<u64> = .None
+    for i in 0..s.history.done.len() {
+        if (s.history.done[i].events.any { e => e.after is .None }) {
+            at = .Some(i)
+            break
+        }
+    }
+    let .Some(last) = at else { return false }
+    for _ in 0..=last { let _ = s.history.done.try_remove(0) }
+    ReplayState.hold_deleted(mut s)
+    true
+}
+
+/// The step that undo or redo would make, and which way it goes.
+pub fn ReplayState.next_step(s: ReplayState, forward: bool) -> Option<LibraryStep> {
+    let from = if forward { s.history.undone } else { s.history.done }
+    if from.is_empty() { return .None }
+    .Some(from[from.len() - 1].clone())
+}
+
+@derive(Copy, Eq, Show)
+pub enum StepRefusal {
+    /// Something that the step touched is not what the step left.
+    Changed
+    /// The media of this event is gone.
+    NoMedia(EventId)
+    /// The result would not be valid, for example a reel over an event that was deleted since.
+    Invalid
+}
+
+/// Applies a step to events, bins, reels and lists, or changes nothing. The caller has entered the
+/// step's recordings already, checked limits, and saves afterwards.
+pub fn ReplayState.apply_step(mut s: ReplayState, forward: bool) fails { StepRefusal } {
+    let step = ReplayState.next_step(s, forward) ?? fail StepRefusal.Invalid
+    let next = s.clone()
+    for e in step.events {
+        let (from, to) = if forward { (e.before.clone(), e.after.clone()) } else { (e.after.clone(), e.before.clone()) }
+        if EventDatabase.event(next.events, e.id) != from { fail StepRefusal.Changed }
+        let at = find_event_index(next.events, e.id)
+        if at is .Some(i) { let _ = next.events.events.try_remove(i) }
+        let .Some(event) = to else { continue }
+        for angle in event.angles {
+            if RollingSegmentCatalog.coverage(next.catalog, angle, event.timeline).gaps.len() > 0 { fail StepRefusal.NoMedia(e.id) }
+        }
+        let rest = std.mem.take(mut next.events.events)
+        let place = std.num.min<u64>(at ?? e.place, rest.len())
+        for i in 0..=rest.len() {
+            if i == place { next.events.events.push(event.clone()) }
+            if i < rest.len() { next.events.events.push(rest[i].clone()) }
+        }
+    }
+    for b in step.bins {
+        let (from, to) = if forward { (b.before.clone(), b.after.clone()) } else { (b.after.clone(), b.before.clone()) }
+        if EventDatabase.folder(next.events, b.id) != from { fail StepRefusal.Changed }
+        if from is .Some(_) && to is .Some(folder) {
+            for f in mut next.events.folders { if f.id == b.id { f = folder.clone() } }
+        } else if to is .Some(folder) { next.events.folders.push(folder.clone()) } else { next.events.folders.retain { f => f.id != b.id } }
+    }
+    for r in step.reels {
+        let (from, to) = if forward { (r.before.clone(), r.after.clone()) } else { (r.after.clone(), r.before.clone()) }
+        if ReplayState.reel(next, r.id) != from { fail StepRefusal.Changed }
+        if to is .Some(reel) {
+            let put: Option<()> = try ReplayState.put_reel(mut next, reel)
+            if put is .None { fail StepRefusal.Invalid }
+        } else { next.reels.retain { x => x.id != r.id } }
+    }
+    if step.lists is .Some(l) {
+        let (from, from_marks, to, to_marks) = if forward { (l.before.clone(), l.before_overrides.clone(), l.after.clone(), l.after_overrides.clone()) }
+            else { (l.after.clone(), l.after_overrides.clone(), l.before.clone(), l.before_overrides.clone()) }
+        if next.events.lists != from || next.events.overrides != from_marks { fail StepRefusal.Changed }
+        next.events.lists = to.clone()
+        next.events.overrides = to_marks.clone()
+    }
+    for reel in next.reels {
+        if (try ReelTimeline.compile(reel.timeline, next.events)).is_err() { fail StepRefusal.Invalid }
+    }
+    if forward {
+        if next.history.undone.try_pop() is .Some(x) { next.history.done.push(move x) }
+    } else if next.history.done.try_pop() is .Some(x) { next.history.undone.push(move x) }
+    // Restored events are protected again; `hold_deleted` drops those that are gone now.
+    for e in next.events.events {
+        if !(step.events.any { x => x.id == e.id }) { continue }
+        for angle in e.angles { let _ = RollingSegmentCatalog.protect_range(mut next.catalog, angle, e.timeline, ProtectionRef.Event(e.id)) }
+    }
+    ReplayState.hold_deleted(mut next)
+    let valid: Option<()> = try ReplayState.validate(next)
+    if valid is .None { fail StepRefusal.Invalid }
+    s = move next
+}
+
+/// Adds a bin and answers its ID, which no bin had before.
+pub fn ReplayState.add_bin(mut s: ReplayState, name: str) -> FolderId fails { ReplayError } {
+    let newest = s.last_bin
+    for f in s.events.folders { newest = max_u64(newest, f.id.value) }
+    let id = FolderId.from_u64(newest + 1)?
+    EventDatabase.add_folder(mut s.events, EventFolder { id, name: name.clone() })?
+    s.last_bin = id.value
+    id
+}
+
+/// The cue for a reel: the one it has if the file is the same, else a new ID.
+pub fn ReplayState.cue_id(mut s: ReplayState, old: Option<MusicCue>, path: str) -> u64 {
+    if old is .Some(c) && c.path == path { return c.id }
+    let newest = s.last_cue
+    for r in s.reels { if r.music is .Some(c) { newest = max_u64(newest, c.id) } }
+    s.last_cue = newest + 1
+    s.last_cue
+}

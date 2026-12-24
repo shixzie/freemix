@@ -1,5 +1,9 @@
-/* Writes a text that it computes, "Lap 1:23.4", into field 1 of input 2. */
+/* Writes a text that it computes, "Lap 1:23.4", into field 1 of a title. */
 #include "freemix_v1.h"
+
+#ifndef TITLE
+#define TITLE 2
+#endif
 
 static char text[32];
 
@@ -21,5 +25,5 @@ FM_RUN {
     n += number(text + n, tenths % 600 / 10, 2);
     text[n++] = '.';
     n += number(text + n, tenths % 10, 1);
-    fm_title_text(FM_INPUT(2), 1, (int)text, n);
+    fm_title_text(FM_INPUT(TITLE), 1, (int)text, n);
 }

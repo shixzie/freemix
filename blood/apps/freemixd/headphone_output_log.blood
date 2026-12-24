@@ -140,11 +140,11 @@ priv fn output_index(log: OutputLog, key: str) -> u64 fails { OutputFault } {
     index
 }
 
-/// No shell, network or file: raw float stereo on stdin, one device out.
-priv fn headphone_args(index: u64) -> Vec<str> {
+/// No shell, network or file: raw float sound on stdin, one device out.
+priv fn headphone_args(index: u64, channels: u64 = 2) -> Vec<str> {
     ["-nostdin", "-hide_banner", "-nostats", "-loglevel", "repeat+debug",
         "-protocol_whitelist", "pipe", "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
-        "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+        "-f", "f32le", "-ar", "48000", "-ac", "${channels}", "-i", "pipe:0",
         "-af", "asetnsamples=n=${OUTPUT_PACKET}:p=0", "-c:a", "pcm_s16le",
         "-f", "audiotoolbox", "-list_devices", "true", "-audio_device_index", "${index}", "-"].to_vec()
 }

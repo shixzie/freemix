@@ -1,0 +1,491 @@
+namespace freemix.titles
+
+// Flash movies written here byte by byte, with results worked out by hand.
+// `tools/e2e/swf_reference.sh` compares movies of other programs.
+
+priv struct SwtBits { out: Vec<u8> = [], used: u64 = 0 }
+
+priv fn SwtBits.put(mut b: SwtBits, value: i64, size: u64) {
+    let raw = if value < 0 { (value + (1u64 << size).to_i64()).to_u64() } else { value.to_u64() }
+    for i in 0..size {
+        if b.used % 8 == 0 { b.out.push(0) }
+        let at = b.out.len() - 1
+        b.out[at] = b.out[at] | ((((raw >> (size - 1 - i)) & 1) << (7 - b.used % 8)).to_u8())
+        b.used += 1
+    }
+}
+
+priv fn SwtBits.align(mut b: SwtBits) { b.used = (b.used + 7) / 8 * 8 }
+
+priv fn SwtBits.le(mut b: SwtBits, value: u64, size: u64) {
+    b.align()
+    for i in 0..size { b.put(((value >> (8 * i)) & 255).to_i64(), 8) }
+}
+
+priv fn SwtBits.all(mut b: SwtBits, bytes: [u8]) {
+    b.align()
+    for v in bytes { b.put(v.to_i64(), 8) }
+}
+
+priv fn SwtBits.rect(mut b: SwtBits, x0: i64, x1: i64, y0: i64, y1: i64) {
+    b.align()
+    b.put(20, 5)
+    for v in [x0, x1, y0, y1] { b.put(v, 20) }
+    b.align()
+}
+
+priv fn SwtBits.matrix(mut b: SwtBits, a: f64, d: f64, skew: f64, x: i64, y: i64) {
+    b.align()
+    b.put(1, 1)
+    b.put(31, 5)
+    for v in [a, d] { b.put((v * 65_536.0).to_i64(), 31) }
+    b.put(1, 1)
+    b.put(31, 5)
+    for v in [skew, 0.0 - skew] { b.put((v * 65_536.0).to_i64(), 31) }
+    b.put(20, 5)
+    for v in [x, y] { b.put(v, 20) }
+    b.align()
+}
+
+priv enum SwtStep {
+    To { x: i64, y: i64 }
+    Set { left: i64, right: i64, line: i64 }
+    Line { x: i64, y: i64 }
+    Curve { cx: i64, cy: i64, x: i64, y: i64 }
+    Styles { fills: Vec<Vec<u8>>, lines: Vec<Vec<u8>> }
+}
+
+priv fn SwtBits.styles(mut b: SwtBits, fills: [Vec<u8>], lines: [Vec<u8>]) {
+    for list in [fills.to_vec(), lines.to_vec()] {
+        b.le(list.len(), 1)
+        for one in list { b.all(one) }
+    }
+    b.align()
+    b.put(4, 4)
+    b.put(4, 4)
+}
+
+priv fn SwtBits.steps(mut b: SwtBits, steps: [SwtStep]) {
+    for step in steps {
+        match step {
+            .To { x, y } => {
+                b.put(1, 6)
+                b.put(20, 5)
+                b.put(x, 20)
+                b.put(y, 20)
+            }
+            .Set { left, right, line } => {
+                b.put(14, 6)
+                for v in [left, right, line] { b.put(v, 4) }
+            }
+            .Line { x, y } => {
+                b.put(3, 2)
+                b.put(15, 4)
+                b.put(1, 1)
+                b.put(x, 17)
+                b.put(y, 17)
+            }
+            .Curve { cx, cy, x, y } => {
+                b.put(2, 2)
+                b.put(15, 4)
+                for v in [cx, cy, x, y] { b.put(v, 17) }
+            }
+            .Styles { fills, lines } => {
+                b.put(16, 6)
+                b.styles(fills, lines)
+            }
+        }
+    }
+    b.put(0, 6)
+    b.align()
+}
+
+priv fn sw_shape(id: u64, version: u64, fills: [Vec<u8>], lines: [Vec<u8>], steps: [SwtStep]) -> (u64, Vec<u8>) {
+    let b = SwtBits {}
+    b.le(id, 2)
+    b.rect(0, 400, 0, 400)
+    if version == 4 {
+        b.rect(0, 400, 0, 400)
+        b.le(0, 1)
+    }
+    b.styles(fills, lines)
+    b.steps(steps)
+    (match version { 1 => 2, 2 => 22, 3 => 32, _ => 83 }, b.out.clone())
+}
+
+/// The outside of a box, clockwise, with `fill` on the inside.
+priv fn sw_box(x: i64, y: i64, w: i64, h: i64, fill: i64) -> Vec<SwtStep> {
+    [.To { x, y }, .Set { left: 0, right: fill, line: 0 }, .Line { x: w, y: 0 }, .Line { x: 0, y: h }, .Line { x: 0 - w, y: 0 }, .Line { x: 0, y: 0 - h }]
+}
+
+priv fn sw_solid(r: u8, g: u8, b: u8) -> Vec<u8> { [0u8, r, g, b] }
+
+/// A shape of one white box, in `DefineShape`.
+priv fn sw_white(id: u64, x: i64, y: i64, w: i64, h: i64) -> (u64, Vec<u8>) { sw_shape(id, 1, [sw_solid(255, 255, 255)], [], sw_box(x, y, w, h, 1)) }
+
+/// `PlaceObject2` of a new thing. `tail` goes between the matrix and the end.
+priv fn sw_put(depth: u64, id: u64, x: i64, y: i64, clip: u64 = 0, tint: Vec<u8> = [], name: str = "") -> (u64, Vec<u8>) {
+    let b = SwtBits {}
+    b.le(6 + (if clip > 0 { 64 } else { 0 }) + (if tint.is_empty() { 0 } else { 8 }) + (if name.is_empty() { 0 } else { 32 }), 1)
+    b.le(depth, 2)
+    b.le(id, 2)
+    b.matrix(1.0, 1.0, 0.0, x, y)
+    b.all(tint)
+    if !name.is_empty() {
+        b.all(std.bytes.of_str(name))
+        b.le(0, 1)
+    }
+    if clip > 0 { b.le(clip, 2) }
+    (26, b.out.clone())
+}
+
+priv fn sw_tint(mul: [i64], add: [i64]) -> Vec<u8> {
+    let b = SwtBits {}
+    b.put(3, 2)
+    b.put(12, 4)
+    for v in mul { b.put(v, 12) }
+    for v in add { b.put(v, 12) }
+    b.out.clone()
+}
+
+priv fn sw_tags(tags: [(u64, Vec<u8>)]) -> Vec<u8> {
+    let b = SwtBits {}
+    for tag in tags {
+        b.le(tag.0 * 64 + std.num.min(tag.1.len(), 63), 2)
+        if tag.1.len() >= 63 { b.le(tag.1.len(), 4) }
+        b.all(tag.1)
+    }
+    b.out.clone()
+}
+
+priv const SW_SHOW: (u64, Vec<u8>) = (1, [])
+
+priv fn sw_sprite(id: u64, tags: [(u64, Vec<u8>)]) -> (u64, Vec<u8>) {
+    let b = SwtBits {}
+    b.le(id, 2)
+    b.le(1, 2)
+    b.all(sw_tags(tags))
+    b.all(sw_tags([SW_SHOW, (0, [])]))
+    (39, b.out.clone())
+}
+
+/// A stage of 20 by 20 pixels, with one frame that ends after `tags`.
+priv fn sw_movie(tags: [(u64, Vec<u8>)], frames: u64 = 1) -> Vec<u8> {
+    let b = SwtBits {}
+    b.rect(0, 400, 0, 400)
+    b.le(25 * 256, 2)
+    b.le(frames, 2)
+    b.all(sw_tags(tags))
+    b.all(sw_tags([SW_SHOW, (0, [])]))
+    let out: Vec<u8> = [70u8, 87, 83, 8]
+    for i in 0..4u64 { out.push((((b.out.len() + 8) >> (8 * i)) & 255).to_u8()) }
+    for v in b.out { out.push(v) }
+    out
+}
+
+priv fn sw_read(movie: [u8]) -> ArchivedTitle fails { ArchivedError } { import_swf(movie, SvgOptions { id: TemplateId.new(1), name: "Movie" }, TitleAssets.empty())? }
+
+priv fn sw_draw(tags: [(u64, Vec<u8>)]) -> freemix.types.RawVideo fails { ArchivedError, RenderError } {
+    let title = sw_read(sw_movie(tags))?
+    let scene = title.template.instantiate(TitleId.new(1)) catch { _ => fail RenderError.InvalidCanvas }
+    render_scene_hold(scene)?
+}
+
+test "swf import: one edge bounds two areas, and new styles lie on old ones" {
+    // Red and blue halves. The wall between them is drawn once, upward, with
+    // blue on its right and red on its left.
+    let halves: Vec<SwtStep> = [
+        .To { x: 0, y: 0 }, .Set { left: 0, right: 1, line: 0 }, .Line { x: 200, y: 0 }, .Set { left: 0, right: 2, line: 0 }, .Line { x: 200, y: 0 },
+        .Line { x: 0, y: 400 }, .Line { x: -200, y: 0 }, .Set { left: 1, right: 2, line: 0 }, .Line { x: 0, y: -400 },
+        .To { x: 200, y: 400 }, .Set { left: 0, right: 1, line: 0 }, .Line { x: -200, y: 0 }, .Line { x: 0, y: -400 },
+    ]
+    let red = Color.rgb(255, 0, 0)
+    let blue = Color.rgb(0, 0, 255)
+    let plain = sw_draw([sw_shape(1, 1, [sw_solid(255, 0, 0), sw_solid(0, 0, 255)], [], halves), sw_put(1, 1, 0, 0)])?
+    for y in 0..20u64 { for x in 0..20u64 { assert rgba_at(plain, x, y) == (if x < 10 { red } else { blue }) } }
+    // The same with a hole, whose edge runs either way, and a green box in later styles.
+    for way in [1i64, -1] {
+        let steps = halves.clone()
+        steps.push(.To { x: 40, y: 40 })
+        steps.push(if way > 0 { .Set { left: 1, right: 0, line: 0 } } else { .Set { left: 0, right: 1, line: 0 } })
+        let turn = if way > 0 { [(80i64, 0i64), (0, 80), (-80, 0), (0, -80)] } else { [(0i64, 80i64), (80, 0), (0, -80), (-80, 0)] }
+        for (x, y) in turn { steps.push(.Line { x, y }) }
+        steps.push(.Styles { fills: [sw_solid(0, 255, 0)], lines: [] })
+        for step in sw_box(240, 40, 80, 80, 1) { steps.push(step.clone()) }
+        let v = sw_draw([sw_shape(1, 2, [sw_solid(255, 0, 0), sw_solid(0, 0, 255)], [], steps), sw_put(1, 1, 0, 0)])?
+        assert rgba_at(v, 3, 3).a == 0 && rgba_at(v, 1, 1) == red && rgba_at(v, 7, 3) == red && rgba_at(v, 13, 3) == Color.rgb(0, 255, 0) && rgba_at(v, 17, 3) == blue
+    }
+    // A curve: the parabola with its control point at the corner passes the middle of both.
+    let curve: Vec<SwtStep> = [.To { x: 0, y: 0 }, .Set { left: 0, right: 1, line: 0 }, .Curve { cx: 400, cy: 0, x: 0, y: 400 }, .Line { x: -400, y: 0 }, .Line { x: 0, y: -400 }]
+    let bent = sw_draw([sw_shape(1, 1, [sw_solid(255, 255, 255)], [], curve), sw_put(1, 1, 0, 0)])?
+    assert rgba_at(bent, 13, 6).a == 255 && rgba_at(bent, 16, 3).a == 0 && rgba_at(bent, 18, 18).a == 255
+}
+
+test "swf import: lines keep a pixel, and their ends and corners" {
+    // Four pixels wide, and one that is thinner than a pixel.
+    let steps: Vec<SwtStep> = [.To { x: 100, y: 200 }, .Set { left: 0, right: 0, line: 1 }, .Line { x: 200, y: 0 }, .To { x: 0, y: 50 }, .Set { left: 0, right: 0, line: 2 }, .Line { x: 400, y: 0 }]
+    let round = sw_draw([sw_shape(1, 1, [], [[80u8, 0, 255, 255, 255], [1u8, 0, 255, 0, 0]], steps), sw_put(1, 1, 0, 0)])?
+    assert sf_white(round, 9) == "4-16" || sf_white(round, 9) == "5-15"
+    assert sv_row(round, 2, 5, 6) == [255] && sv_row(round, 1, 5, 6) == [0] && sv_row(round, 3, 5, 6) == [0]
+    // `DefineShape4`: 1 is no cap and 2 a square one.
+    for (cap, row) in [(1u8, "5-15"), (2, "3-17")] {
+        let line: Vec<u8> = [80u8, 0, cap * 64, cap, 255, 255, 255, 255]
+        assert sf_white(sw_draw([sw_shape(1, 4, [], [line], steps[0..3]), sw_put(1, 1, 0, 0)])?, 9) == row
+    }
+}
+
+test "swf import: gradients and pictures fill in their own space" {
+    // From black at the left to white at the right: the square of a gradient is
+    // 32768 units wide.
+    let b = SwtBits {}
+    b.le(0x10, 1)
+    b.matrix(400.0 / 32_768.0, 1.0, 0.0, 200, 0)
+    b.le(2, 1)
+    b.all([0u8, 0, 0, 0, 255, 255, 255, 255])
+    let v = sw_draw([sw_shape(1, 1, [b.out.clone()], [], sw_box(0, 0, 400, 400, 1)), sw_put(1, 1, 0, 0)])?
+    for x in 0..20u64 {
+        let want = ((x * 2 + 1) * 255 / 40).to_i64()
+        let got = rgba_at(v, x, 9).r.to_i64()
+        assert got - want <= 2 && want - got <= 2
+    }
+    // Two by one pixels: a palette, plain colors and half-clear red.
+    let whole = [std.compress.deflate.deflate_zlib([255u8, 0, 0, 0, 0, 255, 0, 1, 0, 0]), std.compress.deflate.deflate_zlib([0u8, 255, 0, 0, 0, 0, 0, 255]),
+        std.compress.deflate.deflate_zlib([128u8, 128, 0, 0, 255, 0, 0, 255])]
+    for i in 0..3u64 {
+        let p = SwtBits {}
+        p.le(7, 2)
+        p.le(if i == 0 { 3 } else { 5 }, 1)
+        p.le(2, 2)
+        p.le(1, 2)
+        if i == 0 { p.le(1, 1) }
+        p.all(whole[i])
+        let pixels = (if i == 2 { 36u64 } else { 20 }, p.out.clone())
+        for (kind, right) in [(0x43u64, 255u8), (0x42, 0)] {
+            let f = SwtBits {}
+            f.le(kind, 1)
+            f.le(7, 2)
+            // Each of its pixels is five of the stage wide.
+            f.matrix(100.0, 400.0, 0.0, 0, 0)
+            let area = if kind == 0x42 { 400i64 } else { 200 }
+            let d = sw_draw([pixels.clone(), sw_shape(1, 1, [f.out.clone()], [], sw_box(0, 0, area, 400, 1)), sw_put(1, 1, 0, 0)])?
+            assert rgba_at(d, 2, 9) == Color.new(255, 0, 0, if i == 2 { 128 } else { 255 }) && rgba_at(d, 7, 9) == Color.rgb(0, 0, 255)
+            // Repeated, or not there.
+            assert rgba_at(d, 12, 9) == (if kind == 0x42 { rgba_at(d, 2, 9) } else { COLOR_TRANSPARENT })
+        }
+    }
+}
+
+test "swf import: depth, masks, colors, sprites and buttons make up the first frame" {
+    let a = sw_white(1, 0, 0, 100, 400)
+    let red = sw_shape(2, 1, [sw_solid(255, 0, 0)], [], sw_box(0, 0, 400, 100, 1))
+    // The lower depth is behind, whatever comes first in the file.
+    let v = sw_draw([a.clone(), red.clone(), sw_put(5, 1, 0, 0), sw_put(3, 2, 0, 0)])?
+    assert rgba_at(v, 2, 2) == COLOR_WHITE && rgba_at(v, 9, 2) == Color.rgb(255, 0, 0)
+    // A depth in use is not taken; a removed one is; a move keeps what it does not name.
+    let gone: (u64, Vec<u8>) = (28, [5u8, 0])
+    let shift = SwtBits {}
+    shift.le(5, 1)
+    shift.le(5, 2)
+    shift.matrix(1.0, 1.0, 0.0, 200, 0)
+    assert sf_white(sw_draw([a.clone(), red.clone(), sw_put(5, 1, 0, 0), sw_put(5, 2, 0, 0)])?, 9) == "0-5"
+    assert rgba_at(sw_draw([a.clone(), red.clone(), sw_put(5, 1, 0, 0), gone.clone(), sw_put(5, 2, 0, 0)])?, 2, 2) == Color.rgb(255, 0, 0)
+    assert sf_white(sw_draw([a.clone(), sw_put(5, 1, 0, 0), (26, shift.out.clone())])?, 9) == "10-15"
+    // A mask reaches up to its depth and no farther.
+    let all = sw_white(4, 0, 0, 400, 400)
+    let cut = sw_draw([a.clone(), all.clone(), red.clone(), sw_put(1, 1, 100, 0, 3), sw_put(2, 4, 0, 0), sw_put(4, 2, 0, 0)])?
+    assert sf_white(cut, 9) == "5-10" && rgba_at(cut, 15, 2) == Color.rgb(255, 0, 0)
+    // Half as bright with blue added; then half clear, inside a sprite.
+    let tint = sw_tint([128, 128, 128, 256], [0, 0, 100, 0])
+    let half = sw_tint([256, 256, 256, 128], [0, 0, 0, 0])
+    assert rgba_at(sw_draw([all.clone(), sw_put(1, 4, 0, 0, 0, tint)])?, 3, 3) == Color.rgb(128, 128, 228)
+    let sprite = sw_sprite(9, [sw_put(1, 1, 40, 0, 0, tint)])
+    let inside = sw_draw([a.clone(), sprite, sw_put(1, 9, 60, 0, 0, half)])?
+    assert rgba_at(inside, 6, 3) == Color.new(128, 128, 228, 128) && rgba_at(inside, 4, 3).a == 0
+    // A button shows what it has for rest, not what it has for a press.
+    let button = SwtBits {}
+    button.le(8, 2)
+    for (flags, x) in [(1u64, 0i64), (4, 200)] {
+        button.le(flags, 1)
+        button.le(1, 2)
+        button.le(1, 2)
+        button.matrix(1.0, 1.0, 0.0, x, 0)
+    }
+    button.le(0, 1)
+    assert sf_white(sw_draw([a.clone(), (7, button.out.clone()), sw_put(1, 8, 0, 0)])?, 9) == "0-5"
+}
+
+/// `DefineFont2` of one letter, `a`: a square of half an em on the line.
+priv fn sw_font(id: u64, letters: u64) -> (u64, Vec<u8>) {
+    let glyph = SwtBits {}
+    glyph.put(1, 4)
+    glyph.put(0, 4)
+    glyph.put(5, 6)
+    glyph.put(20, 5)
+    glyph.put(0, 20)
+    glyph.put(0, 20)
+    glyph.put(1, 1)
+    for (x, y) in [(0i64, -512i64), (512, 0), (0, 512), (-512, 0)] {
+        glyph.put(3, 2)
+        glyph.put(15, 4)
+        glyph.put(1, 1)
+        glyph.put(x, 17)
+        glyph.put(y, 17)
+    }
+    glyph.put(0, 6)
+    glyph.align()
+    let b = SwtBits {}
+    b.le(id, 2)
+    b.le(0x84, 1)
+    b.le(0, 1)
+    b.le(3, 1)
+    b.all(std.bytes.of_str("Box"))
+    b.le(letters, 2)
+    if letters > 0 {
+        b.le(4, 2)
+        b.le(4 + glyph.out.len(), 2)
+        b.all(glyph.out)
+        b.le(97, 2)
+        for v in [800u64, 200, 0, 1_024] { b.le(v, 2) }
+    }
+    (48, b.out.clone())
+}
+
+priv fn sw_field(id: u64, font: u64, align: u64, text: str) -> (u64, Vec<u8>) {
+    let b = SwtBits {}
+    b.le(id, 2)
+    b.rect(-40, 360, -40, 200)
+    b.le(0x85, 1)
+    b.le(0x22, 1)
+    b.le(font, 2)
+    b.le(80, 2)
+    b.all([255u8, 255, 255, 255])
+    b.le(align, 1)
+    b.all([0u8; 8])
+    b.le(0, 1)
+    b.all(std.bytes.of_str(text))
+    b.le(0, 1)
+    (37, b.out.clone())
+}
+
+test "swf import: letters of the file become outlines and others stay text" {
+    let t = SwtBits {}
+    t.le(5, 2)
+    t.rect(0, 400, 0, 400)
+    t.matrix(1.0, 1.0, 0.0, 20, 0)
+    t.le(4, 1)
+    t.le(12, 1)
+    // Font, color and both offsets; then three letters, the second farther away.
+    t.le(0x8f, 1)
+    t.le(3, 2)
+    t.all([255u8, 255, 255])
+    t.le(20, 2)
+    t.le(200, 2)
+    t.le(80, 2)
+    t.le(3, 1)
+    for step in [80i64, 160, 80] {
+        t.put(0, 4)
+        t.put(step, 12)
+    }
+    t.le(0, 1)
+    let v = sw_draw([sw_font(3, 1), (11, t.out.clone()), sw_put(1, 5, 0, 0)])?
+    // Letters of 80 units are squares of two pixels, that stand on y = 10.
+    assert sf_white(v, 9) == "2-4 6-8 14-16" && sf_white(v, 8) == "2-4 6-8 14-16" && sf_white(v, 10) == "" && sf_white(v, 7) == ""
+    // A field: gutters of two pixels are inside its box; the line stands 0.78 em below.
+    let words = "<p align='left'><font face='Box'>a&#97;</font></p>"
+    assert (try sw_read(sw_movie([sw_font(3, 1), sw_field(6, 3, 0, words), sw_put(1, 6, 0, 0)]))).is_ok()
+    for (align, row) in [(0u64, "0-2 4-6"), (1, "8-10 12-14"), (2, "4-6 8-10")] {
+        let shown = sw_draw([sw_font(3, 1), sw_field(6, 3, align, "<p>aa</p>"), sw_put(1, 6, 0, 0)])?
+        assert sf_white(shown, 2) == row || sf_white(shown, 1) == row
+    }
+    // Without letters in the file it is a text element with the font's name.
+    let title = sw_read(sw_movie([sw_font(3, 0), sw_field(6, 3, 2, "<p>Anna &amp; Bo</p><p>Live</p>"), sw_put(1, 6, 40, 0, 0, [], "guest")]))?
+    let element = title.template.elements[0]
+    let .Text { runs, .. } = element.kind else { assert false; return }
+    assert runs[0].text == "Anna & Bo\nLive" && runs[0].font_family == "Box" && element.style.alignment.horizontal == .Center
+    assert title.fonts == [ArchivedFont { family: "Box", weight: .Regular }] && title.design.is_some()
+    assert title.report.findings.map({ f => f.message() }).contains("differs: guest: its letters are not in the file, so its font and line breaks may differ")
+}
+
+test "swf import: what is lost is named, and what cannot be read is refused" {
+    let a = sw_white(1, 0, 0, 100, 400)
+    let morph: (u64, Vec<u8>) = (46, [2u8, 0, 0, 0])
+    let title = sw_read(sw_movie([a.clone(), morph, (12, [7u8, 0]), (14, [9u8, 0, 0]), (9, [1u8, 2, 255]), sw_put(1, 1, 0, 0), sw_put(2, 2, 0, 0), sw_put(3, 60, 0, 0)], 30))?
+    let said = title.report.findings.map { f => f.message() }
+    assert said.contains("left out: only the first of 30 frames was imported")
+    assert said.contains("left out: a morphing shape")
+    assert said.contains("left out: its sound")
+    assert said.contains("blocked: ActionScript 1 or 2 code")
+    assert said.contains("left out: something that the file does not define before its first frame")
+    assert said.contains("differs: the stage color #0102ff is not drawn, so the title is transparent there")
+    assert title.report.importable
+    assert title.template.elements.len() == 1
+    assert title.template.elements[0].name .contains("shape 1")
+    // Nothing on the first frame, and a movie packed in a way that is not read.
+    let blank = sw_movie([a.clone(), SW_SHOW, sw_put(1, 1, 0, 0)])
+    assert (try sw_read(blank)) is .Err(.Unsupported { detail }) && detail.contains("first frame")
+    assert !inspect_swf(blank)?.importable && inspect_swf(sw_movie([a.clone(), sw_put(1, 1, 0, 0)]))?.importable
+    let packed = sw_movie([a.clone(), sw_put(1, 1, 0, 0)])
+    packed[0] = 90
+    assert (try sw_read(packed)) is .Err(.Unsupported { detail }) && detail.contains("ZWS")
+}
+
+test "swf import: sprites in themselves, floods of sprites and huge pictures stop early" {
+    let a = sw_white(1, 0, 0, 100, 400)
+    let own = sw_sprite(2, [sw_put(1, 2, 0, 0)])
+    assert (try sw_read(sw_movie([a.clone(), own.clone(), sw_put(1, 2, 0, 0)]))) is .Err(.Limit { .. })
+    // The same through a mask, which walks sprites in another way.
+    assert (try sw_read(sw_movie([a.clone(), own.clone(), sw_put(1, 2, 0, 0, 5), sw_put(2, 1, 0, 0)]))) is .Err(.Limit { .. })
+    // Forty of forty of forty … of one shape.
+    let tags: Vec<(u64, Vec<u8>)> = [a.clone()]
+    for level in 0..8u64 {
+        let inner: Vec<(u64, Vec<u8>)> = []
+        for i in 0..40u64 { inner.push(sw_put(i + 1, level + 1, 0, 0)) }
+        tags.push(sw_sprite(level + 2, inner))
+    }
+    tags.push(sw_put(1, 9, 0, 0))
+    assert (try sw_read(sw_movie(tags))) is .Err(.Limit { .. })
+    // A picture that claims more pixels than it may have, or than it brings.
+    for (side, big) in [(60_000u64, true), (1_000, false)] {
+        let p = SwtBits {}
+        p.le(7, 2)
+        p.le(5, 1)
+        p.le(side, 2)
+        p.le(side, 2)
+        p.all(std.compress.deflate.deflate_zlib([0u8; 16]))
+        let answer = try sw_read(sw_movie([(20, p.out.clone()), sw_put(1, 7, 0, 0)]))
+        assert if big { answer is .Err(.Limit { .. }) } else { answer is .Err(.Malformed { .. }) }
+    }
+}
+
+test "swf import: a damaged movie is refused or drawn, and never stops the program" {
+    let pixels = SwtBits {}
+    pixels.le(7, 2)
+    pixels.le(5, 1)
+    pixels.le(2, 2)
+    pixels.le(1, 2)
+    pixels.all(std.compress.deflate.deflate_zlib([0u8, 255, 0, 0, 0, 0, 0, 255]))
+    let fill = SwtBits {}
+    fill.le(0x40, 1)
+    fill.le(7, 2)
+    fill.matrix(100.0, 400.0, 0.1, 0, 0)
+    let steps = sw_box(0, 0, 300, 300, 1)
+    steps.push(.Curve { cx: 30, cy: 40, x: 50, y: -60 })
+    steps.push(.Styles { fills: [sw_solid(1, 2, 3)], lines: [[40u8, 0, 9, 9, 9]] })
+    let movie = sw_movie([(20, pixels.out.clone()), sw_shape(1, 2, [fill.out.clone(), sw_solid(9, 9, 9)], [[20u8, 0, 1, 2, 3]], steps), sw_font(3, 1), sw_field(6, 3, 2, "<p>aa</p>"),
+        sw_sprite(9, [sw_put(1, 1, 0, 0), sw_put(2, 6, 0, 0)]), sw_put(1, 1, 0, 0, 3), sw_put(2, 9, 10, 0, 0, sw_tint([200, 100, 50, 200], [1, 2, 3, 4]), "one"), sw_put(4, 1, 0, 0)], 2)
+    assert sw_read(movie)?.template.elements.len() > 0
+    let seed: u64 = 5
+    let drawn: u64 = 0
+    for at in 8..movie.len() {
+        for _ in 0..2 {
+            let bytes = movie.clone()
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[at] = (seed / 65_536 % 256).to_u8()
+            let title = sw_read(bytes) catch { _ => continue }
+            drawn += 1
+            let _ = render_scene_hold(title.template.instantiate(TitleId.new(1))?)?
+        }
+        assert (try sw_read(movie[0..at])).is_err()
+    }
+    assert drawn > 100
+}

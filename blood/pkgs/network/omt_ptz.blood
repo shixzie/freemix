@@ -1,0 +1,95 @@
+namespace freemix.network
+
+// Camera control inside an OMT connection, as in the OMT metadata document:
+//   <OMTPTZ Protocol="VISCA" Sequence="22" Command="8101040700FF" />
+//   <OMTPTZ Protocol="VISCA" Sequence="22" Reply="9041FF" />
+// A VISCA-over-IP datagram says the same: two bytes of type, two of length,
+// four of sequence, then the message. These turn one into the other. A source
+// may also name a camera's address in such a text. That is never followed:
+// only an approval at launch chooses where anything is sent.
+
+/// Header and the longest VISCA message.
+pub const OMT_PTZ_DATAGRAM: u64 = 24
+priv const OMT_PTZ_HEADER: u64 = 8
+
+/// The message of a well-formed datagram: from its first byte with the top bit
+/// set to the only 0xFF, at the end.
+priv fn omt_visca_ok(message: [u8]) -> bool {
+    if message.len() < 3 || message.len() > OMT_PTZ_DATAGRAM - OMT_PTZ_HEADER || message[0] < 0x80 { return false }
+    for i in 0..message.len() { if (message[i] == 0xFF) != (i + 1 == message.len()) { return false } }
+    true
+}
+
+priv fn omt_ptz_declared(d: [u8]) -> bool {
+    d.len() > OMT_PTZ_HEADER && d.len() <= OMT_PTZ_DATAGRAM && d[2].to_u64() * 256 + d[3].to_u64() == d.len() - OMT_PTZ_HEADER
+}
+
+/// A command or inquiry as the text for the source. None for anything else.
+pub fn omt_ptz_text(datagram: [u8]) -> Option<str> {
+    if !omt_ptz_declared(datagram) || datagram[0] != 0x01 || (datagram[1] != 0x00 && datagram[1] != 0x10) { return .None }
+    let message = datagram[OMT_PTZ_HEADER..]
+    if !omt_visca_ok(message) { return .None }
+    let sequence: u64 = 0
+    for i in 4..8 { sequence = sequence * 256 + datagram[i].to_u64() }
+    let digits = "0123456789ABCDEF"
+    let hex: Vec<u8> = []
+    for b in message {
+        hex.push(digits.byte((b >> 4).to_u64()))
+        hex.push(digits.byte((b & 15).to_u64()))
+    }
+    let text = std.text.from_utf8(hex) catch { _ => return .None }
+    .Some("<OMTPTZ Protocol=\"VISCA\" Sequence=\"${sequence}\" Command=\"${text}\" />")
+}
+
+/// VISCA over IP begins with a request to count from zero. An OMT connection
+/// has no such thing, so it is answered on this side of it.
+pub fn omt_ptz_reset(datagram: [u8]) -> Option<Vec<u8>> {
+    if !omt_ptz_declared(datagram) || datagram.len() != 9 || datagram[0] != 0x02 || datagram[1] != 0x00 || datagram[8] != 0x01 { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(datagram)
+    out[1] = 0x01
+    .Some(move out)
+}
+
+priv fn omt_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    .None
+}
+
+/// A source's answer as a datagram.
+pub fn omt_ptz_reply(xml: str) -> Option<Vec<u8>> {
+    let text = xml.trim()
+    if text.len() > 256 || !text.starts_with("<OMTPTZ ") || omt_attribute(text, " Protocol") != .Some("VISCA") { return .None }
+    let .Some(reply) = omt_attribute(text, " Reply") else { return .None }
+    let .Some(count) = omt_attribute(text, " Sequence") else { return .None }
+    if count.is_empty() || count.len() > 10 || reply.len() % 2 != 0 || reply.len() > 2 * (OMT_PTZ_DATAGRAM - OMT_PTZ_HEADER) { return .None }
+    let sequence: u64 = 0
+    for b in std.bytes.of_str(count) {
+        if b < '0' || b > '9' { return .None }
+        sequence = sequence * 10 + (b - '0').to_u64()
+    }
+    if sequence > std.u32.MAX.to_u64() { return .None }
+    let out: Vec<u8> = [0x01, 0x11, 0x00, (reply.len() / 2).to_u8()]
+    for shift in [24u64, 16, 8, 0] { out.push((sequence >> shift & 255).to_u8()) }
+    for i in 0..reply.len() / 2 {
+        let .Some(high) = omt_hex(reply.byte(i * 2)) else { return .None }
+        let .Some(low) = omt_hex(reply.byte(i * 2 + 1)) else { return .None }
+        out.push(high * 16 + low)
+    }
+    if !omt_visca_ok(out[OMT_PTZ_HEADER..]) { return .None }
+    .Some(move out)
+}
+
+/// Sends one text to an input's source. False when it was not queued.
+pub fn OmtHub.say(mut h: OmtHub, id: u64, xml: str) -> bool {
+    for row in mut h.inputs { if row.id == id { return row.intake.status().phase == .Connected && row.intake.say(xml) } }
+    false
+}
+
+/// The next text of an input's source that the connection itself did not use.
+pub fn OmtHub.take_text(mut h: OmtHub, id: u64) -> Option<str> {
+    for row in mut h.inputs { if row.id == id { return row.intake.take_text() } }
+    .None
+}

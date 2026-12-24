@@ -10,13 +10,14 @@ priv fn agent_author_specs(mut out: Vec<AgentSpec>) {
     au_grade_specs(mut out)
     au_overlay_specs(mut out)
     au_dsp_specs(mut out)
+    au_route_specs(mut out)
 }
 
 /// Asked before the other families: `scenes.` belongs to the layer methods,
 /// apart from these four.
 priv fn agent_author_owns(path: str) -> bool {
     path is "scenes.create" | "scenes.rename" | "scenes.duplicate" | "scenes.remove" ||
-        path.starts_with("grades.") || path.starts_with("overlayDesk.") || path.starts_with("dsp.")
+        path.starts_with("grades.") || path.starts_with("overlayDesk.") || path.starts_with("dsp.") || path.starts_with("audioRoutes.")
 }
 
 /// The ranges in the specs are checked first, so no conversion below can trap.
@@ -26,6 +27,7 @@ priv fn agent_author_plan(path: str, args: std.json.Value, id: str) -> AgentPlan
     if path.starts_with("grades.") { return au_grade_plan(path, args, id)? }
     if path.starts_with("overlayDesk.") { return au_overlay_plan(path, args, id)? }
     if path.starts_with("dsp.") { return au_dsp_plan(path, args, id)? }
+    if path.starts_with("audioRoutes.") { return au_route_plan(path, args, id)? }
     fail agent_unsupported()
 }
 
@@ -55,6 +57,12 @@ priv fn agent_author_reply(path: str, args: std.json.Value, id: str, server: fre
             let .Ask(.DspDeskRequest(asked)) = agent_author_plan(path, args, id)? else { fail gx_mismatch() }
             if m.server != server || (try m.validate()).is_err() || m.state.input != asked.query.input || m.state.bus != asked.query.bus { fail gx_mismatch() }
             let data = au_dsp_data(m.state)?
+            .Some(AgentReply { revision: m.revision, data: move data })
+        },
+        .AudioRoutes(m) => {
+            if m.request_id != id { return .None }
+            if path != "audioRoutes.get" || m.server != server || (try m.validate()).is_err() { fail gx_mismatch() }
+            let data = au_routes_data(m)?
             .Some(AgentReply { revision: m.revision, data: move data })
         },
         .Error(e) => {

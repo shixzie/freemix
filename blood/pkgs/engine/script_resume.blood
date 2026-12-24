@@ -15,8 +15,8 @@ pub enum ScriptResumeIssue {
     SourceChanged
     InvalidSource
     InvalidState
-    /// It ran when the process ended and cannot go on: the memory of a module
-    /// is not saved.
+    /// It ran when the process ended and cannot go on: the memory of its
+    /// module was not saved at that point.
     Interrupted
 }
 
@@ -42,6 +42,27 @@ pub struct ScriptHeldRun {
     pub verbs: Vec<freemix.script.Verb>
     /// Names this row of this opening of the project.
     pub ticket: str
+    /// The memory of a module. Then `row` has no path and no variables.
+    pub module: Option<ScriptHeldModule> = .None
+}
+
+@derive(Eq, Show)
+pub struct ScriptHeldModule {
+    /// How the project names the run. It stays there while the run is held.
+    pub saved: freemix.model.ScriptRun
+    pub state: freemix.script.WasmRun
+}
+
+/// What a file says about the saved memory of a run.
+@derive(Eq, Show)
+pub struct ScriptModuleClaim {
+    pub row: freemix.model.ScriptRun
+    pub sha256: str
+    /// Fingerprint of the compiled module that made the memory.
+    pub code: u64
+    pub public_only: bool
+    /// What was left of the `wait` when it was held before.
+    pub left: Option<u32>
 }
 
 @derive(Eq, Show)
@@ -194,6 +215,41 @@ pub fn hold_saved_scripts(project: freemix.model.Project, opening: str) -> Scrip
     held
 }
 
+/// Holds a module run whose memory was saved, if the project shows that run
+/// at that `wait` and still has the module. `bytes` are not trusted. Gives
+/// the frames left of the `wait`.
+pub fn ScriptHeld.hold_module(mut held: ScriptHeld, project: freemix.model.Project, opening: str, modules: ScriptModules,
+    claim: ScriptModuleClaim, bytes: Vec<u8>) -> Option<u32> {
+    let row = claim.row
+    if !project.script_run.runs.contains(row) || held.index(row.script).is_some() { return .None }
+    let source: Option<str> = .None
+    for script in project.scripts { if script.id == row.script { source = .Some(script.source.clone()) } }
+    let .Some(text) = source else { return .None }
+    let .Some(at) = modules.index(claim.sha256) else { return .None }
+    let module = modules.loaded[at]
+    let longest = freemix.script.script_limits(project.settings.frame_rate).wait_frames
+    if module.manifest != text || module.code != claim.code || row.due_frame <= row.started_frame ||
+        row.due_frame - row.started_frame > longest.to_u64() { return .None }
+    let .Some(state) = module.restore(bytes.view_of()) else { return .None }
+    let .Ok(program) = freemix.script.parse(text) else { return .None }
+    let wait = (row.due_frame - row.started_frame).to_u32()
+    let saved = freemix.model.ScriptResume {
+        script: row.script, source_sha256: script_source_digest(text), public_only: claim.public_only, wait, left: wait,
+        counting_from: .Some(row.started_frame), path: [], instructions: 0, actions: 0, waits: state.waits, wait_total: wait,
+    }
+    if claim.left is .Some(left) {
+        saved.left = std.num.min(left, wait)
+        saved.counting_from = .None
+    } else { saved.hold(project.playlist.observed_frame) }
+    let left = saved.left
+    let refused: Vec<ScriptHeldRefusal> = []
+    for note in held.refused { if note.script != row.script { refused.push(note.clone()) } }
+    held.refused = refused
+    held.rows.push(ScriptHeldRun { row: saved, source: text, line: 1, verbs: program.verbs(), ticket: "${opening}-${row.script}",
+        module: .Some(ScriptHeldModule { saved: row, state }) })
+    .Some(left)
+}
+
 pub fn ScriptHeld.index(held: ScriptHeld, script: u64) -> Option<u64> {
     for i in 0..held.rows.len() { if held.rows[i].row.script == script { return .Some(i) } }
     .None
@@ -243,7 +299,7 @@ pub fn saved_script_runs(show: ShowState, grants: ScriptGrants, held: ScriptHeld
         if grant.refused || grant.script != run.script || show.scripts[at].source != grant.source { continue }
         out.push(script_state_to_save(run, waiting, grant, show.current_frame))
     }
-    for run in held.rows { if run.current(show) { out.push(run.row.clone()) } }
+    for run in held.rows { if run.module.is_none() && run.current(show) { out.push(run.row.clone()) } }
     out.sort_by_key { row => row.script }
     out
 }
@@ -264,7 +320,8 @@ pub fn script_hold_unsaved(saved: freemix.model.Project, held: ScriptHeld) -> bo
 pub fn start_held_run(mut show: ShowState, mut grants: ScriptGrants, held: ScriptHeldRun, frame: u64, public_only: bool,
     allowed: freemix.script.CapabilitySet)
     -> Result<u64, freemix.command.Rejection> {
-    if check_script_resume(held.row, held.source, show.frame_rate) is .Err(issue) {
+    // A module was checked with its memory when it was held.
+    if held.module.is_none() && check_script_resume(held.row, held.source, show.frame_rate) is .Err(issue) {
         return .Err(reject_conflict("script", issue.token(), "the saved run of script ${held.row.script} cannot be resumed"))
     }
     if show.next_run == std.u64.MAX {
@@ -273,9 +330,13 @@ pub fn start_held_run(mut show: ShowState, mut grants: ScriptGrants, held: Scrip
     admit_script_run(mut show, held.row.script)?
     let run = show.next_run
     show.next_run += 1
+    // For a module the `wait` starts again with what is left of it, so that
+    // the project shows on which frame its memory was as it is.
+    let frames = if held.module.is_some() { std.num.max(held.row.left, 1u32) } else { held.row.wait }
+    let left = if held.module.is_some() { frames } else { held.row.left }
     show.script_runs.push(ShowScriptRun {
-        run, script: held.row.script, due_frame: frame.saturating_add(held.row.left.to_u64()), waiting: true,
-        suspension: .Some(freemix.script.Suspension { frames: held.row.wait, state: script_state_from_saved(held.row) }),
+        run, script: held.row.script, due_frame: frame.saturating_add(left.to_u64()), waiting: true,
+        suspension: .Some(freemix.script.Suspension { frames, state: script_state_from_saved(held.row) }),
         fault: .None,
     })
     grants.forget(run)

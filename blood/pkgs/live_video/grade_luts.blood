@@ -110,10 +110,10 @@ fn GradeLuts.grade_rgba8(mut g: GradeLuts, grading: freemix.model.ProjectGrading
 }
 
 fn GradeLuts.grade_working(mut g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade,
-    signal: freemix.color.FloatSignal, mut row: [f32]) fails { VideoError } {
+    signal: freemix.color.FloatSignal, mut p: freemix.compositor.FloatPicture) needs { Bands } fails { VideoError } {
     let at = g.compiled(grade)?
-    if g.place(grading, grade) is .Some(n) { g.grades[at].made.apply_working_row(g.luts[n].table, signal, mut row) }
-    else { g.grades[at].made.apply_working_row(g.empty, signal, mut row) }
+    if g.place(grading, grade) is .Some(n) { let _ = Bands.rows(mut p.data, p.width, .DeepGrade { by: g.grades[at].made, lut: g.luts[n].table, signal }) }
+    else { let _ = Bands.rows(mut p.data, p.width, .DeepGrade { by: g.grades[at].made, lut: g.empty, signal }) }
 }
 
 /// A copy of the table for work without the show's lock.

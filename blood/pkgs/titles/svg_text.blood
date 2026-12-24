@@ -436,6 +436,8 @@ fn svg_text_element(nodes: Vec<XamlNode>, around: [u64], index: u64, view: Vecto
     let wide = std.f64.ceil(std.f64.max(size * 0.75 + std.f64.max(own.font.spacing * t.a, 0.0), 1.0) * most.to_f64() + size)
     let high = std.f64.ceil(size_px * 1.25 + step * (lines.len() - 1).to_f64())
     if !(wide <= 8_192.0) || !(high <= 8_192.0) || !(std.f64.abs(first.x) <= 100_000.0) || !(std.f64.abs(top) <= 100_000.0) { return .None }
+    // Even, so that its middle is a whole pixel.
+    wide = std.f64.ceil(wide / 2.0) * 2.0
     let left = std.f64.round(first.x - wide * own.font.anchor)
     color.a = opacity_byte(color.a.to_f64() / 255.0 * own.fill_opacity)
     let spacing = round_i64(std.f64.clamp(own.font.spacing * t.a, -10_000.0, 10_000.0)).to_i32()

@@ -1,0 +1,141 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Statistics page. Main thread only. The host builds it
+// in an empty page that fills the window, and calls `station_turn` once per
+// pass, also while another page is shown.
+
+priv struct StationPane {
+    lang: freemix.ui.GuideLanguage = .En
+    capacity: TextLine
+    alerts: Vec<TextLine>
+    rules: Picker<freemix.protocol.HealthAlertRule>
+    rule_shown: freemix.protocol.HealthAlertRule = .CpuSaturated
+    trigger: Ref
+    clear: Ref
+    hold: Ref
+    severity: Picker<freemix.protocol.HealthSeverity>
+    unit: TextLine
+    delivery: TextLine
+    rows: Vec<TextLine>
+    path: Ref
+    bundle: TextLine
+    buttons: Vec<PluginDeskButton>
+    note: TextLine
+    // The language of the two lists.
+    named: Option<freemix.ui.GuideLanguage> = .None
+}
+
+priv fn build_station_pane(root: Ref, picks: Ref) -> StationPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let capacity = text_line(root, 20.0, 66.0, 500.0, true)
+    plugin_desk_button(mut b, root, picks, ST_REFRESH, 524.0, 62.0, 140.0)
+    let alerts: Vec<TextLine> = []
+    for i in 0..freemix.ui.STATION_ALERTS { alerts.push(text_line(root, 20.0, 90.0 + i.to_f64() * 19.0, 640.0)) }
+    let rules = picker<freemix.protocol.HealthAlertRule>(root, "Alert", "Alert to change. / Alerta que se cambia.", 16.0, 172.0, 250.0)
+    plugin_desk_button(mut b, root, picks, ST_TOGGLE, 270.0, 171.0, 200.0)
+    plugin_desk_button(mut b, root, picks, ST_ACK, 470.0, 171.0, 194.0)
+    let trigger = input_field(root, "Starts at", "Value where the alert starts. / Valor en que empieza.", 20.0, 206.0, 90.0)
+    let clear = input_field(root, "Ends at", "Value where the alert ends. / Valor en que termina.", 116.0, 206.0, 90.0)
+    let hold = input_field(root, "Seconds", "Seconds before the alert starts. / Segundos antes de empezar.", 212.0, 206.0, 70.0)
+    let severity = picker<freemix.protocol.HealthSeverity>(root, "Severity", "How serious the alert is. / Gravedad de la alerta.", 288.0, 204.0, 130.0)
+    plugin_desk_button(mut b, root, picks, ST_SAVE, 420.0, 203.0, 120.0)
+    plugin_desk_button(mut b, root, picks, ST_RESET, 536.0, 203.0, 128.0)
+    let unit = text_line(root, 20.0, 234.0, 640.0)
+    let delivery = text_line(root, 20.0, 260.0, 490.0)
+    plugin_desk_button(mut b, root, picks, ST_TEST, 514.0, 256.0, 150.0)
+    let rows: Vec<TextLine> = []
+    for i in 0..freemix.ui.STATION_ROWS { rows.push(text_line(root, 20.0, 294.0 + i.to_f64() * 19.0, 640.0)) }
+    plugin_desk_button(mut b, root, picks, ST_EARLIER, 15.0, 488.0, 190.0)
+    plugin_desk_button(mut b, root, picks, ST_LATER, 205.0, 488.0, 170.0)
+    let path = input_field(root, "/path/support.zip", "New zip file for the support bundle. / Archivo zip nuevo para el paquete de soporte.", 20.0, 530.0, 420.0)
+    plugin_desk_button(mut b, root, picks, ST_BUNDLE, 446.0, 527.0, 218.0)
+    plugin_desk_button(mut b, root, picks, ST_ADDRESSES, 446.0, 556.0, 218.0)
+    let bundle = text_line(root, 20.0, 560.0, 420.0)
+    StationPane { capacity, alerts: move alerts, rules, trigger, clear, hold, severity, unit, delivery, rows: move rows, path, bundle, buttons: move b,
+        note: text_line(root, 20.0, 598.0, 640.0) }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn station_language(mut p: StationPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn station_collect(p: StationPane, mut s: freemix.ui.StationState) needs { OutputKit } {
+    s.trigger = exact_text(p.trigger)
+    s.clear = exact_text(p.clear)
+    s.hold = exact_text(p.hold)
+    s.path = exact_text(p.path)
+    if selected(p.severity) is .Some(severity) { s.severity = severity }
+    // A new choice drops what was typed for the old alert, so it comes last.
+    if selected(p.rules) is .Some(rule) && rule != p.rule_shown { freemix.ui.station_choose(mut s, rule) }
+}
+
+priv fn station_name_lists(mut p: StationPane) needs { OutputKit, StudioWords } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    let rules: Vec<(freemix.protocol.HealthAlertRule, str)> = []
+    for rule in freemix.protocol.HealthAlertRule.all() { rules.push((rule, freemix.ui.station_rule_name(rule).pick(p.lang).clone())) }
+    fill_picker(mut p.rules, rules)
+    let grades: Vec<(freemix.protocol.HealthSeverity, str)> = []
+    for grade in [freemix.protocol.HealthSeverity.Info, .Warning, .Critical] { grades.push((grade, freemix.ui.station_severity_name(grade).pick(p.lang).clone())) }
+    fill_picker(mut p.severity, grades)
+}
+
+priv fn station_put_fields(mut p: StationPane, s: freemix.ui.StationState) needs { OutputKit } {
+    pick_value(p.rules, s.rule)
+    p.rule_shown = s.rule
+    pick_value(p.severity, s.severity)
+    put_field(p.trigger, s.trigger)
+    put_field(p.clear, s.clear)
+    put_field(p.hold, s.hold)
+}
+
+priv fn paint_station(mut p: StationPane, m: StationMount) needs { OutputKit, StudioWords } {
+    station_name_lists(mut p)
+    station_put_fields(mut p, m.state)
+    let why = freemix.ui.station_blocked(m.state, m.data)
+    tool_line(mut p.capacity, (if m.data.page.is_some() { freemix.ui.station_capacity(m.data) } else { why }).pick(p.lang))
+    let alerts = freemix.ui.station_alert_lines(m.data)
+    for i in 0..p.alerts.len() { tool_line(mut p.alerts[i], if i < alerts.len() { alerts[i].pick(p.lang) } else { "" }) }
+    let on = if freemix.ui.station_rule(m.state, m.data) is .Some(row) { row.enabled } else { false }
+    let unit = freemix.ui.station_unit_name(m.state.rule)
+    let told = freemix.ui.guide_text("Starts at, ends at (${unit.en}), after seconds. This alert is ${if on { "on" } else { "off" }}.",
+        "Empieza en, termina en (${unit.es}), tras segundos. Esta alerta está ${if on { "activada" } else { "desactivada" }}.")
+    tool_line(mut p.unit, told.pick(p.lang))
+    tool_line(mut p.delivery, freemix.ui.station_delivery(m.data).pick(p.lang))
+    let rows = freemix.ui.station_rows(m.state, m.data)
+    for i in 0..p.rows.len() { tool_line(mut p.rows[i], if i < rows.len() { rows[i].pick(p.lang) } else { "" }) }
+    let bundle = freemix.ui.station_bundle_line(m.data)
+    if m.state.keep_addresses { bundle = freemix.ui.guide_text("${bundle.en} Network addresses stay in it.", "${bundle.es} Las direcciones de red se conservan.") }
+    tool_line(mut p.bundle, bundle.pick(p.lang))
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let free = if station_act(tag) is .Some(act) { freemix.ui.station_off(m.state, m.data, act).en.is_empty() } else { true }
+        OutputKit.enable(p.buttons[i].view, free)
+        let (title, help) = station_words(tag)
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.note, m.state.note.pick(p.lang))
+}
+
+priv fn station_turn(mut p: StationPane, mut m: StationMount, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<StationJob>, frames: std.sync.Channel<StationFrame>) needs { OutputKit, StudioWords } {
+    if shown && p.named.is_some() { station_collect(p, mut m.state) }
+    station_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_station(mut p, m) }
+}
+
+priv fn station_pressed(mut p: StationPane, mut m: StationMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<StationJob>) needs { OutputKit } {
+    if p.named.is_some() { station_collect(p, mut m.state) }
+    freemix.ui.station_sync(mut m.state, m.data, now_ms)
+    station_mount_press(mut m, tag, now_ms, jobs)
+}
+
+priv fn guide_bind_station(mut g: GuideDesk, l: GuideLists, p: StationPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Statistics)
+    guide_pair(mut g, l, page, GUIDE_STATION_FIELDS, [p.rules.view, p.trigger, p.clear, p.hold, p.severity.view, p.path])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

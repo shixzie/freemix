@@ -719,25 +719,14 @@ priv fn gateway_all_uppercase(text: str) -> bool {
     true
 }
 
-priv fn gateway_ascii_lowercase(text: str) -> str {
-    let out = std.text.Builder.new()
-    for i in 0..text.len() {
-        let byte = std.text.byte(text, i)
-        if byte >= 'A' && byte <= 'Z' {
-            out.push_byte(byte + 32u8)
-        } else {
-            out.push_byte(byte)
-        }
-    }
-    out.to_str()
-}
+priv fn gateway_ascii_lowercase(text: str) -> str { std.text.ascii_lower_str(text) }
 
 priv fn gateway_lowercase_trim_dots(text: str) -> str {
     let mut_end = text.len()
     while mut_end > 0 && std.text.byte(text, mut_end - 1) == '.' {
         mut_end -= 1
     }
-    gateway_ascii_lowercase(text[0..mut_end])
+    gateway_ascii_lowercase(text[0..mut_end].clone())
 }
 
 priv fn gateway_ascii_eq_ignore_case(a: str, b: str) -> bool {

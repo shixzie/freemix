@@ -1,0 +1,62 @@
+namespace freemix.ui
+
+priv fn picture_data(zoom: u16 = 100, page: u64 = 4) -> BrowserDeskData {
+    let row = freemix.protocol.BrowserPageRow { input: freemix.protocol.WireInputId { value: 3 }, generation: 1, page, state: .Live, load_failed: false, interactive: true,
+        audio: false, muted: false, zoom, width: 1920, height: 1080, back: false, forward: false, away: false }
+    BrowserDeskData { online: true, epoch: 1, role: .Some(.Operator), current: true, status: .Some(freemix.protocol.BrowserPagesMessage {
+        request_id: "r", server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, revision: 5, run: 9, pages: [row] }) }
+}
+
+test "browser control: a click on the picture reaches the page pixel under it, and the bars beside it are nobody's" {
+    // The same shape fills the view, to its last corner.
+    assert browser_picture_place((480.0, 270.0), (0.0, 0.0), 1920, 1080) == .Some((0u32, 0u32))
+    assert browser_picture_place((480.0, 270.0), (479.99, 269.99), 1920, 1080) == .Some((1919u32, 1079u32))
+    assert browser_picture_place((480.0, 270.0), (240.0, 135.0), 1920, 1080) == .Some((960u32, 540u32))
+    // A tall page has bars left and right: 270 high is 151.875 wide.
+    let (left, top, w, h) = browser_picture_box((480.0, 270.0), 1080, 1920)
+    assert left == 164.0625 && top == 0.0 && w == 151.875 && h == 270.0
+    assert browser_picture_place((480.0, 270.0), (164.0, 100.0), 1080, 1920).is_none() && browser_picture_place((480.0, 270.0), (316.0, 100.0), 1080, 1920).is_none()
+    assert browser_picture_place((480.0, 270.0), (240.0, 135.0), 1080, 1920) == .Some((540u32, 960u32))
+    // A wide one has them above and below.
+    assert browser_picture_place((480.0, 270.0), (240.0, 60.0), 3840, 1080).is_none() && browser_picture_place((480.0, 270.0), (240.0, 135.0), 3840, 1080) == .Some((1920u32, 540u32))
+    // A page smaller than the view is enlarged, as the view does.
+    assert browser_picture_place((480.0, 270.0), (479.0, 269.0), 48, 27) == .Some((47u32, 26u32))
+    for bad in [(-1.0f64, 5.0f64), (480.0, 5.0), (5.0, 270.0), (0.0 / 0.0, 5.0)] { assert browser_picture_place((480.0, 270.0), bad, 1920, 1080).is_none() }
+    assert browser_picture_place((0.0, 0.0), (0.0, 0.0), 1920, 1080).is_none() && browser_picture_place((480.0, 270.0), (1.0, 1.0), 0, 0).is_none()
+}
+
+test "browser control: a click on the picture is bound to the page it shows, whatever its zoom" {
+    let view = (480.0f64, 270.0f64)
+    let shot: Option<BrowserDeskShot> = .Some(BrowserDeskShot { input: 3, page: 4, width: 640, height: 360 })
+    for zoom in [100u16, 200] {
+        let data = picture_data(zoom)
+        let s = BrowserDeskState {}
+        browser_desk_sync(mut s, data, 0)
+        let .Some(sent) = browser_desk_point(mut s, data, shot, view, (120.0, 90.0), 10) else { assert false; return }
+        assert sent.work is .Order(o) && o.page == .Some(4) && o.order == .Click { x: 480, y: 360, button: .Left }
+        // The place stays readable, for the same click by hand.
+        assert s.x == "480" && s.y == "360"
+        // The next one waits for the answer.
+        assert browser_desk_point(mut s, data, shot, view, (10.0, 10.0), 20).is_none() && s.note.en.starts_with("Waiting")
+    }
+    // The page went on since the picture was taken.
+    let s = BrowserDeskState {}
+    let later = picture_data(100, 5)
+    browser_desk_sync(mut s, later, 0)
+    assert browser_desk_point(mut s, later, shot, view, (120.0, 90.0), 10).is_none() && s.note.en.contains("changed first") && !s.note.es.is_empty()
+    assert browser_desk_point(mut s, later, .None, view, (120.0, 90.0), 10).is_none() && s.note.en.starts_with("Wait for")
+    let empty = BrowserDeskData {}
+    assert browser_desk_point(mut s, empty, shot, view, (120.0, 90.0), 10).is_none()
+}
+
+test "browser control: signing a page out needs a second press on the same page" {
+    let data = picture_data()
+    let s = BrowserDeskState {}
+    browser_desk_sync(mut s, data, 0)
+    assert browser_desk_press(mut s, data, .Forget, 10).is_none() && s.note.en.contains("signs the page out") && !s.note.es.is_empty()
+    // Any other press in between, or too long a wait, starts over.
+    browser_desk_sync(mut s, data, 5_000)
+    assert browser_desk_press(mut s, data, .Forget, 5_000).is_none()
+    let .Some(sent) = browser_desk_press(mut s, data, .Forget, 5_100) else { assert false; return }
+    assert sent.work is .Order(o) && o.order == .Action { action: .Forget } && o.page == .Some(4)
+}

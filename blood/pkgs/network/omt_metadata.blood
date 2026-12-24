@@ -252,9 +252,9 @@ pub fn OmtAddress.service_name(a: OmtAddress) -> str {
 pub fn OmtAddress.to_xml(a: OmtAddress) -> str {
     let addresses = ""
     for address in a.addresses {
-        addresses.push("<Address>")
+        addresses.push("<IPAddress>")
         addresses.push(address)
-        addresses.push("</Address>")
+        addresses.push("</IPAddress>")
     }
     let removed = if a.removed { "<Removed>True</Removed>" } else { "" }
     "<OMTAddress><Name>${omt_escape_element(a.name)}</Name><Port>${a.port}</Port><Addresses>${addresses}</Addresses>${removed}</OMTAddress>"
@@ -287,13 +287,13 @@ pub fn OmtAddress.from_xml(xml: str) -> Option<OmtAddress> {
     let at: u64 = 0
     while at < rest.len() {
         let tail = rest[at..].clone()
-        let .Some(start_rel) = omt_find(tail, "<Address>") else { break }
-        let after_start = at + start_rel + 9
+        let .Some(start_rel) = omt_find(tail, "<IPAddress>") else { break }
+        let after_start = at + start_rel + 11
         let after = rest[after_start..].clone()
-        let .Some(end_rel) = omt_find(after, "</Address>") else { break }
+        let .Some(end_rel) = omt_find(after, "</IPAddress>") else { break }
         let address = after[..end_rel].trim()
         if !address.is_empty() { addresses.push(address.clone()) }
-        at = after_start + end_rel + 10
+        at = after_start + end_rel + 12
     }
     let removed = omt_find(trimmed, "<Removed>True</Removed>") is .Some(_)
     .Some(OmtAddress {

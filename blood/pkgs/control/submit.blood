@@ -147,6 +147,7 @@ fn authorize_submit(
         return authorize_action(caller, grade_desk_action(caller.role))
     }
     if payload is .Dsp { .. } { dsp_desk_access(caller)? }
+    if payload is .AudioRoute { .. } { audio_routes_access(caller)? }
     if payload is .CueEdit { .. } { cue_edit_access(caller)? }
     if payload is .TitleDesign { .. } { design_access(caller)? }
     if payload is .ListEdit { operation } { list_edit_access(caller, operation)? }
@@ -458,7 +459,7 @@ pub fn control_submit_at(
         core.script_grants.capture(freemix.engine.authority_show_view(core.engine), caller.web,
             caller_script_capabilities(caller))
         let frame = core.now_frame
-        core.script_log.follow(core.script_grants, frame)
+        core.script_log.follow(core.script_grants, frame, script_log_asker(caller, cmd.id))
         core.script_modules.prune(core.script_grants)
         load_script_modules(mut core)
     }
@@ -491,6 +492,10 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             let command = dsp_desk_command(operation, show, caller, core.revision(), cmd.expected_revision)?
             .Ok(ControlCommandPlan { commands: [move command] })
         },
+        .AudioRoute { operation } => {
+            let command = audio_route_plan(operation, show, caller, core.revision(), cmd.expected_revision)?
+            .Ok(ControlCommandPlan { commands: [move command] })
+        },
         .TriggerEdit { operation } => {
             let edit = trigger_edit_plan(show, show.input_triggers, caller, core.revision(), cmd.expected_revision, operation)?
             .Ok(ControlCommandPlan { commands: [.SetInputTriggers { edit: move edit }] })
@@ -506,7 +511,7 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
         .TitleDesign { operation } => {
             let current = freemix.engine.saved_title_design(show, wire_input(operation.input())?)
             let command: freemix.engine.EngineCommand = match title_design_plan(show, caller, core.revision(),
-                cmd.expected_revision, operation, current)? {
+                cmd.expected_revision, sent_design(core.design_files, operation)?, current)? {
                 .Create { input, name, design } => .CreateDesignedTitle { input, name: move name, design: move design },
                 .Put { input, design } => .PutTitleDesign { input, put: freemix.engine.TitleDesignPut { design: move design } },
             }
@@ -655,6 +660,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .Peer(.SceneLifecycle { request }) => "{\"operation\":\"${request.token()}\"}",
                                 .Peer(.Grade { operation }) => grade_desk_audit(operation),
                                 .Peer(.Dsp { operation }) => dsp_desk_audit(operation),
+                                .Peer(.AudioRoute { operation }) => audio_route_audit(operation),
                                 .Peer(.TriggerEdit { operation }) => trigger_edit_audit(operation),
                                 .Peer(.DrawDesk { operation }) => draw_desk_audit(operation),
                                 .Peer(.CueEdit { operation }) => cue_edit_audit(operation),

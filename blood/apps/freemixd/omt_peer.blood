@@ -18,6 +18,8 @@ pub struct OmtInputHealth {
     pub corrupt: u64 = 0
     /// Pictures that could not be decoded: damaged, or too large.
     pub unsupported: u64 = 0
+    /// Received, and not yet taken by the show.
+    pub waiting: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -30,6 +32,8 @@ pub struct OmtOutputHealth {
     pub preview: bool = false
     pub program: bool = false
     pub fault: Option<str> = .None
+    /// Shown, and not yet with the receivers.
+    pub waiting: u64 = 0
 }
 
 /// The OMT connections approved for this launch. No call waits.
@@ -95,15 +99,17 @@ pub fn omt_peer_ip(raw: i32) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
 
 /// Follows a source's own sample clock and hands out the show's.
 priv struct OmtClock {
-    left: freemix.audio.SourceSyncState
-    right: freemix.audio.SourceSyncState
+    /// One for each channel. All are fed and read alike.
+    lanes: Vec<freemix.audio.SourceSyncState>
     rate: u64
     anchor_ns: i64
     next: u64 = 0
+    /// The source's time at the start of the last block handed out.
+    heard_ns: Option<i64> = .None
 }
 
-priv fn omt_clock(rate: u64, frame: freemix.types.FrameRate, anchor_ns: i64) -> Option<OmtClock> {
-    if rate < 8_000 || rate > 192_000 || frame.num == 0 || frame.den == 0 { return .None }
+priv fn omt_clock(rate: u64, frame: freemix.types.FrameRate, anchor_ns: i64, channels: u64) -> Option<OmtClock> {
+    if channels == 0 || channels > 64 || rate < 8_000 || rate > 192_000 || frame.num == 0 || frame.den == 0 { return .None }
     let config = freemix.audio.source_sync_default_config(rate, 48_000)
     let tick = (rate * frame.den + frame.num - 1) / frame.num
     // One show frame, plus 40 ms for network jitter and large blocks.
@@ -113,9 +119,12 @@ priv fn omt_clock(rate: u64, frame: freemix.types.FrameRate, anchor_ns: i64) -> 
     config.capacity_frames = config.max_fill_frames + rate / 2
     config.max_gap_fill_frames = rate / 100
     config.max_overlap_trim_frames = rate / 100
-    let .Ok(left) = (try freemix.audio.SourceSyncState.new(config, 1)) else { return .None }
-    let .Ok(right) = (try freemix.audio.SourceSyncState.new(config, 1)) else { return .None }
-    .Some(OmtClock { left: move left, right: move right, rate, anchor_ns })
+    let lanes: Vec<freemix.audio.SourceSyncState> = []
+    for _ in 0..channels {
+        let .Ok(lane) = (try freemix.audio.SourceSyncState.new(config, 1)) else { return .None }
+        lanes.push(move lane)
+    }
+    .Some(OmtClock { lanes: move lanes, rate, anchor_ns })
 }
 
 /// Senders stamp blocks with some jitter. Within 5 ms a block simply follows
@@ -129,25 +138,23 @@ priv fn omt_position(c: OmtClock, pts_ns: i64) -> Option<u64> {
     .Some(if off <= c.rate / 200 { c.next } else { at })
 }
 
-/// The first two channels, or one on both sides.
-priv fn omt_push(mut clock: Option<OmtClock>, block: freemix.types.RawAudio, frame: freemix.types.FrameRate) {
+/// The first `width` channels. In stereo a single channel plays on both sides;
+/// otherwise a channel the source lacks is silent.
+priv fn omt_push(mut clock: Option<OmtClock>, block: freemix.types.RawAudio, frame: freemix.types.FrameRate, width: u64 = 2) {
     if block.channels == 0 || block.samples.len() % block.channels != 0 { return }
     let n = block.samples.len() / block.channels
     if n == 0 || n > block.sample_rate / 2 { return }
-    // A new rate or a clock that jumped back starts over.
-    let keep = clock is .Some(c) && c.rate == block.sample_rate && omt_position(c, block.pts_ns).is_some()
-    if !keep { clock = omt_clock(block.sample_rate, frame, block.pts_ns) }
+    // A new rate or width, or a clock that jumped back, starts over.
+    let keep = clock is .Some(c) && c.rate == block.sample_rate && c.lanes.len() == width && omt_position(c, block.pts_ns).is_some()
+    if !keep { clock = omt_clock(block.sample_rate, frame, block.pts_ns, width) }
     let .Some(c) = clock.take() else { return }
     let at = omt_position(c, block.pts_ns) ?? 0
-    let left: Vec<f32> = Vec.with_capacity(n)
-    let right: Vec<f32> = Vec.with_capacity(n)
-    let other: u64 = if block.channels > 1 { 1 } else { 0 }
-    for i in 0..n {
-        left.push(block.samples[i * block.channels])
-        right.push(block.samples[i * block.channels + other])
+    let lane = Vec.filled(n, 0.0f32)
+    for k in 0..width {
+        let from = if block.channels == 1 && width == 2 { 0u64 } else { k }
+        for i in 0..n { lane[i] = if from < block.channels { block.samples[i * block.channels + from] } else { 0.0 } }
+        let _ = c.lanes[k].push_stamped(lane, at)
     }
-    let _ = c.left.push_stamped(left, at)
-    let _ = c.right.push_stamped(right, at)
     c.next = at + n
     clock = .Some(move c)
 }
@@ -155,18 +162,50 @@ priv fn omt_push(mut clock: Option<OmtClock>, block: freemix.types.RawAudio, fra
 priv fn omt_pull(mut clock: Option<OmtClock>, frames: u64) -> Option<Vec<f32>> {
     if frames == 0 || frames > freemix.live_audio.MAX_FRAMES { return .None }
     let .Some(c) = clock.take() else { return .None }
-    let left = Vec.filled(frames, 0.0f32)
-    let right = Vec.filled(frames, 0.0f32)
-    let l = c.left.pull_block(mut left)
-    let r = c.right.pull_block(mut right)
-    clock = .Some(move c)
-    if l.rendered_frames == 0 || r.rendered_frames == 0 { return .None }
-    let out: Vec<f32> = Vec.with_capacity(frames * 2)
-    for i in 0..frames {
-        out.push(left[i])
-        out.push(right[i])
+    let width = c.lanes.len()
+    let from = c.next.saturating_sub(c.lanes[0].fill_frames())
+    let out = Vec.filled(frames * width, 0.0f32)
+    let lane = Vec.filled(frames, 0.0f32)
+    let whole = true
+    for k in 0..width {
+        if c.lanes[k].pull_block(mut lane).rendered_frames == 0 { whole = false }
+        for i in 0..frames { out[i * width + k] = lane[i] }
     }
-    .Some(move out)
+    c.heard_ns = if whole { .Some(c.anchor_ns.saturating_add((from / c.rate * 1_000_000_000 + from % c.rate * 1_000_000_000 / c.rate).to_i64())) } else { .None }
+    clock = .Some(move c)
+    if whole { .Some(move out) } else { .None }
+}
+
+// ---------------------------------------------------------------- pictures in step
+
+/// Pictures that wait for their sound. A source sends both at once, but sound
+/// needs a run in hand, so its pictures wait as long. Bounded in bytes too.
+priv const OMT_HELD_PICTURES: u64 = 16
+priv const OMT_HELD_BYTES: u64 = 268_435_456
+
+/// The picture that belongs to the sound being played, or the newest when
+/// there is no sound to follow. Those before it are let go. None repeats the last.
+priv fn omt_pick(mut held: Vec<freemix.types.RawVideo>, heard_ns: Option<i64>, tick_ns: i64) -> Option<freemix.types.RawVideo> {
+    if held.is_empty() { return .None }
+    let last = held.len() - 1
+    let due = last
+    // Times a second apart are not of one clock.
+    if heard_ns is .Some(now) && held[last].pts_ns.saturating_sub(now) < 1_000_000_000 && now.saturating_sub(held[last].pts_ns) < 1_000_000_000 {
+        let limit = now.saturating_add(tick_ns / 2)
+        let ready: u64 = 0
+        let bytes: u64 = 0
+        for p in held {
+            if p.pts_ns <= limit { ready += 1 }
+            bytes += p.data.len()
+        }
+        if ready == 0 {
+            if held.len() < OMT_HELD_PICTURES && bytes < OMT_HELD_BYTES { return .None }
+            ready = 1
+        }
+        due = ready - 1
+    }
+    for _ in 0..due { let _ = held.try_remove(0) }
+    held.try_remove(0)
 }
 
 // ---------------------------------------------------------------- the desk
@@ -178,6 +217,7 @@ priv struct OmtFeed {
     generation: u64 = 0
     queue: PictureDelay = PictureDelay {}
     clock: Option<OmtClock> = .None
+    held: Vec<freemix.types.RawVideo> = []
     state: str = "buffering"
     fault: Option<str> = .None
 }
@@ -265,10 +305,15 @@ priv fn omt_feed_tick(
         feed.generation = health.generation
         feed.queue.pending.clear()
         feed.clock = .None
+        feed.held = []
     }
-    let picture = OmtPeers.picture(id.value)
-    while OmtPeers.sound(id.value) is .Some(block) { omt_push(mut feed.clock, block, show.frame_rate) }
+    while OmtPeers.picture(id.value) is .Some(p) { feed.held.push(p) }
+    let width = sound_width(required_sound(show, id))
+    while OmtPeers.sound(id.value) is .Some(block) { omt_push(mut feed.clock, block, show.frame_rate, width) }
     let sound = omt_pull(mut feed.clock, samples)
+    let heard: Option<i64> = if feed.clock is .Some(c) { c.heard_ns } else { .None }
+    let tick_ns = if show.frame_rate.num == 0 { 0u64 } else { 1_000_000_000 * show.frame_rate.den / show.frame_rate.num }
+    let picture = omt_pick(mut feed.held, heard, tick_ns.to_i64())
     feed.fault = health.fault
     feed.state = if health.connected { "playing" } else { "recovering" }
     if health.connected && health.unsupported > 0 && health.unsupported == health.pictures {
@@ -281,7 +326,7 @@ priv fn omt_feed_tick(
         feed.state = "paused"
         return
     }
-    if sound.take() is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move pcm }) }
+    if sound.take() is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move pcm, channels: width }) }
     if freezes_slot(show, input) { return }
     if picture.take() is .Some(p) {
         if (try deliver_picture(mut feed.queue, mut frames, input, move p)).is_err() {
@@ -460,6 +505,8 @@ pub struct OmtInputReport {
     pub pictures: u64 = 0
     pub dropped: u64 = 0
     pub corrupt: u64 = 0
+    /// Pictures received that the show has not reached yet.
+    pub waiting: u64 = 0
 }
 
 @derive(Eq, Show, std.Json)
@@ -477,6 +524,8 @@ pub struct OmtOutputReport {
     pub program: bool
     pub advertised: bool
     pub fault: Option<str> = .None
+    /// Pictures that are still being compressed.
+    pub waiting: u64 = 0
 }
 
 /// Holds no address, port, peer or source name.
@@ -493,7 +542,7 @@ pub fn describe_omt(desk: OmtDesk) -> Option<OmtReport> needs { OmtPeers } {
         let h = OmtPeers.input_health(feed.id.value)
         report.inputs.push(OmtInputReport {
             input: feed.id.value, state: feed.state.clone(), fault: feed.fault.clone(), generation: h.generation,
-            pictures: h.pictures, dropped: h.dropped, corrupt: h.corrupt,
+            pictures: h.pictures, dropped: h.dropped, corrupt: h.corrupt, waiting: h.waiting + feed.held.len(),
         })
     }
     for send in desk.sends {
@@ -501,7 +550,7 @@ pub fn describe_omt(desk: OmtDesk) -> Option<OmtReport> needs { OmtPeers } {
         report.outputs.push(OmtOutputReport {
             output: send.output & 0xffff_ffff, source: omt_source(send.output).word(), receivers: h.receivers, refused: h.refused, sent: h.sent, dropped: h.dropped,
             preview: h.preview, program: h.program, advertised: send.advert.is_some(),
-            fault: if send.fault.is_some() { send.fault.clone() } else { h.fault.clone() },
+            fault: if send.fault.is_some() { send.fault.clone() } else { h.fault.clone() }, waiting: h.waiting,
         })
     }
     .Some(move report)

@@ -18,6 +18,14 @@ pub const GRADE_PREVIEW_CHROMA: u64 = 64
 /// The scopes of one picture: its waveform, then its vectorscope. One byte a
 /// bin, 0 where there is nothing.
 pub const GRADE_PREVIEW_SCOPE_BYTES: u64 = 128 * 64 + 64 * 64
+/// The parade: red, green and blue, each levels from 0 up of these columns.
+pub const GRADE_PREVIEW_PARADE: u64 = 64
+/// The histogram: luma, red, green and blue, each this many bins from 0 up.
+pub const GRADE_PREVIEW_HISTOGRAM: u64 = 64
+/// The parade and then the histogram of one picture.
+pub const GRADE_PREVIEW_DETAIL_BYTES: u64 = 3 * 64 * 64 + 4 * 64
+/// A wipe is where the saved grade ends, in thousandths of the width.
+pub const MAX_GRADE_PREVIEW_WIPE: u16 = 1_000
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct GradePreviewBox {
@@ -33,6 +41,11 @@ pub struct GradePreviewRequest {
     pub target: GradeDeskTarget
     pub values: GradeDeskValues
     pub size: GradePreviewBox
+    /// One picture instead of two: the saved grade left of here, the draft
+    /// right of it. The scopes still measure each whole picture.
+    @std.Json(omit_empty: true) pub wipe: Option<u16> = .None
+    /// Asks for the parade and the histogram too.
+    pub detail: bool = false
 }
 
 /// Measured on every visible pixel of the still, in 8 bits. Luma is a BT.709
@@ -70,6 +83,10 @@ pub struct GradePreviewHead {
     pub after: GradePreviewLevels
     /// Length of the PNG. The scopes of both pictures follow it.
     pub png_bytes: u32
+    /// As asked for. The PNG is then one picture high.
+    @std.Json(omit_empty: true) pub wipe: Option<u16> = .None
+    /// The parade and histogram of both pictures come last.
+    pub detail: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -89,6 +106,9 @@ pub struct GradePreviewPicture {
     pub png: Vec<u8>
     /// `GRADE_PREVIEW_SCOPE_BYTES` for the first picture, then the second.
     pub scopes: Vec<u8>
+    /// `GRADE_PREVIEW_DETAIL_BYTES` for the first picture, then the second, or
+    /// nothing if it was not asked for.
+    pub detail: Vec<u8> = []
 }
 
 /// Why there is no picture. Each has one fixed text, so that no refusal can
@@ -156,6 +176,11 @@ pub fn GradePreviewRequest.validate(req: GradePreviewRequest) fails { WireError 
     req.values.validate()?
     if req.size.width < MIN_GRADE_PREVIEW_SIDE || req.size.height < MIN_GRADE_PREVIEW_SIDE ||
         req.size.width > MAX_GRADE_PREVIEW_WIDTH || req.size.height > MAX_GRADE_PREVIEW_HEIGHT { fail bad_grade_preview("size") }
+    check_grade_preview_wipe(req.wipe)?
+}
+
+priv fn check_grade_preview_wipe(wipe: Option<u16>) fails { WireError } {
+    if wipe is .Some(at) && at > MAX_GRADE_PREVIEW_WIPE { fail bad_grade_preview("wipe") }
 }
 
 priv fn check_grade_preview_levels(v: GradePreviewLevels, pixels: u64) fails { WireError } {
@@ -163,7 +188,12 @@ priv fn check_grade_preview_levels(v: GradePreviewLevels, pixels: u64) fails { W
     if v.samples > 0 && (v.low > v.mean || v.mean > v.high) { fail bad_grade_preview("levels") }
 }
 
-priv fn GradePreviewHead.stream_bytes(head: GradePreviewHead) -> u64 { head.png_bytes.to_u64() + 2 * GRADE_PREVIEW_SCOPE_BYTES }
+priv fn GradePreviewHead.stream_bytes(head: GradePreviewHead) -> u64 { head.png_bytes.to_u64() + 2 * GRADE_PREVIEW_SCOPE_BYTES + head.detail_bytes() }
+
+priv fn GradePreviewHead.detail_bytes(head: GradePreviewHead) -> u64 { if head.detail { 2 * GRADE_PREVIEW_DETAIL_BYTES } else { 0 } }
+
+/// How many rows the PNG has.
+pub fn GradePreviewHead.rows(head: GradePreviewHead) -> u16 { if head.wipe.is_some() { head.height } else { head.height * 2 } }
 
 pub fn GradePreviewHead.validate(head: GradePreviewHead) fails { WireError } {
     head.target.validate()?
@@ -174,6 +204,7 @@ pub fn GradePreviewHead.validate(head: GradePreviewHead) fails { WireError } {
     }
     if head.png_bytes == 0 || head.png_bytes.to_u64() > MAX_GRADE_PREVIEW_PNG_BYTES { fail bad_grade_preview("png_bytes") }
     let pixels = head.width.to_u64() * head.height.to_u64()
+    check_grade_preview_wipe(head.wipe)?
     check_grade_preview_levels(head.before, pixels)?
     check_grade_preview_levels(head.after, pixels)?
 }
@@ -186,7 +217,7 @@ pub fn GradePreviewPart.validate(p: GradePreviewPart) fails { WireError } {
     if p.part >= p.parts { fail bad_grade_preview("part") }
     let start = p.part.to_u64() * MAX_TITLE_PREVIEW_PART_BYTES
     if p.data.len() != std.num.min(bytes - start, MAX_TITLE_PREVIEW_PART_BYTES) { fail bad_grade_preview("data") }
-    if p.part == 0 && !preview_png_starts(p.data.raw, p.head.width, p.head.height * 2) { fail bad_grade_preview("data") }
+    if p.part == 0 && !preview_png_starts(p.data.raw, p.head.width, p.head.rows()) { fail bad_grade_preview("data") }
 }
 
 /// Splits a picture into the parts to send, in order.
@@ -194,9 +225,11 @@ pub fn GradePreviewPicture.parts(p: GradePreviewPicture, server: ServerIdentity,
     -> Vec<GradePreviewPart> fails { WireError } {
     if p.png.len() != p.head.png_bytes.to_u64() { fail bad_grade_preview("png_bytes") }
     if p.scopes.len() != 2 * GRADE_PREVIEW_SCOPE_BYTES { fail bad_grade_preview("scopes") }
+    if p.detail.len() != p.head.detail_bytes() { fail bad_grade_preview("detail") }
     p.head.validate()?
     let stream = p.png.clone()
     for b in p.scopes { stream.push(b) }
+    for b in p.detail { stream.push(b) }
     let count = preview_part_count(stream.len())
     let out: Vec<GradePreviewPart> = []
     for i in 0..count {
@@ -237,6 +270,7 @@ pub fn GradePreviewAssembly.add(mut a: GradePreviewAssembly, part: GradePreviewP
     if !a.expects(part) { fail bad_grade_preview("request_id") }
     let same = (try part.validate()).is_ok() && part.part == a.next && part.head.target == a.request.target &&
         part.head.values == a.request.values && part.head.width <= a.request.size.width && part.head.height <= a.request.size.height &&
+        part.head.wipe == a.request.wipe && part.head.detail == a.request.detail &&
         (part.part == 0 || a.head == .Some(part.head))
     if !same {
         a.closed = true
@@ -249,7 +283,9 @@ pub fn GradePreviewAssembly.add(mut a: GradePreviewAssembly, part: GradePreviewP
     if a.next < part.parts { return .None }
     a.closed = true
     let split = part.head.png_bytes.to_u64()
-    let picture = GradePreviewPicture { head: part.head, png: a.stream[0..split].to_vec(), scopes: a.stream[split..a.stream.len()].to_vec() }
+    let rest = split + 2 * GRADE_PREVIEW_SCOPE_BYTES
+    let picture = GradePreviewPicture { head: part.head, png: a.stream[0..split].to_vec(), scopes: a.stream[split..rest].to_vec(),
+        detail: a.stream[rest..a.stream.len()].to_vec() }
     a.stream = []
     .Some(move picture)
 }

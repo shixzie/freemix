@@ -1,0 +1,95 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Capture Nodes page. Main thread only. The host builds
+// it in an empty page that fills the window, and calls `relay_pane_turn` once
+// per pass, also while another page is shown.
+
+priv struct RelayPagePane {
+    lang: freemix.ui.GuideLanguage = .En
+    nodes: Picker<str>
+    shown: str = ""
+    line: TextLine
+    chosen: TextLine
+    name: Ref
+    typed: Ref
+    buttons: Vec<PluginDeskButton>
+    note: TextLine
+    rows: Vec<TextLine>
+}
+
+priv fn build_relay_page_pane(root: Ref, picks: Ref) -> RelayPagePane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let nodes = picker<str>(root, "Capture node", "Capture node. / Nodo de captura.", 16.0, 68.0, 420.0)
+    plugin_desk_button(mut b, root, picks, RN_REFRESH, 530.0, 67.0, 134.0)
+    let line = text_line(root, 20.0, 100.0, 640.0)
+    let chosen = text_line(root, 20.0, 122.0, 640.0, true)
+    let name = input_field(root, "Name", "Name of the node. / Nombre del nodo.", 20.0, 150.0, 200.0)
+    let typed = input_field(root, "Code", "Code read from the node's screen. / Código leído en la pantalla del nodo.", 230.0, 150.0, 430.0)
+    for at in [(RN_CAMERA, 15.0f64), (RN_SCREEN, 175.0), (RN_SOUND, 335.0)] { plugin_desk_button(mut b, root, picks, at.0, at.1, 182.0, 164.0) }
+    plugin_desk_button(mut b, root, picks, RN_APPROVE, 15.0, 217.0, 164.0)
+    plugin_desk_button(mut b, root, picks, RN_REVOKE, 175.0, 217.0, 164.0)
+    let note = text_line(root, 20.0, 252.0, 640.0)
+    let rows: Vec<TextLine> = []
+    for i in 0..RELAY_PAGE_ROWS { rows.push(text_line(root, 20.0, 284.0 + i.to_f64() * 18.0, 640.0)) }
+    RelayPagePane { nodes, line, chosen, name, typed, buttons: move b, note, rows: move rows }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn relay_pane_language(mut p: RelayPagePane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn relay_pane_collect(p: RelayPagePane, mut m: RelayPageMount) needs { OutputKit } {
+    // A new choice drops what was typed for the old node, so it comes last.
+    m.state.name = exact_text(p.name)
+    m.state.typed = exact_text(p.typed)
+    if selected(p.nodes) is .Some(code) && code != p.shown { relay_page_choose(mut m.state, m.data, code) }
+}
+
+priv fn paint_relay_page(mut p: RelayPagePane, m: RelayPageMount) needs { OutputKit, StudioWords } {
+    let rows: Vec<(str, str)> = []
+    for row in relay_page_codes(m.data) { rows.push((row.0.clone(), relay_page_title(m.data, row.0, row.1).pick(p.lang))) }
+    let some = !rows.is_empty()
+    fill_picker(mut p.nodes, rows)
+    pick_value(p.nodes, m.state.code)
+    p.shown = selected(p.nodes) ?? ""
+    OutputKit.enable(p.nodes.view, some)
+    tool_line(mut p.line, relay_page_line(m.data).pick(p.lang))
+    tool_line(mut p.chosen, relay_page_chosen(m.state, m.data).pick(p.lang))
+    put_field(p.name, m.state.name)
+    put_field(p.typed, m.state.typed)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, relay_page_off(m.state, m.data, tag).en.is_empty())
+        let title = relay_page_face(m.state, tag)
+        let help = relay_page_button(tag).1
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    // Until something happened, the line says what is still missing.
+    let note = if m.state.note.en.is_empty() { relay_page_off(m.state, m.data, RN_APPROVE) } else { m.state.note.clone() }
+    tool_line(mut p.note, note.pick(p.lang))
+    let lines = relay_page_lines(m.data, p.rows.len())
+    for i in 0..p.rows.len() { tool_line(mut p.rows[i], if i < lines.len() { lines[i].pick(p.lang) } else { "" }) }
+}
+
+priv fn relay_pane_turn(mut p: RelayPagePane, mut m: RelayPageMount, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<RelayLinkJob>, frames: std.sync.Channel<RelayLinkFrame>) needs { OutputKit, StudioWords } {
+    if shown { relay_pane_collect(p, mut m) }
+    relay_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_relay_page(mut p, m) }
+}
+
+priv fn relay_pane_pressed(p: RelayPagePane, mut m: RelayPageMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<RelayLinkJob>) needs { OutputKit } {
+    relay_pane_collect(p, mut m)
+    relay_page_sync(mut m.state, m.data, now_ms)
+    relay_mount_press(mut m, tag, now_ms, jobs)
+}
+
+priv fn guide_bind_nodes(mut g: GuideDesk, l: GuideLists, p: RelayPagePane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Nodes)
+    guide_pair(mut g, l, page, GUIDE_RELAY_FIELDS, [p.nodes.view, p.name, p.typed])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

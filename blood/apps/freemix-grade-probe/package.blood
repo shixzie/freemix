@@ -1,0 +1,10 @@
+/// `freemix-grade-probe`: times the grade chain at 1920 by 1080. Evidence only.
+Package {
+    name: "freemix-grade-probe"
+    src: "."
+    entry: "freemix_grade_probe.main"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.color" }
+    ]
+}

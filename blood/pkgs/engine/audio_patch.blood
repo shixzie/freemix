@@ -1,0 +1,19 @@
+namespace freemix.engine
+
+// The output patch (AU-003): a project edit with undo, held by the project's
+// padlock. `None` plays nothing on the patched device.
+
+pub fn check_audio_patch(show: ShowState, patch: Option<freemix.model.AudioPatch>) -> Result<(), freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    if patch is .Some(p) && (try p.validate()).is_err() { return .Err(reject_invalid("patch", "invalid_patch", "the output patch has an invalid value")) }
+    .Ok(())
+}
+
+priv fn apply_audio_patch(mut show: ShowState, patch: Option<freemix.model.AudioPatch>, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    check_audio_patch(show, patch)?
+    if show.audio_patch == patch { return .Ok(()) }
+    show.audio_patch = patch.clone()
+    events.push(.AudioPatchChanged)
+    .Ok(())
+}

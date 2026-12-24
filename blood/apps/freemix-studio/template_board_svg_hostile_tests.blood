@@ -1,0 +1,7 @@
+namespace freemix_studio_main
+
+test "hostile: a drawing whose name ends in any characters keeps a name" {
+    assert tpl_svg_name("/a/Café.svg") == "Café"
+    assert tpl_svg_name("/a/Caféabc") == "Caféabc"
+    for name in ["é1.a", "日本語", "x日a", "😀😀", "😀abc", ".svg", "", "/", "é.sv"] { assert !tpl_svg_name(name).is_empty() }
+}

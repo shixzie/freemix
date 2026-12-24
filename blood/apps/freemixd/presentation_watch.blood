@@ -1,0 +1,243 @@
+namespace freemixd_main
+
+// A launched deck while the show runs (IN-014): its titles and presenter notes, and its file on
+// disk. A worker looks at the file. When a new version has come to rest it draws the slides, and
+// the foreground puts them in the project. The old deck plays until then, and after any failure.
+
+priv const DECK_LOOK_MS: u64 = 1_000
+
+/// What the show knows of one deck.
+pub struct DeckPlaying {
+    input: u64
+    /// As this daemon put it in the project, or found it there.
+    config: freemix.model.SlideshowConfig
+    /// One for each picture of `config`.
+    pages: Vec<freemix.presentations.PlannedPage>
+    notice: str = ""
+}
+
+priv fn deck_playing(d: DeckMounted) -> DeckPlaying {
+    DeckPlaying { input: d.input, config: d.config.clone(), pages: d.pages.clone() }
+}
+
+/// A new version of a deck, or why there is none. The message has no path.
+pub struct DeckFresh {
+    input: u64
+    staged: Result<freemix.presentations.StagedPresentation, str>
+}
+
+/// One worker and the foreground. One new version at a time is under way.
+pub shareable service DeckQueue default DeckQueue.Off {
+    /// Rests. False once closed.
+    fn rest(timeout_ms: u64) -> bool
+    fn offer(move fresh: DeckFresh) -> bool
+    /// Blocks until the foreground has judged the offer. True when its pictures are in use.
+    fn verdict() -> bool
+    fn take() -> Option<DeckFresh>
+    fn judge(used: bool)
+    fn closed() -> bool
+    fn close()
+}
+
+pub layer DeckQueue.Off: DeckQueue {
+    fn rest(timeout_ms: u64) -> bool { false }
+    fn offer(move fresh: DeckFresh) -> bool { false }
+    fn verdict() -> bool { true }
+    fn take() -> Option<DeckFresh> { .None }
+    fn judge(used: bool) {}
+    fn closed() -> bool { true }
+    fn close() {}
+}
+
+priv fn deck_offers() -> std.sync.Channel<DeckFresh> { std.sync.Channel.new<DeckFresh>(1) }
+priv fn deck_verdicts() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(1) }
+priv fn deck_wakes() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(1) }
+priv fn release_deck_offers(move ch: std.sync.Channel<DeckFresh>) { std.sync.Channel.release(move ch) }
+priv fn release_deck_flags(move ch: std.sync.Channel<bool>) { std.sync.Channel.release(move ch) }
+
+pub layer DeckQueue.Live: DeckQueue {
+    let offers: std.sync.Channel<DeckFresh> = deck_offers()
+    let verdicts: std.sync.Channel<bool> = deck_verdicts()
+    let wakes: std.sync.Channel<bool> = deck_wakes()
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer release_deck_offers(move offers)
+    defer release_deck_flags(move verdicts)
+    defer release_deck_flags(move wakes)
+
+    fn rest(timeout_ms: u64) -> bool {
+        if done.load(.Acquire) { return false }
+        let _ = wakes.recv_timeout(timeout_ms * 1_000_000)
+        !done.load(.Acquire)
+    }
+    fn offer(move fresh: DeckFresh) -> bool { offers.try_send(move fresh).is_ok() }
+    /// Without an answer the project may refer to the pictures, so they count as used.
+    fn verdict() -> bool { verdicts.recv() catch { _ => true } }
+    fn take() -> Option<DeckFresh> { offers.try_recv().ok() }
+    fn judge(used: bool) { let _ = verdicts.try_send(used) }
+    fn closed() -> bool { done.load(.Acquire) }
+    fn close() {
+        done.store(true, .Release)
+        std.sync.Channel.close(wakes)
+        std.sync.Channel.close(offers)
+        std.sync.Channel.close(verdicts)
+    }
+}
+
+/// Ends a conversion when the daemon stops.
+priv layer DeckStop: freemix.presentations.RenderStop needs { DeckQueue } { fn asked() -> bool { DeckQueue.closed() } }
+
+// ---------------------------------------------------------------- the worker
+
+priv struct DeckLook {
+    launch: DeckLaunch
+    /// The version that was drawn, or could not be.
+    known: Option<freemix.presentations.DeckGrant> = .None
+    /// Seen once. It is drawn when it looks the same a second time.
+    moving: Option<freemix.presentations.DeckGrant> = .None
+}
+
+/// The new version, once it has come to rest. A file that is missing for a moment, as editors
+/// leave it, is not a new version.
+priv fn deck_changed(mut look: DeckLook) -> Option<freemix.presentations.DeckGrant> needs { std.sys.Fs } {
+    let .Ok(now) = (try freemix.presentations.grant_deck(look.launch.file)) else { return .None }
+    if look.known is .Some(known) && known == now { look.moving = .None; return .None }
+    let still = if look.moving is .Some(seen) { seen == now } else { false }
+    look.moving = if still { .None } else { .Some(now.clone()) }
+    if !still { return .None }
+    look.known = .Some(now.clone())
+    .Some(now)
+}
+
+/// Draws a version and lets the foreground judge it. False when nobody listens any more.
+priv fn offer_deck(root: str, launch: DeckLaunch, grant: freemix.presentations.DeckGrant) -> bool
+    needs { DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume } {
+    let budget = freemix.persistence.ImportBudget { available: freemix.live_sink.Volume.available(root) ?? 0, reserve: IMPORT_RESERVE_BYTES }
+    let settings = freemix.presentations.PlayoutSettings { hold_frames: launch.hold_frames, include_hidden: launch.hidden }
+    let made = provide { DeckStop } {
+        try freemix.presentations.stage_drawn_presentation(root, grant, launch.pages, settings, budget, deck_scratch())
+    }
+    match move made {
+        .Ok(staged) => {
+            let kept = staged.clone()
+            if !DeckQueue.offer(DeckFresh { input: launch.input, staged: .Ok(move staged) }) { let _ = kept.discard(); return false }
+            if !DeckQueue.verdict() { let _ = kept.discard() }
+            !DeckQueue.closed()
+        }
+        .Err(error) => DeckQueue.offer(DeckFresh { input: launch.input, staged: .Err(error.message()) })
+    }
+}
+
+/// Until the queue closes. The first look repeats the launch's own, to catch a file that changed
+/// while the daemon started; its pictures are already there.
+priv fn deck_worker(root: str, decks: Vec<DeckLaunch>)
+    needs { DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume } {
+    let looks: Vec<DeckLook> = decks.map { launch => DeckLook { launch: launch.clone() } }
+    while DeckQueue.rest(DECK_LOOK_MS) {
+        for look in mut looks {
+            let .Some(grant) = deck_changed(mut look) else { continue }
+            if !offer_deck(root, look.launch, grant) && DeckQueue.closed() { return }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the foreground
+
+/// Every tick, under both locks. Returns 1 when a new version could not be taken.
+priv fn follow_decks(mut live: MediaState, mut core: freemix.control.ControlCore, now_ms: u64) -> u64
+    needs { DeckQueue, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let .Some(fresh) = DeckQueue.take() else { return 0 }
+    for deck in mut live.decks {
+        if deck.input != fresh.input { continue }
+        let (used, notice) = match fresh.staged {
+            .Ok(staged) => take_deck(mut deck, mut core, staged, now_ms),
+            .Err(message) => (true, message.clone()),
+        }
+        if fresh.staged.is_ok() { DeckQueue.judge(used) }
+        deck.notice = if notice.is_empty() { "" } else { "the changed file is not used: ${notice}" }
+        return if notice.is_empty() { 0 } else { 1 }
+    }
+    if fresh.staged.is_ok() { DeckQueue.judge(false) }
+    1
+}
+
+/// Whether the new pictures are, or may be, in the project, and what the operator should know.
+priv fn take_deck(mut deck: DeckPlaying, mut core: freemix.control.ControlCore, staged: freemix.presentations.StagedPresentation, now_ms: u64)
+    -> (bool, str) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let .Some(.Some(saved)) = saved_pages(core, freemix.types.InputId { value: deck.input }) else {
+        return (false, "input ${deck.input} has another source now")
+    }
+    // The same pictures: a new date, or a change of the notes alone.
+    if deck_pictures(staged.config) == deck_pictures(saved) {
+        deck.pages = staged.pages.clone()
+        deck.config = saved
+        return (true, "")
+    }
+    if deck_pictures(saved) != deck_pictures(deck.config) { return (false, "an operator changed the pages of input ${deck.input}") }
+    // Times, transition and order stay as they are now.
+    let next = saved
+    next.source = staged.config.source.clone()
+    match (try mount_presentation(mut core, deck.input, "", next, true, now_ms)) {
+        .Ok(_) => {
+            deck.pages = staged.pages.clone()
+            deck.config = next
+            (true, "")
+        }
+        .Err(fault) => (!fault.discard, fault.message.clone()),
+    }
+}
+
+// ---------------------------------------------------------------- what the presenter reads
+
+/// At most `most` bytes, whole characters, and no control character but a line's end if `lines`.
+priv fn presenter_words(text: str, most: u64, lines: bool) -> str {
+    let end = std.num.min<u64>(text.len(), most)
+    while end > 0 && end < text.len() && (text.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    let out: Vec<u8> = []
+    for i in 0..end {
+        let b = text.byte(i)
+        out.push(if (b < 0x20 && !(lines && b == '\n')) || b == 0x7f { ' ' } else { b })
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+/// An operator may have reordered the pages, so they are found by picture.
+priv fn deck_page(live: MediaState, input: u64, saved: freemix.model.SlideshowConfig, page: u64) -> Option<freemix.presentations.PlannedPage> {
+    for deck in live.decks {
+        if deck.input != input { continue }
+        let uris = deck_pictures(deck.config)
+        let shown = deck_pictures(saved)
+        if saved.source is .Folder { .. } || page >= shown.len() { return .None }
+        if page < uris.len() && uris[page] == shown[page] && page < deck.pages.len() { return .Some(deck.pages[page].clone()) }
+        for i in 0..std.num.min<u64>(uris.len(), deck.pages.len()) { if uris[i] == shown[page] { return .Some(deck.pages[i].clone()) } }
+    }
+    .None
+}
+
+priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.PagedPageRequest) -> Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let revision = core.revision()
+    let id = request.request_id
+    if !freemix.control.allows_media_transport(caller) {
+        return .Err(import_refusal(id, revision, .PermissionDenied, "presenter notes need an operator"))
+    }
+    let input = freemix.types.InputId { value: request.input.value }
+    let .Some(.Some(saved)) = saved_pages(core, input) else {
+        return .Err(import_refusal(id, revision, .InvalidCommand, "this input is no slideshow"))
+    }
+    let .Some(at) = page_position(live.images, input) else {
+        return .Err(import_refusal(id, revision, .Unavailable, "the pages are not ready yet", true))
+    }
+    let page = if request.slide == .Some(.Current) { at.page } else { request.page }
+    if page >= at.count { return .Err(import_refusal(id, revision, .InvalidCommand, "there are only ${at.count} pages")) }
+    let found = deck_page(live, input.value, saved, page.to_u64())
+    let content: freemix.protocol.PagedPageContent = .Unavailable
+    let notes = if found is .Some(p) { presenter_words(p.notes, freemix.protocol.MAX_PAGED_NOTES_BYTES, true) } else { "" }
+    if request.slide.is_some() {
+        let slide = freemix.protocol.PagedSlide { current: at.page, count: at.count, title: "", notes }
+        if found is .Some(p) { slide.title = presenter_words(p.title, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
+        if deck_page(live, input.value, saved, page.to_u64() + 1) is .Some(p) { slide.next = presenter_words(p.title, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
+        for deck in live.decks { if deck.input == input.value { slide.notice = presenter_words(deck.notice, freemix.protocol.MAX_PAGED_MESSAGE_BYTES, false) } }
+        content = .Slide(slide)
+    } else if !request.thumbnail && found.is_some() { content = .Notes(notes) }
+    .Ok(freemix.protocol.PagedPageMessage { request_id: id.clone(), input: request.input, page, content })
+}

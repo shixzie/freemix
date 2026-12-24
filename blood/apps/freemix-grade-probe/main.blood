@@ -1,0 +1,125 @@
+namespace freemix_grade_probe
+
+// What a grade costs a frame of 1920 by 1080 on this machine and in this build:
+// 8-bit pictures, and rows of the float path. Evidence, not product.
+
+priv const WIDTH: u64 = 1920
+priv const HEIGHT: u64 = 1080
+priv const ROUNDS: u64 = 15
+
+/// Smooth shapes with sensor noise, so that neighbours are seldom equal.
+priv fn picture() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(WIDTH * HEIGHT * 4)
+    let seed: u64 = 88_172_645_463_325_252
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            out.push((x * 240 / WIDTH + seed % 16).to_u8())
+            out.push((y * 240 / HEIGHT + (seed >> 8) % 16).to_u8())
+            out.push(((x + y) * 240 / (WIDTH + HEIGHT) + (seed >> 16) % 16).to_u8())
+            out.push(255)
+        }
+    }
+    move out
+}
+
+priv fn cube() -> Option<freemix.color.CubeLut> {
+    let entries: Vec<color.Rgb> = []
+    for b in 0..33 { for g in 0..33 { for r in 0..33 {
+        let (x, y, z) = (r.to_f32() / 32.0, g.to_f32() / 32.0, b.to_f32() / 32.0)
+        entries.push(color.Rgb.new(x * x * 0.9 + 0.05, y * 0.8 + z * 0.2, z * (1.0 - 0.3 * x)))
+    } } }
+    (try freemix.color.new_3d(33, move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))).ok()
+}
+
+priv fn cases() -> Vec<(str, freemix.color.Grade)> {
+    let basic = freemix.color.Grade.identity()
+    basic.exposure_millistops = 300
+    basic.contrast = freemix.color.Contrast.new(150, 5_000)
+    basic.saturation_permille = 1_200
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.gain.red = 1_100_000
+    wheels.power.blue = 900_000
+    wheels.saturation = 1_200_000
+    let curves = freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 4000,3000 10000,10000"), red: freemix.color.grade_curve("0,100 10000,9800") }
+    let hues = freemix.color.GradeHueCurves { hue_hue: freemix.color.grade_hue_curve("0,0 1200,-300 2400,0"),
+        hue_saturation: freemix.color.grade_hue_curve("300,400 2100,-300"), luma_saturation: freemix.color.grade_hue_curve("0,-1000 2000,0 10000,-200") }
+    let lut = freemix.color.GradeLutUse { lut: 1, mix: 1_000 }
+    let out: Vec<(str, freemix.color.Grade)> = []
+    out.push(("basic values", basic.clone()))
+    for (name, depth) in [
+        ("wheels", freemix.color.GradeDepth { wheels: .Some(wheels) }),
+        ("curves", freemix.color.GradeDepth { curves: .Some(curves) }),
+        ("hue curves", freemix.color.GradeDepth { hues: .Some(hues) }),
+        ("LUT of 33", freemix.color.GradeDepth { lut: .Some(lut) })] {
+        let grade = freemix.color.Grade.identity()
+        grade.depth = .Some(depth)
+        out.push((name.clone(), move grade))
+    }
+    let all = basic.clone()
+    all.depth = .Some(freemix.color.GradeDepth { wheels: .Some(wheels), curves: .Some(curves), hues: .Some(hues), lut: .Some(lut) })
+    out.push(("everything", move all))
+    move out
+}
+
+priv fn line(name: str, move times: Vec<u64>) -> str {
+    times.sort()
+    "${name}: median ${times[times.len() / 2] / 1_000} us, best ${times[0] / 1_000} us\n"
+}
+
+priv fn run() -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let table = freemix.color.LutTable.new(cube()?)
+    let source = picture()
+    let rows: Vec<f32> = Vec.with_capacity(source.len())
+    for v in source { rows.push(v.to_f32() / 255.0) }
+    let signal = freemix.color.FloatSignal.new(freemix.color.float_grading_metadata(), .Straight)
+    signal.decode_row(mut rows)
+    let out = "one 1920x1080 frame, ${ROUNDS} rounds, on one thread and on every worker\n"
+    let plain: Vec<u64> = []
+    for _ in 0..ROUNDS {
+        let row = rows.clone()
+        let a = std.sys.Clock.now()
+        signal.encode_row(mut row)
+        signal.decode_row(mut row)
+        plain.push(std.sys.Clock.now() - a)
+    }
+    out.push(line("float, only to the signal and back", move plain))
+    for (name, grade) in cases() {
+        let deep = (try freemix.color.DeepGrade.new(grade)).ok()?
+        let eight: Vec<u64> = []
+        let float: Vec<u64> = []
+        let eight_wide: Vec<u64> = []
+        let float_wide: Vec<u64> = []
+        for _ in 0..ROUNDS {
+            let pixels = source.clone()
+            let a = std.sys.Clock.now()
+            deep.apply_rgba8(table, mut pixels)
+            eight.push(std.sys.Clock.now() - a)
+            let row = rows.clone()
+            let b = std.sys.Clock.now()
+            deep.apply_working_row(table, signal, mut row)
+            float.push(std.sys.Clock.now() - b)
+            let pixels = source.clone()
+            let c = std.sys.Clock.now()
+            deep.apply_rgba8_wide(table, mut pixels)
+            eight_wide.push(std.sys.Clock.now() - c)
+            let row = rows.clone()
+            let e = std.sys.Clock.now()
+            deep.apply_working_wide(table, signal, mut row)
+            float_wide.push(std.sys.Clock.now() - e)
+        }
+        out.push(line("${name}, 8 bits", move eight))
+        out.push(line("${name}, 8 bits, every worker", move eight_wide))
+        out.push(line("${name}, float", move float))
+        out.push(line("${name}, float, every worker", move float_wide))
+    }
+    .Some(move out)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let .Some(text) = (provide { std.tasks.PoolTasks } { run() }) else { return 1 }
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_err() { return 1 }
+    0
+}

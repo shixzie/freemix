@@ -1,0 +1,126 @@
+namespace freemix.control
+
+// Intercom channels, their keys and the output patch between the wire and the
+// engine (AU-008, AU-003). Pure: it checks, plans and describes.
+
+/// The gate for commands, reads and receipts alike.
+pub fn audio_routes_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if freemix.protocol.audio_routes_allowed(caller.role, caller.web) { return .Ok(()) }
+    .Err(dsp_refusal(.PermissionDenied, "caller", "audio_routes_forbidden", "audio routes need the audio permission and a native client"))
+}
+
+priv fn route_channel_model(c: freemix.protocol.IntercomChannel) -> freemix.model.IntercomChannel {
+    freemix.model.IntercomChannel {
+        number: c.number, name: c.name.clone(),
+        feed: match c.feed { .Silent => .Silent, .Master => .Master, .Aux { number } => .Aux { bus: number } },
+        feed_gain_millidb: c.feed_gain_millidb.to_i64(), talk_gain_millidb: c.talk_gain_millidb.to_i64(), dim: c.dim,
+        members: c.members.map { m => freemix.model.IntercomMember { input: freemix.types.InputId { value: m.input.value }, muted: m.muted } },
+        listener: match c.listener { .Some(id) => .Some(freemix.types.InputId { value: id.value }), .None => .None },
+        output: match c.output { .Some(id) => .Some(freemix.types.OutputId { value: id.value }), .None => .None },
+        page: c.page,
+    }
+}
+
+priv fn route_channel_wire(c: freemix.model.IntercomChannel) -> freemix.protocol.IntercomChannel {
+    freemix.protocol.IntercomChannel {
+        number: c.number, name: c.name.clone(),
+        feed: match c.feed { .Silent => .Silent, .Master => .Master, .Aux { bus } => .Aux { number: bus } },
+        feed_gain_millidb: c.feed_gain_millidb.to_i32(), talk_gain_millidb: c.talk_gain_millidb.to_i32(), dim: c.dim,
+        members: c.members.map { m => freemix.protocol.IntercomMember { input: snapshot_wire_input(m.input), muted: m.muted } },
+        listener: match c.listener { .Some(id) => .Some(snapshot_wire_input(id)), .None => .None },
+        output: match c.output { .Some(id) => .Some(snapshot_wire_output(id)), .None => .None },
+        page: c.page,
+    }
+}
+
+priv fn route_patch_model(p: freemix.protocol.AudioPatch) -> Result<freemix.model.AudioPatch, ControlRefusal> {
+    let routes = p.routes.map { r => freemix.model.AudioPatchRoute {
+        bus: r.bus, side: match r.side { .Left => .Left, .Right => .Right }, channel: r.channel.to_u64(), gain_millidb: r.gain_millidb.to_i64(),
+    } }
+    match (try freemix.model.AudioPatch.new(p.channels.to_u64(), routes)) {
+        .Ok(patch) => .Ok(patch),
+        .Err(_) => .Err(ControlRefusal.invalid("patch", "invalid_patch", "the output patch has an invalid value")),
+    }
+}
+
+priv fn route_patch_wire(p: freemix.model.AudioPatch) -> freemix.protocol.AudioPatch {
+    freemix.protocol.AudioPatch {
+        channels: p.channels.to_u32(),
+        routes: p.routes.map { r => freemix.protocol.AudioPatchRoute {
+            bus: r.bus, side: match r.side { .Left => .Left, .Right => .Right }, channel: r.channel.to_u32(), gain_millidb: r.gain_millidb.to_i32(),
+        } },
+    }
+}
+
+/// Rounded up, so a short hold is at least one picture.
+priv fn route_hold_frames(show: freemix.engine.ShowState, ms: u32) -> u64 {
+    let rate = show.frame_rate
+    let whole = 1_000 * rate.den
+    if whole == 0 { return 1 }
+    std.num.max<u64>((ms.to_u64() * rate.num + whole - 1) / whole, 1)
+}
+
+/// The engine command. An edit must name the show's revision; a key does not,
+/// as it names the generation of its strip.
+pub fn audio_route_plan(command: freemix.protocol.AudioRouteCommand, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    revision: u64, expected_revision: Option<u64>) -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    audio_routes_access(caller)?
+    if (try command.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "route" }
+        return .Err(ControlRefusal.invalid(field, "invalid_audio_route", "the audio route has an invalid ${field}"))
+    }
+    if !command.is_live() {
+        let .Some(expected) = expected_revision else {
+            return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "an audio route must name its revision"))
+        }
+        if expected != revision {
+            return .Err(dsp_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+                "the command is based on revision ${expected}, but the show is at ${revision}"))
+        }
+    }
+    match command {
+        .PutChannel { channel } => .Ok(.Intercom { edit: .Put { channel: route_channel_model(channel) } }),
+        .RemoveChannel { number } => .Ok(.Intercom { edit: .Remove { channel: number } }),
+        .Key { channel, input, generation, down, hold_ms } => .Ok(.Intercom { edit: .Key {
+            channel, input: wire_input(input)?, generation, down,
+            hold_frames: match hold_ms { .Some(ms) => .Some(route_hold_frames(show, ms)), .None => .None },
+        } }),
+        .SetPatch { patch: .Some(p) } => .Ok(.SetAudioPatch { patch: .Some(route_patch_model(p)?) }),
+        .SetPatch { patch: .None } => .Ok(.SetAudioPatch { patch: .None }),
+    }
+}
+
+/// The journal's audit record: which channel, but no name.
+pub fn audio_route_audit(command: freemix.protocol.AudioRouteCommand) -> str {
+    let number: Option<u8> = match command {
+        .PutChannel { channel } => .Some(channel.number), .RemoveChannel { number } => .Some(number),
+        .Key { channel, .. } => .Some(channel), .SetPatch { .. } => .None,
+    }
+    if number is .Some(n) { return "{\"operation\":\"${command.token()}\",\"channel\":${n}}" }
+    "{\"operation\":\"${command.token()}\"}"
+}
+
+pub fn audio_routes_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.AudioRoutesRequest)
+    -> Result<freemix.protocol.AudioRoutesMessage, ControlRefusal> {
+    audio_routes_access(caller)?
+    let talkers: Vec<freemix.protocol.IntercomTalker> = []
+    for c in show.intercom {
+        for key in freemix.engine.intercom_talkers(show, c.number) {
+            talkers.push(freemix.protocol.IntercomTalker { channel: c.number, input: snapshot_wire_input(key.input), held: key.until_frame.is_some() })
+        }
+    }
+    let message = freemix.protocol.AudioRoutesMessage {
+        request_id: request.request_id.clone(), server: server.clone(), revision, locked: show.project_locked,
+        channels: show.intercom.map { c => route_channel_wire(c) }, talkers: move talkers,
+        patch: match show.audio_patch { .Some(p) => .Some(route_patch_wire(p)), .None => .None },
+    }
+    if (try message.validate()).is_err() { return .Err(dsp_refusal(.Internal, "query", "unreadable_audio_routes", "the audio routes cannot be sent")) }
+    .Ok(move message)
+}
+
+/// `audio_routes_reply` while holding the authority lock.
+pub fn editor_audio_routes(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.AudioRoutesRequest)
+    -> Result<freemix.protocol.AudioRoutesMessage, ControlRefusal> {
+    audio_routes_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), caller, request)
+}

@@ -1,0 +1,228 @@
+namespace freemix.browser
+
+// How Chromium is started and what it may use. Everything here comes from the
+// host's environment for this one helper, never from a page or a project.
+
+/// Set by the host for its helper. A helper that has no use for them ignores them.
+pub const BROWSER_ENV_ENGINE: str = "FREEMIX_BROWSER_ENGINE"
+pub const BROWSER_ENV_SPACE: str = "FREEMIX_BROWSER_SPACE"
+pub const BROWSER_ENV_INPUT: str = "FREEMIX_BROWSER_INPUT"
+/// `keep` uses the profile again and `renew` clears it first and then keeps it.
+/// Anything else starts and ends without one.
+pub const BROWSER_ENV_PROFILE: str = "FREEMIX_BROWSER_PROFILE"
+/// `off` runs Chromium without its sandbox.
+pub const BROWSER_ENV_SANDBOX: str = "FREEMIX_BROWSER_SANDBOX"
+pub const BROWSER_ENV_MEMORY: str = "FREEMIX_BROWSER_MEMORY_MIB"
+
+pub const BROWSER_MEMORY_DEFAULT: u64 = 2_048
+pub const BROWSER_MEMORY_LEAST: u64 = 256
+pub const BROWSER_MEMORY_MOST: u64 = 65_536
+/// Processor cores one page may keep busy.
+priv const CHROMIUM_CORES: u64 = 4
+
+/// Looked for in this order when the host names no engine.
+pub const CHROMIUM_PLACES: [str; 7] = [
+    "/usr/lib/chromium/chromium", "/usr/lib64/chromium-browser/chromium-browser", "/usr/lib/chromium-browser/chromium-browser",
+    "/opt/google/chrome/chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome-stable",
+]
+
+@derive(Eq, Show)
+pub struct ChromiumPlan {
+    pub engine: Option<str> = .None
+    /// The folder that holds this input's profile.
+    pub space: str = ""
+    pub input: u64 = 0
+    pub keep: bool = false
+    /// Clears a kept profile before this start.
+    pub renew: bool = false
+    pub sandbox: bool = true
+    pub memory_mib: u64 = BROWSER_MEMORY_DEFAULT
+}
+
+/// Reads the plan from the host's environment. None when it is not one of ours.
+pub fn chromium_plan(value: |str| -> Option<str>) -> Option<ChromiumPlan> {
+    let plan = ChromiumPlan { engine: value(BROWSER_ENV_ENGINE), space: value(BROWSER_ENV_SPACE) ?? "" }
+    plan.input = parse_u64_opt(value(BROWSER_ENV_INPUT) ?? "") ?? 0
+    let profile = value(BROWSER_ENV_PROFILE) ?? ""
+    plan.keep = profile == "keep" || profile == "renew"
+    plan.renew = profile == "renew"
+    plan.sandbox = value(BROWSER_ENV_SANDBOX) != .Some("off")
+    if value(BROWSER_ENV_MEMORY) is .Some(text) { plan.memory_mib = parse_u64_opt(text) ?? 0 }
+    let placed = plan.space.starts_with("/") && !plan.space.contains("/../") && plan.input > 0
+    let sized = plan.memory_mib >= BROWSER_MEMORY_LEAST && plan.memory_mib <= BROWSER_MEMORY_MOST
+    let named = match plan.engine { .Some(path) => path.starts_with("/"), .None => true }
+    if placed && sized && named { .Some(plan) } else { .None }
+}
+
+/// One folder per input, named by its number.
+pub fn ChromiumPlan.profile(p: ChromiumPlan) -> str { "${p.space}/input-${p.input}" }
+
+/// Descriptors 3 and 4 are the DevTools pipe, and no page can name them. The
+/// words after the script are passed on as they are.
+priv const CHROMIUM_SHELL: str = "umask 077; mkdir -p \"$$HOME\" || exit 1; exec 3<&0 4>&1 </dev/null >/dev/null; c=$$1; shift; if [ -n \"$$c\" ] && command -v taskset >/dev/null 2>&1; then exec nice -n 5 taskset -c \"$$c\" \"$$@\"; fi; exec nice -n 5 \"$$@\""
+
+priv fn chromium_arguments(plan: ChromiumPlan, proxy_port: u16, sound: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in [
+        "--headless=new", "--remote-debugging-pipe", "--user-data-dir=${plan.profile()}",
+        // All traffic, this machine included, goes through the helper.
+        "--proxy-server=socks5://127.0.0.1:${proxy_port}", "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--disable-quic",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--block-new-web-contents", "--deny-permission-prompts", "--disable-notifications", "--disable-extensions",
+        "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-default-apps",
+        "--disable-domain-reliability", "--disable-client-side-phishing-detection", "--disable-breakpad", "--no-pings",
+        "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--disable-print-preview",
+        "--disable-features=Translate,MediaRouter,OptimizationHints,DialMediaRouteProvider,AutofillServerCommunication",
+        "--autoplay-policy=no-user-gesture-required", "--hide-scrollbars", "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",
+    ] { out.push(word.clone()) }
+    // Never on this machine's own loudspeakers.
+    if !sound { out.push("--mute-audio") }
+    if !plan.sandbox { out.push("--no-sandbox") }
+    out.push("about:blank")
+    out
+}
+
+/// The numbers in a list such as `0-3,8`, as /proc prints it.
+priv fn chromium_cores(list: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in split_char(list.trim().clone(), 44) {
+        let dash = find_byte(part, 45)
+        let from = parse_u64_opt(match dash { .Some(at) => slice_owned(part, 0, at), .None => part.clone() })
+        let to = match dash { .Some(at) => parse_u64_opt(slice_owned(part, at + 1, part.len())), .None => from }
+        let .Some(a) = from else { return [] }
+        let .Some(b) = to else { return [] }
+        if b < a || b - a > 4_096 { return [] }
+        for n in a..b + 1 { out.push(n) }
+    }
+    out
+}
+
+/// Which cores this input's page runs on, or nothing where all of them are few.
+/// Neighbouring inputs get different ones.
+priv fn chromium_core_list(allowed: Vec<u64>, input: u64) -> str {
+    if allowed.len() <= CHROMIUM_CORES { return "" }
+    let out = ""
+    for i in 0..CHROMIUM_CORES {
+        if i > 0 { out.push(",") }
+        out.push("${allowed[(input * CHROMIUM_CORES + i) % allowed.len()]}")
+    }
+    out
+}
+
+/// The process FreeMix starts for `engine`.
+priv fn chromium_spec(plan: ChromiumPlan, engine: str, proxy_port: u16, cores: str, sound: Option<str>) -> freemix.process.ProcSpec {
+    let args: Vec<str> = ["-c", CHROMIUM_SHELL, "sh", cores.clone(), engine.clone()]
+    for word in chromium_arguments(plan, proxy_port, sound.is_some()) { args.push(word.clone()) }
+    let home = plan.profile()
+    // No desktop, no message bus and no user configuration.
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "HOME=${home}", "XDG_CONFIG_HOME=${home}", "XDG_CACHE_HOME=${home}",
+        "XDG_RUNTIME_DIR=${home}", "DBUS_SESSION_BUS_ADDRESS=disabled:",
+    ]
+    // Chromium puts a socket there, whose path must stay short.
+    if home.len() < 64 { env.push("TMPDIR=${home}") }
+    if sound is .Some(config) {
+        env.push("ALSA_CONFIG_PATH=${config}")
+        env.push("PULSE_SERVER=unix:/nonexistent")
+    }
+    freemix.process.ProcSpec {
+        program: "/bin/sh", args, cwd: .Some("/"), env: .Some(env), stdin: true, stdout: true, stderr_limit: 16_384,
+    }
+}
+
+/// `chromium_spec` on the cores this input may use, without sound.
+pub fn chromium_start(plan: ChromiumPlan, engine: str, proxy_port: u16, allowed: Vec<u64>) -> freemix.process.ProcSpec {
+    chromium_spec(plan, engine, proxy_port, chromium_core_list(allowed, plan.input), .None)
+}
+
+/// What Chromium writes when it finds neither user namespaces nor its set-id
+/// helper, or runs as root.
+pub fn sandbox_complaint(text: str) -> bool {
+    text.contains("No usable sandbox") || text.contains("without --no-sandbox") || text.contains("setuid sandbox")
+}
+
+priv fn status_field(status: str, name: str) -> str {
+    for line in split_char(status, 10) { if strip_prefix_opt(line, name) is .Some(rest) { return rest.trim().clone() } }
+    ""
+}
+
+/// The effective user in `/proc/self/status`.
+pub fn status_user(status: str) -> Option<u64> {
+    let words = split_char(status_field(status, "Uid:"), 9)
+    if words.len() < 2 { .None } else { parse_u64_opt(words[1]) }
+}
+
+pub fn status_cores(status: str) -> Vec<u64> { chromium_cores(status_field(status, "Cpus_allowed_list:")) }
+
+// ------------------------------------------------------------------- memory
+
+/// One process of the tree, from /proc.
+@derive(Copy, Eq, Show)
+pub struct ProcessRow { pub id: u64, pub parent: u64 }
+
+/// `id (name) state parent ...`. The name can hold spaces and brackets.
+pub fn process_row(stat: str) -> Option<ProcessRow> {
+    let open = find_byte(stat, 40) ?? 0
+    let close = 0u64
+    let bytes = std.bytes.of_str(stat)
+    for i in 0..bytes.len() { if bytes[i] == ')' { close = i } }
+    if open == 0 || close < open || close + 2 >= stat.len() { return .None }
+    let .Some(id) = parse_u64_opt(slice_owned(stat, 0, open).trim().clone()) else { return .None }
+    let words = split_char(slice_owned(stat, close + 2, stat.len()), 32)
+    if words.len() < 2 { return .None }
+    let .Some(parent) = parse_u64_opt(words[1]) else { return .None }
+    .Some(ProcessRow { id, parent })
+}
+
+/// `root` and everything below it.
+pub fn process_tree(rows: Vec<ProcessRow>, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = [root]
+    let at: u64 = 0
+    while at < out.len() {
+        for row in rows { if row.parent == out[at] && !out.contains(row.id) { out.push(row.id) } }
+        at += 1
+    }
+    out
+}
+
+/// Pages a process holds alone, and pages it shares, from `/proc/ID/statm`.
+pub fn process_pages(statm: str) -> Option<(u64, u64)> {
+    let words = split_char(statm.trim().clone(), 32)
+    if words.len() < 3 { return .None }
+    let .Some(resident) = parse_u64_opt(words[1]) else { return .None }
+    let .Some(shared) = parse_u64_opt(words[2]) else { return .None }
+    .Some((resident.saturating_sub(shared), shared))
+}
+
+/// Whether `/proc/ID/status` shows a process under a system call filter and in
+/// a process namespace of its own, as Chromium's sandbox puts every page.
+pub fn process_confined(status: str) -> bool {
+    let filtered = false
+    let nested = false
+    for line in split_char(status, 10) {
+        if strip_prefix_opt(line, "Seccomp:") is .Some(rest) { filtered = rest.trim() == "2" }
+        if strip_prefix_opt(line, "NSpid:") is .Some(rest) { nested = split_char(rest.trim().clone(), 9).len() > 1 }
+    }
+    filtered && nested
+}
+
+/// The user of a connected socket, from `/proc/net/tcp`: the row whose local
+/// end is `from` and whose remote end is `to`, both on 127.0.0.1.
+pub fn socket_owner(table: str, from: u16, to: u16) -> Option<u64> {
+    for line in split_char(table, 10) {
+        let words: Vec<str> = []
+        for w in split_char(line, 32) { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() < 8 { continue }
+        if words[1] == "0100007F:${hex_port(from)}" && words[2] == "0100007F:${hex_port(to)}" { return parse_u64_opt(words[7]) }
+    }
+    .None
+}
+
+priv fn hex_port(port: u16) -> str {
+    let digits = b"0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for shift in [12u16, 8, 4, 0] { out.push_byte(digits[((port >> shift) & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}

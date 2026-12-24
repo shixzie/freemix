@@ -253,3 +253,90 @@ test "screen live: application sound mixes its own streams and stops with the wi
         }
     }
 }
+
+
+priv fn screen_found(target: Option<freemix.devices.Device>, sound: ScreenSound) -> ScreenSpec fails { SourceError } {
+    let .Some(device) = target else { fail SourceError.InvalidSpec }
+    ScreenSpec { target: .Display(device.clone()), canvas: Canvas { width: 4, height: 2, rate: freemix.types.FPS_25 }, sound }
+}
+
+test "portal: a share may wait for its operator, and one that the desktop ends stays ended until a new grant" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            let spec = screen_found(freemix.devices.desktop_share(2), .Off)?
+            let id = ScreenFeeds.open(spec)?
+            ScreenFeeds.poll()
+            let child = ScreenScript.running("freemix-desktop")
+            assert ScreenScript.args(child) == ["screen", "portal", "2", "4x2", "25", "cursor"].to_vec()
+            // Two minutes in the dialog are not a stall, and do not open a second one.
+            for _ in 0..12 { later(10_000) }
+            assert ScreenScript.running("freemix-desktop") == child && ScreenFeeds.status(id)?.state == .Opening
+            ScreenScript.send(child, Vec.filled(32, 7u8))
+            for _ in 0..3 { ScreenFeeds.poll() }
+            assert ScreenFeeds.read(id, 0)?.image is .Some(f) && f.data == Vec.filled(32, 7u8)
+            ScreenScript.finish(child, "No such device", 5)
+            ScreenFeeds.poll()
+            assert ScreenFeeds.status(id)?.state == (ScreenState.TargetGone { returns: false })
+            for _ in 0..12 { later(10_000) }
+            assert ScreenScript.live() == 0
+            ScreenFeeds.grant(id, spec.target)?
+            ScreenFeeds.poll()
+            // The operator says no: that is an answer, not a fault to try again.
+            ScreenScript.finish(ScreenScript.running("freemix-desktop"), "Permission denied", 4)
+            ScreenFeeds.poll()
+            for _ in 0..12 { later(10_000) }
+            assert ScreenFeeds.status(id)?.state is .Failed { error: .Denied } && ScreenScript.live() == 0
+        }
+    }
+}
+
+test "pipewire: a video node comes back by itself, and the default output is heard through a tap of its own" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            let id = ScreenFeeds.open(screen_found(freemix.devices.desktop_node("quad", "Quad"), .System)?)?
+            ScreenFeeds.poll()
+            let picture = ScreenScript.running("freemix-desktop")
+            assert ScreenScript.args(picture)[1] == "node"
+            // No sound before the picture has proved itself.
+            assert ScreenScript.live() == 1
+            ScreenScript.send(picture, Vec.filled(32, 7u8))
+            for _ in 0..3 { ScreenFeeds.poll() }
+            let tap = ScreenScript.running("freemix-desktop")
+            assert ScreenScript.args(tap) == ["sound", "default"].to_vec()
+            ScreenScript.send(tap, tone(4000, 0.25))
+            ScreenFeeds.poll()
+            assert ScreenFeeds.read(id, 1920)?.audio == .Some(Vec.filled(3840, 0.25f32)) && ScreenFeeds.status(id)?.sound == .Live
+            // The default output changed: the tap ends and the next one follows it.
+            ScreenScript.finish(tap, "No such device", 5)
+            later(2100)
+            assert ScreenScript.running("freemix-desktop") != tap && ScreenScript.args(ScreenScript.running("freemix-desktop"))[0] == "sound"
+            ScreenScript.finish(picture, "No such device", 5)
+            ScreenFeeds.poll()
+            assert ScreenFeeds.status(id)?.state == (ScreenState.TargetGone { returns: true }) && ScreenScript.live() == 0
+            later(1100)
+            assert ScreenScript.args(ScreenScript.running("freemix-desktop"))[1] == "node"
+        }
+    }
+}
+
+test "x11 capture: a reader that shows nothing gives way to the other one after three seconds" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            screen_desktop()?
+            let id = ScreenFeeds.open(screen_deck(.Off))?
+            for _ in 0..5 { later(500) }
+            assert ScreenScript.running("ffmpeg") != 0 && ScreenScript.running("freemix-desktop") == 0
+            for _ in 0..4 { later(500) }
+            let plain = ScreenScript.running("freemix-desktop")
+            assert plain != 0 && ScreenScript.running("ffmpeg") == 0
+            ScreenScript.send(plain, Vec.filled(32, 7u8))
+            for _ in 0..3 { ScreenFeeds.poll() }
+            assert ScreenFeeds.status(id)?.state == .Live
+            // It has shown pictures, so a later fault is no reason to change back.
+            ScreenScript.finish(plain, "Connection reset", 8)
+            ScreenFeeds.poll()
+            later(300)
+            assert ScreenScript.running("freemix-desktop") != 0 && ScreenScript.running("ffmpeg") == 0
+        }
+    }
+}

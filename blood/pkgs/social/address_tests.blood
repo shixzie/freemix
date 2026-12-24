@@ -1,0 +1,215 @@
+namespace freemix.social
+
+priv fn sat_all(good: bool, texts: Vec<str>) needs { std.test.Asserts } {
+    for text in texts {
+        let judged = try social_address(text)
+        if judged.is_ok() != good { std.test.assert_eq("allowed", "${text} ${judged.is_ok()}", "${text} ${good}") }
+    }
+}
+
+test "social pictures: every spelling of an address that is not public is refused" {
+    sat_all(false, ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1",
+        "255.255.255.255", "192.0.2.1", "198.51.100.7", "203.0.113.9", "198.18.0.1", "240.0.0.1"])
+    // The same loopback address, in the ways an IPv6 text can write it.
+    sat_all(false, ["::1", "0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0001", "::0001", "0::1", "::0.0.0.1", "::"])
+    // IPv4 inside IPv6, dotted and in hex, mapped, translated, NAT64, 6to4, Teredo and the old compatible form.
+    sat_all(false, ["::ffff:127.0.0.1", "::ffff:7f00:1", "::FFFF:7F00:0001", "0:0:0:0:0:ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:a9fe:a9fe",
+        "64:ff9b::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b::192.168.0.1", "0064:FF9B::a00:1", "64:ff9b:1::8.8.8.8", "::ffff:0:127.0.0.1",
+        "::127.0.0.1", "::8.8.8.8", "2002:7f00:1::1", "2002:808:808::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2"])
+    sat_all(false, ["fe80::1", "FE80::1", "febf:ffff::1", "fec0::1", "fc00::1", "fd12:3456:789a::1", "ff02::1", "ff0e::1", "100::1",
+        "2001:db8::1", "2001:0DB8:0::1", "3fff::1", "3fff:fff:ffff::1", "2001:2::1", "2001:10::1", "2001:20::1", "4000::1", "5f00::1"])
+    // Zones and everything that is not one exact address.
+    sat_all(false, ["fe80::1%eth0", "fe80::1%1", "2606:4700::1111%eth0", "::1%lo", "[2606:4700::1111]", "2606:4700::1111/64", "[::1]:443",
+        "127.1", "2130706433", "0x7f000001", "0177.0.0.1", "127.0.0.1.", " 8.8.8.8", "8.8.8.8:443", "", "localhost", "1::2::3", ":::1", "::ffff:127.1", "::ffff:0177.0.0.1"])
+    for text in ["fe80::1%eth0", "2606:4700::1111%eth0", "127.1"] { assert (try social_address(text)) is .Err(.Malformed) }
+    for text in ["::1", "fe80::1", "64:ff9b::7f00:1"] { assert (try social_address(text)) is .Err(.NotPublic) }
+}
+
+test "social pictures: public addresses pass, and a mapped one is dialed as the IPv4 address it is" {
+    sat_all(true, ["8.8.8.8", "151.101.1.140", "2606:4700:4700::1111", "2A00:1450:4001:81B::200E", "2001:4860:4860::8888", "2001:200::1", "2620:0:2d0:200::7",
+        "::ffff:8.8.8.8", "::ffff:808:808", "64:ff9b::8.8.8.8", "64:ff9b::808:808"])
+    assert social_address("::ffff:808:808")?.ip().text() == "8.8.8.8"
+    assert social_address("64:ff9b::808:808")?.ip() is .V6(_)
+    // One bad answer spoils the name, wherever it stands.
+    for mixed in [["8.8.8.8", "::1"], ["fd00::1", "2606:4700::1111"], ["2606:4700::1111", "::ffff:10.0.0.1"], ["8.8.8.8", "fe80::1%eth0"]] {
+        assert (try social_addresses(mixed)).is_err()
+    }
+    let found = social_addresses(["8.8.8.8", "8.8.4.4", "::ffff:8.8.8.8", "1.1.1.1", "2606:4700::1111", "2606:4700::1001"])?
+    let order = social_try_order(found).map { a => a.ip().text() }
+    assert order == ["2606:4700::1111", "8.8.8.8", "2606:4700::1001", "8.8.4.4", "1.1.1.1"]
+    let many: Vec<str> = []
+    for i in 0..40 { many.push("8.8.${i}.1") }
+    assert social_try_order(social_addresses(many)?).len() == SOCIAL_MAX_ADDRESSES
+}
+
+// ---------------------------------------------------------------- dialing
+
+/// How each address behaves: `ok`, `refused`, `silent` or
+/// `no route`.
+priv struct SatState { how: Map<str, str>, dialed: Vec<str>, open: Vec<str>, from: u64 = 0 }
+
+priv fn sat_how(m: SatState, raw: i32) -> str {
+    let how: str = m.how.lookup(m.open[(raw - 1_001).to_u64()]) ?? "silent"
+    how
+}
+
+priv shareable service SatWorld {
+    /// Starts over with these rules.
+    fn reset(rules: Vec<(str, str)>)
+    fn dial(to: str) -> Option<i32>
+    fn is(raw: i32, how: str) -> bool
+    fn close(raw: i32)
+    fn dialed() -> Vec<str>
+    fn open() -> u64
+}
+
+priv layer SatWorld.Of(rules: Vec<(str, str)>): SatWorld needs { std.sys.Clock } {
+    let state: std.sync.Mutex<SatState> = sat_state(rules)
+    fn reset(rules: Vec<(str, str)>) {
+        state.with { mut m =>
+            m.how = sat_rules(rules)
+            m.dialed = []
+            m.open = []
+            m.from = std.sys.Clock.now()
+        }
+    }
+    fn dial(to: str) -> Option<i32> {
+        state.with { mut m =>
+            m.dialed.push("${(std.sys.Clock.now() - m.from) / 1_000_000} ${to}")
+            m.open.push(to.clone())
+            if (m.how.lookup(to) ?? "silent") == "no route" {
+                m.open[m.open.len() - 1] = ""
+                return Option<i32>.None
+            }
+            Option<i32>.Some(1_000 + m.open.len().to_i32())
+        }
+    }
+    fn is(raw: i32, how: str) -> bool { state.with { m => sat_how(m, raw) == how } }
+    fn close(raw: i32) { state.with { mut m => m.open[(raw - 1_001).to_u64()] = "" } }
+    fn dialed() -> Vec<str> { state.with { m => m.dialed.clone() } }
+    fn open() -> u64 { state.with { m => m.open.count { o => !o.is_empty() } } }
+}
+
+priv fn sat_state(rules: Vec<(str, str)>) -> std.sync.Mutex<SatState> { std.sync.Mutex.new(SatState { how: sat_rules(rules), dialed: [], open: [] }) }
+
+priv fn sat_rules(rules: Vec<(str, str)>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (at, how) in rules { out.insert(at.clone(), how.clone()) }
+    out
+}
+
+priv layer SatNet: std.sys.Net needs { std.sys.Net, SatWorld } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail social_refused_net() }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let .Some(raw) = SatWorld.dial(addr.ip().text()) else { fail std.sys.IoError { kind: .Other { code: std.os.ENETUNREACH }, path: "" } }
+        .InProgress { fd: std.os.from_raw(raw) }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if !SatWorld.is(raw, "ok") { fail std.sys.IoError { kind: .Other { code: std.os.ECONNREFUSED }, path: "" } }
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { SatWorld.close(std.os.into_raw(move fd)) }
+    ..
+}
+
+/// Wakes for sockets that have an answer, or lets the whole wait pass.
+priv layer SatPoll: std.sys.Poll needs { std.sys.Poll, std.sys.Clock, SatWorld } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        if SatWorld.is(fd, "ok") || SatWorld.is(fd, "refused") { std.sys.test_poll_ready(mut p, fd, std.sys.ReadySet.of(.Writable))? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(((timeout_ns ?? 0) / 1_000_000).to_i64())) }
+        n
+    }
+    ..
+}
+
+priv const SAT_SIX: str = "2606:4700::1111"
+priv const SAT_FOUR: str = "8.8.8.8"
+
+priv struct SatRun { reached: str, took_ms: u64, dialed: Vec<str>, left_open: u64 }
+
+priv fn sat_run(rules: Vec<(str, str)>) -> SatRun needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SatWorld } fails { AddressFault } {
+    let names: Vec<str> = []
+    for (at, _) in rules { names.push(at.clone()) }
+    let order = social_try_order(social_addresses(names)?)
+    SatWorld.reset(rules)
+    let from = std.sys.Clock.now()
+    let reached: str = match move (try social_dial(order, 443, from + 5_000_000_000)) {
+        .Ok(fd) => {
+            let raw = std.os.into_raw(move fd)
+            let good = SatWorld.is(raw, "ok")
+            SatWorld.close(raw)
+            if good { "ok" } else { "wrong socket" }
+        }
+        .Err(e) => if e.kind is .TimedOut { "timeout" } else { "failed" }
+    }
+    SatRun { reached, took_ms: (std.sys.Clock.now() - from) / 1_000_000, dialed: SatWorld.dialed(), left_open: SatWorld.open() }
+}
+
+test "social pictures: a dead IPv6 path costs a quarter of a second and leaves no socket open" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Poll.Test } { provide { SatWorld.Of([]) } { provide { SatNet, SatPoll } {
+                let both = sat_run([(SAT_FOUR, "ok"), (SAT_SIX, "ok")])?
+        assert both.reached == "ok" && both.took_ms == 0 && both.dialed == ["0 ${SAT_SIX}"] && both.left_open == 0
+        let dead = sat_run([(SAT_FOUR, "ok"), (SAT_SIX, "silent")])?
+        assert dead.reached == "ok" && dead.took_ms == SOCIAL_NEXT_TRY_MS && dead.dialed == ["0 ${SAT_SIX}", "250 ${SAT_FOUR}"] && dead.left_open == 0
+        // A clear failure is not waited out.
+        for how in ["refused", "no route"] {
+            let quick = sat_run([(SAT_FOUR, "ok"), (SAT_SIX, how.clone())])?
+            assert quick.reached == "ok" && quick.took_ms == 0 && quick.dialed.len() == 2 && quick.left_open == 0
+        }
+        let only = sat_run([(SAT_SIX, "ok")])?
+        assert only.reached == "ok" && only.dialed == ["0 ${SAT_SIX}"]
+        let none = sat_run([(SAT_FOUR, "refused"), (SAT_SIX, "refused")])?
+        assert none.reached == "failed" && none.took_ms == 0 && none.left_open == 0
+        let silent = sat_run([(SAT_FOUR, "silent"), (SAT_SIX, "silent")])?
+        assert silent.reached == "timeout" && silent.took_ms == 5_000 && silent.left_open == 0
+    } } }
+}
+
+priv fn sat_connects(to: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    match move (try std.sys.Net.connect(to, .None)) {
+        .Ok(fd) => {
+            std.sys.Net.close(move fd) ?? ()
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+test "social pictures: the socket layer reaches only what the lookup has checked" {
+    provide { std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Dns.Memory, SocialRoute.Memory, std.sys.Net.Live } {
+        provide { SatWorld.Of([("2606:4700::1111", "ok"), ("8.8.8.8", "ok"), ("10.0.0.1", "ok")]) } { provide { SatNet, SatPoll } { provide { SocialNet, SocialLookup } {
+            std.sys.DnsTable.set("cdn.example.org", ["2606:4700::1111", "8.8.8.8"])
+            for (host, bad) in [("inside.example.org", "fd00::1"), ("mixed.example.org", "::ffff:10.0.0.1"), ("zone.example.org", "fe80::1%eth0")] {
+                std.sys.DnsTable.set(host, ["8.8.8.8", bad.clone()])
+                assert (try http.HostLookup.resolve(host)).is_err()
+            }
+            assert (try http.HostLookup.resolve("absent.example.org")) is .Err(.NoAddress { .. })
+            // Direct dials fail, even to addresses that would pass.
+            for text in ["8.8.8.8", "10.0.0.1", "2606:4700::1111", "::1", "1.0.0.1"] {
+                let to = std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse(text)?, 443)
+                assert !sat_connects(to)
+                match move (try std.sys.Net.connect_start(to)) {
+                    .Ok(.Connected { fd } | .InProgress { fd }) => {
+                        std.sys.Net.close(move fd)?
+                        assert false
+                    }
+                    .Err(e) => assert e.kind is .Denied
+                }
+            }
+            assert SatWorld.dialed().is_empty()
+            let stand_in = http.HostLookup.resolve("cdn.example.org")?
+            assert stand_in.len() == 1 && !http.is_private(stand_in[0]) && stand_in[0] != "8.8.8.8"
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(stand_in[0])?, 443), .None)?
+            assert SatWorld.dialed() == ["0 2606:4700::1111"]
+            std.sys.Net.close(move fd)?
+            // Old stand-ins stop working.
+            for _ in 0..SOCIAL_ROUTES { let _ = http.HostLookup.resolve("cdn.example.org")? }
+            assert !sat_connects(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(stand_in[0])?, 443))
+        } } }
+    }
+}

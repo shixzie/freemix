@@ -1,0 +1,86 @@
+namespace freemix.engine
+
+/// Two movies in turn, 100 frames at 30 and 60 at 24 a second, in a show of 25 a second.
+priv fn pn_show() -> ShowState {
+    let show = movie()
+    show.frame_rate = freemix.types.FPS_25
+    let config = freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_25, available_frames: 100, complete: true, audio_tracks: [], selected_audio: .None,
+    }
+    show = r_ok(show, .MediaConfigure { input: input5(), config: config.clone() })
+    show = r_ok(show, .AddInput { input: input6(), name: "Second", source: .Media { asset_uri: "asset://n.mp4" } })
+    config.source_rate = freemix.types.FrameRate { num: 24, den: 1 }
+    config.available_frames = 60
+    show = r_ok(show, .MediaConfigure { input: input6(), config })
+    let rows: Vec<freemix.model.PlaylistEntry> = []
+    for i in 0..4 { rows.push(freemix.model.PlaylistEntry { id: 1 + i, input: if i % 2 == 0 { input5() } else { input6() }, follow_media: true }) }
+    // The engine itself runs these movies: there is no decoder here.
+    for m in 0..show.media.len() { show.media[m].provider_clock = false }
+    show.playlist.entries = move rows
+    show.current_frame = 100
+    show.playlist.observed_frame = 100
+    show
+}
+
+priv fn pn_slot(show: ShowState, input: freemix.types.InputId) -> ShowMedia { show.media[show.media_index(input) ?? 0].clone() }
+
+test "timed starts: the next movie waits on its first frame before its take, which then does not seek" {
+    let show = pn_show()
+    // The second movie stands somewhere, as after an earlier airing.
+    show = r_ok(show, .MediaControl { input: input6(), operation: .Seek { frame: 40 } })
+    let events: Vec<EngineEvent> = []
+    assert apply_playlist_control(mut show, .Start, show.current_frame, mut events) is .Ok(())
+    let waited = false
+    let cue = 0u64
+    let takes = 0u64
+    for _ in 0..400 {
+        let before = show.clone()
+        ts_tick(mut show, 0)
+        if show.playlist.next_take == before.playlist.next_take {
+            let ahead = pn_slot(show, input6())
+            if ts_air(show).0 == 1 && ahead.playback.state == .Paused && ahead.playback.position().value == 0 && !waited {
+                waited = true
+                cue = ahead.cue_generation
+                let left = movie_frames_left(pn_slot(show, input5()).playback) ?? 0
+                assert left <= 50 && left >= 45
+            }
+            continue
+        }
+        takes += 1
+        if takes == 1 {
+            // The take plays what waited, without another seek.
+            assert waited && ts_air(show).0 == 2 && pn_slot(show, input6()).cue_generation == cue
+        }
+        // On every one of them, the reader stood at its first frame when it went on air.
+        let .Some(next) = show.playlist.followed_movie() else { continue }
+        assert pn_slot(before, next).playback.position().value == 0
+        assert pn_slot(show, next).cue_generation == pn_slot(before, next).cue_generation
+    }
+    assert takes >= 3
+}
+
+test "timed starts: a movie that is seen elsewhere, or that an operator moves, is not taken from them" {
+    let show = pn_show()
+    let events: Vec<EngineEvent> = []
+    assert apply_playlist_control(mut show, .Start, show.current_frame, mut events) is .Ok(())
+    // Shown in an overlay: it plays on, and the take seeks as before.
+    let seen = r_ok(show, .TakeOverlay { channel: 1, source: input6() })
+    seen = r_ok(seen, .MediaControl { input: input6(), operation: .Play })
+    for _ in 0..50 { ts_tick(mut seen, 0) }
+    assert pn_slot(seen, input6()).playback.state != .Paused && seen.movies_cued.is_empty()
+    // Moved while it waited: the take puts it back.
+    for _ in 0..50 { ts_tick(mut show, 0) }
+    assert movie_waits(show, input6()) == .Some(0)
+    show = r_ok(show, .MediaControl { input: input6(), operation: .Seek { frame: 30 } })
+    assert movie_waits(show, input6()).is_none()
+    let cue = pn_slot(show, input6()).cue_generation
+    let went = false
+    for _ in 0..50 {
+        ts_tick(mut show, 0)
+        if ts_air(show).0 == 2 && !went {
+            went = true
+            assert pn_slot(show, input6()).playback.position().value <= 1 && pn_slot(show, input6()).cue_generation != cue
+        }
+    }
+    assert went
+}

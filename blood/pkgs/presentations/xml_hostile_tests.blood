@@ -1,0 +1,20 @@
+namespace freemix.presentations
+
+test "hostile: a declaration may have a character of any width at any byte" {
+    for wide in ["é", "日", "😀"] {
+        let pad: str = ""
+        for _ in 0..12 {
+            assert tokenize("<a><!${pad}${wide}></a>")?.len() == 3
+            assert (try tokenize("<a><!${pad}${wide}")).is_err()
+            pad.push("a")
+        }
+    }
+}
+
+test "hostile: a CDATA section is text, whole, and an open one is refused" {
+    let tokens = tokenize("<a><![CDATA[x < y > é]]><![CDATA[]]></a>")?
+    assert tokens.len() == 4
+    assert tokens[1].kind == .CData && tokens[1].text == "x < y > é"
+    assert tokens[2].kind == .CData && tokens[2].text == ""
+    assert (try tokenize("<a><![CDATA[x > y]></a>")) == .Err(XmlError.UnterminatedCData)
+}

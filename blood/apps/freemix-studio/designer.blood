@@ -955,7 +955,8 @@ priv fn designer_unsaved(s: DesignerState) -> str {
     let layers: Vec<u32> = []
     for d in s.drafts { if d.scene == s.scene && !layers.contains(d.layer) { layers.push(d.layer) } }
     for d in s.mattes.drafts { if d.scene == s.scene && !layers.contains(d.layer) { layers.push(d.layer) } }
-    match layers.len() { 0 => "", 1 => "Unsaved: 1 layer", n => "Unsaved: ${n} layers" }
+    if layers.is_empty() { return "" }
+    freemix.ui.guide_count(layers.len(), "Unsaved: {n} layer", "Unsaved: {n} layers", "Sin guardar: {n} capa", "Sin guardar: {n} capas").en
 }
 
 priv fn designer_hint(s: DesignerState, data: DesignerData) -> str {

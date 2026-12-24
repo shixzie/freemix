@@ -81,6 +81,7 @@ priv fn page_action(order: freemix.protocol.BrowserOrder) -> BrowserAction {
             .Dismiss => page_chord("Escape", []),
             .NextField => page_chord("Tab", []),
             .PreviousField => page_chord("Tab", ["ShiftLeft"]),
+            .Forget => .Forget,
         },
     }
 }

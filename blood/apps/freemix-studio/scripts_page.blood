@@ -1,0 +1,249 @@
+namespace freemix_studio_main
+
+// The Scripts page: every script with how it runs, what it is made of, what it
+// may do and who may run it, and the last lines of its log. What a control
+// means and why it is off is decided here, without AppKit and without a
+// connection. The session is in `scripts_page_link.blood`.
+
+priv const SR_FIRST: i64 = 3601
+priv const SR_REFRESH: i64 = 3601
+priv const SR_RUN: i64 = 3602
+priv const SR_STOP: i64 = 3603
+priv const SR_RESUME: i64 = 3604
+priv const SR_DISCARD: i64 = 3605
+priv const SR_SAVE: i64 = 3606
+priv const SR_NEW: i64 = 3607
+priv const SR_LAST: i64 = 3699
+
+/// A second press is taken within this time.
+priv const SCRIPTS_CONFIRM_MS: u64 = 4_000
+/// Log lines that the page keeps, and those it shows.
+priv const SCRIPTS_LOG_KEPT: u64 = 200
+priv const SCRIPTS_LOG_SHOWN: u64 = 14
+
+/// What the page knows of its session. `current` is false until the first
+/// answer, and after an order until the next one.
+priv struct ScriptsPageData {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    current: bool = false
+    frame: u64 = 0
+    rows: Vec<freemix.protocol.ScriptDeskRow> = []
+    /// Of the chosen script: its ticket and the variables of a held run.
+    detail: Option<freemix.protocol.ScriptDeskDetail> = .None
+    /// Of the chosen script, oldest first.
+    log: Vec<freemix.protocol.ScriptLogLine> = []
+}
+
+/// What a press asks for. A file is read by the session, not by the window.
+@derive(Eq)
+priv enum ScriptsWish {
+    Run { script: u64 }
+    Stop { script: u64 }
+    Resume { script: u64, ticket: str }
+    Discard { script: u64, ticket: str }
+    /// Text or a module, whichever `path` holds. Without `path` only the name
+    /// changes. `create`: the number must be free.
+    Save { script: u64, name: str, path: str, create: bool }
+}
+
+priv fn scripts_wish_script(w: ScriptsWish) -> u64 {
+    match w { .Run { script } | .Stop { script } | .Resume { script, .. } | .Discard { script, .. } | .Save { script, .. } => script }
+}
+
+priv enum ScriptsOutcome {
+    Done
+    /// Nothing was changed, and this is why.
+    Refused { why: freemix.ui.GuideText }
+    /// It never left this computer.
+    Unsent
+    /// It may or may not have been done.
+    Unknown
+}
+
+priv struct ScriptsOrder { token: u64, wish: ScriptsWish }
+
+priv struct ScriptsPageState {
+    script: u64 = 0
+    name: str = ""
+    path: str = ""
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    token: u64 = 0
+    out: Option<ScriptsOrder> = .None
+    epoch: u64 = 0
+    /// The button pressed once, for which script and ticket, and until when.
+    sure: Option<(i64, u64, str, u64)> = .None
+}
+
+// ---- What is there -------------------------------------------------------
+
+priv fn scripts_page_row(s: ScriptsPageState, d: ScriptsPageData) -> Option<freemix.protocol.ScriptDeskRow> {
+    for row in d.rows { if row.script == s.script { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn scripts_page_reads(role: Option<freemix.protocol.Role>) -> bool {
+    if role is .Some(r) { freemix.protocol.script_desk_allows(r, false) } else { false }
+}
+
+/// Which script to read in detail, or 0.
+priv fn scripts_page_wanted(s: ScriptsPageState, d: ScriptsPageData) -> u64 { if scripts_page_reads(d.role) { s.script } else { 0 } }
+
+priv fn scripts_page_ticket(s: ScriptsPageState, d: ScriptsPageData) -> Option<str> {
+    let .Some(detail) = d.detail else { return .None }
+    if detail.row.script == s.script { detail.ticket.clone() } else { .None }
+}
+
+priv fn scripts_page_choose(mut s: ScriptsPageState, d: ScriptsPageData, script: u64) {
+    if s.script == script { return }
+    s.script = script
+    // A file chosen for one script must not end up in another.
+    s.path = ""
+    s.name = ""
+    s.sure = .None
+    s.note = freemix.ui.guide_text("", "")
+    if scripts_page_row(s, d) is .Some(row) && !row.missing { s.name = row.name.clone() }
+}
+
+/// Follows what the session brought. Call after every change and once a pass.
+priv fn scripts_page_sync(mut s: ScriptsPageState, d: ScriptsPageData, now_ms: u64) {
+    if s.epoch != d.epoch {
+        s.epoch = d.epoch
+        if s.out.is_some() { scripts_page_uncertain(mut s) }
+        s.sure = .None
+    }
+    if s.sure is .Some(sure) && now_ms >= sure.3 { s.sure = .None }
+    if !d.current || s.out.is_some() { return }
+    if scripts_page_row(s, d).is_none() { scripts_page_choose(mut s, d, if d.rows.is_empty() { 0 } else { d.rows[0].script }) }
+}
+
+priv fn scripts_page_uncertain(mut s: ScriptsPageState) {
+    s.out = .None
+    s.note = freemix.ui.guide_text("The change may have been done. Check the script below.", "Puede que el cambio se haya hecho. Comprueba el guion abajo.")
+}
+
+/// The lowest number that no script has.
+priv fn scripts_page_free(d: ScriptsPageData) -> u64 {
+    let n: u64 = 1
+    while d.rows.any({ row => row.script == n }) { n += 1 }
+    n
+}
+
+// ---- Presses -------------------------------------------------------------
+
+/// Why no script can be read, or empty text.
+priv fn scripts_page_blocked(d: ScriptsPageData) -> freemix.ui.GuideText {
+    if !d.online { return if d.problem.en.is_empty() { freemix.ui.guide_text("Not connected to the server yet.", "Todavía sin conexión con el servidor.") } else { d.problem.clone() } }
+    if !scripts_page_reads(d.role) { return freemix.ui.guide_text("Needs an operator, graphics or administrator key.", "Requiere una clave de operador, de gráficos o de administrador.") }
+    if !d.problem.en.is_empty() { return d.problem.clone() }
+    freemix.ui.guide_text("", "")
+}
+
+/// Why `role` may not start this script, or empty text. The daemon checks it
+/// again, with the same rule.
+priv fn scripts_page_grant(row: freemix.protocol.ScriptDeskRow, role: Option<freemix.protocol.Role>) -> freemix.ui.GuideText {
+    let .Some(r) = role else { return freemix.ui.guide_text("Not connected to the server yet.", "Todavía sin conexión con el servidor.") }
+    if !r.allows_transition() { return freemix.ui.guide_text("Needs an operator or administrator key.", "Requiere una clave de operador o de administrador.") }
+    if row.needs_edit && !r.allows_edit() { return freemix.ui.guide_text("This script also edits the project, so it needs an administrator key.", "Este guion también edita el proyecto, así que requiere una clave de administrador.") }
+    if row.needs_audio && !r.allows_audio() { return freemix.ui.guide_text("This script also changes the sound, so it needs a key that may do that.", "Este guion también cambia el sonido, así que requiere una clave que lo permita.") }
+    freemix.ui.guide_text("", "")
+}
+
+/// Why a control is off, or empty text while it may be pressed.
+priv fn scripts_page_off(s: ScriptsPageState, d: ScriptsPageData, tag: i64) -> freemix.ui.GuideText {
+    let none = freemix.ui.guide_text("", "")
+    if tag == SR_REFRESH { return none }
+    let why = scripts_page_blocked(d)
+    if !why.en.is_empty() { return why }
+    if s.out.is_some() || !d.current { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if tag == SR_SAVE || tag == SR_NEW {
+        if !(d.role is .Some(r) && r.allows_edit()) { return freemix.ui.guide_text("Needs a graphics or administrator key.", "Requiere una clave de gráficos o de administrador.") }
+        if !freemix.protocol.script_name_is_valid(s.name) { return freemix.ui.guide_text("Type a name of 1 to 64 bytes.", "Escribe un nombre de 1 a 64 bytes.") }
+        if tag == SR_NEW {
+            if d.rows.len() >= freemix.protocol.MAX_SCRIPT_DESK_ROWS { return freemix.ui.guide_text("The project has no room for another script.", "El proyecto no admite otro guion.") }
+            return if s.path.trim().is_empty() { freemix.ui.guide_text("Type the path of a script or .wasm file.", "Escribe la ruta de un archivo de guion o .wasm.") } else { none }
+        }
+    }
+    let .Some(row) = scripts_page_row(s, d) else { return freemix.ui.guide_text("Choose a script first.", "Elige primero un guion.") }
+    if tag == SR_STOP {
+        if !(d.role is .Some(r) && r.allows_transition()) { return freemix.ui.guide_text("Needs an operator or administrator key.", "Requiere una clave de operador o de administrador.") }
+        if row.held.is_some() { return freemix.ui.guide_text("The run is held. Resume or discard it.", "La ejecución está en espera. Reanúdala o descártala.") }
+        return if row.run is .Waiting { .. } { none } else { freemix.ui.guide_text("The script is not running.", "El guion no se está ejecutando.") }
+    }
+    if tag == SR_RESUME || tag == SR_DISCARD {
+        if row.held.is_none() || scripts_page_ticket(s, d).is_none() { return freemix.ui.guide_text("No run is held.", "No hay ninguna ejecución en espera.") }
+        if tag == SR_RESUME { return scripts_page_grant(row, d.role) }
+        return if d.role is .Some(r) && r.allows_transition() { none } else { freemix.ui.guide_text("Needs an operator or administrator key.", "Requiere una clave de operador o de administrador.") }
+    }
+    if row.missing { return freemix.ui.guide_text("The project no longer has this script.", "El proyecto ya no tiene este guion.") }
+    if row.held.is_some() { return freemix.ui.guide_text("The run is held. Resume or discard it.", "La ejecución está en espera. Reanúdala o descártala.") }
+    if row.run is .Waiting { .. } { return freemix.ui.guide_text("The script is running. Stop it first.", "El guion se está ejecutando. Detenlo primero.") }
+    if tag == SR_SAVE {
+        return if s.path.trim().is_empty() && s.name == row.name { freemix.ui.guide_text("Change the name, or type the path of a file.", "Cambia el nombre o escribe la ruta de un archivo.") } else { none }
+    }
+    if row.syntax is .Some(at) { return freemix.ui.guide_text("The script has an error at line ${at.line}.", "El guion tiene un error en la línea ${at.line}.") }
+    scripts_page_grant(row, d.role)
+}
+
+/// One press. `Some`: send this once.
+priv fn scripts_page_press(mut s: ScriptsPageState, d: ScriptsPageData, tag: i64, now_ms: u64) -> Option<ScriptsOrder> {
+    let why = scripts_page_off(s, d, tag)
+    if !why.en.is_empty() {
+        s.note = why
+        return .None
+    }
+    let path = s.path.trim()
+    let ticket = scripts_page_ticket(s, d) ?? ""
+    let wish: ScriptsWish = match tag {
+        SR_RUN => .Run { script: s.script },
+        SR_STOP => .Stop { script: s.script },
+        SR_RESUME => .Resume { script: s.script, ticket: ticket.clone() },
+        SR_DISCARD => .Discard { script: s.script, ticket: ticket.clone() },
+        SR_SAVE => .Save { script: s.script, name: s.name.clone(), path, create: false },
+        SR_NEW => .Save { script: scripts_page_free(d), name: s.name.clone(), path, create: true },
+        _ => return .None,
+    }
+    if tag == SR_RESUME || tag == SR_DISCARD {
+        // Another ticket is another run, or the same one somewhere else.
+        if !(s.sure is .Some(sure) && sure.0 == tag && sure.1 == s.script && sure.2 == ticket && now_ms < sure.3) {
+            s.sure = .Some((tag, s.script, ticket, now_ms.saturating_add(SCRIPTS_CONFIRM_MS)))
+            s.note = if tag == SR_RESUME { freemix.ui.guide_text("Check the variables below. The run goes on at once. Press Resume again.", "Comprueba las variables abajo. La ejecución sigue de inmediato. Pulsa Reanudar otra vez.") }
+                else { freemix.ui.guide_text("The rest of this run will never happen. Press Discard again.", "El resto de esta ejecución no ocurrirá nunca. Pulsa Descartar otra vez.") }
+            return .None
+        }
+    }
+    s.sure = .None
+    s.token += 1
+    let order = ScriptsOrder { token: s.token, wish: wish.clone() }
+    s.out = .Some(order)
+    s.note = freemix.ui.guide_text("Sent. Waiting for the server.", "Enviado. Esperando al servidor.")
+    .Some(ScriptsOrder { token: s.token, wish })
+}
+
+priv fn scripts_page_answer(mut s: ScriptsPageState, token: u64, outcome: ScriptsOutcome) {
+    let .Some(order) = s.out.take() else { return }
+    if order.token != token {
+        s.out = .Some(order)
+        return
+    }
+    match outcome {
+        .Done => {
+            s.note = freemix.ui.guide_text("Done.", "Hecho.")
+            if order.wish is .Save { script, create, .. } {
+                s.path = ""
+                // The new script is on the next list. Its name is in the field already.
+                if create { s.script = script }
+                s.note = if create { freemix.ui.guide_text("Saved as script ${script}. Undo removes it.", "Guardado como guion ${script}. Deshacer lo quita.") }
+                    else { freemix.ui.guide_text("Saved. Undo brings the old one back.", "Guardado. Deshacer recupera el anterior.") }
+            }
+        }
+        .Refused { why } => s.note = why.clone(),
+        .Unsent => s.note = freemix.ui.guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
+        .Unknown => scripts_page_uncertain(mut s),
+    }
+}
+
+/// Whether an order is out whose end is not known yet.
+priv fn scripts_page_open(s: ScriptsPageState) -> bool { s.out.is_some() }

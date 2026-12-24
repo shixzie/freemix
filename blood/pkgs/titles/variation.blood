@@ -5,8 +5,8 @@ namespace freemix.titles
 // its regions' deltas, each times its share. Moves outlines (`gvar`, CFF2),
 // advances (`HVAR`), line metrics (`MVAR`), and kerning and anchors (GDEF).
 //
-// Not done: rules that swap glyphs along an axis (`FeatureVariations`) and
-// version 2 of `avar`.
+// Rules that swap glyphs along an axis (`FeatureVariations`) are chosen in
+// `opentype.blood`. Not done: version 2 of `avar`.
 
 const MAX_FONT_AXES: u64 = 64
 /// Axis records that one place may have to look at, over all regions.
@@ -156,6 +156,7 @@ pub fn TitleFont.set_axes(mut font: TitleFont, values: [(str, f64)]) fails { Tit
     }
     font.variation = .None
     font.layout.vary = .None
+    font.layout.swap_features(font.data, shares)
     let (hhea, _) = require_table(font.data, face, 0x68686561, "hhea", 36)?
     font.ascent = be16s(font.data, hhea + 4)
     font.descent = be16s(font.data, hhea + 6)

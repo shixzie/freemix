@@ -423,7 +423,7 @@ test "desk typed title mapping truncates and syncs a title scene" {
 }
 
 test "desk document parses and re-encodes the canonical compatibility document" {
-    let document = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\noperator 626f62 moderator\nsequence 12\nrotation-cursor 1\nevicted 3\nlast 9000\nhidden 70726f76 61636374 6d31\nrotation 70726f76 61636374 6d32\nrotation 70726f76 61636374 6d33\non-air 70726f76 61636374 6d32 8000 rotation 5\naudit 6 7000 operator 616c696365 command feature 70726f76 61636374 6d32 applied\naudit 7 8000 system rotation-advanced 70726f76 61636374 6d32 applied\naudit 8 8500 operator 626f62 command approve 70726f76 61636374 6d34 denied permission-denied 626f62 moderator producer\naudit 9 8700 operator 616c696365 command hide 70726f76 61636374 6d33 failed hidden 70726f76 61636374 6d33\naudit 10 8900 operator 616c696365 command unblock 70726f76 61636374 617574686f72 failed author-not-blocked\naudit 11 9000 operator 616c696365 command reject 70726f76 61636374 6d34 7370616d applied\nmessage 70726f76 61636374 6d31 616c696365 416c696365 none 68656c6c6f 1000 2000 none approved 0\nmessage 70726f76 61636374 6d32 626f62 426f62 40626f62 74776f 1500 2500 none approved 0\nmessage 70726f76 61636374 6d33 6361726f6c 4361726f6c none 7468726565 1600 2600 12000 approved 0\nmessage 70726f76 61636374 6d34 64617665 44617665 none 666f7572 1700 2700 none rejected 7370616d 1 profanity 7370616d\nblocked-author 70726f76 61636374 626f62\n"
+    let document = "freemix-social-desk 5\nconfig 512 16 4 4000\noperator 616c696365 admin\noperator 626f62 moderator\nsequence 12\nrotation-cursor 1\nevicted 3\nlast 9000\nhidden 70726f76 61636374 6d31\nrotation 70726f76 61636374 6d32\nrotation 70726f76 61636374 6d33\non-air 70726f76 61636374 6d32 8000 rotation 5\naudit 6 7000 operator 616c696365 command feature 70726f76 61636374 6d32 applied\naudit 7 8000 system rotation-advanced 70726f76 61636374 6d32 applied\naudit 8 8500 operator 626f62 command approve 70726f76 61636374 6d34 denied permission-denied 626f62 moderator producer\naudit 9 8700 operator 616c696365 command hide 70726f76 61636374 6d33 failed hidden 70726f76 61636374 6d33\naudit 10 8900 operator 616c696365 command unblock 70726f76 61636374 617574686f72 failed author-not-blocked\naudit 11 9000 operator 616c696365 command reject 70726f76 61636374 6d34 7370616d applied\nmessage 70726f76 61636374 6d31 616c696365 416c696365 none 68656c6c6f 1000 2000 none approved 0\nmessage 70726f76 61636374 6d32 626f62 426f62 40626f62 74776f 1500 2500 none approved 0\nmessage 70726f76 61636374 6d33 6361726f6c 4361726f6c none 7468726565 1600 2600 12000 approved 0\nmessage 70726f76 61636374 6d34 64617665 44617665 none 666f7572 1700 2700 none rejected 7370616d 1 profanity 7370616d\nblocked-author 70726f76 61636374 626f62\n"
     let desk = ModerationDesk.from_document(document, aggregator(8))?
     assert desk.config().audit_capacity == 512
     assert desk.config().rotation_capacity == 16
@@ -482,7 +482,7 @@ test "desk document parses and re-encodes the canonical compatibility document" 
 }
 
 test "desk document round trips empty state and refuses malformed documents" {
-    let empty_document = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n"
+    let empty_document = "freemix-social-desk 5\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n"
     let desk = ModerationDesk.from_document(empty_document, aggregator(8))?
     assert !desk.is_hidden(mkey("prov", "acct", "m1"))
     assert desk.rotation().len() == 0
@@ -491,18 +491,18 @@ test "desk document round trips empty state and refuses malformed documents" {
     assert desk.audit().len() == 0
     assert desk.to_document() == empty_document
 
-    let base = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 9000\n"
-    let rotation_doc = "freemix-social-desk 4\nconfig 512 1 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 9000\nrotation 70726f76 61636374 6d32\n"
-    let auditable = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 3\nrotation-cursor 0\nevicted 0\nlast 9000\n"
+    let base = "freemix-social-desk 5\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 9000\n"
+    let rotation_doc = "freemix-social-desk 5\nconfig 512 1 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 9000\nrotation 70726f76 61636374 6d32\n"
+    let auditable = "freemix-social-desk 5\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 3\nrotation-cursor 0\nevicted 0\nlast 9000\n"
     let bad_documents: Vec<str> = Vec.new()
     bad_documents.push("".clone())
-    bad_documents.push("freemix-social-desk 4\n".clone())
+    bad_documents.push("freemix-social-desk 5\n".clone())
     bad_documents.push("freemix-social-desk 2\nconfig 1 1 1 1\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
-    bad_documents.push("freemix-social-desk 4\nconfig 0 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
-    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 0\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
-    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 viewer\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
-    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
-    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 62 admin\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 5\nconfig 0 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 5\nconfig 512 16 4 0\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 5\nconfig 512 16 4 4000\noperator 616c696365 viewer\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 5\nconfig 512 16 4 4000\noperator 616c696365 admin\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 5\nconfig 512 16 4 4000\noperator 62 admin\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
     bad_documents.push(base.replace("sequence 1", "sequence 0"))
     bad_documents.push(base.replace("rotation-cursor 0", "rotation-cursor 1"))
     bad_documents.push(base.replace("last 9000", "last nine"))
@@ -526,8 +526,8 @@ test "desk document round trips empty state and refuses malformed documents" {
     bad_documents.push("${auditable}audit 1 1000 operator 616c696365 command approve 70726f76 61636374 6d32\n".clone())
     bad_documents.push("${auditable}audit 1 1000 operator 616c696365 command approve 70726f76 61636374 6d32 applied extra\n".clone())
     bad_documents.push("${auditable}audit 1 1000 operator 616c696365 command set-role 616c696365 superuser applied\n".clone())
-    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\nextra\n".clone())
-    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000 \noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 5\nconfig 512 16 4 4000\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\nextra\n".clone())
+    bad_documents.push("freemix-social-desk 5\nconfig 512 16 4 4000 \noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
     for bad in bad_documents {
         let parsed: Result<ModerationDesk, DeskDocumentError> = try ModerationDesk.from_document(bad.clone(), aggregator(8))
         assert parsed.is_err()

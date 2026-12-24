@@ -113,7 +113,7 @@ test "audio sample: without headphones Monitor is the solo bus and reaches no de
 }
 
 test "audio sample: Monitor follows the granted headphones and their simulated device" {
-    provide { std.sys.MemFs, SpeakerPipes } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
         let project = default_demo_project()?
         let show = freemix.engine.from_project(project)?
         let live = new_media()

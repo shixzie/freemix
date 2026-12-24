@@ -1,0 +1,45 @@
+namespace freemix.live_web
+
+priv fn abr_sound() -> RenditionVariant {
+    RenditionVariant { rung: 0, width: 0, height: 0, fps_num: 30_000, fps_den: 1001, bandwidth_bps: 150_000, average_bps: 100_000,
+        codecs: "mp4a.40.2", kind: .Sound }
+}
+
+test "abr ladder: separate sound is a group that every picture names and pays for" {
+    let picture = variant(1)
+    picture.kind = .Picture
+    picture.codecs = "avc1.64001e"
+    let .Some(text) = rendition_master([abr_sound(), picture.clone()]) else { assert false; return }
+    assert text.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",NAME=\"Program\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",URI=\"0/index.m3u8\"\n")
+    assert text.contains("BANDWIDTH=2150000,AVERAGE-BANDWIDTH=1100000,RESOLUTION=640x360,FRAME-RATE=29.970,CODECS=\"avc1.64001e,mp4a.40.2\",AUDIO=\"sound\"\n1/index.m3u8\n")
+    // Sound alone has no size and is never what a player begins with.
+    assert text.ends_with("#EXT-X-STREAM-INF:BANDWIDTH=150000,AVERAGE-BANDWIDTH=100000,CODECS=\"mp4a.40.2\",AUDIO=\"sound\"\n0/index.m3u8\n")
+    let parsed = freemix.network.HlsMasterPlaylist.parse_m3u8(text)?
+    assert parsed.variants.len() == 2 && parsed.variants[0].playlist_uri == "1/index.m3u8" && parsed.variants[1].width == 0
+    // Pictures whose sound is gone do not promise any.
+    let .Some(mute) = rendition_master([picture.clone()]) else { assert false; return }
+    assert !mute.contains("AUDIO=") && mute.contains("CODECS=\"avc1.64001e\"\n")
+    assert rendition_master([abr_sound(), abr_sound()]) is .None && rendition_master([abr_sound(), variant(1)]) is .None
+}
+
+test "abr ladder: declared rates are measured over the whole window, and sound is recognised in its stream" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out/live/0")?
+        let root = pinned_id("/out/live")?
+        let own = pinned_id("/out/live/0")?
+        std.sys.write_text("/out/live/0/index.m3u8", media_list(4, ["2.000000", "1.000000"]))?
+        let big = segment_bytes(30)
+        while big.len() < 188 * 100 { big.push(255) }
+        std.sys.Fs.write("/out/live/0/seg-000004.ts", big)?
+        std.sys.Fs.write("/out/live/0/seg-000005.ts", segment_bytes(30))?
+        let .Some(s) = rendition_sample("/out/live", root, 0, own, .Picture) else { assert false; return }
+        assert s.codecs == "avc1.64001e" && s.peak_bps == 18_800 * 4 && s.average_bps == (18_800 + 376) * 8 / 3
+        assert rendition_sample("/out/live", root, 0, own, .Sound) is .None
+        let aac: Vec<u8> = [0x47, 0x41, 0, 0x30, 0, 0, 1, 0xc0, 0, 0, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80]
+        while aac.len() < 376 { aac.push(0) }
+        std.sys.Fs.write("/out/live/0/seg-000005.ts", aac)?
+        std.sys.write_text("/out/live/0/index.m3u8", std.text.replace(media_list(4, ["2.000000", "1.000000"]), "#EXT-X-INDEPENDENT-SEGMENTS\n", ""))?
+        assert rendition_sample("/out/live", root, 0, own, .Sound) is .Some(sound) && sound.codecs == "mp4a.40.2"
+        assert rendition_sample("/out/live", root, 0, own) is .None
+    }
+}

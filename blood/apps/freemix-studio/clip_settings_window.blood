@@ -42,7 +42,7 @@ priv fn lower_page(root: Ref, top: f64) -> Ref needs { OutputKit } {
 }
 
 // Replaces the words of a menu and keeps the chosen line.
-priv fn clip_menu<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, freemix.ui.GuideText)>, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn clip_menu<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, freemix.ui.GuideText)>, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     let at = std.num.max(OutputKit.chosen(m.view), 0)
     OutputKit.clear_choices(m.view)
     m.values.clear()
@@ -55,7 +55,7 @@ priv fn clip_menu<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, freemix.ui.Gui
     OutputKit.choose(m.view, at)
 }
 
-priv fn label_clip(mut p: ClipPanel, mut views: Picker<bool>, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn label_clip(mut p: ClipPanel, mut views: Picker<bool>, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     p.lang = lang
     let same = clip_say("No change", "Sin cambios")
     clip_menu(mut views, [(false, clip_say("Categories and sources", "Categorías y fuentes")), (true, clip_say("Clip settings", "Ajustes de clip"))].to_vec(), lang)
@@ -70,7 +70,7 @@ priv fn label_clip(mut p: ClipPanel, mut views: Picker<bool>, lang: freemix.ui.G
     OutputKit.title(p.save, words(clip_say("Save clip", "Guardar clip").pick(lang)))
 }
 
-priv fn build_clip_panel(root: Ref, picks: Ref, mut faces: Vec<Face>) -> ClipPanel needs { OutputKit } {
+priv fn build_clip_panel(root: Ref, picks: Ref, mut faces: Vec<Face>) -> ClipPanel needs { OutputKit, StudioWords } {
     heading(root, mut faces, 362.0, "Clip settings / Ajustes de clip")
     face_at(root, mut faces, 20.0, 383.0, 640.0, "Frames count from the start of the file. Empty fields and No change keep the saved value. / Los fotogramas cuentan desde el inicio del archivo. Lo vacío no cambia.")
     face_at(root, mut faces, 20.0, 412.0, 86.0, "Trim in / Entrada")
@@ -149,7 +149,7 @@ priv fn clip_unsent(mut p: ClipPanel) {
     p.last = .Some(clip_say("Not sent: the control queue is full. Your draft is kept.", "No enviado: la cola de control está llena. Se conserva tu borrador."))
 }
 
-priv fn paint_clip(mut p: ClipPanel, view: freemix.studio_admin.OutputView, input: u64, now: u64) needs { OutputKit } {
+priv fn paint_clip(mut p: ClipPanel, view: freemix.studio_admin.OutputView, input: u64, now: u64) needs { OutputKit, StudioWords } {
     let draft = read_clip(p)
     let dirty = draft != (ClipDraft {})
     // While nothing is entered, a draft would start from the newest edit.

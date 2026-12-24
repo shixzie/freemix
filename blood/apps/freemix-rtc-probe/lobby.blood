@@ -295,11 +295,11 @@ priv fn lobby_main(options: Options, mut http: HttpSide, move fd: std.os.Fd, por
 }
 
 priv fn lobby_worker(raw: i32, port: u16, off: bool, ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     if off {
         std.sys.Net.close_quiet(move fd)
         return
     }
-    freemix.guest_media.guest_rtc_serve(move fd, freemix.network.WebrtcHostAddress { address: "127.0.0.1", port }, ending)
+    freemix.guest_media.guest_rtc_serve(move fd, freemix.network.WebrtcHostAddress { address: "127.0.0.1", port }, freemix.guest_media.RtcReach {}, ending)
 }

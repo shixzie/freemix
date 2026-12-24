@@ -155,11 +155,11 @@ priv fn every_process() -> str needs { std.sys.Fs } {
     out
 }
 
-/// Answers one HTTP request only with the right `Authorization`. Returns what it said.
+/// Answers one HTTP request only if its head contains `want`. Returns what it said.
 priv fn serve_locked(fd: std.os.Fd, dir: str, want: str) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     let held = std.bytes.Bytes.new()
     let .Some(head) = url_request(fd, mut held) else { return false }
-    if !head.contains("Authorization: ${want}") {
+    if !head.contains(want) {
         std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
         return false
     }
@@ -170,7 +170,7 @@ priv fn serve_locked(fd: std.os.Fd, dir: str, want: str) -> bool needs { std.sys
     true
 }
 
-test "url secrets: HTTP basic and bearer logins open a real stream, and no process on the machine shows them" {
+test "url secrets: HTTP basic, bearer and query token logins open a real stream, and no process on the machine shows them" {
     provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmauth")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -178,9 +178,10 @@ test "url secrets: HTTP basic and bearer logins open a real stream, and no proce
         if !make_stream(std.path.join(root, "whole.ts"), 2)? { return }
         let bearer = "PLANTED-b34r3r".clone()
         let cases: Vec<(Option<Access>, str)> = [
-            (.Some(Access { user: .Some("cam"), password: .Some("PLANTED p@ss") }), "Basic Y2FtOlBMQU5URUQgcEBzcw==")
-            (.Some(Access { bearer: .Some(bearer.clone()) }), "Bearer ${bearer}")
-            (.None, "Bearer ${bearer}")
+            (.Some(Access { user: .Some("cam"), password: .Some("PLANTED p@ss") }), "Authorization: Basic Y2FtOlBMQU5URUQgcEBzcw==")
+            (.Some(Access { bearer: .Some(bearer.clone()) }), "Authorization: Bearer ${bearer}")
+            (.Some(Access { query: .Some("token=PLANTED-t0k&x=%2F") }), "GET /PLANTED/live?token=PLANTED-t0k&x=%2F HTTP")
+            (.None, "Authorization: Bearer ${bearer}")
         ]
         for (access, want) in cases {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

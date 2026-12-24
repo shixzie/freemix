@@ -97,3 +97,54 @@ test "grade preview: scopes count visible pixels at their BT.709 video codes" {
     let none = measure_grade_preview([9u8, 9, 9, 0], 1, 1, freemix.types.BT709_LIMITED, mut empty)
     assert none == GradePreviewLevels {} && !(empty.any { b => b != 0 })
 }
+
+/// The bins of a scope as the preview sends them.
+priv fn gpl_density(counts: [u32]) -> Vec<u8> {
+    let wide: Vec<u64> = []
+    for n in counts { wide.push(n.to_u64()) }
+    let out: Vec<u8> = []
+    put_grade_preview_density(wide, mut out)
+    move out
+}
+
+test "grade scopes: one wiped picture joins both, and every scope is that of the graded picture" {
+    let cache = Cache.new()
+    let show = test_show()
+    let id = freemix.switcher.input(2)
+    let draft = freemix.model.GradeValues { exposure_millistops: -900, temperature_kelvin: 4_500 }
+    show.grading.inputs = [freemix.model.InputGradeAssignment { input: id, source: .Inline { values: freemix.model.GradeValues { saturation_milli: 0 } } }]
+    let project = freemix.model.Project {}
+    let whole = gpl_make(mut cache, show, [], .Input(id), draft)?
+    assert whole.detail.is_empty()
+    let both = image.decode(whole.png, image.Caps {})?
+    let count = whole.width * whole.height
+    for wipe in [0u16, 300, 1_000] {
+        let job = prepare_grade_preview(show, .Input(id), draft)?
+        let still = snapshot_grade_preview(mut cache, show, project, [], move job, 96, 54)?
+        let made = GradePreviewSnapshot.finish(move still, GradePreviewStyle { wipe: .Some(wipe), detail: true })?
+        let one = image.decode(made.png, image.Caps {})?
+        assert one.h.to_u64() == made.height && one.w.to_u64() == made.width
+        let cut = made.width * wipe.to_u64() / 1_000
+        for i in 0..count {
+            let from = if i % made.width < cut { 0u64 } else { count }
+            for n in 0..4 { assert one.pixels[i * 4 + n] == both.pixels[(from + i) * 4 + n] }
+        }
+        // The wipe is only where one looks: the scopes are of whole pictures.
+        assert made.scopes == whole.scopes && made.before == whole.before && made.after == whole.after
+        let half = made.detail.len() / 2
+        assert half == 3 * 64 * 64 + 4 * 64
+        for n in 0..2u64 {
+            let pixels = both.pixels[n * count * 4..(n + 1) * count * 4]
+            let color = render(mut cache, show, project, [], .Input(id), made.width, made.height)?.format.color
+            let parade = freemix.color.rgb_parade_rgba(pixels, made.width, made.height, freemix.color.ParadeConfig { horizontal_bins: 64, level_bins: 64, color })?
+            let graph = freemix.color.histogram_rgba(pixels, made.width, made.height, freemix.color.HistogramConfig { bins: 64, color })?
+            let from = n * half
+            let traces: Vec<u32> = []
+            for channel in [freemix.color.RgbChannel.Red, .Green, .Blue] { for v in parade.bins(channel) { traces.push(v) } }
+            let bars: Vec<u32> = []
+            for channel in [freemix.color.HistogramChannel.Luma, .Red, .Green, .Blue] { for v in graph.bins(channel) { bars.push(v) } }
+            assert made.detail[from..from + 3 * 64 * 64].to_vec() == gpl_density(traces)
+            assert made.detail[from + 3 * 64 * 64..from + half].to_vec() == gpl_density(bars)
+        }
+    }
+}

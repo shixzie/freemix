@@ -11,7 +11,7 @@ priv fn wt_ask(host: str, origin: str, token: str) -> http.TestReq {
 test "websocket gateway: refusals are ordinary replies and other routes are untouched" {
     provide { MemPipes, PipeNet, std.sys.Clock.Test, std.sys.MemFs, freemix.control.ControlMemoryRig } {
         provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
-            freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+            freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.ControlDoor.Live, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
             provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, true) } {
                 let _ = freemix.server.SessionServer.mark_ready()?
                 let server = http.TestServer.new()?
@@ -28,11 +28,15 @@ test "websocket gateway: refusals are ordinary replies and other routes are unto
                 assert server.call(http.TestReq.post("/v1/control").header("Host", "example.test:8443")).status == 405
                 assert freemix.server.SessionServer.session_count() == 0
                 assert server.call(wt_ask("example.test:8443", own, "operator")).status == 101
-                assert freemix.server.SessionServer.session_count() == 1
-                // The connection never arrived, so the ticket expires.
+                // The connection never arrives, so the ticket expires.
                 std.sys.Clock.sleep(std.time.millis(6_000))
+                freemix.session_io.seat_callers(std.sys.Clock.now() / 1_000_000)
                 assert freemix.session_io.SessionIo.poll_once(std.sys.Clock.now() / 1_000_000) == 0
                 assert freemix.server.SessionServer.session_count() == 0
+                // As many as there may be sessions, and not one more.
+                for _ in 0..freemix.server.MAX_WEB_SESSIONS { assert server.call(wt_ask("example.test:8443", own, "operator")).status == 101 }
+                let full = server.call(wt_ask("example.test:8443", own, "operator"))
+                assert full.status == 503 && full.header("Retry-After") == .Some("1")
             }
         }
     }
@@ -40,10 +44,11 @@ test "websocket gateway: refusals are ordinary replies and other routes are unto
 
 /// What TLS adds to a connection's life. Browser 0 speaks no TLS, 1 says
 /// nothing, 2 and 3 stop reading, and 4 has a session until the server stops.
-priv layer EdgeStory: http.Ticker needs { Story, Browsers, Pipes, freemix.session_io.SessionIo } {
+priv layer EdgeStory: http.Ticker needs { Story, Browsers, Pipes, freemix.session_io.ControlDoor, freemix.session_io.SessionIo } {
     let since: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn on_tick(now_ms: u64) -> http.TickAction {
         Browsers.pump()
+        freemix.session_io.seat_callers(now_ms)
         let _ = freemix.session_io.SessionIo.poll_once(now_ms)
         if Story.ticks() > 20_000 { return .Stop }
         let start = since.with { s => s }
@@ -117,7 +122,7 @@ test "websocket gateway: TLS never answers plaintext, bounds every wait and clos
             provide { WebBrowsers(callers), RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
                 provide { SecureNet, SecurePoll } {
                     provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
-                        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+                        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.ControlDoor.Live, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
                         provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, true),
                             EdgeStory, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                             let _ = freemix.server.SessionServer.mark_ready()?

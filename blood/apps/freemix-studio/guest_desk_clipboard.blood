@@ -25,7 +25,7 @@ pub extern service GuestBoardKit {
 
 /// Does what `GuestClipboard.Off` does on another system, off the main thread
 /// or without a pasteboard: the page then says that it could not copy.
-pub layer GuestClipboard.Mac: GuestClipboard needs { OutputKit, GuestBoardKit } {
+pub layer GuestClipboard.Mac: GuestClipboard needs { OutputKit, StudioWords, GuestBoardKit } {
     fn put_secret(text: str) -> Option<i64> {
         if std.os.target() is .MacOs {
             if text.is_empty() || OutputKit.main_thread() == 0 { return .None }
@@ -33,8 +33,8 @@ pub layer GuestClipboard.Mac: GuestClipboard needs { OutputKit, GuestBoardKit } 
             let owned = GuestBoardKit.clear(board)
             // Clipboard managers leave out what has this type. It goes first,
             // so that the secret is never there without it.
-            let marked = GuestBoardKit.put(board, words("1"), words("org.nspasteboard.ConcealedType"))
-            let written = marked && GuestBoardKit.put(board, words(text), words("public.utf8-plain-text"))
+            let marked = GuestBoardKit.put(board, given("1"), given("org.nspasteboard.ConcealedType"))
+            let written = marked && GuestBoardKit.put(board, given(text), given("public.utf8-plain-text"))
             // Writing keeps the count. Another one means that some other
             // application has the clipboard now, and it is not ours to clear.
             if GuestBoardKit.changes(board) != owned { return .None }

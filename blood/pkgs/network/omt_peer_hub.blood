@@ -50,6 +50,8 @@ priv struct OmtHubOutput {
 pub struct OmtHubInputStatus {
     pub link: OmtIntakeStatus
     pub unsupported: u64
+    /// Pictures with a worker, or done and not yet taken by the show.
+    pub waiting: u64
 }
 
 pub struct OmtHub {
@@ -118,10 +120,13 @@ pub fn OmtHub.pump(mut h: OmtHub, now_ms: u64) needs { OmtLink } {
         }
         d.pump(now_ms)
         let listed = d.sources()
+        let missing = false
         for row in mut h.inputs {
             row.intake.locate(listed)
             for e in mut row.ears { e.locate(listed) }
+            if row.intake.wire.address.is_none() { missing = true }
         }
+        if missing { d.ask_again(now_ms) }
         h.directory = .Some(move d)
     }
     for row in mut h.inputs {
@@ -248,7 +253,7 @@ pub fn OmtHub.input_status(h: OmtHub, id: u64) -> Option<OmtHubInputStatus> {
             link.corrupt += heard.corrupt
             if link.fault.is_none() { link.fault = heard.fault }
         }
-        return .Some(OmtHubInputStatus { link, unsupported: row.unsupported })
+        return .Some(OmtHubInputStatus { link, unsupported: row.unsupported, waiting: row.ready.len() + (if row.flying.is_some() { 1 } else { 0 }) })
     }
     .None
 }
@@ -258,8 +263,28 @@ pub fn OmtHub.output_status(h: OmtHub, id: u64) -> Option<OmtOutletStatus> {
     .None
 }
 
+/// Pictures of one output with a worker, or waiting for one. At most two.
+pub fn OmtHub.output_waiting(h: OmtHub, id: u64) -> u64 {
+    let count: u64 = 0
+    for row in h.outputs { if row.id == id && row.flying.is_some() { count += 1 } }
+    for w in h.waiting { for r in w.rows { if r.0 == id { count += 1 } } }
+    count
+}
+
 /// Names on the discovery server, for an operator to approve at the next launch.
 pub fn OmtHub.sources(h: OmtHub) -> Vec<OmtAddress> { if h.directory is .Some(d) { d.sources() } else { [] } }
+
+/// Closes everything but the inputs in `keep`, which `close` ends later.
+pub fn OmtHub.close_but(mut h: OmtHub, keep: [u64]) needs { OmtLink } {
+    let kept: Vec<OmtHubInput> = []
+    while h.inputs.try_remove(0) is .Some(row) {
+        if (keep.any { id => id == row.id }) { kept.push(move row); continue }
+        row.intake.close()
+        for e in mut row.ears { e.close() }
+    }
+    h.close()
+    h.inputs = move kept
+}
 
 pub fn OmtHub.close(mut h: OmtHub) needs { OmtLink } {
     for row in mut h.inputs {

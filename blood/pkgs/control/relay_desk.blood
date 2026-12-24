@@ -1,0 +1,19 @@
+namespace freemix.control
+
+/// Capture nodes belong to the station, so only an administrator on a native
+/// session may see or change them.
+pub fn authorize_relay_desk(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.RelayDeskRequest)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let id = request.request_id
+    if authorize_diagnostic(core, caller, id, .Transition) is .Some(refusal) { return .Some(refusal) }
+    if caller.role != .Admin { return .Some(diagnostic_denied(core, id, "caller role is not authorized for this command")) }
+    if (try request.validate()).is_err() {
+        return .Some(simple_rejected(id, "invalid_command", "invalid capture node request", core.revision(), false, .Some(.InvalidCommand)))
+    }
+    .None
+}
+
+/// `retry`: it may succeed after the list was read again.
+pub fn relay_desk_refused(id: str, code: str, message: str, revision: u64, retry: bool) -> freemix.protocol.CommandResult {
+    simple_rejected(id, code, message, revision, retry, .Some(if code == "unavailable" { .Unavailable } else { .InvalidCommand }))
+}

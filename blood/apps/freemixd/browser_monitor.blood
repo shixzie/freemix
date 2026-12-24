@@ -1,0 +1,93 @@
+namespace freemixd_main
+
+// What a browser page shows now, for the console that controls it (IN-013).
+//
+//   GET /api/monitor/page?input=3
+//
+// The picture is small and made only when asked for. `X-FreeMix-Page` names
+// the page it shows, so a click on it cannot reach the page after it.
+
+priv const PAGE_VIEW_PATH: str = "/api/monitor/page"
+priv const PAGE_VIEW_WIDTH: u64 = 640
+priv const PAGE_VIEW_HEIGHT: u64 = 360
+/// What shows through a transparent page.
+priv const PAGE_VIEW_GROUND: u32 = 64
+
+pub struct PageView { pub page: u64, pub picture: image.Image }
+
+/// The largest size inside the limits with the page's shape. Never larger than the page.
+priv fn page_view_size(width: u64, height: u64) -> (u64, u64) {
+    if width <= PAGE_VIEW_WIDTH && height <= PAGE_VIEW_HEIGHT { return (width, height) }
+    if width * PAGE_VIEW_HEIGHT >= height * PAGE_VIEW_WIDTH { (PAGE_VIEW_WIDTH, std.num.max<u64>(height * PAGE_VIEW_WIDTH / width, 1)) }
+    else { (std.num.max<u64>(width * PAGE_VIEW_HEIGHT / height, 1), PAGE_VIEW_HEIGHT) }
+}
+
+/// Takes the middle pixel of each cell, so its cost does not grow with the page.
+priv fn page_view_picture(frame: freemix.types.RawVideo) -> Option<image.Image> {
+    let dims = frame.format.dims
+    if frame.format.pixel != .Rgba8 || dims.width == 0 || dims.height == 0 ||
+        dims.width > 16_384 || dims.height > 16_384 || frame.data.len() != dims.width * dims.height * 4 { return .None }
+    let (w, h) = page_view_size(dims.width, dims.height)
+    let out: Vec<u8> = []
+    out.reserve(w * h * 4)
+    for y in 0..h {
+        let row = (y * 2 + 1) * dims.height / (h * 2) * dims.width
+        for x in 0..w {
+            let at = (row + (x * 2 + 1) * dims.width / (w * 2)) * 4
+            let a = frame.data[at + 3].to_u32()
+            let rest = PAGE_VIEW_GROUND * (255 - a)
+            for c in 0..3u64 {
+                out.push(((frame.data[at + c].to_u32() * a + rest + 127) / 255).to_u8())
+            }
+            out.push(255)
+        }
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out })
+}
+
+/// None: no page of this launch, or it shows nothing yet.
+priv fn page_view_of(live: MediaState, input: u64) -> Option<PageView> {
+    if !(live.browser.feeds.any { f => f.id.value == input }) { return .None }
+    let page: u64 = 0
+    if live.browser.host is .Some(host) && (try host.status(input)) is .Ok(status) { page = status.generation }
+    if page == 0 { return .None }
+    for i in 0..live.frames.len() {
+        if live.frames[i].input != input { continue }
+        let made = page_view_picture(live.frames[i].frame)
+        return match move made { .Some(picture) => .Some(PageView { page, picture: move picture }), .None => .None }
+    }
+    .None
+}
+
+priv fn read_page_view(media: std.sync.Mutex<MediaState>, input: u64) -> Option<PageView> { media.with { live => page_view_of(live, input) } }
+
+/// For native consoles with the token of someone who may drive a page. A
+/// browser sends one of the refused headers.
+priv layer PageViewRoutes: http.App needs { http.App, DaemonMaintenance, freemix.api.TokenAuthenticator } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, PAGE_VIEW_PATH, b.len().to_u32())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if (std.bytes.to_str(req.path()) ?? "") != PAGE_VIEW_PATH { return http.App.handle(mut req) }
+        if req.method() != .Get { return http.Response.wrong_method("GET") }
+        if req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some() {
+            return http.Response.status(403)
+        }
+        let .Some(token) = req.bearer() else { return http.Response.status(401) }
+        let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
+        if !(caller.role is .Operator | .Admin) { return http.Response.status(403) }
+        let asked = freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", "input") ?? ""
+        let input = std.num.parse_u64(asked) catch { _ => return http.Response.status(400) }
+        let response = if DaemonMaintenance.page_view(input) is .Some(view) {
+            // Encoded here, where no lock is held.
+            let page = "${view.page}"
+            match (try image.qoi_encode(view.picture)) {
+                .Ok(bytes) => http.Response.bytes(200, move bytes).with_content_type("image/qoi").with_header("X-FreeMix-Page", page),
+                .Err(_) => http.Response.status(503),
+            }
+        } else { http.Response.empty(202) }
+        response.with_header("Cache-Control", "private, no-store").with_header("X-Content-Type-Options", "nosniff")
+    }
+}

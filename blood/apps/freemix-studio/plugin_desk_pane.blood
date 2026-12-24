@@ -40,12 +40,12 @@ priv struct PluginDeskPane {
     seen: PluginDeskSeen = PluginDeskSeen {}
 }
 
-priv fn plugin_desk_button(mut buttons: Vec<PluginDeskButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn plugin_desk_button(mut buttons: Vec<PluginDeskButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     buttons.push(PluginDeskButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_plugin_desk_pane(root: Ref, picks: Ref) -> PluginDeskPane needs { OutputKit } {
+priv fn build_plugin_desk_pane(root: Ref, picks: Ref) -> PluginDeskPane needs { OutputKit, StudioWords } {
     let b: Vec<PluginDeskButton> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let inputs = picker<u64>(root, "Input", "Input whose plugins are shown. / Entrada cuyos plugins se muestran.", 16.0, 88.0, 420.0)
@@ -126,7 +126,7 @@ priv fn plugin_desk_collect(mut p: PluginDeskPane, mut s: PluginDeskState) needs
 }
 
 // Names that stay the same until the language changes.
-priv fn paint_plugin_names(mut p: PluginDeskPane) needs { OutputKit } {
+priv fn paint_plugin_names(mut p: PluginDeskPane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     let input = freemix.ui.guide_text("Input whose plugins are shown", "Entrada cuyos plugins se muestran").pick(p.lang)
@@ -140,7 +140,7 @@ priv fn paint_plugin_names(mut p: PluginDeskPane) needs { OutputKit } {
     for line in p.slots { if line.on is .Some(box) { OutputKit.title(box, words(on)) } }
 }
 
-priv fn paint_plugin_slots(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit } {
+priv fn paint_plugin_slots(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit, StudioWords } {
     let slots: Vec<freemix.protocol.PluginDeskSlot> = if plugin_desk_chain(s) is .Some(chain) { chain.slots.clone() } else { [] }
     for i in 0..p.slots.len() {
         let gone = i >= slots.len()
@@ -179,7 +179,7 @@ priv fn paint_plugin_slots(mut p: PluginDeskPane, s: PluginDeskState, data: Plug
     }
 }
 
-priv fn paint_plugin_values(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit } {
+priv fn paint_plugin_values(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit, StudioWords } {
     tool_line(mut p.pages, plugin_desk_values_text(s).pick(p.lang))
     let names = plugin_desk_names_shown(s)
     for i in 0..p.values.len() {
@@ -227,7 +227,7 @@ priv fn paint_plugin_values(mut p: PluginDeskPane, s: PluginDeskState, data: Plu
     OutputKit.enable(p.name, plugin_desk_enabled(s, data, PD_NAME))
 }
 
-priv fn paint_plugin_inputs(mut p: PluginDeskPane, s: PluginDeskState) needs { OutputKit } {
+priv fn paint_plugin_inputs(mut p: PluginDeskPane, s: PluginDeskState) needs { OutputKit, StudioWords } {
     let rows: Vec<(u64, str)> = []
     // The number keeps titles apart: a menu drops one of two that are equal.
     if s.picture is .Some(picture) { for chain in picture.chains { rows.push((chain.input.value, "${chain.input.value}   ${chain.name}")) } }
@@ -238,7 +238,7 @@ priv fn paint_plugin_inputs(mut p: PluginDeskPane, s: PluginDeskState) needs { O
     OutputKit.enable(p.inputs.view, some)
 }
 
-priv fn paint_plugin_desk(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit } {
+priv fn paint_plugin_desk(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit, StudioWords } {
     paint_plugin_names(mut p)
     tool_line(mut p.summary, plugin_desk_header(s, data).pick(p.lang))
     paint_plugin_inputs(mut p, s)
@@ -268,7 +268,7 @@ priv fn paint_plugin_desk(mut p: PluginDeskPane, s: PluginDeskState, data: Plugi
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 priv fn plugin_desk_turn(mut p: PluginDeskPane, mut m: PluginMount, shown: bool, now_ms: u64,
-    jobs: std.sync.Channel<PluginLinkJob>, frames: std.sync.Channel<PluginLinkFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<PluginLinkJob>, frames: std.sync.Channel<PluginLinkFrame>) needs { OutputKit, StudioWords } {
     if shown { plugin_desk_collect(mut p, mut m.state) }
     plugin_mount_pull(mut m, shown, now_ms, jobs, frames)
     if shown { paint_plugin_desk(mut p, m.state, m.data) }

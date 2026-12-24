@@ -23,7 +23,7 @@ priv fn grant_kind(option: str) -> Option<GrantKind> {
         | "--display-presenter" | "--display-presenter-if-available" => .Some(.Switch),
         "--record-program" | "--record-program-2" => .Some(.Movie),
         "--record-fallback-dir" | "--web-state-dir" | "--diagnostic-display-inventory"
-        | "--diagnostic-capture-inventory" | "--camera-helper" => .Some(.Path),
+        | "--diagnostic-capture-inventory" | "--camera-helper" | "--control-surface" => .Some(.Path),
         "--record-output" | "--record-output-2" | "--allow-stream" | "--allow-capture" | "--allow-network-input" => .Some(.Id),
         "--live-lan-listen" => .Some(.Listen),
         "--hls-listen" => .Some(.Loopback),

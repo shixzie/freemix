@@ -1,0 +1,31 @@
+namespace freemix.protocol
+
+priv fn srn_sample() -> StreamStatusSample {
+    StreamStatusSample {
+        target: WireStreamTargetId { value: 3 }, realized: .Live, connected: true, muxed_bytes: 0, enqueued_pairs: 9, dropped_pairs: 0,
+        reconnects: 0, uptime_ms: 5, bitrate_kbps: 0, failure: .None, local: .None,
+    }
+}
+
+test "abr ladder: renditions are an optional, checked part of a stream's status" {
+    let plain = srn_sample()
+    assert !std.json.encode(plain).contains("renditions")
+    assert (try std.json.decode<StreamStatusSample>(std.json.encode(plain))) is .Ok(back) && back == plain
+    let s = srn_sample()
+    s.renditions = [StreamRendition { rung: 0, width: 0, height: 0, state: .Live, published: true, bandwidth_bps: 150_000, average_bps: 97_000 },
+        StreamRendition { rung: 1, width: 1280, height: 720, state: .Returning, restarts: 2 }]
+    assert s.is_valid() && (try std.json.decode<StreamStatusSample>(std.json.encode(s))) is .Ok(back) && back == s
+    assert s.renditions[0].text() == "sound live 97 kbps" && s.renditions[1].text() == "1280x720 returning, restarted 2x"
+    let order = srn_sample()
+    order.renditions = [s.renditions[1]]
+    let half = srn_sample()
+    half.renditions = [StreamRendition { rung: 0, width: 640, height: 0, state: .Live }]
+    let rate = srn_sample()
+    rate.renditions = [StreamRendition { rung: 0, width: 0, height: 0, state: .Live, bandwidth_bps: 1, average_bps: 2 }]
+    let many = srn_sample()
+    for i in 0..9 { many.renditions.push(StreamRendition { rung: i.to_u32(), width: 0, height: 0, state: .Off }) }
+    for bad in [order, half, rate, many] { assert !bad.is_valid() }
+    for state in ["off", "starting", "returning", "live", "congested", "draining", "finished", "failed"] {
+        assert StreamRenditionState.from_token(state) is .Some(x) && x.token() == state
+    }
+}

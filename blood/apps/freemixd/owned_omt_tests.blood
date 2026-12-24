@@ -70,6 +70,11 @@ priv layer OwnedOmtPeers: OmtPeers needs { OwnedOmtTape } {
 
 /// Program and Preview have different pixels. No project output has a source.
 priv layer OwnedOmtRenderer: PictureRenderer needs { OwnedOmtTape } {
+    fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        fail freemix.live_video.VideoError.MissingBus
+    }
     fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
         project: freemix.model.Project, frames: [freemix.render.SourceFrame]) {}
     fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,

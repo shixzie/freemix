@@ -100,8 +100,8 @@ priv fn tb_event_text(event: freemix.protocol.TriggerEditEvent) -> freemix.ui.Gu
     match event {
         .TransitionIn => tb_event_title(0), .TransitionOut => tb_event_title(1), .OverlayIn => tb_event_title(2), .OverlayOut => tb_event_title(3),
         .Completed => tb_event_title(4), .ReplayCompleted => tb_event_title(10),
-        .PlaybackTime { frames } => tb_text("${frames} frames after its start", "${frames} fotogramas desde el inicio"),
-        .PlaybackRemaining { frames } => tb_text("${frames} frames before its end", "${frames} fotogramas antes del final"),
+        .PlaybackTime { frames } => freemix.ui.guide_count(frames.to_u64(), "{n} frame after its start", "{n} frames after its start", "{n} fotograma desde el inicio", "{n} fotogramas desde el inicio"),
+        .PlaybackRemaining { frames } => freemix.ui.guide_count(frames.to_u64(), "{n} frame before its end", "{n} frames before its end", "{n} fotograma antes del final", "{n} fotogramas antes del final"),
         .CountdownCompleted { clock } => tb_text("${clock} completes", "${clock} termina"),
         .CountdownTime { clock, value_ms } => tb_text("${clock} reaches ${designer_decimal(value_ms, 3)} s", "${clock} llega a ${designer_decimal(value_ms, 3)} s"),
         .CountdownRemaining { clock, remaining_ms } => tb_text("${clock} has ${designer_decimal(remaining_ms, 3)} s left", "A ${clock} le quedan ${designer_decimal(remaining_ms, 3)} s"),
@@ -118,7 +118,9 @@ priv fn tb_rule_text(rule: freemix.protocol.TriggerEditRule) -> freemix.ui.Guide
         let name = tb_place_name(place)
         when = tb_text("${when.en}, only in ${name.en}", "${when.es}, solo en ${name.es}")
     }
-    if rule.delay_frames == 0 { when } else { tb_text("${when.en}, +${rule.delay_frames} frames", "${when.es}, +${rule.delay_frames} fotogramas") }
+    if rule.delay_frames == 0 { return when }
+    let late = freemix.ui.guide_count(rule.delay_frames.to_u64(), "+{n} frame", "+{n} frames", "+{n} fotograma", "+{n} fotogramas")
+    tb_text("${when.en}, ${late.en}", "${when.es}, ${late.es}")
 }
 
 priv fn tb_shortcut_name(data: TbData, shortcut: u64) -> freemix.ui.GuideText {
@@ -157,10 +159,13 @@ priv fn tb_header(s: TbState, data: TbData) -> freemix.ui.GuideText {
         armed += row.armed
         if row.armed != 0 { inputs += 1 }
     }
-    let en = "Triggers   ·   ${rules} saved rules"
-    let es = "Disparadores   ·   ${rules} reglas guardadas"
+    let saved = freemix.ui.guide_count(rules.to_u64(), "{n} saved rule", "{n} saved rules", "{n} regla guardada", "{n} reglas guardadas")
+    let en = "Triggers   ·   ${saved.en}"
+    let es = "Disparadores   ·   ${saved.es}"
     if armed == 0 { return tb_text("${en}   ·   none armed", "${es}   ·   ninguna armada") }
-    tb_text("${en}   ·   ${armed} ARMED on ${inputs} inputs", "${es}   ·   ${armed} ARMADAS en ${inputs} entradas")
+    let live = freemix.ui.guide_count(armed.to_u64(), "{n} ARMED", "{n} ARMED", "{n} ARMADA", "{n} ARMADAS")
+    let on = freemix.ui.guide_count(inputs, "on {n} input", "on {n} inputs", "en {n} entrada", "en {n} entradas")
+    tb_text("${en}   ·   ${live.en}   ·   ${on.en}", "${es}   ·   ${live.es}   ·   ${on.es}")
 }
 
 /// An input in the menu. The number keeps equal names apart.

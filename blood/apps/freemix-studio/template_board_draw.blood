@@ -1,8 +1,9 @@
 namespace freemix_studio_main
 
 // The canvas of the Templates page as plain pixels: the boxes and colors of a
-// title, what is selected, and where a drag would leave it. It draws no letters
-// and no pictures; the Titles page shows the title as it plays.
+// title, what is selected, and where a drag would leave it. The title itself is
+// drawn in `template_board_look.blood`, with its masks but without letters and
+// pictures; the Titles page shows it as it plays.
 
 priv const TPL_CANVAS_W: f64 = 400.0
 priv const TPL_CANVAS_H: f64 = 225.0
@@ -17,6 +18,9 @@ priv const TPL_FILLS: u64 = 96
 @derive(Eq)
 priv struct TplStage {
     elements: Vec<freemix.protocol.WireDesignElement> = []
+    /// Hidden ones too, since one may be the shape of a mask, and the groups.
+    every: Vec<freemix.protocol.WireDesignElement> = []
+    groups: Vec<freemix.protocol.WireDesignGroup> = []
     overview: Option<freemix.protocol.TitleDesignOverview> = .None
     selected: Vec<u64> = []
     /// Where the selection is, or would be left by the drag.
@@ -38,9 +42,13 @@ priv fn tpl_stage(s: TplState) -> TplStage {
         next.background = o.background
         now.sheet.overview = .Some(move next)
     }
-    let elements = now.sheet.elements.filter { e => tpl_shown(now.sheet, e) }
-    elements.sort_by_key { e => e.z }
-    TplStage { elements, overview: now.sheet.overview.clone(), selected: now.selected.clone(), frame: now.dragged(s.snap), dragging: s.grip.is_some() }
+    if s.mine is .Some(.Group(row)) {
+        for i in 0..now.sheet.groups.len() { if now.sheet.groups[i].id == row.group.id { now.sheet.groups[i] = row.group.clone() } }
+    }
+    let every = now.sheet.elements.clone()
+    every.sort_by_key { e => e.z }
+    let elements = every.filter { e => tpl_shown(now.sheet, e) }
+    TplStage { elements, every, groups: now.sheet.groups.clone(), overview: now.sheet.overview.clone(), selected: now.selected.clone(), frame: now.dragged(s.snap), dragging: s.grip.is_some() }
 }
 
 // A color over the black behind the canvas.
@@ -71,8 +79,10 @@ priv fn tpl_draw_element(mut p: KfPicture, e: freemix.protocol.WireDesignElement
                 let ink = tpl_over(fill, e.opacity)
                 if shape == .Ellipse { tpl_draw_ellipse(mut p, x, y, w, h, ink) } else { kf_fill(mut p, x, y, w, h, ink) }
             }
-            if stroke_width > 0 && shape == .Rectangle { kf_box(mut p, tpl_corners(x, y, w, h), tpl_over(stroke, e.opacity), 1.0) }
+            if filled && stroke_width > 0 && shape == .Rectangle { kf_box(mut p, tpl_corners(x, y, w, h), tpl_over(stroke, e.opacity), 1.0) }
         }
+        // Seen as it is, unless the title could not be drawn.
+        .Drawing { .. } if !filled => ()
         .Image { .. } | .Drawing { .. } => {
             if filled && e.kind is .Image { placeholder, .. } && placeholder.alpha > 0 { kf_fill(mut p, x, y, w, h, tpl_over(placeholder, e.opacity)) }
             kf_line(mut p, (x, y), (x + w, y + h), 0.5, KF_LINE_INK)
@@ -85,7 +95,7 @@ priv fn tpl_draw_element(mut p: KfPicture, e: freemix.protocol.WireDesignElement
             let left = match e.style.horizontal { .Start => x, .Center => x + (w - long) / 2.0, .End => x + w - long }
             let tall = std.f64.min(h * 0.4, 8.0)
             let top = match e.style.vertical { .Start => y + h * 0.1, .Center => y + (h - tall) / 2.0, .End => y + h * 0.9 - tall }
-            kf_fill(mut p, left, top, long, tall, tpl_over(e.style.color, e.opacity))
+            if filled { kf_fill(mut p, left, top, long, tall, tpl_over(e.style.color, e.opacity)) }
         }
     }
     kf_box(mut p, tpl_corners(x, y, w, h), KF_LINE_INK, 0.5)
@@ -97,11 +107,15 @@ priv fn template_board_picture(v: TplStage) -> KfPicture {
     let p = kf_blank(TPL_CANVAS_W, TPL_CANVAS_H)
     let .Some(o) = v.overview else { return p }
     let at = tpl_view(o, TPL_CANVAS_W, TPL_CANVAS_H)
-    kf_fill(mut p, at.0, at.1, o.width.to_f64() * at.2, o.height.to_f64() * at.2, tpl_over(o.background, 255))
+    let look = tpl_look(v, o, at.2 * KF_DOTS)
+    match look {
+        .Some(title) => tpl_lay(mut p, title, at.0, at.1)
+        .None => kf_fill(mut p, at.0, at.1, o.width.to_f64() * at.2, o.height.to_f64() * at.2, tpl_over(o.background, 255))
+    }
     let drawn: u64 = 0
     for e in v.elements {
         drawn += 1
-        tpl_draw_element(mut p, e, at.0 + e.x.to_f64() * at.2, at.1 + e.y.to_f64() * at.2, e.width.to_f64() * at.2, e.height.to_f64() * at.2, drawn <= TPL_FILLS)
+        tpl_draw_element(mut p, e, at.0 + e.x.to_f64() * at.2, at.1 + e.y.to_f64() * at.2, e.width.to_f64() * at.2, e.height.to_f64() * at.2, look is .None && drawn <= TPL_FILLS)
     }
     for e in v.elements {
         if !v.selected.contains(e.id) { continue }

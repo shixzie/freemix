@@ -1,0 +1,120 @@
+namespace freemix_cli_main
+
+// Rules that every method follows, whoever adds it.
+
+/// Requests that act, or that need a grant to change, without a show revision:
+/// what they do is not in the project, or they carry guards of their own.
+priv const ACT_UNGUARDED: [str; 10] = [
+    "alerts.ack", "alerts.rule_reset", "alerts.rule_set", "data.refresh", "data.select",
+    "relay.approve", "relay.nodes", "relay.revoke", "scripts.send", "support.bundle",
+]
+
+priv fn agent_problem(mut out: Vec<str>, path: str, what: str) { out.push("${path}: ${what}") }
+
+priv fn agent_none(what: str, problems: Vec<str>) needs { std.r#test.Asserts } {
+    for problem in problems { let _ = dbg(problem.clone()) }
+    std.r#test.assert_eq("${what}: ${std.text.join(problems, "; ")}", problems.len(), 0u64)
+}
+
+test "agent catalogue: every method says what it does and every parameter what it means" {
+    let bad: Vec<str> = []
+    for spec in agent_catalogue() {
+        let about = spec.about
+        if about.len() < 12 || about.len() > 700 { agent_problem(mut bad, spec.path, "description of ${about.len()} bytes") }
+        if about.trim() != about || !about.ends_with(".") { agent_problem(mut bad, spec.path, "description is not a sentence") }
+        for p in agent_parameters(spec) {
+            if p.about.len() < 2 || p.about.len() > 2_400 || p.about.trim() != p.about { agent_problem(mut bad, spec.path, "description of ${p.name}") }
+            match p.kind {
+                .Int { low, high } => if low >= high { agent_problem(mut bad, spec.path, "bounds of ${p.name}") },
+                .Text { bytes } => if bytes == 0 || bytes > AGENT_INPUT_BYTES { agent_problem(mut bad, spec.path, "size of ${p.name}") },
+                .Choice(choices) => if choices.is_empty() || choices.len() > 128 { agent_problem(mut bad, spec.path, "choices of ${p.name}") },
+                .Array { limit } => if limit == 0 || limit > 65_536 { agent_problem(mut bad, spec.path, "limit of ${p.name}") },
+                _ => (),
+            }
+        }
+    }
+    agent_none("descriptions", bad)
+}
+
+test "agent catalogue: grants, roles and guards agree" {
+    let bad: Vec<str> = []
+    for spec in agent_catalogue() {
+        let reads = spec.grant is "inspect" | "graphics-read"
+        if !reads && !AGENT_GRANTS.to_vec().contains(spec.grant) { agent_problem(mut bad, spec.path, "unknown grant") }
+        if spec.write && reads { agent_problem(mut bad, spec.path, "a write with a grant to read") }
+        if !spec.write && !reads && !ACT_UNGUARDED.to_vec().contains(spec.path) { agent_problem(mut bad, spec.path, "acts without guards") }
+        if spec.write && spec.role == .Viewer { agent_problem(mut bad, spec.path, "a viewer cannot write") }
+        if spec.write {
+            // The dispatcher refuses the call unless it names all four.
+            let names = agent_parameters(spec).map { p => p.name.clone() }
+            for guard in ["project", "log", "revision", "retryKey"] {
+                if !names.contains(guard) { agent_problem(mut bad, spec.path, "does not name ${guard}") }
+            }
+        }
+    }
+    agent_none("guards", bad)
+}
+
+test "agent catalogue: every example passes its own schema and planner" {
+    let bad: Vec<str> = []
+    for spec in agent_catalogue() {
+        let example = agent_example(spec)
+        let checked = try {
+            agent_validate(agent_parameters(spec), example)?
+            agent_plan(spec.path, example, "request-1")?
+        }
+        match checked {
+            .Err(e) => agent_problem(mut bad, spec.path, "${e.code} ${e.message}"),
+            .Ok(plan) => if spec.write != (plan is .Change(_) | .Page(_)) { agent_problem(mut bad, spec.path, "plan and write flag differ") },
+        }
+    }
+    agent_none("examples", bad)
+}
+
+test "agent catalogue: the example table names only methods and fields that exist" {
+    let catalogue = agent_catalogue()
+    for spec in catalogue {
+        let extra = asw_json(agent_example_fields(spec.path))?
+        let .Object { keys, .. } = extra else { assert false; return }
+        let names = agent_parameters(spec).map { p => p.name.clone() }
+        for i in 0..keys.len() { std.r#test.assert_eq("${spec.path} ${keys.get(i)}", names.contains(keys.get(i)), true) }
+        let shown = agent_method_schema(spec).get("examples")?.at(0)?
+        assert shown.encode() == agent_example(spec).encode()
+    }
+}
+
+test "agent catalogue: words an operator uses find the method" {
+    let rows: [(str, str); 48] = [
+        ("who is on air", "show.get"), ("start recording", "recorders.set"), ("stop the stream", "streams.set"),
+        ("go live on youtube", "streams.set"), ("fade to black", "switcher.black"), ("dissolve", "switcher.transition"),
+        ("cut", "switcher.cut"), ("list cameras", "inputs.list"), ("mute microphone", "mixer.mute"),
+        ("turn up volume", "mixer.gain"), ("lower third", "titles.list"), ("change name in title", "titles.setFields"),
+        ("take title off air", "titles.takeOff"), ("run macro", "shortcuts.run"), ("make a hotkey", "shortcuts.save"),
+        ("next slide", "pages.turn"), ("dvd menu", "pages.disc"), ("move robot camera", "ptz.nudge"),
+        ("ptz preset", "ptz.recall"), ("stop ptz", "ptz.stop"), ("add a color input", "inputs.add"),
+        ("delete input", "inputs.remove"), ("green screen", "scenes.setKey"), ("picture-in-picture", "scenes.addLayer"),
+        ("countdown", "clocks.list"), ("start timer", "clocks.start"), ("draw arrow", "telestrator.draw"),
+        ("slow motion", "replay.play"), ("save the last seconds", "replay.captureLast"), ("highlight reel", "reels.list"),
+        ("dropped frames", "stats.get"), ("cpu load", "stats.get"), ("acknowledge alarm", "alerts.ack"),
+        ("open website", "browser.navigate"), ("undo mistake", "history.undo"), ("color correction", "grades.set"),
+        ("apply lut", "grades.set"), ("next cue", "cues.go"), ("play video", "media.transport"),
+        ("noise gate", "dsp.setGate"), ("equalizer", "dsp.setEq"), ("schedule playlist", "playlist.setTimes"),
+        ("learn midi", "surfaces.learn"), ("spreadsheet rows", "data.preview"),
+        ("start iso recording", "iso.start"), ("change multiviewer layout", "multiview.set"), ("freeze delay", "delays.order"),
+        ("set up stinger", "stingers.set"),
+    ]
+    let catalogue = agent_catalogue()
+    let all = AgentAccess { project: "1", grants: AGENT_GRANTS.to_vec() }
+    let bad: Vec<str> = []
+    for row in rows {
+        let request = std.json.object()
+        request.push("query", agent_string(row.0))
+        let page = agent_search(catalogue, all, request.finish())?.get("items")?
+        let seen: Vec<str> = []
+        for i in 0..page.len() { seen.push(agent_text(page.at(i)?, "method")?) }
+        if !seen.contains(row.1) { agent_problem(mut bad, row.0, "${row.1} is not in ${std.text.join(seen, " ")}") }
+    }
+    agent_none("queries", bad)
+    let nothing = agent_search(catalogue, all, asw_json(r#"{"query":"zzz qqq"}"#)?)?
+    assert nothing.get("total")?.as_u64() == .Some(0)
+}

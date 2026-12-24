@@ -54,6 +54,7 @@ test "capacity: the show's frame time and jitter come from a bounded window" {
     p.note(999 * 20_000_000 + 103_000_000, 30_000_000, 2, 3)
     p.note(0, 0, 0, 0)
     let after = p.pace()
+    assert even.work_max_us == .Value(5_000) && after.work_max_us == .Value(15_000)
     assert after.late == 1 && after.skipped == 3 && p.work.len() == DEFAULT_FRAME_SAMPLES && p.drift.len() == DEFAULT_FRAME_SAMPLES
     assert (p.drift.any { d => d == 3_000_000 }) && (p.work.any { w => w == 15_000_000 })
     for i in 0..DEFAULT_FRAME_SAMPLES { p.note(30_000_000_000 + i * 26_000_000, 25_000_000, 1, 0) }

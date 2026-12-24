@@ -96,8 +96,8 @@ def run(mode, case):
     env = dict(os.environ, HOME=d + "/home", FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=secrets.token_hex(32))
     ignore = case == "ignored by parent"
 
-    # Four cores each. With 16 or more, x264 holds back so many pictures that the
-    # recorder's queue overflows after a second (pkgs/live_sink/command.blood).
+    # Four cores each, so that the runs do not disturb one another. A recorder
+    # whose queue still overflows ends its file early and the daemon exits 1.
     mine = [CPUS[(n * 4 + i) % len(CPUS)] for i in range(4)]
 
     def before():
@@ -162,7 +162,7 @@ def run(mode, case):
 
 
 def small(name, args, first):
-    """The other executables: they keep nothing, so ending at once is right."""
+    """The other executables. The two hosts keep nothing, so ending at once is right."""
     def before():
         for s in ASKING:
             S.signal(s, S.SIG_DFL)
@@ -185,10 +185,13 @@ def small(name, args, first):
 
 good = True
 print("| mode | signal | runs | exit codes | hung | median s | worst s | recordings | bad | children left |\n|---|---|---|---|---|---|---|---|---|---|")
-with pool.ThreadPoolExecutor(JOBS) as workers:
+with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, min(3, len(CPUS) // 8))) as heavy:
     for mode in os.environ.get("STOP_MODES", " ".join(MODES)).split():
         for case in CASES:
-            got = list(workers.map(lambda _: run(mode, case), range(RUNS)))
+            # More real-time encoders at once than the machine can feed end their
+            # recordings early, which is a different fault.
+            some = heavy if mode in ("recording", "children") else workers
+            got = list(some.map(lambda _: run(mode, case), range(RUNS)))
             codes = collections.Counter(str(g[0]) for g in got)
             times = [g[1] for g in got]
             good &= all(g[5] for g in got)
@@ -199,9 +202,13 @@ with pool.ThreadPoolExecutor(JOBS) as workers:
     with open(token, "w") as f:
         f.write(secrets.token_hex(32))
     os.chmod(token, 0o600)
-    others = {"freemix-dsp-host": [], "freemix-plugin-host": [],
+    camera = WORK + "/camera"
+    shutil.copy("tools/e2e/relay_camera.py", camera)
+    os.chmod(camera, 0o755)
+    others = {"freemix-dsp-host": [], "freemix-plugin-host": ["--mode", "native"],
               "freemix-capture-node": ["relay", "--studio", "127.0.0.1:%d" % free_port(), "--trust-loopback",
-                                       "--token-file", token, "--node-id", "edit"]}
+                                       "--token-file", token, "--node-id", "edit",
+                                       "--camera-helper", camera, "--camera", "av:video:uid:Synthetic-1"]}
     for name, args in others.items():
         if not os.access(BIN + "/" + name, os.X_OK):
             print("SKIP %s is not built" % name)

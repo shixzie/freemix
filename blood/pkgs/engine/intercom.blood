@@ -1,0 +1,170 @@
+namespace freemix.engine
+
+// Intercom channels and their keys (AU-008). A channel is a project edit with
+// undo; a key is live and no padlock holds it. The mixer asks
+// `intercom_talkers` in every tick, so a held key ends by itself at its frame,
+// whatever became of the client that pressed it.
+
+/// Longest hold of a momentary key without another press: 4 s at 250 fps. The
+/// wire counts in milliseconds and allows 4 s at any rate.
+pub const MAX_INTERCOM_HOLD_FRAMES: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub struct IntercomKey {
+    pub channel: u8
+    pub input: freemix.types.InputId
+    /// A source that comes instead does not inherit an open key.
+    pub generation: u64
+    /// The first frame on which it is up again. `None` is latched.
+    pub until_frame: Option<u64>
+}
+
+@derive(Eq, Show)
+pub enum IntercomEdit {
+    /// Adds a channel or replaces the one with its number.
+    Put { channel: freemix.model.IntercomChannel }
+    /// Also lifts every key of it.
+    Remove { channel: u8 }
+    /// `hold_frames` is for a momentary key: repeat it to keep talking.
+    Key { channel: u8, input: freemix.types.InputId, generation: u64, down: bool, hold_frames: Option<u64> }
+}
+
+pub fn ShowState.intercom_channel(show: ShowState, number: u8) -> Option<freemix.model.IntercomChannel> {
+    for c in show.intercom { if c.number == number { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn intercom_key_open(show: ShowState, key: IntercomKey) -> bool {
+    if key.until_frame is .Some(end) && show.current_frame >= end { return false }
+    show.inputs.any { row => row.id == key.input && row.generation == key.generation && !row.lifecycle.closed }
+}
+
+/// The strips that talk on a channel now, in the order they were pressed.
+pub fn intercom_talkers(show: ShowState, number: u8) -> Vec<IntercomKey> {
+    let out: Vec<IntercomKey> = []
+    for key in show.intercom_keys { if key.channel == number && intercom_key_open(show, key) { out.push(key) } }
+    move out
+}
+
+/// Checks an edit and changes nothing.
+pub fn check_intercom(show: ShowState, edit: IntercomEdit) -> Result<(), freemix.command.Rejection> {
+    match edit {
+        .Put { channel } => {
+            if show.project_locked { return .Err(reject_project_locked()) }
+            for m in channel.members { if show.input_index(m.input).is_none() { return .Err(reject_unknown_input(m.input)) } }
+            if channel.listener is .Some(id) && show.input_index(id).is_none() { return .Err(reject_unknown_input(id)) }
+            if channel.output is .Some(id) {
+                if !(show.outputs.any { o => o.id == id }) { return .Err(reject_not_found("output", "unknown_output", "output ${id.value} is not part of this show")) }
+                if (show.intercom.any { c => c.number != channel.number && c.output == .Some(id) }) {
+                    return .Err(reject_conflict("output", "output_in_use", "another intercom channel is carried by this output"))
+                }
+            }
+            if (try channel.validate()).is_err() { return .Err(reject_invalid("channel", "invalid_intercom", "the intercom channel has an invalid value")) }
+        },
+        .Remove { channel } => {
+            if show.project_locked { return .Err(reject_project_locked()) }
+            if show.intercom_channel(channel).is_none() { return .Err(reject_no_channel(channel)) }
+        },
+        .Key { channel, input, generation, down, hold_frames } => {
+            // Letting go always works.
+            if !down { return .Ok(()) }
+            if show.intercom_channel(channel).is_none() { return .Err(reject_no_channel(channel)) }
+            let .Some(at) = show.input_index(input) else { return .Err(reject_unknown_input(input)) }
+            if show.inputs[at].generation != generation || show.inputs[at].lifecycle.closed {
+                return .Err(reject_conflict("generation", "input_changed", "the input was closed, replaced or reopened"))
+            }
+            if hears_feed(show, input) { return .Err(reject_conflict("input", "not_a_microphone", "a Program or Preview feed cannot talk")) }
+            if hold_frames is .Some(n) && (n == 0 || n > MAX_INTERCOM_HOLD_FRAMES) {
+                return .Err(reject_invalid("hold_frames", "out_of_range", "a held key lasts 1 through ${MAX_INTERCOM_HOLD_FRAMES} frames"))
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn reject_no_channel(channel: u8) -> freemix.command.Rejection {
+    reject_not_found("channel", "unknown_channel", "there is no intercom channel ${channel}")
+}
+
+/// An event only for what a listener can tell apart: keeping a key down is none.
+priv fn apply_intercom(mut show: ShowState, edit: IntercomEdit, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    check_intercom(show, edit)?
+    match edit {
+        .Put { channel } => {
+            if show.intercom_channel(channel.number) == .Some(channel.clone()) { return .Ok(()) }
+            put_intercom(mut show, channel)
+            events.push(.IntercomChanged { channel: channel.number })
+        },
+        .Remove { channel } => {
+            show.intercom.retain { c => c.number != channel }
+            show.intercom_keys.retain { k => k.channel != channel }
+            events.push(.IntercomChanged { channel })
+        },
+        .Key { channel, input, generation, down, hold_frames } => {
+            let was = intercom_talkers(show, channel).map { k => k.input }
+            let view = show.clone()
+            show.intercom_keys.retain { k => intercom_key_open(view, k) && !(down == false && k.channel == channel && k.input == input) }
+            if down {
+                let until_frame: Option<u64> = match hold_frames { .Some(n) => .Some(show.current_frame + n), .None => .None }
+                let found = false
+                for k in mut show.intercom_keys {
+                    if k.channel != channel || k.input != input { continue }
+                    k.until_frame = until_frame
+                    found = true
+                }
+                if !found { show.intercom_keys.push(IntercomKey { channel, input, generation, until_frame }) }
+            }
+            let now = intercom_talkers(show, channel).map { k => k.input }
+            if was != now { events.push(.IntercomChanged { channel }) }
+        },
+    }
+    .Ok(())
+}
+
+priv fn put_intercom(mut show: ShowState, channel: freemix.model.IntercomChannel) {
+    let rows: Vec<freemix.model.IntercomChannel> = []
+    for c in show.intercom { if c.number < channel.number { rows.push(c.clone()) } }
+    rows.push(channel.clone())
+    for c in show.intercom { if c.number > channel.number { rows.push(c.clone()) } }
+    show.intercom = move rows
+}
+
+priv fn intercom_inverse(show: ShowState, edit: IntercomEdit) -> Option<IntercomEdit> {
+    match edit {
+        .Put { channel } => match show.intercom_channel(channel.number) {
+            .Some(old) => .Some(.Put { channel: old }),
+            .None => .Some(.Remove { channel: channel.number }),
+        },
+        .Remove { channel } => .Some(.Put { channel: show.intercom_channel(channel)? }),
+        .Key { .. } => .None,
+    }
+}
+
+/// The input has left the show: channels forget it and its keys go up.
+priv fn drop_intercom_input(mut show: ShowState, input: freemix.types.InputId, mut events: Vec<EngineEvent>) {
+    for c in mut show.intercom {
+        let keyed = show.intercom_keys.any { k => k.channel == c.number && k.input == input }
+        if !keyed && !c.names_input(input) { continue }
+        c = c.without_input(input)
+        events.push(.IntercomChanged { channel: c.number })
+    }
+    show.intercom_keys.retain { k => k.input != input }
+}
+
+/// History keeps whole channels, so only the input is forgotten, and an entry
+/// only if nothing else is left of it.
+priv fn without_intercom(entries: [HistoryEntry], input: freemix.types.InputId) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    for entry in entries {
+        let forward = intercom_forgetting(entry.forward, input)
+        let inverse = intercom_forgetting(entry.inverse, input)
+        if entry.forward is .Intercom { .. } && forward == inverse { continue }
+        out.push(HistoryEntry { forward, inverse, ..entry.clone() })
+    }
+    out
+}
+
+priv fn intercom_forgetting(command: EngineCommand, input: freemix.types.InputId) -> EngineCommand {
+    if command is .Intercom { edit: .Put { channel } } { return .Intercom { edit: .Put { channel: channel.without_input(input) } } }
+    command.clone()
+}

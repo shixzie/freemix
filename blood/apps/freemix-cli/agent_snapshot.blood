@@ -250,6 +250,7 @@ priv fn agent_snapshot_data(path: str, args: std.json.Value, s: freemix.protocol
         },
         "overlays.list" => agent_value(agent_overlay_list(s))?,
         "mixes.list" => agent_value(agent_mix_list(s))?,
+        "shortcuts.list" => agent_value(agent_shortcuts(s))?,
         "playlist.get" => agent_value(agent_playlist_page(playlist, args)?)?,
         _ => fail agent_unsupported(),
     }
@@ -262,6 +263,8 @@ priv struct AgentRecorderView {
     state: Option<str> = .None
     elapsedMs: Option<str> = .None
     remainingSeconds: Option<str> = .None
+    /// Pictures lost in this take; its sound is whole.
+    dropped: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -274,6 +277,19 @@ priv struct AgentStreamView {
     dropped: Option<str> = .None
     reconnects: Option<str> = .None
     bitrateKbps: Option<u32> = .None
+    renditions: Vec<AgentRenditionView> = []
+}
+
+/// One encoding of an adaptive stream.
+@derive(std.Json)
+priv struct AgentRenditionView {
+    /// "1280x720", or "sound".
+    size: str
+    state: str
+    published: bool
+    bandwidthBps: str
+    averageBps: str
+    restarts: u32
 }
 
 @derive(std.Json)
@@ -289,6 +305,7 @@ priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteRe
             r.state = .Some(sample.realized.token())
             r.elapsedMs = .Some("${sample.elapsed_ms}")
             r.remainingSeconds = agent_wide(sample.remaining_seconds)
+            r.dropped = .Some("${sample.dropped_frames}")
         }
         recorders.push(r)
     }
@@ -301,6 +318,12 @@ priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteRe
             r.dropped = .Some("${sample.dropped_pairs}")
             r.reconnects = .Some("${sample.reconnects}")
             r.bitrateKbps = .Some(sample.bitrate_kbps)
+            for x in sample.renditions {
+                r.renditions.push(AgentRenditionView {
+                    size: if x.width == 0 { "sound" } else { "${x.width}x${x.height}" }, state: x.state.token(), published: x.published,
+                    bandwidthBps: "${x.bandwidth_bps}", averageBps: "${x.average_bps}", restarts: x.restarts,
+                })
+            }
         }
         streams.push(r)
     }

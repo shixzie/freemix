@@ -1,0 +1,53 @@
+namespace freemix.engine
+
+// Numbers that are never given out twice. The show keeps the highest of each
+// kind it has seen; a project saves only what its own contents do not tell.
+
+/// Leaves room above any saved mark.
+priv const MAX_EDIT_MARK: u64 = 9_007_199_254_740_991
+
+priv fn marks_in(show: ShowState) -> freemix.model.IdMarks {
+    let out = freemix.model.IdMarks {}
+    for row in show.scenes { out.scene = std.num.max<u64>(out.scene, row.id.value) }
+    for row in show.grading.grades { out.grade = std.num.max<u64>(out.grade, row.id) }
+    for row in show.grading.luts { out.lut = std.num.max<u64>(out.lut, row.id) }
+    out
+}
+
+/// Before and after every command, so that nothing comes and goes unseen.
+priv fn note_id_marks(mut show: ShowState) {
+    let now = marks_in(show)
+    show.id_marks.scene = std.num.max<u64>(show.id_marks.scene, now.scene)
+    show.id_marks.grade = std.num.max<u64>(show.id_marks.grade, now.grade)
+    show.id_marks.lut = std.num.max<u64>(show.id_marks.lut, now.lut)
+}
+
+priv fn load_id_marks(mut show: ShowState, saved: Option<freemix.model.IdMarks>) {
+    let marks = saved ?? freemix.model.IdMarks {}
+    show.edits_before_start = std.num.min<u64>(marks.edit, MAX_EDIT_MARK)
+    show.next_edit = show.edits_before_start + 1
+    marks.edit = 0
+    show.id_marks = marks
+    note_id_marks(mut show)
+}
+
+/// `None` as long as the contents say it all.
+pub fn saved_id_marks(show: ShowState) -> Option<freemix.model.IdMarks> {
+    let shown = marks_in(show)
+    let seen = show.id_marks
+    let out = freemix.model.IdMarks {
+        scene: if seen.scene > shown.scene { seen.scene } else { 0 },
+        grade: if seen.grade > shown.grade { seen.grade } else { 0 },
+        lut: if seen.lut > shown.lut { seen.lut } else { 0 },
+        edit: show.next_edit.saturating_sub(1),
+    }
+    let nothing = freemix.model.IdMarks {}
+    if out == nothing { .None } else { .Some(out) }
+}
+
+/// Undo steps hold exact inverses of a running show and are not saved. Say
+/// so, instead of claiming that the edit never was.
+priv fn check_edit_is_of_this_run(show: ShowState, expected: Option<u64>) -> Result<(), freemix.command.Rejection> {
+    if expected is .Some(edit) && edit > 0 && edit <= show.edits_before_start { return .Err(reject_edit_before_restart(edit)) }
+    .Ok(())
+}

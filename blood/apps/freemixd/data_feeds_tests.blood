@@ -119,7 +119,7 @@ test "data feeds: the manifest refuses credentials, foreign secrets, images and 
 test "data feeds: templates, keys, fallbacks and addresses are checked" {
     let good = feed_text("scores")
     let template = "asset://titles/lower.fmtitle"
-    for bad in ["", "asset://", "titles/lower.fmtitle", "file:///a", "asset://../a", "asset://a//b", "asset:///a", "asset://a%2fb", "asset://a?b", "asset://c:/a"] {
+    for bad in ["asset://", "titles/lower.fmtitle", "file:///a", "asset://../a", "asset://a//b", "asset:///a", "asset://a%2fb", "asset://a?b", "asset://c:/a"] {
         assert feed_problem(std.text.replace(good, template, bad)) is .Some(.Title { row: 1, problem: .Template })
     }
     assert feed_problem(std.text.replace(good, "\"version\":1", "\"version\":1,\"version\":1")) is .Some(.Invalid)

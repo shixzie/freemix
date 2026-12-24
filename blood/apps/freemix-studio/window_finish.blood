@@ -94,7 +94,7 @@ priv fn pages_keep_open(mut n: NativeState, now: u64) -> Option<WindowPage> {
 
 /// `author` is `author_progress` from before the presses of this pass.
 priv fn request_close(mut b: Board, mut p: NativePanes, mut n: NativeState, frame: BoardFrame, now: u64, missed: bool, author: freemix.studio_admin.ChangeProgress)
-    -> bool needs { OutputKit } {
+    -> bool needs { OutputKit, StudioWords } {
     native_collect(mut p, mut n)
     if now < b.closing.notice_until && (b.closing.notice == .Unconfirmed || b.closing.notice == .Refused) {
         b.closing.forced = true

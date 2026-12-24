@@ -1076,6 +1076,7 @@ pub enum CommandPayload {
     SceneLifecycle { request: SceneLifecycleRequest }
     Grade { operation: GradeDeskCommand }
     Dsp { operation: DspDeskCommand }
+    AudioRoute { operation: AudioRouteCommand }
     TriggerEdit { operation: TriggerEditCommand }
     DrawDesk { operation: DrawDeskCommand }
     CueEdit { operation: CueEditCommand }
@@ -1143,6 +1144,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .SceneLifecycle { request } => request.token(),
         .Grade { operation } => operation.token(),
         .Dsp { operation } => operation.token(),
+        .AudioRoute { operation } => operation.token(),
         .TriggerEdit { operation } => operation.token(),
         .DrawDesk { operation } => operation.token(),
         .CueEdit { operation } => operation.token(),
@@ -1197,7 +1199,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
 pub fn CommandPayload.needs_revision(payload: CommandPayload) -> bool {
     payload is .Animation { .. } | .VirtualSet { .. } | .Plugins { .. } | .SceneLifecycle { .. } | .Grade { .. } | .Dsp { .. } |
         .TriggerEdit { .. } | .CueEdit { .. } | .ListEdit { .. } | .TitleDesign { .. } | .OverlayDesk { .. } | .DrawDesk { .. } ||
-        (payload is .Inputs { operation } && operation.adds_scene())
+        (payload is .Inputs { operation } && operation.adds_scene()) || (payload is .AudioRoute { operation: route } && !route.is_live())
 }
 
 /// A command envelope on the wire.
@@ -1242,6 +1244,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .SceneLifecycle { request } => request.validate()?,
         .Grade { operation } => operation.validate()?,
         .Dsp { operation } => operation.validate()?,
+        .AudioRoute { operation } => operation.validate()?,
         .TriggerEdit { operation } => operation.validate()?,
         .DrawDesk { operation } => operation.validate()?,
         .CueEdit { operation } => operation.validate()?,
@@ -1427,6 +1430,7 @@ pub enum EventPayload {
     SceneLifecycleChanged { change: SceneLifecycleRecord, history: EditHistoryStatus }
     GradeChanged { change: GradeDeskChange, history: EditHistoryStatus }
     DspChanged { change: DspDeskChange, history: EditHistoryStatus }
+    AudioRoutesChanged { change: AudioRouteChange, history: EditHistoryStatus }
     TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
     DrawDeskChanged { change: DrawDeskChange, history: EditHistoryStatus }
     /// A missing status invalidates the cue index; re-read at this revision.
@@ -1479,6 +1483,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .SceneLifecycleChanged { .. } => "scene_lifecycle_changed",
         .GradeChanged { .. } => "grade_changed",
         .DspChanged { .. } => "dsp_changed",
+        .AudioRoutesChanged { .. } => "audio_routes_changed",
         .TriggerEditChanged { .. } => "trigger_edit_changed",
         .DrawDeskChanged { .. } => "draw_desk_changed",
         .CueChanged { .. } => "cue_changed",
@@ -1549,7 +1554,7 @@ priv fn is_editor_event(kind: str) -> bool {
     match kind {
         "scene_layout_changed" | "title_changed" | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" |
         "animation_changed" | "virtual_set_changed" | "cue_changed" | "scene_lifecycle_changed" | "grade_changed" |
-        "dsp_changed" | "trigger_edit_changed" | "draw_desk_changed" => true,
+        "dsp_changed" | "audio_routes_changed" | "trigger_edit_changed" | "draw_desk_changed" => true,
         _ => false,
     }
 }
@@ -1927,12 +1932,14 @@ pub enum ClientMessage {
     DrawOrderRequest(DrawOrderRequest)
     StatisticsRequest(StatisticsRequest)
     SurfaceDeskRequest(SurfaceDeskRequest)
+    RelayDeskRequest(RelayDeskRequest)
     GuestLobby(GuestLobbyRequest)
     Talkback(TalkbackRequest)
     AnimationRequest(AnimationRequest)
     VirtualDeskRequest(VirtualDeskRequest)
     GradeDeskRequest(GradeDeskRequest)
     DspDeskRequest(DspDeskRequest)
+    AudioRoutesRequest(AudioRoutesRequest)
     TriggerEditRequest(TriggerEditRequest)
     CueEditRequest(CueEditRequest)
     ListEditRequest(ListEditRequest)
@@ -1995,12 +2002,14 @@ pub enum ServerMessage {
     DrawBoards(DrawBoardsMessage)
     Statistics(StatisticsMessage)
     SurfaceDesk(SurfaceDeskMessage)
+    RelayDesk(RelayDeskMessage)
     GuestLobby(GuestLobbyMessage)
     Talkback(TalkbackMessage)
     Animation(AnimationMessage)
     VirtualDesk(VirtualDeskMessage)
     GradeDesk(GradeDeskMessage)
     DspDesk(DspDeskMessage)
+    AudioRoutes(AudioRoutesMessage)
     TriggerEdit(TriggerEditMessage)
     CueEdit(CueEditMessage)
     ListEdit(ListEditMessage)

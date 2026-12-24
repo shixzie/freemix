@@ -314,6 +314,7 @@ priv fn apply_catalogue(mut show: ShowState, edit: CatalogueEdit, mut events: Ve
             for input in inputs { let _ = apply_command_body(mut show, .RemoveInput { input }, mut ignored)? }
             events.push(.CatalogueChanged { operation: .Remove, inputs: inputs.clone(), refused: [] })
             if (ignored.any { event => event is .MicAutomixChanged }) { events.push(.MicAutomixChanged) }
+            for event in ignored { if event is .IntercomChanged { channel } { events.push(.IntercomChanged { channel }) } }
             for event in ignored { if event is .OverlayQueueChanged { channel } { events.push(.OverlayQueueChanged { channel }) } }
         },
     }

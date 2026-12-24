@@ -1,0 +1,116 @@
+namespace freemix.catalog
+
+// Texts that the script of a page writes, as `t('English','Español')`. The
+// script stays the same in every language, so that the page's policy can name
+// it by its hash. A loaded language comes beside it, as a table in a data
+// block that no browser runs:
+//   <script type='application/json' id='page-words'>{"English|Español":"..."}</script>
+
+pub const SCRIPT_WORDS_ID: str = "page-words"
+
+/// Every pair in the script, in order and without repeats.
+pub fn catalog_script_texts(code: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from: u64 = 0
+    while from < code.len() {
+        let at = std.text.find_from(code, "t('", from) ?? code.len()
+        if at == code.len() { break }
+        from = at + 3
+        if at > 0 && (catalog_slot_byte(code.byte(at - 1)) || code.byte(at - 1) == '.' || code.byte(at - 1) == '$') { continue }
+        let .Some(en) = script_text(code, at + 2) else { continue }
+        let next = en.1
+        while next < code.len() && (code.byte(next) == ' ' || code.byte(next) == '\n' || code.byte(next) == ',') { next += 1 }
+        if next >= code.len() || code.byte(next) != '\'' { continue }
+        let .Some(es) = script_text(code, next) else { continue }
+        from = es.1
+        let row = (en.0.clone(), es.0.clone())
+        if !out.contains(row) { out.push(row) }
+    }
+    out
+}
+
+/// The text in the quotes at `at`, and where the code goes on.
+priv fn script_text(code: str, at: u64) -> Option<(str, u64)> {
+    let out = ""
+    let from = at + 1
+    let i = from
+    while i < code.len() {
+        let b = code.byte(i)
+        if b == '\n' { return .None }
+        if b == '\'' {
+            out.push(code[from..i])
+            return .Some((out, i + 1))
+        }
+        if b != '\\' {
+            i += 1
+            continue
+        }
+        out.push(code[from..i])
+        if i + 1 >= code.len() { return .None }
+        let kind = code.byte(i + 1)
+        i += 2
+        if kind == 'u' {
+            if i + 4 > code.len() { return .None }
+            let read: Option<u64> = try std.num.parse_u64_radix(code[i..i + 4], 16)
+            let .Some(scalar) = read else { return .None }
+            if scalar < 32 || (scalar >= 0xD800 && scalar < 0xE000) { return .None }
+            out.push(std.text.from_scalar(scalar.to_u32()))
+            i += 4
+        } else if kind == 'n' { out.push("\n") }
+        else { out.push(code[i - 1..i]) }
+        from = i
+    }
+    .None
+}
+
+/// Safe inside a script element: nothing in it can end the element.
+priv fn script_quote(text: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '"' && b != '\\' && b != '<' && b != '>' && b != '&' && b >= 32 { continue }
+        out.push(text[from..i])
+        out.push(match b { '"' => "\\\"", '\\' => "\\\\", '<' => "\\u003c", '>' => "\\u003e", '&' => "\\u0026", '\n' => "\\n", _ => " " })
+        from = i + 1
+    }
+    out.push(text[from..text.len()])
+    out.push("\"")
+    out
+}
+
+/// The texts of all scripts in the page.
+pub fn catalog_page_texts(page: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from: u64 = 0
+    while from < page.len() {
+        let open = std.text.find_from(page, "<script>", from) ?? page.len()
+        if open == page.len() { break }
+        let close = std.text.find_from(page, "</script>", open) ?? page.len()
+        for row in catalog_script_texts(page[open..close].clone()) { if !out.contains(row) { out.push(row.clone()) } }
+        from = close
+    }
+    out
+}
+
+/// The page with a table before its first script. A row is the English and
+/// Spanish text and the one to show.
+pub fn catalog_script_table(page: str, rows: [(str, str, str)]) -> str {
+    let first = std.text.find_from(page, "<script>", 0) ?? page.len()
+    let out = ""
+    for row in rows {
+        if row.2 == row.0 { continue }
+        out.push("${if out.is_empty() { "" } else { "," }}${script_quote("${row.0}|${row.1}")}:${script_quote(row.2)}")
+    }
+    if out.is_empty() || first == page.len() { return page.clone() }
+    "${page[0..first]}<script type='application/json' id='${SCRIPT_WORDS_ID}'>{${out}}</script>${page[first..page.len()]}"
+}
+
+/// The same from the loaded languages. A built-in one needs no table.
+pub fn catalog_page_scripts(page: str, tag: str, surface: str) -> str needs { Catalogs } {
+    let language = catalog_language(tag)
+    if tag != PSEUDO_TAG && (language == "en" || language == "es") { return page.clone() }
+    let rows: Vec<(str, str, str)> = []
+    for pair in catalog_page_texts(page) { rows.push((pair.0.clone(), pair.1.clone(), Catalogs.text(tag, surface, pair.0, pair.1))) }
+    catalog_script_table(page, rows.view_of())
+}

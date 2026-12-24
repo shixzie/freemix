@@ -100,7 +100,7 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
         .Srt { host, port, mode, latency_ms, passphrase, .. } => {
             let role = match mode { .Caller => "caller", .Listener => "listener", .Rendezvous => "rendezvous" }
             let url = "srt://${host}:${port}?mode=${role}&transtype=live&pkt_size=1316&latency=${latency_ms * 1000}"
-            if passphrase is .Some(_) { url.push("&pbkeylen=32&enforced_encryption=1") }
+            if passphrase is .Some(_) { url.push("&pbkeylen=${spec.srt_key_bytes}&enforced_encryption=1") }
             add(mut args, ["-f", "mpegts", url])
         }
     }
@@ -137,6 +137,7 @@ priv fn audio_header(channels: u64) -> Vec<u8> {
 
 /// FFmpeg's complete argument list. `preset` is the private file's path when the target has secrets.
 priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkError } {
+    if spec.rung is .Some(r) { return rung_args(spec, r)? }
     let size = "${spec.width}x${spec.height}"
     let (width, height) = spec.encoded_size()
     let rate = "${spec.fps_num}/${spec.fps_den}"

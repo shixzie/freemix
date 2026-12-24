@@ -30,7 +30,8 @@ priv struct Worker {
     player_a: ReplayPlayer = ReplayPlayer {}
     player_b: ReplayPlayer = ReplayPlayer {}
     last_event: u64 = 0
-    reels: ReelHistory = ReelHistory {}
+    /// The decoder of an export's music, and the job it works for.
+    music: Option<(u64, u64)> = .None
     captures: Vec<WaitingCapture> = []
     captures_ns: u64 = 0
     followed: Vec<Followed> = []
@@ -277,7 +278,7 @@ priv fn note_library(w: Worker) needs { ReplayFeed, std.sys.Fs } {
     for id in w.closing { incomplete.push(id) }
     ReplayFeed.publish_library(ReplayLibrary {
         events: w.store.state.events.events.clone(), reels: w.store.state.reels.clone(), exports
-        lists: w.store.state.events.lists.clone(), list_overrides: w.store.state.events.overrides.clone(), incomplete
+        bins: w.store.state.events.folders.clone(), lists: w.store.state.events.lists.clone(), list_overrides: w.store.state.events.overrides.clone(), incomplete
         recordings: w.store.state.recordings.clone()
     })
 }
@@ -289,6 +290,8 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
     if w.closing.len() > 0 { check_closing(mut w) }
     if w.stale {
         note_library(w)
+        // A session disk that refuses its sidecar must not hold up replay; the next change writes it again.
+        let _ = w.store.write_sheets()
         w.stale = false
     }
     ReplayFeed.publish(ReplayView {
@@ -441,10 +444,12 @@ priv fn serve_quad(c: LiveReplayConfig)
     while !ReplayFeed.stopping() && !std.tasks.scope_cancelled() {
         let spare = take_turn(mut w)
         let rest = quad_turn(mut quad, w, spare)
+        if music_turn(mut w) { rest = std.num.min<u64>(rest, 5_000_000) }
         if decode_turn(mut w, std.sys.Clock.now()) { rest = std.num.min<u64>(rest, 1_000_000) }
         if rest > 0 { ReplayFeed.rest(std.num.min<u64>(rest, 50_000_000)) }
     }
     stop_decoding(mut w)
+    stop_music(mut w)
     stop_worker(mut w)?
 }
 

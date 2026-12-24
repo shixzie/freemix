@@ -52,6 +52,7 @@ pub struct MediaState {
     listeners: Vec<freemix.live_audio.Headphones> = []
     headphone_output: Option<HeadphoneOutput> = .None
     headphone_allowed: bool = false
+    patch_output: Option<PatchOutput> = .None
     meters: AudioStatus
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
@@ -61,8 +62,10 @@ pub struct MediaState {
     roster: InputRoster = InputRoster {}
     images: TimedImages = TimedImages {}
     pages: PageDesk = PageDesk {}
+    decks: Vec<DeckPlaying> = []
     discs: DiscDesk = DiscDesk {}
     guests: Option<GuestMount> = .None
+    intercom: IntercomBooth = IntercomBooth {}
     telestrator: TelestratorFeed = TelestratorFeed {}
     stingers: StingerPool = StingerPool {}
     sting_images: StingImages = StingImages {}
@@ -226,6 +229,7 @@ priv fn render_audio(
         }
     }
     live.meters = move status
+    feed_patch(mut live.patch_output, mixer, show)
     live.audio = .Some(move mixer)
     deliver_headphones(mut live)
 }

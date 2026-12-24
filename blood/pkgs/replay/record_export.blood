@@ -71,6 +71,17 @@ pub struct RecordExportJob {
     pub completed_frames: u64,
     /// Exclusive end of the frames handed to the encoder.
     pub prepared_frames: u64,
+    /// The music the reel had when the job was made.
+    @std.Json(omit_empty: true) pub music: Option<MusicCue> = .None,
+    @std.Json(omit_empty: true) pub library: Option<ReelLabel> = .None,
+}
+
+/// Where a job came from, for the record beside its file.
+@derive(Eq, Show, std.Json)
+pub struct ReelLabel {
+    pub reel: ReelId
+    pub name: str
+    pub bins: Vec<str>
 }
 
 pub fn RecordExportJob.progress(job: RecordExportJob) -> RecordExportProgress {

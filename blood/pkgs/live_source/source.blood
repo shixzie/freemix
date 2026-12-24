@@ -83,6 +83,7 @@ priv struct Source {
     last_error: Option<SourceError> = .None
     dropped: u64 = 0
     underruns: u64 = 0
+    burst: Burst = Burst {}
     reconnects: u64 = 0
     messages: u64 = 0
 }
@@ -96,7 +97,7 @@ priv fn deep_places(spec: SourceSpec) -> u64 { std.num.max<u64>(2, spec.buffer_f
 
 /// Bytes of one picture of the current run, and how many of them may wait.
 priv fn run_bytes(s: Source) -> u64 { if s.deep.is_some() { frame_bytes(s.spec) * 2 } else { frame_bytes(s.spec) } }
-priv fn run_places(s: Source) -> u64 { if s.deep.is_some() { deep_places(s.spec) } else { s.spec.buffer_frames } }
+priv fn run_places(s: Source) -> u64 { if s.deep.is_some() { deep_places(s.spec) } else { s.spec.buffer_frames + s.burst.room } }
 
 /// The most picture bytes a source can hold: its queue, the picture arriving and the last one. A clip's
 /// depth is not known when it is opened.
@@ -120,6 +121,8 @@ priv fn held(s: Source) -> u64 { s.sound.len() / stride(s.spec) }
 priv fn samples_in(s: Source) -> u64 { s.samples_out + held(s) }
 
 priv fn sample_cap(spec: SourceSpec) -> u64 {
+    // Sound that runs ahead of its pictures costs next to nothing to keep.
+    if spec.video is .Some(_) && spec.input is .Url(_) { return std.num.max<u64>(tick_at(spec, spec.buffer_frames), LIVE_LIMIT) + RATE / 2 }
     if spec.video is .Some(_) { tick_at(spec, spec.buffer_frames) + RATE / 2 }
     else { std.num.max<u64>(MAX_READ * 2, spec.buffer_frames * 1600) }
 }
@@ -299,7 +302,17 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
             span = next
             s.partway = !whole_file(s, g, clips[0])
         }
-        if found.unindexed && video { span.lead_us = std.num.min<u64>(LEAD_US, (clips[s.clip].start_ms * 1000 + span.at_us) / 1000 * 1000) }
+        let begins = clips[s.clip].start_ms * 1000 + span.at_us
+        if found.unindexed && video { span.lead_us = std.num.min<u64>(LEAD_US, begins / 1000 * 1000) }
+        else if found.uneven && video && s.spec.video is .Some(c) {
+            // The picture on screen here may have begun long before.
+            let frames = std.num.min<u64>(LEAD_US, begins / 1000 * 1000) * c.rate.num / (c.rate.den * 1_000_000)
+            span.lead_us = frames * c.rate.den * 1_000_000 / c.rate.num
+            span.held = true
+        }
+        span = placed(span, found, begins)
+        // A growing file does not know its end yet.
+        if s.spec.growth.is_some() { span.audio_len_us = .None }
         if s.spec.audio_stream is .Some(_) && !audio { fail SourceError.MissingStream }
         if !video && !audio { fail SourceError.MissingStream }
         if audio && s.spec.audio_channels is .Discrete { channels: bus } {
@@ -319,7 +332,11 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         let _ = check_clip_path(clips[s.clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes, s.watch.birth)?
     }
     let script = url_script(s.spec)
-    s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look)?, video, audio, script.is_some())?)
+    if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
+        s.child = .Some(spawn("/bin/sh", pulse_args(d, channels), false, true)?)
+    } else {
+        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look)?, video, audio, script.is_some())?)
+    }
     s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
     s.stage = .Running
     s.deep = look.deep
@@ -374,7 +391,7 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
     let cap = run_places(s)
     let moved = false
     let finished: u64 = 0
-    while !s.video_done && finished < cap && (live || s.frames.len() < cap) {
+    while !s.video_done && finished < cap && (live && !holds(s) || s.frames.len() < run_places(s) || live && sound_short(s)) {
         if s.partial.len() == 0 { s.partial = Vec.zeroed_u8(size) }
         match read_port(child, .Stdout, mut s.partial[s.filled..])? {
             .Blocked => break,
@@ -403,7 +420,7 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
                 let done: Vec<u8> = []
                 std.mem.swap(mut done, mut s.partial)
                 s.frames.push(move done)
-                if s.frames.len() > cap { drop_tick(mut s) }
+                if s.frames.len() > run_places(s) && !widen(mut s) { drop_tick(mut s) }
             }
         }
     }
@@ -417,7 +434,7 @@ priv fn read_audio(mut s: Source, child: u64, now: u64) -> bool
     let buf: [u8; 32768] = [0u8; 32768]
     let moved = false
     let rounds: u64 = 0
-    while !s.audio_done && rounds < 32 && (live || held(s) < cap) {
+    while !s.audio_done && rounds < 32 && (live && !holds(s) || held(s) < cap + lone_room(s)) {
         rounds += 1
         match read_port(child, .Extra, mut buf)? {
             .Blocked => break,
@@ -432,7 +449,7 @@ priv fn read_audio(mut s: Source, child: u64, now: u64) -> bool
                 moved = true
                 healthy(mut s, now)
                 take_pcm(mut s, buf[0..bytes])
-                while live && held(s) > cap { drop_tick(mut s) }
+                while live && held(s) > cap + lone_room(s) { if has_video(s) || !widen(mut s) { drop_tick(mut s) } }
             }
         }
     }
@@ -702,10 +719,15 @@ priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
     if !available(s, n) && !rest {
         // Waiting for a file to grow is not a shortfall.
         let edge = s.spec.growth is .Some(_) && s.stage is .Waiting { .. }
-        if !edge && block.state == .Buffering && (s.frames_out > 0 || s.samples_out > 0) { s.underruns += 1 }
+        if !edge && block.state == .Buffering && (s.frames_out > 0 || s.samples_out > 0) {
+            s.underruns += 1
+            note_gap(mut s.burst)
+        }
         return block
     }
     block.state = .Playing
+    let surplus = note_tick(mut s.burst, ready_ticks(s))
+    if surplus > 0 && s.spec.input is .Url(_) && !holds(s) { for _ in 0..surplus { drop_tick(mut s) } }
     if s.frames.try_remove(0) is .Some(data) {
         block.image = picture(s, move data)
         s.frames_out += 1

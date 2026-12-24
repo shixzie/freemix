@@ -68,3 +68,78 @@ test "grade depth: every new field and button speaks English and Spanish" {
     v.depth = .Some(freemix.color.GradeDepth { wheels: .Some(freemix.color.GradeWheels.neutral()), lut: .Some(freemix.color.GradeLutUse { lut: 1, mix: 355 }) })
     assert gb_deep_summary(v, .En) == " · wheels · LUT 1, 35.5 %" && gb_deep_summary(v, .Es).contains("ruedas")
 }
+
+test "grade curves: curves by hue are typed into the draft, one step of undo each" {
+    let s = gdt_page()
+    assert !s.hues && gb_refusal(s, GB_HUES).is_empty()
+    gb_press(mut s, GB_HUES, 1)
+    assert s.hues && gb_button_title(s, GB_HUES, "").contains("By channel")
+    assert gb_type(mut s, .Hue(0), "0,0 1200,300 2400,0") && gb_type(mut s, .Hue(1), "2100,-500") && gb_type(mut s, .Hue(2), "0,-1000 2000,0")
+    assert s.values.depth is .Some(d) && d.hues == .Some(freemix.color.GradeHueCurves { hue_hue: freemix.color.grade_hue_curve("0,0 1200,300 2400,0"),
+        hue_saturation: freemix.color.grade_hue_curve("2100,-500"), luma_saturation: freemix.color.grade_hue_curve("0,-1000 2000,0") })
+    assert gb_field_text(s, .Hue(1)) == "2100,-500" && gb_deep_summary(s.values, .Es).contains("curvas de tono")
+    // A hue ends at 3599 and a change of saturation at 1000; a turn goes further.
+    for (n, text) in [(0u8, "3600,1"), (1u8, "0,1001"), (2u8, "0,-1001"), (2u8, "10001,0"), (0u8, "0,0 0,1"), (1u8, "x")] { assert !gb_type(mut s, .Hue(n), text) }
+    assert gb_type(mut s, .Hue(0), "3599,-1800") && gb_type(mut s, .Hue(2), "10000,1000") && gb_type(mut s, .Hue(1), "0,5")
+    gb_press(mut s, GB_UNDO, 1)
+    assert gb_field_text(s, .Hue(1)) == "2100,-500"
+    gb_press(mut s, GB_DEEP_CLEAR, 1)
+    assert s.values == gbt_values(200)
+    gb_press(mut s, GB_DEEP, 1)
+    assert gbt_both(gb_refusal(s, GB_HUES))
+    for title in GB_HUE_NAMES { assert gbt_both(title) }
+}
+
+// What the window and the worker do between a press and the news of it.
+priv fn gdt_file(mut s: GbState, tag: i64, path: Option<str>) -> GbCdlDone needs { std.sys.Fs } {
+    gb_press(mut s, tag, 1)
+    gb_cdl_file(mut s, path)
+    let .Some(.Cdl { path, text }) = gb_cdl_next(mut s) else { return GbCdlDone { why: "no job" } }
+    let done = gb_cdl_work(path, text)
+    gb_cdl_take(mut s, done)
+    done
+}
+
+test "grade depth: a CDL file is saved from the draft and opened into another" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/looks")?
+        let s = gdt_page()
+        assert gb_refusal(s, GB_CDL_SAVE).contains("no wheels") && gb_refusal(s, GB_CDL_OPEN).is_empty()
+        assert gb_type(mut s, .Wheel(9), "1.25") && gb_type(mut s, .WheelSaturation, "80") && gb_type(mut s, .Curve(0), "0,0 5000,6000 10000,10000")
+        // The panel's name has no ending, so it gets one.
+        assert gdt_file(mut s, GB_CDL_SAVE, .Some("/looks/stage")) == GbCdlDone {} && s.cdl == .Idle && s.note.contains("saved")
+        let saved = std.sys.Fs.read("/looks/stage.cc")?
+        assert std.text.from_utf8_lossy(saved.view_of()).contains("<Slope>1.25 ")
+        // That name was not the one the panel asked about.
+        assert gdt_file(mut s, GB_CDL_SAVE, .Some("/looks/stage")).why.contains("already") && std.sys.Fs.read("/looks/stage.cc")? == saved
+        let other = gdt_page()
+        assert gb_type(mut other, .Curve(1), "0,100 10000,10000") && gdt_file(mut other, GB_CDL_OPEN, .Some("/looks/stage.cc")).found == 1
+        assert other.values.depth is .Some(d) && s.values.depth is .Some(from) && d.wheels == from.wheels && d.curves is .Some(set) && set.red.is_some() && set.master.is_none()
+        // One step of undo, and nothing left for the server.
+        gb_press(mut other, GB_UNDO, 1)
+        assert other.values.depth is .Some(before) && before.wheels.is_none() && gb_next(mut other).is_none()
+    }
+}
+
+test "grade depth: cancel, a file that is no CDL and one with many corrections" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/looks")?
+        let one = "<ColorCorrection id='a'><SOPNode><Offset>0.1 0 0</Offset></SOPNode></ColorCorrection>"
+        for (name, text) in [("bad.cc", "<html/>"), ("empty.cdl", ""), ("many.ccc", "<ColorCorrectionCollection>${one}<ColorCorrection id='b'/></ColorCorrectionCollection>")] {
+            std.sys.Fs.write_atomic("/looks/${name}", std.bytes.of_str(text))?
+        }
+        let s = gdt_page()
+        gb_press(mut s, GB_CDL_OPEN, 1)
+        // Only one at a time, and the answer to a question nobody asked is nothing.
+        assert s.cdl == .AskOpen && gb_refusal(s, GB_CDL_OPEN) == GB_CDL_BUSY
+        gb_cdl_file(mut s, .None)
+        assert s.cdl == .Idle && gb_cdl_next(mut s).is_none()
+        gb_cdl_take(mut s, GbCdlDone { wheels: .Some(freemix.color.GradeWheels.neutral()), found: 1 })
+        for name in ["bad.cc", "empty.cdl", "none.cc", ""] {
+            let done = gdt_file(mut s, GB_CDL_OPEN, .Some("/looks/${name}"))
+            assert done.wheels.is_none() && gbt_both(done.why) && s.note == done.why && !s.drafted && s.cdl == .Idle
+        }
+        assert gdt_file(mut s, GB_CDL_OPEN, .Some("/looks/many.ccc")).found == 2 && gbt_both(s.note) && s.note.contains("2 corrections")
+        assert s.values.depth is .Some(d) && d.wheels is .Some(w) && w.offset.red == 100_000
+    }
+}

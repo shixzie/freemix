@@ -254,9 +254,12 @@ pub struct StreamStatusSample {
     pub local: Option<StreamLocalStatus>,
     /// Only for a stream sent over SRT.
     @std.Json(omit_empty: true) pub srt: Option<StreamSrtStatus> = .None,
+    /// Only for an adaptive stream.
+    @std.Json(omit_empty: true) pub renditions: Vec<StreamRendition> = [],
 }
 
 pub fn StreamStatusSample.is_valid(sample: StreamStatusSample) -> bool {
+    if !stream_renditions_valid(sample.renditions) { return false }
     match sample.local {
         .None => true,
         .Some(local) => StreamLocalStatus.is_valid(local),
@@ -336,6 +339,8 @@ pub struct RecorderStatusSample {
     pub failure: Option<OutputFailure>,
     pub free_bytes: Option<u64>,
     pub remaining_seconds: Option<u64>,
+    /// Pictures this take has lost so far. The file repeats the one before, so its length is right.
+    pub dropped_frames: u64 = 0,
 }
 
 pub fn RecorderStatusSample.is_valid(sample: RecorderStatusSample) -> bool {
@@ -787,6 +792,15 @@ pub struct PagedPageRequest {
     pub input: WireInputId,
     pub page: u32,
     pub thumbnail: bool,
+    /// Asks for a [`PagedSlide`] instead of bare notes.
+    @std.Json(omit_empty: true) pub slide: Option<PagedSlideAsk> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PagedSlideAsk {
+    /// The page on air, whatever `page` says.
+    Current,
+    Page,
 }
 
 pub fn PagedPageRequest.validate(req: PagedPageRequest) -> () fails { WireError } {
@@ -806,6 +820,28 @@ pub enum PagedPageContent {
     Notes(str),
     Thumbnail { width: u16, height: u16, data: Vec<u8> },
     Unavailable,
+    Slide(PagedSlide),
+}
+
+/// One page as its presenter needs it. Texts are empty where the input has none.
+@derive(Eq, Show, std.Json)
+pub struct PagedSlide {
+    /// The page on air, counted from zero.
+    pub current: u32,
+    pub count: u32,
+    pub title: str,
+    pub notes: str,
+    /// The title of the page after this one.
+    @std.Json(omit_empty: true) pub next: str = "",
+    /// Why a changed file on disk is not what plays.
+    @std.Json(omit_empty: true) pub notice: str = "",
+}
+
+pub fn PagedSlide.is_valid(slide: PagedSlide) -> bool {
+    slide.count > 0 && slide.count <= MAX_PAGED_PAGES && slide.current < slide.count && paged_notes_valid(slide.notes) &&
+        slide.title.len() <= MAX_PAGED_TITLE_BYTES && no_control_bytes(slide.title) &&
+        slide.next.len() <= MAX_PAGED_TITLE_BYTES && no_control_bytes(slide.next) &&
+        slide.notice.len() <= MAX_PAGED_MESSAGE_BYTES && no_control_bytes(slide.notice)
 }
 
 /// Answers a [`PagedPageRequest`].
@@ -847,6 +883,9 @@ pub fn PagedPageMessage.validate(msg: PagedPageMessage) -> () fails { WireError 
         }
     }
     match msg.content {
+        .Slide(slide) => {
+            if !slide.is_valid() || msg.page >= slide.count { fail WireError.OutOfBounds { field: "slide", value: msg.page.to_u64(), maximum: slide.count.to_u64() } }
+        }
         .Notes(notes) => {
             if !paged_notes_valid(notes) {
                 fail WireError.OutOfBounds {

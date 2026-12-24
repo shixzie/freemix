@@ -1,0 +1,102 @@
+namespace freemixd_main
+
+// Places direct recordings in the recording session. The worker stamps every
+// fragment as it comes, `freemix.record.ArrivalLine` measures how far those
+// stamps can be trusted, and a small file beside the movie tells replay and
+// post-production. See `pkgs/record/arrival.blood` for what stays unknown.
+
+/// How stale that file may be while the movie grows.
+priv const DIRECT_SYNC_MS: u64 = 1_000
+/// The earliest tick of this long tells where the session's clock is; the others were late.
+priv const DIRECT_CLOCK_NS: u64 = 1_000_000_000
+
+@derive(Eq, Show)
+pub struct DirectSessionClock {
+    session: str
+    zero_ns: i64
+}
+
+/// The earliest zero of this second and of the one before.
+priv struct DirectTicks {
+    session: str = ""
+    since_ns: u64 = 0
+    now: Option<i64> = .None
+    before: Option<i64> = .None
+}
+
+priv fn note_tick(mut t: DirectTicks, session: str, zero_ns: i64, now_ns: u64) {
+    if t.session != session { t = DirectTicks { session: session.clone(), since_ns: now_ns } }
+    if now_ns >= t.since_ns + DIRECT_CLOCK_NS {
+        t.before = t.now
+        t.now = .None
+        t.since_ns = now_ns
+    }
+    t.now = .Some(std.num.min<i64>(t.now ?? zero_ns, zero_ns))
+}
+
+priv fn session_clock(t: DirectTicks) -> Option<DirectSessionClock> {
+    let zero = t.now ?? (t.before ?? return .None)
+    .Some(DirectSessionClock { session: t.session.clone(), zero_ns: std.num.min<i64>(zero, t.before ?? zero) })
+}
+
+/// On every media tick once a session runs.
+priv fn tick_direct(log: freemix.record.SessionLog, frame: u64) needs { DirectControl, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let offset = frame.saturating_sub(log.first)
+    let block = log.fps_den * 1_000_000_000
+    let since = offset / log.fps_num * block + offset % log.fps_num * block / log.fps_num
+    DirectControl.tick(log.id, now.to_i64() - since.to_i64(), now)
+}
+
+/// One direct movie's place in time.
+priv struct DirectSync {
+    path: str = ""
+    waiting: Vec<freemix.live_sink.DirectArrival> = []
+    line: freemix.record.ArrivalLine = freemix.record.ArrivalLine {}
+    /// The session that ran when the line began. It keeps the movie.
+    session: str = ""
+    ended: bool = false
+    /// As last written: movie time covered, and whether it was the last word.
+    written_ns: u64 = 0
+    finished: bool = false
+    saved_ms: u64 = 0
+}
+
+priv fn take_arrivals(mut d: DirectSync, path: str, got: Vec<freemix.live_sink.DirectArrival>) {
+    if d.path != path { d = DirectSync { path: path.clone() } }
+    for a in got { if d.waiting.len() < 256 { d.waiting.push(a) } }
+}
+
+priv fn launch_delay(launch: DirectLaunch, input: u64) -> Option<i64> {
+    for (id, ms) in launch.delays { if id == input { return .Some(ms) } }
+    .None
+}
+
+/// Measures what came since the last turn, and rewrites the sheet when it is due.
+priv fn direct_sync(mut row: DirectRow, clock: Option<DirectSessionClock>, now_ms: u64) needs { std.sys.Fs } {
+    let got = std.mem.take(mut row.sync.waiting)
+    if clock is .Some(c) && !row.sync.ended {
+        if row.sync.session.is_empty() && !got.is_empty() { row.sync.session = c.session.clone() }
+        if row.sync.session == c.session {
+            for a in got { row.sync.line.note(a.media_ns, a.at_ns.to_i64() - c.zero_ns) }
+        } else if !row.sync.session.is_empty() { row.sync.ended = true }
+    }
+    let .Some(zero) = row.sync.line.zero_ns else { return }
+    let finished = row.sync.ended || (row.phase != .Recording && row.phase != .Draining)
+    let news = row.sync.line.known_ns > row.sync.written_ns || finished && !row.sync.finished
+    if !news || row.sync.finished || !finished && now_ms < row.sync.saved_ms + DIRECT_SYNC_MS { return }
+    let .Some(s) = row.last else { return }
+    let .Some(codecs) = s.codecs else { return }
+    let leaf = std.path.file_name(row.sync.path) ?? return
+    let sheet = freemix.record.ArrivalSheet {
+        version: 1, session: row.sync.session.clone(), input: row.plan.source.input.value, file: leaf, width: codecs.width, height: codecs.height
+        hevc: codecs.hevc, arrival_us: zero / 1000, delay_ms: row.plan.delay_ms, spread_us: row.sync.line.spread_ns / 1000, drift_us: row.sync.line.drift_ns / 1000
+        jumps: row.sync.line.jumps, length_us: row.sync.line.known_ns / 1000, pictures: s.pictures, finished
+    }
+    row.sync.saved_ms = now_ms
+    let text = "${std.json.encode(sheet)}\n"
+    // Tried again at the next turn that is due. The recording itself never waits for it.
+    if (try std.sys.Fs.write_atomic(freemix.record.arrival_sheet_path(row.sync.path), std.bytes.of_str(text))).is_err() { return }
+    row.sync.written_ns = row.sync.line.known_ns
+    row.sync.finished = finished
+}

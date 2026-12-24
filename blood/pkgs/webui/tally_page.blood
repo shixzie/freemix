@@ -19,14 +19,21 @@ priv fn tally_tr(es: bool, english: str, spanish: str) -> str {
 }
 
 /// `csrf` is hexadecimal; `all_url` and `plain_url` must already be escaped.
-pub fn tally_page_markup(es: bool, focus: u64, csrf: str, all_url: str, plain_url: str) -> str {
+/// `mix` offers Preview and Cut; the gateway checks the role again.
+pub fn tally_page_markup(es: bool, focus: u64, csrf: str, all_url: str, plain_url: str, mix: bool = false) -> str {
     let unknown = tally_tr(es, "Connecting", "Conectando")
     let out = "<style>${tally_page_style()}</style>"
     out.push("<div id='tally' data-focus='${focus}' data-key='${csrf}' data-link='wait'>")
-    out.push("<div id='lights' aria-live='assertive'><section class='tally lost'><b>${unknown}</b></section></div></div>")
-    out.push("<p id='link' role='status'>${unknown}</p><p class='row'><button type='button' id='full' hidden>${tally_tr(es, "Full screen", "Pantalla completa")}</button>")
-    if focus != 0 { out.push("<a href='${all_url}'>${tally_tr(es, "Show all inputs", "Mostrar todas las entradas")}</a>") }
-    out.push("</p><noscript><p><a href='${plain_url}'>${tally_tr(es, "Without scripts: reload every 3 seconds", "Sin scripts: recargar cada 3 segundos")}</a></p></noscript>")
+    out.push("<div id='lights' aria-live='assertive'><section class='tally lost'><b>${unknown}</b></section></div>")
+    if mix {
+        out.push("<p id='acts' class='row'>")
+        if focus != 0 { out.push("<button type='button' id='pvw' aria-describedby='link' aria-keyshortcuts='p' disabled>${tally_tr(es, "Preview this input (P)", "Esta entrada a vista previa (P)")}</button>") }
+        out.push("<button type='button' id='cut' value='cut' aria-describedby='link' aria-keyshortcuts='c' disabled>${tally_tr(es, "Cut (C)", "Corte (C)")}</button><span id='ask' role='status'></span></p>")
+    }
+    out.push("</div>")
+    out.push("<p id='link' role='status'>${unknown}</p><p class='row'><button type='button' id='full' aria-keyshortcuts='f' hidden>${tally_tr(es, "Full screen", "Pantalla completa")}</button>")
+    if focus != 0 { out.push("<a data-guide='tally.all' href='${all_url}'>${tally_tr(es, "Show all inputs", "Mostrar todas las entradas")}</a>") }
+    out.push("</p><noscript><p><a data-guide='tally.plain' href='${plain_url}'>${tally_tr(es, "Without scripts: reload every 3 seconds", "Sin scripts: recargar cada 3 segundos")}</a></p></noscript>")
     out
 }
 
@@ -41,30 +48,39 @@ pub fn tally_page_style() -> str {
     css.push("body{display:flex;flex-direction:column}main{order:1;display:flex;flex-direction:column}main>.row:first-child{order:9}header{order:2;margin-top:1rem;border-bottom:0;border-top:1px solid #39465d;padding:1rem 0 0}")
     css.push("#tally:not([data-focus='0']) .tally{min-height:65vh;touch-action:manipulation}#tally:not([data-focus='0']) .tally b{font-size:clamp(2.2rem,13vw,9rem)}#tally:not([data-focus='0']) .tally:is(.lost,.gone) b{font-size:clamp(1.8rem,11vw,7rem)}#tally:not([data-focus='0']) .tally span{font-size:clamp(1.4rem,6vw,3rem)}")
     css.push("#tally.full{position:fixed;inset:0;z-index:9;background:#05070b;overflow:auto}#tally.full:not([data-focus='0']) .tally{min-height:100vh;min-height:100dvh;border-radius:0}")
+    css.push("#tally.full #acts{position:fixed;inset:auto 0 0;justify-content:center;margin:0;padding:.75rem;background:#05070bd9}button:disabled{opacity:.5;cursor:default}")
+    // High-contrast modes repaint every background, and here that is the light.
+    css.push("@media(forced-colors:active){.tally{forced-color-adjust:none}}")
     css
 }
 
 /// Fixed text, so that a policy can name it by its hash.
 pub fn tally_page_script() -> str {
-    let limits = "const FIRST=${TALLY_INITIAL_BACKOFF_MS},MOST=${TALLY_MAX_BACKOFF_MS},SILENCE=${TALLY_PAGE_SILENCE_MS};"
+    let limits = "const FIRST=${TALLY_INITIAL_BACKOFF_MS},MOST=${TALLY_MAX_BACKOFF_MS},SILENCE=${TALLY_PAGE_SILENCE_MS},CONFIRM=${TALLY_CUT_CONFIRM_MS};"
     "(()=>{'use strict';${limits}${TALLY_PAGE_CODE}})()"
 }
 
 priv const TALLY_PAGE_CODE: str = r##"
-const es=document.documentElement.lang==='es',t=(en,sp)=>es?sp:en,$=id=>document.getElementById(id);
-const root=$('tally'),lights=$('lights'),link=$('link'),full=$('full');
-const focus=Number(root.dataset.focus),key=root.dataset.key,title=document.title;
+const code=document.currentScript.text,es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
+const root=$('tally'),lights=$('lights'),link=$('link'),full=$('full'),cut=$('cut'),pvw=$('pvw'),ask=$('ask');
+const focus=Number(root.dataset.focus),title=document.title;
 const words={program:t('On air','Al aire'),preview:t('Preview','Vista previa'),idle:t('Standby','En espera')};
+let key=root.dataset.key,heard=0,gone=false,armed=0;
 let source=null,last='',kept=null,failures=0,retry=0,watch=0,acking=false,owed=0,viewer=0,lock=null;
 
 function card(kind,word,name,href){
   const c=document.createElement(href?'a':'section'),b=document.createElement('b');
   c.className='tally '+kind;b.textContent=word;c.append(b);
-  if(href)c.href=href;
+  if(href){c.href=href;c.setAttribute('aria-describedby','g_tally.follow');}
   if(name){const s=document.createElement('span');s.textContent=name;s.dir='auto';c.append(s);}
   return c;
 }
-function say(state,text){root.dataset.link=state;if(link.textContent!==text)link.textContent=text;}
+function say(state,text){
+  root.dataset.link=state;
+  for(const b of [cut,pvw])if(b)b.disabled=state!=='live';
+  if(state!=='live')arm(false);
+  if(link.textContent!==text)link.textContent=text;
+}
 // The only way to a color: a frame that is known to be current.
 function show(state){
   const rows=state.inputs,name=r=>'#'+r.id+' \u00b7 '+r.name;
@@ -72,7 +88,12 @@ function show(state){
     const r=rows[0];
     lights.replaceChildren(r?card(r.light,words[r.light],name(r)):card('idle gone',t('Not in the show','No est\u00e1 en la producci\u00f3n'),'#'+focus));
     document.title=r?words[r.light]+' '+name(r):title;
-  }else lights.replaceChildren(...rows.map(r=>card(r.light,words[r.light],name(r),'/tally/'+r.id+'?lang='+(es?'es':'en'))));
+  }else{
+    // The new card of the same input keeps the keyboard's place.
+    const at=lights.contains(document.activeElement)?document.activeElement.href:'';
+    lights.replaceChildren(...rows.map(r=>card(r.light,words[r.light],name(r),'/tally/'+r.id+'?lang='+document.documentElement.lang)));
+    if(at)for(const c of lights.children)if(c.href===at)c.focus({preventScroll:true});
+  }
   say('live',state.more?t('Live. Not all inputs fit on this page.','En directo. No caben todas las entradas en esta p\u00e1gina.'):t('Live','En directo'));
 }
 function blank(text){
@@ -89,7 +110,7 @@ function lost(text){
   failures++;
   retry=setTimeout(again,wait*(.75+Math.random()/2));
 }
-function alive(){clearTimeout(watch);watch=setTimeout(()=>lost(),SILENCE);}
+function alive(){heard=Date.now();clearTimeout(watch);watch=setTimeout(()=>lost(),SILENCE);}
 
 // The gateway sends no more than a few frames ahead of these answers.
 async function seen(n){
@@ -129,8 +150,34 @@ function open(){
   on('same',(m,e)=>{if(!kept||e.lastEventId!==last)throw 0;failures=0;show(kept);});
   on('beat',()=>{});
   on('unknown',()=>{last='';kept=null;blank(t('The studio does not know the state of this light.','El estudio desconoce el estado de esta luz.'));});
-  on('end',m=>{if(m.why==='signed_out'){blank('');location.reload();shut();}else lost();});
+  on('end',m=>{if(m.why==='signed_out'){blank('');enter();}else lost();});
   s.onerror=()=>{if(source===s)lost();};
+}
+
+// Signs in again with what the browser has, or shows the sign-in form. A
+// reload would end on the browser's own error page if the server went down at
+// that moment, so the page stays and asks for its next self.
+async function enter(){
+  shut();clearTimeout(retry);
+  let doc=null;
+  try{
+    const r=await fetch(location.pathname+location.search,{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(SILENCE)});
+    doc=new DOMParser().parseFromString(await r.text(),'text/html');
+  }catch(e){}
+  if(source||gone)return;
+  const next=doc&&doc.getElementById('tally');
+  if(next){
+    // Another version of FreeMix has another script.
+    if(![...doc.scripts].some(s=>s.text===code))return location.reload();
+    key=next.dataset.key;
+    for(const f of document.querySelectorAll('input[name=csrf]'))f.value=key;
+    return open();
+  }
+  if(!doc||!doc.querySelector("form[action^='/login']"))return lost();
+  gone=true;
+  if(lock)lock.release();
+  document.title=doc.title;
+  document.body.replaceWith(doc.body);
 }
 
 // EventSource does not say why it was refused.
@@ -139,13 +186,28 @@ async function again(){
   try{status=(await fetch('/tally/events?check=1',{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)})).status;}catch(e){}
   if(source)return;
   if(status===204)open();
-  else if(status===401||status===403)location.reload();
+  else if(status===401||status===403)enter();
   else if(status===503)lost(t('Too many tally pages are open. Trying again\u2026','Hay demasiadas p\u00e1ginas de se\u00f1alizaci\u00f3n abiertas. Reintentando\u2026'));
   else lost();
 }
 
+// Preview and Cut for those who may switch. Cut asks for a second press.
+function arm(on){
+  if(!cut)return;
+  clearTimeout(armed);armed=on?setTimeout(()=>arm(false),CONFIRM):0;
+  ask.textContent=on?t('Press again to cut.','Pulsa otra vez para cortar.'):'';
+}
+async function act(op){
+  if(!cut||(op==='preview'&&!focus)||root.dataset.link!=='live')return;
+  if(op==='cut'&&!armed)return arm(true);
+  arm(false);
+  let status=0;
+  try{status=(await fetch('/tally/do',{method:'POST',body:new URLSearchParams({csrf:key,op,input:focus}),cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)})).status;}catch(e){}
+  if(status!==204)ask.textContent=status?t('Refused. Nothing changed.','Rechazado. No ha cambiado nada.'):t('No answer. Look at the light before you repeat it.','Sin respuesta. Mira la luz antes de repetirlo.');
+}
+
 async function awake(){
-  if(lock||document.visibilityState!=='visible'||!navigator.wakeLock)return;
+  if(gone||lock||document.visibilityState!=='visible'||!navigator.wakeLock)return;
   try{lock=await navigator.wakeLock.request('screen');lock.addEventListener('release',()=>{lock=null;});}catch(e){}
 }
 // Phones without the Fullscreen API get the page's own full window.
@@ -162,17 +224,29 @@ document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement
 full.hidden=false;
 full.addEventListener('click',toggle);
 if(focus)lights.addEventListener('click',toggle);
-document.addEventListener('keydown',e=>{if(e.key==='f'&&!e.ctrlKey&&!e.metaKey&&!e.altKey)toggle();});
-// A phone that was asleep must not show what was true before.
-document.addEventListener('visibilitychange',()=>{
-  if(document.visibilityState!=='visible')return;
-  awake();
-  if(!source){failures=0;clearTimeout(retry);again();}
+if(cut)cut.addEventListener('click',()=>act('cut'));
+if(pvw)pvw.addEventListener('click',()=>act('preview'));
+// A key that is held down is one press.
+document.addEventListener('keydown',e=>{
+  if(gone||e.repeat||e.ctrlKey||e.metaKey||e.altKey)return;
+  const k=e.key.toLowerCase();
+  if(k==='f')toggle();else if(k==='p')act('preview');else if(k==='c')act('cut');
 });
-window.addEventListener('pagehide',()=>{shut();clearTimeout(retry);blank('');});
-window.addEventListener('pageshow',e=>{if(e.persisted){failures=0;open();}});
-window.addEventListener('offline',()=>lost());
-window.addEventListener('online',()=>{if(!source){failures=0;clearTimeout(retry);again();}});
+// A phone that was asleep must not show what was true before. Its timers were
+// late or stopped, so only the clock tells how old the light is.
+function back(){
+  if(gone||document.visibilityState!=='visible')return;
+  awake();
+  if(source&&Math.abs(Date.now()-heard)<=SILENCE)return;
+  if(source){shut();blank(t('No connection. The light is unknown.','Sin conexi\u00f3n. El estado de la luz se desconoce.'));}
+  failures=0;clearTimeout(retry);again();
+}
+document.addEventListener('visibilitychange',back);
+document.addEventListener('resume',back);
+window.addEventListener('pagehide',()=>{if(gone)return;shut();clearTimeout(retry);blank('');});
+window.addEventListener('pageshow',e=>{if(e.persisted&&!gone){failures=0;open();}});
+window.addEventListener('offline',()=>{if(!gone)lost();});
+window.addEventListener('online',()=>{if(!source&&!gone){failures=0;clearTimeout(retry);again();}});
 awake();
 open();
 "##

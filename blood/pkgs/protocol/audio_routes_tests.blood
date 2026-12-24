@@ -1,0 +1,53 @@
+namespace freemix.protocol
+
+priv fn arw_channel() -> IntercomChannel {
+    IntercomChannel {
+        number: 2, name: "Cameras", feed: .Aux { number: 3 }, feed_gain_millidb: -6_000, talk_gain_millidb: 0, dim: true,
+        members: [IntercomMember { input: WireInputId { value: 4 }, muted: true }], listener: .Some(WireInputId { value: 5 }),
+        output: .Some(WireOutputId { value: 6 }), page: true,
+    }
+}
+
+test "intercom: every command, the page and the event cross the wire whole" {
+    let patch = AudioPatch { channels: 8, routes: [AudioPatchRoute { bus: 0, side: .Left, channel: 6, gain_millidb: 0 }] }
+    let commands: Vec<AudioRouteCommand> = [.PutChannel { channel: arw_channel() }, .RemoveChannel { number: 2 },
+        .Key { channel: 2, input: WireInputId { value: 4 }, generation: 1, down: true, hold_ms: .Some(1_500) },
+        .Key { channel: 2, input: WireInputId { value: 4 }, generation: 1, down: false, hold_ms: .None },
+        .SetPatch { patch: .Some(patch.clone()) }, .SetPatch { patch: .None }]
+    for operation in commands {
+        operation.validate()?
+        let payload = CommandPayload.AudioRoute { operation: operation.clone() }
+        assert std.json.decode<CommandPayload>(std.json.encode(payload))? == payload
+        assert payload.needs_revision() == !operation.is_live()
+    }
+    let server = ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+    let page = AudioRoutesMessage {
+        request_id: "r1", server, revision: 3, locked: false, channels: [arw_channel()],
+        talkers: [IntercomTalker { channel: 2, input: WireInputId { value: 4 }, held: true }], patch: .Some(patch),
+    }
+    page.validate()?
+    let message = ServerMessage.AudioRoutes(page.clone())
+    assert std.json.decode<ServerMessage>(std.json.encode(message))? == message
+    page.talkers[0].channel = 3
+    assert (try page.validate()).is_err()
+}
+
+test "intercom: wrong channels, holds and patches are refused by name" {
+    let bad: Vec<AudioRouteCommand> = []
+    for number in [0u8, 9] { bad.push(.RemoveChannel { number }) }
+    let twice = arw_channel()
+    twice.members.push(twice.members[0])
+    bad.push(.PutChannel { channel: twice })
+    bad.push(.PutChannel { channel: IntercomChannel { name: " ", ..arw_channel() } })
+    bad.push(.PutChannel { channel: IntercomChannel { talk_gain_millidb: 12_001, ..arw_channel() } })
+    bad.push(.PutChannel { channel: IntercomChannel { feed: .Aux { number: 8 }, ..arw_channel() } })
+    for ms in [0u32, 4_001] { bad.push(.Key { channel: 1, input: WireInputId { value: 1 }, generation: 1, down: true, hold_ms: .Some(ms) }) }
+    let route = AudioPatchRoute { bus: 0, side: .Left, channel: 1, gain_millidb: 0 }
+    bad.push(.SetPatch { patch: .Some(AudioPatch { channels: 17, routes: [] }) })
+    bad.push(.SetPatch { patch: .Some(AudioPatch { channels: 1, routes: [route] }) })
+    bad.push(.SetPatch { patch: .Some(AudioPatch { channels: 2, routes: [route, route] }) })
+    for operation in bad { assert (try operation.validate()).is_err() }
+    for role in [Role.Viewer, .Graphics, .Audio, .Operator, .Admin] {
+        assert audio_routes_allowed(role, false) == role.allows_audio() && !audio_routes_allowed(role, true)
+    }
+}

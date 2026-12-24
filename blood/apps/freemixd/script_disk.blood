@@ -1,0 +1,75 @@
+namespace freemixd_main
+
+// The files about script runs, written by a worker of their own (RC-010,
+// RC-011). The reactor leaves its work in one slot and never waits: new lines
+// join the ones still there, and a newer set of runs takes the older's place.
+
+/// Text that waits for a disk that has stopped answering. Beyond it lines are
+/// lost and counted, never the frame clock's time.
+priv const MAX_WAITING_SCRIPT_LOG: u64 = 262_144
+
+pub shareable service ScriptDisk default ScriptDisk.Off {
+    fn offer(move work: freemix.control.ScriptDiskWork)
+    /// Waits. `None` once it is closed and empty.
+    fn next() -> Option<freemix.control.ScriptDiskWork>
+    fn close()
+}
+
+pub layer ScriptDisk.Off: ScriptDisk {
+    fn offer(move work: freemix.control.ScriptDiskWork) { let _ = work }
+    fn next() -> Option<freemix.control.ScriptDiskWork> { .None }
+    fn close() {}
+}
+
+priv struct ScriptDiskSlot { work: freemix.control.ScriptDiskWork, full: bool = false }
+
+priv fn empty_script_work() -> freemix.control.ScriptDiskWork { freemix.control.ScriptDiskWork { log: "", runs: .None } }
+priv fn script_disk_slot() -> std.sync.Mutex<ScriptDiskSlot> { std.sync.Mutex.new(ScriptDiskSlot { work: empty_script_work() }) }
+
+pub layer ScriptDisk.Live: ScriptDisk {
+    let slot: std.sync.Mutex<ScriptDiskSlot> = script_disk_slot()
+    let wake: std.sync.Channel<u8> = progress_wake()
+    defer release_progress_wake(move wake)
+
+    fn offer(move work: freemix.control.ScriptDiskWork) {
+        slot.with { mut held =>
+            if held.work.log.len() + work.log.len() <= MAX_WAITING_SCRIPT_LOG { held.work.log.push(work.log) }
+            if work.runs.is_some() { held.work.runs = work.runs.clone() }
+            held.full = true
+        }
+        let _ = wake.try_send(1)
+    }
+
+    fn next() -> Option<freemix.control.ScriptDiskWork> {
+        while true {
+            let open = (try wake.recv()).is_ok()
+            let found = slot.with { mut held =>
+                let taken: Option<freemix.control.ScriptDiskWork> = .None
+                if held.full {
+                    taken = .Some(std.mem.replace(mut held.work, empty_script_work()))
+                    held.full = false
+                }
+                taken
+            }
+            if found.is_some() || !open { return found }
+        }
+        .None
+    }
+
+    fn close() { std.sync.Channel.close(wake) }
+}
+
+priv fn script_disk_worker(root: str) needs { std.sys.Fs, std.sys.Stdio, ScriptDisk } {
+    let failed = false
+    while ScriptDisk.next() is .Some(work) {
+        // The runs first: a line in the log promises nothing.
+        let bad = false
+        if work.runs is .Some(runs) {
+            bad = (try freemix.persistence.write_script_runs(root, freemix.control.encode_saved_runs(runs).view_of())).is_err()
+        }
+        if (try freemix.persistence.append_script_log(root, work.log)).is_err() { bad = true }
+        if bad && !failed { std.sys.Stdio.eprintln("FREEMIXD_SCRIPTS files=failed") }
+        if !bad && failed { std.sys.Stdio.eprintln("FREEMIXD_SCRIPTS files=restored") }
+        failed = bad
+    }
+}

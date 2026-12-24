@@ -1,0 +1,11 @@
+/// `freemix-still-probe`: decodes picture files as the daemon does, for evidence only. `still_reference.sh` builds it
+/// in a scratch copy, so that the workspace keeps no program that only a test needs.
+Package {
+    name: "freemix-still-probe"
+    src: "."
+    entry: "freemix_still_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.video" }
+    ]
+}

@@ -1,0 +1,35 @@
+namespace freemix.guest_media
+
+test "guest screen: an offer's second video section is the screen, and it is refused until allowed" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let room = RtcRoom.new()
+        let (ana, key) = gd_join(lobby, "Ana")?
+        let at = GD_OFFER.split("m=video")
+        let offer = "${at[0].replace("BUNDLE 0 1", "BUNDLE 0 1 2")}m=video${at[1]}m=video${at[1].replace("a=mid:1", "a=mid:2").replace("a=sendrecv", "a=sendonly")}"
+        let answer = GuestRtc.offer(key, offer)?
+        let parts = answer.split("m=video")
+        assert parts.len() == 3 && parts[1].contains("a=sendrecv") && parts[2].contains("a=recvonly") && parts[2].contains("a=mid:2")
+        gd_wait(300)
+        let _ = room.step(rtc_now())
+        assert room.seats[0].call.share_in.len() == 1 && !room.seats[0].call.shares && GuestRtc.view(key, false, false)?.media.share_in is .None
+        let twenty = freemix.types.InputId { value: 20 }
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+            .Allow { guest: ana, allows: freemix.guest.LobbyAllows { audio: true, video: true, screen: .Some(twenty) } })?
+        gd_wait(40)
+        let _ = room.step(rtc_now())
+        // Not yet: something sent before may be on its way.
+        assert !room.seats[0].call.shares
+        for _ in 0..10 { gd_wait(40); let _ = room.step(rtc_now()) }
+        assert room.seats[0].call.shares && GuestRtc.view(key, false, false)?.media.share_in == .Some(twenty)
+        // The guest stops: closed at once, and open again under a new term.
+        let before = GuestRtc.view(key, false, false)?.media.share_term
+        GuestRtc.cut_share(key)?
+        gd_wait(40)
+        let _ = room.step(rtc_now())
+        assert !room.seats[0].call.shares && room.seats[0].media.share_term == before + 1
+        assert room.seats[0].call.sees && room.seats[0].call.hears
+        for x in room.close(rtc_now()) { let _ = x }
+    } } } }
+}

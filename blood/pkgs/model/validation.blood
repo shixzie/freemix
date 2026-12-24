@@ -443,6 +443,13 @@ priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>
     if project.mixer_state is .Some(state) {
         try { state.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "mixer_state")) }
     }
+    if project.audio_patch is .Some(patch) {
+        try { patch.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "audio_patch")) }
+    }
+    if !project.intercom.is_empty() {
+        let outputs = project.outputs.map { o => o.id }
+        try { validate_intercom(project.intercom, project.input_ids(), outputs)? } catch { e => errors.push(map_model_error(Option.None, e, "intercom")) }
+    }
     if project.mic_automix is .Some(config) {
         try { config.validate_inputs(project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "mic_automix")) }
     }

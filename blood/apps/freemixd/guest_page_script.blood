@@ -15,7 +15,7 @@ priv const GUEST_SCRIPT: str = r##"
 (()=>{
 'use strict';
 const es=document.documentElement.lang==='es';
-const t=(en,sp)=>es?sp:en;
+const W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en);
 const $=id=>document.getElementById(id);
 const words={
   Unavailable:t('Guests are not available here.','Aquí no se admiten invitados.'),
@@ -377,7 +377,7 @@ async function startPlugin(ticket,note){
   const live=()=>remote===mine;
   const tracks=mine.sent=shared();
   const host=Object.freeze({
-    ticket:ticket.token,generation:ticket.generation,language:es?'es':'en',signal:mine.stop.signal,tracks,view:$('return'),
+    ticket:ticket.token,generation:ticket.generation,language:es?'es':'en',t,signal:mine.stop.signal,tracks,view:$('return'),
     fetch(path,init={}){
       const url=new URL(path,location.origin);
       if(!live()||url.origin!==location.origin||!(url.pathname==='/v1/guest/media'||url.pathname.startsWith('/v1/guest/media/')))return Promise.reject(new TypeError('path'));

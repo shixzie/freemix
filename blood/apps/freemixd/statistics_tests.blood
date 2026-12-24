@@ -122,8 +122,9 @@ priv fn sx_shake(move fd: std.os.Fd) -> tls.io.Handshake needs { std.sys.Net } f
     move shake
 }
 
-/// One connection of a real TLS receiver: the whole request, then 204.
-priv fn sx_receive(listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+/// One connection of a real TLS receiver: the whole request, then 204 with
+/// `more` header lines.
+priv fn sx_receive(listener: std.os.Fd, more: str = "") -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     // Never waits for a caller that does not come.
     std.sys.Net.set_nonblocking(listener, true)?
     let fd = sx_caller(listener)?
@@ -138,7 +139,7 @@ priv fn sx_receive(listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Cloc
         if !answered {
             text = std.text.from_utf8_lossy(caller.heard.view_of())
             if text.contains("\"event\":\"test\"}") {
-                caller.unsent.push_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                caller.unsent.push_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n${more}\r\n")
                 answered = true
             }
         }
@@ -184,6 +185,15 @@ test "alerts: a signed message reaches a real HTTPS receiver, and a private addr
                 assert sx_header(text, "x-freemix-signature") == freemix.observability.sign_alert(SX_SECRET, seconds, body)
                 assert sx_header(text, "x-freemix-delivery") == "7-test-1" && !text.contains(SX_SECRET)
                 assert (std.sys.Clock.wall().ns / 1_000_000_000 - seconds.to_i64()) < 30
+                // Many receivers name a length here, which HTTP forbids. They have the message, so it is not sent twice.
+                let odd = scope {
+                    let receiver = fork { sx_receive(listener, "Content-Length: 0\r\n")? }
+                    assert StatisticsDesk.test_webhook(1_700_000_001_000) && StatisticsDesk.errand()
+                    std.tasks.Task.join(move receiver)
+                }
+                assert odd is .Ok(second) && sx_header(second, "x-freemix-delivery") == "7-test-2"
+                let after = StatisticsDesk.webhook()
+                assert after.delivered == 1 && after.failed == 1 && after.queued == 0 && after.last_error == .Some("bad_answer") && !StatisticsDesk.errand()
             } } }
         }
     }

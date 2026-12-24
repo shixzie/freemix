@@ -51,6 +51,29 @@ pub struct PlaylistTimes {
     @std.Json(omit_empty: true) pub missed: Vec<u64> = []
 }
 
+/// What the wall clock says about the starts now. It changes without an edit
+/// when the machine's clock is set, so it goes with every frame sample.
+@derive(Eq, Show, std.Json)
+pub struct TimedStartsNow {
+    @std.Json(omit_empty: true) pub next: Option<PlaylistNextStart> = .None
+    @std.Json(omit_empty: true) pub missed: Vec<u64> = []
+}
+
+priv fn PlaylistTimes.has(times: PlaylistTimes, id: u64) -> bool { times.starts.any { row => row.id == id } }
+
+/// Takes `now` over, unless it only differs by the rounding of a frame. False
+/// when it is about starts that this list does not have.
+pub fn PlaylistTimes.sample(mut times: PlaylistTimes, now: TimedStartsNow, rate: freemix.types.FrameRate) -> bool {
+    if now.next is .Some(n) && !times.has(n.start) { return false }
+    for id in now.missed { if !times.has(id) { return false } }
+    let slack = rate.num / std.num.max<u64>(rate.den, 1) / 2
+    let same = times.next is .Some(a) && now.next is .Some(b) && a.start == b.start && a.utc_ms == b.utc_ms &&
+        std.num.max(a.frame, b.frame) - std.num.min(a.frame, b.frame) <= slack
+    if !same { times.next = now.next }
+    times.missed = now.missed.clone()
+    true
+}
+
 pub fn validate_timed_starts(starts: [WireTimedStart]) fails { WireError } {
     if starts.len() > MAX_TIMED_STARTS {
         fail WireError.TooManyItems { field: "starts", count: starts.len(), maximum: MAX_TIMED_STARTS }

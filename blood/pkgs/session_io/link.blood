@@ -13,16 +13,21 @@ priv fn link_session(link: Option<ControlLink>) -> Option<u64> {
     match link { .Some(l) => l.session, .None => .None }
 }
 
+priv fn token_shape(token: str) -> bool {
+    if token.len() == 0 || token.len() > 256 { return false }
+    for i in 0..token.len() {
+        let b = std.text.byte(token, i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
 /// The token must satisfy both the socket's authority and the session
 /// server's policy, for the same principal and role.
 priv fn open_link(token: str, web: bool, now: u64) -> ControlLink
     needs { freemix.api.TokenAuthenticator, freemix.server.SessionServer } fails { freemix.server.AdmissionError } {
     let denied = freemix.server.AdmissionError.Unauthorized { detail: "bearer token refused" }
-    if token.len() == 0 || token.len() > 256 { fail denied }
-    for i in 0..token.len() {
-        let b = std.text.byte(token, i)
-        if b < 33 || b > 126 { fail denied }
-    }
+    if !token_shape(token) { fail denied }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { fail denied }
     let grant = if web { freemix.server.SessionServer.connect_web(token, now)? }
         else { freemix.server.SessionServer.connect(token, now)? }

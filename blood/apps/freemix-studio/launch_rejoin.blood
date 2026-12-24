@@ -80,7 +80,11 @@ pub fn join_daemon(bundle: str) -> JoinOutcome needs { DaemonDoor, RejoinChoice 
                         DaemonDoor.tell("joined the running show at revision ${joined.revision}. Options that start a daemon do not change it")
                         return .Joined(joined)
                     }
-                    .Err(why) => join_problem(why),
+                    .Err(why) => {
+                        // It may have died while it was asked.
+                        if why == "silent" && join_gone(bundle) { continue }
+                        join_problem(why)
+                    }
                 }
             }
             .Ending => {
@@ -88,7 +92,10 @@ pub fn join_daemon(bundle: str) -> JoinOutcome needs { DaemonDoor, RejoinChoice 
                 if join_wait(bundle) { continue }
                 ("The show is shutting down but has not finished.", false)
             }
-            .Locked => ("The show is running, but this Studio cannot take control: its daemon offers no private socket. It was started by hand or its socket was removed. Stop it where it was started, then try again.", false),
+            .Locked => {
+                if join_gone(bundle) { continue }
+                ("The show is running, but this Studio cannot take control: its daemon offers no private socket. It was started by hand or its socket was removed. Stop it where it was started, then try again.", false)
+            }
             .Foreign => ("Another user of this computer runs this show. Only that user can control or stop it.", false),
         }
         match RejoinChoice.ask(problem, can_stop) {
@@ -112,7 +119,7 @@ pub fn join_daemon(bundle: str) -> JoinOutcome needs { DaemonDoor, RejoinChoice 
 /// What Studio does with `--project`: joins the daemon that serves it, or plans
 /// a new one. None if the operator gave up; nothing was changed then.
 pub fn open_launch(project: str, daemon: Option<str>, grants: freemix.studio.StudioDaemonGrants) -> Option<LaunchPlan>
-    needs { DaemonDoor, RejoinChoice, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random } fails { StudioUsageError } {
+    needs { DaemonDoor, RejoinChoice, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { StudioUsageError } {
     match join_daemon(launch_bundle(project)?) {
         .Quit => .None,
         .Start => .Some(plan_launch(project, daemon, grants)?),
@@ -144,6 +151,15 @@ priv fn join_problem(why: str) -> (str, bool) {
         "silent" => ("The show is running, but its daemon is not answering. Its recordings and streams may still be running. Wait a moment, then try again.", false),
         _ => ("The show is running, but its daemon refused this Studio.", true),
     }
+}
+
+/// A dying daemon closes its socket a moment before it lets the project go.
+priv fn join_gone(bundle: str) -> bool needs { DaemonDoor } {
+    for _ in 0..10 {
+        if DaemonDoor.vacant(bundle) { return true }
+        DaemonDoor.pause()
+    }
+    false
 }
 
 /// Waits for a clean stop. True once the project is free.

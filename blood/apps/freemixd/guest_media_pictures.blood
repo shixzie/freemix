@@ -6,25 +6,31 @@ namespace freemixd_main
 // back, and compares the term of the permission it was made in. So a picture
 // that was at the worker when a permission ended is lost, also if the same is
 // allowed again by then.
+//
+// A shared screen goes the same way in a larger size, to the input its permission names. While it is
+// there it takes the place of a camera on the same input.
 
 /// The long side of pictures decoded and sent.
 priv const GUEST_PHOTO_SIDE: u64 = 640
+/// A shared screen, whose text should stay legible.
+priv const GUEST_SHARE_SIDE: u64 = 1280
+priv const GUEST_SHARE_MS: u64 = 10_000
 priv const GUEST_SCREEN_SIDE: u64 = 480
 priv const GUEST_SCREEN_MS: u64 = 125
 priv const GUEST_SCREEN_QUALITY: u32 = 60
 /// A guest's last picture leaves the show after this long without another.
 priv const GUEST_PHOTO_MS: u64 = 3000
-/// One decoding for each guest, and at most four encodings.
+/// Two decodings for each guest, and at most four encodings.
 priv const MAX_GUEST_ENCODES: u64 = 4
-priv const MAX_GUEST_PICTURE_JOBS: u64 = 12
+priv const MAX_GUEST_PICTURE_JOBS: u64 = 20
 
 pub enum GuestPictureWork {
-    Decode { guest: u64, generation: u64, jpeg: Vec<u8>, format: freemix.types.VideoFormat }
+    Decode { guest: u64, generation: u64, share: bool, jpeg: Vec<u8>, format: freemix.types.VideoFormat }
     Encode { source: freemix.guest.ReturnVideoSelection, frame: freemix.types.RawVideo }
 }
 
 pub enum GuestPictureDone {
-    Decoded { guest: u64, generation: u64, frame: Option<freemix.types.RawVideo> }
+    Decoded { guest: u64, generation: u64, share: bool, frame: Option<freemix.types.RawVideo> }
     Encoded { source: freemix.guest.ReturnVideoSelection, jpeg: Option<Vec<u8>> }
 }
 
@@ -115,14 +121,16 @@ priv fn guest_jpeg_plain(b: [u8]) -> bool {
 }
 
 /// `format` has the size to fit the picture into. The rest stays clear.
-priv fn decode_guest_photo(jpeg: [u8], format: freemix.types.VideoFormat) -> Option<freemix.types.RawVideo> {
+priv fn decode_guest_photo(jpeg: [u8], format: freemix.types.VideoFormat) -> Option<freemix.types.RawVideo> { decode_guest_picture(jpeg, format, false) }
+
+priv fn decode_guest_picture(jpeg: [u8], format: freemix.types.VideoFormat, share: bool) -> Option<freemix.types.RawVideo> {
     // The lobby's side checked the size. Look again before spending memory.
-    if freemix.guest.media_jpeg_size(jpeg).is_none() || !guest_jpeg_plain(jpeg) { return .None }
+    if (if share { freemix.guest.media_share_size(jpeg) } else { freemix.guest.media_jpeg_size(jpeg) }).is_none() || !guest_jpeg_plain(jpeg) { return .None }
     let limits = freemix.video.StillDecodeLimits.default()
-    limits.max_encoded_bytes = freemix.guest.MAX_MEDIA_JPEG
+    limits.max_encoded_bytes = if share { freemix.guest.MAX_SHARE_JPEG } else { freemix.guest.MAX_MEDIA_JPEG }
     limits.max_width = freemix.guest.MAX_MEDIA_SIDE.to_u32()
     limits.max_height = freemix.guest.MAX_MEDIA_SIDE.to_u32()
-    limits.max_decoded_rgba_bytes = freemix.guest.MAX_MEDIA_PIXELS * 4
+    limits.max_decoded_rgba_bytes = (if share { freemix.guest.MAX_SHARE_PIXELS } else { freemix.guest.MAX_MEDIA_PIXELS }) * 4
     let .Ok(still) = (try freemix.video.decode_still_for_output(jpeg, limits, format.dims, .Fit)) else { return .None }
     .Some(freemix.types.RawVideo { data: still.frame.pixels.clone(), format, pts_ns: 0, duration_ns: 0 })
 }
@@ -149,7 +157,7 @@ priv fn encode_guest_screen(move frame: freemix.types.RawVideo) -> Option<Vec<u8
 priv fn guest_picture_step() -> bool needs { GuestPictureQueue } {
     let .Some(work) = GuestPictureQueue.next() else { return false }
     let done: GuestPictureDone = match move work {
-        .Decode { guest, generation, jpeg, format } => .Decoded { guest, generation, frame: decode_guest_photo(jpeg, format) },
+        .Decode { guest, generation, share, jpeg, format } => .Decoded { guest, generation, share, frame: decode_guest_picture(jpeg, format, share) },
         .Encode { source, frame } => .Encoded { source, jpeg: encode_guest_screen(move frame) },
     }
     GuestPictureQueue.finish(move done)
@@ -165,7 +173,9 @@ priv fn guest_picture_worker() needs { GuestPictureQueue } {
 priv struct GuestPhoto {
     guest: u64
     generation: u64
-    /// The guest's `video_term` when it was taken.
+    /// Of their screen, not the camera.
+    share: bool = false
+    /// The guest's `video_term`, or `share_term`, when it was taken.
     term: u64
     at_ms: u64
     frame: freemix.types.RawVideo
@@ -177,12 +187,17 @@ priv struct GuestPhoto {
 priv struct GuestDecoding {
     guest: u64
     generation: u64
+    share: bool = false
     term: u64
 }
+
+@derive(Copy)
+priv struct GuestShare { guest: u64, input: u64 }
 
 /// An input that shows a guest now.
 priv struct GuestPlace {
     guest: u64
+    share: bool = false
     input: u64
     queue: PictureDelay = PictureDelay {}
 }
@@ -209,7 +224,11 @@ priv struct GuestPictures {
     rasters: freemix.live_video.Cache
     photos: Vec<GuestPhoto> = []
     places: Vec<GuestPlace> = []
-    /// One for each guest at most.
+    /// The inputs that may show guests now, as `confirm_guest_inputs` left them.
+    open: Vec<u64> = []
+    /// Which guest's screen goes to which input.
+    shares: Vec<GuestShare> = []
+    /// One of each kind for each guest at most.
     decoding: Vec<GuestDecoding> = []
     screens: Vec<GuestScreen> = []
     /// Inputs a guest's picture was taken out of since `revoke_guest_holds`.
@@ -236,8 +255,9 @@ priv fn guest_line(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u6
 }
 
 /// Whether a picture taken in this term may be shown now.
-priv fn guest_shows(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u64, term: u64) -> bool {
-    guest_line(lines, guest, generation) is .Some(media) && media.video_in && media.video_term == term
+priv fn guest_shows(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u64, share: bool, term: u64) -> bool {
+    let .Some(media) = guest_line(lines, guest, generation) else { return false }
+    if share { media.share_in is .Some(_) && media.share_term == term } else { media.video_in && media.video_term == term }
 }
 
 /// Takes finished work, checks it against `lines`, and offers new decodings.
@@ -246,14 +266,14 @@ priv fn collect_guest_pictures(mut g: GuestPictures, lines: [freemix.guest.Lobby
     needs { freemix.guest.MediaLinks, GuestPictureQueue } {
     while GuestPictureQueue.take() is .Some(done) {
         match move done {
-            .Decoded { guest, generation, frame } => {
+            .Decoded { guest, generation, share, frame } => {
                 // No term is 0.
                 let term = 0u64
-                for job in g.decoding { if job.guest == guest && job.generation == generation { term = job.term } }
-                g.decoding.retain { job => job.guest != guest }
-                if guest_shows(lines, guest, generation, term) && frame is .Some(picture) {
-                    g.photos.retain { p => p.guest != guest }
-                    g.photos.push(GuestPhoto { guest, generation, term, at_ms: now_ms, frame: move picture })
+                for job in g.decoding { if job.guest == guest && job.generation == generation && job.share == share { term = job.term } }
+                g.decoding.retain { job => job.guest != guest || job.share != share }
+                if guest_shows(lines, guest, generation, share, term) && frame is .Some(picture) {
+                    g.photos.retain { p => p.guest != guest || p.share != share }
+                    g.photos.push(GuestPhoto { guest, generation, share, term, at_ms: now_ms, frame: move picture })
                 }
             }
             .Encoded { source, jpeg } => {
@@ -270,19 +290,68 @@ priv fn collect_guest_pictures(mut g: GuestPictures, lines: [freemix.guest.Lobby
         }
     }
     g.photos.retain { p =>
-        now_ms.saturating_sub(p.at_ms) < GUEST_PHOTO_MS && guest_shows(lines, p.guest, p.generation, p.term)
+        now_ms.saturating_sub(p.at_ms) < (if p.share { GUEST_SHARE_MS } else { GUEST_PHOTO_MS }) && guest_shows(lines, p.guest, p.generation, p.share, p.term)
     }
     let small = format
     small.dims = guest_box(format.dims, GUEST_PHOTO_SIDE)
     small.pixel = .Rgba8
     for media in lines {
         let guest = media.guest.value
-        if !media.video_in || (g.decoding.any { job => job.guest == guest }) || g.decoding.len() >= freemix.guest.MAX_GUEST_SESSIONS { continue }
+        if !media.video_in || (g.decoding.any { job => job.guest == guest && !job.share }) || g.decoding.len() >= 2 * freemix.guest.MAX_GUEST_SESSIONS { continue }
         let .Some(jpeg) = freemix.guest.MediaLinks.take_photo(media.guest, media.generation) else { continue }
-        if GuestPictureQueue.offer(.Decode { guest, generation: media.generation, jpeg: move jpeg, format: small }) {
-            g.decoding.push(GuestDecoding { guest, generation: media.generation, term: media.video_term })
+        if GuestPictureQueue.offer(.Decode { guest, generation: media.generation, share: false, jpeg: move jpeg, format: small }) {
+            g.decoding.push(GuestDecoding { guest, generation: media.generation, share: false, term: media.video_term })
         }
     }
+    collect_guest_shares(mut g, lines, format)
+}
+
+/// The same for shared screens. Of two that name one input, the lower slot has it.
+priv fn collect_guest_shares(mut g: GuestPictures, lines: [freemix.guest.LobbyMedia], format: freemix.types.VideoFormat)
+    needs { freemix.guest.MediaLinks, GuestPictureQueue } {
+    let large = format
+    large.dims = guest_box(format.dims, GUEST_SHARE_SIDE)
+    large.pixel = .Rgba8
+    g.shares.clear()
+    for media in lines {
+        let .Some(to) = media.share_in else { continue }
+        let guest = media.guest.value
+        if !g.open.contains(to.value) || (g.shares.any { s => s.input == to.value }) { continue }
+        g.shares.push(GuestShare { guest, input: to.value })
+        if (g.decoding.any { job => job.guest == guest && job.share }) || g.decoding.len() >= 2 * freemix.guest.MAX_GUEST_SESSIONS { continue }
+        let .Some(jpeg) = freemix.guest.MediaLinks.take_share(media.guest, media.generation) else { continue }
+        if GuestPictureQueue.offer(.Decode { guest, generation: media.generation, share: true, jpeg: move jpeg, format: large }) {
+            g.decoding.push(GuestDecoding { guest, generation: media.generation, share: true, term: media.share_term })
+        }
+    }
+}
+
+/// The input that a producer's request opens for a screen.
+priv fn guest_screen_asked(action: freemix.protocol.GuestLobbyAction) -> Option<u64> {
+    match action {
+        .Run { command, .. } => match command {
+            .Admit { grant, .. } => grant.screen,
+            .Allow { grant, .. } => grant.screen,
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Where a guest's picture goes now, as a place in the show.
+priv fn guest_target(g: GuestPictures, bound: [freemix.guest.GuestReturnLine], show: freemix.engine.ShowState, guest: u64, share: bool) -> Option<u64> {
+    if share {
+        for s in g.shares {
+            if s.guest != guest { continue }
+            let .Some(i) = show.input_index(freemix.types.InputId { value: s.input }) else { return .None }
+            return if show.inputs[i].lifecycle.closed { .None } else { .Some(i) }
+        }
+        return .None
+    }
+    let .Some(i) = guest_input(bound, show, guest) else { return .None }
+    let id = show.inputs[i].id.value
+    for s in g.shares { if s.input == id && (g.photos.any { p => p.share && p.guest == s.guest }) { return .None } }
+    .Some(i)
 }
 
 priv fn guest_input(bound: [freemix.guest.GuestReturnLine], show: freemix.engine.ShowState, guest: u64) -> Option<u64> {
@@ -302,9 +371,9 @@ priv fn place_guest_pictures(mut g: GuestPictures, bound: [freemix.guest.GuestRe
     mut frames: Vec<freemix.render.SourceFrame>) {
     let i = 0u64
     while i < g.places.len() {
-        let place = (g.places[i].guest, g.places[i].input)
-        let stays = (g.photos.any { p => p.guest == place.0 })
-            && guest_input(bound, show, place.0) is .Some(at) && show.inputs[at].id.value == place.1
+        let place = (g.places[i].guest, g.places[i].input, g.places[i].share)
+        let stays = (g.photos.any { p => p.guest == place.0 && p.share == place.2 })
+            && guest_target(g, bound, show, place.0, place.2) is .Some(at) && show.inputs[at].id.value == place.1
         if stays {
             i += 1
             continue
@@ -314,19 +383,21 @@ priv fn place_guest_pictures(mut g: GuestPictures, bound: [freemix.guest.GuestRe
         // Another guest may take the slot below, in this same call.
         g.revoked.push(place.1)
     }
-    for photo in mut g.photos {
-        let .Some(at) = guest_input(bound, show, photo.guest) else { continue }
+    for n in 0..g.photos.len() {
+        let (guest, share) = (g.photos[n].guest, g.photos[n].share)
+        let .Some(at) = guest_target(g, bound, show, guest, share) else { continue }
         let input = show.inputs[at]
         let slot = g.places.len()
-        for k in 0..g.places.len() { if g.places[k].guest == photo.guest { slot = k } }
+        for k in 0..g.places.len() { if g.places[k].guest == guest && g.places[k].share == share { slot = k } }
         if slot == g.places.len() {
-            g.places.push(GuestPlace { guest: photo.guest, input: input.id.value })
-            photo.fresh = true
+            g.places.push(GuestPlace { guest, share, input: input.id.value })
+            g.photos[n].fresh = true
         }
         if freezes_slot(show, input) { continue }
         // A delay counts show frames, so it needs one picture for each.
-        if !photo.fresh && input.video_delay_frames == 0 { continue }
-        photo.fresh = (try deliver_picture(mut g.places[slot].queue, mut frames, input, photo.frame.clone())).is_err()
+        if !g.photos[n].fresh && input.video_delay_frames == 0 { continue }
+        let frame = g.photos[n].frame.clone()
+        g.photos[n].fresh = (try deliver_picture(mut g.places[slot].queue, mut frames, input, move frame)).is_err()
     }
 }
 
@@ -396,6 +467,7 @@ priv fn close_guest_pictures(mut g: GuestPictures, mut frames: Vec<freemix.rende
     for place in g.places { clear_picture(mut frames, place.input) }
     g.places.clear()
     g.photos.clear()
+    g.shares.clear()
     g.views.clear()
     freemix.guest.MediaLinks.shut()
 }

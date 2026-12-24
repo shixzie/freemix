@@ -3,7 +3,7 @@ namespace freemix.routing
 // Cue list control shared by the CLI, the Studio console and the Studio Cue
 // page (RC-017): the grammar, the checks to make before sending, and the text.
 
-pub const CUE_BOARD_USAGE: str = "cues | cues LIST | cue go LIST [CUE] [selected:INPUT] | cue arm LIST [CUE] in:TIME [selected:INPUT] | cue standby LIST CUE | cue back|skip|stop|reset|confirm LIST"
+pub const CUE_BOARD_USAGE: str = "cues | cues LIST | cue go LIST [CUE] [selected:INPUT] | cue arm LIST [CUE] in:TIME [selected:INPUT] | cue standby LIST CUE | cue back|skip|stop|reset|hold|confirm LIST | cue preview LIST [CUE] [selected:INPUT]"
 pub const CUE_BOARD_TIME_USAGE: str = "TIME = 1500ms, 90s or 2.5s, up to 24 hours. Without CUE, the one on standby fires. selected: gives the input that a cue marked needs=selection acts on."
 
 @derive(Copy, Eq, Show)
@@ -87,6 +87,10 @@ pub fn parse_cue_board(words: [str]) -> CueBoardAction fails { Usage } {
     }
     if count < 3 { fail problem(CUE_BOARD_USAGE) }
     if words[1] == "go" { return .Run(parse_cue_fire(words, false)?) }
+    if words[1] == "preview" {
+        let .Go { list, cue, selected } = parse_cue_fire(words, false)? else { fail problem(CUE_BOARD_USAGE) }
+        return .Query(.Preview { list, cue, selected })
+    }
     if words[1] == "arm" { return .Run(parse_cue_fire(words, true)?) }
     let list = positive(words[2], "cue list ID")?
     let command: freemix.protocol.CueDeskCommand = match words[1] {
@@ -95,7 +99,8 @@ pub fn parse_cue_board(words: [str]) -> CueBoardAction fails { Usage } {
         "skip" if count == 3 => .Skip { list },
         "stop" if count == 3 => .Stop { list },
         "reset" if count == 3 => .Reset { list },
-        "confirm" if count == 3 => .Confirm { list },
+        "confirm" | "release" if count == 3 => .Confirm { list },
+        "hold" if count == 3 => .Hold { list },
         _ => fail problem(CUE_BOARD_USAGE),
     }
     .Run(command)
@@ -144,6 +149,8 @@ pub fn cue_board_issue(status: freemix.protocol.CueDeskStatus, cues: [freemix.pr
             let .Some(needs) = status.confirm else { return .Some("nothing_held") }
             return needs.blocked.clone()
         },
+        .Hold { .. } => return if (status.waiting is .Some(w) && w.due is .Frame { .. }) || (status.armed is .Some(a) && a.due is .Frame { .. }) { .None }
+            else { .Some("nothing_running") },
         .Back { .. } | .Stop { .. } | .Reset { .. } => return .None,
     }
     let .Some(cue) = cue_board_row(cues, target ?? 0) else { return .Some("unknown_cue") }
@@ -177,6 +184,7 @@ pub fn cue_board_words(issue: str) -> (str, str) {
         "cue_disabled" => ("This cue is turned off.", "El cue está desactivado."),
         "nested_selection" => ("A cue fired from a timer cannot use the selected input.", "Un cue temporizado no puede usar la entrada elegida."),
         "nothing_held" => ("No timer is on hold.", "No hay temporizadores retenidos."),
+        "nothing_running" => ("No timer is running.", "No hay temporizadores en marcha."),
         "unbound" => ("This cue acts on the selected input. Choose one first.", "El cue usa la entrada elegida. Elige una."),
         "unbound_target" => ("The input of this step was not bound.", "La entrada de este paso no estaba asignada."),
         "unknown_input" => ("The selected input was removed.", "La entrada elegida ya no existe."),
@@ -271,6 +279,7 @@ pub fn cue_board_text(msg: freemix.protocol.CueDeskMessage) -> str {
             for cue in cues { out.push("${cue_row_text(status, cue)}\n") }
         },
         .UnknownList { list } => out.push("Cue list ${list} does not exist\n"),
+        .Preview { preview } => out.push(cue_preview_text(preview)),
     }
     out
 }

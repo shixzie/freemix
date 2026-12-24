@@ -625,8 +625,11 @@ test "webkit component: error pages, crashes, sound and stray input" {
     provide { SceneLayer } {
         let h = WebkitHelper.start()?
         pass_tests(mut h)?
+        // It never claimed sound. The host shows the page and says so.
+        let ready = said()?
+        assert std.bytes.load_u32_le(ready[ready.len() - 1].body, 4).to_u64() & BROWSER_CAN_AUDIO.to_u64() == 0
         order(BROWSER_OUT_CONFIGURE, 0, configure_body(11))
-        assert ended(try step(mut h, 1)) == .Some(.Unsupported)
+        step(mut h, 1)?
     }
 }
 

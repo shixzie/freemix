@@ -48,6 +48,9 @@ pub struct DirectFile {
     gate: freemix.record.DirectGate = freemix.record.DirectGate {}
     writer: Option<RecordWriter> = .None
     status: DirectStatus = DirectStatus {}
+    /// Movie time at the end of each stored fragment that nobody has taken yet.
+    marks: Vec<u64> = []
+    first: Option<str> = .None
 }
 
 /// `path` is absolute and ends in .mp4. Both it and the plan's fallback are
@@ -82,6 +85,7 @@ priv fn direct_store(mut f: DirectFile, unit: [u8]) -> bool needs { std.sys.Fs, 
     f.status.bytes = w.bytes
     f.status.backup = w.backup
     f.status.switches = w.switches
+    if f.first is .None && w.outputs.len() > 0 { f.first = .Some(w.outputs[0].path.clone()) }
     f.writer = .Some(move w)
     ok
 }
@@ -95,6 +99,7 @@ priv fn direct_accept(mut f: DirectFile, bytes: [u8]) needs { std.sys.Fs, Volume
         f.status.codecs = f.gate.codecs
         f.status.fragments = f.gate.fragments
         f.status.gaps = f.gate.gaps
+        if f.marks.len() < DIRECT_MARKS { f.marks.push(f.gate.length_ns) }
     }
 }
 
@@ -199,6 +204,24 @@ pub struct DirectCopy {
     /// What the child has yet to read of its script.
     script: Vec<u8> = []
     script_open: bool = true
+    arrivals: Vec<DirectArrival> = []
+}
+
+/// The movie's part before `media_ns` was here at `at_ns` of the machine's steady clock.
+@derive(Copy, Eq, Show)
+pub struct DirectArrival {
+    pub media_ns: u64
+    pub at_ns: u64
+}
+
+priv const DIRECT_MARKS: u64 = 256
+
+/// Arrivals since the last call, with the file they belong to. Nothing once the recording went on in another file.
+pub fn DirectCopy.take_arrivals(mut c: DirectCopy) -> Option<(str, Vec<DirectArrival>)> {
+    let got = std.mem.take(mut c.arrivals)
+    let path = c.file.first.clone() ?? return .None
+    if c.file.status.switches > 0 { return .None }
+    .Some((path, got))
 }
 
 /// FFmpeg reads the script to its end before it connects.
@@ -219,8 +242,14 @@ priv fn direct_feed(mut c: DirectCopy, id: u64) needs { freemix.process.Processe
 
 pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile) -> DirectCopy
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { SinkError } {
+    let args = direct_args(source)?
+    // A script's entry silently ignores an option its reader does not know, so
+    // nothing would tell that the certificate went unchecked.
+    if (source.url.starts_with("rtsps://") || source.url.starts_with("rtmps://")) && !probe_tls(ffmpeg)?.allows(source.url) {
+        fail SinkError.Missing { what: tls_refusal(source.url) }
+    }
     let spec = freemix.process.ProcSpec {
-        program: ffmpeg.clone(), args: direct_args(source)?, env: .Some(child_env()), stdin: true, stdout: true,
+        program: ffmpeg.clone(), args, env: .Some(child_env()), stdin: true, stdout: true,
     }
     let child = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SinkError.Missing { what: "ffmpeg" },
@@ -287,7 +316,11 @@ pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
         match got {
             .Moved { bytes } => {
                 c.moved_ns = now
-                if !c.file.append(buf[0..bytes]) {
+                let stored = c.file.append(buf[0..bytes])
+                for media_ns in std.mem.take(mut c.file.marks) {
+                    if c.arrivals.len() < DIRECT_MARKS { c.arrivals.push(DirectArrival { media_ns, at_ns: now }) }
+                }
+                if !stored {
                     direct_kill(mut c)
                     return c.child is .Some(_)
                 }

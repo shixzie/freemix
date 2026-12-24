@@ -49,6 +49,28 @@ priv fn wasm_failed(kind: FailureKind, message: str, logs: Vec<str>) -> WasmPart
     WasmPart { run: .None, pause: .Failed { kind, message: message.clone() }, logs: logs.clone() }
 }
 
+/// The most one saved run may take.
+pub const MAX_WASM_SAVED_BYTES: u64 = 1_048_576
+
+/// A run that stands at a `wait`, as bytes. `None` when it is too large.
+pub fn WasmScript.save(script: WasmScript, run: WasmRun) -> Option<Vec<u8>> {
+    let .Some(state) = run.instance.save(script.program, MAX_WASM_SAVED_BYTES - 32) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(state.len() + 32)
+    for n in [if run.entered { 1u64 } else { 0u64 }, run.idle, run.waits.to_u64(), run.fuel] { out.push_u64_le(n) }
+    out.push_bytes(state.view_of())
+    .Some(out.into_vec())
+}
+
+/// The run that `save` was given. The bytes may be anything; they can make a
+/// run compute something else, never do what its module or its grant cannot.
+pub fn WasmScript.restore(script: WasmScript, bytes: [u8]) -> Option<WasmRun> {
+    if bytes.len() < 32 || bytes.len() > MAX_WASM_SAVED_BYTES { return .None }
+    let (entered, idle, waits) = (std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8), std.bytes.load_u64_le(bytes, 16))
+    if entered > 1 || idle > WASM_IDLE_FUEL || waits == 0 || waits > std.u32.MAX.to_u64() { return .None }
+    let .Some(instance) = freemix.wasm.wasm_restore(script.program, wasm_script_imports(), bytes[32..bytes.len()]) else { return .None }
+    .Some(WasmRun { instance, entered: entered == 1, idle, waits: waits.to_u32(), fuel: std.bytes.load_u64_le(bytes, 24) & 0xffff_ffff_ffff })
+}
+
 /// Runs one part: the first when `before` is absent. `granted` is what whoever
 /// started the run may do, and `longest` the most frames one `wait` may take.
 pub fn WasmScript.part(script: WasmScript, before: Option<WasmRun>, granted: CapabilitySet, longest: u32) -> WasmPart
@@ -134,7 +156,9 @@ priv fn WasmRun.perform(mut run: WasmRun, call: WasmCall, granted: CapabilitySet
             values.push((ScriptValue.Int(low.cast_signed()), place))
             continue
         }
-        let len = run.instance.argument(at + 1)
+        // A restored slot may have more bits than an i32.
+        low = low & 0xffff_ffff
+        let len = run.instance.argument(at + 1) & 0xffff_ffff
         at += 2
         if arg is .Input | .MaybeInput && len == 0 {
             if arg is .MaybeInput && low == 0 { continue }

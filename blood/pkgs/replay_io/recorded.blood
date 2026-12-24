@@ -246,6 +246,8 @@ pub fn ReplayStore.capture_recorded(mut s: ReplayStore, files: Vec<freemix.repla
                     entry.end = old.end
                     entry.gaps = old.gaps.clone()
                 }
+                // What was once uncertain stays so.
+                if old.loose is .Some(n) { entry.loose = .Some(std.num.max<u32>(n, entry.loose ?? 0)) }
                 entry.bytes = std.num.max<u64>(entry.bytes, old.bytes)
             }
             if entry.segment.value == 0 {
@@ -270,6 +272,11 @@ pub fn ReplayStore.capture_recorded(mut s: ReplayStore, files: Vec<freemix.repla
     s.save()?
 }
 
+/// Lists again what events show of recordings, after events came back.
+pub fn ReplayStore.describe_recordings(mut s: ReplayStore) {
+    let _ = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
+}
+
 /// Forgets recordings that no event or export needs any more. Their files stay where they are.
 pub fn ReplayStore.release_recordings(mut s: ReplayStore) {
     if freemix.replay.ReplayState.release_recordings(mut s.state) == 0 { return }
@@ -292,6 +299,8 @@ pub struct ExportedSource {
     /// Session timecode, the end exclusive.
     pub in_timecode: str
     pub out_timecode: str
+    /// The file has its sender's clock: the timecodes may be so many frames off.
+    @std.Json(omit_empty: true) pub approximate_frames: Option<u32> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -311,7 +320,33 @@ pub struct ExportedClip {
     pub reverse: bool
     /// Empty for media of the replay store, which is not kept for good.
     pub sources: Vec<ExportedSource>
+    pub tags: Vec<str> = []
+    /// 1 to 5, or 0 if the event is not rated.
+    pub rating: u64 = 0
+    pub colour: Option<freemix.replay.EventColour> = .None
+    pub keeper: bool = false
+    /// Names of the bins that hold the event.
+    pub bins: Vec<str> = []
 }
+
+@derive(Eq, Show, std.Json)
+pub struct ExportedMusic {
+    pub cue: u64
+    pub file: str
+    pub bytes: u64
+    pub in_ms: u64
+    pub out_ms: Option<u64>
+    pub level_percent: u64
+    pub duck_percent: u64
+    pub fade_in_ms: u64
+    pub fade_out_ms: u64
+    pub repeat: bool
+    /// Where it plays under a clip's own sound, in 48 kHz samples of the movie.
+    pub ducked: Vec<ExportedSamples>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ExportedSamples { pub start: u64, pub end: u64 }
 
 /// What an exported movie was made of. It lies beside the movie.
 @derive(Eq, Show, std.Json)
@@ -322,14 +357,19 @@ pub struct ExportRecord {
     pub fps_num: u64
     pub fps_den: u64
     pub clips: Vec<ExportedClip>
+    pub reel: Option<u64> = .None
+    pub reel_name: str = ""
+    /// Names of the bins that held the reel.
+    pub bins: Vec<str> = []
+    pub music: Option<ExportedMusic> = .None
 }
 
-priv fn exported_sources(s: ReplayStore, clip: freemix.replay.CompiledClip) -> Vec<ExportedSource> {
+priv fn exported_sources(s: ReplayStore, angle: freemix.replay.CameraId, range: freemix.replay.TimelineRange) -> Vec<ExportedSource> {
     let out: Vec<ExportedSource> = []
     for r in s.state.recordings {
-        if freemix.replay.recorded_camera(r.input) != .Some(clip.angle) || !r.range().overlaps(clip.source) { continue }
-        let from = std.num.max<u64>(r.offset_at(clip.source.start_ns), r.start)
-        let to = std.num.min<u64>(r.offset_at(clip.source.end_ns - 1) + 1, r.end)
+        if freemix.replay.recorded_camera(r.input) != .Some(angle) || !r.range().overlaps(range) { continue }
+        let from = std.num.max<u64>(r.offset_at(range.start_ns), r.start)
+        let to = std.num.min<u64>(r.offset_at(range.end_ns - 1) + 1, r.end)
         let first = from
         while first > r.start && r.frame_of(first).is_none() { first -= 1 }
         let last = to - 1
@@ -338,7 +378,7 @@ priv fn exported_sources(s: ReplayStore, clip: freemix.replay.CompiledClip) -> V
         if day == 0 { continue }
         out.push(ExportedSource {
             file: std.path.file_name(r.path) ?? "", reel: r.reel.clone(), session: r.session.clone(), codec: r.codec.clone()
-            first_frame: r.frame_of(first) ?? 0, end_frame: (r.frame_of(last) ?? 0) + 1
+            first_frame: r.frame_of(first) ?? 0, end_frame: (r.frame_of(last) ?? 0) + 1, approximate_frames: r.loose
             in_timecode: freemix.record.timecode_text((r.zero_timecode + from) % day, r.fps_num, r.fps_den) ?? ""
             out_timecode: freemix.record.timecode_text((r.zero_timecode + to) % day, r.fps_num, r.fps_den) ?? ""
         })
@@ -346,21 +386,46 @@ priv fn exported_sources(s: ReplayStore, clip: freemix.replay.CompiledClip) -> V
     move out
 }
 
-priv fn write_export_record(s: ReplayStore, job: freemix.replay.ExportJobId, output: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn exported_music(j: freemix.replay.RecordExportJob, policy: freemix.replay.AudioPolicy, dir: Option<str>) -> Option<ExportedMusic> needs { std.sys.Fs } {
+    let .Some(c) = j.music else { return .None }
+    let bytes: u64 = 0
+    if find_music(dir, c.path) is .Some(file) { if (try std.sys.Fs.stat(file)) is .Ok(st) { bytes = st.len } }
+    .Some(ExportedMusic {
+        cue: c.id, file: c.path.clone(), bytes, in_ms: c.in_ms, out_ms: c.out_ms, level_percent: c.level_percent
+        duck_percent: c.duck_percent, fade_in_ms: c.fade_in_ms, fade_out_ms: c.fade_out_ms, repeat: c.repeat
+        ducked: if c.duck_percent == 100 { [] } else { reel_sound(j.reel, policy).map { r => ExportedSamples { start: r.start, end: r.end } } }
+    })
+}
+
+priv fn write_export_record(s: ReplayStore, job: freemix.replay.ExportJobId, output: str, policy: freemix.replay.AudioPolicy) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(j) = freemix.replay.RecordExportQueue.job(s.state.exports, job) else { return }
     let clips: Vec<ExportedClip> = []
     for c in j.reel.clips {
-        let name = if freemix.replay.EventDatabase.event(s.state.events, c.event_id) is .Some(e) { e.name.clone() } else { "" }
+        let name = ""
+        let tags: Vec<str> = []
+        let bins: Vec<str> = []
+        let grade = freemix.replay.EventGrade {}
+        if freemix.replay.EventDatabase.event(s.state.events, c.event_id) is .Some(e) {
+            name = e.name.clone()
+            tags = e.tags.clone()
+            grade = e.graded()
+            bins = bin_names(s, e.folders)
+        }
         clips.push(ExportedClip {
+            tags, rating: grade.rating, colour: grade.colour, keeper: grade.keeper, bins
             clip: c.id.value, event: c.event_id.value, event_name: name, input: c.angle.input(), start_frame: c.output_start
             end_frame: c.output_end(), source_start_ns: c.source.start_ns, source_end_ns: c.source.end_ns
             speed_numerator: c.speed.numerator, speed_denominator: c.speed.denominator, reverse: c.reverse
-            sources: exported_sources(s, c)
+            sources: exported_sources(s, c.angle, c.source)
         })
     }
+    let label = j.library.clone() ?? freemix.replay.ReelLabel { reel: freemix.replay.ReelId { value: 0 }, name: "", bins: [] }
     let text = std.json.encode<ExportRecord>(ExportRecord {
+        reel: if label.reel.value == 0 { .None } else { .Some(label.reel.value) }, reel_name: label.name.clone(), bins: label.bins.clone()
+        music: exported_music(j, policy, s.config.music)
         version: 1, job: job.value, file: std.path.file_name(output) ?? "", fps_num: j.reel.frame_rate.numerator
         fps_den: j.reel.frame_rate.denominator, clips
     })
     std.sys.Fs.write_durable(export_record_path(output), std.bytes.of_str(text), std.os.SyncMode.Stable)?
+    write_export_list(s, j, output)?
 }

@@ -75,6 +75,7 @@ priv fn need_space(mut w: Worker, action: ReplayAction) needs { ReplayFeed, free
     if minimum == 0 { return }
     match action {
         .SaveMarked { .. } | .SaveLast { .. } | .CaptureMarks { .. } | .CaptureLast { .. } | .ProtectReel { .. } | .SetReel { .. } |
+        .SetReelMusic { .. } | .BuildReel { .. } |
         .EditReel { .. } => {
             measure_store(mut w)
             if !above(w.floor.free, minimum, 0) { refuse("replay storage is low: ${space_text(w.floor.free, minimum)}")? }

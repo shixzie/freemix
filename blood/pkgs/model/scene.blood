@@ -465,7 +465,7 @@ pub fn animation_property_is_known(property: str) -> bool {
     match property {
         "x" | "y" | "width" | "height" | "rotation" | "tilt" | "opacity" | "scale"
         | "crop_x" | "crop_y" | "crop_width" | "crop_height" | "key_color" => true,
-        _ => false,
+        _ => freemix.color.grade_key_index(property).is_some(),
     }
 }
 

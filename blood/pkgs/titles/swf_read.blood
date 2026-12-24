@@ -1,0 +1,592 @@
+namespace freemix.titles
+
+// Numbers, matrices, styles, outlines, fonts and pictures of a Flash movie.
+// Nothing here draws, and nothing runs: actions are never read.
+
+/// Steps one import may take: records, edges, glyphs and pixels together.
+const MAX_SWF_WORK: u64 = 24_000_000
+/// Farther than any stage, and close enough to never overflow.
+const MAX_SWF_PLACE: i64 = 1_073_741_824
+
+/// A record's bytes, read bit by bit from the most significant one.
+struct SwfBits { data: Vec<u8>, at: u64 = 0 }
+
+fn SwfBits.over(data: [u8]) -> SwfBits { SwfBits { data: data.to_vec() } }
+
+fn SwfBits.bits(mut b: SwfBits, size: u64) -> u64 fails { ArchivedError } {
+    if size > 32 || size > b.data.len() * 8 - b.at { fail arch_bad("an SWF record ends early") }
+    let value: u64 = 0
+    let left = size
+    while left > 0 {
+        let free = 8 - b.at % 8
+        let take = std.num.min(free, left)
+        value = (value << take) | ((b.data[b.at / 8].to_u64() >> (free - take)) & ((1u64 << take) - 1))
+        b.at += take
+        left -= take
+    }
+    value
+}
+
+fn SwfBits.signed(mut b: SwfBits, size: u64) -> i64 fails { ArchivedError } {
+    let value = b.bits(size)?.to_i64()
+    if size > 0 && value >= (1u64 << (size - 1)).to_i64() { value - (1u64 << size).to_i64() } else { value }
+}
+
+fn SwfBits.flag(mut b: SwfBits) -> bool fails { ArchivedError } { b.bits(1)? == 1 }
+
+fn SwfBits.align(mut b: SwfBits) { b.at = (b.at + 7) / 8 * 8 }
+
+/// Whole bytes that are left.
+fn SwfBits.left(b: SwfBits) -> u64 { b.data.len() - (b.at + 7) / 8 }
+
+/// `size` bytes as a little-endian number.
+fn SwfBits.le(mut b: SwfBits, size: u64) -> u64 fails { ArchivedError } {
+    b.align()
+    if size > b.left() { fail arch_bad("an SWF record ends early") }
+    let value = arch_le(b.data, b.at / 8, size)
+    b.at += size * 8
+    value
+}
+
+fn SwfBits.short(mut b: SwfBits) -> i64 fails { ArchivedError } {
+    let value = b.le(2)?.to_i64()
+    if value >= 32_768 { value - 65_536 } else { value }
+}
+
+fn SwfBits.skip(mut b: SwfBits, size: u64) fails { ArchivedError } {
+    b.align()
+    if size > b.left() { fail arch_bad("an SWF record ends early") }
+    b.at += size * 8
+}
+
+/// Text up to a zero byte. Bytes that are not UTF-8 read as Latin-1, which old
+/// movies used.
+fn SwfBits.text(mut b: SwfBits) -> str fails { ArchivedError } {
+    b.align()
+    let out: Vec<u8> = []
+    loop {
+        let c = b.le(1)?.to_u8()
+        if c == 0 { break }
+        out.push(c)
+    }
+    swf_text(out)
+}
+
+fn swf_text(bytes: Vec<u8>) -> str {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => text.clone(),
+        .Err(_) => {
+            let out: str = ""
+            for c in bytes { out.push(std.text.from_scalar(c.to_u32())) }
+            out
+        },
+    }
+}
+
+/// Left, right, top and bottom in twips.
+struct SwfRect { x0: i64, x1: i64, y0: i64, y1: i64 }
+
+fn SwfBits.rect(mut b: SwfBits) -> SwfRect fails { ArchivedError } {
+    b.align()
+    let n = b.bits(5)?
+    let out = SwfRect { x0: b.signed(n)?, x1: b.signed(n)?, y0: b.signed(n)?, y1: b.signed(n)? }
+    b.align()
+    out
+}
+
+fn SwfBits.matrix(mut b: SwfBits) -> Affine fails { ArchivedError } {
+    b.align()
+    let t = Affine.identity()
+    if b.flag()? {
+        let n = b.bits(5)?
+        t.a = b.signed(n)?.to_f64() / 65_536.0
+        t.d = b.signed(n)?.to_f64() / 65_536.0
+    }
+    if b.flag()? {
+        let n = b.bits(5)?
+        t.b = b.signed(n)?.to_f64() / 65_536.0
+        t.c = b.signed(n)?.to_f64() / 65_536.0
+    }
+    let n = b.bits(5)?
+    t.e = b.signed(n)?.to_f64()
+    t.f = b.signed(n)?.to_f64()
+    b.align()
+    t
+}
+
+/// A color transform: each of red, green, blue and alpha times `mul` plus `add`.
+@derive(Copy)
+struct SwfTint { mul: [f64; 4] = [1.0; 4], add: [f64; 4] = [0.0; 4] }
+
+fn SwfBits.tint(mut b: SwfBits, alpha: bool) -> SwfTint fails { ArchivedError } {
+    b.align()
+    let out = SwfTint {}
+    let adds = b.flag()?
+    let muls = b.flag()?
+    let n = b.bits(4)?
+    let count: u64 = if alpha { 4 } else { 3 }
+    if muls { for i in 0..count { out.mul[i] = b.signed(n)?.to_f64() / 256.0 } }
+    if adds { for i in 0..count { out.add[i] = b.signed(n)?.to_f64() } }
+    b.align()
+    out
+}
+
+/// This one after `first`.
+fn SwfTint.after(t: SwfTint, first: SwfTint) -> SwfTint {
+    let out = SwfTint {}
+    for i in 0..4u64 {
+        out.mul[i] = first.mul[i] * t.mul[i]
+        out.add[i] = first.add[i] * t.mul[i] + t.add[i]
+    }
+    out
+}
+
+fn SwfTint.plain(t: SwfTint) -> bool {
+    for i in 0..4u64 { if t.mul[i] != 1.0 || t.add[i] != 0.0 { return false } }
+    true
+}
+
+fn SwfTint.one(t: SwfTint, v: u8, i: u64) -> u8 {
+    std.f64.round(std.f64.clamp(v.to_f64() * t.mul[i] + t.add[i], 0.0, 255.0)).to_u8()
+}
+
+fn SwfTint.on(t: SwfTint, c: Color) -> Color {
+    Color { r: t.one(c.r, 0), g: t.one(c.g, 1), b: t.one(c.b, 2), a: t.one(c.a, 3) }
+}
+
+fn SwfBits.color(mut b: SwfBits, alpha: bool) -> Color fails { ArchivedError } {
+    let r = b.le(1)?.to_u8()
+    let g = b.le(1)?.to_u8()
+    let blue = b.le(1)?.to_u8()
+    Color { r, g, b: blue, a: if alpha { b.le(1)?.to_u8() } else { 255 } }
+}
+
+// ------------------------------- styles -------------------------------
+
+struct SwfStop { at: u64, color: Color }
+
+enum SwfFill {
+    Solid { color: Color }
+    /// `spread` 1 mirrors and 2 repeats. `focal` runs from -1 to 1.
+    Gradient { radial: bool, focal: f64, spread: u64, stops: Vec<SwfStop>, t: Affine }
+    Picture { id: u64, t: Affine, repeat: bool, sharp: bool }
+}
+
+struct SwfLine { width: u64, fill: SwfFill, cap: str = "round", join: str = "round", miter: f64 = 4.0, fixed: bool = false, open: bool = false }
+
+/// `version` is that of the `DefineShape` record, 1 to 4.
+fn SwfBits.fill(mut b: SwfBits, version: u64) -> SwfFill fails { ArchivedError } {
+    let kind = b.le(1)?
+    match kind {
+        0 => .Solid { color: b.color(version >= 3)? }
+        0x10 | 0x12 | 0x13 => {
+            let t = b.matrix()?
+            let spread = b.bits(2)?
+            let _ = b.bits(2)?
+            let count = b.bits(4)?
+            let stops: Vec<SwfStop> = []
+            for _ in 0..count {
+                let at = b.le(1)?
+                stops.push(SwfStop { at, color: b.color(version >= 3)? })
+            }
+            let focal: f64 = if kind == 0x13 { b.short()?.to_f64() / 256.0 } else { 0.0 }
+            .Gradient { radial: kind != 0x10, focal, spread, stops, t }
+        }
+        0x40 | 0x41 | 0x42 | 0x43 => {
+            let id = b.le(2)?
+            .Picture { id, t: b.matrix()?, repeat: kind % 2 == 0, sharp: kind >= 0x42 }
+        }
+        _ => fail arch_bad("an SWF shape has an unknown fill")
+    }
+}
+
+fn SwfBits.line(mut b: SwfBits, version: u64) -> SwfLine fails { ArchivedError } {
+    let width = b.le(2)?
+    if version < 4 { return SwfLine { width, fill: .Solid { color: b.color(version >= 3)? } } }
+    let ends = ["round", "butt", "square", "round"]
+    let joins = ["round", "bevel", "miter", "round"]
+    let cap = ends[b.bits(2)?].clone()
+    let join = b.bits(2)?
+    let filled = b.flag()?
+    let fixed_x = b.flag()?
+    let fixed_y = b.flag()?
+    let _ = b.bits(6)?
+    let open = b.flag()?
+    let _ = b.bits(2)?
+    let miter: f64 = if join == 2 { b.le(2)?.to_f64() / 256.0 } else { 4.0 }
+    let fill: SwfFill = if filled { b.fill(version)? } else { .Solid { color: b.color(true)? } }
+    SwfLine { width, fill, cap, join: joins[join].clone(), miter, fixed: fixed_x && fixed_y, open }
+}
+
+fn SwfBits.count(mut b: SwfBits, version: u64) -> u64 fails { ArchivedError } {
+    let count = b.le(1)?
+    if count == 255 && version >= 2 { b.le(2)? } else { count }
+}
+
+// ------------------------------ outlines ------------------------------
+
+/// One step of an outline, with where it began.
+@derive(Copy)
+struct SwfEdge { x0: i64, y0: i64, cx: i64, cy: i64, x1: i64, y1: i64, curve: bool }
+
+fn SwfEdge.turned(e: SwfEdge) -> SwfEdge { SwfEdge { x0: e.x1, y0: e.y1, cx: e.cx, cy: e.cy, x1: e.x0, y1: e.y0, curve: e.curve } }
+
+/// Styles and what they paint. Later layers lie on earlier ones, and in each
+/// layer the lines lie on the fills.
+struct SwfLayer { fills: Vec<SwfFill> = [], lines: Vec<SwfLine> = [], areas: Vec<Vec<SwfEdge>> = [], strokes: Vec<Vec<SwfEdge>> = [] }
+
+struct SwfShape { layers: Vec<SwfLayer>, winding: bool = false }
+
+fn SwfBits.layer(mut b: SwfBits, version: u64) -> SwfLayer fails { ArchivedError } {
+    let out = SwfLayer {}
+    // Every style takes bytes, so the counts cannot promise more than is there.
+    for _ in 0..b.count(version)? {
+        out.fills.push(b.fill(version)?)
+        out.areas.push([])
+    }
+    for _ in 0..b.count(version)? {
+        out.lines.push(b.line(version)?)
+        out.strokes.push([])
+    }
+    out
+}
+
+fn swf_spend(mut work: u64, cost: u64) fails { ArchivedError } {
+    if work < cost { fail arch_big("the SWF movie has too much detail") }
+    work -= cost
+}
+
+/// Outlines with styles, or the single black area of a glyph for version 0.
+fn SwfBits.shape(mut b: SwfBits, version: u64, mut work: u64) -> SwfShape fails { ArchivedError } {
+    let out = SwfShape { layers: [] }
+    let layer = if version == 0 { SwfLayer { fills: [.Solid { color: COLOR_BLACK }], areas: [[]] } } else { b.layer(version)? }
+    b.align()
+    let fill_bits = b.bits(4)?
+    let line_bits = b.bits(4)?
+    let x: i64 = 0
+    let y: i64 = 0
+    let left: u64 = 0
+    let right: u64 = 0
+    let line: u64 = 0
+    loop {
+        swf_spend(mut work, 1)?
+        if !b.flag()? {
+            let flags = b.bits(5)?
+            if flags == 0 { break }
+            if flags & 1 != 0 {
+                let n = b.bits(5)?
+                x = b.signed(n)?
+                y = b.signed(n)?
+            }
+            let new_left: Option<u64> = if flags & 2 != 0 { .Some(b.bits(fill_bits)?) } else { .None }
+            let new_right: Option<u64> = if flags & 4 != 0 { .Some(b.bits(fill_bits)?) } else { .None }
+            let new_line: Option<u64> = if flags & 8 != 0 { .Some(b.bits(line_bits)?) } else { .None }
+            if flags & 16 != 0 && version > 0 {
+                // Numbers read with new styles already mean those.
+                if version == 1 { fail arch_bad("an SWF shape changes styles that it cannot have") }
+                out.layers.push(std.mem.replace(mut layer, b.layer(version)?))
+                b.align()
+                fill_bits = b.bits(4)?
+                line_bits = b.bits(4)?
+                left = 0
+                right = 0
+                line = 0
+            }
+            left = new_left ?? left
+            right = new_right ?? right
+            line = new_line ?? line
+            continue
+        }
+        let e = SwfEdge { x0: x, y0: y, cx: x, cy: y, x1: x, y1: y, curve: false }
+        let straight = b.flag()?
+        let n = b.bits(4)? + 2
+        if straight {
+            if b.flag()? {
+                e.x1 += b.signed(n)?
+                e.y1 += b.signed(n)?
+            } else if b.flag()? { e.y1 += b.signed(n)? } else { e.x1 += b.signed(n)? }
+        } else {
+            e.curve = true
+            e.cx += b.signed(n)?
+            e.cy += b.signed(n)?
+            e.x1 = e.cx + b.signed(n)?
+            e.y1 = e.cy + b.signed(n)?
+        }
+        x = e.x1
+        y = e.y1
+        if x > MAX_SWF_PLACE || y > MAX_SWF_PLACE || x < -MAX_SWF_PLACE || y < -MAX_SWF_PLACE { fail arch_bad("an SWF shape leaves every canvas") }
+        // The two sides of an edge may belong to two fills. Each gets it in the
+        // direction that keeps its own area on the same side.
+        if left != right {
+            if right > 0 && right <= layer.areas.len() { layer.areas[right - 1].push(e) }
+            if left > 0 && left <= layer.areas.len() { layer.areas[left - 1].push(e.turned()) }
+        }
+        if line > 0 && line <= layer.strokes.len() { layer.strokes[line - 1].push(e) }
+    }
+    out.layers.push(layer)
+    out
+}
+
+fn swf_place_key(x: i64, y: i64) -> u64 { (x + 2_147_483_648).to_u64() * 4_294_967_296 + (y + 2_147_483_648).to_u64() }
+
+/// The edges of one area put in order, so that each begins where the one
+/// before ended wherever that is possible.
+fn swf_joined(edges: [SwfEdge]) -> Vec<SwfEdge> {
+    let first: Map<u64, u64> = Map.new()
+    let next: Vec<u64> = Vec.filled(edges.len(), 0u64)
+    let used: Vec<bool> = Vec.filled(edges.len(), false)
+    for back in 0..edges.len() {
+        let i = edges.len() - 1 - back
+        let key = swf_place_key(edges[i].x0, edges[i].y0)
+        next[i] = first.lookup(key) ?? 0
+        first.insert(key, i + 1)
+    }
+    let out: Vec<SwfEdge> = []
+    for start in 0..edges.len() {
+        let at = start
+        while !used[at] {
+            used[at] = true
+            out.push(edges[at])
+            let e = edges[at]
+            if e.x1 == edges[start].x0 && e.y1 == edges[start].y0 { break }
+            let key = swf_place_key(e.x1, e.y1)
+            let found = first.lookup(key) ?? 0
+            while found != 0 && used[found - 1] { found = next[found - 1] }
+            first.insert(key, found)
+            if found == 0 { break }
+            at = found - 1
+        }
+    }
+    out
+}
+
+/// SVG path data. With `close`, a contour that ends where it began is closed.
+fn swf_path(edges: [SwfEdge], dx: i64, dy: i64, close: bool, mut out: str) {
+    let from: Option<(i64, i64)> = .None
+    let at = (0i64, 0i64)
+    for e in edges {
+        if from.is_none() || at != (e.x0, e.y0) {
+            if close && from == .Some(at) { out.push("z") }
+            out.push("M${e.x0 + dx} ${e.y0 + dy}")
+            from = .Some((e.x0, e.y0))
+        }
+        if e.curve { out.push("q${e.cx - e.x0} ${e.cy - e.y0} ${e.x1 - e.x0} ${e.y1 - e.y0}") } else { out.push("l${e.x1 - e.x0} ${e.y1 - e.y0}") }
+        at = (e.x1, e.y1)
+    }
+    if close && from == .Some(at) { out.push("z") }
+}
+
+// -------------------------------- fonts --------------------------------
+
+struct SwfFont {
+    name: str = ""
+    bold: bool = false
+    italic: bool = false
+    /// Units of one em.
+    em: f64 = 1_024.0
+    glyphs: Vec<Vec<SwfEdge>> = []
+    codes: Vec<u64> = []
+    advances: Vec<i64> = []
+    ascent: i64 = 0
+    descent: i64 = 0
+}
+
+fn SwfBits.glyphs(mut b: SwfBits, table: u64, offsets: [u64], mut work: u64) -> Vec<Vec<SwfEdge>> fails { ArchivedError } {
+    let out: Vec<Vec<SwfEdge>> = []
+    for offset in offsets {
+        if table + offset >= b.data.len() { fail arch_bad("an SWF font points outside itself") }
+        b.at = (table + offset) * 8
+        let shape = b.shape(0, mut work)?
+        out.push(swf_joined(shape.layers[0].areas[0]))
+    }
+    out
+}
+
+/// Reads `DefineFont` (kind 10), `DefineFont2` (48) or `DefineFont3` (75).
+fn swf_font(data: [u8], kind: u64, mut work: u64) -> SwfFont fails { ArchivedError } {
+    let b = SwfBits.over(data)
+    let font = SwfFont {}
+    b.skip(2)?
+    if kind == 10 {
+        if b.left() == 0 { return font }
+        let first = b.le(2)?
+        let offsets: Vec<u64> = [first]
+        for _ in 1..std.num.max(first / 2, 1) { offsets.push(b.le(2)?) }
+        font.glyphs = b.glyphs(2, offsets, mut work)?
+        return font
+    }
+    if kind == 75 { font.em = 20_480.0 }
+    let flags = b.le(1)?
+    b.skip(1)?
+    font.italic = flags & 2 != 0
+    font.bold = flags & 1 != 0
+    let size = b.le(1)?
+    let name: Vec<u8> = []
+    for _ in 0..size {
+        let c = b.le(1)?.to_u8()
+        if c != 0 { name.push(c) }
+    }
+    font.name = swf_text(name)
+    let count = b.le(2)?
+    if count == 0 { return font }
+    let wide: u64 = if flags & 8 != 0 { 4 } else { 2 }
+    let table = b.at / 8
+    let offsets: Vec<u64> = []
+    for _ in 0..count { offsets.push(b.le(wide)?) }
+    let codes = table + b.le(wide)?
+    font.glyphs = b.glyphs(table, offsets, mut work)?
+    if codes > b.data.len() { fail arch_bad("an SWF font points outside itself") }
+    b.at = codes * 8
+    for _ in 0..count { font.codes.push(b.le(if flags & 4 != 0 { 2 } else { 1 })?) }
+    if flags & 128 != 0 {
+        font.ascent = b.short()?
+        font.descent = b.short()?
+        let _ = b.short()?
+        for _ in 0..count { font.advances.push(b.short()?) }
+    }
+    font
+}
+
+// ------------------------------- pictures -------------------------------
+
+/// Straight-alpha pixels. `file` is the JPEG itself if nothing was added to it.
+struct SwfPicture { width: u64, height: u64, rgba: Vec<u8>, file: Option<Vec<u8>> = .None }
+
+fn swf_unpacked(data: [u8], most: u64) -> Vec<u8> fails { ArchivedError } {
+    let out: Vec<u8> = []
+    let _ = std.compress.deflate.inflate_zlib_consumed_into(data, std.compress.deflate.Options { max_out: most }, mut out) catch {
+        _ => fail arch_bad("the pixels of an SWF picture are damaged")
+    }
+    if out.len() != most { fail arch_bad("an SWF picture has too few pixels") }
+    out
+}
+
+/// `DefineBitsLossless` (kind 20) and `DefineBitsLossless2` (36).
+fn swf_lossless(data: [u8], kind: u64, mut work: u64) -> SwfPicture fails { ArchivedError } {
+    let b = SwfBits.over(data)
+    b.skip(2)?
+    let format = b.le(1)?
+    let width = b.le(2)?
+    let height = b.le(2)?
+    if width == 0 || height == 0 || width * height > MAX_SVG_PICTURE_PIXELS { fail arch_big("an SWF picture has too many pixels") }
+    swf_spend(mut work, width * height)?
+    let alpha = kind == 36
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+    if format == 3 {
+        let colors = b.le(1)? + 1
+        let each: u64 = if alpha { 4 } else { 3 }
+        let row = (width + 3) / 4 * 4
+        let raw = swf_unpacked(b.data[b.at / 8..b.data.len()], colors * each + row * height)?
+        for y in 0..height {
+            for x in 0..width {
+                let at = raw[colors * each + y * row + x].to_u64() * each
+                // A number past the table is transparent black.
+                if at >= colors * each { for _ in 0..4 { rgba.push(0) } } else {
+                    swf_pixel(mut rgba, raw[at], raw[at + 1], raw[at + 2], if alpha { raw[at + 3] } else { 255 })
+                }
+            }
+        }
+    } else if format == 4 && !alpha {
+        let row = (width * 2 + 3) / 4 * 4
+        let raw = swf_unpacked(b.data[b.at / 8..b.data.len()], row * height)?
+        for y in 0..height {
+            for x in 0..width {
+                let v = arch_be(raw, y * row + x * 2, 2)
+                swf_pixel(mut rgba, swf_five(v >> 10), swf_five(v >> 5), swf_five(v), 255)
+            }
+        }
+    } else if format == 5 {
+        let raw = swf_unpacked(b.data[b.at / 8..b.data.len()], width * height * 4)?
+        for i in 0..width * height { swf_pixel(mut rgba, raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3], if alpha { raw[i * 4] } else { 255 }) }
+    } else { fail arch_bad("an SWF picture has an unknown format") }
+    SwfPicture { width, height, rgba }
+}
+
+/// The low five bits as a whole byte.
+fn swf_five(n: u64) -> u8 { ((n & 31) * 255 / 31).to_u8() }
+
+/// Colors are stored multiplied by their alpha.
+fn swf_pixel(mut out: Vec<u8>, r: u8, g: u8, b: u8, a: u8) {
+    for v in [r, g, b] { out.push(if a == 0 { 0 } else { std.num.min((v.to_u64() * 255 + a.to_u64() / 2) / a.to_u64(), 255).to_u8() }) }
+    out.push(a)
+}
+
+/// JPEG data as decoders want it. Shared tables are a file of their own, and
+/// old files begin with an end and a second start: where an end meets a start,
+/// both go.
+fn swf_jpeg(tables: [u8], data: [u8]) -> Vec<u8> {
+    let whole = tables.to_vec()
+    for v in data { whole.push(v) }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < whole.len() {
+        if i + 4 <= whole.len() && whole[i] == 255 && whole[i + 1] == 0xd9 && whole[i + 2] == 255 && whole[i + 3] == 0xd8 { i += 4 } else {
+            out.push(whole[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// `DefineBits` (6), `DefineBitsJPEG2` (21), `3` (35) and `4` (90).
+fn swf_photo(data: [u8], kind: u64, tables: [u8], mut work: u64) -> SwfPicture fails { ArchivedError } {
+    let b = SwfBits.over(data)
+    b.skip(2)?
+    let size = if kind is 35 | 90 { b.le(4)? } else { b.left() }
+    if kind == 90 { b.skip(2)? }
+    let from = b.at / 8
+    if size > b.data.len() - from { fail arch_bad("an SWF record ends early") }
+    let none: Vec<u8> = []
+    let file = swf_jpeg(if kind == 6 { tables } else { none.view_of() }, b.data[from..from + size])
+    swf_spend(mut work, file.len())?
+    let made = image.decode(file, image.Caps { max_pixels: MAX_SVG_PICTURE_PIXELS }) catch {
+        image.Error.PixelLimit { .. } => fail arch_big("an SWF picture has too many pixels")
+        _ => fail arch_no("a picture in the SWF movie cannot be read")
+    }
+    let width = made.w.to_u64()
+    let height = made.h.to_u64()
+    if width == 0 || height == 0 || made.pixels.len() != width * height * 4 { fail arch_no("a picture in the SWF movie cannot be read") }
+    swf_spend(mut work, width * height)?
+    let jpeg = file.len() > 2 && file[0] == 255 && file[1] == 0xd8
+    let out = SwfPicture { width, height, rgba: move made.pixels, file: if jpeg { .Some(file) } else { .None } }
+    if kind is 35 | 90 && jpeg && from + size < b.data.len() {
+        let alpha = swf_unpacked(b.data[from + size..b.data.len()], width * height)?
+        let rgba: Vec<u8> = Vec.with_capacity(out.rgba.len())
+        for i in 0..width * height { swf_pixel(mut rgba, out.rgba[i * 4], out.rgba[i * 4 + 1], out.rgba[i * 4 + 2], alpha[i]) }
+        out.rgba = rgba
+        out.file = .None
+    }
+    out
+}
+
+fn SwfPicture.tinted(p: SwfPicture, tint: SwfTint) -> SwfPicture {
+    let rgba: Vec<u8> = Vec.with_capacity(p.rgba.len())
+    for i in 0..p.width * p.height {
+        let c = tint.on(Color { r: p.rgba[i * 4], g: p.rgba[i * 4 + 1], b: p.rgba[i * 4 + 2], a: p.rgba[i * 4 + 3] })
+        for v in [c.r, c.g, c.b, c.a] { rgba.push(v) }
+    }
+    SwfPicture { width: p.width, height: p.height, rgba }
+}
+
+/// The picture at another size, each pixel the mean of what it covers.
+fn SwfPicture.shrunk(p: SwfPicture, width: u64, height: u64) -> SwfPicture {
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let sums = [0u64; 4]
+            let count: u64 = 0
+            for v in y * p.height / height..std.num.max((y + 1) * p.height / height, y * p.height / height + 1) {
+                for u in x * p.width / width..std.num.max((x + 1) * p.width / width, x * p.width / width + 1) {
+                    let at = (v * p.width + u) * 4
+                    let a = p.rgba[at + 3].to_u64()
+                    for k in 0..3u64 { sums[k] += p.rgba[at + k].to_u64() * a }
+                    sums[3] += a
+                    count += 1
+                }
+            }
+            for k in 0..3u64 { rgba.push(if sums[3] == 0 { 0 } else { ((sums[k] + sums[3] / 2) / sums[3]).to_u8() }) }
+            rgba.push(((sums[3] + count / 2) / count).to_u8())
+        }
+    }
+    SwfPicture { width, height, rgba }
+}

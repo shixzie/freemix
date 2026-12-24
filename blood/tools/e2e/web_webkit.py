@@ -1,0 +1,94 @@
+"""WebKitGTK's MiniBrowser for the web stories, over classic WebDriver. It is WebKit, not Safari and not iOS.
+
+WebDriver has no events, so the page keeps its own log, and one session is one browser with its own cookies.
+"""
+import http.client, json, os, signal, subprocess, sys, time
+from web_cdp import WATCH, WORK, Failed, Page, check, free_port, server, wait
+
+MINI = "/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/MiniBrowser"
+
+
+def trust(root, name):
+    """GnuTLS reads the system's bundle and glibc its hosts file; both are replaced for this mount namespace only."""
+    for path, more in (("/etc/ssl/certs/ca-certificates.crt", open(root).read()), ("/etc/hosts", "\n127.0.0.1 %s\n" % name)):
+        mine = os.path.join(WORK, os.path.basename(path))
+        with open(mine, "w") as f:
+            f.write(open(path).read() + more)
+        os.chmod(mine, 0o644)
+        subprocess.run(["mount", "--bind", mine, path], check=True)
+
+
+class WebKit(Page):
+    """One browser with one page."""
+
+    def __init__(self, width=390, height=844):
+        self.port, self.id = free_port(), None
+        self.log = open(os.path.join(WORK, "webkit.log"), "ab")
+        self.child = subprocess.Popen(["WebKitWebDriver", "--port=%d" % self.port], stdout=self.log, stderr=self.log, start_new_session=True)
+        wait("WebKitWebDriver starts", 20, lambda: self.up())
+        made = self.ask("POST", "/session", {"capabilities": {"alwaysMatch": {"webkitgtk:browserOptions": {"binary": MINI, "args": ["--automation"]}}}}, 60)
+        self.id, self.version = made["sessionId"], "WebKitGTK %s" % made["capabilities"]["browserVersion"]
+        self.resize(width, height)
+
+    def up(self):
+        try:
+            return self.ask("GET", "/status") is not None
+        except OSError:
+            return False
+
+    def ask(self, method, path, body=None, timeout=40):
+        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            link.request(method, path if self.id is None else "/session/" + self.id + path, None if body is None else json.dumps(body),
+                         {"Content-Type": "application/json"})
+            value = json.loads(link.getresponse().read())["value"]
+        finally:
+            link.close()
+        if isinstance(value, dict) and "error" in value:
+            raise Failed("%s: %s" % (value["error"], value.get("message", "")[:300]))
+        return value
+
+    def resize(self, width, height, phone=True):
+        self.ask("POST", "/window/rect", {"width": width, "height": height})
+
+    def run(self, code):
+        got = self.ask("POST", "/execute/async", {"args": [], "script":
+                       "const done=arguments[0];(async()=>(%s\n))().then(v=>done({v}),e=>done({e:String(e)}))" % code.strip().rstrip(";")})
+        if "e" in got:
+            raise Failed("page script: %s" % got["e"])
+        return got.get("v")
+
+    def open(self, url):
+        self.ask("POST", "/url", {"url": url})
+        wait("the page loads", 20, lambda: self.safe("document.readyState==='complete'"))
+        self.watch()
+
+    def watch(self):
+        self.run("(()=>{if(!window.__log){window.__log=[];window.__fm=t=>window.__log.push(JSON.parse(t));%s\naddEventListener('error',e=>__fm(JSON.stringify({fault:e.message})));}})()" % WATCH.strip().rstrip(";"))
+
+    @property
+    def seen(self):
+        return self.safe("window.__log") or []
+
+    def press(self, css):
+        x, y = self.spot(css)
+        self.ask("POST", "/actions", {"actions": [{"type": "pointer", "id": "p", "parameters": {"pointerType": "mouse"}, "actions": [
+            {"type": "pointerMove", "x": int(x), "y": int(y)}, {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}]})
+
+    def type(self, text, gap=0.0):
+        for c in text:
+            self.ask("POST", "/actions", {"actions": [{"type": "key", "id": "k", "actions": [{"type": "keyDown", "value": c}, {"type": "keyUp", "value": c}]}]})
+
+    def cookies(self):
+        return self.ask("GET", "/cookie")
+
+    def close(self):
+        try:
+            self.ask("DELETE", "", timeout=10)
+        except (OSError, Failed):
+            pass
+        try:
+            os.killpg(self.child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.child.wait()

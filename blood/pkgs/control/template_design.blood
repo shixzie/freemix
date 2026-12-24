@@ -267,7 +267,7 @@ pub fn title_design_plan(show: freemix.engine.ShowState, caller: freemix.ingress
     expected_revision: Option<u64>, cmd: freemix.protocol.TitleDesignCommand,
     current: Option<freemix.model.SavedTitleDesign>) -> Result<TitleDesignPlan, ControlRefusal> {
     design_access(caller)?
-    if (try cmd.validate()) is .Err(why) {
+    if (try cmd.check()) is .Err(why) {
         let field = match why {
             .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
             _ => "design",
@@ -308,6 +308,7 @@ pub fn title_design_plan(show: freemix.engine.ShowState, caller: freemix.ingress
                 .Err(why) => .Err(design_refusal(why)),
             }
         },
+        .EditSent { .. } => .Err(design_not_sent()),
     }
 }
 

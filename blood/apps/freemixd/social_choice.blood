@@ -44,4 +44,7 @@ priv layer SocialDeskWhen(on: bool): SocialDesk needs { SocialDesk } {
         SocialDesk.picture(caller, key)?
     }
     fn close() { if on { SocialDesk.close() } }
+    fn resume(kept: SocialKept) { if on { SocialDesk.resume(kept) } }
+    fn keep(stored: [str]) -> Option<SocialKeep> { if on { SocialDesk.keep(stored) } else { .None } }
+    fn unsaved() { if on { SocialDesk.unsaved() } }
 }

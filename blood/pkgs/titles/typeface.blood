@@ -147,6 +147,8 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
         fail TitleAssetError.FontUnsupported { reason: "no Unicode format 4, 6, or 12 cmap" }
     }
     let layout = LayoutFace.read(bytes, face, glyph_count)
+    let rest: Vec<f64> = Vec.filled(font_axes(bytes, face).len(), 0.0)
+    layout.swap_features(bytes, rest)
     let kern_pairs: Vec<KernPairs> = if layout.places(bytes, layout_tag("kern")) { [] } else { kern_tables(bytes, face) }
     TitleFont {
         ascent,

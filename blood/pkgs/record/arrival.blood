@@ -1,0 +1,134 @@
+namespace freemix.record
+
+// Where a direct recording lies in a session. Its packets carry the sender's
+// own clock, so the only thing this machine can measure is when they came. The
+// packets that waited least tell how the sender's clock lies against the
+// session's; how much later than its picture even such a packet comes, only the
+// operator can know. Everything beyond that is measured here and stated.
+
+/// Fragments that a window needs before its earliest arrival counts.
+priv const ARRIVAL_WINDOW: u64 = 4
+/// A window whose arrivals lie this close together is trusted to start the line.
+priv const ARRIVAL_CALM_NS: i64 = 60_000_000
+/// After so many windows the calmest one so far has to do.
+priv const ARRIVAL_PATIENCE: u64 = 4
+/// The sender's clock moved against ours by this much at once.
+priv const ARRIVAL_JUMP_NS: i64 = 80_000_000
+
+pub const ARRIVAL_SUFFIX: str = ".sync.json"
+
+@derive(Copy, Eq, Show)
+priv struct ArrivalWindow {
+    count: u64 = 0
+    least: i64 = 0
+    most: i64 = 0
+}
+
+/// The straight line from a movie's own time to the session's, fixed once and
+/// then only checked. Times are nanoseconds; the session's begin at its first frame.
+pub struct ArrivalLine {
+    window: ArrivalWindow = ArrivalWindow {}
+    best: Option<ArrivalWindow> = .None
+    windows: u64 = 0
+    last: Option<i64> = .None
+    /// Session time of the movie's first picture, plus the way here.
+    pub zero_ns: Option<i64> = .None
+    /// How far apart the arrivals lay that fixed the line.
+    pub spread_ns: u64 = 0
+    /// The farthest that a later window's earliest arrival lay from the line.
+    pub drift_ns: u64 = 0
+    /// Times at which the earliest arrivals moved at once.
+    pub jumps: u64 = 0
+    /// Movie time up to which all this was measured.
+    pub known_ns: u64 = 0
+}
+
+/// The movie's part before `media_ns` had come at `at_ns`.
+pub fn ArrivalLine.note(mut l: ArrivalLine, media_ns: u64, at_ns: i64) {
+    let delta = at_ns - media_ns.to_i64()
+    if l.window.count == 0 { l.window = ArrivalWindow { count: 0, least: delta, most: delta } }
+    l.window.count += 1
+    l.window.least = std.num.min<i64>(l.window.least, delta)
+    l.window.most = std.num.max<i64>(l.window.most, delta)
+    // A packet cannot come before it was sent, so an early one tells at once.
+    if l.zero_ns is .Some(zero) && delta < zero { l.drift_ns = std.num.max<u64>(l.drift_ns, (zero - delta).to_u64()) }
+    if l.window.count < ARRIVAL_WINDOW { return }
+    let w = l.window
+    l.window = ArrivalWindow {}
+    l.windows += 1
+    if l.last is .Some(old) && l.zero_ns is .Some(_) {
+        let moved = w.least - old
+        if moved > ARRIVAL_JUMP_NS || moved < -ARRIVAL_JUMP_NS { l.jumps += 1 }
+    }
+    l.last = .Some(w.least)
+    if l.zero_ns is .Some(zero) {
+        let off = if w.least > zero { w.least - zero } else { zero - w.least }
+        l.drift_ns = std.num.max<u64>(l.drift_ns, off.to_u64())
+        l.known_ns = media_ns
+        return
+    }
+    let best = w
+    if l.best is .Some(b) && b.most - b.least <= w.most - w.least { best = b }
+    l.best = .Some(best)
+    if best.most - best.least > ARRIVAL_CALM_NS && l.windows < ARRIVAL_PATIENCE { return }
+    l.zero_ns = .Some(best.least)
+    l.spread_ns = (best.most - best.least).to_u64()
+    // Another window may already have been earlier than the calmest.
+    let off = if w.least > best.least { w.least - best.least } else { best.least - w.least }
+    l.drift_ns = std.num.max<u64>(l.drift_ns, off.to_u64())
+    l.known_ns = media_ns
+}
+
+/// `FILE.mp4.sync.json`, beside a direct recording. Rewritten while it grows.
+@derive(Eq, Show, std.Json)
+pub struct ArrivalSheet {
+    pub version: u64
+    pub session: str
+    pub input: u64
+    /// The movie's name in the same directory.
+    pub file: str
+    pub width: u64
+    pub height: u64
+    pub hevc: bool
+    /// Session time at which the packets of the first picture came, in microseconds. It never changes.
+    pub arrival_us: i64
+    /// What the operator said that the pictures are later than those of recorded cameras.
+    pub delay_ms: Option<i64>
+    pub spread_us: u64
+    pub drift_us: u64
+    /// The sender's clock jumped so often. Null-free: 0 when it never did.
+    pub jumps: u64
+    /// Movie time and pictures that this covers.
+    pub length_us: u64
+    pub pictures: u64
+    /// False while the recording goes on.
+    pub finished: bool
+}
+
+pub fn arrival_sheet_path(movie: str) -> str { "${movie}${ARRIVAL_SUFFIX}" }
+
+/// Nothing for text of another shape or with numbers that contradict each other.
+pub fn read_arrival_sheet(text: str) -> Option<ArrivalSheet> {
+    let .Ok(s) = (try std.json.decode<ArrivalSheet>(text)) else { return .None }
+    let hour: i64 = 3_600_000_000
+    if s.version != 1 || !valid_session_id(s.session) || s.input == 0 || s.file.is_empty() || s.file.contains("/") || s.file.starts_with(".") { return .None }
+    if s.width == 0 || s.height == 0 || s.width > 8192 || s.height > 8192 { return .None }
+    if s.arrival_us < -hour || s.arrival_us > 1000 * hour || s.length_us > (1000 * hour).to_u64() { return .None }
+    if s.spread_us > hour.to_u64() || s.drift_us > hour.to_u64() { return .None }
+    if s.delay_ms is .Some(d) && (d < -MAX_DIRECT_DELAY_MS || d > MAX_DIRECT_DELAY_MS) { return .None }
+    .Some(s.clone())
+}
+
+pub const MAX_DIRECT_DELAY_MS: i64 = 10_000
+
+/// Session time of the movie's first picture, or nothing if nobody said how long the way is.
+pub fn ArrivalSheet.start_us(s: ArrivalSheet) -> Option<i64> {
+    let delay = s.delay_ms ?? return .None
+    .Some(s.arrival_us - delay * 1000)
+}
+
+/// Show frames by which a picture may be early or late: what was measured, and one for rounding on either side.
+pub fn ArrivalSheet.uncertain_frames(s: ArrivalSheet, fps_num: u64, fps_den: u64) -> u64 {
+    let us = s.spread_us + s.drift_us
+    (us * fps_num + fps_den * 1_000_000 - 1) / (fps_den * 1_000_000) + 1
+}

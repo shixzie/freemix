@@ -1,0 +1,426 @@
+namespace freemix_studio_main
+
+// The Control Surfaces page without a window or a socket (RC-005): which
+// controller is set up, what its controls do, and binding a control that was
+// moved. The bindings belong to the station, not to the project. The link
+// fills in the version of the file that each edit was made from.
+
+priv const SP_FIRST: i64 = 3301
+priv const SP_REFRESH: i64 = 3301
+priv const SP_PROFILE: i64 = 3302
+priv const SP_ADD: i64 = 3303
+priv const SP_REMOVE: i64 = 3304
+priv const SP_LEARN: i64 = 3305
+priv const SP_BIND: i64 = 3306
+priv const SP_UNBIND: i64 = 3307
+priv const SP_LAST: i64 = 3399
+
+priv const SURFACE_PAGE_AGAIN_MS: u64 = 5_000
+
+/// From the session. `status` holds every row once `current` is true.
+priv struct SurfacePageData {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    current: bool = false
+    status: Option<freemix.protocol.SurfaceDeskMessage> = .None
+}
+
+/// One line of the control menu: a control that was just moved, or a binding.
+@derive(Eq, Show)
+priv struct SurfacePick { heard: bool, kind: str, control: str }
+
+/// What a control could do: the kind of binding and its target.
+@derive(Eq, Show)
+priv struct SurfaceUse { kind: str, target: str }
+
+@derive(Eq, Show)
+priv enum SurfacePageOutcome { Done, Refused { issue: str }, Unsent, Unknown }
+
+priv struct SurfacePageState {
+    /// MIDI name of the controller on the page.
+    midi: str = ""
+    profile: str = ""
+    role: str = "audio"
+    /// How many of the show's first inputs a profile leaves out.
+    skip: u64 = 0
+    pick: Option<SurfacePick> = .None
+    use: Option<SurfaceUse> = .None
+    /// Instead of `use`, for whatever the menu does not have.
+    typed: str = ""
+    flight: Option<u64> = .None
+    tokens: u64 = 0
+    epoch: u64 = 0
+    again: i64 = 0
+    again_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+}
+
+priv struct SurfacePageOrder { token: u64, action: freemix.protocol.SurfaceDeskAction }
+
+priv const SURFACE_PAGE_ROLES: [str; 3] = ["audio", "replay", "operator"]
+
+priv fn surface_page_none() -> freemix.ui.GuideText { freemix.ui.guide_text("", "") }
+
+priv fn surface_page_device(s: SurfacePageState, data: SurfacePageData) -> Option<freemix.protocol.SurfaceDeskDevice> {
+    let .Some(status) = data.status else { return .None }
+    for d in status.devices { if !d.midi.is_empty() && d.midi == s.midi { return .Some(d.clone()) } }
+    .None
+}
+
+/// Controllers in the file and those plugged in, each once.
+priv fn surface_page_midis(data: SurfacePageData) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(status) = data.status else { return out }
+    for d in status.devices { if !d.midi.is_empty() && !out.contains(d.midi) { out.push(d.midi.clone()) } }
+    if status.ports is .Some(ports) { for name in ports { if !out.contains(name) { out.push(name.clone()) } } }
+    out
+}
+
+/// The id of this controller in the file, or an unused one.
+priv fn surface_page_id(s: SurfacePageState, data: SurfacePageData) -> str {
+    if surface_page_device(s, data) is .Some(d) { return d.id.clone() }
+    for n in 1..100u64 {
+        let id = "surface-${n}"
+        if data.status is .Some(status) && status.devices.any({ d => d.id == id }) { continue }
+        return id
+    }
+    "surface"
+}
+
+priv fn surface_page_learning(s: SurfacePageState, data: SurfacePageData) -> bool {
+    data.status is .Some(status) && !s.midi.is_empty() && status.learning == .Some(s.midi.clone())
+}
+
+/// What was moved comes first, then the bindings of this controller.
+priv fn surface_page_picks(s: SurfacePageState, data: SurfacePageData) -> Vec<SurfacePick> {
+    let out: Vec<SurfacePick> = []
+    let .Some(status) = data.status else { return out }
+    if surface_page_learning(s, data) { for h in status.heard { out.push(SurfacePick { heard: true, kind: h.kind.clone(), control: h.control.clone() }) } }
+    if surface_page_device(s, data) is .Some(d) {
+        for r in status.rows { if r.device == d.id { out.push(SurfacePick { heard: false, kind: r.kind.clone(), control: r.control.clone() }) } }
+    }
+    out
+}
+
+priv fn surface_page_heard(p: SurfacePick, data: SurfacePageData) -> Option<freemix.protocol.SurfaceDeskHeard> {
+    if !p.heard { return .None }
+    let .Some(status) = data.status else { return .None }
+    for h in status.heard { if h.control == p.control { return .Some(h.clone()) } }
+    .None
+}
+
+priv fn surface_page_row(s: SurfacePageState, p: SurfacePick, data: SurfacePageData) -> Option<freemix.protocol.SurfaceDeskRow> {
+    let .Some(d) = surface_page_device(s, data) else { return .None }
+    let .Some(status) = data.status else { return .None }
+    for r in status.rows { if r.device == d.id && r.control == p.control && (p.heard || r.kind == p.kind) { return .Some(r.clone()) } }
+    .None
+}
+
+/// What the chosen control can do. A moved button can also be a lamp or a pad.
+priv fn surface_page_uses(p: SurfacePick, inputs: Vec<(u64, str)>) -> Vec<SurfaceUse> {
+    let out: Vec<SurfaceUse> = []
+    let kinds: Vec<str> = if !p.heard { [p.kind.clone()] } else if p.kind == "button" { ["button", "lamp", "pad"] } else if p.kind == "encoder" { ["encoder", "wheel"] } else { [p.kind.clone()] }
+    for kind in kinds {
+        let k = kind.clone()
+        match kind {
+            "fader" | "encoder" => {
+                for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "strip.${i.0}" }) }
+                for n in 1..8u64 { out.push(SurfaceUse { kind: k.clone(), target: "aux.${n}" }) }
+                out.push(SurfaceUse { kind: k, target: "master" })
+            }
+            "button" => {
+                for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "mute.strip.${i.0}" }) }
+                for t in ["mute.master", "replay.play-pause", "replay.previous", "replay.next", "replay.mark-in", "replay.mark-out", "replay.create"] { out.push(SurfaceUse { kind: k.clone(), target: t.clone() }) }
+            }
+            "lamp" => {
+                for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "on-air.${i.0}" }) }
+                for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "mute.strip.${i.0}" }) }
+                for t in ["recording", "replay.playing.selected"] { out.push(SurfaceUse { kind: k.clone(), target: t.clone() }) }
+            }
+            "pad" => for i in inputs { out.push(SurfaceUse { kind: k.clone(), target: "input.${i.0}" }) }
+            "wheel" => for t in ["jog", "shuttle"] { out.push(SurfaceUse { kind: k.clone(), target: t.clone() }) }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn surface_page_choose(mut s: SurfacePageState, data: SurfacePageData, midi: str) {
+    if s.midi == midi { return }
+    s.midi = midi.clone()
+    s.pick = .None
+    s.use = .None
+    s.typed = ""
+    s.again = 0
+    s.note = surface_page_none()
+    if surface_page_device(s, data) is .Some(d) { s.role = d.role.clone() }
+}
+
+priv fn surface_page_choose_pick(mut s: SurfacePageState, data: SurfacePageData, pick: SurfacePick) {
+    if s.pick == .Some(pick.clone()) { return }
+    s.pick = .Some(pick.clone())
+    s.typed = ""
+    // An existing binding begins with what it does.
+    s.use = if surface_page_row(s, pick, data) is .Some(r) { .Some(SurfaceUse { kind: r.kind.clone(), target: r.target.clone() }) } else { .None }
+}
+
+/// Follows the session. Call once per pass, before any press.
+priv fn surface_page_sync(mut s: SurfacePageState, data: SurfacePageData, now_ms: u64) {
+    if s.epoch != data.epoch || !data.online {
+        s.epoch = data.epoch
+        if s.flight.is_some() { surface_page_unsure(mut s) }
+    }
+    if now_ms >= s.again_until { s.again = 0 }
+    let .Some(status) = data.status else { return }
+    if s.profile.is_empty() && !status.profiles.is_empty() { s.profile = status.profiles[0].clone() }
+    let midis = surface_page_midis(data)
+    if !midis.contains(s.midi) { surface_page_choose(mut s, data, if midis.is_empty() { "" } else { midis[0].clone() }) }
+    let picks = surface_page_picks(s, data)
+    if s.pick is .Some(p) {
+        // Learned until just now, and bound since: go on with the binding.
+        if !picks.contains(p) { s.pick = .None }
+    }
+    if s.pick.is_none() && !picks.is_empty() { surface_page_choose_pick(mut s, data, picks[0].clone()) }
+}
+
+priv fn surface_page_unsure(mut s: SurfacePageState) {
+    s.flight = .None
+    s.note = freemix.ui.guide_text("The answer was lost. The page shows what is set up now.", "Se perdió la respuesta. La página muestra lo que hay ahora.")
+}
+
+/// Why no control works now, or "".
+priv fn surface_page_blocked(s: SurfacePageState, data: SurfacePageData) -> freemix.ui.GuideText {
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if !data.online { return freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") }
+    if !((data.role ?? .Viewer) is .Operator | .Admin) { return freemix.ui.guide_text("Only an operator or administrator can set up controllers.", "Solo un operador o administrador puede configurar controladores.") }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last action.", "Esperando la última acción.") }
+    if data.status.is_none() || !data.current { return freemix.ui.guide_text("Reading the controllers.", "Leyendo los controladores.") }
+    surface_page_none()
+}
+
+priv fn surface_page_plan(s: SurfacePageState, data: SurfacePageData, tag: i64) -> Result<freemix.protocol.SurfaceDeskAction, freemix.ui.GuideText> {
+    let why = surface_page_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    if s.midi.is_empty() { return .Err(freemix.ui.guide_text("Plug in a MIDI controller first.", "Conecta antes un controlador MIDI.")) }
+    let version: str = ""
+    let device = surface_page_device(s, data)
+    let absent = freemix.ui.guide_text("This controller is not set up yet.", "Este controlador aún no está configurado.")
+    let nothing = freemix.ui.guide_text("Press Learn and move a control, or choose a binding.", "Pulsa Aprender y mueve un control, o elige una asignación.")
+    let id = surface_page_id(s, data)
+    match tag {
+        SP_PROFILE => {
+            if s.profile.is_empty() { return .Err(freemix.ui.guide_text("Choose a layout.", "Elige una disposición.")) }
+            .Ok(.Profile { version, profile: s.profile.clone(), id, midi: s.midi.clone(), operator: s.role == "operator", skip: s.skip.to_u32() })
+        }
+        SP_ADD => {
+            if device is .Some(d) && d.role == s.role { return .Err(freemix.ui.guide_text("It is set up with this access already.", "Ya está configurado con este acceso.")) }
+            .Ok(.Device { version, id, midi: s.midi.clone(), role: s.role.clone() })
+        }
+        SP_REMOVE => {
+            if device.is_none() { return .Err(absent) }
+            .Ok(.Remove { version, id })
+        }
+        SP_LEARN => .Ok(if surface_page_learning(s, data) { .LearnEnd } else { .Learn { midi: s.midi.clone() } })
+        SP_UNBIND => {
+            let .Some(p) = s.pick else { return .Err(nothing) }
+            let .Some(row) = surface_page_row(s, p, data) else { return .Err(freemix.ui.guide_text("This control does nothing yet.", "Este control aún no hace nada.")) }
+            .Ok(.Unbind { version, device: row.device.clone(), kind: row.kind.clone(), control: row.control.clone() })
+        }
+        SP_BIND => {
+            if device.is_none() { return .Err(freemix.ui.guide_text("Add the controller first.", "Añade antes el controlador.")) }
+            let .Some(p) = s.pick else { return .Err(nothing) }
+            let heard = surface_page_heard(p, data)
+            if heard is .Some(h) && !h.sure {
+                return .Err(if h.kind == "encoder" { freemix.ui.guide_text("Turn it in both directions first.", "Gíralo antes en los dos sentidos.") } else { freemix.ui.guide_text("Move it further first.", "Muévelo antes un poco más.") })
+            }
+            let use: SurfaceUse = if !s.typed.is_empty() { SurfaceUse { kind: p.kind.clone(), target: s.typed.clone() } } else {
+                let .Some(chosen) = s.use else { return .Err(freemix.ui.guide_text("Choose what it does.", "Elige qué hace.")) }
+                chosen.clone()
+            }
+            let row = freemix.protocol.SurfaceDeskRow { device: id, kind: use.kind.clone(), control: p.control.clone(), target: use.target.clone() }
+            // What the binding has beside its target stays.
+            if surface_page_row(s, SurfacePick { heard: false, kind: use.kind.clone(), control: p.control.clone() }, data) is .Some(old) {
+                if old.target == row.target { return .Err(freemix.ui.guide_text("It does that already.", "Ya hace eso.")) }
+                row = freemix.protocol.SurfaceDeskRow { target: use.target.clone(), ..old.clone() }
+            } else if heard is .Some(h) {
+                row.touch = if use.kind == "fader" { h.touch.clone() } else { "" }
+                // A fader that feels a finger has a motor; without one it ignores what is sent.
+                row.motor = !row.touch.is_empty()
+                row.style = if use.kind is "encoder" | "wheel" { h.style.clone() } else { "" }
+            }
+            if (try row.validate()).is_err() { return .Err(freemix.ui.guide_text("The typed target is not valid.", "El destino escrito no es válido.")) }
+            .Ok(.Bind { version, row })
+        }
+        _ => .Err(why)
+    }
+}
+
+/// Why a button is off, or "".
+priv fn surface_page_off(s: SurfacePageState, data: SurfacePageData, tag: i64) -> freemix.ui.GuideText {
+    if tag == SP_REFRESH { return surface_page_none() }
+    match surface_page_plan(s, data, tag) { .Ok(_) => surface_page_none(), .Err(why) => why }
+}
+
+/// What a press sends, if anything. Losing bindings takes two presses.
+priv fn surface_page_press(mut s: SurfacePageState, data: SurfacePageData, tag: i64, now_ms: u64) -> Option<SurfacePageOrder> {
+    let action = match surface_page_plan(s, data, tag) {
+        .Ok(value) => value,
+        .Err(why) => { s.note = why; return .None }
+    }
+    let loses = tag == SP_REMOVE || (tag == SP_PROFILE && surface_page_device(s, data).is_some())
+    if loses && (s.again != tag || now_ms >= s.again_until) {
+        s.again = tag
+        s.again_until = now_ms.saturating_add(SURFACE_PAGE_AGAIN_MS)
+        s.note = freemix.ui.guide_text("Press again to lose every binding of this controller.", "Pulsa otra vez para perder todas las asignaciones de este controlador.")
+        return .None
+    }
+    s.again = 0
+    s.tokens += 1
+    s.flight = .Some(s.tokens)
+    s.note = surface_page_none()
+    .Some(SurfacePageOrder { token: s.tokens, action })
+}
+
+/// False: nobody waits for this answer.
+priv fn surface_page_answer(mut s: SurfacePageState, token: u64, outcome: SurfacePageOutcome) -> bool {
+    if s.flight != .Some(token) { return false }
+    s.flight = .None
+    match outcome {
+        .Done => {
+            s.note = freemix.ui.guide_text("Done.", "Hecho.")
+            s.typed = ""
+        }
+        .Unsent => s.note = freemix.ui.guide_text("It was not sent. Try again.", "No se envió. Inténtalo de nuevo."),
+        .Unknown => surface_page_unsure(mut s),
+        .Refused { issue } => s.note = match issue {
+            "surface_changed" => freemix.ui.guide_text("Somebody else changed the bindings first. Look, and press again.", "Otra persona cambió antes las asignaciones. Míralas y pulsa otra vez."),
+            "not_found" => freemix.ui.guide_text("It was removed already.", "Ya se había quitado."),
+            "unavailable" => freemix.ui.guide_text("The server was started without a control surface file.", "El servidor se inició sin archivo de superficies de control."),
+            "permission_denied" => freemix.ui.guide_text("Only an operator or administrator can set up controllers.", "Solo un operador o administrador puede configurar controladores."),
+            "invalid_surface" => freemix.ui.guide_text("This control cannot do that, or the controller's access does not allow it.", "Este control no puede hacer eso, o el acceso del controlador no lo permite."),
+            _ => freemix.ui.guide_text("The server refused it.", "El servidor lo rechazó."),
+        },
+    }
+    true
+}
+
+/// What the page says about the controller and its file.
+priv fn surface_page_line(s: SurfacePageState, data: SurfacePageData) -> freemix.ui.GuideText {
+    let why = surface_page_blocked(s, data)
+    if !why.en.is_empty() && s.flight.is_none() { return why }
+    let .Some(status) = data.status else { return why }
+    if surface_page_learning(s, data) { return freemix.ui.guide_text("Learning: move one control. This controller moves nothing meanwhile.", "Aprendiendo: mueve un control. Entretanto este controlador no mueve nada.") }
+    if status.file == "conflict" { return freemix.ui.guide_text("The file was changed outside. New edits work until the server ends and are not saved.", "El archivo se cambió por fuera. Los cambios nuevos valen hasta cerrar el servidor y no se guardan.") }
+    if status.file == "failed" { return freemix.ui.guide_text("The bindings work but could not be saved.", "Las asignaciones funcionan, pero no se pudieron guardar.") }
+    if !status.running { return freemix.ui.guide_text("The controllers could not be opened.", "No se pudieron abrir los controladores.") }
+    if status.ports.is_none() { return freemix.ui.guide_text("Looking for controllers.", "Buscando controladores.") }
+    if s.midi.is_empty() { return freemix.ui.guide_text("No MIDI controller is plugged in.", "No hay ningún controlador MIDI conectado.") }
+    let .Some(d) = surface_page_device(s, data) else { return freemix.ui.guide_text("Not set up yet.", "Sin configurar.") }
+    if d.connected { freemix.ui.guide_text("Connected.", "Conectado.") } else { freemix.ui.guide_text("Not connected.", "Desconectado.") }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+priv fn surface_page_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        SP_PROFILE => (freemix.ui.guide_text("Use layout", "Usar disposición"), freemix.ui.guide_text("Sets the controller up with this layout for the show's inputs. Replaces its bindings.", "Configura el controlador con esta disposición para las entradas. Sustituye sus asignaciones.")),
+        SP_ADD => (freemix.ui.guide_text("Add or set access", "Añadir o fijar acceso"), freemix.ui.guide_text("Adds the controller without bindings, or changes what it may reach.", "Añade el controlador sin asignaciones, o cambia a qué puede acceder.")),
+        SP_REMOVE => (freemix.ui.guide_text("Remove controller", "Quitar controlador"), freemix.ui.guide_text("Press twice. Forgets the controller and its bindings.", "Pulsa dos veces. Olvida el controlador y sus asignaciones.")),
+        SP_LEARN => (freemix.ui.guide_text("Learn or stop learning", "Aprender o dejar de aprender"), freemix.ui.guide_text("Listens for a control that you move. The controller moves nothing meanwhile.", "Escucha el control que muevas. Entretanto el controlador no mueve nada.")),
+        SP_BIND => (freemix.ui.guide_text("Bind control", "Asignar control"), freemix.ui.guide_text("Makes the chosen control do this, at once.", "Hace que el control elegido haga esto, al instante.")),
+        SP_UNBIND => (freemix.ui.guide_text("Remove binding", "Quitar asignación"), freemix.ui.guide_text("The chosen control does nothing afterwards.", "El control elegido deja de hacer nada.")),
+        _ => (freemix.ui.guide_text("Refresh controllers", "Leer controladores"), freemix.ui.guide_text("Reads the controllers again.", "Vuelve a leer los controladores.")),
+    }
+}
+
+priv const SURFACE_PAGE_IDS: [(str, i64); 7] = [("surface.refresh", SP_REFRESH), ("surface.profile", SP_PROFILE), ("surface.add", SP_ADD), ("surface.remove", SP_REMOVE),
+    ("surface.learn", SP_LEARN), ("surface.bind", SP_BIND), ("surface.unbind", SP_UNBIND)]
+priv const GUIDE_SURFACE_FIELDS: [str; 7] = ["surface.device", "surface.layout", "surface.first", "surface.access", "surface.control", "surface.use", "surface.typed"]
+
+priv fn surface_page_guides(mut o: Vec<GuideEntry>) {
+    for row in SURFACE_PAGE_IDS {
+        let (title, help) = surface_page_words(row.1)
+        guide_add(mut o, row.0, row.1, 1, .Open, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn surface_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "surface.device", .Open, "Controller", "Controlador", "Controllers that are set up or plugged in.", "Controladores configurados o conectados.")
+    guide_field(mut o, "surface.layout", .Open, "Ready-made layout", "Disposición preparada", "Made from public descriptions of each controller. Check it on yours.", "Hecha con descripciones públicas de cada controlador. Compruébala en el tuyo.")
+    guide_field(mut o, "surface.first", .Open, "First input of the layout", "Primera entrada de la disposición", "A second controller can take the inputs after the first eight.", "Un segundo controlador puede usar las entradas después de las ocho primeras.")
+    guide_field(mut o, "surface.access", .Open, "What the controller may reach", "A qué puede acceder el controlador", "Mixer, replay, or both and shortcuts.", "Mezclador, repetición, o ambos y atajos.")
+    guide_field(mut o, "surface.control", .Open, "Control or binding", "Control o asignación", "Controls you just moved come first.", "Primero aparecen los controles que acabas de mover.")
+    guide_field(mut o, "surface.use", .Open, "What the control does", "Qué hace el control", "Nothing changes until you press Bind control.", "Nada cambia hasta que pulses Asignar control.")
+    guide_field(mut o, "surface.typed", .Open, "Another target", "Otro destino", "Such as shortcut.3 or bus.2. Empty: the menu above counts.", "Como shortcut.3 o bus.2. Vacío: vale el menú de arriba.")
+}
+
+priv fn surface_page_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Controllers", SP_REFRESH), menu_row("Learn or Stop Learning", SP_LEARN), menu_row("Bind Control", SP_BIND), menu_row("Remove Binding", SP_UNBIND)].to_vec()
+}
+
+priv fn surface_kind_word(kind: str) -> freemix.ui.GuideText {
+    match kind {
+        "fader" => freemix.ui.guide_text("Fader", "Fader"), "button" => freemix.ui.guide_text("Button", "Botón"), "lamp" => freemix.ui.guide_text("Lamp", "Luz"),
+        "encoder" => freemix.ui.guide_text("Knob", "Rueda"), "wheel" => freemix.ui.guide_text("Jog wheel", "Rueda de avance"), "pad" => freemix.ui.guide_text("Pad", "Pad"),
+        _ => freemix.ui.guide_text("Display", "Pantalla"),
+    }
+}
+
+priv fn surface_input_name(id: str, inputs: Vec<(u64, str)>) -> str {
+    for i in inputs { if "${i.0}" == id { return i.1.clone() } }
+    id.clone()
+}
+
+/// A target in words. What has none is shown as it is in the file.
+priv fn surface_target_word(kind: str, target: str, inputs: Vec<(u64, str)>) -> freemix.ui.GuideText {
+    let last = target.split(".")
+    let name = surface_input_name(last[last.len() - 1], inputs)
+    if target.starts_with("mute.strip.") { return freemix.ui.guide_text("Mute ${name}", "Silenciar ${name}") }
+    if target.starts_with("strip.") { return freemix.ui.guide_text("Level of ${name}", "Nivel de ${name}") }
+    if target.starts_with("on-air.") { return freemix.ui.guide_text("${name} is on air", "${name} está en antena") }
+    if target.starts_with("input.") { return freemix.ui.guide_text("Preview and tally of ${name}", "Previo y tally de ${name}") }
+    if target.starts_with("aux.") { return freemix.ui.guide_text("Level of aux ${last[last.len() - 1]}", "Nivel del auxiliar ${last[last.len() - 1]}") }
+    match target {
+        "master" => freemix.ui.guide_text("Master level", "Nivel general"),
+        "mute.master" => freemix.ui.guide_text("Mute master", "Silenciar general"),
+        "recording" => freemix.ui.guide_text("Recording", "Grabando"),
+        "jog" => freemix.ui.guide_text("Jog the replay", "Avanzar la repetición"),
+        "shuttle" => freemix.ui.guide_text("Shuttle the replay", "Velocidad de la repetición"),
+        "replay.play-pause" => freemix.ui.guide_text("Replay play or pause", "Repetición: reproducir o pausar"),
+        "replay.previous" => freemix.ui.guide_text("Previous replay event", "Repetición anterior"),
+        "replay.next" => freemix.ui.guide_text("Next replay event", "Repetición siguiente"),
+        "replay.mark-in" => freemix.ui.guide_text("Replay mark in", "Repetición: marcar entrada"),
+        "replay.mark-out" => freemix.ui.guide_text("Replay mark out", "Repetición: marcar salida"),
+        "replay.create" => freemix.ui.guide_text("Create replay event", "Crear repetición"),
+        "replay.playing.selected" => freemix.ui.guide_text("Replay is playing", "Repetición en marcha"),
+        _ => freemix.ui.guide_text(target, target),
+    }
+}
+
+priv fn surface_use_title(u: SurfaceUse, inputs: Vec<(u64, str)>, lang: freemix.ui.GuideLanguage) -> str {
+    "${surface_kind_word(u.kind).pick(lang)}: ${surface_target_word(u.kind, u.target, inputs).pick(lang)}"
+}
+
+priv fn surface_pick_title(s: SurfacePageState, data: SurfacePageData, p: SurfacePick, inputs: Vec<(u64, str)>, lang: freemix.ui.GuideLanguage) -> str {
+    let what = "${surface_kind_word(p.kind).pick(lang)} ${p.control}"
+    if p.heard { return "${freemix.ui.guide_text("Moved", "Movido").pick(lang)}: ${what}" }
+    let .Some(row) = surface_page_row(s, p, data) else { return what }
+    "${what}: ${surface_target_word(row.kind, row.target, inputs).pick(lang)}"
+}
+
+priv fn surface_role_word(role: str) -> freemix.ui.GuideText {
+    match role {
+        "audio" => freemix.ui.guide_text("Mixer only", "Solo mezclador"),
+        "replay" => freemix.ui.guide_text("Replay only", "Solo repetición"),
+        _ => freemix.ui.guide_text("Mixer, replay and shortcuts", "Mezclador, repetición y atajos"),
+    }
+}
+
+priv fn surface_profile_word(name: str) -> str {
+    match name {
+        "mackie-control" => "Mackie Control Universal", "mackie-extender" => "Mackie Control XT", "x-touch" => "X-Touch (Mackie Control)",
+        "apc-mini" => "APC mini", "launchpad" => "Launchpad", "dj-jog" => "DJ jog wheel", "shuttle" => "ShuttlePRO, ShuttleXpress (Linux)", _ => name.clone(),
+    }
+}

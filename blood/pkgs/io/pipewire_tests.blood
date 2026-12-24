@@ -1,0 +1,219 @@
+namespace freemix.io
+
+priv fn pwt_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = try out.push_hex_decoded(text)
+    out
+}
+
+priv fn pwt_consumer() -> PipewireClient fails { PipewireFault } {
+    let c = PipewireClient.open([("application.name", "FreeMix")])
+    c.create_node(PipewireNodeSpec { output: false, props: [("node.name", "freemix-screen")],
+        ports: [PipewirePortSpec { name: "input", offers: [pipewire_picture_wish(320, 240, 25)] }] })?
+    move c
+}
+
+/// Every event but the announcements, one word and its numbers each. Descriptors are numbered from 100.
+priv fn pwt_replay(step: u64) -> (Vec<str>, PipewireClient) fails { PipewireFault } {
+    let c = pwt_consumer()?
+    let words: Vec<str> = []
+    let next = 100i32
+    for (fds, text) in pipewire_negotiation() {
+        let bytes = pwt_hex(text)
+        for _ in 0..fds { c.inbox.fds.push(next); next += 1 }
+        let at = 0u64
+        while at < bytes.len() {
+            let end = std.num.min<u64>(bytes.len(), at + step)
+            c.inbox.bytes.push_bytes(bytes[at..end])
+            at = end
+            loop {
+                let spare: Vec<i32> = []
+                let .Some(event) = c.next(mut spare)? else { break }
+                match event {
+                    .Memory { id, kind, fd } => words.push("memory ${id} ${kind} fd${fd}"),
+                    .Peer { node, signal, activation } => words.push("peer ${node} fd${signal} ${activation.memory}+${activation.size}"),
+                    .Bound { id } => words.push("bound ${id}"),
+                    .Transport { wake, answer, activation } => words.push("transport fd${wake} fd${answer} ${activation.memory}+${activation.size}"),
+                    .NodeArea { kind, area } => words.push("node area ${kind} ${area.memory}@${area.offset}+${area.size}"),
+                    .PortArea { port, mix, kind, area } => words.push("port area ${port}/${mix} ${kind} ${area.memory}+${area.size}"),
+                    .Command { id } => words.push("command ${id}"),
+                    .Format { format, .. } => if format is .Some(f) && pipewire_picture_format(f) is .Some(v) {
+                        words.push("format ${v.format} ${v.width}x${v.height}")
+                    },
+                    .Buffers { port, mix, rows } => {
+                        words.push("buffers ${port}/${mix} ${rows.len()} of ${rows[0].data.size} chunk ${rows[0].chunk}")
+                    },
+                    _ => (),
+                }
+                continue
+            }
+        }
+    }
+    (words, c)
+}
+
+test "pipewire: a recorded negotiation gives memory, format, buffers and start, however the bytes are cut" {
+    let (words, c) = pwt_replay(1_000_000)?
+    // Worked out from the same bytes by a decoder that shares no code with this one.
+    assert words == [
+        "memory 0 2 fd100",
+        "peer 52 fd101 0+2312",
+        "bound 52",
+        "transport fd103 fd102 0+2312",
+        "node area 3 0@560+160",
+        "node area 7 0@560+1688",
+        "format 8 320x240",
+        "memory 1 2 fd104",
+        "buffers 0/0 8 of 307200 chunk 56",
+        "peer 52 fd-1 4294967295+0",
+        "memory 2 2 fd105",
+        "peer 49 fd106 2+2312",
+        "node area 7 2@560+1688",
+        "memory 3 2 fd107",
+        "port area 0/0 1 3+8",
+        "command 2",
+    ].to_vec()
+    assert c.node_id == 52
+    for step in [1u64, 7, 64, 1000] {
+        let (cut, _) = pwt_replay(step)?
+        assert cut == words
+    }
+    // The descriptors were used up in order, and none is left over.
+    assert c.inbox.fds.is_empty() && c.inbox.bytes.is_empty()
+}
+
+priv fn pwt_body(values: [u64]) -> PipewireWriter {
+    let w = PipewireWriter {}
+    w.begin()
+    pwt_ints(mut w, values)
+    w
+}
+
+/// One message from the server with a struct body, which this closes.
+priv fn pwt_say(mut c: PipewireClient, id: u64, opcode: u64, fds: u64, mut w: PipewireWriter) {
+    w.end()
+    c.inbox.bytes.push_bytes(pipewire_frame(id, opcode, 0, w.bytes, fds))
+}
+
+priv fn pwt_next(mut c: PipewireClient) -> Option<PipewireEvent> fails { PipewireFault } {
+    let spare: Vec<i32> = []
+    c.next(mut spare)?
+}
+
+priv fn pwt_ints(mut w: PipewireWriter, values: [u64]) { for v in values { w.int(v) } }
+
+test "pipewire: a ping is answered with its own numbers and an error keeps its sign" {
+    let c = pwt_consumer()?
+    c.outbox = []
+    pwt_say(mut c, 0, 2, 0, mut pwt_body([9, 77]))
+    assert pwt_next(mut c)?.is_none() && c.outbox.len() == 1
+    let q = PipewireInbox { bytes: c.outbox[0].bytes.clone() }
+    let .Some(pong) = q.next()? else { assert false; return }
+    let r = pipewire_reader(pong.body.clone())
+    r.enter()?
+    assert pong.id == 0 && pong.opcode == 3 && r.int()? == 9 && r.int()? == 77 && !r.more()
+    let w = pwt_body([3, 0, 0xffff_fffe])
+    w.text("no such object")
+    pwt_say(mut c, 0, 3, 0, mut w)
+    assert pwt_next(mut c)? == .Some(.Refused { object: 3, code: -2, text: "no such object" })
+}
+
+test "pipewire: hostile sizes, counts, depths and descriptors are refused by kind before anything is stored" {
+    // A length of 16 MiB in a header of 16 bytes.
+    let q = PipewireInbox { bytes: pwt_hex("00000000ffffff000000000000000000") }
+    assert (try q.next()) is .Err(.MessageSize { bytes: 0xff_ffff })
+    let few = PipewireInbox { bytes: pwt_hex("00000000000000060000000002000000"), fds: [5] }
+    assert (try few.next()) is .Err(.Descriptors)
+    let many = PipewireInbox { fds: Vec.filled(65, 3i32) }
+    assert (try many.next()) is .Err(.Descriptors)
+    for (counts, wanted) in [([65u64, 0, 0], 65u64), ([1u64, 17, 0], 17u64), ([1u64, 0, 17], 17u64), ([1u64, 0, 0], 0u64)] {
+        let c = pwt_consumer()?
+        let w = pwt_body([0, 0, 0, 0, counts[0], 0, 0, 4096, counts[1]])
+        if counts[1] == 0 { w.int(counts[2]) }
+        pwt_say(mut c, 3, 8, 0, mut w)
+        assert (try pwt_next(mut c)) is .Err(e) && e == (PipewireFault.TooMany { count: wanted })
+    }
+    // A plane of an unknown kind, and a chunk that does not fit into its area.
+    for (kind, area, fault) in [(3u64, 4096u64, PipewireFault.Unexpected { kind: 3 }), (1u64, 15u64, PipewireFault.Truncated)] {
+        let c = pwt_consumer()?
+        let w = pwt_body([0, 0, 0, 0, 1, 0, 0, area, 0, 1])
+        w.id(kind)
+        pwt_ints(mut w, [0, 0, 0, 16])
+        pwt_say(mut c, 3, 8, 0, mut w)
+        assert (try pwt_next(mut c)) is .Err(e) && e == fault
+    }
+    let deep = PipewireWriter {}
+    for _ in 0..20 { deep.begin() }
+    for _ in 0..20 { deep.end() }
+    let r = pipewire_reader(deep.bytes.clone())
+    let depth = 0u64
+    let fault: Option<PipewireFault> = .None
+    while fault.is_none() { if (try r.enter()) is .Err(e) { fault = .Some(e) } else { depth += 1 } }
+    assert fault == .Some(.TooDeep) && depth <= 16
+    // A text without its zero, and a descriptor that nobody sent.
+    let t = pipewire_reader(pwt_hex("04000000080000006162636400000000"))
+    assert (try t.text()) is .Err(.Text)
+    let f = pipewire_reader(pwt_hex("08000000120000000300000000000000"))
+    assert (try f.fd([4, 5])) is .Err(.Descriptors)
+    // Descriptors of a refused message are handed back to be closed.
+    let c = pwt_consumer()?
+    c.inbox.fds = [41, 42]
+    let two = pwt_body([])
+    two.fd(0)
+    two.fd(7)
+    pwt_say(mut c, 3, 0, 2, mut two)
+    let spare: Vec<i32> = []
+    assert (try c.next(mut spare)) is .Err(.Descriptors) && spare == [41i32, 42].to_vec()
+}
+
+test "pipewire: a recorded message cut short at any byte is refused or read, and never reads beyond" {
+    let whole = PipewireInbox { fds: [1, 2, 3, 4, 5, 6, 7, 8, 9] }
+    for (_, text) in pipewire_negotiation() { whole.bytes.push_bytes(pwt_hex(text)) }
+    let tried = 0u64
+    let refused = 0u64
+    loop {
+        whole.fds = [1, 2, 3, 4]
+        let .Some(m) = whole.next()? else { break }
+        let step = std.num.max<u64>(1, m.body.len() / 40)
+        let size = 0u64
+        while size < m.body.len() {
+            let c = pwt_consumer()?
+            c.inbox.fds = [1, 2, 3, 4]
+            c.inbox.bytes = pipewire_frame(m.id, m.opcode, 0, m.body[0..size], m.fds.len())
+            tried += 1
+            if (try pwt_next(mut c)).is_err() { refused += 1 }
+            size += step
+        }
+        continue
+    }
+    assert tried > 500 && refused > tried / 2
+}
+
+test "pipewire: a server that announces without end is cut off" {
+    let c = pwt_consumer()?
+    let fault: Option<PipewireFault> = .None
+    let id = 0u64
+    while fault.is_none() && id < 5000 {
+        let w = pwt_body([id, 7])
+        w.text("PipeWire:Interface:Node")
+        w.int(3)
+        w.pairs([("node.name", "n${id}")])
+        pwt_say(mut c, 2, 0, 0, mut w)
+        if (try pwt_next(mut c)) is .Err(e) { fault = .Some(e) }
+        id += 1
+    }
+    assert fault == .Some(.TooMany { count: PIPEWIRE_MAX_OBJECTS + 1 }) && c.globals.len() == PIPEWIRE_MAX_OBJECTS
+}
+
+test "pipewire: pixels keep their colours through any order, stride and crop, and short pictures are refused" {
+    // Two rows of two pixels with four spare bytes behind each row, as BGRx.
+    let bytes: Vec<u8> = [3, 2, 1, 0, 6, 5, 4, 0, 99, 99, 99, 99, 9, 8, 7, 0, 12, 11, 10, 0]
+    let v = PipewireRawVideo { format: PW_VIDEO_BGRX, width: 2, height: 2 }
+    assert pipewire_to_rgba(v, bytes, 12, 0, 0, 2, 2) == .Some([1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255].to_vec())
+    assert pipewire_to_rgba(v, bytes, 12, 1, 1, 1, 1) == .Some([10u8, 11, 12, 255].to_vec())
+    assert pipewire_to_rgba(v, bytes[0..19], 12, 0, 0, 2, 2).is_none()
+    assert pipewire_to_rgba(v, bytes, 7, 0, 0, 2, 2).is_none() && pipewire_to_rgba(v, bytes, 12, 1, 0, 2, 2).is_none()
+    let pixels: Vec<u8> = [1, 2, 3, 255]
+    pipewire_from_rgba(PW_VIDEO_BGRX, mut pixels)
+    assert pixels[0] == 3 && pixels[1] == 2 && pixels[2] == 1
+}

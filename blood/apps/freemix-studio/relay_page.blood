@@ -1,0 +1,380 @@
+namespace freemix_studio_main
+
+// The Capture Nodes page (IN-012): which other machines may send pictures to
+// this studio. What a control means and why it is off is decided here, without
+// AppKit and without a connection. The session is in `relay_page_link.blood`.
+//
+// Pairing is safe only if the operator compares the node's code with the one
+// on the node itself. So the page does not take a press on "approve" for an
+// answer: the start of the code must be typed from the other screen.
+
+priv const RN_FIRST: i64 = 3401
+priv const RN_REFRESH: i64 = 3401
+priv const RN_APPROVE: i64 = 3402
+priv const RN_REVOKE: i64 = 3403
+priv const RN_CAMERA: i64 = 3404
+priv const RN_SCREEN: i64 = 3405
+priv const RN_SOUND: i64 = 3406
+priv const RN_LAST: i64 = 3499
+
+priv const RELAY_PAGE_CONFIRM_MS: u64 = 4_000
+/// Sixteen digits are 64 bits: too many to make another key that begins alike.
+priv const RELAY_PAGE_DIGITS: u64 = 16
+priv const RELAY_PAGE_ROWS: u64 = 16
+
+/// `current` is false until the first answer, and after a change until the
+/// next one.
+priv struct RelayPageData {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    current: bool = false
+    code: str = ""
+    nodes: Vec<freemix.protocol.RelayDeskNode> = []
+    waiting: Vec<freemix.protocol.RelayDeskKnock> = []
+    revoked: Vec<str> = []
+}
+
+@derive(Eq, Show)
+priv enum RelayPageOutcome {
+    Done
+    /// `code` is the server's.
+    Refused { code: str }
+    /// It never left this computer.
+    Unsent
+    /// It may or may not have been done.
+    Unknown
+}
+
+priv struct RelayPageOrder { token: u64, action: freemix.protocol.RelayDeskAction }
+
+@derive(Copy, Eq, Show)
+priv enum RelayPageKind { Paired, Waiting, Revoked }
+
+@derive(Eq)
+priv struct RelayPageSure { tag: i64, code: str, node: str, until_ms: u64 }
+
+priv struct RelayPageState {
+    /// The whole code of the chosen node.
+    code: str = ""
+    name: str = ""
+    typed: str = ""
+    camera: bool = true
+    screen: bool = false
+    sound: bool = false
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    token: u64 = 0
+    out: Option<(u64, i64)> = .None
+    epoch: u64 = 0
+    // What the first of two presses was made on.
+    sure: Option<RelayPageSure> = .None
+}
+
+// ---- What is there -------------------------------------------------------
+
+priv fn relay_page_node(d: RelayPageData, code: str) -> Option<freemix.protocol.RelayDeskNode> {
+    for n in d.nodes { if n.code == code { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn relay_page_kind(d: RelayPageData, code: str) -> Option<RelayPageKind> {
+    if code.is_empty() { return .None }
+    if relay_page_node(d, code).is_some() { return .Some(.Paired) }
+    if (d.waiting.any { k => k.code == code }) { return .Some(.Waiting) }
+    if d.revoked.contains(code) { .Some(.Revoked) } else { .None }
+}
+
+/// Every node to choose from. Those that wait come first, the latest on top.
+priv fn relay_page_codes(d: RelayPageData) -> Vec<(str, RelayPageKind)> {
+    let out: Vec<(str, RelayPageKind)> = []
+    let i = d.waiting.len()
+    while i > 0 {
+        i -= 1
+        out.push((d.waiting[i].code.clone(), .Waiting))
+    }
+    for n in d.nodes { out.push((n.code.clone(), .Paired)) }
+    for code in d.revoked { if relay_page_kind(d, code) == .Some(.Revoked) { out.push((code.clone(), .Revoked)) } }
+    out
+}
+
+priv fn relay_page_choose(mut s: RelayPageState, d: RelayPageData, code: str) {
+    if s.code == code { return }
+    s.code = code.clone()
+    // A code typed for another node proves nothing about this one.
+    s.typed = ""
+    s.sure = .None
+    s.name = ""
+    s.camera = true
+    s.screen = false
+    s.sound = false
+    if relay_page_node(d, code) is .Some(n) {
+        s.name = n.node.clone()
+        s.camera = n.sources.contains(.Camera)
+        s.screen = n.sources.contains(.Screen)
+        s.sound = n.sources.contains(.ApplicationAudio)
+    }
+    s.note = freemix.ui.guide_text("", "")
+}
+
+/// Follows what the session brought. Call after every change and once a pass.
+priv fn relay_page_sync(mut s: RelayPageState, d: RelayPageData, now_ms: u64) {
+    if s.epoch != d.epoch {
+        s.epoch = d.epoch
+        if s.out.is_some() { relay_page_uncertain(mut s) }
+        s.sure = .None
+    }
+    if s.sure is .Some(sure) && now_ms >= sure.until_ms { s.sure = .None }
+    if !d.current || relay_page_kind(d, s.code).is_some() { return }
+    let rows = relay_page_codes(d)
+    let note = s.note.clone()
+    relay_page_choose(mut s, d, if rows.is_empty() { "" } else { rows[0].0.clone() })
+    s.note = note
+}
+
+priv fn relay_page_uncertain(mut s: RelayPageState) {
+    s.out = .None
+    s.note = freemix.ui.guide_text("The change may have been done. Check the list below.", "Puede que el cambio se haya hecho. Comprueba la lista abajo.")
+}
+
+// ---- Presses -------------------------------------------------------------
+
+/// Whether what was read from the node's screen is this code: all of it, or
+/// at least its first sixteen digits. Spaces and dashes do not matter.
+priv fn relay_page_matches(code: str, typed: str) -> bool {
+    let want = code.replace("-", "")
+    let got = std.text.ascii_lower_str(typed.replace("-", "").replace(" ", ""))
+    got.len() >= RELAY_PAGE_DIGITS && got.len() <= want.len() && want.starts_with(got)
+}
+
+priv fn relay_page_sources(s: RelayPageState) -> Vec<freemix.protocol.RelaySource> {
+    let out: Vec<freemix.protocol.RelaySource> = []
+    if s.camera { out.push(.Camera) }
+    if s.screen { out.push(.Screen) }
+    if s.sound { out.push(.ApplicationAudio) }
+    out
+}
+
+/// Why nothing can be read or changed, or empty text.
+priv fn relay_page_blocked(s: RelayPageState, d: RelayPageData) -> freemix.ui.GuideText {
+    if !d.online { return if d.problem.en.is_empty() { freemix.ui.guide_text("Not connected to the server yet.", "Todavía sin conexión con el servidor.") } else { d.problem.clone() } }
+    if d.role != .Some(.Admin) { return freemix.ui.guide_text("Needs an administrator key.", "Requiere una clave de administrador.") }
+    if !d.problem.en.is_empty() { return d.problem.clone() }
+    if s.out.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if !d.current { return freemix.ui.guide_text("Reading the capture nodes.", "Leyendo los nodos de captura.") }
+    if relay_page_kind(d, s.code).is_none() {
+        return freemix.ui.guide_text("No node has asked yet. Start one with this studio's code.", "Ningún nodo lo ha pedido aún. Inicia uno con el código de este estudio.")
+    }
+    freemix.ui.guide_text("", "")
+}
+
+/// Why a control is off, or empty text while it may be pressed.
+priv fn relay_page_off(s: RelayPageState, d: RelayPageData, tag: i64) -> freemix.ui.GuideText {
+    if tag == RN_REFRESH { return freemix.ui.guide_text("", "") }
+    let why = relay_page_blocked(s, d)
+    if !why.en.is_empty() { return why }
+    let kind = relay_page_kind(d, s.code)
+    if tag == RN_REVOKE && kind != .Some(.Paired) { return freemix.ui.guide_text("This node is not paired.", "Este nodo no está emparejado.") }
+    if tag != RN_APPROVE { return freemix.ui.guide_text("", "") }
+    if !freemix.protocol.valid_relay_node(s.name) {
+        return freemix.ui.guide_text("Give the node a name of letters, digits, - and _.", "Dale al nodo un nombre con letras, cifras, - y _.")
+    }
+    if relay_page_node(d, s.code) is .Some(n) {
+        if n.node != s.name { return freemix.ui.guide_text("This node is paired as ${n.node}. Revoke it to give it another name.", "Este nodo está emparejado como ${n.node}. Revócalo para darle otro nombre.") }
+        let same = n.sources.len() == relay_page_sources(s).len() && (relay_page_sources(s).all { k => n.sources.contains(k) })
+        if same { return freemix.ui.guide_text("Nothing to change.", "Nada que cambiar.") }
+    } else if !relay_page_matches(s.code, s.typed) {
+        return freemix.ui.guide_text("Type at least 16 digits of the code from the node's own screen.", "Escribe al menos 16 cifras del código que muestra el propio nodo.")
+    }
+    if relay_page_sources(s).is_empty() { return freemix.ui.guide_text("Allow at least one kind of source.", "Permite al menos un tipo de fuente.") }
+    freemix.ui.guide_text("", "")
+}
+
+// Whether this is the second press on the very same thing.
+priv fn relay_page_sure(mut s: RelayPageState, tag: i64, now_ms: u64) -> bool {
+    let again = s.sure is .Some(sure) && sure.tag == tag && sure.code == s.code && sure.node == s.name && now_ms < sure.until_ms
+    s.sure = if again { .None } else { .Some(RelayPageSure { tag, code: s.code.clone(), node: s.name.clone(), until_ms: now_ms.saturating_add(RELAY_PAGE_CONFIRM_MS) }) }
+    again
+}
+
+/// One press. `Some`: send this once.
+priv fn relay_page_press(mut s: RelayPageState, d: RelayPageData, tag: i64, now_ms: u64) -> Option<RelayPageOrder> {
+    let why = relay_page_off(s, d, tag)
+    if !why.en.is_empty() {
+        s.note = why
+        return .None
+    }
+    let action: freemix.protocol.RelayDeskAction = match tag {
+        RN_CAMERA => { s.camera = !s.camera; return .None }
+        RN_SCREEN => { s.screen = !s.screen; return .None }
+        RN_SOUND => { s.sound = !s.sound; return .None }
+        RN_APPROVE => {
+            let replace = d.nodes.any { n => n.node == s.name && n.code != s.code }
+            if replace && !relay_page_sure(mut s, tag, now_ms) {
+                s.note = freemix.ui.guide_text("Another node has this name. Press again to end its pairing and give the name to this one.",
+                    "Otro nodo tiene este nombre. Pulsa otra vez para terminar su emparejamiento y dárselo a este.")
+                return .None
+            }
+            .Approve { node: s.name.clone(), code: s.code.clone(), sources: relay_page_sources(s), replace }
+        }
+        RN_REVOKE => {
+            let .Some(n) = relay_page_node(d, s.code) else { return .None }
+            if !relay_page_sure(mut s, tag, now_ms) {
+                s.note = freemix.ui.guide_text("Press again to revoke ${n.node}. Its pictures leave the show at once.", "Pulsa otra vez para revocar ${n.node}. Sus imágenes salen del programa al instante.")
+                return .None
+            }
+            .Revoke { node: n.node.clone(), code: n.code.clone() }
+        }
+        _ => return .None,
+    }
+    s.sure = .None
+    s.token += 1
+    s.out = .Some((s.token, tag))
+    s.note = freemix.ui.guide_text("Sent. Waiting for the server.", "Enviado. Esperando al servidor.")
+    .Some(RelayPageOrder { token: s.token, action })
+}
+
+priv fn relay_page_answer(mut s: RelayPageState, token: u64, outcome: RelayPageOutcome) {
+    let .Some(out) = s.out else { return }
+    if out.0 != token { return }
+    s.out = .None
+    match outcome {
+        .Done => {
+            s.typed = ""
+            s.note = if out.1 == RN_REVOKE { freemix.ui.guide_text("Revoked. It stays refused until it is approved again.", "Revocado. Seguirá rechazado hasta que se apruebe otra vez.") }
+                else { freemix.ui.guide_text("Approved.", "Aprobado.") }
+        }
+        .Refused { code } => s.note = relay_page_refusal(code),
+        .Unsent => s.note = freemix.ui.guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
+        .Unknown => relay_page_uncertain(mut s),
+    }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// `code` is one that the server answers with.
+priv fn relay_page_refusal(code: str) -> freemix.ui.GuideText {
+    match code {
+        "node_taken" => freemix.ui.guide_text("Another node has this name by now.", "Otro nodo ya tiene este nombre."),
+        "code_used" => freemix.ui.guide_text("This node is paired under another name.", "Este nodo está emparejado con otro nombre."),
+        "relay_full" => freemix.ui.guide_text("No more nodes can be paired. Revoke one first.", "No caben más nodos. Revoca uno antes."),
+        "not_found" => freemix.ui.guide_text("This node is no longer paired.", "Este nodo ya no está emparejado."),
+        "not_waiting" => freemix.ui.guide_text("This node no longer waits. Start it again.", "Este nodo ya no espera. Inícialo otra vez."),
+        "conflict" => freemix.ui.guide_text("The list changed first. Check it and press again.", "La lista cambió antes. Compruébala y pulsa otra vez."),
+        "relay_storage" => freemix.ui.guide_text("The server cannot write its list of nodes.", "El servidor no puede escribir su lista de nodos."),
+        "unavailable" => freemix.ui.guide_text("This server has no sealed capture relay. Start it with --capture-relay and a private folder.",
+            "Este servidor no tiene un relé de captura sellado. Inícialo con --capture-relay y una carpeta privada."),
+        "permission_denied" | "forbidden" => freemix.ui.guide_text("This key may not manage capture nodes.", "Esta clave no puede gestionar nodos de captura."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many requests. Wait a moment.", "Demasiadas solicitudes. Espera un momento."),
+        _ => freemix.ui.guide_text("The server refused the change.", "El servidor rechazó el cambio."),
+    }
+}
+
+priv fn relay_page_short(code: str) -> str { if code.len() < 17 { code.clone() } else { "${code[0..17]}…" } }
+
+priv fn relay_page_kinds(sources: Vec<freemix.protocol.RelaySource>) -> freemix.ui.GuideText {
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    for s in sources {
+        match s {
+            .Camera => { en.push("cameras"); es.push("cámaras") }
+            .Screen => { en.push("screens"); es.push("pantallas") }
+            .ApplicationAudio => { en.push("application sound"); es.push("sonido de aplicaciones") }
+        }
+    }
+    freemix.ui.guide_text(std.text.join(en, ", "), std.text.join(es, ", "))
+}
+
+/// A node in the list to choose from. It is never named by its own claim.
+priv fn relay_page_title(d: RelayPageData, code: str, kind: RelayPageKind) -> freemix.ui.GuideText {
+    let short = relay_page_short(code)
+    match kind {
+        .Paired => {
+            let name = if relay_page_node(d, code) is .Some(n) { n.node.clone() } else { "" }
+            freemix.ui.guide_text("${name}   ${short}", "${name}   ${short}")
+        }
+        .Waiting => freemix.ui.guide_text("WAITING   ${short}", "ESPERA   ${short}"),
+        .Revoked => freemix.ui.guide_text("revoked   ${short}", "revocado   ${short}"),
+    }
+}
+
+/// The first line: the problem, or this studio's code for the nodes.
+priv fn relay_page_line(d: RelayPageData) -> freemix.ui.GuideText {
+    if !d.problem.en.is_empty() { return d.problem.clone() }
+    if d.code.is_empty() { return freemix.ui.guide_text("", "") }
+    freemix.ui.guide_text("This studio: ${d.code}", "Este estudio: ${d.code}")
+}
+
+/// The whole code of the chosen node, to compare.
+priv fn relay_page_chosen(s: RelayPageState, d: RelayPageData) -> freemix.ui.GuideText {
+    if relay_page_kind(d, s.code).is_none() { return freemix.ui.guide_text("", "") }
+    freemix.ui.guide_text("This node: ${s.code}", "Este nodo: ${s.code}")
+}
+
+/// Up to `room` lines about every node. The last one counts the rest.
+priv fn relay_page_lines(d: RelayPageData, room: u64) -> Vec<freemix.ui.GuideText> {
+    let out: Vec<freemix.ui.GuideText> = []
+    if room == 0 || !d.online { return out }
+    let rows = relay_page_codes(d)
+    let shown = if rows.len() > room { room - 1 } else { rows.len() }
+    for i in 0..shown {
+        let title = relay_page_title(d, rows[i].0, rows[i].1)
+        if relay_page_node(d, rows[i].0) is .Some(n) {
+            let kinds = relay_page_kinds(n.sources)
+            let called = if n.name.is_empty() || n.name == n.node { "" } else { " “${feed_page_plain(n.name)}”" }
+            out.push(if n.online { freemix.ui.guide_text("${title.en} · ONLINE${called}, offers ${n.offers} · may send ${kinds.en}", "${title.es} · EN LÍNEA${called}, ofrece ${n.offers} · puede enviar ${kinds.es}") }
+                else { freemix.ui.guide_text("${title.en} · offline · may send ${kinds.en}", "${title.es} · desconectado · puede enviar ${kinds.es}") })
+        } else { out.push(title) }
+    }
+    let rest = rows.len() - shown
+    if rest > 0 { out.push(freemix.ui.guide_text("and ${rest} more", "y ${rest} más")) }
+    out
+}
+
+/// Title and explanation of a button.
+priv fn relay_page_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        RN_APPROVE => (freemix.ui.guide_text("Approve node", "Aprobar nodo"), freemix.ui.guide_text("Lets this machine send the allowed sources. Compare its whole code with its own screen first.",
+            "Permite que este equipo envíe las fuentes marcadas. Antes compara su código completo con el de su pantalla.")),
+        RN_REVOKE => (freemix.ui.guide_text("Revoke node", "Revocar nodo"), freemix.ui.guide_text("Press twice. Ends the pairing at once, also while its picture is on air.",
+            "Pulsa dos veces. Termina el emparejamiento al instante, también si su imagen está al aire.")),
+        RN_CAMERA => (freemix.ui.guide_text("Cameras", "Cámaras"), freemix.ui.guide_text("Whether it may send cameras and microphones. Approve to use it.", "Si puede enviar cámaras y micrófonos. Aprueba para aplicarlo.")),
+        RN_SCREEN => (freemix.ui.guide_text("Screens", "Pantallas"), freemix.ui.guide_text("Whether it may send screens and windows. Approve to use it.", "Si puede enviar pantallas y ventanas. Aprueba para aplicarlo.")),
+        RN_SOUND => (freemix.ui.guide_text("App sound", "Sonido de apps"), freemix.ui.guide_text("Whether it may send the sound of an application. Approve to use it.", "Si puede enviar el sonido de una aplicación. Aprueba para aplicarlo.")),
+        _ => (freemix.ui.guide_text("Refresh nodes", "Leer nodos"), freemix.ui.guide_text("Reads the list of capture nodes again.", "Vuelve a leer la lista de nodos de captura.")),
+    }
+}
+
+/// The title as the button shows it now.
+priv fn relay_page_face(s: RelayPageState, tag: i64) -> freemix.ui.GuideText {
+    let title = relay_page_button(tag).0
+    let on: Option<bool> = match tag { RN_CAMERA => .Some(s.camera), RN_SCREEN => .Some(s.screen), RN_SOUND => .Some(s.sound), _ => .None }
+    let .Some(flag) = on else { return title }
+    freemix.ui.guide_text("${title.en}: ${if flag { "on" } else { "off" }}", "${title.es}: ${if flag { "sí" } else { "no" }}")
+}
+
+priv const RELAY_PAGE_IDS: [(str, i64); 6] = [("nodes.refresh", RN_REFRESH), ("nodes.approve", RN_APPROVE), ("nodes.revoke", RN_REVOKE),
+    ("nodes.camera", RN_CAMERA), ("nodes.screen", RN_SCREEN), ("nodes.sound", RN_SOUND)]
+priv const GUIDE_RELAY_FIELDS: [str; 3] = ["nodes.choice", "nodes.name", "nodes.code"]
+
+priv fn relay_page_guides(mut o: Vec<GuideEntry>) {
+    for row in RELAY_PAGE_IDS {
+        let (title, help) = relay_page_button(row.1)
+        guide_add(mut o, row.0, row.1, 1, if row.1 == RN_REFRESH { .Open } else { .HostAdmin }, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn relay_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "nodes.choice", .Open, "Capture node", "Nodo de captura", "Nodes that wait come first. One waits here once it was started with this studio's code.",
+        "Los que esperan van primero. Un nodo espera aquí cuando se inicia con el código de este estudio.")
+    guide_field(mut o, "nodes.name", .Open, "Name of the node", "Nombre del nodo", "Inputs refer to a node by this name.", "Las entradas se refieren al nodo por este nombre.")
+    guide_field(mut o, "nodes.code", .Open, "Code read from the node's screen", "Código leído en la pantalla del nodo",
+        "Type it from the node itself, not from this page. If it differs, another machine is asking.", "Escríbelo desde el propio nodo, no desde esta página. Si no coincide, quien lo pide es otro equipo.")
+}
+
+priv fn relay_page_menu() -> Vec<MenuRow> {
+    // No key: letting a machine in needs a deliberate press on the page.
+    [menu_row("Refresh Capture Nodes", RN_REFRESH), menu_row("Revoke Capture Node", RN_REVOKE)].to_vec()
+}
+
+priv fn guide_relay_reason(m: RelayPageMount, tag: i64) -> str { guide_joined(relay_page_off(m.state, m.data, tag)) }

@@ -89,6 +89,18 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
         t.sources[i].paused = spec.paused
         return
     }
+    if t.sources[i].spec.input is .Device(old) {
+        // Only the sound of the same granted device may change its width.
+        if !(spec.input is .Device(new) && new.key == old.key && new.kind == old.kind && new.backend == old.backend) ||
+            spec.video.is_some() || t.sources[i].spec.video.is_some() { fail SourceError.NotSupported }
+        if clip != 0 || at_ms != 0 { fail SourceError.InvalidSpec }
+        check_spec(spec)?
+        check_budget(t, spec, id)?
+        move_to(mut t.sources[i], mut t.dead, 0, 0)
+        t.sources[i].spec.audio_channels = spec.audio_channels
+        t.sources[i].paused = spec.paused
+        return
+    }
     if is_live(t.sources[i]) || !(spec.input is .Clips { .. }) { fail SourceError.NotSupported }
     check_spec(spec)?
     check_position(spec, clip, at_ms)?
@@ -186,6 +198,7 @@ priv struct Pass {
 priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } {
     let pass = Pass {}
     bury(mut t.dead)
+    share_burst(mut t.sources)
     for i in 0..t.sources.len() {
         if pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
         if hungry(t.sources[i]) {

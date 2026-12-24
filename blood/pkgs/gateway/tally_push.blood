@@ -5,6 +5,8 @@ namespace freemix.gateway
 
 priv const TALLY_EVENTS: str = "/tally/events"
 priv const TALLY_SEEN: str = "/tally/seen"
+/// Preview and Cut from the tally page.
+priv const TALLY_DO: str = "/tally/do"
 
 /// `/tally/7` is the light of input 7. Anything else after `/tally/` is not.
 priv fn tally_path_input(path: str) -> Option<u64> {
@@ -22,6 +24,8 @@ priv fn tally_path_input(path: str) -> Option<u64> {
 /// Where the lights come from. `None` when the show cannot be read.
 pub service TallySource default TallySource.Snapshot {
     fn tally_rows() -> Option<Vec<TallyRow>>
+    /// The active alerts, or none where nobody watches over them.
+    fn alert_rows() -> Vec<WebAlert>
 }
 
 /// Program, overlays and a running transition, as the other pages show them.
@@ -37,6 +41,7 @@ pub layer TallySource.Snapshot: TallySource needs { freemix.ingress.Authority } 
         }
         .Some(rows)
     }
+    fn alert_rows() -> Vec<WebAlert> { [] }
 }
 
 priv fn tally_plain(status: u16) -> http.Response { http.Response.empty(status) }
@@ -79,10 +84,26 @@ priv fn tally_seen(session: Session, form: str) -> http.Response needs { TallyDe
     tally_plain(if TallyDesk.ack(session.key, viewer, seen, std.sys.Clock.now() / 1_000_000) { 204 } else { 410 })
 }
 
-/// The live page of all inputs, or of the one in `ctx.focus`.
-priv fn tally_live_page(ctx: Context) -> http.Response {
+/// Answers `/tally/do`, whose session and form key were checked. The show's own
+/// rules decide who may do it.
+priv fn tally_do(caller: freemix.ingress.CallerContext, form: str) -> http.Response needs { freemix.ingress.Authority, std.sys.Random } {
+    let .Some(id) = nonce() else { return tally_plain(503) }
+    try {
+        let payload: freemix.protocol.CommandPayload = match field(form, "op") {
+            "cut" => .Cut,
+            "preview" => .SelectPreview { input: freemix.api.require_input_id(std.num.parse_u64(field(form, "input")) ?? 0)? },
+            _ => return tally_plain(400),
+        }
+        let _ = freemix.api.submit_api_command(caller, payload, "web-${id}", .None)?
+        tally_plain(204)
+    } catch { error => tally_plain(http.status_of(error)) }
+}
+
+/// The live page of all inputs, or of the one in `ctx.focus`. `mix` offers
+/// Preview and Cut.
+priv fn tally_live_page(ctx: Context, mix: bool) -> http.Response {
     let plain = esc("${here(Context { plain: true, ..ctx.clone() }, ctx.es, true)}")
-    let body = freemix.webui.tally_page_markup(ctx.es, ctx.focus, ctx.csrf, esc(url("/tally", ctx.es, true)), plain)
+    let body = freemix.webui.tally_page_markup(ctx.es, ctx.focus, ctx.csrf, esc(url("/tally", ctx.es, true)), plain, mix)
     shell(ctx, "${body}<script>${freemix.webui.tally_page_script()}</script>")
 }
 
@@ -132,7 +153,10 @@ pub layer TallyTicker: http.Ticker needs { http.Ticker, TallyDesk, TallySource }
         let action = http.Ticker.on_tick(now_ms)
         if action is .Stop {
             TallyDesk.close()
-        } else if TallyDesk.due(now_ms) { TallyDesk.publish(TallySource.tally_rows(), now_ms) }
+        } else {
+            if TallyDesk.due(now_ms) { TallyDesk.publish(TallySource.tally_rows(), now_ms) }
+            if TallyDesk.alerts_due(now_ms) { TallyDesk.keep_alerts(TallySource.alert_rows(), now_ms) }
+        }
         action
     }
 }

@@ -513,7 +513,8 @@ priv fn pump_sound(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
     needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
     if f.spec.sound == .Off || !f.proven || f.sound == .Unsupported { return }
     if f.native_sound || f.spec.target.is_desktop() {
-        // The tap ends when the default output changes, and then finds the new one.
+        // The tap ends when the default output changes, and the next one finds the new output.
+        pump_taps(mut f, mut dead)
         if now >= f.next_query {
             f.next_query = now + SCREEN_SOUND_NS
             if (try sync_taps(mut f, mut dead, [freemix.devices.screen_desktop_sound()])) is .Err(error) {
@@ -522,7 +523,6 @@ priv fn pump_sound(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
                 f.next_query = now + 2 * SCREEN_SOUND_NS
             }
         }
-        pump_taps(mut f, mut dead)
         return
     }
     // macOS offers no such tap to a tool. A loopback device is a separate input.

@@ -1,0 +1,50 @@
+namespace freemix.live_replay
+
+priv fn cue_of(name: str) -> freemix.protocol.ReelMusic {
+    freemix.protocol.ReelMusic { path: "/music/${name}", level_percent: 50, duck_percent: 50 }
+}
+
+priv fn cue_edit(print: u64, m: freemix.protocol.ReelMusic) -> freemix.protocol.ReelOperation {
+    .Music { edit: freemix.protocol.ReelMusicEdit { reel: 5, fingerprint: print, music: .Some(m.clone()) } }
+}
+
+test "replay music: a cue is saved with its reel, keeps its ID and never names a file outside the grant" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/songs/old")?
+        std.sys.Fs.write_atomic("/t/songs/a.wav", std.bytes.of_str("a"))?
+        std.sys.Fs.write_atomic("/t/songs/old/b.wav", std.bytes.of_str("b"))?
+        std.sys.Fs.write_atomic("/t/secret.wav", std.bytes.of_str("s"))?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            let spec = wire_spec(5, [wire_clip(1, 1, 100, 0)])
+            spec.music = .Some(cue_of("a.wav"))
+            // Without a granted directory there is no music.
+            assert refused(tell_reel(mut w, "/t", .Set { spec: spec.clone() }))
+            w.config.store.music = .Some("/t/songs")
+            w.store.config.music = .Some("/t/songs")
+            assert tell_reel(mut w, "/t", .Set { spec: spec.clone() }) == ci_reel(5)
+            let read = reels_now("/t")?.reels[0].spec.clone()
+            assert read.music is .Some(m) && m.id == .Some(1) && m.path == "/music/a.wav"
+            // A clip edit keeps the music.
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 1 }, .Replace { clip: wire_clip(1, 2, 50, 0) })) == ci_reel(5)
+            assert reels_now("/t")?.reels[0].spec.music == read.music
+            let old = read.fingerprint()
+            assert refused(tell_reel(mut w, "/t", cue_edit(old, cue_of("a.wav"))))
+            let now = reels_now("/t")?.reels[0].spec.fingerprint()
+            for bad in ["../secret.wav", "old/../../secret.wav", ".hidden.wav", "old", "none.wav", "/t/secret.wav"] {
+                assert refused(tell_reel(mut w, "/t", cue_edit(now, cue_of(bad))))
+            }
+            let quiet = freemix.protocol.ReelMusic { level_percent: 20, in_ms: .Some(500), out_ms: .Some(1500), ..cue_of("a.wav") }
+            assert tell_reel(mut w, "/t", cue_edit(now, quiet)) == ci_reel(5)
+            let changed = reels_now("/t")?.reels[0].spec.clone()
+            assert changed.music is .Some(m) && m.id == .Some(1) && m.level_percent == 20 && m.out_ms == .Some(1500)
+            assert tell_reel(mut w, "/t", cue_edit(changed.fingerprint(), cue_of("old/b.wav"))) == ci_reel(5)
+            assert reels_now("/t")?.reels[0].spec.music is .Some(m) && m.id == .Some(2)
+            assert tell_reel(mut w, "/t", .Undo) == ci_reel(5) && reels_now("/t")?.reels[0].spec == changed
+            stop_worker(mut w)?
+        }
+    }
+}

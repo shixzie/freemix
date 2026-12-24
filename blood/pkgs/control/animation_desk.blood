@@ -159,7 +159,7 @@ priv fn scene_animation_sheet(show: freemix.engine.ShowState, scene: freemix.mod
             id: layer.id.value, name: animation_label(layer.name, "Layer ${layer.id.value}", []),
             x: g.translation_x, y: g.translation_y, width: g.width, height: g.height,
             rotation: g.rotation.quarter_turns().to_i32() * 90_000, tilt: g.tilt_millidegrees,
-            opacity: layer.opacity, crop, colors: layer_colors(layer),
+            opacity: layer.opacity, crop, colors: layer_colors(layer), grade: layer_grade_numbers(show, scene.id, layer.id),
         })
     }
     let tracks: Vec<freemix.protocol.AnimationTrack> = []
@@ -342,6 +342,7 @@ pub fn animation_query_reply(show: freemix.engine.ShowState, caller: freemix.ing
 
 /// The values a save may set, as the keyframe editor has them.
 priv fn animation_limits(property: str) -> (i64, i64) {
+    if freemix.color.grade_key_index(property) is .Some(n) { return freemix.color.grade_key_limits(n) }
     match property {
         "x" | "y" | "OffsetX" | "OffsetY" => (-1_000_000, 1_000_000),
         "rotation" | "tilt" | "Rotation" => (-36_000_000, 36_000_000),
@@ -414,6 +415,10 @@ priv fn merged_animation(sheet: AnimationSheet, change: freemix.protocol.Animati
             if track.property == "key_color" && (points.any { k => (k.color ?? 0) % 256 != 255 }) {
                 return .Err(ControlRefusal.invalid("keys", "out_of_range", "a key is outside what ${track.property} allows"))
             }
+        }
+        if freemix.color.grade_key_index(track.property).is_some() && at.is_none() &&
+            !(sheet.targets.any { t => t.id == track.target && t.has_grade(track.property) }) {
+            return .Err(ControlRefusal.invalid("tracks", "no_such_grade", "layer ${track.target} has no grade with ${track.property} to animate"))
         }
         let (low, high) = animation_limits(track.property)
         let known: Option<Vec<freemix.protocol.AnimationKey>> = .None

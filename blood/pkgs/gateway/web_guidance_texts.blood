@@ -1,0 +1,178 @@
+namespace freemix.gateway
+
+// What every control of the pages does, and why one is off, in both built-in
+// languages. `web_guidance.blood` puts these on the controls. A sentence that
+// Studio says about the same thing is in `freemix.catalog.shared_guides`.
+
+@derive(Eq, Show)
+priv struct WebGuide { key: str, en: str, es: str }
+
+priv fn web_guide(mut out: Vec<WebGuide>, key: str, en: str, es: str) {
+    out.push(WebGuide { key: key.clone(), en: en.clone(), es: es.clone() })
+}
+
+/// Keys of these pages and the shared sentence that each of them uses.
+priv const WEB_SHARED: [(str, str); 29] = [
+    ("op.undo", "undo"), ("op.redo", "redo"), ("op.rename", "input.rename"), ("op.up", "input.up"), ("op.down", "input.down"),
+    ("op.title-save", "title.save"), ("op.title-update", "title.save"), ("op.title-take", "title.take"), ("op.title-off-air", "title.off"),
+    ("title.next", "title.next"), ("title.back", "title.back"), ("title.open", "title.row"), ("field.channel", "title.channel"),
+    ("mixer.back", "audio.back"), ("mixer.next", "audio.next"), ("op.mixer-clear-solo", "audio.clear"), ("op.mixer-up", "audio.louder"),
+    ("op.mixer-down", "audio.softer"), ("op.mixer-mute", "audio.mute"), ("op.mixer-solo", "audio.solo"), ("op.mixer-solo-now", "audio.solo"),
+    ("why.transition", "why.transition"), ("why.edit", "why.edit"), ("why.project", "why.project"), ("why.input", "why.input"),
+    ("why.program", "why.program"), ("why.order", "why.order"), ("why.end", "why.end"),
+    ("confirm.mixer-clear-solo", "audio.clear"),
+]
+
+priv fn guide_page_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "page./operator", "Opens the switcher: Preview, Cut, fades, overlays and outputs.", "Abre el control: vista previa, corte, fundidos, superposiciones y salidas.")
+    web_guide(mut o, "page./replay", "Opens the replay decks and saved events.", "Abre los reproductores de repetición y los eventos guardados.")
+    web_guide(mut o, "page./titles", "Opens the list of titles to edit or take.", "Abre la lista de títulos para editarlos o sacarlos al aire.")
+    web_guide(mut o, "page./mixer", "Opens the sound of every input.", "Abre el sonido de cada entrada.")
+    web_guide(mut o, "page./mixer/buses", "Opens the sound of the project buses.", "Abre el sonido de los buses del proyecto.")
+    web_guide(mut o, "page./inputs", "Opens the list of all inputs and their state.", "Abre la lista de todas las entradas y su estado.")
+    web_guide(mut o, "page./tally", "Opens the lights that say which input is on air.", "Abre las luces que indican qué entrada está al aire.")
+    web_guide(mut o, "page./status", "Opens the state of the show. Nothing can be changed there.", "Abre el estado de la producción. Allí no se puede cambiar nada.")
+    web_guide(mut o, "page./whoami", "Shows your account and what its role is.", "Muestra tu cuenta y su rol.")
+    web_guide(mut o, "link.certificate", "Saves the certificate file on this device. Compare its fingerprint before you install it.", "Guarda el certificado en este dispositivo. Compara su huella antes de instalarlo.")
+    web_guide(mut o, "link.language", "Shows this page in the other language.", "Muestra esta página en el otro idioma.")
+    web_guide(mut o, "link.skip", "Skips the menu of pages.", "Salta el menú de páginas.")
+    web_guide(mut o, "link.help", "Explains the controls and keys of this page. A page that updates itself pauses.", "Explica los controles y las teclas de esta página. Si se actualiza sola, se detiene.")
+    web_guide(mut o, "link.close", "Closes the help and goes back to the page.", "Cierra la ayuda y vuelve a la página.")
+    web_guide(mut o, "link.pause", "Stops loading this page again by itself.", "Deja de recargar esta página automáticamente.")
+    web_guide(mut o, "link.live", "Loads this page again every 3 seconds. Half-typed text is lost.", "Recarga esta página cada 3 segundos. Se pierde el texto a medio escribir.")
+    web_guide(mut o, "link.refresh", "Loads this page again now.", "Recarga esta página ahora.")
+    web_guide(mut o, "link.control", "Goes to the control that this message is about.", "Va al control al que se refiere este mensaje.")
+    web_guide(mut o, "help.keys", "Turns the keys on or off in this browser. Voice control may press them by mistake.", "Activa o desactiva las teclas en este navegador. El control por voz puede pulsarlas por error.")
+}
+
+priv fn guide_session_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "session.out", "Ends this sign-in on this device only.", "Termina la sesión solo en este dispositivo.")
+    web_guide(mut o, "session.in", "Signs in with the token above.", "Inicia sesión con el token indicado.")
+    web_guide(mut o, "session.pair", "Uses up the code and keeps this device signed in.", "Usa el código y mantiene la sesión en este dispositivo.")
+    web_guide(mut o, "field.code", "The code that Studio shows on its Devices page. It works once.", "El código que muestra Studio en su página Dispositivos. Sirve una sola vez.")
+    web_guide(mut o, "session.name", "Shown to administrators in the list of devices.", "Se muestra a los administradores en la lista de dispositivos.")
+    web_guide(mut o, "field.token", "The secret text that an administrator gave you.", "El texto secreto que te dio un administrador.")
+}
+
+priv fn guide_switch_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "op.cut", "Takes Preview to Program at once.", "Pasa la vista previa a Programa al instante.")
+    web_guide(mut o, "op.fade", "Fades from Program to Preview over the time beside it.", "Funde de Programa a la vista previa en el tiempo indicado al lado.")
+    web_guide(mut o, "op.black", "Fades Program to black over the time beside it. You are asked once more first.", "Funde Programa a negro en el tiempo indicado al lado. Antes se te pregunta otra vez.")
+    web_guide(mut o, "op.restore", "Brings Program back from black over the time beside it.", "Recupera Programa desde negro en el tiempo indicado al lado.")
+    web_guide(mut o, "op.preview", "Puts this input on Preview. Program does not change.", "Pone esta entrada en vista previa. Programa no cambia.")
+    web_guide(mut o, "op.show", "Shows the chosen source on the chosen overlay channel, on air.", "Muestra la fuente elegida en el canal de superposición elegido, al aire.")
+    web_guide(mut o, "op.hide", "Takes the chosen overlay channel off air.", "Quita del aire el canal de superposición elegido.")
+    web_guide(mut o, "op.record", "Starts the chosen recorder.", "Inicia el grabador elegido.")
+    web_guide(mut o, "op.stop-record", "Stops the chosen recorder. You are asked once more first.", "Detiene el grabador elegido. Antes se te pregunta otra vez.")
+    web_guide(mut o, "op.stream", "Starts sending the show to the chosen target.", "Empieza a enviar la producción al destino elegido.")
+    web_guide(mut o, "op.stop-stream", "Stops sending to the chosen target. You are asked once more first.", "Deja de enviar al destino elegido. Antes se te pregunta otra vez.")
+    web_guide(mut o, "op.media-play", "Plays this clip from where it is.", "Reproduce este clip desde donde está.")
+    web_guide(mut o, "op.media-pause", "Holds this clip on its picture.", "Detiene este clip en su imagen actual.")
+    web_guide(mut o, "op.media-restart", "Plays this clip from its start.", "Reproduce este clip desde el principio.")
+    web_guide(mut o, "op.media-stop", "Stops this clip and goes back to its start.", "Detiene este clip y vuelve al principio.")
+    web_guide(mut o, "field.ms", "From 1 to 10000 milliseconds. 1000 is one second.", "De 1 a 10000 milisegundos. 1000 es un segundo.")
+    web_guide(mut o, "out.recorder", "The recorder that the two buttons act on.", "El grabador sobre el que actúan los dos botones.")
+    web_guide(mut o, "out.target", "The number of the stream that the two buttons act on, from 1 to 255.", "El número de la transmisión sobre la que actúan los dos botones, de 1 a 255.")
+    web_guide(mut o, "overlay.channel", "The overlay channel, from 1 to 8. Choosing it changes nothing.", "El canal de superposición, del 1 al 8. Elegirlo no cambia nada.")
+    web_guide(mut o, "overlay.source", "The input that Show puts on the channel. Hide does not use it.", "La entrada que Mostrar pone en el canal. Ocultar no la usa.")
+    web_guide(mut o, "more.keys", "Shows or hides the keys of these buttons.", "Muestra u oculta las teclas de estos botones.")
+    web_guide(mut o, "more.clip", "Shows or hides the buttons that run this clip.", "Muestra u oculta los botones que controlan este clip.")
+    web_guide(mut o, "more.rename", "Shows or hides the field for a new name.", "Muestra u oculta el campo para un nombre nuevo.")
+    web_guide(mut o, "more.levels", "Shows or hides the level of every input.", "Muestra u oculta el nivel de cada entrada.")
+    web_guide(mut o, "input.name", "Up to 128 bytes. Every operator sees it once you save.", "Hasta 128 bytes. Todos los operadores lo ven cuando guardas.")
+}
+
+priv fn guide_tally_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "tally.follow", "Shows the light of this input alone, large enough to read from afar.", "Muestra solo la luz de esta entrada, legible desde lejos.")
+    web_guide(mut o, "tally.all", "Goes back to the lights of all inputs.", "Vuelve a las luces de todas las entradas.")
+    web_guide(mut o, "tally.plain", "Opens a page that loads itself again and needs no scripts.", "Abre una página que se recarga sola y no necesita scripts.")
+    web_guide(mut o, "id.pvw", "Puts this input on Preview. Program does not change. Off while the light is not live.", "Pone esta entrada en vista previa. Programa no cambia. Desactivado mientras la luz no esté en directo.")
+    web_guide(mut o, "id.cut", "Press twice to take Preview to Program. Off while the light is not live.", "Pulsa dos veces para pasar la vista previa a Programa. Desactivado mientras la luz no esté en directo.")
+    web_guide(mut o, "id.full", "Fills the screen with the light, or goes back.", "Llena la pantalla con la luz o vuelve atrás.")
+}
+
+priv fn guide_replay_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "op.replay-in", "Marks this moment as the start of an event.", "Marca este momento como inicio de un evento.")
+    web_guide(mut o, "op.replay-out", "Marks this moment as the end of an event.", "Marca este momento como final de un evento.")
+    web_guide(mut o, "op.replay-save", "Saves what is between the two marks as an event.", "Guarda como evento lo que hay entre las dos marcas.")
+    web_guide(mut o, "op.replay-last-5", "Saves the last 5 seconds as an event, without marks.", "Guarda como evento los últimos 5 segundos, sin marcas.")
+    web_guide(mut o, "op.replay-last-10", "Saves the last 10 seconds as an event, without marks.", "Guarda como evento los últimos 10 segundos, sin marcas.")
+    web_guide(mut o, "op.replay-last-20", "Saves the last 20 seconds as an event, without marks.", "Guarda como evento los últimos 20 segundos, sin marcas.")
+    web_guide(mut o, "op.replay-play", "Plays the event on this deck at the chosen speed.", "Reproduce el evento en este reproductor a la velocidad elegida.")
+    web_guide(mut o, "op.replay-pause", "Holds this deck on its picture.", "Detiene este reproductor en su imagen actual.")
+    web_guide(mut o, "op.replay-back-10", "Moves this deck 10 frames back.", "Retrocede 10 cuadros en este reproductor.")
+    web_guide(mut o, "op.replay-back-1", "Moves this deck one frame back.", "Retrocede un cuadro en este reproductor.")
+    web_guide(mut o, "op.replay-forward-1", "Moves this deck one frame forward.", "Avanza un cuadro en este reproductor.")
+    web_guide(mut o, "op.replay-forward-10", "Moves this deck 10 frames forward.", "Avanza 10 cuadros en este reproductor.")
+    web_guide(mut o, "op.replay-angle", "Shows the same moment from the chosen camera.", "Muestra el mismo momento desde la cámara elegida.")
+    web_guide(mut o, "op.replay-live", "Shows the live picture on this deck.", "Muestra la imagen en directo en este reproductor.")
+    web_guide(mut o, "op.replay-leave-live", "Goes back from the live picture to the event.", "Vuelve de la imagen en directo al evento.")
+    web_guide(mut o, "op.replay-previous", "Goes to the event before in the list of this deck.", "Va al evento anterior de la lista de este reproductor.")
+    web_guide(mut o, "op.replay-next", "Goes to the next event in the list of this deck.", "Va al evento siguiente de la lista de este reproductor.")
+    web_guide(mut o, "op.replay-return", "Takes the chosen input to Program instead of this deck.", "Pasa a Programa la entrada elegida en lugar de este reproductor.")
+    web_guide(mut o, "op.replay-cue", "Loads this event on the chosen deck, ready to play.", "Carga este evento en el reproductor elegido, listo para reproducir.")
+    web_guide(mut o, "op.replay-event-name", "Saves the name of this event for everyone.", "Guarda el nombre de este evento para todos.")
+    web_guide(mut o, "op.replay-event-delete", "Deletes this event. You are asked once more first.", "Elimina este evento. Antes se te pregunta otra vez.")
+    web_guide(mut o, "field.speed", "How fast Play runs the event.", "La velocidad con que Reproducir muestra el evento.")
+    web_guide(mut o, "field.angle", "The camera to show.", "La cámara que se muestra.")
+    web_guide(mut o, "field.to", "The input that comes after the replay.", "La entrada que sigue a la repetición.")
+    web_guide(mut o, "replay.deck", "The deck that gets this event.", "El reproductor que recibe este evento.")
+    web_guide(mut o, "replay.name", "Up to 64 bytes. Without a name, the event gets a number.", "Hasta 64 bytes. Sin nombre, el evento recibe un número.")
+    web_guide(mut o, "replay.event", "Up to 64 bytes. Everyone sees it once you save.", "Hasta 64 bytes. Todos lo ven cuando guardas.")
+    web_guide(mut o, "more.event", "Shows or hides the name of this event and the button that deletes it.", "Muestra u oculta el nombre de este evento y el botón que lo elimina.")
+}
+
+priv fn guide_title_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "title.all", "Goes back to the list of titles. Unsaved text is lost.", "Vuelve a la lista de títulos. Se pierde el texto sin guardar.")
+    web_guide(mut o, "op.title-review", "Shows what others changed and keeps your unsaved text. Saves nothing.", "Muestra lo que cambiaron otros y conserva tu texto sin guardar. No guarda nada.")
+    web_guide(mut o, "title.text", "Text of this field. It changes nothing until you save or take the title.", "Texto de este campo. No cambia nada hasta que guardes o saques el título al aire.")
+    web_guide(mut o, "title.number", "A whole number. It changes nothing until you save or take the title.", "Un número entero. No cambia nada hasta que guardes o saques el título al aire.")
+    web_guide(mut o, "title.color", "Color of this field. It changes nothing until you save or take the title.", "Color de este campo. No cambia nada hasta que guardes o saques el título al aire.")
+    web_guide(mut o, "title.opacity", "0 is invisible and 255 is solid.", "0 es invisible y 255 es opaco.")
+    web_guide(mut o, "title.image", "The asset:// key of a project image. Empty keeps the current image.", "La clave asset:// de una imagen del proyecto. Vacío conserva la imagen actual.")
+    web_guide(mut o, "id.preview-now", "Draws your unsaved changes on this page only.", "Dibuja tus cambios sin guardar solo en esta página.")
+}
+
+priv fn guide_mixer_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "field.gain", "From -96 to 12 dB. Nothing changes until you press Set or Enter.", "De -96 a 12 dB. Nada cambia hasta que pulses Fijar o Intro.")
+    web_guide(mut o, "op.mixer-set", "Sends the typed level to the live sound.", "Envía el nivel escrito al sonido en directo.")
+    web_guide(mut o, "op.mixer-unmute", "Lets this channel sound again at once.", "Vuelve a activar el sonido de este canal al instante.")
+    web_guide(mut o, "op.mixer-unsolo", "Takes this input out of solo.", "Quita esta entrada del solo.")
+    web_guide(mut o, "op.mixer-follow", "This input sounds only while it is on air.", "Esta entrada suena solo mientras está al aire.")
+    web_guide(mut o, "op.mixer-unfollow", "This input sounds also while it is off air.", "Esta entrada suena también cuando no está al aire.")
+}
+
+priv fn guide_confirm_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "confirm.black", "Fades Program to black now. Viewers see it.", "Funde Programa a negro ahora. Los espectadores lo ven.")
+    web_guide(mut o, "confirm.stop-record", "Stops this recorder now and closes its file.", "Detiene este grabador ahora y cierra su archivo.")
+    web_guide(mut o, "confirm.stop-stream", "Stops this stream now. Its viewers lose the picture.", "Detiene esta transmisión ahora. Sus espectadores pierden la imagen.")
+    web_guide(mut o, "confirm.replay-event-delete", "Deletes this event now, for everyone.", "Elimina este evento ahora, para todos.")
+    web_guide(mut o, "confirm.no", "Goes back. Nothing was changed.", "Vuelve atrás. No se cambió nada.")
+}
+
+priv fn guide_reason_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "why.replay", "this session lacks the control_replay permission", "esta sesión no puede controlar la repetición")
+    web_guide(mut o, "why.marks", "mark in and mark out first", "marca antes la entrada y la salida")
+    web_guide(mut o, "why.fader", "this fader is at the end of its range", "este fader está al final de su recorrido")
+    web_guide(mut o, "why.undo", "there is no edit to undo", "no hay ninguna edición que deshacer")
+    web_guide(mut o, "why.redo", "there is no edit to redo", "no hay ninguna edición que rehacer")
+}
+
+/// The whole table. Keys are unique.
+priv fn web_guides() -> Vec<WebGuide> {
+    let out: Vec<WebGuide> = []
+    guide_page_texts(mut out)
+    guide_session_texts(mut out)
+    guide_switch_texts(mut out)
+    guide_tally_texts(mut out)
+    guide_replay_texts(mut out)
+    guide_title_texts(mut out)
+    guide_mixer_texts(mut out)
+    guide_confirm_texts(mut out)
+    guide_reason_texts(mut out)
+    let shared = freemix.catalog.shared_guides()
+    for (key, id) in WEB_SHARED {
+        for row in shared { if row.id == id { out.push(WebGuide { key: key.clone(), en: row.en.clone(), es: row.es.clone() }) } }
+    }
+    out
+}

@@ -1,0 +1,57 @@
+namespace freemix.catalog
+
+priv const ARABIC_FORMS: str = "msgid \"\"\nmsgstr \"\"\n\"Language: ar\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n"
+
+test "catalogs: a counting message uses all six Arabic forms and both of Spanish" {
+    let one = "{n} input"
+    let text = "${ARABIC_FORMS}\nmsgctxt \"${catalog_id("web", one)}\"\nmsgid \"{n} input\"\nmsgid_plural \"{n} inputs\"\n"
+    for i in 0..6 { text.push("msgstr[${i}] \"${["zero", "one", "two", "few {n}", "many {n}", "other {n}"][i]}\"\n") }
+    let (loaded, bad) = catalog_from_po("ar.po", "ar", text)
+    assert bad == []
+    let .Some(c) = loaded else { return }
+    let cases: [(u64, str); 12] = [(0, "zero"), (1, "one"), (2, "two"), (3, "few"), (10, "few"), (11, "many"), (99, "many"), (100, "other"), (102, "other"), (103, "few"), (111, "many"), (200, "other")]
+    let speech = catalog_speech(Catalog { rules: [], ..c.clone() }, "web")
+    assert speech.say("3 inputs") == "3 inputs"
+    provide { Catalogs.Loaded([c.clone()].to_vec()) } {
+        for row in cases {
+            let en = catalog_counted(row.0, one, "{n} inputs")
+            let said = Catalogs.text("ar", "web", en, "")
+            assert said.split(" ")[0] == row.1
+            assert row.0 < 3 || said.contains("${row.0}")
+        }
+        assert Catalogs.text("es", "web", catalog_counted(1, one, "{n} inputs"), catalog_counted(1, "{n} entrada", "{n} entradas")) == "1 entrada"
+        assert Catalogs.text("es", "web", catalog_counted(0, one, "{n} inputs"), catalog_counted(0, "{n} entrada", "{n} entradas")) == "0 entradas"
+    }
+}
+
+test "catalogs: too few forms, a missing form and a new value are refused" {
+    let head = "${ARABIC_FORMS}\nmsgctxt \"${catalog_id("web", "{n} input")}\"\nmsgid \"{n} input\"\nmsgid_plural \"{n} inputs\"\n"
+    for (forms, why) in [(["a", "b"].to_vec(), "6 plural forms"), (["a", "", "c", "d", "e", "f"].to_vec(), "missing"), (["{x}", "b", "c", "d", "e", "f"].to_vec(), "values differ")] {
+        let text = head.clone()
+        for i in 0..forms.len() { text.push("msgstr[${i}] \"${forms[i]}\"\n") }
+        let (_, bad) = catalog_from_po("ar.po", "ar", text)
+        assert bad.len() == 1 && bad[0].detail.contains(why)
+    }
+}
+
+test "catalogs: a page's script finds its texts in a table that cannot end the element" {
+    let code = "const words={a:t('It\\'s live \\u00b7 now','En directo'),b:t('Off', 'Apagado')};put('no','no');x.t('no','no')"
+    assert catalog_script_texts(code) == [("It's live · now", "En directo"), ("Off", "Apagado")]
+    let page = "<p>x</p><script>${code}</script>"
+    let text = "msgid \"\"\nmsgstr \"\"\n\"Language: de\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\nmsgctxt \"${catalog_id("web", "Off")}\"\nmsgid \"Off\"\nmsgstr \"</script><b>\\\"Aus\\\"\"\n"
+    let (loaded, bad) = catalog_from_po("de.po", "de", text)
+    assert bad == []
+    let .Some(c) = loaded else { return }
+    provide { Catalogs.Loaded([c].to_vec()) } {
+        assert catalog_page_scripts(page, "es", "web") == page && catalog_page_scripts(page, "en", "web") == page
+        let out = catalog_page_scripts(page, "de", "web")
+        assert out == "<p>x</p><script type='application/json' id='page-words'>{\"Off|Apagado\":\"\\u003c/script\\u003e\\u003cb\\u003e\\\"Aus\\\"\"}</script><script>${code}</script>"
+        let found = scan_catalog("web", [("a.blood", "priv const X: str = r##\"${code}\"##\nfn f(n: u64, one: str, many: str, uno: str, varios: str) {}\nfn g() { f(3, \"{n} cat\", \"{n} cats\", \"{n} gato\", \"{n} gatos\") }")])
+        assert found.len() == 3 && found[0].en == "It's live · now" && found[2].many == "{n} cats" && found[2].varios == "{n} gatos"
+        let entries = catalog_entries(found.view_of())
+        let es = write_po(catalog_file(entries.view_of(), "es"))
+        assert es.contains("msgid_plural \"{n} cats\"\nmsgstr[0] \"{n} gato\"\nmsgstr[1] \"{n} gatos\"\n") && es.contains("Plural-Forms: nplurals=2; plural=(n != 1);")
+        let (n, problems) = check_catalog("es.po", "es", es, entries.view_of())
+        assert n == 3 && problems == []
+    }
+}

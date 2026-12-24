@@ -231,7 +231,7 @@ test "virtual alias: a stinger clip is stored once and dressed by the alias" {
     assert cache.install_stinger(vid(20), [first.frame.clone(), second.frame.clone()])
     let c = begin(mut cache, show, project, 8, 4)?
     let live = [camera(20, 99)].to_vec()
-    provide { Raster.Cpu } {
+    provide { Raster.Cpu, Bands.Inline } {
         let f = stinger_frame(mut cache, c, show, project, live, vid(21), 1, 2, 0)?
         assert px(f.data, 0, 0) == (40u8, 0u8, 12u8)
     }

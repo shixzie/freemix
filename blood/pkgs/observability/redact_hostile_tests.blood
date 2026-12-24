@@ -1,0 +1,21 @@
+namespace freemix.observability
+
+test "hostile: secrets that overlap leave nothing of either" {
+    let clean = redact_text("auth=https://user:p;hunter2canary@host/x")
+    if clean.contains("hunter2") || clean.contains("canary") || clean.contains("user") { std.test.fail_msg(clean) }
+    // Same start, inside, partly over, side by side, apart, given in any order.
+    assert replace_ranges("0123456789", mut [(2, 4), (2, 7)], "*") == "01*789"
+    assert replace_ranges("0123456789", mut [(3, 4), (2, 7)], "*") == "01*789"
+    assert replace_ranges("0123456789", mut [(5, 9), (2, 6), (3, 4)], "*") == "01*9"
+    assert replace_ranges("0123456789", mut [(2, 4), (4, 6)], "*") == "01**6789"
+    assert replace_ranges("0123456789", mut [(7, 8), (0, 1)], "*") == "*123456*89"
+    assert replace_ranges("0123456789", mut [(0, 10), (9, 10)], "*") == "*"
+}
+
+test "hostile: a known secret that begins with another one goes whole" {
+    let secrets = SupportSecrets.new()
+    for value in ["abcdefgh", "abcdefghIJKLMNOP"] { secrets.register(value) }
+    let d = SupportDraft.new(secrets, [], false)
+    let clean = d.clean("key abcdefghIJKLMNOP end")
+    if clean.contains("IJKL") || clean.contains("MNOP") { std.test.fail_msg(clean) }
+}

@@ -2,7 +2,7 @@ namespace freemix_studio_main
 
 // The group boxes always denote the same mix number. Keep a removed target
 // selected until the operator unchecks it: never send a smaller group silently.
-priv fn target_boxes(root: Ref, picks: Ref, top: f64, what: str) -> Vec<Ref> needs { OutputKit } {
+priv fn target_boxes(root: Ref, picks: Ref, top: f64, what: str) -> Vec<Ref> needs { OutputKit, StudioWords } {
     let boxes: Vec<Ref> = []
     for i in 0..16 {
         let title = if i == 0 { "Main" } else { "${i+1}" }
@@ -56,7 +56,7 @@ priv fn mix_bus_label(view: freemix.studio_admin.OutputView, source: Option<free
     freemix.routing.mix_source_text(source)
 }
 
-priv fn tool_line(mut line: TextLine, title: str) needs { OutputKit } {
+priv fn tool_line(mut line: TextLine, title: str) needs { OutputKit, StudioWords } {
     if line.text != title { OutputKit.tip(line.view, words(title)) }
     put(mut line, title)
 }
@@ -94,7 +94,7 @@ priv struct MixPage {
     initial: Option<freemix.protocol.WireSecondaryMixConfig> = .None
 }
 
-priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
+priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit, StudioWords } {
     let faces: Vec<Face> = []
     let bank = pop_up(root, "Secondary mix", spot(16.0, 65.0, 140.0, 26.0))
     OutputKit.tip(bank, words("Select the live bank and load its saved buses. / Selecciona una mezcla y carga sus buses."))
@@ -117,7 +117,7 @@ priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
         (.Zoom, "Zoom"), (.Fly, "Fly"), (.FlyRotate, "Fly and rotate"), (.Cube, "Cube"), (.CubeZoom, "Cube zoom"),
         (.CrossZoom, "Cross zoom"), (.Merge, "Merge")].to_vec())
     let duration = route_field(root, "Transition frames", "1–3600 frames, also for black. / 1–3600 fotogramas.", 200.0, 160.0, 67.0)
-    OutputKit.set_text(duration, words("30"))
+    OutputKit.set_text(duration, given("30"))
     face_at(root, mut faces, 274.0, 162.0, 65.0, "frames")
     buttons.push(push_button(root, picks, "Fade to Black", MIX_BLACK, spot(341.0, 157.0, 151.0, 28.0)))
     buttons.push(push_button(root, picks, "Return to Live", MIX_LIVE, spot(493.0, 157.0, 172.0, 28.0)))
@@ -142,7 +142,7 @@ priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
     let key = picker<str>(root, "Key source", "Choose an input or an upstream mix. / Elige una entrada u otra mezcla.",
         136.0, 320.0, 242.0)
     let fade = route_field(root, "Overlay frames", "0 for a cut, up to 3600. / 0 para corte, hasta 3600.", 387.0, 322.0, 58.0)
-    OutputKit.set_text(fade, words("0"))
+    OutputKit.set_text(fade, given("0"))
     face_at(root, mut faces, 451.0, 324.0, 54.0, "frames")
     let on = push_button(root, picks, "On", MIX_ON, spot(510.0, 319.0, 77.0, 28.0))
     let off = push_button(root, picks, "Off", MIX_OFF, spot(588.0, 319.0, 77.0, 28.0))
@@ -175,7 +175,7 @@ priv fn read_mix_edit(p: MixPage) -> Option<freemix.protocol.WireSecondaryMixCon
     if c.is_valid() { .Some(move c) } else { .None }
 }
 
-priv fn paint_mix_edit(mut p: MixPage, view: freemix.studio_admin.OutputView, n: u8, now: u64) needs { OutputKit } {
+priv fn paint_mix_edit(mut p: MixPage, view: freemix.studio_admin.OutputView, n: u8, now: u64) needs { OutputKit, StudioWords } {
     let saved = mix_config_at(view, n)
     let draft = read_mix_edit(p)
     // This window's own T-bar positions do not make a settings draft stale.
@@ -195,7 +195,7 @@ priv fn paint_mix_edit(mut p: MixPage, view: freemix.studio_admin.OutputView, n:
             pick_value(p.first, freemix.routing.mix_source_text(.Some(c.program)))
             pick_value(p.second, if c.preview.is_some() { freemix.routing.mix_source_text(c.preview) } else { "" })
         } else {
-            OutputKit.set_text(p.name, words("Mix ${n}"))
+            OutputKit.set_text(p.name, given("Mix ${n}"))
             OutputKit.choose(p.mode, 0)
             OutputKit.choose(p.first.view, if choices.len() > 1 { 1 } else { 0 })
             OutputKit.choose(p.second.view, if choices.len() > 2 { 2 } else { 0 })
@@ -233,7 +233,7 @@ priv fn read_overlay(p: MixPage, view: freemix.studio_admin.OutputView, on: bool
         channel: freemix.protocol.WireOverlayChannelId { number: (picked(p.channel)+1).to_u8() } })
 }
 
-priv fn paint_mixes(mut p: MixPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_mixes(mut p: MixPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     if view.online && p.number == 0 && !view.secondary_mixes.is_empty() {
         OutputKit.choose(p.bank, view.secondary_mixes[0].number.number.to_i64()-2)
     }

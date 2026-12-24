@@ -96,7 +96,7 @@ priv fn guest_page_response(es: bool) -> http.Response needs { GuestMedia } {
     let css = std.enc.base64_str(std.crypto.sha256(GUEST_STYLE), .Standard)
     http.Response.text(200, guest_page(es, media)).with_content_type("text/html; charset=utf-8")
         .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}'${extra};${player} style-src 'sha256-${css}'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
-        .with_header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), display-capture=()")
+        .with_header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), display-capture=(self)")
         .with_header("Cross-Origin-Opener-Policy", "same-origin")
         .with_header("Cross-Origin-Resource-Policy", "same-origin")
         .with_header("X-Frame-Options", "DENY")

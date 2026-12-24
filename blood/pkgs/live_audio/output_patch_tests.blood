@@ -1,0 +1,49 @@
+namespace freemix.live_audio
+
+priv fn opt_route(bus: u8, right: bool, channel: u64, gain: i64 = 0) -> freemix.model.AudioPatchRoute {
+    freemix.model.AudioPatchRoute { bus, side: if right { .Right } else { .Left }, channel, gain_millidb: gain }
+}
+
+test "audio patch: each bus side is on its own device channel, and a repatch fades over one block" {
+    let show = left_show()
+    show.inputs[1].strip.aux_sends[2] = freemix.engine.EngineStripSend { enabled: true }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let o = OutputPatch.new(8)?
+    let first = freemix.model.AudioPatch.new(8, [opt_route(0, false, 6), opt_route(3, false, 1), opt_route(0, true, 1, -96_000)])?
+    let second = freemix.model.AudioPatch.new(8, [opt_route(3, false, 6), opt_route(0, false, 7)])?
+    let last: Vec<f32> = Vec.filled(8, 0.0f32)
+    for i in 0..12 {
+        let _ = a.render(show, [constant(1, 0.5), constant(2, 0.125), constant(3, 0.0)])?
+        let patch: Option<freemix.model.AudioPatch> = .Some(if i < 6 { first.clone() } else { second.clone() })
+        o.render(a, patch)
+        let frames = a.master().len() / 2
+        let sound = o.block().to_vec()
+        assert sound.len() == frames * 8
+        for f in 0..frames {
+            for ch in 0..8u64 {
+                // No step is larger than its share of the block.
+                let v = sound[f * 8 + ch]
+                if i > 1 { assert std.f32.abs(v - last[ch]) <= 0.7 / frames.to_f32() }
+                last[ch] = v
+            }
+        }
+        let left = a.program()[0]
+        if i == 5 { assert near(last[6], left) && near(last[1], 0.125) && near(last[7], 0.0) && near(last[0], 0.0) }
+        if i == 11 { assert near(last[6], 0.125) && near(last[7], left) && near(last[1], 0.0) }
+    }
+    // For another device the same patch is silence.
+    let small = OutputPatch.new(2)?
+    let other: Option<freemix.model.AudioPatch> = .Some(first.clone())
+    small.render(a, other)
+    for v in small.block() { assert v == 0.0 }
+}
+
+test "audio patch: a patch is saved in one order and refuses what no device has" {
+    let p = freemix.model.AudioPatch.new(16, [opt_route(7, true, 15), opt_route(0, false, 0)])?
+    assert p.routes[0].channel == 0 && std.json.decode<freemix.model.AudioPatch>(std.json.encode(p))? == p
+    let bad: Vec<(u64, freemix.model.AudioPatchRoute)> = [(0, opt_route(0, false, 0)), (17, opt_route(0, false, 0)), (2, opt_route(0, false, 2)),
+        (2, opt_route(8, false, 0)), (2, opt_route(0, false, 0, 12_001))]
+    for (channels, route) in bad { assert (try freemix.model.AudioPatch.new(channels, [route])).is_err() }
+    assert (try freemix.model.AudioPatch.new(2, [opt_route(0, false, 0), opt_route(0, false, 0)])).is_err()
+    assert !std.json.encode(freemix.model.Project {}).contains("audio_patch")
+}

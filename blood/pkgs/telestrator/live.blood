@@ -190,6 +190,9 @@ priv struct BriefMark { id: u64, touched: u64, tool: InkTool, points: Vec<Point>
 
 priv struct InkPointer { x: f32, y: f32, color: Color, at_ms: u64, strength: u64 = 255 }
 
+/// A layer that is painted again over several frames, up to mark `next`.
+priv struct InkRepaint { layer: RenderLayer, next: u64 }
+
 priv struct InkWriter {
     /// 0 when nobody holds it.
     seat: u64
@@ -205,8 +208,12 @@ priv struct InkWriter {
     layer: Option<RenderLayer> = .None
     /// Where the layer may have ink.
     reach: InkArea = InkArea {}
-    /// The layer must be painted again.
+    /// The part of the layer that must be painted again.
+    torn: InkArea = InkArea {}
     stale: bool = false
+    /// How many marks there were then. Later ones are not in the layer at all.
+    kept: u64 = 0
+    repaint: Option<InkRepaint> = .None
     /// Points and pixels of everything shown.
     points: u64 = 0
     pixels: u64 = 0
@@ -410,29 +417,77 @@ priv fn ink_of(id: u64, touched: u64, tool: InkTool, points: Vec<Point>, pressur
     }
 }
 
+/// The whole layer must be painted again.
+priv fn ink_tear(mut w: InkWriter, width: u64, height: u64) {
+    w.stale = true
+    w.torn = InkArea { x1: width, y1: height }
+    w.kept = w.board.strokes().len()
+    w.repaint = .None
+}
+
+/// How many pixels of marks are painted again in one frame.
+priv fn ink_repaint_share(width: u64, height: u64) -> u64 { std.num.max<u64>(width * height / 16, 16_384) }
+
+/// Paints the torn part of the layer again, a share of it at a time. The old
+/// layer is shown until the new one is complete. Gives the part of the picture
+/// that changed, which is empty until then.
 priv fn ink_rebuild(mut w: InkWriter, library: Vec<InkStock>, width: u64, height: u64) -> InkArea {
     let before = w.reach
-    w.stale = false
-    w.reach = InkArea {}
+    let torn = w.torn
     let pending = if w.open is .Some(mark) { !mark.tool.brief && ink_direct(mark.tool.kind) } else { false }
-    if w.board.strokes().is_empty() && !pending {
+    let count = w.board.strokes().len()
+    if count == 0 && !pending {
+        ink_mended(mut w)
         w.layer = .None
+        w.reach = InkArea {}
         return before
     }
-    let layer = match w.layer.take() {
+    let work = match w.repaint.take() {
         .Some(own) => own,
-        .None => RenderLayer.blank(width, height) catch { _ => return before },
+        .None => {
+            let layer = match w.layer {
+                .Some(own) => own.clone(),
+                .None => RenderLayer.blank(width, height) catch { _ => return InkArea {} },
+            }
+            ink_wipe(mut layer, torn)
+            InkRepaint { layer, next: 0 }
+        }
     }
-    ink_wipe(mut layer, before)
     let all = InkArea { x1: width, y1: height }
-    let reach = InkArea {}
-    for s in w.board.strokes() { reach = reach.join(ink_lay(mut layer, s, 0, library, all)) }
-    if pending && w.open is .Some(mark) {
-        reach = reach.join(ink_paint(mut layer, mark.tool.kind, ink_style(mark.tool), mark.points.view_of(), mark.pressure.view_of(), 0, all))
+    let left = ink_repaint_share(width, height)
+    while work.next < count && left > 0 {
+        let s = w.board.strokes()[work.next]
+        let clip = if work.next < w.kept { torn } else { all }
+        let area = ink_reach(s.kind, s.style, s.points.view_of(), 0, width, height).meet(clip)
+        let cost = s.points.len()
+        if !area.is_empty() {
+            let _ = ink_lay(mut work.layer, s, 0, library, clip)
+            cost += std.num.min<u64>(ink_cost(s.kind, s.style, s.points.view_of(), 0, width, height), area.size())
+            w.reach = w.reach.join(area)
+        }
+        left = left.saturating_sub(cost)
+        work.next += 1
     }
-    w.layer = .Some(move layer)
-    w.reach = reach
-    before.join(reach)
+    let changed = torn
+    if work.next < count {
+        w.repaint = .Some(move work)
+        return InkArea {}
+    }
+    if pending && w.open is .Some(mark) {
+        w.reach = w.reach.join(ink_paint(mut work.layer, mark.tool.kind, ink_style(mark.tool), mark.points.view_of(), mark.pressure.view_of(), 0, all))
+    }
+    // Marks made meanwhile may lie outside the torn part.
+    if pending || count > w.kept { changed = changed.join(w.reach) }
+    ink_mended(mut w)
+    w.layer = .Some(move work.layer)
+    changed
+}
+
+priv fn ink_mended(mut w: InkWriter) {
+    w.stale = false
+    w.torn = InkArea {}
+    w.kept = 0
+    w.repaint = .None
 }
 
 priv fn ink_operate(mut w: InkWriter, kind: OperationKind) -> Option<ApplyOutcome> {
@@ -475,7 +530,7 @@ priv fn ink_finish(mut w: InkWriter, library: Vec<InkStock>, width: u64, height:
     if !ink_direct(mark.tool.kind) { area = area.join(ink_apply(mut w, stroke, 0, library, width, height)) }
     else if stroke.points.len() > from { area = area.join(ink_apply(mut w, stroke, from, library, width, height)) }
     // The limits were checked before the mark began.
-    if ink_operate(mut w, .Add(stroke)).is_none() { w.stale = true }
+    if ink_operate(mut w, .Add(stroke)).is_none() { ink_tear(mut w, width, height) }
     area
 }
 
@@ -503,17 +558,43 @@ priv fn ink_forget(mut ink: LiveInk, ids: [u64]) {
     }
 }
 
-priv fn ink_ids(w: InkWriter) -> Vec<u64> { w.board.strokes().to_vec().map { s => s.id.value } }
+/// A mark and where it may have ink.
+@derive(Copy)
+priv struct InkHeld { id: u64, area: InkArea }
 
-/// After an operation: what it brought back is new to viewers, what it removed is gone.
-priv fn ink_settle(mut ink: LiveInk, i: u64, before: Vec<u64>) {
+priv fn ink_held(w: InkWriter, width: u64, height: u64) -> Vec<InkHeld> {
+    w.board.strokes().to_vec().map { s => InkHeld { id: s.id.value, area: ink_reach(s.kind, s.style, s.points.view_of(), 0, width, height) } }
+}
+
+/// After an operation: what it brought back is new to viewers, what it removed
+/// is gone, and only where those are does the layer change.
+priv fn ink_settle(mut ink: LiveInk, i: u64, before: Vec<InkHeld>) {
     ink.version += 1
-    let now = ink_ids(ink.writers[i])
-    for k in 0..now.len() { if !before.contains(now[k]) { ink.writers[i].board.strokes[k].touched = ink.version } }
+    let now = ink_held(ink.writers[i], ink.width, ink.height)
+    let torn = ink.writers[i].torn
+    if ink.writers[i].stale {
+        // Not in the layer yet.
+        for k in ink.writers[i].kept..std.num.max<u64>(before.len(), ink.writers[i].kept) { torn = torn.join(before[k].area) }
+    }
+    for k in 0..now.len() {
+        let id = now[k].id
+        if (before.any { b => b.id == id }) { continue }
+        ink.writers[i].board.strokes[k].touched = ink.version
+        torn = torn.join(now[k].area)
+    }
     let lost: Vec<u64> = []
-    for id in before { if !now.contains(id) { lost.push(id) } }
+    for b in before {
+        if (now.any { n => n.id == b.id }) { continue }
+        lost.push(b.id)
+        torn = torn.join(b.area)
+    }
     ink_forget(mut ink, lost.view_of())
-    ink.writers[i].stale = true
+    if !torn.is_empty() {
+        ink.writers[i].stale = true
+        ink.writers[i].torn = torn
+        ink.writers[i].kept = now.len()
+        ink.writers[i].repaint = .None
+    }
     ink_measure(mut ink.writers[i], ink.width, ink.height)
 }
 
@@ -758,7 +839,7 @@ pub fn LiveInk.place(mut ink: LiveInk, person: u64, seat: u64, order: InkPlace, 
     ink.writers[i].finished = order.mark
     ink.writers[i].points += 2
     ink.writers[i].pixels += cost
-    if ink_operate(mut ink.writers[i], .Add(stroke)).is_none() { ink.writers[i].stale = true }
+    if ink_operate(mut ink.writers[i], .Add(stroke)).is_none() { ink_tear(mut ink.writers[i], ink.width, ink.height) }
 }
 
 /// Adds an image that may be stamped, and gives its key. The same key always
@@ -815,7 +896,7 @@ pub fn LiveInk.rub(mut ink: LiveInk, person: u64, seat: u64, x: u32, y: u32, now
     let hit: Option<StrokeId> = .None
     for s in ink.writers[i].board.strokes() { if ink_hits(s, px, py, near, ink.width, ink.height) { hit = .Some(s.id) } }
     let .Some(stroke_id) = hit else { return false }
-    let before = ink_ids(ink.writers[i])
+    let before = ink_held(ink.writers[i], ink.width, ink.height)
     let done = ink_operate(mut ink.writers[i], .Delete { stroke_id }) == .Some(.Applied)
     ink_settle(mut ink, i, before)
     done
@@ -842,10 +923,10 @@ pub fn LiveInk.edit(mut ink: LiveInk, person: u64, seat: u64, edit: InkEdit, now
     // Painting a layer again is the most expensive thing a writer can ask for.
     let i = ink_admit(mut ink, person, seat, 6, now_ms)?
     ink_close_mark(mut ink, i, now_ms)
-    let before = ink_ids(ink.writers[i])
+    let before = ink_held(ink.writers[i], ink.width, ink.height)
     let had = before.len()
     if edit == .Clear {
-        for b in ink.writers[i].brief { before.push(b.id) }
+        for b in ink.writers[i].brief { before.push(InkHeld { id: b.id, area: InkArea {} }) }
         let area = ink_drop_brief(mut ink.writers[i], .None, ink.width, ink.height)
         ink.damage = ink.damage.join(area)
     }
@@ -874,7 +955,7 @@ pub fn LiveInk.clear_all(mut ink: LiveInk) {
         w.pointer = .None
         w.layer = .None
         w.reach = InkArea {}
-        w.stale = false
+        ink_mended(mut w)
         w.points = 0
         w.pixels = 0
     }
@@ -993,8 +1074,8 @@ priv fn ink_compose(mut ink: LiveInk, damage: InkArea) {
 }
 
 /// Once per frame. Ends what is over, then composes what changed. Tells
-/// whether the picture is a different one. After an undo at most one writer's
-/// layer is painted again per frame; the others follow in the next ones.
+/// whether the picture is a different one. After an undo a share of one
+/// writer's layer is painted again per frame; the rest follows in the next ones.
 pub fn LiveInk.advance(mut ink: LiveInk, now_ms: u64) -> bool {
     if ink.held { return false }
     let width = ink.width

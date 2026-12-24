@@ -1,0 +1,86 @@
+namespace freemix.live_audio
+
+// A strip whose processing or delay is edited on air changes without a click,
+// as the buses do (`bus_racks.blood`): the new processing runs unheard until
+// its filters have settled, then the sound fades to it over one block. Every
+// place that plays a strip runs it through `run_strip`.
+
+/// What is still heard, with its own delay line, and for how many frames.
+priv struct StripSwap {
+    alignment: freemix.audio.SampleDelay
+    old: Processor
+    wait: u64
+    /// One block; grows once.
+    spare: Vec<f32> = []
+}
+
+/// While one change waits, the next replaces what nobody has heard yet.
+priv fn hold_strip(mut swap: Option<StripSwap>, alignment: freemix.audio.SampleDelay, processor: Processor, missing: u64) {
+    let s = if swap.take() is .Some(before) { before }
+        else { StripSwap { alignment: alignment.clone(), old: processor.clone(), wait: RACK_WARM_FRAMES } }
+    s.wait = std.num.max(s.wait, missing)
+    swap = .Some(move s)
+}
+
+/// `next` has the same plugins as `processor`.
+priv fn change_strip(mut alignment: freemix.audio.SampleDelay, mut processor: Processor, mut swap: Option<StripSwap>, move next: Processor) {
+    let missing = carry_rack(mut next, processor)
+    hold_strip(mut swap, alignment, processor, missing)
+    processor = move next
+}
+
+priv fn change_alignment(mut alignment: freemix.audio.SampleDelay, processor: Processor, mut swap: Option<StripSwap>, frames: u64) {
+    hold_strip(mut swap, alignment, processor, frames.saturating_sub(alignment.delay_frames))
+    alignment = alignment.resized(frames)
+}
+
+priv fn change_channel(mut ch: Channel, move next: Processor) { change_strip(mut ch.alignment, mut ch.processor, mut ch.swap, move next) }
+
+priv fn move_channel(mut ch: Channel, frames: u64) { change_alignment(mut ch.alignment, ch.processor, mut ch.swap, frames) }
+
+priv fn carry_channel(mut ch: Channel, old: Channel, same: bool) {
+    carry_strip(mut ch.alignment, mut ch.processor, mut ch.swap, old.alignment, old.processor, old.swap, same)
+}
+
+priv fn run_channel(mut ch: Channel, mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    run_strip(mut ch.alignment, mut ch.processor, mut ch.swap, mut block, mut scratch)?
+}
+
+/// Across a rebuild of the mixer. The first three are the rebuilt strip's.
+priv fn carry_strip(mut alignment: freemix.audio.SampleDelay, mut processor: Processor, mut swap: Option<StripSwap>,
+    old_alignment: freemix.audio.SampleDelay, old: Processor, old_swap: Option<StripSwap>, same: bool) {
+    let frames = alignment.delay_frames
+    let next = processor.clone()
+    alignment = old_alignment.clone()
+    processor = old.clone()
+    swap = old_swap.clone()
+    if !same { change_strip(mut alignment, mut processor, mut swap, move next) }
+    if frames != alignment.delay_frames { change_alignment(mut alignment, processor, mut swap, frames) }
+}
+
+priv fn run_strip(mut alignment: freemix.audio.SampleDelay, mut processor: Processor, mut swap: Option<StripSwap>,
+    mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    let .Some(s) = swap.take() else {
+        delayed(mut alignment, mut block, mut scratch)?
+        return process(mut processor, mut block, mut scratch)?
+    }
+    let n = block.len()
+    while s.spare.len() < n { s.spare.push(0.0) }
+    for i in 0..n { s.spare[i] = block[i] }
+    delayed(mut s.alignment, mut s.spare[0..n], mut scratch)?
+    process(mut s.old, mut s.spare[0..n], mut scratch)?
+    delayed(mut alignment, mut block, mut scratch)?
+    process(mut processor, mut block, mut scratch)?
+    if s.wait > 0 {
+        for i in 0..n { block[i] = s.spare[i] }
+        s.wait = s.wait.saturating_sub(n / 2)
+        swap = .Some(move s)
+        return
+    }
+    let frames = n / 2
+    for f in 0..frames {
+        let t = (f + 1).to_f32() / frames.to_f32()
+        block[2*f] = s.spare[2*f] + (block[2*f] - s.spare[2*f]) * t
+        block[2*f+1] = s.spare[2*f+1] + (block[2*f+1] - s.spare[2*f+1]) * t
+    }
+}

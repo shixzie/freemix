@@ -1,20 +1,13 @@
 /// Fast rows from packed 16-bit codes to working light.
 ///
-/// Three powers a pixel are too slow for live pictures and 65536 codes are too
-/// many for a table of each, above all behind a Y'CbCr matrix. So the transfer
-/// is tabled finely over the expanded signal and read between entries. The
-/// result is within 1 part in 20,000 of `decode_row`, far below a 16-bit code
-/// of the brightness it stands for.
+/// Eight lanes at a time with the curves of lanes.blood, so a reader costs
+/// nothing to make and one can be made for every picture. The result is within
+/// 1 part in 10,000 of `decode_row_exact` for PQ and far closer for the rest.
 namespace freemix.color
 
-priv const DEEP_STEPS: u64 = 8192
-priv const DEEP_LOW: f32 = -0.25
-priv const DEEP_ENTRIES: u64 = 12_289
-
+@derive(Copy)
 pub struct DeepReader {
     priv signal: FloatSignal
-    /// Light at -0.25 + i / 8192, so that black, white and HLG's knee are entries.
-    priv table: Vec<f32>
     priv yuv: bool
     priv black: f32
     priv unit: f32
@@ -25,17 +18,13 @@ pub struct DeepReader {
     priv blue_cb: f32
 }
 
-/// `yuv` says that the samples are A, Y', Cb, Cr and not R, G, B, A. Build one
-/// per picture: it costs about as much as a few thousand pixels.
+/// `yuv` says that the samples are A, Y', Cb, Cr and not R, G, B, A.
 pub fn DeepReader.new(color: freemix.types.ColorMetadata, yuv: bool) -> DeepReader {
-    let signal = FloatSignal.new(color, .Straight)
-    let table: Vec<f32> = Vec.with_capacity<f32>(DEEP_ENTRIES)
-    for i in 0..DEEP_ENTRIES { table.push(signal_light(signal, i.to_f64() / DEEP_STEPS.to_f64() + DEEP_LOW.to_f64()).to_f32()) }
     let (kr, kb) = float_luma_weights(color.matrix)
     let kg = 1.0 - kr - kb
     let full = color.range == .Full
     DeepReader {
-        signal, table: move table, yuv
+        signal: FloatSignal.new(color, .Straight), yuv
         black: if full { 0.0 } else { 4096.0 }
         unit: if full { 1.0 / 65535.0 } else { 1.0 / 56064.0 }
         chroma: if full { 1.0 / 65535.0 } else { 1.0 / 57344.0 }
@@ -46,14 +35,24 @@ pub fn DeepReader.new(color: freemix.types.ColorMetadata, yuv: bool) -> DeepRead
     }
 }
 
+/// Two packed pixels, at byte offsets `a` and `b`, as light.
 @inline @budget(max_heap_allocs: 0)
-priv fn DeepReader.light(d: DeepReader, v: f32) -> f32 {
-    let at = (v - DEEP_LOW) * 8192.0
-    // Only impossible colours of a Y'CbCr signal lie outside.
-    if !(at >= 0.0 && at < 12_288.0) { return signal_light(d.signal, v.to_f64()).to_f32() }
-    let i = at.to_u64()
-    let low = d.table[i]
-    low + (d.table[i + 1] - low) * (at - i.to_f32())
+priv fn DeepReader.pair(d: DeepReader, m: LaneMatrix, line: [u8], a: u64, b: u64) -> simd<f32, 8> {
+    let p = std.bytes.load_u32_le(line, a)
+    let q = std.bytes.load_u32_le(line, a + 4)
+    let r = std.bytes.load_u32_le(line, b)
+    let s = std.bytes.load_u32_le(line, b + 4)
+    let v = std.simd.i32x8.from_array([(p & 0xffff).to_i32(), (p >> 16).to_i32(), (q & 0xffff).to_i32(), (q >> 16).to_i32(),
+        (r & 0xffff).to_i32(), (r >> 16).to_i32(), (s & 0xffff).to_i32(), (s >> 16).to_i32()]).to_f32()
+    if !d.yuv {
+        return lane_working(d.signal, m, lane_light(d.signal, (v - lanes(d.black)) * lanes(d.unit)), lane_each(v, 3) * lanes(1.0 / 65535.0))
+    }
+    let y = (lane_each(v, 1) - lanes(d.black)) * lanes(d.unit)
+    let cb = (lane_each(v, 2) - lanes(32_768.0)) * lanes(d.chroma)
+    let cr = (lane_each(v, 3) - lanes(32_768.0)) * lanes(d.chroma)
+    let rgb = y + cb * std.simd.f32x8.from_array([0.0, d.green_cb, d.blue_cb, 0.0, 0.0, d.green_cb, d.blue_cb, 0.0]) +
+        cr * std.simd.f32x8.from_array([d.red_cr, d.green_cr, 0.0, 0.0, d.red_cr, d.green_cr, 0.0, 0.0])
+    lane_working(d.signal, m, lane_light(d.signal, rgb), lane_each(v, 0) * lanes(1.0 / 65535.0))
 }
 
 /// Fills `row` from pixels `start .. start + span` of the packed line `line`,
@@ -61,41 +60,20 @@ priv fn DeepReader.light(d: DeepReader, v: f32) -> f32 {
 @budget(max_heap_allocs: 0)
 pub fn DeepReader.read_row(d: DeepReader, line: [u8], start: u64, span: u64, mut row: [f32]) {
     let width = row.len() / 4
-    let m = d.signal.to_working.m
-    let red = std.simd.f32x4.from_array([m[0].to_f32(), m[3].to_f32(), m[6].to_f32(), 0.0])
-    let green = std.simd.f32x4.from_array([m[1].to_f32(), m[4].to_f32(), m[7].to_f32(), 0.0])
-    let blue = std.simd.f32x4.from_array([m[2].to_f32(), m[5].to_f32(), m[8].to_f32(), 0.0])
-    for x in 0..width {
-        let from = (start + (if span == width { x } else { std.num.min<u64>(x * span / width, span - 1) })) * 8
-        let low = std.bytes.load_u32_le(line, from)
-        let high = std.bytes.load_u32_le(line, from + 4)
-        let cover = if d.yuv { low & 0xffff } else { high >> 16 }
-        if cover == 0 {
-            clear_pixel(mut row, x * 4)
-            continue
-        }
-        let r: f32 = 0.0
-        let g: f32 = 0.0
-        let b: f32 = 0.0
-        if d.yuv {
-            let y = ((low >> 16).to_f32() - d.black) * d.unit
-            let cb = ((high & 0xffff).to_f32() - 32_768.0) * d.chroma
-            let cr = ((high >> 16).to_f32() - 32_768.0) * d.chroma
-            r = y + d.red_cr * cr
-            g = y + d.green_cb * cb + d.green_cr * cr
-            b = y + d.blue_cb * cb
-        } else {
-            r = ((low & 0xffff).to_f32() - d.black) * d.unit
-            g = ((low >> 16).to_f32() - d.black) * d.unit
-            b = ((high & 0xffff).to_f32() - d.black) * d.unit
-        }
-        let a = cover.to_f32() / 65535.0
-        let light = red * std.simd.f32x4.splat(d.light(r)) + green * std.simd.f32x4.splat(d.light(g)) +
-            blue * std.simd.f32x4.splat(d.light(b))
-        let k = if d.signal.hlg {
-            (a.to_f64() * hlg_gain(light.lane(0).to_f64(), light.lane(1).to_f64(), light.lane(2).to_f64())).to_f32()
-        } else { a }
-        (light * std.simd.f32x4.splat(k)).store_slice(mut row, x * 4)
-        row[x * 4 + 3] = a
+    let m = lane_matrix(d.signal.to_working)
+    let x: u64 = 0
+    while x + 2 <= width {
+        d.pair(m, line, deep_pick(start, span, width, x), deep_pick(start, span, width, x + 1)).store_slice(mut row, x * 4)
+        x += 2
     }
+    if x < width {
+        let at = deep_pick(start, span, width, x)
+        let out = d.pair(m, line, at, at).to_array()
+        for k in 0..4 { row[x * 4 + k] = out[k] }
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn deep_pick(start: u64, span: u64, width: u64, x: u64) -> u64 {
+    (start + (if span == width { x } else { std.num.min<u64>(x * span / width, span - 1) })) * 8
 }

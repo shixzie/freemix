@@ -1,0 +1,121 @@
+namespace freemix.io
+
+priv fn dbt_wish() -> PortalWish { PortalWish { cursor: false, name: "freemix_3" } }
+
+/// Replays the recorded bus. Answers the calls that the client made.
+priv fn dbt_replay(wish: PortalWish, step: u64) -> (PortalClient, Vec<DbusMessage>) fails { PortalFault, DbusFault } {
+    let c = portal_client(0, wish)
+    for (fds, text) in portal_conversation() {
+        for _ in 0..fds { c.inbox.fds.push(70) }
+        let bytes = pwt_hex(text)
+        let at = 0u64
+        while at < bytes.len() {
+            let end = std.num.min<u64>(bytes.len(), at + step)
+            c.inbox.bytes.push_bytes(bytes[at..end])
+            at = end
+            let spare: Vec<i32> = []
+            c.advance(mut spare)?
+            assert spare.is_empty()
+        }
+    }
+    // Behind the greeting, all that was sent are messages.
+    let greeting = "\0AUTH EXTERNAL 30\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n"
+    assert std.text.from_utf8_lossy(c.outbox[0..greeting.len()]) == greeting
+    let q = DbusInbox { bytes: c.outbox[greeting.len()..].to_vec() }
+    let calls: Vec<DbusMessage> = []
+    while q.next()? is .Some(m) { calls.push(m.clone()) }
+    (c, calls)
+}
+
+test "portal: a recorded conversation ends with the chosen screen, its descriptor and a new permission" {
+    for step in [1u64, 50, 5000] {
+        let (c, calls) = dbt_replay(dbt_wish(), step)?
+        assert c.stage == .Ready && c.streams == [PortalStream { node: 49, kind: 1, width: 320, height: 240 }].to_vec()
+        assert c.restore == "permission-1" && c.asked() && c.take_remote() == 70 && c.take_remote() == -1
+        assert calls.map { m => m.member.clone() } ==
+            ["Hello", "AddMatch", "CreateSession", "SelectSources", "Start", "OpenPipeWireRemote"].to_vec()
+        let options = calls[3].body[1]
+        assert options.entry("persist_mode") == .Some(.Uint(2)) && options.entry("cursor_mode") == .Some(.Uint(1))
+        assert options.entry("types") == .Some(.Uint(3)) && options.entry("restore_token").is_none()
+    }
+    let again = dbt_wish()
+    again.restore = "permission-1"
+    again.cursor = true
+    let (_, calls) = dbt_replay(again, 5000)?
+    assert calls[3].body[1].entry("restore_token") == .Some(.Text("permission-1")) && calls[3].body[1].entry("cursor_mode") == .Some(.Uint(2))
+}
+
+/// The recorded client just before its picture was chosen, and the portal's bus name.
+priv fn dbt_starting() -> PortalClient fails { PortalFault } {
+    let c = portal_client(0, dbt_wish())
+    let rows = portal_conversation()
+    for i in 0..9 { c.inbox.bytes.push_bytes(pwt_hex(rows[i].1)) }
+    let spare: Vec<i32> = []
+    c.advance(mut spare)?
+    move c
+}
+
+priv fn dbt_signal(mut c: PortalClient, sender: str, interface: str, member: str, path: str, body: Vec<DbusValue>, signature: str)
+    -> Result<(), PortalFault> {
+    c.inbox.bytes.push_bytes(dbus_encode(DbusMessage { kind: .Signal, serial: 50, path: path.clone(), interface: interface.clone(),
+        member: member.clone(), sender: sender.clone(), signature: signature.clone(), body: body.clone() }))
+    let spare: Vec<i32> = []
+    try c.advance(mut spare)
+}
+
+test "portal: only the portal's own answer to this request counts" {
+    let request = "/org/freedesktop/portal/desktop/request/1_7/freemix_3_3"
+    let session = "/org/freedesktop/portal/desktop/session/1_7/freemix_3_s"
+    let response = "org.freedesktop.portal.Request"
+    let none = dbus_options([])
+    let c = dbt_starting()?
+    assert c.stage == .Starting
+    // Another program, another request, another member.
+    assert dbt_signal(mut c, ":1.66", response, "Response", request, [.Uint(1), none.clone()], "ua{sv}").is_ok()
+    assert dbt_signal(mut c, ":1.5", response, "Response", "${request}0", [.Uint(1), none.clone()], "ua{sv}").is_ok()
+    assert dbt_signal(mut c, ":1.66", "org.freedesktop.portal.Session", "Closed", session, [], "").is_ok()
+    assert c.stage == .Starting
+    assert dbt_signal(mut c, ":1.5", response, "Response", request, [.Uint(1), none.clone()], "ua{sv}") is .Err(.Cancelled)
+    let d = dbt_starting()?
+    assert dbt_signal(mut d, ":1.5", response, "Response", request, [.Uint(0), none.clone()], "ua{sv}") is .Err(.Answer { stage: .Starting })
+    let e = dbt_starting()?
+    assert dbt_signal(mut e, ":1.5", "org.freedesktop.portal.Session", "Closed", session, [], "") is .Err(.Ended) && e.stage == .Ended
+}
+
+test "portal: hostile bus messages are refused by kind" {
+    let good = pwt_hex(portal_conversation()[9].1)
+    // Any cut waits for more, and any single wrong byte is refused or read.
+    for size in 0..good.len() {
+        let q = DbusInbox { bytes: good[0..size].to_vec() }
+        assert q.next()?.is_none()
+    }
+    for at in 0..good.len() {
+        for value in [0u8, 1, 127, 255] {
+            let q = DbusInbox { bytes: good.clone() }
+            q.bytes[at] = value
+            let _ = try q.next()
+        }
+    }
+    let big = DbusInbox { bytes: good.clone() }
+    big.bytes[7] = 0x7f
+    assert (try big.next()) is .Err(.Size { .. })
+    let endian = DbusInbox { bytes: good.clone() }
+    endian.bytes[0] = 'B'
+    assert (try endian.next()) is .Err(.Header)
+    // More descriptors named than sent, and far too many sent.
+    let fds = DbusInbox { bytes: pwt_hex(portal_conversation()[10].1) }
+    assert (try fds.next()) is .Err(.Descriptors)
+    let flood = DbusInbox { fds: Vec.filled(17, 3i32) }
+    assert (try flood.next()) is .Err(.Descriptors)
+    // Nested deeper than any real message, by its signature and by its variants.
+    let deep = DbusMessage { kind: .Signal, serial: 1, path: "/a", interface: "a.b", member: "C", signature: "v" }
+    let value: DbusValue = .Byte(1)
+    for i in 0..20 { value = .Variant { signature: if i == 0 { "y" } else { "v" }, value: [value.clone()] } }
+    deep.body = [value]
+    let nested = DbusInbox { bytes: dbus_encode(deep) }
+    assert (try nested.next()) is .Err(.TooDeep)
+    let long = DbusMessage { kind: .Signal, serial: 1, path: "/a", interface: "a.b", member: "C", signature: "ay",
+        body: [.List { signature: "y", rows: Vec.filled(9000, DbusValue.Byte(1)) }] }
+    let many = DbusInbox { bytes: dbus_encode(long) }
+    assert (try many.next()) is .Err(.TooMany)
+}

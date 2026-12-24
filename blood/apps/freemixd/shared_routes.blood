@@ -79,7 +79,7 @@ priv fn begin_shared_ports(mut live: MediaState, show: freemix.engine.ShowState,
 
 /// Sends the sound and moves the OMT clock. Nothing happens unless this launch
 /// approved OMT.
-priv fn begin_shared_omt(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> OmtTurn needs { OmtPeers } {
+priv fn begin_shared_omt(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> OmtTurn needs { OmtPeers, PictureRenderer } {
     if live.omt_status.is_none() || live.omt.sends.is_empty() { return OmtTurn {} }
     let desk = std.mem.replace<OmtDesk>(mut live.omt, OmtDesk {})
     let turn = omt_begin_send(mut desk, live, show)

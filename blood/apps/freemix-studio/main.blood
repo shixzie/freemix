@@ -11,7 +11,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let picker = studio_picker_request(args, bundled) catch { error => return refuse(error.message) }
     if picker is .Some(request) {
-        let picked = provide { OutputKit, ProjectPanelKit, std.tasks.PoolTasks } {
+        let picked = provide { OutputKit, StudioWords.Loaded(studio_speech(guide_files_for(false, .None, .None, true), guidance_start(.None).language)), ProjectPanelKit, std.tasks.PoolTasks } {
             try run_project_picker(request.recent)
         }
         match picked {
@@ -61,7 +61,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 } else if opts.project is .Some(project) {
                     // Raw memory is handed out only here and below, for the producer's
                     // audio devices of the Outputs window.
-                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, ProjectPanelKit, RejoinAlertKit, KeyKit, freemix.desktop.AppKit } {
+                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, StudioWords.Loaded(studio_speech(guide_files_for(opts.language.is_some(), opts.language_tag, opts.locale_dir, true), guidance_start(opts.language).language)),
+                        ProjectPanelKit, RejoinAlertKit, KeyKit, freemix.desktop.AppKit } {
                         provide { freemix.process.Processes.Posix, DaemonDoor.Live(std.sys.Env.var("HOME") ?? "") } { run_supervised(opts, project) }
                     }
                 } else {
@@ -91,7 +92,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         admin = .Some(freemix.studio_admin.AdminTarget.open(address, secret) catch { error => return refuse(error.message) })
                     }
-                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.tasks.PoolTasks, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit } {
+                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.tasks.PoolTasks, OutputKit, StudioWords.Loaded(studio_speech(guide_files_for(opts.language.is_some(), opts.language_tag, opts.locale_dir, true), guidance_start(opts.language).language)),
+                        ProjectPanelKit, KeyKit, freemix.desktop.AppKit } {
                         run_modes(opts, control, admin, deck)
                     }
                 }
@@ -125,7 +127,7 @@ priv fn control_key() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
-    needs { DaemonDoor, RejoinAlertKit, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    needs { DaemonDoor, RejoinAlertKit, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
     let opened = match rejoin_asker(opts, std.sys.Stdio.is_tty(0)) {
         .Alert => if std.os.target() is .MacOs {
             provide { RejoinChoice.Mac(guidance_start(opts.language).language == .Es) } { try open_launch(project, opts.daemon, opts.grants) }
@@ -142,7 +144,7 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
 }
 
 priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> u8
-    needs { DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    needs { DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
     let control = plan.target() catch { error => return refuse(error.message) }
     let deck = plan.deck() catch { error => return refuse(error.message) }
     let stop = std.sync.Channel.new<bool>(1)
@@ -178,7 +180,7 @@ priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> u8
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
     admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8
-    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
         return run_outputs(opts, target, deck)
@@ -219,21 +221,16 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
 /// headphones once the operator switches them on. Only those devices use the raw
 /// memory that `main` allows; elsewhere than on a Mac there are none.
 priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>) -> u8
-    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     let quad = media_quad_target(opts.url, opts.token)
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    let files = guidance_files(opts.locale_dir)
+    let files = guide_files_for(opts.language.is_some(), opts.language_tag, opts.locale_dir, false)
     let locale = guidance_start(opts.language)
-    let tag = if locale.language == .Es { "es" } else { "en" }
-    if opts.language_tag is .Some(wanted) {
-        let .Some(own) = guide_file_locale(files, wanted) else {
-            std.sys.Stdio.eprintln("freemix-studio: no usable language file for `${wanted}`")
-            return 2u8
-        }
-        locale = own
-        tag = freemix.catalog.catalog_tag(wanted)
+    if opts.language_tag is .Some(wanted) && files.at.is_none() {
+        std.sys.Stdio.eprintln("freemix-studio: no usable language file for `${wanted}`")
+        return 2u8
     }
-    guide_files_use(mut files, tag)
+    if files.at is .Some(at) { locale = guide_file_locale(files, opts.language_tag ?? files.files[at].tag) ?? locale }
     provide { http.DnsLookup, http.ClientFetch(cfg) } {
         provide { GuestClipboard.Mac } {
             provide { freemix.devices.ProducerAudio.Mac } {

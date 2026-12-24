@@ -28,7 +28,7 @@ pub fn OverlayDeskBatch.note(mut b: OverlayDeskBatch, kind: str, payload: Option
         return
     }
     match kind {
-        "mixer_changed" | "mic_automix_changed" | "draw_desk_changed" | "plugin_desk_changed" | "animation_changed" | "virtual_set_changed" | "cue_changed"
+        "mixer_changed" | "mic_automix_changed" | "audio_routes_changed" | "draw_desk_changed" | "plugin_desk_changed" | "animation_changed" | "virtual_set_changed" | "cue_changed"
             | "shortcut_changed" | "shortcut_fired" | "audio_mixer_changed" | "strip_changed" | "bus_changed" | "master_changed"
             | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed" | "display_output_changed"
             | "title_changed" | "title_fields_updated" | "title_playback_changed" | "media_state_changed" => {},

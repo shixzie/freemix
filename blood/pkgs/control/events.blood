@@ -95,6 +95,8 @@ pub fn engine_event_to_payload(
         | .InputPluginsChanged { .. }
         | .InputDspChanged { .. }
         | .BusDspChanged { .. }
+        | .IntercomChanged { .. }
+        | .AudioPatchChanged
         | .InputTriggersChanged { .. }
         | .DrawBoardChanged { .. }
         | .OverlayQueueChanged { .. }
@@ -174,6 +176,12 @@ pub fn engine_event_to_payload_in(
         }),
         .BusDspChanged { bus } => .Some(.DspChanged {
             change: dsp_bus_change(bus), history: edit_history_from_show(show, revision),
+        }),
+        .IntercomChanged { channel } => .Some(.AudioRoutesChanged {
+            change: freemix.protocol.AudioRouteChange { channel: .Some(channel) }, history: edit_history_from_show(show, revision),
+        }),
+        .AudioPatchChanged => .Some(.AudioRoutesChanged {
+            change: freemix.protocol.AudioRouteChange { channel: .None }, history: edit_history_from_show(show, revision),
         }),
         .DrawBoardChanged { input } => .Some(.DrawDeskChanged {
             change: freemix.protocol.DrawDeskChange { input: snapshot_wire_input(input) }, history: edit_history_from_show(show, revision),
@@ -309,6 +317,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .InputPluginsChanged { .. } => "plugin_desk_changed",
         .InputDspChanged { .. } | .BusDspChanged { .. } => "dsp_changed",
+        .IntercomChanged { .. } | .AudioPatchChanged => "audio_routes_changed",
         .InputTriggersChanged { .. } => "trigger_edit_changed",
         .DrawBoardChanged { .. } => "draw_desk_changed",
         .OverlayQueueChanged { .. } => "overlay_queue_changed",

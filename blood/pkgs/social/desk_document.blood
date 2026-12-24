@@ -1,6 +1,6 @@
 namespace freemix.social
 
-// Canonical moderation-desk document (version 4) serialization and strict
+// Canonical moderation-desk document (version 5) serialization and strict
 // restoration. Field values are hex-encoded so every line stays space-split.
 
 /// Most hidden message keys one desk document may hold.
@@ -285,13 +285,60 @@ priv fn message_document(message: SocialMessage) -> str {
             }
         }
     }
+    let pictures = message.pictures
+    if pictures.avatar.is_some() || !pictures.photos.is_empty() {
+        parts.push("pictures".clone())
+        if pictures.avatar is .Some(source) { push_picture(mut parts, source) } else { parts.push("none".clone()) }
+        parts.push("${pictures.photos.len()}")
+        for source in pictures.photos { push_picture(mut parts, source) }
+    }
     std.text.join(parts, " ")
+}
+
+priv fn push_picture(mut parts: Vec<str>, source: PictureSource) {
+    match source {
+        .Url(url) => {
+            parts.push("url".clone())
+            parts.push(identity_document(url))
+        }
+        .TwitchUser(user) => {
+            parts.push("twitch".clone())
+            parts.push(identity_document(user))
+        }
+    }
+}
+
+/// `None` for the word `none`. The address is checked again before each use.
+priv fn take_picture(mut tokens: DocTokens) -> Option<PictureSource> fails { DeskDocumentError } {
+    let tag = take_message(mut tokens)?
+    if tag == "none" { return .None }
+    let text = message_identity(mut tokens)?
+    if text.is_empty() || text.len() > PICTURE_MAX_URL_BYTES { fail DeskDocumentError.Message }
+    match tag {
+        "url" => .Some(.Url(text))
+        "twitch" => .Some(.TwitchUser(text))
+        _ => fail DeskDocumentError.Message
+    }
+}
+
+priv fn take_pictures(mut tokens: DocTokens) -> SocialPictures fails { DeskDocumentError } {
+    let pictures = SocialPictures {}
+    if tokens.done() { return pictures }
+    if take_message(mut tokens)? != "pictures" { fail DeskDocumentError.Message }
+    pictures.avatar = take_picture(mut tokens)?
+    let count = message_u64(mut tokens)?
+    if count > PICTURE_MAX_PHOTOS || (count == 0 && pictures.avatar is .None) { fail DeskDocumentError.Message }
+    for _ in 0..count {
+        let .Some(source) = take_picture(mut tokens)? else { fail DeskDocumentError.Message }
+        pictures.photos.push(source)
+    }
+    pictures
 }
 
 /// Encodes the desk's config, operators, messages, hidden, rotation, on-air,
 /// and audit state as canonical text.
 pub fn ModerationDesk.to_document(desk: ModerationDesk) -> str {
-    let out = "freemix-social-desk 4\n"
+    let out = "freemix-social-desk 5\n"
     let config = desk.config
     out.push("config ${config.audit_capacity} ${config.rotation_capacity} ${config.max_operators} ${config.rotation_dwell}\n")
     let operator_ids: Vec<OperatorId> = Vec.new()
@@ -355,6 +402,13 @@ pub fn ModerationDesk.to_document(desk: ModerationDesk) -> str {
     for author in blocked {
         out.push("blocked-author ${identity_document(author.provider_id.value)} ${identity_document(author.account_id.value)} ${identity_document(author.author_id.value)}\n")
     }
+    let floors: Vec<str> = Vec.new()
+    for origin in desk.social.floors.keys_view() {
+        let at = desk.social.floors.lookup(origin) ?? 0
+        floors.push("floor ${identity_document(origin.provider_id.value)} ${identity_document(origin.account_id.value)} ${at}\n")
+    }
+    floors.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    for line in floors { out.push(line) }
     out
 }
 
@@ -380,6 +434,10 @@ priv fn DocTokens.take(mut tokens: DocTokens) -> Option<str> {
 priv fn DocTokens.done(tokens: DocTokens) -> bool {
     tokens.at == tokens.parts.len()
 }
+
+// For the other files of the package.
+priv fn doc_tokens(rest: str) -> DocTokens { DocTokens.new(rest) }
+priv fn doc_done(tokens: DocTokens) -> bool { tokens.done() }
 
 priv fn take_audit(mut tokens: DocTokens) -> str fails { DeskDocumentError } {
     match tokens.take() {
@@ -619,6 +677,7 @@ priv fn parse_message(line: str) -> SocialMessage fails { DeskDocumentError } {
         }
         f += 1
     }
+    let pictures = take_pictures(mut tokens)?
     if !tokens.done() { fail DeskDocumentError.Message }
     SocialMessage {
         key,
@@ -631,6 +690,7 @@ priv fn parse_message(line: str) -> SocialMessage fails { DeskDocumentError } {
         expires_at,
         moderation,
         flags,
+        pictures,
     }
 }
 
@@ -667,7 +727,7 @@ pub fn ModerationDesk.from_document(
 ) -> ModerationDesk fails { DeskDocumentError } {
     let lines = document.lines()
     if lines.len() == 0 { fail DeskDocumentError.Header }
-    if lines[0] != "freemix-social-desk 4" { fail DeskDocumentError.Header }
+    if lines[0] != "freemix-social-desk 5" { fail DeskDocumentError.Header }
     if lines.len() < 2 { fail DeskDocumentError.Config }
     let config_parts = lines[1].split(" ")
     if config_parts.len() != 5 || config_parts[0] != "config" { fail DeskDocumentError.Config }
@@ -829,6 +889,18 @@ pub fn ModerationDesk.from_document(
         if !blocked_authors.insert(author) { fail DeskDocumentError.Message }
         index += 1
     }
+    let floors: Map<MessageOrigin, u64> = Map.new()
+    while index < lines.len() && std.text.starts_with(lines[index], "floor ") {
+        let parts = lines[index].split(" ")
+        if parts.len() != 4 { fail DeskDocumentError.Message }
+        let provider = identity_text(parts[1].clone()) ?? fail DeskDocumentError.Message
+        let account = identity_text(parts[2].clone()) ?? fail DeskDocumentError.Message
+        let at = parse_dec(parts[3].clone()) ?? fail DeskDocumentError.Message
+        let origin = MessageOrigin { provider_id: ProviderId.new(provider), account_id: AccountId.new(account) }
+        if floors.contains(origin) { fail DeskDocumentError.DuplicateKey }
+        floors.insert(origin, at)
+        index += 1
+    }
     if index < lines.len() { fail DeskDocumentError.State }
 
     for key in hidden.items_view() {
@@ -861,6 +933,7 @@ pub fn ModerationDesk.from_document(
     social_copy.message_order = message_order
     social_copy.pending = pending
     social_copy.blocked_authors = blocked_authors
+    social_copy.floors = floors
     ModerationDesk {
         social: social_copy,
         config,

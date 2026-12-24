@@ -43,29 +43,51 @@ test "recent: recording dedupes, moves to front, evicts beyond capacity, and per
 test "recent: file record resolves bundles, prunes missing paths, and marks availability" {
     provide { std.sys.MemFs } {
         let file = "/user/recent-projects.json"
+        std.sys.Fs.make_dir_all("/user")?
         t_bundle_at("/shows/a.freemix", "A")?
         t_bundle_at("/shows/b.freemix", "B")?
         std.sys.Fs.make_dir_all("/shows/plain.freemix")?
-        let list = record_recent_project_file(file, 10, "/shows/a.freemix", "A", 100)?
-        assert list.entries.len() == 1
-        assert list.entries[0].path == "/shows/a.freemix"
-        let list2 = record_recent_project_file(file, 10, "/shows/b.freemix", "B", 200)?
-        assert list2.entries.len() == 2 && list2.entries[0].path == "/shows/b.freemix"
-        let loaded = load_recent_projects(file, 10)?
-        assert loaded.entries.len() == 2
-        let statuses = recent_statuses(loaded.clone())
-        assert statuses[0].status is BundleAvailability.Available
-        // Remove bundle A from disk; pruning drops it and persists.
+        assert read_recent(file)?.is_empty()
+        assert change_recent(file, .Opened { path: "/shows/a.freemix", name: "A", at_unix_ms: 100 })?.len() == 1
+        let two = change_recent(file, .Opened { path: "/shows/b.freemix", name: "B", at_unix_ms: 200 })?
+        assert two.len() == 2 && two[0].project.path == "/shows/b.freemix" && two[0].status is .Available
+        assert (try change_recent(file, .Opened { path: "/shows/plain.freemix", name: "Plain", at_unix_ms: 300 })) is .Err(.NotABundle)
+        // Remove bundle A from disk; only pruning drops it and persists.
         std.sys.Fs.remove_tree("/shows/a.freemix")?
-        let pruned = load_recent_projects_pruned(file, 10)?
-        assert pruned.entries.len() == 1 && pruned.entries[0].path == "/shows/b.freemix"
-        assert load_recent_projects(file, 10)?.entries.len() == 1
-        // A plain directory is NotABundle and record refuses it.
-        assert (try { record_recent_project_file(file, 10, "/shows/plain.freemix", "Plain", 300)?; false } catch { PersistenceError.NotABundle { .. } => true, _ => false })
-        assert (try { record_recent_project_file(file, 10, "/shows/missing.freemix", "Missing", 300)?; false } catch { PersistenceError.NotFound { .. } => true, _ => false })
-        let pruned_all = prune_unavailable(loaded)
-        assert pruned_all.removed.len() == 1 && pruned_all.removed[0].path == "/shows/a.freemix"
-        // Missing file loads as an empty list.
-        assert load_recent_projects("/user/none.json", 5)?.entries.len() == 0
+        assert read_recent(file)?.len() == 2 && read_recent(file)?[1].status is .Missing
+        assert change_recent(file, .Prune)?.len() == 1
+        assert read_recent(file)?[0].project.path == "/shows/b.freemix"
+    }
+}
+
+test "path races: a folder or lock file exchanged after the look is noticed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-place")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for name in ["one", "two"] { std.sys.Fs.create_dir(join_path(dir, name))? }
+        let way = join_path(dir, "way")
+        std.sys.Fs.symlink("one", way)?
+        let path = join_path(way, "recent.json")
+        let file = operator_file_path(path)?
+        assert file == join_path(dir, "one/recent.json")
+        let name = recent_lock_path(file)
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .ReadWriteCreateNoFollow, 0o600)?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert still_operator_place(path, file, name, lock)
+        // Another writer's lock file under the same name.
+        std.sys.Fs.write_atomic(name, std.bytes.of_str(""))?
+        assert !still_operator_place(path, file, name, lock)
+        let again = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .ReadWriteCreateNoFollow, 0o600)?
+        defer std.sys.Fs.close_quiet(move again)
+        assert still_operator_place(path, file, name, again)
+        // The way there leads elsewhere now, or into a project.
+        std.sys.Fs.remove(way)?
+        std.sys.Fs.symlink("two", way)?
+        assert !still_operator_place(path, file, name, again)
+        std.sys.Fs.remove(way)?
+        std.sys.Fs.symlink("one", way)?
+        std.sys.Fs.write(join_path(dir, "one/project.json"), std.bytes.of_str("{}"))?
+        assert !still_operator_place(path, file, name, again)
     }
 }

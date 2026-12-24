@@ -30,12 +30,11 @@ test "deep rows equal the exact decoder for every curve, matrix, range and alpha
                         want.push(v[3].to_f32() / 65535.0)
                     }
                     if yuv { ycbcr_row_to_rgb(mut want, matrix) }
-                    signal.decode_row(mut want)
+                    signal.decode_row_exact(mut want)
                     let row: Vec<f32> = Vec.filled(2048, 9.0f32)
                     reader.read_row(line, 0, 512, mut row)
                     for i in 0..2048 {
-                        // 1 part in 5000 of the level, or 1e-5 of white.
-                        assert (row[i] - want[i]).abs() <= std.f32.max(1.0e-5, want[i].abs() * 2.0e-4)
+                        assert (row[i] - want[i]).abs() <= std.f32.max(1.0e-6, want[i].abs() * 1.0e-4)
                     }
                     // Half width picks whole pixels.
                     let half: Vec<f32> = Vec.filled(1024, 9.0f32)

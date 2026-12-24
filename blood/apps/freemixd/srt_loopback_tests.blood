@@ -195,3 +195,160 @@ priv fn ses_stream(path: str, which: str) -> str needs { std.sys.Process } fails
     let words = std.text.split_whitespace(std.text.from_utf8_lossy(out.stdout))
     if words.is_empty() { "" } else { words[0].clone() }
 }
+
+/// Input 3 of a show as a listener on `port`, already waiting for its caller.
+priv fn sl_listen(port: u64, latency_ms: u32) -> u64 needs { SrtFeeds, std.sys.Clock }
+    fails { BootError, MediaError, freemix.daemon_arguments.ArgError } {
+    let p = srt_project(.Listener)?
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
+        url: "srt://127.0.0.1:${port}", mode: .Listener, passphrase: .Some(SL_PASS.clone()), jitter_ms: latency_ms, reconnect_attempts: 5,
+    } }
+    let id = p.inputs[2].id.value
+    SrtFeeds.start(plan_srt_inputs(srt_args(["--srt-input", "${id}=listener:127.0.0.1:${port}"])?, .Some(srt_native(p)), p)?, direct_now())?
+    for _ in 0..100 {
+        SrtFeeds.pump_once(direct_now())
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    id
+}
+
+priv fn sl_close() needs { SrtFeeds, std.sys.Clock } {
+    for _ in 0..200 {
+        if SrtFeeds.close() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Milliseconds from a white picture's push to its arrival in the show, the faster of two.
+priv fn sl_flash(port: u64, latency_ms: u32) -> u64
+    needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Clock }
+    fails { BootError, MediaError, freemix.daemon_arguments.ArgError, freemix.live_sink.SinkError } {
+    let id = sl_listen(port, latency_ms)?
+    let spec = sl_spec(srt_project(.Listener)?, "caller", port, [])?
+    if spec.target is .Srt { host, port, mode, stream_id, passphrase, .. } {
+        spec.target = .Srt { host: host.clone(), port, mode, latency_ms: latency_ms.to_u64(), stream_id: stream_id.clone(), passphrase: passphrase.clone() }
+    }
+    let size = spec.width * spec.height * 4
+    let black: Vec<u8> = Vec.filled(size, 0u8)
+    let white: Vec<u8> = Vec.filled(size, 255u8)
+    let handle = freemix.live_sink.Sinks.open(spec)?
+    let sent = 0u64
+    let flashed: Option<u64> = .None
+    let dark = 0u64
+    let times: Vec<u64> = []
+    for _ in 0..1_500 {
+        let before = sent
+        let flash = flashed is .None && dark > 5
+        sl_tick(handle, if flash { white.view_of() } else { black.view_of() }, mut sent, 2, 0)?
+        if flash && sent > before { flashed = .Some(direct_now()) }
+        SrtFeeds.pump_once(direct_now())
+        while SrtFeeds.take(id, 1_600) is .Some(tick) {
+            if tick.picture is .Some(p) {
+                if p.data[p.data.len() / 2 + 1] > 128 {
+                    if flashed is .Some(at) { times.push(direct_now() - at) }
+                    flashed = .None
+                    dark = 0
+                } else if flashed is .None { dark += 1 }
+            }
+        }
+        if times.len() == 2 { break }
+    }
+    freemix.live_sink.Sinks.abort(handle)?
+    sl_close()
+    times.sort()
+    if times.len() < 2 { 0 } else { times[0] }
+}
+
+test "srt live: the latency setting is what a viewer waits, measured with flashes" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+            if !sl_able() { return }
+            let short = sl_flash(SL_PORT + 11, 120)?
+            let long = sl_flash(SL_PORT + 12, 2_000)?
+            // Encoder, decoder and queues are the same in both, so the difference is SRT's.
+            assert short >= 120 && short < 2_500 && long >= 2_000
+            assert long - short > 1_600 && long - short < 2_160
+        }
+    } }
+}
+
+/// A network between caller and listener that loses datagrams on request.
+priv struct SlNet {
+    front: i32
+    back: i32
+    to: std.sys.SocketAddr
+    caller: Option<std.sys.SocketAddr> = .None
+    /// Loses every n-th datagram in both directions; 1 loses all, 0 none.
+    lose: u64 = 0
+    seen: u64 = 0
+    lost: u64 = 0
+}
+
+priv fn sl_socket(port: u64) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port.to_u16()))?
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    if set is .Err(e) { fail e.clone() }
+    raw
+}
+
+priv fn sl_net_pump(mut n: SlNet) needs { std.sys.Net } {
+    let front = std.os.from_raw(n.front)
+    let back = std.os.from_raw(n.back)
+    for forward in [true, false] {
+        for _ in 0..400 {
+            let into = std.bytes.Bytes.new()
+            let got = if forward { try std.sys.Net.recv_from(front, mut into, 2_048) } else { try std.sys.Net.recv_from(back, mut into, 2_048) }
+            let .Ok(info) = got else { break }
+            if forward { n.caller = .Some(info.addr) }
+            n.seen += 1
+            if n.lose > 0 && n.seen % n.lose == 0 { n.lost += 1; continue }
+            if forward { let _ = try std.sys.Net.send_to(back, n.to, into.view_of()) }
+            else if n.caller is .Some(at) { let _ = try std.sys.Net.send_to(front, at, into.view_of()) }
+        }
+    }
+    let _ = std.os.into_raw(move front)
+    let _ = std.os.into_raw(move back)
+}
+
+test "srt live: loss that SRT repairs is not damage, and loss longer than its latency is counted" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+            if !sl_able() { return }
+            let id = sl_listen(SL_PORT + 14, 300)?
+            let front = sl_socket(SL_PORT + 13)?
+            defer sn_close(front)
+            let back = sl_socket(0)?
+            defer sn_close(back)
+            let net = SlNet { front, back, to: std.sys.SocketAddr.localhost((SL_PORT + 14).to_u16()) }
+            let spec = sl_spec(srt_project(.Listener)?, "caller", SL_PORT + 13, [])?
+            let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
+            let handle = freemix.live_sink.Sinks.open(spec)?
+            let sent = 0u64
+            // Clean, one in twenty lost, then nothing at all for 0.9 s, then clean again.
+            let marks: Vec<(u64, u64, u64)> = []
+            for (ticks, lose) in [(90u64, 0u64), (160, 20), (30, 1), (130, 0)] {
+                net.lose = lose
+                for _ in 0..ticks {
+                    for _ in 0..4 {
+                        sl_net_pump(mut net)
+                        std.sys.Clock.sleep(std.time.millis(2))
+                    }
+                    sl_tick(handle, picture, mut sent, 2, 0)?
+                    sl_net_pump(mut net)
+                    SrtFeeds.pump_once(direct_now())
+                    let _ = SrtFeeds.take(id, 1_600)
+                }
+                let h = SrtFeeds.health(id, direct_now())
+                marks.push((h.pictures, h.damaged, net.lost))
+            }
+            let h = SrtFeeds.health(id, direct_now())
+            assert marks[0].1 == 0 && marks[0].0 > 15 && marks[1].2 > 20
+            assert marks[1].1 == 0 && marks[1].0 > marks[0].0 + 90
+            assert marks[3].1 > 0 && marks[3].0 > marks[2].0 + 50
+            assert h.state == "connected" && h.generation == 1
+            freemix.live_sink.Sinks.abort(handle)?
+            sl_close()
+        }
+    } }
+}

@@ -56,7 +56,24 @@ if [ -x "$FM_BIN/freemix-capture-node" ]; then
 fi
 pick_ports; RELAY_PORT=$CONTROL_PORT
 echo "{\"version\":1,\"listen\":\"127.0.0.1\",\"port\":$RELAY_PORT,\"sealed\":\"$STUDIO\"}" >"$FM_WORK/relay.json"
-serve relay --native-media --capture-relay "$FM_WORK/relay.json"
+# The first input of a new show becomes the node's camera.
+serve relay; ends >/dev/null
+python3 - "$BUNDLE/project.json" >"$FM_WORK/input" <<'P'
+import json, sys
+def rows(o):
+    if isinstance(o, dict):
+        if isinstance(o.get("inputs"), list) and o["inputs"] and "kind" in o["inputs"][0]: return o["inputs"]
+        o = list(o.values())
+    for v in o if isinstance(o, list) else []:
+        found = rows(v)
+        if found: return found
+d = json.load(open(sys.argv[1]))
+row = rows(d)[0]
+row["kind"] = {"Device": {"stable_key": "relay:edit:av:video:uid:Synthetic-1", "capture": {"width": 640, "height": 360, "frame_rate": {"num": 30, "den": 1}}}}
+json.dump(d, open(sys.argv[1], "w"))
+print(row["id"]["value"] if isinstance(row["id"], dict) else row["id"])
+P
+serve relay --native-media --capture-relay "$FM_WORK/relay.json" --allow-capture "$(cat "$FM_WORK/input")"
 python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 2).close()' "$RELAY_PORT" || fail "relay: the relay port is open"
 if [ -x "$FM_BIN/freemix-capture-node" ]; then
     cp tools/e2e/relay_camera.py "$FM_WORK/camera"; chmod 755 "$FM_WORK/camera"
@@ -72,8 +89,11 @@ rows = [l.split() for l in open("/proc/net/tcp")][1:]
 sys.exit(0 if any(r[2].endswith(":" + port) and r[3] == "01" and "socket:[%s]" % r[9] in mine for r in rows) else 1)
 P
     do tries=$((tries + 1)); [ "$tries" -lt 50 ] || { cat "$FM_WORK/node.log" >&2; fail "relay: an approved node connects"; }; sleep 0.2; done
-    sleep 1
     pass "relay: an approved node connects"
+    sleep 3
+    grep -q 'is on air' "$FM_WORK/node.log" || fail "relay: the node's camera goes on air"
+    if grep -qE 'retrying|invalid' "$FM_WORK/node.log"; then cat "$FM_WORK/node.log" >&2; fail "relay: the camera stays on air"; fi
+    pass "relay: the node's camera stays on air"
 fi
 ends
 if [ -n "$NODE" ]; then

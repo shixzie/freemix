@@ -20,6 +20,40 @@ priv struct TimedForm {
     enabled: bool = true
 }
 
+/// The short names of the days from Monday, as the days field shows them.
+priv fn timed_day_names() -> Vec<freemix.ui.GuideText> {
+    [freemix.ui.guide_text("mon", "lun"), freemix.ui.guide_text("tue", "mar"), freemix.ui.guide_text("wed", "mié"), freemix.ui.guide_text("thu", "jue"),
+        freemix.ui.guide_text("fri", "vie"), freemix.ui.guide_text("sat", "sáb"), freemix.ui.guide_text("sun", "dom")]
+}
+
+/// `mon+fri` as the operator reads it, such as `lun+vie`.
+priv fn timed_days_shown(days: str, lang: freemix.ui.GuideLanguage) -> str needs { StudioWords } {
+    let names = timed_day_names()
+    let out: Vec<str> = []
+    for word in days.split("+") {
+        let said = word.clone()
+        for name in names { if name.en == word { said = StudioWords.say(name.pick(lang)) } }
+        out.push(said)
+    }
+    std.text.join(out, "+")
+}
+
+/// The names that the console and the show use. English and Spanish always
+/// work, whatever the window speaks. Any other word stays, and is refused.
+priv fn timed_days_typed(text: str) -> str needs { StudioWords } {
+    let names = timed_day_names()
+    let out: Vec<str> = []
+    for piece in text.trim().split("+") {
+        let word = std.text.lower(piece.trim())
+        let token = word.clone()
+        for name in names {
+            if word == name.en || word == name.es || word == name.es.replace("é", "e").replace("á", "a") || word == std.text.lower(StudioWords.say(name.en)) { token = name.en.clone() }
+        }
+        out.push(token)
+    }
+    std.text.join(out, "+")
+}
+
 priv fn timed_form(row: freemix.protocol.WireTimedStart) -> TimedForm {
     let days = if row.at.date.is_some() || row.days == freemix.protocol.TIMED_EVERY_DAY { "" } else { row.days_text() }
     TimedForm { id: row.id, at: row.at.text(), zone: row.zone.clone(), days, entry: row.entry ?? 0,

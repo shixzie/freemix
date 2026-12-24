@@ -1,0 +1,82 @@
+namespace freemix.telestrator_web
+
+// What a page's stream carries, without a socket. The browser script covers
+// the same stream over HTTP.
+
+priv fn ist_caller(person: u64) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: person, session_id: person + 100, role: .Graphics, web: true }
+}
+
+priv fn ist_open(mut room: InkRoom, person: u64, request: u64, seat: u64, now: u64) -> bool {
+    let join = InkJoin { caller: ist_caller(person), token: "token-${person}", seat, version: 0 }
+    room.stream(.Offer(join), now) is .Yes && room.stream(.Claim(request), now) is .Yes
+}
+
+/// What the page would read now, and whether the stream is over.
+priv fn ist_read(mut room: InkRoom, request: u64, now: u64) -> (str, bool) {
+    let .Frame(step, bytes) = room.stream(.Step(request), now) else { return ("none", true) }
+    (str.from_utf8_lossy(bytes.view_of()), step is .Done)
+}
+
+priv fn ist_line(seat: u64, mark: u64, color: u32) -> InkAsk {
+    InkAsk { op: "ink", seat, mark, tool: "line", color, width: 20, points: [6_000, 20_000, 59_000, 20_000], done: true }
+}
+
+test "telestrator live: a stream says what changed once, and a slow page gets one frame for many marks" {
+    let room = InkRoom.new(.Some(InkSeed { width: 32, height: 18, run: 5 }))
+    let ana = room.act(ist_caller(1), InkAsk { op: "join" }, .None, 1_000)?.reply.seat
+    let bo = room.act(ist_caller(2), InkAsk { op: "join" }, .None, 1_000)?.reply.seat
+    assert ist_open(mut room, 1, 11, ana, 1_000) && ist_open(mut room, 2, 12, bo, 1_000)
+    let first = ist_read(mut room, 11, 1_000)
+    assert first.0.contains("event: open") && first.0.contains("event: ink") && !first.1
+    assert ist_read(mut room, 11, 1_100).0 == ""
+    // Both draw; each stream carries both, in one frame, and only once.
+    for mark in 1..=3u64 {
+        let _ = room.act(ist_caller(1), ist_line(ana, mark, 0xff0000), .None, 1_100 + mark * 200)?
+        let _ = room.act(ist_caller(2), ist_line(bo, mark, 0x0000ff), .None, 1_100 + mark * 200)?
+    }
+    let next = ist_read(mut room, 11, 1_800).0
+    assert next.contains("event: ink") && std.text.split(next, "event: ink").len() == 2
+    assert !ist_read(mut room, 11, 1_900).0.contains("event: ink")
+    // Not sooner than a frame after the last one.
+    let _ = room.act(ist_caller(2), ist_line(bo, 4, 0x0000ff), .None, 1_900)?
+    assert ist_read(mut room, 11, 1_900 + INK_FRAME_MS).0.contains("event: ink")
+    let _ = room.act(ist_caller(2), ist_line(bo, 5, 0x0000ff), .None, 1_926)?
+    assert ist_read(mut room, 11, 1_900 + INK_FRAME_MS + 1).0 == ""
+    assert ist_read(mut room, 11, 2_000).0.contains("event: ink")
+    // Silence is broken by a beat.
+    assert ist_read(mut room, 11, 2_000 + INK_BEAT_MS).0.contains("event: beat")
+}
+
+test "telestrator live: signing a device out ends its stream and seat, and nobody else's" {
+    let room = InkRoom.new(.Some(InkSeed { width: 32, height: 18, run: 5 }))
+    let ana = room.act(ist_caller(1), InkAsk { op: "join" }, .None, 1_000)?.reply.seat
+    let bo = room.act(ist_caller(2), InkAsk { op: "join" }, .None, 1_000)?.reply.seat
+    assert ist_open(mut room, 1, 11, ana, 1_000) && ist_open(mut room, 2, 12, bo, 1_000)
+    assert room.stream(.Check(11), 1_500) is .No
+    assert room.stream(.Check(11), 1_000 + INK_CHECK_MS) is .Token("token-1", _)
+    assert room.stream(.End(11), 2_000) is .Yes
+    let over = ist_read(mut room, 11, 2_000)
+    assert over.0.contains("signed_out") && over.1 && room.stream(.Holds(11), 2_000) is .No
+    assert (try room.act(ist_caller(1), ist_line(ana, 1, 0xff0000), .None, 2_100)) is .Err(.SeatOver)
+    let _ = room.act(ist_caller(2), ist_line(bo, 1, 0x0000ff), .None, 2_100)?
+    assert ist_read(mut room, 12, 2_100).0.contains("event: ink") && room.marks().len() == 1
+    room.close()
+    let closed = ist_read(mut room, 12, 2_200)
+    assert closed.0.contains("closed") && closed.1
+}
+
+test "telestrator live: a person's streams and everybody's are bounded" {
+    let room = InkRoom.new(.Some(InkSeed { width: 32, height: 18, run: 5 }))
+    for n in 1..=MAX_INK_STREAMS_EACH + 1 { assert ist_open(mut room, 1, n, 0, 1_000) }
+    assert room.stream(.Holds(1), 1_000) is .No && room.stream(.Holds(2), 1_000) is .Yes
+    let open = MAX_INK_STREAMS_EACH
+    for person in 2..40u64 {
+        for n in 0..MAX_INK_STREAMS_EACH { if ist_open(mut room, person, person * 100 + n, 0, 1_000) { open += 1 } }
+    }
+    assert open == MAX_INK_STREAMS
+    // A page that never came for its stream leaves no place taken.
+    assert room.stream(.Leave(2), 1_000) is .Yes
+    assert room.stream(.Offer(InkJoin { caller: ist_caller(50), token: "t", seat: 0, version: 0 }), 1_000) is .Yes
+    assert ist_open(mut room, 51, 9_000, 0, 1_000)
+}

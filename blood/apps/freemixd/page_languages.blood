@@ -36,9 +36,10 @@ priv fn with_locales(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions need
     DaemonRuntimeOptions { locales: freemix.catalog_files.locale_dir(options.locales, std.sys.Env.var("FREEMIX_LOCALE_DIR")), ..options.clone() }
 }
 
-priv fn page_catalogs(dir: Option<str>) -> Vec<freemix.catalog.Catalog> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn page_catalogs(dir: Option<str>, quiet: bool = false) -> Vec<freemix.catalog.Catalog> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(path) = dir else { return [] }
     let (files, problems) = freemix.catalog_files.load_catalogs(path)
+    if quiet { return files }
     for problem in problems { std.sys.Stdio.eprintln("freemixd: language file ${problem.message()}") }
     files
 }
@@ -49,13 +50,14 @@ priv fn page_in_words(response: http.Response, lang: str) -> http.Response {
     if lang == "" || lang == "en" || lang == "es" { freemix.gateway.spoken(response, lang == "es") } else { response.clone() }
 }
 
-/// The guest and drawing pages in a loaded language. Mount it outside both.
+/// The guest, drawing and social pages in a loaded language. Mount it outside both.
 priv layer PageLanguages: http.App needs { http.App, freemix.catalog.Catalogs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
-        let surface = if path == "/guest" { "guest" } else if path == freemix.telestrator_web.INK_PAGE { "draw" } else { "" }
+        let surface = if path == "/guest" { "guest" } else if path == freemix.telestrator_web.INK_PAGE { "draw" } else if path == SOCIAL_PAGE || path == SOCIAL_FORM { "web" } else { "" }
+        if !surface.is_empty() && freemix.gateway.language_wanted(req) is .Some(first) { return first }
         let wanted = freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", "lang") ?? ""
         let response = http.App.handle(mut req)
         if surface.is_empty() { return response }

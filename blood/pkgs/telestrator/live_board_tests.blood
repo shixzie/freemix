@@ -403,3 +403,38 @@ test "telestrator live: a replayed drawing is smooth and keeps a pen's pressure"
     }
     assert soft > 20 && partly * 10 > inked * 4 && partly * 10 < inked * 6
 }
+
+test "telestrator live: bringing back many marks is spread over frames and shows none of them half" {
+    let ink = LiveInk.new(256, 256, 5)
+    let fresh = LiveInk.new(256, 256, 5)
+    let seat = ink.join(1, 0, 0)?
+    let other = fresh.join(1, 0, 0)?
+    let now: u64 = 1_000
+    for mark in 1..=12u64 {
+        now += 2_000
+        let x = (mark * 4_000).to_u32()
+        let order = InkOrder { mark, tool: lb_tool(if mark % 3 == 0 { .Highlighter } else { .Freehand }, 0x102030 * mark.to_u32(), 60), points: [x, 2_000, x + 9_000, 63_000], pressure: [], done: true }
+        let _ = ink.draw(1, seat, order, now)?
+        let _ = fresh.draw(1, other, order, now)?
+        let _ = ink.advance(now)
+    }
+    // One mark is painted again in one frame, where it was.
+    assert ink.edit(1, seat, .Undo, now + 2_000)? && ink.advance(now + 2_000)
+    assert ink.edit(1, seat, .Redo, now + 4_000)? && ink.advance(now + 4_000)
+    now += 6_000
+    let _ = fresh.advance(now)
+    assert ink.pixels() == fresh.pixels() && ink.pixels().is_some()
+    assert ink.edit(1, seat, .Clear, now)? && ink.advance(now) && ink.pixels().is_none()
+    now += 2_000
+    assert ink.edit(1, seat, .Undo, now)?
+    // The first share is not enough, and what there is of it is not shown.
+    assert !ink.advance(now) && ink.pixels().is_none()
+    // A mark made meanwhile is on top in the end.
+    let more = InkOrder { mark: 13, tool: lb_tool(.Freehand, 0xffffff, 60), points: [1_000, 30_000, 64_000, 30_000], pressure: [], done: true }
+    let _ = ink.draw(1, seat, more, now)?
+    let _ = fresh.draw(1, other, more, now)?
+    for _ in 0..12 { let _ = ink.advance(now) }
+    let _ = fresh.advance(now)
+    assert ink.marks().len() == 13 && ink.pixels() == fresh.pixels()
+    assert !ink.advance(now)
+}

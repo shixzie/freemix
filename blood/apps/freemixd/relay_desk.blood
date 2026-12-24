@@ -1,0 +1,87 @@
+namespace freemixd_main
+
+// The daemon's answer about capture nodes. The list is a private file that a
+// running relay follows, so `freemixd relay` and this change the same thing.
+
+priv fn relay_wire_source(s: freemix.capture_node.CaptureSource) -> freemix.protocol.RelaySource {
+    match s { .Camera => .Camera, .Screen => .Screen, .ApplicationAudio => .ApplicationAudio }
+}
+
+priv fn relay_node_source(s: freemix.protocol.RelaySource) -> freemix.capture_node.CaptureSource {
+    match s { .Camera => .Camera, .Screen => .Screen, .ApplicationAudio => .ApplicationAudio }
+}
+
+/// What a node calls itself may hold anything.
+priv fn relay_shown_name(text: str) -> str {
+    let out = remote_name_clean(text)
+    if out.len() > 128 { "" } else { out }
+}
+
+priv fn remote_name_clean(text: str) -> str {
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return "" }
+    }
+    text.clone()
+}
+
+priv fn relay_desk_page(book: freemix.capture_node.RelayBook, seen: Vec<freemix.capture_node.RelayListing>,
+    server: freemix.protocol.ServerIdentity, id: str) -> freemix.protocol.RelayDeskMessage {
+    let out = freemix.protocol.RelayDeskMessage { server: server.clone(), request_id: id.clone(), code: book.code.text() }
+    for n in book.roster.nodes {
+        let sources: Vec<freemix.protocol.RelaySource> = []
+        for s in n.sources { sources.push(relay_wire_source(s)) }
+        let row = freemix.protocol.RelayDeskNode { node: n.id.clone(), code: n.code.text(), sources, paired_at_ms: n.paired_at_ms, online: false }
+        for l in seen {
+            if l.node_id != n.id { continue }
+            row.online = true
+            row.name = relay_shown_name(l.node_name)
+            row.offers += 1
+        }
+        out.nodes.push(row)
+    }
+    for k in book.waiting { out.waiting.push(freemix.protocol.RelayDeskKnock { code: k.code.text(), seen_at_ms: k.seen_at_ms }) }
+    // The latest are the ones somebody may still ask about.
+    let from = book.roster.revoked.len().saturating_sub(freemix.protocol.MAX_RELAY_REVOKED)
+    for i in from..book.roster.revoked.len() { out.revoked.push(book.roster.revoked[i].text()) }
+    out
+}
+
+priv fn relay_desk_change(action: freemix.protocol.RelayDeskAction) needs { MediaDriver } fails { freemix.capture_node.RelayStoreError } {
+    match action {
+        .List => (),
+        .Approve { node, code, sources, replace } => {
+            let .Some(key) = freemix.capture_node.RelayCode.parse(code) else { fail freemix.capture_node.RelayStoreError.Invalid }
+            let kinds: Vec<freemix.capture_node.CaptureSource> = []
+            for s in sources { kinds.push(relay_node_source(s)) }
+            MediaDriver.relay_pair(freemix.capture_node.RelayPaired { id: node.clone(), code: key, sources: kinds }, replace)?
+        }
+        .Revoke { node, code } => {
+            let .Some(key) = freemix.capture_node.RelayCode.parse(code) else { fail freemix.capture_node.RelayStoreError.Invalid }
+            MediaDriver.relay_unpair(node, key)?
+        }
+    }
+}
+
+priv fn relay_desk_code(e: freemix.capture_node.RelayStoreError) -> str {
+    match e {
+        .Taken => "node_taken", .KeyUsed => "code_used", .Full => "relay_full", .Unknown => "not_found",
+        .NotSeen => "not_waiting", .Changed => "conflict", _ => "relay_storage",
+    }
+}
+
+/// After the caller was authorized, without the authority's lock: a change
+/// waits for the disk.
+priv fn answer_relay_desk(media: std.sync.Mutex<MediaState>, server: freemix.protocol.ServerIdentity, revision: u64,
+    request: freemix.protocol.RelayDeskRequest)
+    -> Result<freemix.protocol.RelayDeskMessage, freemix.protocol.CommandResult> needs { MediaDriver } {
+    let id = request.request_id
+    let absent = freemix.control.relay_desk_refused(id, "unavailable",
+        "start the daemon with --capture-relay and a file that names a private folder in `sealed` to pair capture nodes", revision, false)
+    if MediaDriver.relay_book().is_none() { return .Err(absent) }
+    if (try relay_desk_change(request.action)) is .Err(why) {
+        return .Err(freemix.control.relay_desk_refused(id, relay_desk_code(why), why.message(), revision, why is .Changed | .NotSeen))
+    }
+    let .Some(book) = MediaDriver.relay_book() else { return .Err(absent) }
+    let seen = media.with { live => if live.relay is .Some(host) { host.desk.listings() } else { Vec<freemix.capture_node.RelayListing>.new() } }
+    .Ok(relay_desk_page(book, seen, server, id))
+}

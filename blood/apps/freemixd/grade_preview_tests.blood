@@ -130,3 +130,27 @@ test "grade preview: a guest's still falls with their permission, connection or 
     pictures.photos.clear()
     assert !grade_loans_stand(taken, guest_grade_loans(pictures))
 }
+
+test "grade scopes: a wiped still with every scope comes back from the live input" {
+    provide { GradePreviewQueue.Live } {
+        let core = grade_stage_core()?
+        provide { GradeStage.Rig(core, new_media()) } {
+            let request = grade_stage_request()
+            request.wipe = .Some(500)
+            request.detail = true
+            assert GradeStage.begin(preview_caller(7), request, 0) == .None && grade_preview_step()
+            let answers = GradeStage.finished()
+            let .Ok(picture) = answers[0].result else { assert false; return }
+            let server = freemix.control.ControlConfig.demo().server
+            let join = freemix.protocol.GradePreviewAssembly.new(request, server)
+            let whole: Option<freemix.protocol.GradePreviewPicture> = .None
+            for part in picture.parts(server, "g1")? { whole = join.add(part)? }
+            let .Some(got) = whole else { assert false; return }
+            let sheet = image.decode(got.png, image.Caps {})?
+            let last = (got.head.width.to_u64() - 1) * 4
+            assert sheet.h == got.head.height.to_u32() && sheet.pixels[0] == 180 && sheet.pixels[2] == 40
+            assert sheet.pixels[last] == sheet.pixels[last + 1] && sheet.pixels[last] == sheet.pixels[last + 2]
+            assert got.detail.len() == 2 * freemix.protocol.GRADE_PREVIEW_DETAIL_BYTES
+        }
+    }
+}

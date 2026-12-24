@@ -1,0 +1,21 @@
+namespace freemix.protocol
+
+test "svg layer: a piece of edits fits one line, and reading looks as before" {
+    let query = TitleDesignQuery { input: WireInputId { value: 4 }, part: .Overview, offset: 0 }
+    assert !std.json.encode(TitleDesignRequest { request_id: "r", query: query.clone() }).contains("piece")
+    let digest = "0123456789abcdef".repeat(4)
+    let full: Vec<u8> = []
+    for i in 0..MAX_DESIGN_PIECE { full.push((i % 251).to_u8()) }
+    let piece = DesignPiece { sha256: digest.clone(), bytes: MAX_DESIGN_SENT_BYTES, offset: 0, data: std.enc.base64_str(full, .Standard) }
+    let ask = TitleDesignRequest { request_id: "r", query: query.clone(), piece: .Some(piece.clone()) }
+    let line = encode_client_line(.TitleDesignRequest(ask.clone()))?
+    assert line.len() < MAX_LINE_BYTES && decode_client_line(line)? == (.TitleDesignRequest(ask))
+    let bad: Vec<DesignPiece> = [
+        DesignPiece { sha256: "ABC", ..piece.clone() }, DesignPiece { bytes: 0, ..piece.clone() }, DesignPiece { bytes: MAX_DESIGN_SENT_BYTES + 1, ..piece.clone() },
+        DesignPiece { offset: MAX_DESIGN_SENT_BYTES, ..piece.clone() }, DesignPiece { data: "", ..piece.clone() }, DesignPiece { data: "${piece.data}AAAA", ..piece.clone() },
+    ]
+    for one in bad { assert (try TitleDesignRequest { request_id: "r", query: query.clone(), piece: .Some(one.clone()) }.validate()).is_err() }
+    assert (try TitleDesignCommand.EditSent { input: query.input.clone(), sha256: digest.clone(), bytes: 9 }.validate()).is_ok()
+    assert (try TitleDesignCommand.EditSent { input: query.input.clone(), sha256: "x", bytes: 9 }.validate()).is_err()
+    assert (try TitleDesignCommand.EditSent { input: WireInputId { value: 0 }, sha256: digest.clone(), bytes: 9 }.validate()).is_err()
+}

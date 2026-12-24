@@ -2,8 +2,13 @@ namespace freemix_studio_main
 
 // The AppKit side of the Browser page. Main thread only. The host builds it in
 // an empty page that fills the window, and calls `browser_desk_turn` once per
-// pass, also while another page is shown. The page is seen in the multiview or
-// on an output; here it is only controlled.
+// pass, also while another page is shown. A click on the page's picture is a
+// click in the page.
+
+priv const BROWSER_VIEW_X: f64 = 20.0
+priv const BROWSER_VIEW_TOP: f64 = 268.0
+priv const BROWSER_VIEW_W: f64 = 480.0
+priv const BROWSER_VIEW_H: f64 = 270.0
 
 priv struct BrowserDeskPane {
     lang: freemix.ui.GuideLanguage = .En
@@ -14,30 +19,43 @@ priv struct BrowserDeskPane {
     text: Ref
     x: Ref
     y: Ref
+    picture: Ref
+    drawn: u64 = 0
+    pictured: str = ""
     buttons: Vec<PluginDeskButton>
     note: TextLine
     hint: TextLine
 }
 
-priv fn build_browser_desk_pane(root: Ref, picks: Ref) -> BrowserDeskPane needs { OutputKit } {
+priv fn build_browser_desk_pane(root: Ref, picks: Ref) -> BrowserDeskPane needs { OutputKit, StudioWords } {
     let b: Vec<PluginDeskButton> = []
     let inputs = picker<u64>(root, "Browser page", "Browser page to control. / Página que se controla.", 16.0, 68.0, 420.0)
     plugin_desk_button(mut b, root, picks, BW_REFRESH, 530.0, 67.0, 134.0)
-    let line = text_line(root, 20.0, 100.0, 640.0, true)
-    let address = input_field(root, "Web address", "Address to open or save. / Dirección para abrir o guardar.", 20.0, 132.0, 640.0)
-    plugin_desk_button(mut b, root, picks, BW_OPEN, 15.0, 160.0, 160.0)
-    plugin_desk_button(mut b, root, picks, BW_SAVE, 173.0, 160.0, 200.0)
-    for row in [(BW_RELOAD, 15.0f64), (BW_BACK, 175.0), (BW_FORWARD, 335.0), (BW_HOME, 495.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 194.0, 164.0) }
-    for row in [(BW_ZOOM_OUT, 15.0f64), (BW_ZOOM_IN, 175.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 228.0, 164.0) }
-    plugin_desk_button(mut b, root, picks, BW_MUTE, 335.0, 228.0, 240.0)
-    let x = input_field(root, "X", "Pixels from the left. / Píxeles desde la izquierda.", 20.0, 280.0, 70.0)
-    let y = input_field(root, "Y", "Pixels from the top. / Píxeles desde arriba.", 98.0, 280.0, 70.0)
-    plugin_desk_button(mut b, root, picks, BW_CLICK, 175.0, 277.0, 164.0)
-    for row in [(BW_UP, 15.0f64), (BW_DOWN, 175.0), (BW_TOP, 335.0), (BW_BOTTOM, 495.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 311.0, 164.0) }
-    let text = input_field(root, "Text for the page", "Cleared once sent. / Se borra al enviarse.", 20.0, 364.0, 460.0)
-    plugin_desk_button(mut b, root, picks, BW_TYPE, 495.0, 361.0, 164.0)
-    for row in [(BW_ENTER, 15.0f64), (BW_TAB, 175.0), (BW_ESCAPE, 335.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 395.0, 164.0) }
-    BrowserDeskPane { inputs, line, address, text, x, y, buttons: move b, note: text_line(root, 20.0, 440.0, 640.0), hint: text_line(root, 20.0, 598.0, 640.0) }
+    let line = text_line(root, 20.0, 98.0, 640.0, true)
+    let address = input_field(root, "Web address", "Address to open or save. / Dirección para abrir o guardar.", 20.0, 122.0, 316.0)
+    plugin_desk_button(mut b, root, picks, BW_OPEN, 335.0, 119.0, 130.0)
+    plugin_desk_button(mut b, root, picks, BW_SAVE, 461.0, 119.0, 203.0)
+    for row in [(BW_RELOAD, 15.0f64), (BW_BACK, 175.0), (BW_FORWARD, 335.0), (BW_HOME, 495.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 149.0, 164.0) }
+    for row in [(BW_ZOOM_OUT, 15.0f64), (BW_ZOOM_IN, 175.0), (BW_MUTE, 335.0), (BW_FORGET, 495.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 177.0, 164.0) }
+    for row in [(BW_UP, 15.0f64), (BW_DOWN, 175.0), (BW_TOP, 335.0), (BW_BOTTOM, 495.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 205.0, 164.0) }
+    let text = input_field(root, "Text for the page", "Cleared once sent. / Se borra al enviarse.", 20.0, 238.0, 460.0)
+    plugin_desk_button(mut b, root, picks, BW_TYPE, 495.0, 235.0, 164.0)
+    let back = text_line(root, BROWSER_VIEW_X, BROWSER_VIEW_TOP, BROWSER_VIEW_W)
+    let place = (BROWSER_VIEW_X, BROWSER_VIEW_TOP, BROWSER_VIEW_W, BROWSER_VIEW_H)
+    OutputKit.frame(back.view, spot(place.0, place.1, place.2, place.3))
+    OutputKit.background(back.view, OutputKit.black(OutputKit.color_class()))
+    OutputKit.fill(back.view, true)
+    OutputKit.spoken(back.view, false)
+    let picture = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.picture_class()), spot(place.0, place.1, place.2, place.3)))
+    // Fits the view and keeps the shape, as `browser_picture_box` does.
+    OutputKit.scale(picture, 3)
+    OutputKit.add(root, picture)
+    for row in [(BW_ENTER, 268.0f64), (BW_TAB, 296.0), (BW_ESCAPE, 324.0)] { plugin_desk_button(mut b, root, picks, row.0, 515.0, row.1, 149.0) }
+    // The same click without a pointer.
+    let x = input_field(root, "X", "Pixels from the left. / Píxeles desde la izquierda.", 520.0, 366.0, 66.0)
+    let y = input_field(root, "Y", "Pixels from the top. / Píxeles desde arriba.", 594.0, 366.0, 66.0)
+    plugin_desk_button(mut b, root, picks, BW_CLICK, 515.0, 394.0, 149.0)
+    BrowserDeskPane { inputs, line, address, text, x, y, picture, buttons: move b, note: text_line(root, 20.0, 548.0, 640.0), hint: text_line(root, 20.0, 598.0, 640.0) }
 }
 
 /// Follows the window's language. The next paint rewrites every text.
@@ -52,7 +70,38 @@ priv fn browser_desk_collect(p: BrowserDeskPane, mut s: freemix.ui.BrowserDeskSt
     if selected(p.inputs) is .Some(input) && input != p.inputs_shown { freemix.ui.browser_desk_choose(mut s, input) }
 }
 
-priv fn paint_browser_desk(mut p: BrowserDeskPane, m: BrowserMount, names: Vec<(u64, str)>) needs { OutputKit } {
+/// The picture, and what VoiceOver says of it.
+priv fn paint_browser_view(mut p: BrowserDeskPane, v: BrowserViewState) needs { OutputKit, StudioWords } {
+    let said = freemix.ui.guide_text("The page. Click in it to click there, or type X and Y.", "La página. Haz clic en ella, o escribe X e Y.").pick(p.lang)
+    if p.pictured != said {
+        p.pictured = said.clone()
+        OutputKit.speak(p.picture, words(said))
+        OutputKit.tip(p.picture, words(said))
+    }
+    if p.drawn == v.serial { return }
+    p.drawn = v.serial
+    let made: Option<Ref> = .None
+    if !v.bitmap.is_empty() { made = OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), OutputKit.data(OutputKit.data_class(), v.bitmap, v.bitmap.len())) }
+    OutputKit.set_image(p.picture, made)
+    if made is .Some(one) { OutputKit.release(one) }
+}
+
+/// Offers a window event before AppKit sees it, while this page is showing.
+/// True: it was a click on the picture. `browser_desk_turn` carries it out.
+priv fn browser_desk_event(mut m: BrowserMount, win: Ref, app: Ref, event: Ref) -> bool needs { OutputKit } {
+    if OutputKit.kind(event) != 1 { return false }
+    if !(OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw) { return false }
+    let at = OutputKit.point(event)
+    let x = at.x - BROWSER_VIEW_X
+    let y = OUT_H - at.y - BROWSER_VIEW_TOP
+    if x < 0.0 || y < 0.0 || x >= BROWSER_VIEW_W || y >= BROWSER_VIEW_H { return false }
+    m.view.aim = .Some((x, y))
+    OutputKit.show(win, .None)
+    OutputKit.activate(app, true)
+    true
+}
+
+priv fn paint_browser_desk(mut p: BrowserDeskPane, m: BrowserMount, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
     let rows: Vec<(u64, str)> = []
     if m.data.status is .Some(status) {
         for page in status.pages {
@@ -85,9 +134,19 @@ priv fn paint_browser_desk(mut p: BrowserDeskPane, m: BrowserMount, names: Vec<(
 }
 
 priv fn browser_desk_turn(mut p: BrowserDeskPane, mut m: BrowserMount, shown: bool, names: Vec<(u64, str)>, now_ms: u64,
-    jobs: std.sync.Channel<BrowserLinkJob>, frames: std.sync.Channel<BrowserLinkFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<BrowserLinkJob>, frames: std.sync.Channel<BrowserLinkFrame>, asks: std.sync.Channel<BrowserViewAsk>, shots: std.sync.Channel<BrowserViewShot>)
+    needs { OutputKit, StudioWords } {
     if shown { browser_desk_collect(p, mut m.state) }
     browser_mount_pull(mut m, shown, now_ms, jobs, frames)
+    // The click belongs to the picture that was there when it was made.
+    if m.view.aim.is_some() {
+        browser_view_click(mut m, now_ms, jobs)
+        put_field(p.x, m.state.x)
+        put_field(p.y, m.state.y)
+    }
+    let watched = if shown { m.state.input } else { 0 }
+    browser_view_pull(mut m.view, watched, now_ms, asks, shots)
+    paint_browser_view(mut p, m.view)
     if shown { paint_browser_desk(mut p, m, names) }
 }
 

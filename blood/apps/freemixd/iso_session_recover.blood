@@ -21,6 +21,8 @@ priv fn session_grants(options: DaemonRuntimeOptions, cwd: str) -> Vec<str> need
     }
     for grant in options.iso.grants { paths.push(grant.path.clone()) }
     if !options.iso.grants.is_empty() && options.iso.fallback is .Some(dir) { dirs.push(dir.clone()) }
+    // Direct recordings lie in the session that ran meanwhile, but have no part in its manifest.
+    for grant in options.direct.grants { paths.push(grant.path.clone()) }
     let out: Vec<str> = []
     for path in paths {
         if (try iso_real_path(path, cwd)) is .Ok(real) {

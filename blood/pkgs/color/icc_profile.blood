@@ -1,0 +1,342 @@
+/// Reads ICC profiles, versions 2 and 4: the header, the tag table, tone curves and colour tables.
+/// Every offset and count comes from an untrusted file and is checked before it is used.
+namespace freemix.color
+
+/// Why a profile cannot be applied.
+@derive(Copy, Eq, Show, Hash)
+pub enum IccFault {
+    /// Cut short, or its numbers contradict each other.
+    Damaged
+    /// Neither version 2 nor version 4.
+    Version
+    /// Not made for gray, RGB or CMYK pictures.
+    Space
+    /// A device link, abstract or named colour profile.
+    Class
+    /// It holds no description of the colours that this reader knows.
+    Method
+}
+
+pub fn IccFault.text(f: IccFault) -> str {
+    match f {
+        .Damaged => "the colour profile is damaged"
+        .Version => "the colour profile has an unsupported version"
+        .Space => "the colour profile is not for gray, RGB or CMYK pictures"
+        .Class => "the colour profile is of a kind that does not describe a picture"
+        .Method => "the colour profile describes its colours in an unsupported way"
+    }
+}
+
+/// A tone curve from [0, 1] to [0, 1].
+@derive(Eq, Show)
+pub enum IccCurve {
+    Power(f64)
+    /// The parametric kinds 0 to 4, with parameters g, a, b, c, d, e and f.
+    Formula { kind: u64, p: [f64; 7] }
+    /// Evenly spaced points joined by straight lines. At least two.
+    Points(Vec<f32>)
+}
+
+/// Clips to [0, 1]. Anything that is not a number becomes 0.
+@inline
+priv fn icc_unit(v: f64) -> f64 { if v >= 1.0 { 1.0 } else if v > 0.0 { v } else { 0.0 } }
+
+priv fn icc_power(base: f64, g: f64) -> f64 { if base > 0.0 { std.f64.pow(base, g) } else { 0.0 } }
+
+pub fn IccCurve.at(curve: IccCurve, value: f64) -> f64 {
+    let x = icc_unit(value)
+    match curve {
+        .Power(g) => if g == 1.0 { x } else { icc_unit(icc_power(x, g)) }
+        .Points(points) => {
+            let last = points.len() - 1
+            let place = x * last.to_f64()
+            let i = std.num.min<u64>(place.to_u64(), last - 1)
+            let low = points[i].to_f64()
+            low + (points[i + 1].to_f64() - low) * (place - i.to_f64())
+        }
+        .Formula { kind, p } => {
+            let curved = p[1] * x + p[2]
+            let above = if kind < 3 { curved >= 0.0 } else { x >= p[4] }
+            icc_unit(match kind {
+                0 => icc_power(x, p[0])
+                1 => if above { icc_power(curved, p[0]) } else { 0.0 }
+                2 => if above { icc_power(curved, p[0]) + p[3] } else { p[3] }
+                3 => if above { icc_power(curved, p[0]) } else { p[3] * x }
+                _ => if above { icc_power(curved, p[0]) + p[5] } else { p[3] * x + p[6] }
+            })
+        }
+    }
+}
+
+/// How numbers stand for colours where the profile hands them over.
+@derive(Copy, Eq, Show)
+priv enum IccConnection {
+    Xyz
+    /// Lab with 100 and 255 at full scale.
+    Lab
+    /// Lab as 16-bit tables of version 2 store it: full scale is 100 at 0xff00.
+    LabOld
+}
+
+/// A colour table: grid, then curves, matrix and curves again. Empty parts do nothing.
+priv struct IccTable {
+    /// Points along each input. All zero without a grid.
+    grid: [u64; 4]
+    /// Three numbers for each point. The last input varies fastest.
+    points: Vec<f32>
+    middle: Vec<IccCurve>
+    /// Row by row, then the three offsets.
+    matrix: Option<[f64; 12]>
+    last: Vec<IccCurve>
+}
+
+priv enum IccBody {
+    /// One curve per input, then the XYZ of the three primaries as columns.
+    Primaries([f64; 9])
+    /// One curve giving lightness.
+    Neutral
+    Table(IccTable)
+}
+
+/// A checked profile.
+priv struct IccProfile {
+    /// 1, 3 or 4.
+    channels: u64
+    connection: IccConnection
+    /// Applied to each input first.
+    curves: Vec<IccCurve>
+    body: IccBody
+}
+
+priv fn icc_room(data: [u8], at: u64, count: u64) -> bool { at <= data.len() && count <= data.len() - at }
+
+priv fn icc_u16(data: [u8], at: u64) -> u64 fails { IccFault } {
+    if !icc_room(data, at, 2) { fail IccFault.Damaged }
+    std.bytes.load_u16_be(data, at).to_u64()
+}
+
+priv fn icc_u32(data: [u8], at: u64) -> u64 fails { IccFault } {
+    if !icc_room(data, at, 4) { fail IccFault.Damaged }
+    std.bytes.load_u32_be(data, at).to_u64()
+}
+
+/// A signed number with 16 fraction bits.
+priv fn icc_fixed(data: [u8], at: u64) -> f64 fails { IccFault } {
+    icc_u32(data, at)?.to_u32().to_i32().to_f64() / 65536.0
+}
+
+priv const ICC_XYZ: u64 = 0x5859_5a20
+priv const ICC_LAB: u64 = 0x4c61_6220
+priv const ICC_RGB: u64 = 0x5247_4220
+priv const ICC_GRAY: u64 = 0x4752_4159
+priv const ICC_CMYK: u64 = 0x434d_594b
+
+/// More tags than any real profile has.
+priv const ICC_MAX_TAGS: u64 = 256
+
+/// The bytes of the first tag with this name, from its type signature on.
+priv fn icc_tag(data: [u8], name: u64) -> Option<(u64, u64)> fails { IccFault } {
+    let count = icc_u32(data, 128)?
+    if count > ICC_MAX_TAGS { fail IccFault.Damaged }
+    for i in 0..count {
+        let entry = 132 + i * 12
+        if icc_u32(data, entry)? != name { continue }
+        let at = icc_u32(data, entry + 4)?
+        let size = icc_u32(data, entry + 8)?
+        if at < 132 || size < 8 || !icc_room(data, at, size) { fail IccFault.Damaged }
+        return .Some((at, size))
+    }
+    .None
+}
+
+/// The curve at the start of `data`, and how many bytes it takes.
+priv fn icc_curve(data: [u8]) -> (IccCurve, u64) fails { IccFault } {
+    let kind = icc_u32(data, 0)?
+    // "curv"
+    if kind == 0x6375_7276 {
+        let count = icc_u32(data, 8)?
+        if count == 0 { return (IccCurve.Power(1.0), 12) }
+        if count == 1 {
+            let g = icc_u16(data, 12)?.to_f64() / 256.0
+            if g <= 0.0 { fail IccFault.Damaged }
+            return (IccCurve.Power(g), 14)
+        }
+        if !icc_room(data, 12, count * 2) { fail IccFault.Damaged }
+        let points: Vec<f32> = Vec.with_capacity(count)
+        for i in 0..count { points.push((icc_u16(data, 12 + i * 2)?.to_f64() / 65535.0).to_f32()) }
+        return (IccCurve.Points(move points), 12 + count * 2)
+    }
+    // "para"
+    if kind != 0x7061_7261 { fail IccFault.Method }
+    let form = icc_u16(data, 8)?
+    if form > 4 { fail IccFault.Method }
+    let counts: [u64; 5] = [1, 3, 4, 5, 7]
+    let p: [f64; 7] = [0.0; 7]
+    for i in 0..counts[form] { p[i] = icc_fixed(data, 12 + i * 4)? }
+    // A flat or falling curve cannot be what a picture was made with.
+    if p[0] <= 0.0 || (form > 0 && p[1] <= 0.0) { fail IccFault.Damaged }
+    (IccCurve.Formula { kind: form, p }, 12 + counts[form] * 4)
+}
+
+priv fn icc_tag_curve(data: [u8], name: u64) -> IccCurve fails { IccFault } {
+    let .Some((at, size)) = icc_tag(data, name)? else { fail IccFault.Method }
+    let (curve, _) = icc_curve(data[at..at + size])?
+    curve
+}
+
+/// `count` curves one after another, each starting on a multiple of four.
+priv fn icc_curves(data: [u8], start: u64, count: u64) -> Vec<IccCurve> fails { IccFault } {
+    let out: Vec<IccCurve> = []
+    let at = start
+    for _ in 0..count {
+        if at > data.len() { fail IccFault.Damaged }
+        let (curve, size) = icc_curve(data[at..data.len()])?
+        out.push(move curve)
+        at += (size + 3) / 4 * 4
+    }
+    out
+}
+
+/// `count` numbers of `width` bytes, scaled to [0, 1].
+priv fn icc_numbers(data: [u8], at: u64, count: u64, width: u64) -> Vec<f32> fails { IccFault } {
+    if count > data.len() || !icc_room(data, at, count * width) { fail IccFault.Damaged }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(if width == 1 { data[at + i].to_f32() / 255.0 }
+            else { (std.bytes.load_u16_be(data, at + i * 2).to_f64() / 65535.0).to_f32() })
+    }
+    out
+}
+
+/// How many points a grid has. No side is shorter than 2 and nothing overflows.
+priv fn icc_grid_points(grid: [u64; 4], channels: u64) -> u64 fails { IccFault } {
+    let points: u64 = 1
+    for i in 0..channels {
+        if grid[i] < 2 { fail IccFault.Damaged }
+        points *= grid[i]
+    }
+    points
+}
+
+/// The older tables: "mft1" with 8-bit and "mft2" with 16-bit numbers.
+priv fn icc_old_table(data: [u8], channels: u64, wide: bool) -> (Vec<IccCurve>, IccTable) fails { IccFault } {
+    if !icc_room(data, 0, 52) { fail IccFault.Damaged }
+    if data[8].to_u64() != channels || data[9] != 3 { fail IccFault.Damaged }
+    // The matrix is for XYZ inputs. Elsewhere the standard wants it to do nothing.
+    for i in 0..9 {
+        let one = if i % 4 == 0 { 1.0 } else { 0.0 }
+        if channels == 3 && std.f64.abs(icc_fixed(data, 12 + i * 4)? - one) > 0.0001 { fail IccFault.Method }
+    }
+    let side = data[10].to_u64()
+    let grid: [u64; 4] = [side, side, side, side]
+    let count = icc_grid_points(grid, channels)?
+    let width: u64 = if wide { 2 } else { 1 }
+    let before = if wide { icc_u16(data, 48)? } else { 256 }
+    let after = if wide { icc_u16(data, 50)? } else { 256 }
+    if before < 2 || after < 2 { fail IccFault.Damaged }
+    let at: u64 = if wide { 52 } else { 48 }
+    let curves: Vec<IccCurve> = []
+    for _ in 0..channels {
+        curves.push(IccCurve.Points(icc_numbers(data, at, before, width)?))
+        at += before * width
+    }
+    let points = icc_numbers(data, at, count * 3, width)?
+    at += count * 3 * width
+    let last: Vec<IccCurve> = []
+    for _ in 0..3 {
+        last.push(IccCurve.Points(icc_numbers(data, at, after, width)?))
+        at += after * width
+    }
+    (move curves, IccTable { grid, points: move points, middle: [], matrix: .None, last: move last })
+}
+
+/// "mAB ": optional curves, grid, curves and matrix, and always a last set of curves.
+priv fn icc_new_table(data: [u8], channels: u64) -> (Vec<IccCurve>, IccTable) fails { IccFault } {
+    if !icc_room(data, 0, 32) { fail IccFault.Damaged }
+    if data[8].to_u64() != channels || data[9] != 3 { fail IccFault.Damaged }
+    let last_at = icc_u32(data, 12)?
+    let matrix_at = icc_u32(data, 16)?
+    let middle_at = icc_u32(data, 20)?
+    let grid_at = icc_u32(data, 24)?
+    let first_at = icc_u32(data, 28)?
+    if last_at == 0 { fail IccFault.Damaged }
+    let last = icc_curves(data, last_at, 3)?
+    let matrix: Option<[f64; 12]> = .None
+    let middle: Vec<IccCurve> = []
+    if matrix_at != 0 {
+        let m: [f64; 12] = [0.0; 12]
+        for i in 0..12 { m[i] = icc_fixed(data, matrix_at + i * 4)? }
+        matrix = .Some(m)
+    }
+    if middle_at != 0 { middle = icc_curves(data, middle_at, 3)? }
+    if grid_at == 0 {
+        // Three numbers go straight through, so the first curves present are the input curves.
+        if channels != 3 { fail IccFault.Damaged }
+        let none = IccTable { grid: [0, 0, 0, 0], points: [], middle: [], matrix, last: move last }
+        if matrix is .None && middle.len() == 0 {
+            let curves = std.mem.take(mut none.last)
+            return (move curves, move none)
+        }
+        if middle.len() == 0 { middle = [IccCurve.Power(1.0), IccCurve.Power(1.0), IccCurve.Power(1.0)] }
+        return (move middle, move none)
+    }
+    if !icc_room(data, grid_at, 20) { fail IccFault.Damaged }
+    let grid: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..channels { grid[i] = data[grid_at + i].to_u64() }
+    let count = icc_grid_points(grid, channels)?
+    let width = data[grid_at + 16].to_u64()
+    if width != 1 && width != 2 { fail IccFault.Damaged }
+    let points = icc_numbers(data, grid_at + 20, count * 3, width)?
+    let curves: Vec<IccCurve> = []
+    if first_at != 0 { curves = icc_curves(data, first_at, channels)? }
+    else { for _ in 0..channels { curves.push(IccCurve.Power(1.0)) } }
+    (move curves, IccTable { grid, points: move points, middle: move middle, matrix, last: move last })
+}
+
+/// Checks a profile and picks the relative colorimetric description of its colours: the table made
+/// for it, then the general table, then primaries and curves.
+priv fn icc_open(bytes: [u8]) -> IccProfile fails { IccFault } {
+    let size = icc_u32(bytes, 0)?
+    if size < 132 || size > bytes.len() { fail IccFault.Damaged }
+    let data: [u8] = bytes[0..size]
+    // "acsp"
+    if icc_u32(data, 36)? != 0x6163_7370 { fail IccFault.Damaged }
+    if data[8] != 2 && data[8] != 4 { fail IccFault.Version }
+    let class = icc_u32(data, 12)?
+    // "link", "abst" and "nmcl"
+    if class == 0x6c69_6e6b || class == 0x6162_7374 || class == 0x6e6d_636c { fail IccFault.Class }
+    let channels: u64 = match icc_u32(data, 16)? { ICC_GRAY => 1, ICC_RGB => 3, ICC_CMYK => 4, _ => fail IccFault.Space }
+    let lab = match icc_u32(data, 20)? { ICC_XYZ => false, ICC_LAB => true, _ => fail IccFault.Damaged }
+    if channels == 1 {
+        // "kTRC"
+        let curve = icc_tag_curve(data, 0x6b54_5243)?
+        return IccProfile { channels, connection: if lab { .Lab } else { .Xyz }, curves: [move curve], body: .Neutral }
+    }
+    // "A2B1" and "A2B0"
+    let found = icc_tag(data, 0x4132_4231)?
+    if found is .None { found = icc_tag(data, 0x4132_4230)? }
+    if found is .Some((at, length)) {
+        let table: [u8] = data[at..at + length]
+        let kind = icc_u32(table, 0)?
+        // "mft2", "mft1" and "mAB "
+        let wide = kind == 0x6d66_7432
+        let (curves, parts) = if wide || kind == 0x6d66_7431 { icc_old_table(table, channels, wide)? }
+            else if kind == 0x6d41_4220 { icc_new_table(table, channels)? }
+            else { fail IccFault.Method }
+        return IccProfile { channels, connection: if !lab { .Xyz } else if wide { .LabOld } else { .Lab },
+            curves: move curves, body: .Table(move parts) }
+    }
+    if channels != 3 || lab { fail IccFault.Method }
+    let m: [f64; 9] = [0.0; 9]
+    let curves: Vec<IccCurve> = []
+    // "rXYZ" and "rTRC", then green and blue
+    let names: [(u64, u64); 3] = [(0x7258_595a, 0x7254_5243), (0x6758_595a, 0x6754_5243), (0x6258_595a, 0x6254_5243)]
+    for i in 0..3 {
+        let (primary, tone) = names[i]
+        let .Some((at, _)) = icc_tag(data, primary)? else { fail IccFault.Method }
+        if icc_u32(data, at)? != ICC_XYZ { fail IccFault.Damaged }
+        for row in 0..3 { m[row * 3 + i] = icc_fixed(data, at + 8 + row * 4)? }
+        curves.push(icc_tag_curve(data, tone)?)
+    }
+    IccProfile { channels, connection: .Xyz, curves: move curves, body: .Primaries(m) }
+}

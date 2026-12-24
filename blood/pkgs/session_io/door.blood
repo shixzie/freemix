@@ -1,0 +1,121 @@
+namespace freemix.session_io
+
+// The way from an HTTP server to `SessionIo`. An HTTP exchange is compiled into
+// one very large function, and with `SessionIo` or the session server behind it
+// the compiler needs over 20 GiB for the daemon. So the exchange only knocks
+// here: the door checks everything that needs no session and answers at once,
+// and `seat_callers` lets the sockets in on the next tick.
+
+/// A client that got its 101 and is not in a session yet.
+pub struct DoorCaller {
+    token: str
+    raw: i32
+    early: Vec<u8>
+    since_ms: u64
+}
+
+priv struct DoorTicket {
+    ticket: u64
+    token: str
+    since_ms: u64
+}
+
+priv struct DoorState {
+    /// Sessions that `SessionIo` still has room for, as of its last look.
+    room: u64 = freemix.server.MAX_WEB_SESSIONS
+    next_ticket: u64 = 1
+    tickets: Vec<DoorTicket> = []
+    callers: Vec<DoorCaller> = []
+}
+
+/// Mount it beside `SessionIo`, with the same token authenticator, and call
+/// `seat_callers` before every `SessionIo.poll_once` and after `SessionIo.close`.
+pub service ControlDoor {
+    /// Answers an upgrade request like `SessionIo.upgrade`.
+    fn knock(request: freemix.api.GatewayRequest, origin: WebOrigin, now_ms: u64) -> WebSocketAccept fails { WebSocketRefusal }
+    /// Takes the socket. False when the ticket is unknown or too old; close it then.
+    fn hand(ticket: u64, raw: i32, early: [u8], now_ms: u64) -> bool
+    fn take() -> Option<DoorCaller>
+    /// Puts back a caller there is no session for yet.
+    fn keep(move caller: DoorCaller)
+    fn set_room(sessions: u64)
+}
+
+pub layer ControlDoor.Live: ControlDoor needs { freemix.api.TokenAuthenticator } {
+    let state: std.sync.Mutex<DoorState> = std.sync.Mutex.new(DoorState {})
+
+    fn knock(request: freemix.api.GatewayRequest, origin: WebOrigin, now_ms: u64) -> WebSocketAccept fails { WebSocketRefusal } {
+        let offer = check_upgrade(request, origin)?
+        if !token_shape(offer.token) || freemix.api.TokenAuthenticator.authenticate(offer.token) is .None { fail unauthorized() }
+        let ticket = state.with { mut s =>
+            s.tickets.retain { t => now_ms.saturating_sub(t.since_ms) < PATIENCE_MS }
+            if s.tickets.len() + s.callers.len() >= s.room { 0u64 } else {
+                let ticket = s.next_ticket
+                s.next_ticket += 1
+                s.tickets.push(DoorTicket { ticket, token: offer.token.clone(), since_ms: now_ms })
+                ticket
+            }
+        }
+        if ticket == 0 { fail admission_refusal(.Busy { detail: "", retryable: true }) }
+        WebSocketAccept { ticket, headers: accept_headers(offer.accept) }
+    }
+
+    fn hand(ticket: u64, raw: i32, early: [u8], now_ms: u64) -> bool {
+        state.with { mut s =>
+            let found: Option<u64> = .None
+            for i in 0..s.tickets.len() { if s.tickets[i].ticket == ticket { found = .Some(i) } }
+            let .Some(i) = found else { return false }
+            let .Some(held) = s.tickets.try_remove(i) else { return false }
+            if now_ms.saturating_sub(held.since_ms) >= PATIENCE_MS || early.len() > MAX_BUFFERED { return false }
+            s.callers.push(DoorCaller { token: held.token.clone(), raw, early: early.to_vec(), since_ms: now_ms })
+            true
+        }
+    }
+
+    fn take() -> Option<DoorCaller> { state.with { mut s => s.callers.try_remove(0) } }
+
+    fn keep(move caller: DoorCaller) { state.with { mut s => s.callers.push(caller.clone()) } }
+
+    fn set_room(sessions: u64) { state.with { mut s => s.room = sessions } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Seating {
+    Seated
+    /// No session is free right now.
+    Later
+    /// The socket is closed.
+    Refused
+}
+
+/// Lets the clients at the door in.
+pub fn seat_callers(now_ms: u64) needs { ControlDoor, SessionIo } {
+    let waiting: Vec<DoorCaller> = []
+    while ControlDoor.take() is .Some(caller) {
+        if SessionIo.seat(caller, now_ms) == .Later { waiting.push(move caller) }
+    }
+    while waiting.try_remove(0) is .Some(caller) { ControlDoor.keep(move caller) }
+    ControlDoor.set_room(SessionIo.web_room())
+}
+
+priv fn seat_web(mut s: LoopState, caller: DoorCaller, now: u64) -> Seating
+    needs { freemix.api.TokenAuthenticator, freemix.server.SessionServer } {
+    if s.stopped { return .Refused }
+    let patient = now.saturating_sub(caller.since_ms) < PATIENCE_MS
+    let link = open_link(caller.token, true, now) catch {
+        freemix.server.AdmissionError.Unauthorized { .. } => return .Refused,
+        _ => return if patient { .Later } else { .Refused },
+    }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    let socket = new_websocket(move link, now)
+    socket.rx.push_bytes(caller.early.view_of())
+    s.webs.push(WebPeer { ticket, started: now, carrier: .Socket(caller.raw), socket: move socket })
+    .Seated
+}
+
+priv fn web_room_of(s: LoopState) -> u64 needs { freemix.server.SessionServer } {
+    if s.stopped { return 0 }
+    let all = freemix.server.SessionServer.config().max_sessions.saturating_sub(freemix.server.SessionServer.session_count())
+    std.num.min<u64>(all, freemix.server.MAX_WEB_SESSIONS.saturating_sub(s.webs.len()))
+}

@@ -106,7 +106,7 @@ priv fn settings_desk_opened(mut s: SettingsDesk, d: SettingsDeskData, read: Res
             if !d.keeps && left > 0 { s.lines.push("  note ${left} console settings are left out: this Studio has no preferences file open") }
             s.note = if !plan.ready { freemix.ui.guide_text("There are conflicts. Choose whose settings win, then preview again.", "Hay conflictos. Elige qué ajustes ganan y vuelve a la vista previa.") }
                 else if plan.changes() == 0 { freemix.ui.guide_text("Nothing to change.", "Nada que cambiar.") }
-                else { freemix.ui.guide_text("Ready: ${plan.changes()} changes. Read them, then apply.", "Listo: ${plan.changes()} cambios. Léelos y aplica.") }
+                else { freemix.ui.guide_count(plan.changes(), "Ready: {n} change. Read it, then apply.", "Ready: {n} changes. Read them, then apply.", "Listo: {n} cambio. Léelo y aplica.", "Listo: {n} cambios. Léelos y aplica.") }
             s.plan = .Some(plan)
             s.planned_at = d.link.changed_at
         }

@@ -203,7 +203,7 @@ test "wasm: every cap refuses with its own name" {
 test "wasm: features beyond the supported set are refused by name" {
     let cases: Vec<(Vec<u8>, str)> = [([0xfd, 0x0c], "SIMD"), ([0xfe, 0x00], "threads"), ([0x06, 0x40], "exception handling"),
         ([0xd0, 0x70], "reference types"), ([0xfb, 0x00], "garbage collection"), ([0x12, 0x00], "tail calls"),
-        ([0xfc, 0x08, 0, 0], "passive data segments"), ([0xfc, 0x0c, 0, 0], "table instructions")]
+        ([0xfc, 0x0f, 0], "reference types"), ([0xfc, 0x11, 0], "reference types")]
     for (code, name) in cases {
         assert (try wasm_load(wt_module([], code), WasmLimits {})) is .Err(.Unsupported { feature, .. }) && feature == name
     }
@@ -301,4 +301,86 @@ test "wasm: fuzz mutated modules are refused or run within every cap" {
         }
     }
     assert ran + refused == 16_500 && ran > 1_000 && refused > 5_000
+}
+
+/// Calls 40 deep, each frame with a local of its own, and waits at the bottom.
+/// The result adds up what every frame kept.
+priv fn wt_nested() -> Vec<u8> {
+    // f(n) = if n == 0 { host.f(7) } else { f(n - 1) + n }
+    wt_module([], [0x20, 0, 0x45, 0x04, 0x7f, 0x41, 7, 0x10, 0, 0x05, 0x20, 0, 0x41, 1, 0x6b, 0x10, 1, 0x20, 0, 0x6a, 0x0b])
+}
+
+test "wasm: a run saved at a host call goes on from its bytes like the one that was not" {
+    let p = wasm_load(wt_nested(), WasmLimits {})?
+    let m = wt_ready(p)?
+    m.begin(p, 1, [40])?
+    assert m.save(p, 1_048_576).is_none() && m.run(p, 100_000) == .Host { func: 0 } && m.save(p, 1_048_576).is_none()
+    m.answer(p, [1_000])?
+    let .Some(bytes) = m.save(p, 1_048_576) else { assert false; return }
+    // A size cap holds before anything of that size is made.
+    assert m.save(p, bytes.len()).is_some() && m.save(p, bytes.len() - 1).is_none()
+    let .Some(back) = wasm_restore(p, wt_imports(), bytes.clone()) else { assert false; return }
+    assert back.memory == m.memory && back.globals == m.globals && back.save(p, 1_048_576) == .Some(bytes.clone())
+    assert back.run(p, 100_000) == .Done && back.result(0) == 1_000 + 820
+    assert m.run(p, 100_000) == .Done && m.result(0) == back.result(0) && m.left() == back.left()
+    // Another program has another fingerprint, and does not take the bytes.
+    let other = wasm_load(wt_module([], [0x20, 0, 0x41, 1, 0x6a, 0x10, 0, 0x41, 2, 0x6c]), WasmLimits {})?
+    assert other.fingerprint() != p.fingerprint() && wasm_restore(other, wt_imports(), bytes).is_none()
+}
+
+test "wasm: fuzz altered saved runs are refused or run within every cap" {
+    let t: u64 = 0x1b0b_5eed
+    let p = wasm_load(wt_nested(), WasmLimits { pages: 4, frames: 64, slots: 1_024 })?
+    let m = wt_ready(p)?
+    m.begin(p, 1, [40])?
+    let _ = m.run(p, 100_000)
+    m.answer(p, [1_000])?
+    let .Some(whole) = m.save(p, 1_048_576) else { assert false; return }
+    let taken: u64 = 0
+    let refused: u64 = 0
+    for round in 0..20_000 {
+        let bytes = whole.clone()
+        match round % 4 {
+            0 => { let i = wt_pick(mut t, 0, bytes.len() - 1)
+                bytes[i] = bytes[i] ^ (1u8 << wt_pick(mut t, 0, 7).to_u8()) },
+            1 => bytes.truncate(wt_pick(mut t, 0, bytes.len() - 1)),
+            2 => for _ in 0..4 { bytes[wt_pick(mut t, 0, bytes.len() - 1)] = wt_pick(mut t, 0, 255).to_u8() },
+            _ => { let i = wt_pick(mut t, 0, bytes.len() - 8)
+                for k in i..i + 8 { bytes[k] = 0xff } },
+        }
+        let .Some(run) = wasm_restore(p, wt_imports(), bytes) else {
+            refused += 1
+            continue
+        }
+        taken += 1
+        for _ in 0..3 {
+            if !(run.run(p, 10_000) is .Host { .. }) { break }
+            run.answer(p, [std.u64.MAX])?
+        }
+        assert run.memory.len() <= 4 * WASM_PAGE_BYTES
+    }
+    // Slots may hold anything; calls, counts and sizes may not.
+    assert taken > 1_000 && refused > 5_000
+}
+
+test "wasm: dropping a segment works in a function without slots" {
+    // data.drop 0, then memory.init of nothing, then of one byte.
+    let types: Vec<Vec<u8>> = [[0x60, 0, 0]]
+    let bytes: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    wt_section(mut bytes, 1, types)
+    wt_section(mut bytes, 3, [[0]])
+    wt_section(mut bytes, 5, [[0, 1]])
+    let entry = wt_name("run")
+    entry.push(0)
+    entry.push(0)
+    wt_section(mut bytes, 7, [entry])
+    wt_section(mut bytes, 12, [])
+    // The count section holds a number, not a list.
+    bytes[bytes.len() - 1] = 1
+    wt_section(mut bytes, 10, [wt_body([], [0xfc, 9, 0])])
+    wt_section(mut bytes, 11, [[1, 1, 'x']])
+    let p = wasm_load(bytes, WasmLimits {})?
+    let .Ok(m) = wasm_instantiate(p, WasmImports {})? else { assert false; return }
+    m.begin(p, 0, [])?
+    assert m.run(p, 100) == .Done
 }

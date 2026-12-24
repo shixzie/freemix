@@ -1,0 +1,76 @@
+namespace freemix.engine
+
+test "go preview: the forecast ends where the real GO and its timers end, and changes nothing" {
+    let show = cs_show([
+        cs_list(1, [
+            cs_cue(1, [.AudioMute { input: cs_fix(3), muted: true }, .Take { input: cs_fix(3) }, .Wait { frames: 5 }], true),
+            cs_cue(2, [.Overlay { channel: 2, input: cs_fix(4) }, .Cue { list: 2, cue: 7 }]),
+            cs_cue(3, [.Cut]),
+        ]),
+        cs_list(2, [cs_cue(7, [.Wait { frames: 3 }, .Take { input: cs_fix(2) }])]),
+    ])
+    let original = show.clone()
+    let .Ok(seen) = forecast_cue(show, 1, .None, 10) else { assert false; return }
+    assert show == original && !seen.more && seen.fault.is_none()
+    let steps = seen.ran.map { r => (r.list, r.cue, r.step, r.frame) }
+    assert steps == [(1, 1, 0, 10), (1, 1, 1, 10), (1, 2, 0, 15), (1, 2, 1, 15), (2, 7, 1, 18)]
+    assert seen.ran[1].input == .Some(cs_in(3)) && seen.ran[4].input == .Some(cs_in(2))
+    assert seen.before == cue_picture(show) && seen.now.program == .Some(cs_in(3)) && seen.now.overlays.is_empty()
+    let real = cs_go(show)?.show
+    for frame in 11..20 {
+        for list in due_cue_lists(real, frame) {
+            let .Ok(plan) = plan_cue(real, list, .Advance, frame) else { assert false; return }
+            assert plan.refusal.is_none()
+            real = plan.show.clone()
+        }
+    }
+    assert next_cue_frame(real).is_none() && seen.after == cue_picture(real)
+    assert seen.after.program == .Some(cs_in(2)) && seen.after.overlays == [CueOverlay { channel: 2, input: cs_in(4) }]
+    assert seen.standby == .Some(3) && real.cues[0].state.standby == .Some(3)
+}
+
+test "go preview: a refused GO, a later step that would fail and an endless chain are told" {
+    let show = cs_show([
+        cs_list(1, [cs_cue(1, [.Wait { frames: 2 }, .Take { input: cs_fix(4) }])]),
+        cs_list(2, [cs_cue(1, [.Take { input: cs_fix(4) }])]),
+    ])
+    show.inputs[3].lifecycle.closed = true
+    assert cs_issue(plan_cue(show, 2, .Go { cue: .None }, 10)) != ""
+    let .Err(why) = forecast_cue(show, 2, .None, 10) else { assert false; return }
+    let .Err(real) = plan_cue(show, 2, .Go { cue: .None }, 10) else { assert false; return }
+    assert why == real
+    let .Ok(seen) = forecast_cue(show, 1, .None, 10) else { assert false; return }
+    let .Some((place, _)) = seen.fault else { assert false; return }
+    assert place.list == 1 && place.cue == 1 && place.step == 1 && place.frame == 12
+    std.test.assert_eq("", seen.after, seen.before)
+    assert !seen.more
+    let many: Vec<freemix.model.Cue> = []
+    for i in 0..60 { many.push(cs_cue(i + 1, [.AudioMute { input: cs_fix(3), muted: true }, .AudioMute { input: cs_fix(3), muted: false }, .Wait { frames: 1 }], true)) }
+    let .Ok(long) = forecast_cue(cs_show([cs_list(1, many)]), 1, .None, 10) else { assert false; return }
+    std.test.assert_eq("steps told", long.ran.len(), MAX_CUE_FORECAST)
+    assert long.more
+}
+
+test "go preview: timers that run already are no part of it, and a fade is seen to its end" {
+    let show = cs_show([
+        cs_list(1, [cs_cue(1, [.Fade { input: cs_fix(3), duration_frames: 30 }])]),
+        cs_list(2, [cs_cue(1, [.Wait { frames: 4 }, .Take { input: cs_fix(4) }])]),
+    ])
+    show = cs_go(show, 2)?.show
+    let .Ok(seen) = forecast_cue(show, 1, .None, 11) else { assert false; return }
+    assert seen.ran.len() == 1 && seen.now.program == .Some(cs_in(3)) && seen.after == seen.now
+    assert next_cue_frame(show) == .Some(14)
+}
+
+test "cue session: hold keeps the time left of the wait and the armed GO, and refuses with nothing running" {
+    let show = cs_show([cs_list(1, [cs_cue(1, [.Wait { frames: 20 }, .Take { input: cs_fix(3) }]), cs_cue(2, [.Take { input: cs_fix(4) }])])])
+    assert cs_issue(plan_cue(show, 1, .Hold, 10)) == "nothing_running"
+    show = cs_go(show)?.show
+    let .Ok(armed) = plan_cue(show, 1, .Arm { cue: .Some(2), due_frame: 60 }, 12) else { assert false; return }
+    let .Ok(held) = plan_cue(armed.show, 1, .Hold, 18) else { assert false; return }
+    assert next_cue_frame(held.show).is_none() && held.commands.is_empty()
+    assert cs_issue(plan_cue(held.show, 1, .Hold, 19)) == "nothing_running"
+    let .Ok(back) = plan_cue(held.show, 1, .Confirm, 1_000) else { assert false; return }
+    assert back.show.cues[0].state.pending is .Some(p) && p.due_frame == 1_012
+    assert back.show.cues[0].state.armed is .Some(a) && a.due_frame == 1_042 && back.show.cues[0].held.is_none()
+}

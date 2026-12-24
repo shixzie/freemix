@@ -1,0 +1,91 @@
+namespace freemix.live_video
+
+priv fn gkl_track(property: str, keys: [(u64, i32, Option<freemix.model.SavedTitleEasing>)]) -> freemix.model.LayerAnimationTrack {
+    let out: Vec<freemix.model.AnimationKeyframe> = []
+    for k in keys { out.push(freemix.model.AnimationKeyframe { frame: k.0, value: k.1, easing: k.2 }) }
+    freemix.model.LayerAnimationTrack { property: property.clone(), keyframes: move out }
+}
+
+/// One layer of input 2 over the whole scene, graded, with LUT 3 in the show.
+priv fn gkl_show(values: freemix.model.GradeValues) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    show.inputs[1].source = .Color { r: 200, g: 100, b: 50, a: 255 }
+    show.frame_rate = freemix.types.FPS_30
+    show.grading.luts = [freemix.model.ProjectLut { id: 3, name: "Swap", kind: .ThreeD, size: 2, hash: .Some(GLT_HASH) }]
+    show.grading.layers = [freemix.model.LayerGradeAssignment { source: .Inline { values },
+        target: freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: 1 } } }]
+    (show, project)
+}
+
+/// The scene in 8 bits, then in light.
+priv fn gkl_draw(show: freemix.engine.ShowState, project: freemix.model.Project) -> (Vec<u8>, Vec<u8>) fails { VideoError, freemix.color.CubeError } {
+    let cache = Cache.new()
+    let _ = cache.luts.install(GLT_FILE, glt_table()?)
+    let scene: Bus = .Scene(freemix.types.SceneId { value: 1 })
+    let eight = render(mut cache, show, project, [], scene, W, H)?
+    let light = render_float(mut cache, show, project, [], scene, W, H, FloatOptions {})?
+    (eight.data.clone(), light.data.clone())
+}
+
+test "grade keys: a keyed grade is bit for bit the grade set by hand at that time" {
+    let lut = freemix.color.GradeLutUse { lut: 3, mix: 1_000 }
+    let curves = freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 4000,3000 10000,10000") }
+    let rest = freemix.model.GradeValues { tint_milli: 40, depth: .Some(freemix.color.GradeDepth { lut: .Some(lut), curves: .Some(curves) }) }
+    let (show, project) = gkl_show(rest)
+    show.scenes[0].animation.tracks = [
+        gkl_track("grade_exposure", [(0, -500, .None), (30, 700, .None)]),
+        gkl_track("grade_saturation", [(0, 1_000, .Some(.QuadIn)), (30, 0, .None)]),
+        gkl_track("grade_gain", [(0, 1_000_000, .None), (30, 4_000_000, .None)]),
+        gkl_track("grade_power_red", [(0, 500_000, .None), (30, 2_000_000, .None)]),
+        gkl_track("grade_offset", [(0, 0, .Some(.Hold)), (30, 50_000, .None)]),
+        gkl_track("grade_lut_mix", [(0, 0, .None), (30, 1_000, .None)]),
+    ]
+    show.scenes[0].check_animation()?
+    let last: Vec<u8> = []
+    // Exposure, saturation, gain, red power, offset and mix, worked out by hand.
+    for (frame, hand) in [(0u64, (-500i64, 1_000i64, 1_000_000i32, 500_000i32, 0i32, 0u32)),
+        (15u64, (100i64, 750i64, 2_000_000i32, 1_000_000i32, 0i32, 500u32)), (30u64, (700i64, 0i64, 4_000_000i32, 2_000_000i32, 50_000i32, 1_000u32)),
+        (99u64, (700i64, 0i64, 4_000_000i32, 2_000_000i32, 50_000i32, 1_000u32))] {
+        show.current_frame = frame
+        let keyed = gkl_draw(show, project)?
+        let wheels = freemix.color.GradeWheels.neutral()
+        wheels.gain.master = hand.2
+        wheels.power.red = hand.3
+        wheels.offset.master = hand.4
+        let values = freemix.model.GradeValues { exposure_millistops: hand.0, saturation_milli: hand.1, tint_milli: 40,
+            depth: .Some(freemix.color.GradeDepth { wheels: .Some(wheels), curves: .Some(curves), lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: hand.5 }) }) }
+        let (plain, _) = gkl_show(values)
+        plain.current_frame = frame
+        let set = gkl_draw(plain, project)?
+        assert keyed.0 == set.0 && keyed.1 == set.1 && keyed.0 != last
+        last = if frame == 30 { [] } else { keyed.0.clone() }
+    }
+}
+
+test "grade keys: a library grade is keyed on its layer alone, and no grade means nothing to move" {
+    let (show, project) = gkl_show(freemix.model.GradeValues {})
+    let saved = freemix.model.GradeValues { saturation_milli: 400 }
+    show.grading.grades = [freemix.model.ProjectGrade { id: 9, name: "Night", grade: saved }]
+    show.grading.layers[0].source = .Library { id: 9 }
+    show.scenes[0].animation.tracks = [gkl_track("grade_exposure", [(0, 900, .None)])]
+    let (hand, _) = gkl_show(freemix.model.GradeValues { saturation_milli: 400, exposure_millistops: 900 })
+    let keyed = gkl_draw(show, project)?
+    assert keyed.0 == gkl_draw(hand, project)?.0 && show.grading.grades[0].grade == saved
+    show.grading.layers = []
+    let (raw, _) = gkl_show(freemix.model.GradeValues {})
+    assert gkl_draw(show, project)?.0 == gkl_draw(raw, project)?.0
+    // Two tracks for one number have no winner.
+    show.grading.layers = hand.grading.layers.clone()
+    show.scenes[0].animation.tracks.push(gkl_track("grade_exposure", [(0, 100, .None)]))
+    let twice: Option<(Vec<u8>, Vec<u8>)> = try gkl_draw(show, project)
+    assert twice is .None
+}
+
+test "grade keys: every saved curve is drawn as itself, for grades and colors" {
+    for i in 0..freemix.animation.KEY_CURVES_SAVED {
+        let name = freemix.animation.KEY_CURVES[i].name()
+        let easing = std.json.decode<freemix.model.SavedTitleEasing>("\"${name}\"")?
+        assert saved_curve(.Some(easing)) == freemix.animation.KEY_CURVES[i]
+    }
+    assert saved_curve(.Some(.Hold)) == .Hold && saved_curve(.None) == .Linear
+}

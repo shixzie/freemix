@@ -1,73 +1,21 @@
 #!/bin/sh
 # FreeMix's OMT hub against OMT's own code, libomtnet with libvmx, both built
-# here from GitHub at fixed commits. Real sockets on loopback, both ways.
+# from GitHub at fixed commits by omt_lib.sh. Real sockets on loopback, both ways.
 # Everything runs in a network namespace of its own, since libomtnet listens on
 # every address: nothing outside this script can see it.
 # Needs root, freemix-omt-probe in $FM_BIN, and the network to fetch and build.
-set -eu
-: "${FM_BIN:?}" "${FM_WORK:?}"
-VMX=31724bb96530325a989bc157c8e07538d6f1c4db
-NET=27aa7ee00ec7cf237a83911c7f9a13e260941e0f
-SDK=8.0.404
-REF="$FM_WORK/ref"
-export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 HOME="$FM_WORK"
-fail() { echo "FAIL $1"; exit 1; }
-
+. tools/e2e/omt_lib.sh
 if [ "${1:-}" != inside ]; then
-    [ -x "$FM_BIN/freemix-omt-probe" ] || fail "freemix-omt-probe is not built"
-    mkdir -p "$REF"
-    missing=""
-    for tool in clang++ curl unshare ip avahi-daemon avahi-browse avahi-publish-service dbus-daemon; do command -v $tool >/dev/null || missing="$missing $tool"; done
-    if [ -n "$missing" ] || ! ls /usr/lib/*/libavahi-client.so.3 >/dev/null 2>&1; then
-        echo "installing for:$missing"
-        { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang curl iproute2 util-linux avahi-daemon \
-            avahi-utils libavahi-client3 dbus ca-certificates; } >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; fail "apt-get"; }
-    fi
-    for pair in "libvmx $VMX" "libomtnet $NET"; do
-        set -- $pair
-        curl -fsSL -m 120 "https://codeload.github.com/openmediatransport/$1/tar.gz/$2" -o "$REF/$1.tgz" || fail "fetching $1"
-        mkdir -p "$REF/$1" && tar -xzf "$REF/$1.tgz" -C "$REF/$1" --strip-components=1
-    done
-    if [ ! -e /proc/net/if_inet6 ]; then
-        # libomtnet opens only IPv6 sockets that also take IPv4. Without IPv6 in
-        # the kernel they must be IPv4 ones. Nothing else of it is changed.
-        echo "NOTE no IPv6 in this kernel: libomtnet's sockets changed to IPv4"
-        sed -i -e 's/new Socket(AddressFamily.InterNetworkV6/new Socket(AddressFamily.InterNetwork/' -e 's/IPAddress.IPv6Any/IPAddress.Any/' \
-            -e '/SocketOptionName.IPv6Only/d' -e 's/s.BeginConnect(next,/s.BeginConnect(next.IsIPv4MappedToIPv6 ? next.MapToIPv4() : next,/' "$REF/libomtnet/src/OMTSend.cs" "$REF/libomtnet/src/OMTMultiConnectSocket.cs"
-    fi
-    # The commands of libvmx/build/buildlinuxx64.sh.
-    clang++ -O3 -std=c++17 -fdeclspec -fPIC -mlzcnt -mavx2 -mbmi -shared "$REF/libvmx/src/vmxcodec_x86.cpp" "$REF/libvmx/src/vmxcodec_avx2.cpp" \
-        "$REF/libvmx/src/vmxcodec.cpp" -o "$REF/libvmx.so" >"$FM_WORK/vmx.log" 2>&1 || { tail -20 "$FM_WORK/vmx.log"; fail "building libvmx"; }
-    clang++ -O2 -std=c++17 -fdeclspec -I"$REF/libvmx/src" tools/e2e/omt_reference/decode.cpp "$REF/libvmx.so" -Wl,-rpath,"$REF" -o "$REF/decode" \
-        >"$FM_WORK/decode.log" 2>&1 || { tail -20 "$FM_WORK/decode.log"; fail "building the stream check"; }
-    "$FM_BIN/freemix-omt-probe" streams >"$FM_WORK/streams" || fail "making streams"
-    "$REF/decode" <"$FM_WORK/streams" || fail "libvmx decodes FreeMix's streams to other pictures"
+    [ -x "$FM_BIN/freemix-omt-probe" ] || omt_fail "freemix-omt-probe is not built"
+    omt_tools
+    omt_build
+    "$FM_BIN/freemix-omt-probe" streams >"$FM_WORK/streams" || omt_fail "making streams"
+    "$REF/decode" <"$FM_WORK/streams" || omt_fail "libvmx decodes FreeMix's streams to other pictures"
     echo "PASS libvmx and FreeMix decode FreeMix's streams to the same bytes"
-    if [ ! -x "${DOTNET_ROOT:-/var/tmp/fm-dotnet}/dotnet" ]; then
-        curl -fsSL -m 60 https://dot.net/v1/dotnet-install.sh -o "$REF/dotnet-install.sh" || fail "fetching the .NET installer"
-        bash "$REF/dotnet-install.sh" --version $SDK --install-dir /var/tmp/fm-dotnet --no-path >"$FM_WORK/dotnet.log" 2>&1 \
-            || { tail -5 "$FM_WORK/dotnet.log"; fail "installing .NET"; }
-    fi
-    export DOTNET_ROOT="${DOTNET_ROOT:-/var/tmp/fm-dotnet}"
-    "$DOTNET_ROOT/dotnet" build "$REF/libomtnet/libomtnet.csproj" -c Release -f netstandard2.0 -o "$REF/net" >"$FM_WORK/net.log" 2>&1 \
-        || { tail -20 "$FM_WORK/net.log"; fail "building libomtnet"; }
-    cp -r tools/e2e/omt_reference "$REF/peer"
-    "$DOTNET_ROOT/dotnet" build "$REF/peer/omt_reference.csproj" -c Release -p:OmtNet="$REF/net/libomtnet.dll" -o "$REF/bin" >"$FM_WORK/peer.log" 2>&1 \
-        || { grep -m5 error "$FM_WORK/peer.log"; fail "building the reference peer"; }
-    cp "$REF/libvmx.so" "$REF/bin/"
-    # libomtnet asks for the name that only the development package has.
-    ln -sf "$(ls /usr/lib/*/libdl.so.2 /lib/*/libdl.so.2 2>/dev/null | head -1)" "$REF/bin/libdl.so"
-    echo "PASS built libvmx and libomtnet, .NET $("$DOTNET_ROOT/dotnet" --version)"
     exec unshare -n -m "$0" inside
 fi
-
-PIDS=""
-stop() { for p in $PIDS; do kill "$p" 2>/dev/null || true; done; for p in $PIDS; do wait "$p" 2>/dev/null || true; done; PIDS=""; }
-trap stop EXIT
-trap 'exit 1' INT TERM
-ip link set lo up
-export LD_LIBRARY_PATH="$REF/bin" OMT_STORAGE_PATH="$FM_WORK/omt"
-mkdir -p "$OMT_STORAGE_PATH"
+fail() { omt_fail "$1"; }
+omt_inside
 reference() { "$DOTNET_ROOT/dotnet" "$REF/bin/omt_reference.dll" "$@"; }
 probe() { "$FM_BIN/freemix-omt-probe" "$@"; }
 until_line() { i=0; until grep -q "$2" "$1" 2>/dev/null; do i=$((i + 1)); [ $i -lt 200 ] || { cat "$1"; return 1; }; sleep 0.1; done; }
@@ -85,15 +33,6 @@ MANY='(pictures)=([5-9][0-9]|[1-9][0-9][0-9]) '
 BLOCKS='blocks=([5-9][0-9]|[1-9][0-9][0-9]) rate=48000'
 CLOSE='worst=[0-3](\.[0-9]+)? ordered=[Tt]rue'
 
-# On Linux libomtnet aborts unless it can reach Avahi, whatever address it is
-# given. This one answers on this namespace's loopback only.
-ip link set lo multicast on 2>/dev/null || true
-ip route add 224.0.0.0/4 dev lo 2>/dev/null || true
-mount -t tmpfs tmpfs /run 2>/dev/null && mkdir -p /run/dbus /run/avahi-daemon
-dbus-daemon --system --nofork --nopidfile >"$FM_WORK/dbus" 2>&1 & PIDS="$PIDS $!"
-sleep 1
-avahi-daemon --no-drop-root --no-rlimits --no-chroot >"$FM_WORK/avahi" 2>&1 & PIDS="$PIDS $!"
-sleep 3
 port=6410
 # out NAME MODE WIDTH HEIGHT KIND PATTERN: FreeMix sends, the reference receives
 out() {

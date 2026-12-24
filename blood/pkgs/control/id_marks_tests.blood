@@ -1,0 +1,56 @@
+namespace freemix.control
+
+priv fn idm_send(mut core: ControlCore, key: str, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let cmd = pc_cmd(key, key, payload)
+    cmd.expected_revision = .Some(core.revision())
+    control_submit_at(mut core, pc_caller(.Admin), cmd, core.now_ms + 1)?
+}
+
+priv fn idm_scene(core: ControlCore) -> u64 {
+    let last: u64 = 0
+    for row in core.show().scenes { last = std.num.max<u64>(last, row.id.value) }
+    last
+}
+
+priv fn idm_issue(result: freemix.protocol.CommandResult) -> str { std.json.encode(result) }
+
+test "id marks: a removed scene's number and an old edit's number stay used after a restart" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            // From the journal alone, then from a checkpoint after every edit.
+            for cadence in [0u64, 1] {
+                let root = "marks-${cadence}.freemix"
+                let config = pc_config(root).with_checkpoint_cadence(cadence, 0)
+                let core = ControlCore.demo(config)
+                let _ = save_control_project(mut core)?
+                assert core.project_template.id_marks.is_none()
+                for n in 0..3u64 {
+                    assert idm_send(mut core, "make-${n}", .SceneLifecycle { request: .Create { name: .None } })? is .Accepted { .. }
+                }
+                let gone = idm_scene(core)
+                let made = core.show().next_edit
+                assert idm_send(mut core, "drop", .SceneLifecycle { request: .Remove { scene: freemix.protocol.WireSceneId { value: gone } } })? is .Accepted { .. }
+                let next = core.show().next_edit
+                assert idm_scene(core) == gone - 1 && next == made + 1
+
+                let back = recover_control_core(config, root)?
+                assert back.show().history == freemix.engine.ShowHistory.empty() && back.show().next_edit == next
+                assert back.show().id_marks.scene == gone
+                // The undo that was in flight is told why.
+                let late = idm_send(mut back, "late", .Undo { expected_edit: next - 1 })?
+                assert late is .Rejected { .. } && idm_issue(late).contains("history_ended")
+                assert idm_send(mut back, "again", .SceneLifecycle { request: .Create { name: .None } })? is .Accepted { .. }
+                assert idm_scene(back) == gone + 1
+                // This run's own edit can be undone, and its number is new.
+                assert back.show().history.undo[0].edit == next
+                assert idm_send(mut back, "undo", .Undo { expected_edit: next })? is .Accepted { .. }
+                assert idm_scene(back) == gone - 1
+
+                let third = recover_control_core(config, root)?
+                assert freemix.engine.next_scene_id(third.show()).value == gone + 2
+                assert third.show().next_edit == next + 1
+            }
+        }
+    }
+}

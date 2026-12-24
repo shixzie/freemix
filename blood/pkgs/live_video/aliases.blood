@@ -108,7 +108,7 @@ priv fn alias_cut(c: Canvas, crop: Option<freemix.model.CropRect>, f: freemix.ty
 priv fn alias_picture(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let crop = alias_crop(c, row)?
     let id = show.inputs[source].id
     if provided_index(sources, id)? is .Some(i) {
@@ -167,7 +167,7 @@ priv fn layer_area(c: Canvas, show: freemix.engine.ShowState, layer: freemix.mod
 priv fn alias_stinger(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], index: u64, ordinal: u32, duration: u32, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let row = show.inputs[index]
     let source = acquisition(show, index)?

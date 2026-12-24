@@ -24,11 +24,11 @@ priv struct GuestRtcAnswer { answer: str }
 
 /// Which kinds the guest stopped sharing since the last request.
 @derive(std.Json)
-priv struct GuestRtcAsk { cut_sound: bool, cut_picture: bool }
+priv struct GuestRtcAsk { cut_sound: bool, cut_picture: bool, cut_share: bool = false }
 
-/// `flags` and the terms are those of `media_sound_answer`.
+/// `flags` and the first two terms are those of `media_sound_answer`. `shares`: a screen may be shared.
 @derive(std.Json)
-priv struct GuestRtcState { flags: u8, sound_term: u64, picture_term: u64, connected: bool, ended: bool }
+priv struct GuestRtcState { flags: u8, sound_term: u64, picture_term: u64, shares: bool, share_term: u64, connected: bool, ended: bool }
 
 priv fn guest_rtc_answer(path: str, req: http.Request) -> str needs { freemix.guest_media.GuestRtc } fails { freemix.protocol.GuestRefusal } {
     let key = guest_media_token(req)?
@@ -37,9 +37,11 @@ priv fn guest_rtc_answer(path: str, req: http.Request) -> str needs { freemix.gu
         return std.json.encode(GuestRtcAnswer { answer: freemix.guest_media.GuestRtc.offer(key, asked.offer) catch { e => fail wire_guest_refusal(e) } })
     }
     let asked = guest_read<GuestRtcAsk>(req)?
+    if asked.cut_share { freemix.guest_media.GuestRtc.cut_share(key) catch { e => fail wire_guest_refusal(e) } }
     let now = freemix.guest_media.GuestRtc.view(key, asked.cut_sound, asked.cut_picture) catch { e => fail wire_guest_refusal(e) }
     std.json.encode(GuestRtcState {
         flags: freemix.guest.media_flags(now.media), sound_term: now.media.audio_term, picture_term: now.media.video_term,
+        shares: now.media.share_in is .Some(_), share_term: now.media.share_term,
         connected: now.connected, ended: now.ended,
     })
 }
@@ -71,9 +73,9 @@ priv fn guest_rtc_place(text: str) -> freemix.network.WebrtcHostAddress {
 }
 
 priv fn guest_rtc_worker(raw: i32, launch: GuestLaunch, ending: std.sync.Atomic<bool>)
-    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys } {
     let fd: std.os.Fd = std.os.from_raw(raw)
     provide { freemix.process.Processes.Posix } {
-        freemix.guest_media.guest_rtc_serve(move fd, guest_rtc_place(launch.rtc ?? ""), ending)
+        freemix.guest_media.guest_rtc_serve(move fd, guest_rtc_place(launch.rtc ?? ""), freemix.guest_media.RtcReach {}, ending)
     }
 }

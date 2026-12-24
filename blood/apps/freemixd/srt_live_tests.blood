@@ -247,3 +247,10 @@ test "srt live: outputs use the approved mode in the existing encoder supervisor
     t.backup_endpoint = .Some("srt://10.0.0.6:9001")
     assert (try srt_output_spec(call, t, spec)).is_err()
 }
+
+test "srt live: the key length is an option for each direction and reaches both of FFmpeg's sides" {
+    let l = srt_args(["--srt-input", "3=caller:127.0.0.1:9000", "--srt-input-key", "3=128", "--srt-output=5=caller:127.0.0.1:9001", "--srt-output-key=5=192"])?
+    assert l.inputs[0].key_bytes == 16 && l.outputs[0].key_bytes == 24
+    for bad in [["--srt-input", "3=caller:127.0.0.1:9000", "--srt-input-key", "3=512"], ["--srt-input", "3=caller:127.0.0.1:9000", "--srt-input-key", "4=128"],
+        ["--srt-output", "3=caller:127.0.0.1:9000", "--srt-input-key", "3=128"]] { assert (try srt_args(bad)).is_err() }
+}

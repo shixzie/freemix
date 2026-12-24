@@ -115,7 +115,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .Inputs { .. } | .ReorderInputs { .. } => .EditProject,
         .Scene { .. } | .SceneLifecycle { .. } | .DrawDesk { .. } | .TriggerEdit { .. } | .CueEdit { .. } | .TitleDesign { .. } => .EditProject,
         .Grade { .. } => .EditGrade,
-        .Dsp { .. } => .AudioMixer,
+        .Dsp { .. } | .AudioRoute { .. } => .AudioMixer,
         .ListEdit { operation } => if operation.operation.is_live() { .MediaTransport } else { .EditProject },
         .OverlayDesk { operation } => match operation.operation {
             .Transition { .. } | .Appearance { .. } | .Output { .. } => .EditProject,
@@ -178,7 +178,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
             _ => .ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Edit { .. } | .Clip { .. } | .Undo | .Redo | .Delete { .. } => .EditProject,
+            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } => .EditProject,
             _ => .ReplayLive,
         },
         .SetScript { .. } => .EditProject,

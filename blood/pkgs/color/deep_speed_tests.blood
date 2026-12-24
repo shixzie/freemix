@@ -1,0 +1,56 @@
+namespace freemix.color
+
+priv fn sp_meta(t: freemix.types.TransferFunction, range: freemix.types.SignalRange = .Full) -> freemix.types.ColorMetadata {
+    let wide = t is .Pq | .Hlg
+    freemix.types.ColorMetadata { primaries: if wide { .Rec2020 } else { .Rec709 }, transfer: t, matrix: if wide { .Bt2020Ncl } else { .Bt709 }, range }
+}
+
+priv fn sp_curves() -> [freemix.types.TransferFunction; 7] { [.Rec709, .Srgb, .Gamma22, .Gamma24, .Pq, .Hlg, .Linear] }
+
+test "deep speed: each curve over all 16-bit codes is within 1/50 of a 10-bit code of the exact one, both ways" {
+    for t in sp_curves() {
+        let s = FloatSignal.new(sp_meta(t), .Straight)
+        let worst = 0.0f64
+        let relative = 0.0f64
+        let n: u64 = 0
+        while n < 65_536 {
+            let codes: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for k in 0..8 { codes[k] = (n + k).to_f32() / 65535.0 }
+            let light = lane_light(s, std.simd.f32x8.from_array(codes)).to_array()
+            let exact: [f32; 8] = codes
+            for k in 0..8 {
+                let want = signal_light(s, codes[k].to_f64())
+                // An error in light counts by what it does to the code it came from.
+                if want > 1.0e-6 { relative = std.f64.max(relative, (light[k].to_f64() / want - 1.0).abs()) }
+                else { assert (light[k].to_f64() - want).abs() < 1.0e-9 }
+                worst = std.f64.max(worst, (light_signal(s, light[k].to_f64()) - light_signal(s, want)).abs() * 1023.0)
+                exact[k] = want.to_f32()
+            }
+            let back = lane_signal(s, std.simd.f32x8.from_array(exact)).to_array()
+            for k in 0..8 { worst = std.f64.max(worst, (back[k].to_f64() - light_signal(s, exact[k].to_f64())).abs() * 1023.0) }
+            n += 8
+        }
+        assert worst < 0.02
+        // PQ's own exponents spread the last bit of an `f32` this far.
+        assert relative < (if t == .Pq { 1.0e-4 } else { 5.0e-6 })
+    }
+}
+
+test "deep speed: excursions, negatives, zero and broken samples read as the exact rows read them" {
+    let values: [f32; 16] = [0.0, -0.0, 1.0, 1.09, -0.07, 1.6, 2.5, -1.5, 1.0e-7, 1.0e-20, 12.0, 90.0, std.f32.NAN, std.f32.INFINITY, 0.018, 0.081]
+    for t in sp_curves() {
+        let s = FloatSignal.new(sp_meta(t), .Straight)
+        for encode in [false, true] {
+            let fast: Vec<f32> = []
+            for i in 0..16 { for a in [1.0f32, 0.3, 0.0, 1.4, std.f32.NAN] {
+                for k in 0..3 { fast.push(values[(i + k * 5) % 16]) }
+                fast.push(a)
+            } }
+            // An odd number of pixels, so that the last one goes alone.
+            fast.truncate(fast.len() - 4)
+            let slow = fast.clone()
+            if encode { s.encode_row(mut fast); s.encode_row_exact(mut slow) } else { s.decode_row(mut fast); s.decode_row_exact(mut slow) }
+            for i in 0..fast.len() { assert (fast[i] - slow[i]).abs() <= std.f32.max(2.0e-6, slow[i].abs() * 1.0e-4) }
+        }
+    }
+}

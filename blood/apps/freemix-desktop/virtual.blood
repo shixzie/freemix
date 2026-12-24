@@ -15,14 +15,14 @@ priv const REPORT_NS: u64 = 500_000_000
 priv const READS: u64 = 64
 
 /// Sound on its way to the microphone.
-priv struct Reservoir {
+pub struct Reservoir {
     held: Vec<f32> = []
     primed: bool = false
     /// Samples left out or added as silence because the clocks differ.
     repaired: u64 = 0
 }
 
-priv fn Reservoir.add(mut r: Reservoir, sound: [f32]) {
+pub fn Reservoir.add(mut r: Reservoir, sound: [f32]) {
     for v in sound { r.held.push(v) }
     if r.held.len() > SOUND_MOST * 2 {
         let extra = r.held.len() / 2 - SOUND_LEAD
@@ -32,7 +32,7 @@ priv fn Reservoir.add(mut r: Reservoir, sound: [f32]) {
 }
 
 /// `count` samples of each channel.
-priv fn Reservoir.take(mut r: Reservoir, count: u64) -> (Vec<u8>, Vec<u8>) {
+pub fn Reservoir.take(mut r: Reservoir, count: u64) -> (Vec<u8>, Vec<u8>) {
     let left: Vec<u8> = []
     let right: Vec<u8> = []
     if !r.primed && r.held.len() >= (count + SOUND_LEAD) * 2 { r.primed = true }

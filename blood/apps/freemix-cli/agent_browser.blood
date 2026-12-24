@@ -7,8 +7,14 @@ namespace freemix_cli_main
 priv enum AgentPage {
     Order(freemix.protocol.BrowserControlRequest)
     Save { input: freemix.protocol.WireInputId, payload: freemix.protocol.CommandPayload }
+    /// An edit of the station's control surfaces.
+    Surface(freemix.protocol.SurfaceDeskRequest)
     /// A live drawing order, from `agent_telestrator.blood`.
     Draw(freemix.protocol.DrawOrderRequest)
+    /// A camera move, from `agent_operate.blood`.
+    Ptz(freemix.protocol.PtzControlRequest)
+    /// An ISO take or live delay order, from `agent_live.blood`.
+    Live(AgentLiveOrder)
 }
 
 priv fn agent_browser_specs(mut out: Vec<AgentSpec>) {
@@ -39,8 +45,8 @@ priv fn agent_browser_specs(mut out: Vec<AgentSpec>) {
             agent_param("text", .Text { bytes: freemix.protocol.MAX_BROWSER_TYPED_BYTES }, "Text to type. Never credentials.")]),
         ("zoom", "Set the page zoom for this run.", [agent_param("percent", .Int { low: 25, high: 500 }, "Zoom in percent.")]),
         ("mute", "Silence the page's own sound before the mixer, or restore it.", [agent_param("muted", .Flag, "True silences the page.")]),
-        ("action", "A fixed safe step: home returns to the approved address and zoom.", [
-            agent_param("name", .Choice(["home", "top", "bottom", "dismiss", "next_field", "previous_field"]), "Step.")]),
+        ("action", "A fixed step: home returns to the approved address and zoom; forget clears the page's cookies and storage, which signs it out.", [
+            agent_param("name", .Choice(["home", "top", "bottom", "dismiss", "next_field", "previous_field", "forget"]), "Step.")]),
     ]
     for row in rows {
         let params = bound.clone()
@@ -156,8 +162,9 @@ priv fn agent_page_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pr
                 receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
                 return agent_annotate(path, server, revision, receipt.finish())?
             }
-            .CommandResult(.Rejected { id, code, current_revision, retryable, reason, .. }) => {
-                if id != order { fail agent_unknown() }
+            .CommandResult(.Rejected { id, code, message, current_revision, retryable, reason, .. }) => {
+                // The daemon says so when it cannot tell what a take or a delay did.
+                if id != order || message.contains("outcome unknown") { fail agent_unknown() }
                 wire.sent = false
                 fail agent_refusal(code, reason, .Some(current_revision), retryable)
             }
@@ -171,8 +178,12 @@ priv fn agent_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol
     path: str, args: std.json.Value, id: str, plan: AgentPage, basis: u64, until: u64)
     -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
     match plan {
+        .Surface(req) => agent_surface_order(fd, mut wire, server, path, args, req, basis, until)?,
         .Order(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .BrowserControlRequest(req.clone()), basis, until)?,
         .Draw(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .DrawOrderRequest(req.clone()), basis, until)?,
+        .Ptz(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .PtzControlRequest(req.clone()), basis, until)?,
+        .Live(.Iso(req)) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .IsoControlRequest(req.clone()), basis, until)?,
+        .Live(.Delay(req)) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .LiveDelayRequest(req.clone()), basis, until)?,
         .Save { input, payload } => {
             // This grant must not turn a camera or a movie into a network source.
             let status = browser_ask(fd, mut wire, id, until) catch { e => fail agent_link_error(e) }

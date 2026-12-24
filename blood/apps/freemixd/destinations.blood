@@ -16,7 +16,13 @@ pub struct DestinationStatus {
     pub queued: u64 = 0
     pub accepted: u64 = 0
     pub encoded: u64 = 0
+    /// Ticks that are missing from the output, sound included.
     pub dropped: u64 = 0
+    /// Ticks that show the picture before them again, because the encoder was behind or the show itself
+    /// skipped them. Of the current take for a recorder.
+    pub repeated: u64 = 0
+    /// Those of `repeated` that the show skipped. They are silent, as nothing was mixed for them.
+    pub silent: u64 = 0
     pub samples: u64 = 0
     pub finalized: u64 = 0
     pub failure: Option<freemix.protocol.OutputFailure> = .None
@@ -36,6 +42,8 @@ pub struct DestinationStatus {
     pub tracks: Vec<RecordTrackReport> = []
     /// Only for a stream sent over SRT.
     pub srt: Option<freemix.protocol.StreamSrtStatus> = .None
+    /// Only for an adaptive stream; `renditions` in the media status says more.
+    pub renditions: Vec<freemix.protocol.StreamRendition> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -77,6 +85,12 @@ priv struct Destination {
     sampled_ms: u64 = 0
     sampled_bytes: u64 = 0
     next_playlist_ms: u64 = 0
+    /// The show's frame, and the last one this output was given.
+    tick: u64 = 0
+    fed: Option<u64> = .None
+    /// Frames the show skipped before this tick, and how many of them the output now repeats.
+    missed: u64 = 0
+    made_up: u64 = 0
     /// The session timecode of this tick, for a recording that begins in it.
     timecode: Option<u64> = .None
     /// Present exactly when `spec.tracks` is. Opened once, at launch.
@@ -168,11 +182,13 @@ priv fn sink_spec(
 ) -> freemix.live_sink.SinkSpec {
     let dims = p.settings.video.dims
     let rate = p.settings.frame_rate
-    freemix.live_sink.SinkSpec {
+    let spec = freemix.live_sink.SinkSpec {
         target: target.clone(), width: dims.width, height: dims.height, fps_num: rate.num, fps_den: rate.den,
         encoder: if config.video_toolbox { .VideoToolbox } else { .X264 },
         video_kbps: kbps.to_u64(), audio_kbps: audio.to_u64(),
     }
+    spec.fit_queue()
+    move spec
 }
 
 priv fn prepare_recorder(

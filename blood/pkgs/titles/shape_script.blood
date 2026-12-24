@@ -184,6 +184,8 @@ struct ShapePlan {
     pre: Vec<PlanLookup>
     /// GPOS rules, all in one stage.
     places: Vec<PlanLookup>
+    /// Those of them that may move a glyph beside a space.
+    gaps: Vec<PlanLookup> = []
     damaged: bool
     budget: PlanBudget
     /// Feature records read.

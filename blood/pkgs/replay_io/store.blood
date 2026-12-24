@@ -37,6 +37,8 @@ pub struct ReplayStore {
     lost: u64
     evicted: u64
     unsynced: u64
+    /// Sidecars of sessions as they were last written. See `sheets.blood`.
+    sheets: Vec<SheetNote> = []
 }
 
 priv fn media_dir(c: ReplayStoreConfig) -> str { "${c.dir}/media" }
@@ -270,6 +272,8 @@ pub fn ReplayStore.capture(mut s: ReplayStore, info: ReplayFrameInfo, rgba: [u8]
         }
     }
     let extra = if current is .None { record + 2 * BLOCK } else { record }
+    // What undo keeps of deleted events goes before a new frame is lost.
+    while !make_room(mut s, extra)? { if !freemix.replay.ReplayState.free_deleted(mut s.state) { break } }
     if !make_room(mut s, extra)? || (current is .None && s.state.catalog.segments.len() >= freemix.replay.MAX_SEGMENTS) {
         s.lost += 1
         return .Full
@@ -383,9 +387,11 @@ pub fn ReplayStore.capture_event(mut s: ReplayStore, event: freemix.replay.Repla
 
 /// Removes an event and saves. Media that nothing else protects becomes evictable.
 pub fn ReplayStore.remove_event(mut s: ReplayStore, id: freemix.replay.EventId) needs { std.sys.Fs } fails { ReplayIoError } {
+    let before = freemix.replay.LibraryBefore.of(s.state)
     try { let _ = freemix.replay.EventDatabase.remove_event(mut s.state.events, id, mut s.state.catalog)? } catch {
         error => fail ReplayIoError.Replay { error }
     }
+    freemix.replay.ReplayState.remember(mut s.state, before)
     s.release_recordings()
     s.save()?
 }
@@ -394,6 +400,12 @@ pub fn ReplayStore.remove_event(mut s: ReplayStore, id: freemix.replay.EventId) 
 /// being recorded for its cameras is finished first, so an export may reach the live edge.
 pub fn ReplayStore.submit_export(
     mut s: ReplayStore, id: freemix.replay.ExportJobId, output_path: str, reel: freemix.replay.ReelTimeline,
+) needs { std.sys.Fs } fails { ReplayIoError } { s.submit_reel(id, output_path, reel, .None, .None)? }
+
+/// `submit_export` with the reel's music and what its record says of the reel.
+pub fn ReplayStore.submit_reel(
+    mut s: ReplayStore, id: freemix.replay.ExportJobId, output_path: str, reel: freemix.replay.ReelTimeline,
+    music: Option<freemix.replay.MusicCue>, label: Option<freemix.replay.ReelLabel>,
 ) needs { std.sys.Fs } fails { ReplayIoError } {
     let compiled = match (try freemix.replay.ReelTimeline.compile(reel, s.state.events)) {
         .Ok(r) => r,
@@ -408,6 +420,9 @@ pub fn ReplayStore.submit_export(
     if (try freemix.replay.RecordExportQueue.submit(
         mut s.state.exports, id, output_path, compiled, mut s.state.catalog, s.timeline,
     )) is .Err(e) { fail ReplayIoError.State { detail: "${e}" } }
+    let last = s.state.exports.jobs.len() - 1
+    s.state.exports.jobs[last].music = music.clone()
+    s.state.exports.jobs[last].library = label.clone()
     if (try s.save()) is .Err(e) {
         let _ = try freemix.replay.RecordExportQueue.cancel(mut s.state.exports, id, mut s.state.catalog)
         let _ = try freemix.replay.RecordExportQueue.forget(mut s.state.exports, id)

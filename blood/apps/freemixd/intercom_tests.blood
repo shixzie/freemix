@@ -1,0 +1,124 @@
+namespace freemixd_main
+
+// The real desk, lobby, mixer and queues. `td_*` and `tb_*` come from the
+// talkback tests. No device or socket.
+
+priv fn icd_channel(member: Option<freemix.types.InputId>) -> freemix.model.IntercomChannel {
+    let c = freemix.model.IntercomChannel { number: 3, name: "Cameras", dim: false, page: true }
+    if member is .Some(input) { c.members.push(freemix.model.IntercomMember { input }) }
+    c
+}
+
+priv fn icd_tick(mut r: DeskRig) needs { freemix.guest.GuestLobby } fails { freemix.live_audio.RenderError } {
+    talk_desk_channels(mut r.d, mut r.rig.t, r.rig.show.intercom)
+    td_tick(mut r)?
+}
+
+priv fn icd_line(r: DeskRig) -> Option<f32> {
+    let block = r.rig.t.lines.block(freemix.live_audio.intercom_line(3), 0)?
+    .Some(block[block.len() - 1])
+}
+
+test "intercom: the operator's microphone reaches a channel and its guests, never the air, and ends with the lease" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        let r = td_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, token) = tb_join(lobby, "Ana")?
+        let line = td_guest(ana, 1, tb_open(mut r.rig, token)?)
+        let lease = td_claim(mut r, 9)?
+        // There is no such channel yet.
+        assert td_ask(mut r, 9, .TalkChannel { lease, channel: 3, on: true })? == .Refused(.Stale)
+        let input = r.d.roster[0]
+        r.rig.show.intercom = [icd_channel(.Some(freemix.types.InputId { value: input.input.value }))]
+        icd_tick(mut r)?
+        assert td_ask(mut r, 9, .Bind { run: 7, authority: 3, guest: line, input: .Some(input) })? is .Status(_)
+        let .Status(on) = td_ask(mut r, 9, .TalkChannel { lease, channel: 3, on: true })? else { assert false; return }
+        assert on.channels == [3u8]
+        let position = 0u64
+        for _ in 0..15 {
+            let reply = td_say(mut r, 9, lease, position, 0.5)?
+            assert reply.dropped.is_none() && reply.talking
+            position += 960
+            icd_tick(mut r)?
+            assert tb_on_air(r.rig) == 0.0
+        }
+        assert icd_line(r) is .Some(v) && std.f32.abs(v - 0.5) < 0.001
+        assert std.f32.abs(tb_last(mut r.rig, ana.value, line.generation) - 0.5) < 0.001
+        // What waits is counted in samples and stays within the bounds.
+        let .Status(busy) = td_ask(mut r, 9, .Status)? else { assert false; return }
+        assert busy.mic_frames is .Some(n) && n.to_u64() <= TALK_WAIT_FRAMES + r.rig.t.config.max_fill_frames
+        // The channel is taken out of the show with the key down.
+        r.rig.show.intercom = []
+        icd_tick(mut r)?
+        assert td_say(mut r, 9, lease, position, 0.5)?.dropped == .Some(.Off)
+        for _ in 0..3 { icd_tick(mut r)? }
+        assert icd_line(r).is_none() && tb_near(tb_last(mut r.rig, ana.value, line.generation), 0.0)
+        // Back again it is silent, and a lost session leaves no key behind.
+        r.rig.show.intercom = [icd_channel(.None)]
+        icd_tick(mut r)?
+        assert td_ask(mut r, 9, .TalkChannel { lease, channel: 3, on: true })? is .Status(_)
+        talk_desk_disconnect(mut r.d, mut r.rig.t, 9)
+        for _ in 0..3 { icd_tick(mut r)? }
+        assert r.rig.t.channels.is_empty() && icd_line(r) == .Some(0.0f32)
+    } }
+}
+
+test "intercom: the delay of the operator's microphone is constant and counted in samples" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        let r = td_rig()?
+        r.rig.show.intercom = [icd_channel(.None)]
+        icd_tick(mut r)?
+        let lease = td_claim(mut r, 9)?
+        assert td_ask(mut r, 9, .TalkChannel { lease, channel: 3, on: true })? is .Status(_)
+        let sent: Option<u64> = .None
+        let came: Option<u64> = .None
+        for i in 0..40u64 {
+            if i == 10 { sent = .Some(i * 960) }
+            let _ = td_say(mut r, 9, lease, i * 960, if i >= 10 { 0.5 } else { 0.0 })?
+            icd_tick(mut r)?
+            let .Some(block) = r.rig.t.lines.block(freemix.live_audio.intercom_line(3), 0) else { continue }
+            for f in 0..block.len() / 2 { if came.is_none() && block[2 * f] > 0.25 { came = .Some(i * 960 + f) } }
+        }
+        let .Some(from) = sent else { assert false; return }
+        let .Some(to) = came else { assert false; return }
+        assert to >= from && to - from <= r.rig.t.config.max_fill_frames
+        let .Status(status) = td_ask(mut r, 9, .Status)? else { assert false; return }
+        // What the desk reports is that delay, within one packet.
+        assert status.mic_frames is .Some(n) && n.to_u64() + 960 >= to - from && n.to_u64() <= to - from + 960
+    } }
+}
+
+test "intercom: a listen-only page gets every packet once, and none of a channel it may not have" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FrameRate { num: 60_000, den: 1_001 }
+    let project = freemix.model.Project {}
+    let live = new_media()
+    let mixer = freemix.live_audio.LiveAudio.new(project, show)?
+    let private = icd_channel(.None)
+    private.number = 4
+    private.page = false
+    show.intercom = [icd_channel(.None), private]
+    show.intercom_keys.push(freemix.engine.IntercomKey { channel: 3, input: show.inputs[0].id, generation: show.inputs[0].generation, until_frame: .None })
+    let have = 0u64
+    let next = 0u64
+    let got = 0u64
+    for i in 0..60 {
+        let n = mixer.next_frames()
+        let voice = freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: Vec.filled(n, 0.25f32), channels: 1 }
+        let _ = guest_render(mut live, mut mixer, show, project, [voice])?
+        while intercom_packet(live.intercom.feeds, 3, have) is .Some(p) {
+            assert p.samples.len() == 1920 && (have == 0 || (p.serial == have + 1 && p.first_frame == next))
+            if i > 5 { assert tb_near(p.samples[1919], 0.25) }
+            have = p.serial
+            next = p.first_frame + 960
+            got += 1
+        }
+        assert intercom_packet(live.intercom.feeds, 4, 0).is_none() && intercom_packet(live.intercom.feeds, 1, 0).is_none()
+        show.current_frame += 1
+    }
+    assert got >= 49
+    // The permission ends: so does the sound, also what was waiting.
+    show.intercom[0].page = false
+    let _ = guest_render(mut live, mut mixer, show, project, [])?
+    assert intercom_packet(live.intercom.feeds, 3, 1).is_none()
+}

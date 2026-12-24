@@ -76,7 +76,7 @@ pub fn script_held_entries(show: freemix.engine.ShowState, held: freemix.engine.
 pub fn save_script_runs(mut project: freemix.model.Project, show: freemix.engine.ShowState,
     grants: freemix.engine.ScriptGrants, held: freemix.engine.ScriptHeld) {
     project.script_resume = freemix.engine.saved_script_runs(show, grants, held)
-    freemix.engine.save_interrupted_runs(mut project, show)
+    freemix.engine.save_interrupted_runs(mut project, show, held)
 }
 
 priv fn script_resume_conflict(issue: str, message: str) -> ControlRefusal {
@@ -138,7 +138,10 @@ pub fn run_script_resume(mut core: ControlCore, held: freemix.engine.ScriptHeld,
     let run = if resume {
         match freemix.engine.start_held_run(mut draft, mut core.script_grants, held.rows[at], frame, caller.web,
             caller_script_capabilities(caller)) {
-            .Ok(started) => started,
+            .Ok(started) => {
+                if held.rows[at].module is .Some(kept) { core.script_modules.settle(started, .Some(kept.state.clone())) }
+                started
+            },
             .Err(why) => {
                 let issue = if why.fields.is_empty() { "script_state_invalid" } else { why.fields[0].code.clone() }
                 return ScriptResumeOutcome { held: held.clone(),
@@ -176,5 +179,6 @@ pub fn run_script_resume(mut core: ControlCore, held: freemix.engine.ScriptHeld,
         s.next_run = next_run
     }
     core.script_grants.forget(run)
+    core.script_modules.settle(run, .None)
     ScriptResumeOutcome { result, held: held.clone() }
 }

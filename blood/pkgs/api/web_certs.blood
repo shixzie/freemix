@@ -168,16 +168,7 @@ priv fn gateway_lowercase_trim_dots_pub(text: str) -> str {
     while mut_end > 0 && std.text.byte(text, mut_end - 1) == '.' {
         mut_end -= 1
     }
-    let out = std.text.Builder.new()
-    for i in 0..mut_end {
-        let byte = std.text.byte(text, i)
-        if byte >= 'A' && byte <= 'Z' {
-            out.push_byte(byte + 32u8)
-        } else {
-            out.push_byte(byte)
-        }
-    }
-    out.to_str()
+    std.text.ascii_lower_str(text[0..mut_end].clone())
 }
 
 priv fn gateway_find_dot_pub(text: str) -> Option<u64> {

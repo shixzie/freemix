@@ -1,0 +1,157 @@
+namespace freemix.presentations
+
+// Which programs draw slides, and what they are told (IN-014). LibreOffice turns a deck into a
+// PDF, then poppler or MuPDF turns that into pictures. They are found at run time, like FFmpeg.
+// Nothing here starts a process.
+
+/// Slides of one deck that may be drawn, hidden ones included.
+pub const MAX_RENDER_PAGES: u64 = 512
+/// Pixels of a page's longer side, whatever size the document claims.
+pub const RENDER_LONG_SIDE: u64 = 1920
+pub const PDFTOPPM_ENV: str = "FREEMIX_PDFTOPPM"
+pub const MUTOOL_ENV: str = "FREEMIX_MUTOOL"
+
+@derive(Copy, Eq, Show)
+pub enum RenderStep { Office, Pages }
+
+/// Safe to show: no path and nothing a program printed.
+@derive(Copy, Eq, Show)
+pub enum RenderFault {
+    OfficeMissing
+    PageToolMissing
+    TooManyPages { count: u64 }
+    /// The program ended with an error or without a result.
+    Failed { step: RenderStep }
+    TimedOut { step: RenderStep }
+    /// Too many bytes on disk or in the pictures.
+    TooLarge { step: RenderStep }
+    /// The program drew another number of slides than the deck has.
+    PageCount { drawn: u64, wanted: u64 }
+    /// The private folder could not be made or read.
+    Storage
+    Cancelled
+}
+
+pub fn RenderFault.message(fault: RenderFault) -> str {
+    match fault {
+        .OfficeMissing => CONVERTER_UNAVAILABLE
+        .PageToolMissing => "install poppler (pdftoppm) or MuPDF (mutool) on the server, or name a picture for each page"
+        .TooManyPages { count } => "${count} slides; at most ${MAX_RENDER_PAGES} can be drawn"
+        .Failed { step } => if step == .Office { "LibreOffice could not convert the presentation" } else { "the PDF pages could not be drawn" }
+        .TimedOut { step } => if step == .Office { "LibreOffice took too long and was stopped" } else { "drawing the PDF pages took too long and was stopped" }
+        .TooLarge { step } => if step == .Office { "the converted presentation is too large" } else { "the drawn pages are too large together" }
+        .PageCount { drawn, wanted } => "${drawn} pages were drawn for ${wanted} slides"
+        .Storage => "the private folder for the conversion could not be used"
+        .Cancelled => "the conversion was cancelled"
+    }
+}
+
+@derive(Eq, Show)
+pub enum PageTool {
+    Pdftoppm { program: str }
+    Mutool { program: str }
+}
+
+/// What keeps a converter off the network.
+@derive(Eq, Show)
+pub enum NetworkWall {
+    /// A Linux network namespace without any interface.
+    Namespace { program: str, user: bool }
+    /// The macOS sandbox, which denies every internet address.
+    Seatbelt
+    /// This system offers neither. The converter's own settings still refuse links.
+    SettingsOnly
+}
+
+@derive(Eq, Show)
+pub struct RenderTools {
+    pub office: Option<str>
+    pub pages: Option<PageTool>
+    pub wall: NetworkWall = NetworkWall.SettingsOnly
+}
+
+/// `explicit` must be a program when given. Otherwise the first match on `path` counts.
+pub fn find_program(explicit: Option<str>, names: Vec<str>, path: Option<str>, probe: |str| -> bool) -> Option<str> {
+    if explicit is .Some(given) {
+        if given.starts_with("/") && probe(given) { return .Some(given.clone()) }
+        return .None
+    }
+    let .Some(search) = path else { return .None }
+    for folder in search.split(":") {
+        // A relative entry would run whatever lies in the current folder.
+        if !folder.starts_with("/") { continue }
+        for name in names { if probe("${folder}/${name}") { return .Some("${folder}/${name}") } }
+    }
+    .None
+}
+
+/// Hidden slides are drawn too, so page N of the PDF is always slide N. Notes stay out of it.
+priv const OFFICE_FILTER: str = "pdf:impress_pdf_Export:{\"ExportHiddenSlides\":{\"type\":\"boolean\",\"value\":\"true\"},\"ExportNotes\":{\"type\":\"boolean\",\"value\":\"false\"},\"ExportNotesPages\":{\"type\":\"boolean\",\"value\":\"false\"},\"UseLosslessCompression\":{\"type\":\"boolean\",\"value\":\"true\"},\"ReduceImageResolution\":{\"type\":\"boolean\",\"value\":\"false\"}}"
+
+pub fn office_args(box: ConversionSandbox) -> Vec<str> {
+    conversion_args(box.profile, box.output_dir, box.source).map { arg => if arg == "pdf" { OFFICE_FILTER } else { arg.clone() } }
+}
+
+/// Draws pages 1 to `last` into `folder` as `page-N.png`.
+pub fn page_tool_args(tool: PageTool, pdf: str, folder: str, last: u64) -> Vec<str> {
+    match tool {
+        .Pdftoppm { .. } => ["-png", "-scale-to", "${RENDER_LONG_SIDE}", "-f", "1", "-l", "${last}", pdf.clone(), "${folder}/page"]
+        .Mutool { .. } => ["draw", "-q", "-F", "png", "-c", "rgb", "-w", "${RENDER_LONG_SIDE}", "-h", "${RENDER_LONG_SIDE}",
+            "-o", "${folder}/page-%d.png", pdf.clone(), "1-${last}"]
+    }
+}
+
+pub fn PageTool.program(tool: PageTool) -> str {
+    match tool { .Pdftoppm { program } => program.clone(), .Mutool { program } => program.clone() }
+}
+
+/// The number in `page-007.png`.
+pub fn drawn_page(name: str) -> Option<u64> {
+    if !name.starts_with("page-") || !name.ends_with(".png") || name.len() < 10 || name.len() > 20 { return .None }
+    let number = std.num.parse_u64(name[5..name.len() - 4]) catch { _ => return .None }
+    if number == 0 { .None } else { .Some(number) }
+}
+
+/// The fresh LibreOffice profile: no macro runs, no active content loads, no link is followed, and
+/// what would still use the network is sent to a closed port of this machine.
+pub fn office_settings() -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n"
+    let groups: Vec<(str, Vec<(str, str)>)> = [
+        ("org.openoffice.Office.Common/Security/Scripting", [("DisableMacrosExecution", "true"), ("MacroSecurityLevel", "3"),
+            ("DisableActiveContent", "true"), ("BlockUntrustedRefererLinks", "true"), ("DisableOLEAutomation", "true")]),
+        ("org.openoffice.Office.Common/Misc", [("FirstRun", "false")]),
+        ("org.openoffice.Office.Java/VirtualMachine", [("Enable", "false")]),
+        ("org.openoffice.Inet/Settings", [("ooInetProxyType", "2"), ("ooInetHTTPProxyName", "127.0.0.1"), ("ooInetHTTPProxyPort", "9"),
+            ("ooInetHTTPSProxyName", "127.0.0.1"), ("ooInetHTTPSProxyPort", "9"), ("ooInetNoProxy", "")]),
+    ]
+    for (path, props) in groups {
+        for (name, value) in props {
+            out.push("<item oor:path=\"/${path}\"><prop oor:name=\"${name}\" oor:op=\"fuse\"><value>${value}</value></prop></item>\n")
+        }
+    }
+    out.push("</oor:items>\n")
+    out
+}
+
+/// Limits the kernel enforces on a converter and everything it starts. A shell sets them and is
+/// then replaced by the program; the arguments are passed on untouched. Not every system can limit
+/// memory this way.
+priv const RENDER_SHELL: str = "umask 077; ulimit -c 0; ulimit -f 2097152 || exit 126; ulimit -t 600 || exit 126; ulimit -v 8388608 2>/dev/null; exec \"$@\""
+priv const SEATBELT_RULES: str = "(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (local ip))(deny network-bind (local ip))"
+
+/// The words before the program itself.
+pub fn wall_args(wall: NetworkWall) -> Vec<str> {
+    match wall {
+        .Namespace { program, user } => if user { [program.clone(), "-r", "-n", "--"] } else { [program.clone(), "-n", "--"] }
+        .Seatbelt => ["/usr/bin/sandbox-exec", "-p", SEATBELT_RULES]
+        .SettingsOnly => []
+    }
+}
+
+pub fn walled_args(wall: NetworkWall, program: str, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["-c", RENDER_SHELL, "freemix-render"]
+    for word in wall_args(wall) { out.push(word.clone()) }
+    out.push(program.clone())
+    for word in args { out.push(word.clone()) }
+    out
+}

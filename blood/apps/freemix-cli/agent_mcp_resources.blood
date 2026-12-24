@@ -91,6 +91,7 @@ project, the daemon or the access token. Only the operator can start it again wi
 - Without grants only reads work.
 - `--project ID` pins the show, using the ID from `show.get`. Every grant that allows changes needs it.
 - `--grant NAME[,NAME...]` allows one area each. There is no wildcard.
+- `--grant script:ID` allows running and stopping that one script, and not replacing it.
 - The access token must also allow the role that a method needs. If not, the error is `permission_denied`.
 - A method without its grant fails with `grant_required`, and nothing is sent.
 - Every change needs `project`, `log` and `revision` from a read, and a fresh `retryKey`. The same key with
@@ -175,7 +176,7 @@ priv fn mcp_domain_page(s: McpSession, name: str) -> Option<str> {
         if mcp_domain(spec) != name || !agent_enabled(s.access, spec) { continue }
         methods.push(AgentListing {
             method: spec.path.clone(), description: spec.about.clone(), grant: spec.grant.clone(), role: spec.role.token(),
-            enabled: true, write: spec.write, inputSchema: agent_schema(agent_parameters(spec)),
+            enabled: true, write: spec.write, inputSchema: agent_method_schema(spec),
         })
     }
     if methods.is_empty() { return .None }
@@ -198,7 +199,7 @@ priv fn mcp_grants_text(s: McpSession) -> str {
             let name = mcp_domain(spec)
             if !domains.contains(name) { domains.push(name) }
         }
-        let held = if grant == "inspect" { "always" } else if s.access.grants.contains(grant) { "yes" } else { "no" }
+        let held = if grant == "inspect" { "always" } else if agent_holds(s.access, grant) { "yes" } else { "no" }
         out.push("| ${grant} | ${held} | ${count} | ${std.text.join(domains, ", ")} |\n")
     }
     move out

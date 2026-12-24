@@ -29,34 +29,68 @@ fn arch_bits(data: [u8], from: u64, size: u64) -> u64 {
     value
 }
 
+/// Describes a movie, and tells whether its first frame can become a title.
 pub fn inspect_swf(data: [u8]) -> ArchivedReport fails { ArchivedError } {
-    if data.len() < 8 { fail arch_bad("the SWF header ends early") }
-    if !arch_starts(data[1..data.len()], "WS") || !(data[0] == 70 || data[0] == 67 || data[0] == 90) { fail arch_no("this is not an SWF file") }
+    let r = inspect_swf_parts(data)?
+    match (try swf_svg(data)) {
+        .Ok((_, found)) => found.clone(),
+        .Err(why) => {
+            r.find(.Omitted, "", "its first frame: ${why.detail()}")
+            r
+        },
+    }
+}
+
+/// What the movie holds, without drawing anything.
+fn inspect_swf_parts(data: [u8]) -> ArchivedReport fails { ArchivedError } {
+    let declared = swf_size(data)?
     let r = ArchivedReport.new(.Swf)
     r.version = data[3].to_u64()
     r.advice = "Not imported. Replay it in a trusted, isolated player and record the picture as video, or rebuild it as a title."
-    let declared = arch_le(data, 4, 4)
-    if declared < 8 { fail arch_bad("the SWF header gives an impossible length") }
     if data[0] == 90 {
         r.find(.Omitted, "", "its LZMA-compressed body was not read, so its contents are unknown")
         return r
     }
-    if declared - 8 > MAX_SWF_BODY { fail arch_big("the SWF body has more than ${MAX_SWF_BODY} bytes") }
-    if data[0] == 70 {
-        if data.len() < declared { fail arch_bad("the SWF file ends early") }
-        if data.len() > declared { r.find(.Omitted, "", "data after the end of the movie was not read") }
-        swf_body(data[8..declared], mut r)?
-        return r
-    }
-    let body: Vec<u8> = []
+    if data[0] == 70 && data.len() > declared { r.find(.Omitted, "", "data after the end of the movie was not read") }
+    swf_body(swf_unwrapped(data)?, mut r)?
+    if data[0] == 67 && swf_packed(data)? < data.len() - 8 { r.find(.Omitted, "", "data after the end of the movie was not read") }
+    r
+}
+
+/// The length that the header gives, checked.
+fn swf_size(data: [u8]) -> u64 fails { ArchivedError } {
+    if data.len() < 8 { fail arch_bad("the SWF header ends early") }
+    if !arch_starts(data[1..data.len()], "WS") || !(data[0] is 70 | 67 | 90) { fail arch_no("this is not an SWF file") }
+    let declared = arch_le(data, 4, 4)
+    if declared < 8 { fail arch_bad("the SWF header gives an impossible length") }
+    if data[0] != 90 && declared - 8 > MAX_SWF_BODY { fail arch_big("the SWF body has more than ${MAX_SWF_BODY} bytes") }
+    if data[0] == 70 && data.len() < declared { fail arch_bad("the SWF file ends early") }
+    declared
+}
+
+fn swf_inflated(data: [u8], mut body: Vec<u8>) -> u64 fails { ArchivedError } {
+    let declared = swf_size(data)?
     let options = std.compress.deflate.Options { max_out: declared - 8 }
     let used = std.compress.deflate.inflate_zlib_consumed_into(data[8..data.len()], options, mut body) catch {
         _ => fail arch_bad("the compressed SWF body is damaged or longer than declared")
     }
     if body.len() != declared - 8 { fail arch_bad("the SWF body is shorter than declared") }
-    if used.consumed < data.len() - 8 { r.find(.Omitted, "", "data after the end of the movie was not read") }
-    swf_body(body, mut r)?
-    r
+    used.consumed
+}
+
+/// How many bytes the packed body of a `CWS` file takes.
+fn swf_packed(data: [u8]) -> u64 fails { ArchivedError } {
+    let body: Vec<u8> = []
+    swf_inflated(data, mut body)?
+}
+
+/// Everything after the first eight bytes, unpacked. Not for `ZWS`.
+fn swf_unwrapped(data: [u8]) -> Vec<u8> fails { ArchivedError } {
+    let declared = swf_size(data)?
+    if data[0] == 70 { return data[8..declared].to_vec() }
+    let body: Vec<u8> = []
+    let _ = swf_inflated(data, mut body)?
+    body
 }
 
 fn swf_body(body: [u8], mut r: ArchivedReport) fails { ArchivedError } {

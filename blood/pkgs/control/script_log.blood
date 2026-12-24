@@ -1,8 +1,8 @@
 namespace freemix.control
 
-// What each script run did, for operators and agents (RC-010, RC-011). It
-// lives as long as the process and is bounded, so a run that never ends only
-// pushes out its own old lines.
+// What each script run did, for operators and agents (RC-010, RC-011). It is
+// bounded, so a run that never ends only pushes out its own old lines. A disk
+// worker keeps a longer copy, from which the next process goes on.
 
 priv const MAX_LOG_LINES: u64 = 1_024
 priv const MAX_LOG_LINES_PER_RUN: u64 = 128
@@ -28,6 +28,37 @@ pub fn ScriptLog.note(mut log: ScriptLog, run: u64, script: u64, frame: u64, kin
     else if log.lines.len() > MAX_LOG_LINES { let _ = log.lines.try_remove(0) }
 }
 
+/// The lines the disk does not have yet, as JSON, once they are worth a write.
+pub fn ScriptLog.unsaved(log: ScriptLog, mut saves: ScriptSaves, frame: u64, last: bool = false) -> str {
+    if log.last == saves.logged { return "" }
+    if !last && log.last - saves.logged < SCRIPT_LOG_GATHER_LINES && frame < saves.log_frame.saturating_add(SCRIPT_LOG_GATHER_FRAMES) { return "" }
+    let out = ""
+    for row in log.lines {
+        if row.line <= saves.logged { continue }
+        out.push(std.json.encode(row))
+        out.push("\n")
+    }
+    saves.logged = log.last
+    saves.log_frame = frame
+    out
+}
+
+/// Goes on after the lines of an earlier process. They may be anything.
+pub fn ScriptLog.reopen(mut log: ScriptLog, saved: Vec<str>) {
+    if log.last != 0 { return }
+    let first = saved.len().saturating_sub(MAX_LOG_LINES)
+    for i in first..saved.len() {
+        if saved[i].len() > 4_096 { continue }
+        let .Ok(row) = (try std.json.decode<freemix.protocol.ScriptLogLine>(saved[i])) else { continue }
+        if row.line <= log.last || row.line > std.u64.MAX / 2 || row.run == 0 || row.script == 0 { continue }
+        if !(SCRIPT_LOG_KINDS.any({ kind => kind == row.kind })) { continue }
+        log.last = row.line - 1
+        log.note(row.run, row.script, row.frame, row.kind, row.text)
+    }
+}
+
+priv const SCRIPT_LOG_KINDS: [str; 10] = ["started", "said", "acted", "waits", "retry", "done", "failed", "stopped", "held", "interrupted"]
+
 /// At most the wire's length, cut between characters, without control ones.
 priv fn script_log_text(text: str) -> str {
     let out = ""
@@ -39,20 +70,27 @@ priv fn script_log_text(text: str) -> str {
 }
 
 /// Notes the runs that began, and those that somebody stopped, since the
-/// last call.
-pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants, frame: u64) {
+/// last call. `by` says who asked, where that is known.
+pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants, frame: u64, by: str = "") {
     if log.open.is_empty() && grants.rows.is_empty() { return }
     let gone: Vec<(u64, u64)> = []
     for row in log.open { if grants.index(row.0).is_none() { gone.push(row) } }
     for row in gone {
-        log.note(row.0, row.1, frame, "stopped")
+        log.note(row.0, row.1, frame, "stopped", by)
         log.close(row.0)
     }
     for grant in grants.rows {
         if (log.open.any { row => row.0 == grant.run }) { continue }
         log.open.push((grant.run, grant.script))
-        log.note(grant.run, grant.script, frame, "started")
+        log.note(grant.run, grant.script, frame, "started", by)
     }
+}
+
+/// The role of the session and whether an agent sent the command. The journal
+/// has the command itself under the same id. Agents mark their own commands,
+/// so this tells what happened, and is no proof against a forger.
+priv fn script_log_asker(caller: freemix.ingress.CallerContext, id: str) -> str {
+    if id.starts_with("agent-") { "by an agent as ${caller.role.token()}" } else { "by ${caller.role.token()}" }
 }
 
 priv fn ScriptLog.close(mut log: ScriptLog, run: u64) {

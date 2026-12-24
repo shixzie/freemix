@@ -1,0 +1,293 @@
+namespace freemix.color
+
+// Profiles are built here. The expected colours come from littleCMS 2.16 (relative colorimetric, no
+// black point compensation, no optimisation) reading the same bytes.
+
+priv fn icp_put(mut out: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size { out.push(((value >> ((size - 1 - i) * 8)) & 0xff).to_u8()) }
+}
+
+priv fn icp_fixed(mut out: Vec<u8>, value: f64) {
+    let scaled = value * 65536.0
+    let whole = if scaled < 0.0 { (scaled - 0.5).to_i64() } else { (scaled + 0.5).to_i64() }
+    icp_put(mut out, whole.to_u64() & 0xffff_ffff, 4)
+}
+
+priv fn icp_type(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(name)
+    icp_put(mut out, 0, 4)
+    out
+}
+
+priv fn icp_xyz(v: [f64; 3]) -> Vec<u8> {
+    let out = icp_type("XYZ ")
+    for x in v { icp_fixed(mut out, x) }
+    out
+}
+
+priv fn icp_curv(values: [u64]) -> Vec<u8> {
+    let out = icp_type("curv")
+    icp_put(mut out, values.len(), 4)
+    for v in values { icp_put(mut out, v, 2) }
+    out
+}
+
+priv fn icp_para(kind: u64, p: [f64]) -> Vec<u8> {
+    let out = icp_type("para")
+    icp_put(mut out, kind, 2)
+    icp_put(mut out, 0, 2)
+    for x in p { icp_fixed(mut out, x) }
+    out
+}
+
+priv fn icp_padded(move part: Vec<u8>) -> Vec<u8> {
+    while part.len() % 4 != 0 { part.push(0) }
+    part
+}
+
+priv fn icp_join(mut out: Vec<u8>, part: [u8]) { for b in part { out.push(b) } }
+
+priv struct IcpTag { name: str, data: Vec<u8> }
+
+priv fn icp_profile(version: u8, space: str, pcs: str, tags: Vec<IcpTag>) -> Vec<u8> {
+    let table: Vec<u8> = []
+    let body: Vec<u8> = []
+    let start = 132 + tags.len() * 12
+    for t in tags {
+        table.push_str(t.name)
+        icp_put(mut table, start + body.len(), 4)
+        icp_put(mut table, t.data.len(), 4)
+        icp_join(mut body, icp_padded(t.data.clone()))
+    }
+    let out: Vec<u8> = []
+    icp_put(mut out, start + body.len(), 4)
+    icp_put(mut out, 0, 4)
+    icp_put(mut out, version.to_u64() << 24, 4)
+    out.push_str("mntr")
+    out.push_str(space)
+    out.push_str(pcs)
+    icp_put(mut out, 0, 8)
+    icp_put(mut out, 0, 4)
+    out.push_str("acsp")
+    while out.len() < 128 { out.push(0) }
+    icp_put(mut out, tags.len(), 4)
+    icp_join(mut out, table)
+    icp_join(mut out, body)
+    out
+}
+
+priv fn icp_matrix(version: u8, r: [f64; 3], g: [f64; 3], b: [f64; 3], tone: Vec<u8>) -> Vec<u8> {
+    icp_profile(version, "RGB ", "XYZ ", [
+        IcpTag { name: "rXYZ", data: icp_xyz(r) }, IcpTag { name: "gXYZ", data: icp_xyz(g) }, IcpTag { name: "bXYZ", data: icp_xyz(b) },
+        IcpTag { name: "rTRC", data: tone.clone() }, IcpTag { name: "gTRC", data: tone.clone() }, IcpTag { name: "bTRC", data: tone.clone() },
+    ])
+}
+
+priv fn icp_srgb_tone() -> Vec<u8> { icp_para(3, [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]) }
+
+priv fn icp_p3() -> Vec<u8> {
+    icp_matrix(4, [0.51512, 0.24120, -0.00105], [0.29198, 0.69225, 0.04189], [0.15710, 0.06657, 0.78407], icp_srgb_tone())
+}
+
+priv fn icp_prophoto() -> Vec<u8> {
+    icp_matrix(2, [0.7977, 0.2880, 0.0], [0.1352, 0.7119, 0.0], [0.0313, 0.0001, 0.8249], icp_curv([0x1cd]))
+}
+
+/// The same made-up numbers on both sides of the comparison.
+priv fn icp_next(mut state: u64, below: u64) -> u64 {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+    state / 256 % below
+}
+
+priv fn icp_identity(mut out: Vec<u8>) { for i in 0..9u64 { icp_fixed(mut out, if i % 4 == 0 { 1.0 } else { 0.0 }) } }
+
+priv fn icp_mft2() -> Vec<u8> {
+    let t = icp_type("mft2")
+    for b in [3u64, 3, 3, 0] { icp_put(mut t, b, 1) }
+    icp_identity(mut t)
+    icp_put(mut t, 2, 2)
+    icp_put(mut t, 2, 2)
+    for _ in 0..3 { icp_put(mut t, 65535, 4) }
+    let state: u64 = 494
+    for _ in 0..27 {
+        icp_put(mut t, icp_next(mut state, 65281), 2)
+        icp_put(mut t, 0x6000 + icp_next(mut state, 0x4000), 2)
+        icp_put(mut t, 0x6000 + icp_next(mut state, 0x4000), 2)
+    }
+    for _ in 0..3 { icp_put(mut t, 65535, 4) }
+    icp_profile(2, "RGB ", "Lab ", [IcpTag { name: "A2B0", data: move t }])
+}
+
+priv fn icp_cmyk() -> Vec<u8> {
+    let t = icp_type("mft1")
+    for b in [4u64, 3, 2, 0] { icp_put(mut t, b, 1) }
+    icp_identity(mut t)
+    for _ in 0..4 { for i in 0..256u64 { icp_put(mut t, i, 1) } }
+    let state: u64 = 77
+    for _ in 0..16 {
+        icp_put(mut t, icp_next(mut state, 256), 1)
+        icp_put(mut t, 96 + icp_next(mut state, 64), 1)
+        icp_put(mut t, 96 + icp_next(mut state, 64), 1)
+    }
+    for _ in 0..3 { for i in 0..256u64 { icp_put(mut t, i, 1) } }
+    icp_profile(2, "CMYK", "Lab ", [IcpTag { name: "A2B0", data: move t }])
+}
+
+priv fn icp_mab() -> Vec<u8> {
+    let parts: Vec<u8> = []
+    let places: Vec<u64> = []
+    places.push(32)
+    for _ in 0..3 { icp_join(mut parts, icp_padded(icp_curv([]))) }
+    places.push(32 + parts.len())
+    for x in [0.9f64, 0.05, 0.0, 0.02, 0.9, 0.03, 0.0, 0.04, 0.8, 0.01, 0.0, 0.02] { icp_fixed(mut parts, x) }
+    places.push(32 + parts.len())
+    for _ in 0..3 { icp_join(mut parts, icp_padded(icp_para(0, [1.2]))) }
+    places.push(32 + parts.len())
+    for b in [3u64, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0] { icp_put(mut parts, b, 1) }
+    let state: u64 = 5
+    for _ in 0..72 { icp_put(mut parts, icp_next(mut state, 0x7000), 2) }
+    places.push(32 + parts.len())
+    for _ in 0..3 { icp_join(mut parts, icp_padded(icp_curv([0x200]))) }
+    let t = icp_type("mAB ")
+    for b in [3u64, 3, 0, 0] { icp_put(mut t, b, 1) }
+    for p in places { icp_put(mut t, p, 4) }
+    icp_join(mut t, parts)
+    icp_profile(4, "RGB ", "XYZ ", [IcpTag { name: "A2B0", data: move t }])
+}
+
+priv const ICP_INPUTS: [[u64; 4]; 9] = [
+    [0, 0, 0, 0], [255, 255, 255, 255], [128, 128, 128, 128], [200, 100, 50, 0], [10, 240, 90, 30],
+    [90, 20, 250, 120], [40, 41, 38, 200], [255, 0, 0, 0], [170, 170, 20, 60],
+]
+
+/// The largest difference from littleCMS, for 8-bit samples and the same samples in 16 bits.
+priv fn icp_worst(profile: [u8], want: [[u8; 3]; 9]) -> u64 fails { IccFault } {
+    let worst: u64 = 0
+    for top in [255u64, 65535] {
+        let t = IccTransform.open(profile, top)?
+        for i in 0..9 {
+            let s = ICP_INPUTS[i]
+            let unit = top / 255
+            let got = t.pixel([s[0] * unit, s[1] * unit, s[2] * unit, s[3] * unit])
+            for c in 0..3 { worst = std.num.max<u64>(worst, std.num.max<u8>(got[c], want[i][c]).to_u64() - std.num.min<u8>(got[c], want[i][c]).to_u64()) }
+        }
+    }
+    worst
+}
+
+test "icc: primaries and curves match littleCMS" {
+    assert icp_worst(icp_p3(), [[0, 0, 0], [255, 255, 255], [128, 128, 128], [215, 93, 31], [0, 244, 59], [99, 10, 255], [40, 41, 38], [255, 0, 0], [170, 170, 0]])? <= 1
+    assert icp_worst(icp_prophoto(), [[0, 0, 0], [255, 255, 255], [146, 146, 146], [255, 80, 47], [0, 255, 57], [23, 0, 255], [53, 55, 50], [255, 0, 0], [207, 185, 0]])? <= 1
+}
+
+test "icc: colour tables of every kind match littleCMS" {
+    assert icp_worst(icp_mft2(), [[31, 25, 17], [99, 86, 139], [170, 197, 206], [143, 159, 122], [211, 164, 212], [100, 103, 112], [73, 74, 69], [110, 200, 196], [122, 149, 100]])? <= 1
+    assert icp_worst(icp_cmyk(), [[149, 206, 173], [61, 15, 0], [122, 140, 132], [52, 106, 129], [97, 100, 98], [164, 143, 142], [87, 116, 117], [0, 108, 138], [115, 124, 147]])? <= 1
+    assert icp_worst(icp_mab(), [[172, 141, 212], [179, 99, 132], [146, 128, 180], [225, 206, 72], [95, 207, 175], [125, 214, 196], [168, 141, 209], [0, 217, 103], [159, 158, 104]])? <= 1
+}
+
+test "icc: gray curves match littleCMS for both connection spaces" {
+    let cases: [(str, Vec<u64>, [u8; 9]); 3] = [
+        ("XYZ ", [0x1cdu64].to_vec(), [0, 255, 146, 210, 10, 109, 53, 255, 184]),
+        ("Lab ", [0x100u64].to_vec(), [0, 255, 119, 194, 14, 83, 39, 255, 162]),
+        ("XYZ ", [0u64, 3000, 20000, 65535].to_vec(), [0, 255, 117, 196, 16, 70, 40, 255, 150]),
+    ]
+    for (pcs, curve, want) in cases {
+        let t = IccTransform.open(icp_profile(2, "GRAY", pcs, [IcpTag { name: "kTRC", data: icp_curv(curve) }]), 255)?
+        assert t.channels == 1 && !t.is_srgb
+        for i in 0..9 {
+            let got = t.pixel(ICP_INPUTS[i])
+            assert got[0] == got[1] && got[1] == got[2]
+            assert std.num.max<u8>(got[0], want[i]) - std.num.min<u8>(got[0], want[i]) <= 1
+        }
+    }
+}
+
+test "icc: parametric curves follow their formulas" {
+    // Worked by hand at one point on each side of the join.
+    let near = 0.000_1
+    let cases: [(u64, [f64; 7], f64, f64); 9] = [
+        (0, [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.5, 0.25),
+        (1, [2.0, 2.0, -0.5, 0.0, 0.0, 0.0, 0.0], 0.5, 0.25),
+        (1, [2.0, 2.0, -0.5, 0.0, 0.0, 0.0, 0.0], 0.2, 0.0),
+        (2, [2.0, 2.0, -0.5, 0.1, 0.0, 0.0, 0.0], 0.5, 0.35),
+        (2, [2.0, 2.0, -0.5, 0.1, 0.0, 0.0, 0.0], 0.2, 0.1),
+        (3, [2.0, 0.5, 0.5, 0.25, 0.4, 0.0, 0.0], 0.6, 0.64),
+        (3, [2.0, 0.5, 0.5, 0.25, 0.4, 0.0, 0.0], 0.2, 0.05),
+        (4, [2.0, 0.5, 0.5, 0.25, 0.4, 0.1, 0.02], 0.6, 0.74),
+        (4, [2.0, 0.5, 0.5, 0.25, 0.4, 0.1, 0.02], 0.2, 0.07),
+    ]
+    for (kind, p, x, want) in cases { assert std.f64.abs(IccCurve.Formula { kind, p }.at(x) - want) < near }
+    let bent = IccCurve.Points([0.0f32, 0.1, 1.0])
+    assert std.f64.abs(bent.at(0.25) - 0.05) < near && std.f64.abs(bent.at(0.75) - 0.55) < near && bent.at(2.0) == 1.0
+}
+
+test "icc: only a profile that is sRGB counts as sRGB" {
+    let srgb = icp_matrix(4, [0.43604, 0.22249, 0.01392], [0.38512, 0.71690, 0.09706], [0.14305, 0.06061, 0.71393], icp_srgb_tone())
+    assert IccTransform.open(srgb, 255)?.is_srgb && IccTransform.open(srgb, 65535)?.is_srgb
+    // A plain 2.2 curve is several codes away in the shadows.
+    let plain = icp_matrix(4, [0.43604, 0.22249, 0.01392], [0.38512, 0.71690, 0.09706], [0.14305, 0.06061, 0.71393], icp_curv([0x233]))
+    assert !IccTransform.open(plain, 255)?.is_srgb
+    assert !IccTransform.open(icp_p3(), 255)?.is_srgb
+    let named = IccTransform.from_primaries(ICC_SRGB_PRIMARIES, .Formula { kind: 3, p: [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0] }, 3, 255)?
+    assert named.is_srgb
+}
+
+test "icc: named primaries agree with the profile of the same colours" {
+    let p3 = IccPrimaries { white: (0.3127, 0.3290), red: (0.680, 0.320), green: (0.265, 0.690), blue: (0.150, 0.060) }
+    let named = IccTransform.from_primaries(p3, .Formula { kind: 3, p: [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0] }, 3, 255)?
+    let profile = IccTransform.open(icp_p3(), 255)?
+    for s in ICP_INPUTS {
+        let (a, b) = (named.pixel(s), profile.pixel(s))
+        for c in 0..3 { assert std.num.max<u8>(a[c], b[c]) - std.num.min<u8>(a[c], b[c]) <= 1 }
+    }
+    let flat = IccPrimaries { white: (0.3127, 0.3290), red: (0.3, 0.3), green: (0.4, 0.4), blue: (0.5, 0.5) }
+    assert (try IccTransform.from_primaries(flat, .Power(2.2), 3, 255)) is .Err(.Damaged)
+}
+
+priv fn icp_fault(profile: [u8]) -> Option<IccFault> {
+    try {
+        let _ = IccTransform.open(profile, 255)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "icc: unusable profiles are named" {
+    let good = icp_p3()
+    assert icp_fault(good) is .None
+    for (at, bytes, fault) in [
+        (8u64, b"\x05\0\0\0", IccFault.Version), (16, b"HSV ", IccFault.Space), (20, b"Lab ", IccFault.Method),
+        (12, b"link", IccFault.Class), (36, b"acsq", IccFault.Damaged), (132, b"xXYZ", IccFault.Method),
+        // More tags than allowed, and a tag past the end.
+        (128, b"\0\0\x01\x01", IccFault.Damaged), (136, b"\0\0\x7f\0", IccFault.Damaged),
+    ] {
+        let copy = good.clone()
+        for i in 0..4 { copy[at + i] = bytes[i] }
+        assert icp_fault(copy) == .Some(fault)
+    }
+    assert icp_fault([]) == .Some(.Damaged) && icp_fault(good[0..good.len() - 1]) == .Some(.Damaged)
+}
+
+test "icc: random damage is refused or converted, never a trap" {
+    let files: [Vec<u8>; 5] = [icp_p3(), icp_prophoto(), icp_mft2(), icp_cmyk(), icp_mab()]
+    let state: u64 = 2024
+    let refused: u64 = 0
+    for round in 0..5000u64 {
+        let file = files[round % 5].clone()
+        for _ in 0..1 + icp_next(mut state, 4) {
+            // Half of the hits land in the header, tag table and first tag, where the counts are.
+            let span = if icp_next(mut state, 2) == 0 { std.num.min<u64>(file.len(), 260) } else { file.len() }
+            let at = icp_next(mut state, span)
+            file[at] = icp_next(mut state, 256).to_u8()
+        }
+        if (try icc_open(file)) is .Ok(profile) {
+            // Not the whole transform, which would spend most of the time in its tables.
+            for c in profile.curves { assert c.at(0.3) >= 0.0 && c.at(0.3) <= 1.0 }
+            if profile.body is .Table(table) {
+                for x in [0.0f64, 0.4, 1.0] { let _ = icc_lookup(table, profile.channels, [x, 1.0 - x, x, 0.5]) }
+            }
+        } else { refused += 1 }
+    }
+    assert refused > 500 && refused < 5000
+}

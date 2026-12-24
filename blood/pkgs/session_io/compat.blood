@@ -6,37 +6,90 @@ priv struct VmixDesk {
     presets: freemix.api.VmixPresets
     live: freemix.api.VmixLive = freemix.api.VmixLive {}
     caller: Option<freemix.ingress.CallerContext> = .None
+    also: Option<freemix.ingress.CallerContext> = .None
     desks: freemix.api.VmixDesks = freemix.api.VmixDesks {}
 }
 
-fn VmixDesk.state(mut desk: VmixDesk, caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage,
-    detail: bool) -> freemix.api.VmixCompatState needs { freemix.api.VmixHost } {
+/// `also` is the second role of a caller, which sees what the first may not.
+fn VmixDesk.state(mut desk: VmixDesk, caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>,
+    snapshot: freemix.protocol.SnapshotMessage, detail: bool) -> freemix.api.VmixCompatState needs { freemix.api.VmixHost } {
     // What one caller may read another may not.
-    if desk.caller != .Some(caller) {
+    if desk.caller != .Some(caller) || desk.also != also {
         desk.caller = .Some(caller)
+        desk.also = also
         desk.desks = freemix.api.VmixDesks {}
+    }
+    let known = desk.desks.detailed && desk.desks.revision == .Some(snapshot.revision)
+    if detail && !known && also is .Some(other) && other.role.allows_edit() {
+        let edited = freemix.api.VmixDesks {}
+        edited.refresh(other, snapshot, true)
+        desk.desks.refresh(caller, snapshot, true)
+        desk.desks.titles = edited.titles.clone()
+        desk.desks.layers = edited.layers.clone()
     }
     freemix.api.vmix_state(caller, snapshot, mut desk.desks, desk.live, desk.presets, detail)
 }
 
-priv fn execute_function(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage,
-    state: freemix.api.VmixCompatState, call: freemix.api.VmixCall, mut desk: VmixDesk, mut sequence: u64, now: u64)
-    -> Result<(), str> needs { freemix.api.VmixHost } {
-    sequence += 1
-    let id = "vmix-${now}-${sequence}-${snapshot.revision}"
-    match (try freemix.api.vmix_execute(caller, snapshot, state, call, id, now, mut desk.presets)) {
-        .Ok(_) => .Ok(()),
-        .Err(error) => .Err(error.message()),
+/// The authority has the last word on every role. With `also`, a function that
+/// `caller` may not carry out is asked for once more as that second caller.
+/// The journal keeps the command id, which then names the role.
+priv fn execute_function(caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>,
+    snapshot: freemix.protocol.SnapshotMessage, state: freemix.api.VmixCompatState, call: freemix.api.VmixCall, mut desk: VmixDesk,
+    mut sequence: u64, now: u64) -> Result<(), str> needs { freemix.api.VmixHost } {
+    let refusal: Option<str> = .None
+    for who in [Option.Some(caller), also] {
+        let .Some(acting) = who else { break }
+        // Never a second time once a part of the function is done.
+        if refusal is .Some(first) && !unchanged_since(snapshot.revision) { return .Err(first.clone()) }
+        sequence += 1
+        let role = if refusal is .None { "" } else { "${acting.role.token()}-" }
+        let id = "vmix-${role}${now}-${sequence}-${snapshot.revision}"
+        match (try freemix.api.vmix_execute(acting, snapshot, state, call, id, now, mut desk.presets)) {
+            .Ok(_) => return .Ok(()),
+            .Err(error) => {
+                if !refused_role(error) { return .Err(error.message()) }
+                if refusal is .None { refusal = .Some(error.message()) }
+            }
+        }
+    }
+    .Err(refusal ?? "")
+}
+
+priv fn refused_role(error: freemix.api.ApiError) -> bool {
+    match error {
+        .CommandRejected { code, .. } => code == "forbidden" || code == "permission_denied",
+        _ => false,
     }
 }
 
+priv fn unchanged_since(revision: u64) -> bool needs { freemix.ingress.Authority } {
+    match (try freemix.ingress.Authority.snapshot()) { .Ok(now) => now.revision == revision, .Err(_) => false }
+}
+
+/// What the status listener says when vMix TCP is open.
+@derive(Eq, Show, std.Json)
+priv struct StatusReport {
+    health: freemix.server.HealthState
+    readiness: freemix.server.ReadinessState
+    vmix_tcp_role: str
+}
+
+priv fn status_body(status: freemix.server.ServiceStatus, config: Config) -> str {
+    let .Some(caller) = config.trusted_vmix else { return std.json.encode(status) }
+    if config.ports.vmix_tcp is .None { return std.json.encode(status) }
+    let role: str = caller.role.token()
+    if config.trusted_vmix_also is .Some(other) { role = "${role}+${other.role.token()}" }
+    std.json.encode(StatusReport { health: status.health, readiness: status.readiness, vmix_tcp_role: role })
+}
+
 priv fn vmix_input(
-    mut peer: Peer, line: str, caller: freemix.ingress.CallerContext, mut desk: VmixDesk, mut sequence: u64, now: u64,
+    mut peer: Peer, line: str, caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, mut desk: VmixDesk,
+    mut sequence: u64, now: u64,
 ) -> bool needs { freemix.api.VmixHost } {
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else {
         return queue(mut peer, "ERROR Authority unavailable\r\n", now)
     }
-    let state = desk.state(caller, snapshot, line.starts_with("XML"))
+    let state = desk.state(caller, also, snapshot, line.starts_with("XML"))
     let .Ok(reply) = (try peer.vmix.handle_line(line, state)) else { return false }
     match reply {
         .Respond { payload, close } => {
@@ -44,7 +97,7 @@ priv fn vmix_input(
             queue(mut peer, payload, now)
         }
         .Dispatch(call) => {
-            let outcome = execute_function(caller, snapshot, state, call, mut desk, mut sequence, now)
+            let outcome = execute_function(caller, also, snapshot, state, call, mut desk, mut sequence, now)
             let .Ok(payload) = (try peer.vmix.complete_function(outcome)) else { return false }
             queue(mut peer, payload, now)
         }
@@ -59,14 +112,14 @@ priv struct VmixShared {
 /// At most one batch of events waits for a client. Until it is sent, later
 /// changes merge into the next one, so a slow client skips intermediate
 /// states but never ends on an old one.
-priv fn vmix_events(mut peer: Peer, now: u64, caller: Option<freemix.ingress.CallerContext>, mut desk: VmixDesk, mut shared: VmixShared)
+priv fn vmix_events(mut peer: Peer, now: u64, config: Config, mut desk: VmixDesk, mut shared: VmixShared)
     -> bool needs { freemix.api.VmixHost } {
     if !peer.vmix.is_subscribed(.Tally) && !peer.vmix.is_subscribed(.Acts) { return true }
     if peer.tx.sent_bytes_total < peer.events_end { return true }
     if shared.state is .None {
         let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return false }
-        let .Some(trusted) = caller else { return false }
-        shared.state = .Some(desk.state(trusted, snapshot, false))
+        let .Some(trusted) = config.trusted_vmix else { return false }
+        shared.state = .Some(desk.state(trusted, config.trusted_vmix_also, snapshot, false))
     }
     let .Some(state) = shared.state else { return false }
     let next = peer.vmix.clone()
@@ -84,7 +137,7 @@ priv fn vmix_events(mut peer: Peer, now: u64, caller: Option<freemix.ingress.Cal
     true
 }
 
-priv fn http_input(mut peer: Peer, mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool needs {
+priv fn http_input(mut peer: Peer, config: Config, mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool needs {
     freemix.api.VmixHost, freemix.server.SessionServer, freemix.api.TokenAuthenticator,
 } {
     let bytes = peer.rx.buffer.view_of()
@@ -92,7 +145,7 @@ priv fn http_input(mut peer: Peer, mut desk: VmixDesk, mut sequence: u64, now: u
     for i in 3..bytes.len() {
         if bytes[i - 3] == 13 && bytes[i - 2] == 10 && bytes[i - 1] == 13 && bytes[i] == 10 {
             let .Ok(head) = (try peer.rx.buffer.to_str_range(0, i + 1)) else { return false }
-            let response = http_reply(peer.kind, head, mut desk, mut sequence, now)
+            let response = http_reply(peer.kind, config, head, mut desk, mut sequence, now)
             peer.rx.clear()
             peer.closing = true
             return queue(mut peer, response.raw(), now)
@@ -101,7 +154,7 @@ priv fn http_input(mut peer: Peer, mut desk: VmixDesk, mut sequence: u64, now: u
     peer.rx.remaining_room() > 0
 }
 
-priv fn http_reply(kind: Kind, head: str, mut desk: VmixDesk, mut sequence: u64, now: u64) -> freemix.api.VmixHttpResponse
+priv fn http_reply(kind: Kind, config: Config, head: str, mut desk: VmixDesk, mut sequence: u64, now: u64) -> freemix.api.VmixHttpResponse
     needs { freemix.api.VmixHost, freemix.server.SessionServer, freemix.api.TokenAuthenticator } {
     let .Some(req) = freemix.api.parse_gateway_request(head) else {
         return freemix.api.vmix_http_response(400, "Bad Request", "text/plain", "Bad request")
@@ -117,7 +170,7 @@ priv fn http_reply(kind: Kind, head: str, mut desk: VmixDesk, mut sequence: u64,
             "/ready" => status.readiness is .Ready,
             _ => return missing,
         }
-        let body = std.json.encode(status)
+        let body = status_body(status, config)
         if ok { return freemix.api.vmix_http_response(200, "OK", "application/json", body) }
         return freemix.api.vmix_http_response(503, "Service Unavailable", "application/json", body)
     }
@@ -141,10 +194,10 @@ priv fn http_reply(kind: Kind, head: str, mut desk: VmixDesk, mut sequence: u64,
         return freemix.api.vmix_http_response(503, "Service Unavailable", "text/plain", "Unavailable")
     }
     let decision = freemix.api.route_vmix_http_head(head)
-    let state = desk.state(caller, snapshot, decision is .XmlState)
+    let state = desk.state(caller, .None, snapshot, decision is .XmlState)
     let outcome: Option<str> = .None
     if decision is .Execute(call) {
-        if execute_function(caller, snapshot, state, call, mut desk, mut sequence, now) is .Err(message) { outcome = .Some(message) }
+        if execute_function(caller, .None, snapshot, state, call, mut desk, mut sequence, now) is .Err(message) { outcome = .Some(message) }
     }
     freemix.api.render_vmix_http_decision(decision, state, outcome)
 }

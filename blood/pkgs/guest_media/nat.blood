@@ -1,0 +1,252 @@
+/// Ways in for guests who cannot reach the configured address: a forwarded public address, the one
+/// a STUN server sees, and a relay on a TURN server.
+///
+/// `RtcWays` belongs to the worker beside its socket. It says which addresses to offer, and takes
+/// datagrams from and to the relay. Relayed senders are marked (`RtcAddress.relayed`), so that
+/// an answer goes back the same way.
+///
+///   guest behind a home router   --> public or STUN address works, after `rtc_pokes` opened ours
+///   studio behind a symmetric NAT --> each guest needs our relay: STUN's address is for the server only
+///   guest without outgoing UDP   --> needs a relay of their own over TCP or TLS, see `RtcHelper`
+namespace freemix.guest_media
+
+/// A relay that was lost is asked for again after this.
+priv const RELAY_AGAIN_MS: u64 = 5_000
+/// Longer than a seat in the lobby lasts, since a relay ends with its account.
+priv const HELPER_ACCOUNT_S: u64 = 43_800
+priv const DIAL_MS: u64 = 5_000
+priv const MAX_STREAM_WAITING: u64 = 262_144
+
+/// No `Show`: it holds secrets.
+pub enum RtcTurnAccount {
+    /// For the studio alone. A guest never gets it.
+    Fixed { username: str, password: str }
+    /// Shared with the server, which takes short-lived accounts made from it (coturn's
+    /// `use-auth-secret`). Guests get one of those each.
+    Shared { secret: str }
+}
+
+pub struct RtcTurnServer {
+    pub at: std.sys.SocketAddr
+    /// Over TCP, where the studio's network lets no UDP out.
+    pub tcp: bool
+    pub account: RtcTurnAccount
+}
+
+pub struct RtcReach {
+    /// Addresses that a router forwards to the socket.
+    pub publics: Vec<freemix.network.WebrtcHostAddress> = []
+    pub stun: Option<std.sys.SocketAddr> = .None
+    pub turn: Option<RtcTurnServer> = .None
+}
+
+/// A server for the guest's own browser, as `RTCPeerConnection` takes it. No `Show`.
+pub struct RtcHelper {
+    pub urls: Vec<str>
+    pub username: Option<str> = .None
+    pub credential: Option<str> = .None
+}
+
+/// What guests are told to use. An account names nobody.
+pub fn RtcReach.helpers(r: RtcReach, unix_s: u64) -> Vec<RtcHelper> {
+    let out: Vec<RtcHelper> = []
+    if r.stun is .Some(at) { out.push(RtcHelper { urls: ["stun:${at}"] }) }
+    if r.turn is .Some(server) {
+        match server.account {
+            .Shared { secret } => {
+                let a = freemix.network.turn_shared_account(secret, "guest", unix_s, HELPER_ACCOUNT_S)
+                out.push(RtcHelper { urls: ["turn:${server.at}?transport=udp", "turn:${server.at}?transport=tcp"], username: .Some(a.username), credential: .Some(a.password) })
+            }
+            .Fixed { .. } => {}
+        }
+    }
+    out
+}
+
+/// The TCP connection to a TURN server.
+priv struct RelayStream {
+    raw: i32
+    /// It took something, so it is connected.
+    open: bool
+    until_ms: u64
+    frames: freemix.network.TurnStream
+    waiting: std.bytes.Bytes
+}
+
+pub struct RtcWays {
+    priv reach: RtcReach
+    priv stun: Vec<freemix.network.StunClient>
+    // One each at most.
+    priv relay: Vec<freemix.network.TurnClient>
+    priv stream: Vec<RelayStream>
+    priv again_ms: u64
+    priv lost: u64
+}
+
+pub fn RtcWays.new(move reach: RtcReach) -> RtcWays needs { std.sys.Random } {
+    let stun: Vec<freemix.network.StunClient> = []
+    if reach.stun is .Some(at) && nat_seed() is .Some(seed) { stun.push(freemix.network.StunClient.new(rtc_address(at), seed)) }
+    RtcWays { reach: move reach, stun: move stun, relay: [], stream: [], again_ms: 0, lost: 0 }
+}
+
+priv fn nat_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch { _ => return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv fn nat_host(a: freemix.network.RtcAddress) -> freemix.network.WebrtcHostAddress {
+    let text = "${rtc_socket(a)}"
+    let cut = text.len()
+    while cut > 0 && text[cut - 1..cut] != ":" { cut -= 1 }
+    let host = text[0..cut.saturating_sub(1)].clone()
+    if host.starts_with("[") { host = host[1..host.len() - 1].clone() }
+    freemix.network.WebrtcHostAddress { address: host, port: a.port }
+}
+
+/// Everything beyond the socket's own address, best first.
+pub fn RtcWays.addresses(w: RtcWays) -> Vec<freemix.network.WebrtcHostAddress> {
+    let out = w.reach.publics.clone()
+    for c in w.stun { if c.mapped() is .Some(a) && !out.contains(nat_host(a)) { out.push(nat_host(a)) } }
+    for c in w.relay { if c.relayed() is .Some(a) { out.push(nat_host(a)) } }
+    out
+}
+/// How often a relay had to be asked for again.
+pub fn RtcWays.lost(w: RtcWays) -> u64 { w.lost }
+
+/// Lets a guest in at the relay, by the address their browser named. Only the address counts.
+pub fn RtcWays.expect(mut w: RtcWays, guest: freemix.network.RtcAddress, now_ms: u64) -> () { for i in 0..w.relay.len() { w.relay[i].permit(guest, now_ms) } }
+
+priv fn ways_dial(mut w: RtcWays, now_ms: u64) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let .Some(server) = w.reach.turn else { return }
+    let .Some(seed) = nat_seed() else { return }
+    if server.tcp {
+        let started = std.sys.Net.connect_start(server.at) catch { _ => return }
+        let raw = match move started { .Connected { fd } => std.os.into_raw(move fd), .InProgress { fd } => std.os.into_raw(move fd) }
+        w.stream = [RelayStream { raw, open: false, until_ms: now_ms + DIAL_MS, frames: freemix.network.TurnStream.new(), waiting: std.bytes.Bytes.new() }]
+    }
+    let account = match server.account {
+        .Fixed { username, password } => freemix.network.TurnAccount { username: username.clone(), password: password.clone() },
+        .Shared { secret } => freemix.network.turn_shared_account(secret, "studio", std.sys.Clock.wall().ns.to_u64() / 1_000_000_000, HELPER_ACCOUNT_S),
+    }
+    w.relay = [freemix.network.TurnClient.new(account, server.tcp, seed)]
+}
+
+priv fn ways_drop(mut w: RtcWays, now_ms: u64) needs { std.sys.Net } {
+    for s in w.stream { std.sys.Net.close_quiet(std.os.from_raw(s.raw)) }
+    w.stream = []
+    if w.relay.len() > 0 { w.lost += 1 }
+    w.relay = []
+    w.again_ms = now_ms + RELAY_AGAIN_MS
+}
+
+/// Sends to the TURN server: on the socket, or into the stream.
+priv fn ways_put(mut w: RtcWays, fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
+    let .Some(server) = w.reach.turn else { return }
+    if !server.tcp {
+        let _ = try std.sys.Net.send_to(fd, server.at, bytes)
+        return
+    }
+    // Media that cannot leave now is late already.
+    for s in mut w.stream { if s.waiting.len() + bytes.len <= MAX_STREAM_WAITING { s.waiting.push_bytes(bytes) } }
+}
+
+/// False once the connection is over.
+priv fn stream_flush(mut s: RelayStream, now_ms: u64) -> bool needs { std.sys.Net } {
+    if s.waiting.len() == 0 { return true }
+    let fd = std.os.from_raw(s.raw)
+    let sent = try std.sys.Net.send_from(fd, s.waiting, 0)
+    if sent.is_ok() && !s.open {
+        s.open = true
+        let _ = try std.sys.Net.connect_finish(fd)
+    }
+    let _ = std.os.into_raw(move fd)
+    match sent {
+        .Ok(n) => {
+            let rest = s.waiting.view_of()[n..].to_vec()
+            s.waiting.clear()
+            s.waiting.push_bytes(rest.view_of())
+            true
+        }
+        // Until it is connected, a system may call this something else than busy.
+        .Err(e) => if s.open { e.kind == .WouldBlock } else { now_ms < s.until_ms },
+    }
+}
+
+/// What came from the TURN server, as datagrams from guests.
+priv fn ways_take(mut w: RtcWays, now_ms: u64, bytes: [u8]) -> Option<(freemix.network.RtcAddress, Vec<u8>)> {
+    if w.relay.is_empty() { return .None }
+    match w.relay[0].receive(now_ms, bytes) { .Data { from, bytes } => .Some((from, bytes)), _ => .None }
+}
+
+/// Takes a datagram from the socket. `None` when it was from a helper and is dealt with.
+pub fn RtcWays.receive(mut w: RtcWays, now_ms: u64, from: freemix.network.RtcAddress, bytes: [u8]) -> Option<(freemix.network.RtcAddress, Vec<u8>)> {
+    for i in 0..w.stun.len() { if w.stun[i].receive(now_ms, from, bytes) { return .None } }
+    if w.reach.turn is .Some(server) && !server.tcp && rtc_address(server.at) == from { return ways_take(mut w, now_ms, bytes) }
+    .Some((from, bytes.to_vec()))
+}
+
+/// Timers and the stream. Gives what guests sent through a relay over TCP.
+pub fn RtcWays.step(mut w: RtcWays, fd: std.os.Fd, now_ms: u64) -> Vec<(freemix.network.RtcAddress, Vec<u8>)> needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    for i in 0..w.stun.len() {
+        if w.stun[i].tick(now_ms) is .Some(ask) { let _ = try std.sys.Net.send_to(fd, rtc_socket(w.stun[i].server()), ask.view_of()) }
+    }
+    let out: Vec<(freemix.network.RtcAddress, Vec<u8>)> = []
+    if w.reach.turn is .None { return out }
+    if w.relay.is_empty() {
+        if now_ms < w.again_ms { return out }
+        w.again_ms = now_ms + RELAY_AGAIN_MS
+        ways_dial(mut w, now_ms)
+        if w.relay.is_empty() { return out }
+    }
+    for ask in w.relay[0].tick(now_ms) { ways_put(mut w, fd, ask.view_of()) }
+    let good = w.relay[0].state() is .Asking | .Ready
+    if good && w.stream.len() > 0 {
+        good = stream_flush(mut w.stream[0], now_ms)
+        let into = std.bytes.Bytes.with_capacity(65_536)
+        let line = std.os.from_raw(w.stream[0].raw)
+        if w.stream[0].open {
+            match (try std.sys.Net.recv_upto(line, mut into, 65_536)) {
+                .Ok(n) => if n == 0 || !w.stream[0].frames.push(into.view_of()) { good = false },
+                .Err(e) => if e.kind != .WouldBlock { good = false },
+            }
+        }
+        let _ = std.os.into_raw(move line)
+        while good {
+            let .Some(one) = w.stream[0].frames.next() else { break }
+            if ways_take(mut w, now_ms, one.view_of()) is .Some(got) { out.push(got) }
+        }
+    }
+    if !good { ways_drop(mut w, now_ms) }
+    out
+}
+
+/// Sends to a guest by the way they came.
+pub fn RtcWays.send(mut w: RtcWays, fd: std.os.Fd, now_ms: u64, x: freemix.network.WebrtcSend) -> () needs { std.sys.Net } {
+    if !x.to.relayed {
+        let _ = try std.sys.Net.send_to(fd, rtc_socket(x.to), x.bytes.view_of())
+        return
+    }
+    if w.relay.is_empty() { return }
+    if w.relay[0].send(now_ms, x.to, x.bytes.view_of()) is .Some(wrapped) { ways_put(mut w, fd, wrapped.view_of()) }
+}
+
+pub fn RtcWays.close(mut w: RtcWays, fd: std.os.Fd, now_ms: u64) -> () needs { std.sys.Net } {
+    if w.relay.len() > 0 && w.relay[0].close() is .Some(bye) { ways_put(mut w, fd, bye.view_of()) }
+    for s in mut w.stream { let _ = stream_flush(mut s, now_ms) }
+    ways_drop(mut w, now_ms)
+}
+
+pub fn rtc_socket(a: freemix.network.RtcAddress) -> std.sys.SocketAddr {
+    if a.v6 { .V6 { ip: std.sys.Ipv6Addr { hi: a.hi, lo: a.lo }, port: a.port, scope_id: 0 } }
+    else { .V4 { ip: std.sys.Ipv4Addr { addr: a.lo.to_u32() }, port: a.port } }
+}
+
+/// `[udp:|tcp:]IP:PORT` of a TURN server.
+pub fn rtc_turn_address(text: str) -> Option<(std.sys.SocketAddr, bool)> {
+    let tcp = text.starts_with("tcp:")
+    let rest = if tcp || text.starts_with("udp:") { text[4..].clone() } else { text.clone() }
+    let .Some(at) = rtc_listen_address(rest) else { return .None }
+    .Some((at, tcp))
+}

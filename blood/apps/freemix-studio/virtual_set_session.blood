@@ -835,7 +835,7 @@ priv fn virtual_set_port_unsent(mut port: VirtualSetPort, job: VsJob) {
 /// is shown: a command that is out is followed to its end. `now` is in
 /// nanoseconds. It reads and paints controls only when `shown`.
 priv fn virtual_set_turn(mut pane: VirtualSetPane, mut port: VirtualSetPort, shown: bool, now: u64,
-    jobs: std.sync.Channel<VsJob>, frames: std.sync.Channel<VsFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<VsJob>, frames: std.sync.Channel<VsFrame>) needs { OutputKit, StudioWords } {
     while frames.try_recv() is .Ok(frame) { virtual_set_port_take(mut port, frame) }
     if shown { virtual_set_collect(mut pane, mut port.state) }
     virtual_set_port_sync(mut port)

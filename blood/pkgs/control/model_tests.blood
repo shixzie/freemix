@@ -244,92 +244,92 @@ priv fn rand_snapshot_valid(snapshot: freemix.protocol.SnapshotMessage) -> bool 
     }
 }
 
-// Not a `(seed, tape)` test: the property runner has no native engine, which
-// this needs, so it was refused in every run. The seeds are fixed instead.
-test "random protocol command payloads preserve engine invariants and revision rules" {
-    for seed in 1..=32u64 {
-        let t = std.tape.fresh(seed)
-        let authority = freemix.engine.new_authority(
-            freemix.engine.ShowState.demo(),
-            freemix.command.StateEpoch.new(2),
+priv fn random_payloads_hold(mut t: std.Tape) -> bool {
+    let authority = freemix.engine.new_authority(
+        freemix.engine.ShowState.demo(),
+        freemix.command.StateEpoch.new(2),
+    )
+    for i in 0..60u64 {
+        let payload = random_payload(mut t, i)
+        let before_show = freemix.engine.authority_show(authority)
+        let before_rev = freemix.engine.authority_revision(authority)
+        let key_text = if i > 0 && i % 11 == 10 {
+            "key-${i - 1}".clone()
+        } else {
+            "key-${i}".clone()
+        }
+        let existing = freemix.engine.authority_receipt(
+            authority,
+            freemix.command.IdempotencyKey.new(key_text.clone()),
         )
-        for i in 0..60u64 {
-            let payload = random_payload(mut t, i)
-            let before_show = freemix.engine.authority_show(authority)
-            let before_rev = freemix.engine.authority_revision(authority)
-            let key_text = if i > 0 && i % 11 == 10 {
-                "key-${i - 1}".clone()
-            } else {
-                "key-${i}".clone()
+        match existing {
+            .Some(_) => {
+                // Our submit path replays before mapping/deadline/apply.
+                let after_show = freemix.engine.authority_show(authority)
+                let after_rev = freemix.engine.authority_revision(authority)
+                if !(after_rev == before_rev) { return false }
+                if !(after_show == before_show) { return false }
             }
-            let existing = freemix.engine.authority_receipt(
-                authority,
-                freemix.command.IdempotencyKey.new(key_text.clone()),
-            )
-            match existing {
-                .Some(_) => {
-                    // Our submit path replays before mapping/deadline/apply.
-                    let after_show = freemix.engine.authority_show(authority)
-                    let after_rev = freemix.engine.authority_revision(authority)
-                    assert after_rev == before_rev
-                    assert after_show == before_show
-                }
-                .None => {
-                    let plan = command_payload_to_engine_plan(payload.clone(), before_show.clone(), i)
-                    match plan {
-                        .Err(_) => {
-                            assert freemix.engine.authority_revision(authority) == before_rev
-                            assert freemix.engine.authority_show(authority) == before_show
+            .None => {
+                let plan = command_payload_to_engine_plan(payload.clone(), before_show.clone(), i)
+                match plan {
+                    .Err(_) => {
+                        if !(freemix.engine.authority_revision(authority) == before_rev) { return false }
+                        if !(freemix.engine.authority_show(authority) == before_show) { return false }
+                    }
+                    .Ok(ready) => {
+                        let outcome = if ready.commands.len() == 1 {
+                            let env = freemix.command.CommandEnvelope.new(
+                                freemix.command.CommandId.new("c-${i}"),
+                                freemix.command.IdempotencyKey.new(key_text.clone()),
+                                ready.commands[0].clone(),
+                            )
+                            freemix.engine.apply(mut authority, env, i)
+                        } else {
+                            let tx = freemix.command.Transaction.new(ready.commands.clone()) catch { _ => return false }
+                            let env = freemix.command.CommandEnvelope.new(
+                                freemix.command.CommandId.new("c-${i}"),
+                                freemix.command.IdempotencyKey.new(key_text.clone()),
+                                tx,
+                            )
+                            freemix.engine.apply_batch(mut authority, env, i) catch { _ => return false }
                         }
-                        .Ok(ready) => {
-                            let outcome = if ready.commands.len() == 1 {
-                                let env = freemix.command.CommandEnvelope.new(
-                                    freemix.command.CommandId.new("c-${i}"),
-                                    freemix.command.IdempotencyKey.new(key_text.clone()),
-                                    ready.commands[0].clone(),
-                                )
-                                freemix.engine.apply(mut authority, env, i)
-                            } else {
-                                let tx = freemix.command.Transaction.new(ready.commands.clone())?
-                                let env = freemix.command.CommandEnvelope.new(
-                                    freemix.command.CommandId.new("c-${i}"),
-                                    freemix.command.IdempotencyKey.new(key_text.clone()),
-                                    tx,
-                                )
-                                freemix.engine.apply_batch(mut authority, env, i)?
-                            }
-                            let after_rev = freemix.engine.authority_revision(authority)
-                            let accepted = match outcome.receipt.clone() {
-                                .Accepted { .. } => true
-                                .Rejected { .. } => false
-                            }
-                            if outcome.replayed {
-                                assert after_rev == before_rev
-                            } else if accepted {
-                                assert after_rev == before_rev + 1
-                            } else {
-                                assert after_rev == before_rev
-                                assert freemix.engine.authority_show(authority) == before_show
-                                assert outcome.events.len() == 0
-                            }
+                        let after_rev = freemix.engine.authority_revision(authority)
+                        let accepted = match outcome.receipt.clone() {
+                            .Accepted { .. } => true
+                            .Rejected { .. } => false
+                        }
+                        if outcome.replayed {
+                            if !(after_rev == before_rev) { return false }
+                        } else if accepted {
+                            if !(after_rev == before_rev + 1) { return false }
+                        } else {
+                            if !(after_rev == before_rev) { return false }
+                            if !(freemix.engine.authority_show(authority) == before_show) { return false }
+                            if !(outcome.events.len() == 0) { return false }
                         }
                     }
                 }
             }
-            let show = freemix.engine.authority_show(authority)
-            assert freemix.switcher.invariant_violations(show.switcher.clone()).len() == 0
-            assert show.history.undo.len() <= freemix.engine.MAX_EDIT_HISTORY
-            assert show.history.redo.len() <= freemix.engine.MAX_EDIT_HISTORY
-            let snapshot = snapshot_from_show(
-                show
-                freemix.engine.authority_revision(authority)
-                freemix.protocol.EngineIdentity {
-                    engine_id: "eng-1".clone()
-                    state_epoch: 2
-                    log_id: "log-1".clone()
-                },
-            )
-            assert rand_snapshot_valid(snapshot)
         }
+        let show = freemix.engine.authority_show(authority)
+        if !(freemix.switcher.invariant_violations(show.switcher.clone()).len() == 0) { return false }
+        if !(show.history.undo.len() <= freemix.engine.MAX_EDIT_HISTORY) { return false }
+        if !(show.history.redo.len() <= freemix.engine.MAX_EDIT_HISTORY) { return false }
+        let snapshot = snapshot_from_show(
+            show
+            freemix.engine.authority_revision(authority)
+            freemix.protocol.EngineIdentity {
+                engine_id: "eng-1".clone()
+                state_epoch: 2
+                log_id: "log-1".clone()
+            },
+        )
+        if !(rand_snapshot_valid(snapshot)) { return false }
     }
+    true
+}
+
+test "random protocol command payloads preserve engine invariants and revision rules" (seed: u64) {
+    verify.property(.{ seed, trials: 16 }) { mut t => random_payloads_hold(mut t) }
 }

@@ -201,3 +201,55 @@ test "settings worker: every control has a guide in both languages and a reason"
         assert !settings_guide_reason(new_settings_mount(.None, false), tag).is_empty()
     }
 }
+
+test "path races: a file that came after the look is not lost, and the operator is asked again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("fm-replace")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let path = std.path.join(dir, "k.fmsettings")
+        std.sys.Fs.write(path, std.bytes.of_str("old"))?
+        let .Some(seen) = stamp_of(path) else { assert false; return }
+        // Another program saves its own file between the look and the write.
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("theirs"))?
+        let .Exists(now) = put_over(path, std.bytes.of_str("ours"), seen) else { assert false; return }
+        assert std.sys.Fs.read_text(path)? == "theirs" && std.sys.Fs.list(dir)?.len() == 1
+        assert settings_io_replace(path, "ours", seen) == .Exists(now)
+        // Asked about that one, it goes.
+        assert settings_io_replace(path, "ours", now) == .Done
+        assert std.sys.Fs.read_text(path)? == "ours" && std.sys.Fs.list(dir)?.len() == 1
+        // A folder took the name: it stays.
+        let .Some(mine) = stamp_of(path) else { assert false; return }
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir(path)?
+        std.sys.Fs.write(std.path.join(path, "x"), std.bytes.of_str("kept"))?
+        assert put_over(path, std.bytes.of_str("ours"), mine) is .Refused(_)
+        assert std.sys.Fs.read_text(std.path.join(path, "x"))? == "kept" && std.sys.Fs.list(dir)?.len() == 1
+        // Private stays private.
+        let other = std.path.join(dir, "p.fmsettings")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(other), .CreateNew, 0o600)?
+        let filled = try std.sys.Fs.write_all(fd, std.bytes.of_str("a"))
+        std.sys.Fs.close_quiet(move fd)
+        assert filled.is_ok()
+        let .Some(secret) = stamp_of(other) else { assert false; return }
+        assert put_over(other, std.bytes.of_str("b"), secret) == .Done && std.sys.Fs.stat(other)?.mode & 0o777 == 0o600
+    }
+}
+
+test "path races: preferences another console saved in between are kept and told" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("fm-prefs")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(std.sys.Fs.resolve(std.test.TempDir.path(tmp))?, "prefs.json")
+        let theirs = freemix.studio.StudioPreferences { crawl_speed_permille: 3_000 }
+        let ours = freemix.studio.StudioPreferences { crawl_speed_permille: 2_000 }
+        // First with no file at the look, then with one that is replaced.
+        freemix.studio.studio_save_preferences(path, theirs)?
+        assert settings_io_keep(path, .None, ours) == .Changed(theirs.clamped())
+        let seen = stamp_of(path)
+        freemix.studio.studio_save_preferences(path, theirs)?
+        assert settings_io_keep(path, seen, ours) == .Changed(theirs.clamped())
+        assert settings_io_save(path, theirs, ours) == .Done(ours.clamped())
+        assert settings_io_load(path) == .Ok(ours.clamped())
+    }
+}

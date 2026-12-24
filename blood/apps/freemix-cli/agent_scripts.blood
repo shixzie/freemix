@@ -1,0 +1,55 @@
+namespace freemix_cli_main
+
+// Agents that start and stop scripts (RC-010, RC-011). A script acts on air
+// long after the call is over, so no general grant covers it: the operator
+// names each script at launch, as `--grant script:ID`. The daemon still asks
+// for every right the script needs from the token's role, and nothing here
+// raises that role above Operator.
+
+priv const AGENT_SCRIPT_GRANT: str = "script"
+
+/// The script number of `script:ID`, written in the one plain way.
+priv fn agent_script_grant(grant: str) -> Option<u64> {
+    if !grant.starts_with("script:") { return .None }
+    let text = grant[7..grant.len()].clone()
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || "${n}" != text { .None } else { .Some(n) }
+}
+
+priv fn agent_script_specs(mut out: Vec<AgentSpec>) {
+    out.push(agent_spec("scripts.run", "Start a script on the show. Only a script that the operator named at launch, and only if your role has every right it needs. It goes on by itself until it ends or is stopped: read scripts.list for its run and scripts.log for what it did.",
+        .Operator, AGENT_SCRIPT_GRANT, true, [agent_param("script", .Id, "Script ID from scripts.list, named in the launch grant.")]))
+    out.push(agent_spec("scripts.stop", "Stop one run of a script that the operator named at launch. What it did already stays. The revision is not compared, because a running script changes the show all the time.",
+        .Operator, AGENT_SCRIPT_GRANT, true, [
+        agent_param("script", .Id, "Script ID from scripts.list, named in the launch grant."),
+        agent_param("run", .Id, "Its run from scripts.list, so that a later run is not stopped by mistake.")]))
+}
+
+/// What the grant of one script covers and what it must not be joined with.
+priv fn agent_script_guard(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
+    if spec.grant != AGENT_SCRIPT_GRANT && spec.path != "scripts.module" { return }
+    let script = agent_id(args, "script")?
+    let named = access.grants.any { grant => agent_script_grant(grant) == .Some(script) }
+    if spec.path == "scripts.module" {
+        // The operator allowed the script they knew, not what an agent puts
+        // in its place.
+        if named { fail agent_error("grant_required", "This session may run this script, so it may not replace it. Ask the operator.") }
+    } else if !named {
+        fail agent_error("grant_required", "This launch does not name script ${script}. Ask the operator for the grant script:${script}.")
+    }
+}
+
+/// Refuses unless `run` belongs to `script`. A run number is never used
+/// again, so the answer stays true however the show goes on.
+priv fn agent_script_owns(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity, args: std.json.Value,
+    id: str, basis: u64, until: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let request = freemix.protocol.ScriptDeskRequest { request_id: id.clone(), script: .Some(agent_id(args, "script")?) }
+    let page = agent_read_page(fd, mut wire, server, "scripts.get", args, id, .ScriptDeskRequest(request), basis, until)?
+    let found: Option<str> = .None
+    if page.data.get_view("script") is .Some(row) && row.get_view("run") is .Some(run) && run.get_view("run") is .Some(number) {
+        found = number.as_str()
+    }
+    if found != .Some(agent_text(args, "run")?) {
+        fail agent_error("not_found", "This script has no such run now. It ended, was stopped, or belongs to another script. Read scripts.list.")
+    }
+}

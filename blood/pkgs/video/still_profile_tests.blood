@@ -1,0 +1,327 @@
+namespace freemix.video
+
+// Profiles and files are built here. The expected colours of `P3_SEEN` come from littleCMS 2.16.
+
+priv fn sp_fixed(mut out: Vec<u8>, value: f64) {
+    let whole = if value < 0.0 { (value * 65536.0 - 0.5).to_i64() } else { (value * 65536.0 + 0.5).to_i64() }
+    put_photo_number(mut out, whole.to_u64() & 0xffff_ffff, 4, true)
+}
+
+/// Three primaries as XYZ columns with one curve, or for gray only the curve.
+priv fn sp_profile(primaries: [[f64; 3]], curve: [u8]) -> Vec<u8> {
+    let gray = primaries.len() == 0
+    let names = ["rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+    let count: u64 = if gray { 1 } else { 6 }
+    let out: Vec<u8> = []
+    put_photo_number(mut out, 0, 8, true)
+    put_photo_number(mut out, 4 << 24, 4, true)
+    out.push_str("mntr")
+    out.push_str(if gray { "GRAY" } else { "RGB " })
+    out.push_str("XYZ ")
+    while out.len() < 36 { out.push(0) }
+    out.push_str("acsp")
+    while out.len() < 128 { out.push(0) }
+    put_photo_number(mut out, count, 4, true)
+    let body: Vec<u8> = []
+    let base = 132 + count * 12
+    for i in 0..count {
+        out.push_str(if gray { "kTRC" } else { names[i] })
+        put_photo_number(mut out, base + body.len(), 4, true)
+        let start = body.len()
+        if !gray && i < 3 {
+            body.push_str("XYZ ")
+            put_photo_number(mut body, 0, 4, true)
+            for v in primaries[i] { sp_fixed(mut body, v) }
+        } else { body.push_bytes(curve) }
+        put_photo_number(mut out, body.len() - start, 4, true)
+        while body.len() % 4 != 0 { body.push(0) }
+    }
+    out.push_bytes(body)
+    let size: Vec<u8> = []
+    put_photo_number(mut size, out.len(), 4, true)
+    for i in 0..4 { out[i] = size[i] }
+    out
+}
+
+priv fn sp_srgb_curve() -> Vec<u8> {
+    let out = b"para\0\0\0\0\0\x03\0\0".to_vec()
+    for v in [2.4f64, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] { sp_fixed(mut out, v) }
+    out
+}
+
+/// A plain power, given in 256ths.
+priv fn sp_power(g: u64) -> Vec<u8> {
+    let out = b"curv\0\0\0\0\0\0\0\x01".to_vec()
+    put_photo_number(mut out, g, 2, true)
+    out
+}
+
+priv const SP_P3: [[f64; 3]; 3] = [[0.51512, 0.24120, -0.00105], [0.29198, 0.69225, 0.04189], [0.15710, 0.06657, 0.78407]]
+priv const SP_SRGB: [[f64; 3]; 3] = [[0.43604, 0.22249, 0.01392], [0.38512, 0.71690, 0.09706], [0.14305, 0.06061, 0.71393]]
+
+priv fn sp_p3() -> Vec<u8> { sp_profile(SP_P3, sp_srgb_curve()) }
+
+/// Display P3 samples with four different alphas, and how they look in sRGB.
+priv const P3_STORED: [u8; 16] = [200, 100, 50, 255, 10, 240, 90, 128, 90, 20, 250, 1, 128, 128, 128, 0]
+priv const P3_SEEN: [u8; 16] = [215, 93, 31, 255, 0, 244, 59, 128, 99, 10, 255, 1, 128, 128, 128, 0]
+
+priv fn sp_near(got: [u8], want: [u8], limit: u64) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if std.num.max<u8>(got[i], want[i]).to_u64() - std.num.min<u8>(got[i], want[i]).to_u64() > limit { return false }
+    }
+    true
+}
+
+priv fn sp_chunk(name: str, data: [u8]) -> Vec<u8> {
+    let named: Vec<u8> = []
+    named.push_str(name)
+    named.push_bytes(data)
+    let out: Vec<u8> = []
+    put_photo_number(mut out, data.len(), 4, true)
+    out.push_bytes(named)
+    put_photo_number(mut out, std.hash.crc32(named).to_u64(), 4, true)
+    out
+}
+
+priv fn sp_iccp(profile: [u8]) -> Vec<u8> {
+    let data = b"name\0\0".to_vec()
+    data.push_bytes(std.compress.deflate.deflate_zlib(profile))
+    sp_chunk("iCCP", data)
+}
+
+priv fn sp_png(chunks: [Vec<u8>]) -> Vec<u8> fails { VideoError } {
+    let out = png_encode_rgba8(FrameBuffer.from_packed(4, 1, move P3_STORED.to_vec())?)?
+    let extra: Vec<u8> = []
+    for c in chunks { extra.push_bytes(c) }
+    spliced(out, 33, extra)
+}
+
+priv fn sp_open(file: [u8]) -> DecodedStill fails { VideoError } { decode_still(file, StillDecodeLimits.default())? }
+
+test "still profiles: a PNG profile changes the colours and not the alpha" {
+    let still = sp_open(sp_png([sp_iccp(sp_p3())])?)?
+    assert sp_near(still.frame.pixels, P3_SEEN, 1)
+    for i in 0..4 { assert still.frame.pixels[i * 4 + 3] == P3_STORED[i * 4 + 3] }
+    assert still.color_profile == .ConvertedToSrgb && still.color_loss is .None
+}
+
+test "still profiles: pictures without a profile, or with an sRGB one, keep every byte" {
+    let every: Vec<u8> = []
+    for i in 0..4096u64 { for v in [i & 0xff, i >> 4, i * 7 & 0xff, i * 31 & 0xff] { every.push(v.to_u8()) } }
+    let png = png_encode_rgba8(FrameBuffer.from_packed(64, 64, move every.clone())?)?
+    let srgb = sp_profile(SP_SRGB, sp_srgb_curve())
+    let gamma: Vec<u8> = []
+    put_photo_number(mut gamma, 45455, 4, true)
+    let nothing: Vec<u8> = []
+    for (chunk, profile) in [
+        (move nothing, StillColorProfile.None), (sp_iccp(srgb), .EmbeddedSrgb), (sp_chunk("sRGB", [0u8]), .EmbeddedSrgb),
+        (sp_chunk("cICP", [1u8, 13, 0, 1]), .EmbeddedSrgb), (sp_chunk("gAMA", gamma), .EmbeddedSrgb),
+    ] {
+        let still = sp_open(spliced(png, 33, chunk))?
+        assert still.frame.pixels == every && still.color_profile == profile && still.color_loss is .None
+    }
+    // The same through JPEG and WebP, against the package that decodes them.
+    let photo = image.Image { w: 64, h: 64, pixels: every.clone() }
+    let jpeg = image.jpeg_encode(photo, 90) catch { _ => fail VideoError.Encode { detail: "fixture" } }
+    let plain = image.decode(jpeg, image.Caps.default()) catch { _ => fail VideoError.Encode { detail: "fixture" } }
+    assert sp_open(jpeg)?.frame.pixels == plain.pixels
+    let named = sp_open(spliced(jpeg, 2, sp_part(1, 1, srgb)))?
+    assert named.frame.pixels == plain.pixels && named.color_profile == .EmbeddedSrgb
+}
+
+test "still profiles: in PNG, cICP beats iCCP, iCCP beats sRGB, and sRGB beats gAMA with cHRM" {
+    let p3 = sp_chunk("cICP", [12u8, 13, 0, 1])
+    let wide = sp_iccp(sp_profile(SP_SRGB, sp_power(0x1cd)))
+    let srgb = sp_chunk("sRGB", [0u8])
+    let number: Vec<u8> = []
+    put_photo_number(mut number, 100000, 4, true)
+    let gamma = sp_chunk("gAMA", number)
+    let places: Vec<u8> = []
+    for v in [31270u64, 32900, 68000, 32000, 26500, 69000, 15000, 6000] { put_photo_number(mut places, v, 4, true) }
+    let primaries = sp_chunk("cHRM", places)
+    // Chunk order in the file does not matter.
+    assert sp_near(sp_open(sp_png([gamma.clone(), srgb.clone(), wide.clone(), p3.clone()])?)?.frame.pixels, P3_SEEN, 1)
+    // Gamma 1.8 lifts middle gray to 146, and linear light to 188.
+    assert sp_open(sp_png([gamma.clone(), srgb.clone(), wide.clone()])?)?.frame.pixels[12] == 146
+    assert sp_open(sp_png([gamma.clone(), srgb.clone()])?)?.frame.pixels == P3_STORED.to_vec()
+    assert sp_open(sp_png([gamma.clone()])?)?.frame.pixels[12] == 188
+    // Primaries alone keep the sRGB curve.
+    assert sp_near(sp_open(sp_png([primaries.clone()])?)?.frame.pixels, P3_SEEN, 1)
+    // A chunk that cannot be used leaves the word to the next one.
+    let hdr = sp_chunk("cICP", [9u8, 16, 0, 1])
+    let behind = sp_open(sp_png([hdr.clone(), wide.clone()])?)?
+    assert behind.frame.pixels[12] == 146 && behind.color_loss is .None
+    let alone = sp_open(sp_png([hdr])?)?
+    assert alone.frame.pixels == P3_STORED.to_vec() && alone.color_loss == .Some(.Transfer) && alone.color_profile == .IgnoredUnsupported
+    // So does one with a wrong checksum.
+    let torn = wide.clone()
+    torn[20] = torn[20] ^ 1
+    assert sp_open(sp_png([torn])?)?.color_profile == .None
+}
+
+/// One APP2 segment of a profile.
+priv fn sp_part(number: u8, count: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0xffu8, 0xe2]
+    put_photo_number(mut out, data.len() + 16, 2, true)
+    out.push_bytes(b"ICC_PROFILE\0")
+    out.push(number)
+    out.push(count)
+    out.push_bytes(data)
+    out
+}
+
+test "still profiles: a JPEG profile is put together by number, and a broken set is named" {
+    let pixels: Vec<u8> = []
+    for _ in 0..256 { pixels.push_bytes([200u8, 100, 50, 255]) }
+    let jpeg = image.jpeg_encode(image.Image { w: 16, h: 16, pixels }, 100) catch { _ => fail VideoError.Encode { detail: "fixture" } }
+    let p = sp_p3()
+    let (a, b, c) = (p[0..100].to_vec(), p[100..101].to_vec(), p[101..p.len()].to_vec())
+    for order in [[0u64, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let all = [sp_part(1, 3, a), sp_part(2, 3, b), sp_part(3, 3, c)]
+        let extra: Vec<u8> = []
+        for i in order { extra.push_bytes(all[i]) }
+        let still = sp_open(spliced(jpeg, 2, extra))?
+        assert still.color_profile == .ConvertedToSrgb && sp_near(still.frame.pixels[0..3], [215u8, 93, 31], 3)
+    }
+    let plain = sp_open(jpeg)?.frame.pixels
+    let broken: Vec<Vec<Vec<u8>>> = [
+        // Missing, repeated, numbered past the count, numbered from zero, and two counts.
+        [sp_part(1, 3, a), sp_part(3, 3, c)], [sp_part(1, 3, a), sp_part(1, 3, a), sp_part(3, 3, c)],
+        [sp_part(1, 3, a), sp_part(2, 3, b), sp_part(4, 3, c)], [sp_part(0, 1, p)], [sp_part(1, 2, a), sp_part(2, 1, c)],
+        [sp_part(1, 1, p), sp_part(1, 1, p)],
+    ]
+    for parts in broken {
+        let extra: Vec<u8> = []
+        for part in parts { extra.push_bytes(part) }
+        let still = sp_open(spliced(jpeg, 2, extra))?
+        assert still.color_loss == .Some(.ProfileParts) && still.frame.pixels == plain
+    }
+}
+
+test "still profiles: profiles in WebP and TIFF are applied" {
+    let opaque = P3_STORED.to_vec()
+    let seen = P3_SEEN.to_vec()
+    for i in 0..4 {
+        opaque[i * 4 + 3] = 255
+        seen[i * 4 + 3] = 255
+    }
+    let webp = image.webp_encode(image.Image { w: 4, h: 1, pixels: opaque.clone() }) catch { _ => fail VideoError.Encode { detail: "fixture" } }
+    let p = sp_p3()
+    for flag in [0u8, 0x20] {
+        let body = b"WEBPVP8X".to_vec()
+        put_photo_number(mut body, 10, 4, false)
+        body.push(flag)
+        put_photo_number(mut body, 0, 3, false)
+        put_photo_number(mut body, 3, 3, false)
+        put_photo_number(mut body, 0, 3, false)
+        body.push_bytes(b"ICCP")
+        put_photo_number(mut body, p.len(), 4, false)
+        body.push_bytes(p)
+        if p.len() % 2 == 1 { body.push(0) }
+        body.push_bytes(webp[12..webp.len()])
+        let file = b"RIFF".to_vec()
+        put_photo_number(mut file, body.len(), 4, false)
+        file.push_bytes(body)
+        assert sp_near(sp_open(file)?.frame.pixels, if flag == 0 { opaque.clone() } else { seen.clone() }, 1)
+    }
+    // Straight alpha in a TIFF, then the same picture with alpha multiplied in.
+    let entries = tb_entries(4, 1, 8, 2, 4, 1)
+    entries.push(tb_one(338, 2))
+    entries.push(TiffEntry { tag: 34675, values: [b.to_u64() for b in p], kind: 7 })
+    let still = sp_open(tb_file(true, false, false, entries, [P3_STORED.to_vec()], 0))?
+    assert sp_near(still.frame.pixels, P3_SEEN, 1) && still.color_profile == .ConvertedToSrgb
+    let half = tb_entries(1, 1, 8, 2, 4, 1)
+    half.push(tb_one(338, 1))
+    half.push(TiffEntry { tag: 34675, values: [b.to_u64() for b in p], kind: 7 })
+    let faded = sp_open(tb_file(false, false, false, half, [[100u8, 50, 25, 128].to_vec()], 0))?
+    // 100, 50 and 25 at alpha 128 are 199, 100 and 50.
+    assert sp_near(faded.frame.pixels, [214u8, 93, 31, 128], 2)
+}
+
+test "still profiles: what cannot be applied is named and the picture is kept" {
+    let gray = sp_profile([], sp_power(0x1cd))
+    let version = sp_p3()
+    version[8] = 5
+    let bomb: Vec<u8> = Vec.filled(5_000_000u64, 0u8)
+    for (profile, loss) in [
+        (gray.clone(), StillColorLoss.ProfileChannels), (version, .Profile(.Version)), (sp_p3()[0..200].to_vec(), .Profile(.Damaged)), (bomb, .ProfileSize),
+    ] {
+        let still = sp_open(sp_png([sp_iccp(profile)])?)?
+        assert still.frame.pixels == P3_STORED.to_vec() && still.color_loss == .Some(loss) && still.color_profile == .IgnoredUnsupported
+        assert loss.text().len() > 20
+    }
+    let raw = sp_open(sp_png([sp_chunk("iCCP", b"name\0\0not packed")])?)?
+    assert raw.color_loss == .Some(.ProfilePacking)
+}
+
+/// A 16-bit RGB PNG whose rows use every filter.
+priv fn sp_deep_png(w: u64, h: u64, value: (u64, u64, u64) -> u64) -> Vec<u8> {
+    let rows: Vec<Vec<u8>> = []
+    for y in 0..h {
+        let row: Vec<u8> = []
+        for x in 0..w { for c in 0..3u64 { put_photo_number(mut row, value(x, y, c), 2, true) } }
+        rows.push(move row)
+    }
+    let raw: Vec<u8> = []
+    for y in 0..h {
+        let kind = y % 5
+        raw.push(kind.to_u8())
+        for i in 0..w * 6 {
+            let left: u64 = if i >= 6 { rows[y][i - 6].to_u64() } else { 0 }
+            let up: u64 = if y > 0 { rows[y - 1][i].to_u64() } else { 0 }
+            let corner: u64 = if y > 0 && i >= 6 { rows[y - 1][i - 6].to_u64() } else { 0 }
+            let guess = match kind { 0 => 0u64, 1 => left, 2 => up, 3 => (left + up) / 2, _ => png_paeth(left, up, corner) }
+            raw.push(((rows[y][i].to_u64() + 256 - guess) & 0xff).to_u8())
+        }
+    }
+    let head: Vec<u8> = []
+    put_photo_number(mut head, w, 4, true)
+    put_photo_number(mut head, h, 4, true)
+    head.push_bytes([16u8, 2, 0, 0, 0])
+    let out: Vec<u8> = [0x89u8, 'P', 'N', 'G', 13, 10, 26, 10]
+    out.push_bytes(sp_chunk("IHDR", head))
+    out.push_bytes(sp_iccp(sp_profile(SP_SRGB, sp_power(0x100))))
+    let packed = std.compress.deflate.deflate_zlib(raw)
+    out.push_bytes(sp_chunk("IDAT", packed[0..packed.len() / 2]))
+    out.push_bytes(sp_chunk("IDAT", packed[packed.len() / 2..packed.len()]))
+    out.push_bytes(sp_chunk("IEND", []))
+    out
+}
+
+test "still profiles: 16-bit PNG colours are converted from all their bits" {
+    // Linear light in the shadows, where 256 steps are far too few: the high byte alone is 0 to 3.
+    let still = sp_open(sp_deep_png(10, 7, { x, y, c => (y * 10 + x) * 13 + c }))?
+    assert still.color_profile == .ConvertedToSrgb
+    let shades: u64 = 0
+    let last: u8 = 255
+    for i in 0..70u64 {
+        let v = (i * 13).to_f64() / 65535.0
+        let want = (if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0
+        let got = still.frame.pixels[i * 4]
+        assert std.f64.abs(got.to_f64() - want) <= 1.0
+        if got != last { shades += 1 }
+        last = got
+    }
+    assert shades > 20
+}
+
+test "still profiles: damaged files with profiles never trap" {
+    let jpeg = image.jpeg_encode(image.Image { w: 16, h: 8, pixels: Vec.filled(512u64, 90u8) }, 80) catch { _ => fail VideoError.Encode { detail: "fixture" } }
+    let p = sp_p3()
+    let files = [sp_png([sp_iccp(p)])?, sp_deep_png(5, 6, { x, y, c => x * 9000 + y * 77 + c }), spliced(jpeg, 2, sp_part(1, 1, p))]
+    let state: u64 = 31
+    let kept: u64 = 0
+    for round in 0..3000u64 {
+        let file = files[round % 3].clone()
+        for _ in 0..1 + next_damage(mut state, 3) {
+            let at = next_damage(mut state, file.len())
+            file[at] = next_damage(mut state, 256).to_u8()
+        }
+        let limits = StillDecodeLimits.default()
+        limits.max_width = 64
+        limits.max_height = 64
+        if (try decode_still(file, limits)).is_ok() { kept += 1 }
+    }
+    assert kept > 100
+}

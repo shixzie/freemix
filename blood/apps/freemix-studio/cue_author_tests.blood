@@ -46,6 +46,7 @@ priv fn cat_desk(show: CatShow, req: freemix.protocol.CueDeskRequest) -> freemix
             }
             freemix.protocol.CueDeskReply.List { status: cat_status(row), cues }
         } else { freemix.protocol.CueDeskReply.UnknownList { list } },
+        .Preview { list, .. } => .UnknownList { list },
     }
     freemix.protocol.CueDeskMessage { request_id: req.request_id.clone(), server: td_server(), revision: show.revision, frame: 100, reply }
 }

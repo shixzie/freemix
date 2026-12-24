@@ -90,10 +90,10 @@ pub fn KeyCurve.is_saved(c: KeyCurve, kind: KeyKind) -> bool {
     }
 }
 
-/// Whether a file of `kind` can hold this curve for this property. Color keys
-/// name their curve in both kinds of file, and may hold until the next key.
+/// Whether a file of `kind` can hold this curve for this property. Color and
+/// grade keys name their curve in both kinds of file, and may hold until the next key.
 pub fn KeyChannel.saves_curve(channel: KeyChannel, c: KeyCurve, kind: KeyKind) -> bool {
-    if channel.is_color() { return c == .Hold || c.is_saved(.Title) }
+    if channel.keeps_curves() { return c == .Hold || c.is_saved(.Title) }
     c.is_saved(kind)
 }
 
@@ -196,7 +196,7 @@ priv const DESK_SAMPLES: u64 = 256
 
 // The whole times and values where straight lines must bend to follow the
 // curve from `a` to `b` within `slack`. Neither end is included.
-priv fn desk_bends(a: KeyPoint, b: KeyPoint, slack: f64) -> Vec<(u32, i64)> {
+priv fn desk_bends(channel: KeyChannel, a: KeyPoint, b: KeyPoint, slack: f64) -> Vec<(u32, i64)> {
     let out: Vec<(u32, i64)> = []
     if b.time <= a.time + 1 { return out }
     let span = (b.time - a.time).to_u64()
@@ -212,7 +212,7 @@ priv fn desk_bends(a: KeyPoint, b: KeyPoint, slack: f64) -> Vec<(u32, i64)> {
         let offset = span * i / steps
         let eased = a.curve.at(offset.to_f64() / span.to_f64())
         times.push(a.time + offset.to_u32())
-        values.push(a.value.to_f64() + (b.value - a.value).to_f64() * eased)
+        values.push(channel.between(a.value, b.value, eased))
         keep.push(i == 0 || i == steps)
     }
     // Split at the worst sample until every sample is close enough.
@@ -226,7 +226,7 @@ priv fn desk_bends(a: KeyPoint, b: KeyPoint, slack: f64) -> Vec<(u32, i64)> {
         let worst: f64 = slack
         let at: u64 = 0
         for i in from + 1..to {
-            let line = low + (high - low) * (times[i] - times[from]).to_f64() / across
+            let line = channel.between(low.to_i64(), high.to_i64(), (times[i] - times[from]).to_f64() / across)
             let miss = std.f64.max(line - values[i], values[i] - line)
             if miss > worst {
                 worst = miss
@@ -308,7 +308,7 @@ pub fn KeyTrack.plain(t: KeyTrack, kind: KeyKind) -> KeyTrack {
         }
         out.push(KeyPoint { time: k.time, value: k.value, curve: .Linear })
         if i + 1 == count { continue }
-        let bends = if t.channel.is_color() { color_bends(k, t.keys[i + 1]) } else { desk_bends(k, t.keys[i + 1], key_slack(t.channel)) }
+        let bends = if t.channel.is_color() { color_bends(k, t.keys[i + 1]) } else { desk_bends(t.channel, k, t.keys[i + 1], key_slack(t.channel)) }
         for bend in bends {
             out.push(KeyPoint { time: bend.0, value: t.channel.clamp(bend.1), curve: .Linear })
         }

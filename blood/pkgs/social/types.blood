@@ -132,7 +132,6 @@ pub struct SocialMessage {
     pub expires_at: Option<Timestamp>
     pub moderation: ModerationState
     pub flags: Vec<ModerationFlag>
-    /// Not in the desk document: a restored message has no pictures.
     pub pictures: SocialPictures = SocialPictures {}
 }
 

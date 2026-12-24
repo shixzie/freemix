@@ -1,0 +1,72 @@
+namespace freemix.control
+
+priv fn arc_channel(input: u64) -> freemix.protocol.IntercomChannel {
+    freemix.protocol.IntercomChannel {
+        number: 1, name: "Cameras", feed: .Master, feed_gain_millidb: 0, talk_gain_millidb: 0, dim: true,
+        members: [freemix.protocol.IntercomMember { input: freemix.protocol.WireInputId { value: input }, muted: false }],
+        listener: .None, output: .None, page: false,
+    }
+}
+
+priv fn arc_payload(operation: freemix.protocol.AudioRouteCommand) -> freemix.protocol.CommandPayload { .AudioRoute { operation: operation.clone() } }
+
+priv fn arc_undo(core: ControlCore) -> freemix.protocol.CommandPayload {
+    .Undo { expected_edit: edit_history_from_show(core.show(), core.revision()).next_undo ?? 0 }
+}
+
+test "intercom: channels and the patch come back from the journal with undo, and every key is up" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let path = "intercom.freemix"
+        let core = ControlCore.new(freemix.engine.from_project(pc_new_project()?)?, pc_new_project()?, aia_config(path))
+        let _ = save_control_project(mut core)?
+        let row = core.show().inputs[0].clone()
+        assert pc_accepted_revision(dspc_send(mut core, "put", arc_payload(.PutChannel { channel: arc_channel(row.id.value) }), .Audio)?) == 1
+        let route = freemix.protocol.AudioPatchRoute { bus: 0, side: .Right, channel: 7, gain_millidb: -3_000 }
+        assert pc_accepted_revision(dspc_send(mut core, "patch", arc_payload(.SetPatch {
+            patch: .Some(freemix.protocol.AudioPatch { channels: 8, routes: [route] }) }), .Audio)?) == 2
+        // A key needs no revision.
+        let press = pc_cmd("key", "key", arc_payload(.Key { channel: 1, input: snapshot_wire_input(row.id), generation: row.generation, down: true, hold_ms: .None }))
+        assert recovery_submit(mut core, pc_caller(.Audio), press)? is .Accepted { .. }
+        assert freemix.engine.intercom_talkers(core.show(), 1).len() == 1
+        let back = recover_control_core(aia_config(path), path)?
+        assert back.show().intercom == core.show().intercom && back.show().audio_patch == core.show().audio_patch
+        assert freemix.engine.intercom_talkers(back.show(), 1).is_empty()
+        let project = project_from_show(pc_new_project()?, back.show())
+        assert project.intercom.len() == 1 && project.audio_patch is .Some(p) && p.channels == 8 && freemix.model.validate_project(project).errors.is_empty()
+        assert dspc_send(mut core, "undo-1", arc_undo(core))? is .Accepted { .. } && core.show().audio_patch.is_none()
+        assert dspc_send(mut core, "undo-2", arc_undo(core))? is .Accepted { .. } && core.show().intercom.is_empty()
+    }
+}
+
+test "intercom: roles, the exact revision and what a reader sees" {
+    let show = freemix.engine.ShowState.demo()
+    show.project_locked = false
+    let command = freemix.protocol.AudioRouteCommand.PutChannel { channel: arc_channel(show.inputs[0].id.value) }
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            assert audio_route_plan(command, show, dspc_caller(role, web), 5, .Some(5)).is_ok() == (!web && role.allows_audio())
+        }
+    }
+    assert audio_route_plan(command, show, dspc_caller(.Audio), 5, .None) is .Err(why) && why.issue == "missing_revision"
+    assert audio_route_plan(command, show, dspc_caller(.Audio), 5, .Some(4)) is .Err(late) && late.issue == "revision_conflict"
+    show.intercom = [route_channel_model(arc_channel(show.inputs[0].id.value))]
+    show.intercom_keys = [freemix.engine.IntercomKey { channel: 1, input: show.inputs[0].id, generation: show.inputs[0].generation, until_frame: .Some(show.current_frame + 5) }]
+    let server = freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+    let .Ok(page) = audio_routes_reply(show, server, 5, dspc_caller(.Audio), freemix.protocol.AudioRoutesRequest { request_id: "q" }) else { assert false; return }
+    assert page.channels == [arc_channel(show.inputs[0].id.value)] && page.talkers.len() == 1 && page.talkers[0].held
+    // 1.5 s at the show's rate, rounded up.
+    show.frame_rate = freemix.types.FrameRate { num: 60_000, den: 1_001 }
+    assert route_hold_frames(show, 1_500) == 90 && route_hold_frames(show, 1) == 1
+}
+
+test "intercom: retry key" {
+    provide { RkHost } {
+        let input = rk_core(.Outputs, "")?.show().inputs[0].id.value
+        let good = arc_payload(.PutChannel { channel: arc_channel(input) })
+        assert rk_family("intercom", .Outputs, [
+            rk_case("no such input", arc_payload(.PutChannel { channel: arc_channel(999) }), good, "unknown_input"),
+            rk_padlock(good),
+        ])?
+    }
+}

@@ -15,7 +15,7 @@ priv fn playlist_check_view() -> freemix.studio_admin.OutputView {
 
 /// Exercise AppKit actions without connecting the private board to any
 /// transport. A live snapshot must never take an entry or save a test edit.
-priv fn check_playlist_page() -> bool needs { OutputKit } fails { OutputsError } {
+priv fn check_playlist_page() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
     let b = build_board()?
     defer OutputKit.release(b.win)
     let view = playlist_check_view()
@@ -29,20 +29,20 @@ priv fn check_playlist_page() -> bool needs { OutputKit } fails { OutputsError }
     if selected(b.sheet.source) != .Some(5000000000) || OutputKit.state(b.sheet.media) != 1 { return false }
     if selected(b.sheet.effect) != .Some(.Stinger { slot: 8 }) || field_text(b.sheet.fade) != "27" { return false }
     OutputKit.choose(b.sheet.when, 2)
-    OutputKit.set_text(b.sheet.offset, words("43"))
+    OutputKit.set_text(b.sheet.offset, given("43"))
     paint_board(mut b, view, 4)
     if OutputKit.enabled(b.sheet.buttons[0]) { return false }
-    OutputKit.set_text(b.sheet.offset, words("88"))
+    OutputKit.set_text(b.sheet.offset, given("88"))
     OutputKit.set_state(b.sheet.from, 1)
     paint_board(mut b, view, 5)
     OutputKit.click(b.sheet.buttons[0], .None)
     let start = take_input(mut b, view, 6)
     if start.actions.len() != 1 { return false }
     if !(start.actions[0] is .Playlist { revision: 9, operation: .Start { at: .At { frame: 88 }, from: .Some(9) } }) { return false }
-    OutputKit.set_text(b.sheet.length, words("19"))
+    OutputKit.set_text(b.sheet.length, given("19"))
     paint_board(mut b, view, 7)
     if OutputKit.enabled(b.sheet.buttons[6]) { return false }
-    OutputKit.set_text(b.sheet.length, words("42"))
+    OutputKit.set_text(b.sheet.length, given("42"))
     paint_board(mut b, view, 8)
     if !OutputKit.enabled(b.sheet.buttons[6]) || OutputKit.enabled(b.sheet.buttons[9]) { return false }
     view.revision = 10

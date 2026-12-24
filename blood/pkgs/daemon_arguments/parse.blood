@@ -496,10 +496,11 @@ priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () f
             else if name == "--allow-replay" { grant(mut parser.config.replay_inputs, name, value)? }
             else { grant(mut parser.config.stream_targets, name, value)? }
             at = next
-        } else if name == "--replay-dir" || name == "--replay-export-dir" {
+        } else if name == "--replay-dir" || name == "--replay-export-dir" || name == "--replay-music-dir" {
             parser.seen_once(name)?
             let (value, next) = next_value(args, at, inline, name, true)?
             if name == "--replay-dir" { parser.config.replay_dir = .Some(value) }
+            else if name == "--replay-music-dir" { parser.config.replay_music_dir = .Some(value) }
             else { parser.config.replay_export_dir = .Some(value) }
             at = next
         } else if name == "--replay-max-mib" {
@@ -798,6 +799,7 @@ pub fn help_text() -> str {
     out.push("  --allow-replay INPUT           allow this replay camera (repeat up to 8)\n")
     out.push("  --replay-dir DIR               dedicated replay store; --native-media required\n")
     out.push("  --replay-export-dir DIR        existing separate export directory for /exports/\n")
+    out.push("  --replay-music-dir DIR         let reels use the music files in it, as /music/FILE\n")
     out.push("  --replay-max-mib N             replay media budget in MiB (default 4096)\n")
     out.push("  --videotoolbox                 use Apple's H.264 encoder instead of libx264\n")
     out.push("  --record-on-start              start configured recorders when the clock starts\n")

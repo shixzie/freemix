@@ -28,9 +28,10 @@ pub fn editor_cue_definition(core: ControlCore, caller: freemix.ingress.CallerCo
     cue_edit_reply(freemix.engine.authority_show_view(core.engine), caller, core.server, core.revision(), request)
 }
 
-pub fn editor_design(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
+pub fn editor_design(mut core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
     -> Result<freemix.protocol.TitleDesignMessage, ControlRefusal> {
     design_access(caller)?
+    if request.piece is .Some(piece) { return take_design_piece(mut core, request, piece) }
     let show = freemix.engine.authority_show_view(core.engine)
     let current = freemix.engine.saved_title_design(show, wire_input(request.query.input)?)
     title_design_reply(show, caller, core.server, core.revision(), request, current)

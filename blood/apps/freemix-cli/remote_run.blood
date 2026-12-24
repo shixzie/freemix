@@ -108,7 +108,7 @@ priv fn run_remote_call(invocation: RemoteInvocation) -> CliOutcome needs {
 
 priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
     match action {
-        .Status { .. } | .Controller | .Watch { .. } | .ReplayStatus | .ReelStatus => .Viewer,
+        .Status { .. } | .Controller | .Watch { .. } | .ReplayStatus | .ReplayFind { .. } | .ReelStatus => .Viewer,
         .Routing(action) => action.role(),
         .Desk { action, admin } => desk_role(action, admin),
         .Production { call } => call.role,
@@ -121,14 +121,16 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Page { .. } => .Operator,
         .VirtualDesk { action, .. } => action.role(),
         .Browser { action, .. } => action.role(),
+        .Surface { .. } => .Operator,
         .Statistics { action } => action.role(),
+        .Relay { .. } => .Admin,
         .Record { .. } | .Stream { .. } | .Group { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
         .Replay { op: .Return { .. } } => .Operator,
         .Replay { .. } => .Replay,
         .Reel { edit } => match edit {
-            .Create { .. } | .Replace { .. } | .Clip { .. } | .Undo | .Redo | .Delete { .. } => .Graphics,
+            .Create { .. } | .Replace { .. } | .Clip { .. } | .Build { .. } | .Music { .. } | .Undo | .Redo | .Delete { .. } => .Graphics,
             .Export { .. } | .Cancel { .. } | .Forget { .. } => .Replay,
         },
     }
@@ -239,8 +241,11 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
         .Page { action } => page_session(fd, mut w, call, action, snapshot, until)?,
         .VirtualDesk { action, repeat } => virtual_desk_session(fd, mut w, call, action, repeat, until)?,
         .Browser { action, repeat } => browser_session(fd, mut w, call, action, repeat, until)?,
+        .Surface { call: action } => surface_session(fd, mut w, call, action, until)?,
         .Statistics { action } => statistics_session(fd, mut w, call, action, until)?,
+        .Relay { action } => relay_session(fd, mut w, call, action, until)?,
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
+        .ReplayFind { filter } => deck_status(fd, mut w, snapshot, false, call.json, until, .Some(filter.clone()))?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
         .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,
         _ => remote_change(fd, mut w, call, snapshot, pin, until)?,
@@ -298,6 +303,7 @@ priv fn remote_edit(edit: Option<u64>) -> str {
 
 priv fn remote_recorder_text(s: freemix.protocol.RecorderStatusSample) -> str {
     let out = "state=${s.realized.token()} elapsed_ms=${s.elapsed_ms}"
+    if s.dropped_frames > 0 { out.push(" dropped=${s.dropped_frames}") }
     if s.free_bytes is .Some(n) { out.push(" free_bytes=${n}") }
     if s.remaining_seconds is .Some(n) { out.push(" remaining_seconds=${n}") }
     if s.failure is .Some(f) { out.push(" failure=${f.token()}") }
@@ -334,6 +340,11 @@ pub fn remote_status_text(status: RemoteStatus) -> str {
     for row in status.streams {
         let runtime = match row.runtime.clone() { .Some(s) => remote_stream_text(s), .None => "state=unreported" }
         out.push("stream id=${row.target} name=\"${remote_clean(row.name)}\" requested=${remote_flag(row.desired_running)} ${runtime}\n")
+        if row.runtime is .Some(s) {
+            for r in s.renditions {
+                out.push("  rendition ${r.rung} size=${if r.width == 0 { "sound" } else { "${r.width}x${r.height}" }} state=${r.state.token()} published=${r.published} bandwidth_bps=${r.bandwidth_bps} average_bps=${r.average_bps} restarts=${r.restarts}\n")
+            }
+        }
     }
     out
 }

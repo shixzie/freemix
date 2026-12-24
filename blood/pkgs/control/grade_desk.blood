@@ -150,7 +150,7 @@ priv fn grade_desk_unchanged() -> ControlRefusal {
 
 /// The next free library id.
 priv fn grade_desk_next(show: freemix.engine.ShowState) -> Option<u64> {
-    let last: u64 = 0
+    let last = show.id_marks.grade
     for row in show.grading.grades { last = std.num.max(last, row.id) }
     if last < 18_446_744_073_709_551_615 { return .Some(last + 1) }
     // There are at most 256 grades, so one of these is free.

@@ -31,6 +31,21 @@ priv fn bench_line(name: str, times: Vec<u64>) -> str {
     "bench ${name}: median ${sorted[sorted.len() / 2] / 1_000} us, worst ${sorted[last] / 1_000} us of ${sorted.len()} frames\n"
 }
 
+/// The time of every frame from an undo until the picture shows it. The first
+/// one includes the undo itself.
+priv fn bench_undo(mut ink: freemix.telestrator.LiveInk, seat: u64, now: u64) -> Option<Vec<u64>> needs { std.sys.Clock } {
+    let times: Vec<u64> = []
+    let a = std.sys.Clock.now()
+    if !((try ink.edit(1, seat, .Undo, now)).ok()?) { return .None }
+    while !ink.advance(now) {
+        times.push(std.sys.Clock.now() - a)
+        a = std.sys.Clock.now()
+        if times.len() > 500 { return .None }
+    }
+    times.push(std.sys.Clock.now() - a)
+    .Some(times)
+}
+
 priv fn bench() -> Option<str> needs { std.sys.Clock } {
     let ink = freemix.telestrator.LiveInk.new(1920, 1080, 1)
     let now: u64 = 1_000
@@ -72,13 +87,22 @@ priv fn bench() -> Option<str> needs { std.sys.Clock } {
     out.push(bench_line("a stroke grows by 3 points", growing))
     out.push(bench_line("copying the finished layer out", layer))
     let undo: Vec<u64> = []
+    let longest: u64 = 0
     for _ in 0..20 {
         now += 2_000
-        let a = std.sys.Clock.now()
-        if !((try ink.edit(1, seats[0], .Undo, now)).ok()?) { return .None }
-        let _ = ink.advance(now)
-        undo.push(std.sys.Clock.now() - a)
+        let took = bench_undo(mut ink, seats[0], now)?
+        longest = std.num.max<u64>(longest, took.len())
+        for t in took { undo.push(t) }
     }
-    out.push(bench_line("undo repaints one person's ${BENCH_MARKS} strokes", undo))
+    out.push(bench_line("undo of one stroke, done after at most ${longest} frames", undo))
+    // The most a person can ask for: all their strokes back at once.
+    let count = ink.marks().len()
+    now += 2_000
+    if !((try ink.edit(1, seats[0], .Clear, now)).ok()?) { return .None }
+    let _ = ink.advance(now)
+    let cleared = count - ink.marks().len()
+    now += 2_000
+    let back = bench_undo(mut ink, seats[0], now)?
+    out.push(bench_line("${cleared} cleared strokes brought back by one undo", back))
     .Some(out)
 }

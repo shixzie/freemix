@@ -113,6 +113,8 @@ pub enum TalkbackAction {
     Release { lease: TalkLease }
     Talk { lease: TalkLease, guest: TalkGuest, on: bool }
     Listen { lease: TalkLease, guest: TalkGuest, on: bool }
+    /// The same for everybody who hears an intercom channel, 1 through 8.
+    TalkChannel { lease: TalkLease, channel: u8, on: bool }
     /// Sends microphone sound, takes monitor sound, and keeps the lease. The
     /// sound is dropped unless `key` is the present one: words spoken before
     /// a guest was added are not for that guest.
@@ -226,6 +228,11 @@ pub struct TalkDeskStatus {
     pub lines: Vec<TalkLine>
     /// Everything granted at launch.
     pub inputs: Vec<TalkInputRow>
+    /// Intercom channels that the lease talks on.
+    @std.Json(omit_empty: true) pub channels: Vec<u8> = []
+    /// Microphone sound of this lease waiting in the daemon, in samples at
+    /// 48 kHz. Every listener hears the producer that much later.
+    @std.Json(omit_empty: true) pub mic_frames: Option<u32> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -291,6 +298,10 @@ pub fn TalkbackRequest.validate(req: TalkbackRequest) fails { WireError } {
             talk_lease_valid(lease)?
             guest.validate()?
         },
+        .TalkChannel { lease, channel, .. } => {
+            talk_lease_valid(lease)?
+            if channel == 0 || channel.to_u64() > MAX_AUDIO_ROUTE_CHANNELS { fail bad_talk("channel") }
+        },
         .Exchange { lease, sound, .. } => {
             talk_lease_valid(lease)?
             sound.validate()?
@@ -323,6 +334,8 @@ pub fn TalkDeskStatus.validate(s: TalkDeskStatus) fails { WireError } {
         if line.name.len() > MAX_GUEST_NAME_BYTES { fail bad_talk("name") }
         for j in 0..i { if s.lines[j].guest.slot == line.guest.slot || s.lines[j].guest.guest == line.guest.guest { fail bad_talk("lines") } }
     }
+    if s.channels.len() > MAX_AUDIO_ROUTE_CHANNELS { fail bad_talk("channels") }
+    for number in s.channels { if number == 0 || number.to_u64() > MAX_AUDIO_ROUTE_CHANNELS { fail bad_talk("channels") } }
     if s.inputs.len() > MAX_TALKBACK_INPUTS { fail bad_talk("inputs") }
     for i in 0..s.inputs.len() {
         if s.inputs[i].input.value == 0 { fail bad_talk("inputs") }

@@ -15,7 +15,7 @@ pub enum BrowserCall {
     Save { input: u64, url: str }
 }
 
-pub const BROWSER_USAGE: str = "browser [list] | browser INPUT go URL|reload|back|forward|move X Y|click X Y [left|middle|right]|scroll DX DY|key NAME [shift] [control] [alt]|type|zoom PERCENT|mute on|off|home|top|bottom|dismiss|next-field|previous-field|save URL"
+pub const BROWSER_USAGE: str = "browser [list] | browser INPUT go URL|reload|back|forward|move X Y|click X Y [left|middle|right]|scroll DX DY|key NAME [shift] [control] [alt]|type|zoom PERCENT|mute on|off|home|top|bottom|dismiss|next-field|previous-field|forget|save URL"
 
 pub fn BrowserCall.role(call: BrowserCall) -> freemix.protocol.Role {
     match call { .List => .Viewer, .Act { .. } | .Type { .. } => .Operator, .Save { .. } => .Graphics }

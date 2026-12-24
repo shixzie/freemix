@@ -27,7 +27,13 @@ priv struct Sink {
     /// Offered audio minus offered video, in samples times `num`.
     skew: i64 = 0
     video: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    /// How often each queued picture is still to be written.
+    times: Vec<u64> = []
+    /// The sum of `times`.
+    waiting: u64 = 0
+    repeated: u64 = 0
     video_at: u64 = 0
+    /// Written pictures, the newest last.
     spare: Vec<Vec<u8>> = []
     audio: Vec<u8> = []
     audio_at: u64 = 0
@@ -78,6 +84,8 @@ priv fn queued_bytes(s: Sink) -> u64 {
 
 priv fn drop_queue(mut s: Sink) {
     s.video.clear()
+    s.times = []
+    s.waiting = 0
     s.video_at = 0
     s.spare = []
     s.audio = []
@@ -96,7 +104,8 @@ priv fn status_of(s: Sink, now: u64) -> SinkStatus {
         queued_frames: s.video.len(), queued_bytes: queued_bytes(s), encoded_frames: s.encoded,
         encoded_us: s.encoded_us, output_bytes: s.output_bytes,
         storage_backup: s.storage_backup, storage_switches: s.storage_switches, committed_frames: s.committed_frames,
-        audio_room: s.audio.len() - s.audio_at <= audio_limit(s.channels),
+        audio_room: s.audio.len() - s.audio_at <= audio_second(s.channels) * 4,
+        repeated_frames: s.repeated, waiting_frames: s.waiting,
     }
 }
 
@@ -161,7 +170,7 @@ priv fn start_ffmpeg(config: SinkConfig, spec: SinkSpec, preset: Option<str>) ->
     needs { freemix.process.Processes, std.sys.Env } fails { SinkError } {
     let proc_spec = freemix.process.ProcSpec {
         program: config.ffmpeg.clone(), args: sink_args(spec, preset)?, cwd: working_dir(spec.target),
-        env: .Some(child_env()), stdin: true, stdout: true, extra: .ToChild
+        env: .Some(child_env()), stdin: true, stdin_bytes: WRITE_CHUNK, stdout: true, extra: .ToChild
     }
     match (try freemix.process.Processes.start(proc_spec)) {
         .Ok(id) => id,
@@ -244,18 +253,31 @@ priv fn head_audio(mut s: Sink) {
 
 priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome fails { SinkError } {
     if s.stopping || s.ended || s.failure is .Some(_) { return .Ended }
-    if rgba.len() != s.frame_bytes {
+    let blank = rgba.is_empty()
+    if blank && s.accepted == 0 { fail SinkError.BadFrame { detail: "there is no picture to repeat yet" } }
+    if !blank && rgba.len() != s.frame_bytes {
         fail SinkError.BadFrame { detail: "frame has ${rgba.len()} bytes, not ${s.frame_bytes}" }
     }
+    if blank && master.is_empty() {
+        let quiet: Vec<f32> = Vec.filled(rendition_samples(s.skew, s.num, s.den, 0) * s.channels, 0.0f32)
+        return queue_tick(mut s, [], quiet, now)?
+    }
+    queue_tick(mut s, rgba, master, now)?
+}
+
+/// Checks the block's length, then queues the tick. An empty `rgba` repeats the last picture.
+priv fn queue_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome fails { SinkError } {
     let .Some(samples) = block_samples(master.len(), s.channels) else {
         fail SinkError.BadFrame { detail: "audio block has ${master.len()} values for ${s.channels} channels" }
     }
     let skew = s.skew + (samples * s.num).to_i64() - (SINK_AUDIO_RATE * s.den).to_i64()
-    if skew >= s.num.to_i64() || skew <= 0 - s.num.to_i64() {
+    // One sample is a fractional rate's own pattern. The other is for a pattern that goes on after silence
+    // was put in for ticks the caller missed.
+    if skew >= 2 * s.num.to_i64() || skew <= 0 - 2 * s.num.to_i64() {
         fail SinkError.BadFrame { detail: "audio block of ${samples} samples does not match the frame rate" }
     }
     s.skew = skew
-    if s.video.len() >= s.queue_frames || s.audio.len() - s.audio_at > audio_limit(s.channels) {
+    if s.waiting >= SINK_BACKLOG_S * s.num / s.den + s.queue_frames || s.audio.len() - s.audio_at > audio_limit(s.channels) {
         s.dropped += 1
         return .Dropped
     }
@@ -272,10 +294,21 @@ priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutco
     }
     // An idle sink is not a stalled one: the clock starts when there is something to move.
     if queued_bytes(s) == 0 { s.progress_ns = now }
-    let frame: Vec<u8> = s.spare.try_pop() ?? []
-    frame.clear()
-    frame.push_bytes(rgba)
-    s.video.push_back(move frame)
+    // An encoder that is behind loses pictures, never time or sound.
+    let again = rgba.is_empty() || s.video.len() >= s.queue_frames
+    if again && s.video.len() > 0 {
+        s.times[s.times.len() - 1] += 1
+    } else {
+        let frame: Vec<u8> = s.spare.try_pop() ?? []
+        if !again {
+            frame.clear()
+            frame.push_bytes(rgba)
+        }
+        s.video.push_back(move frame)
+        s.times.push(1)
+    }
+    s.waiting += 1
+    if again { s.repeated += 1 }
     head_audio(mut s)
     s.audio.reserve(master.len() * 4)
     for x in master {
@@ -290,7 +323,7 @@ priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutco
     }
     s.accepted += 1
     s.samples += samples
-    .Queued
+    if again { .Repeated } else { .Queued }
 }
 
 /// One nonblocking write to each input. Answers the bytes moved.
@@ -307,7 +340,13 @@ priv fn feed(mut s: Sink) -> u64 needs { freemix.process.Processes } fails { fre
             s.video_at += bytes
             if s.video_at == s.frame_bytes {
                 s.video_at = 0
-                if s.video.pop_front() is .Some(done) { if s.spare.len() < 2 { s.spare.push(done) } }
+                s.waiting -= 1
+                s.times[0] -= 1
+                if s.times[0] == 0 {
+                    let _ = s.times.try_remove(0)
+                    if s.spare.len() >= 2 { let _ = s.spare.try_remove(0) }
+                    if s.video.pop_front() is .Some(done) { s.spare.push(done) }
+                }
             }
         }
         // The child closed a pipe it still needed. Its exit, or else the stall timer, reports that.

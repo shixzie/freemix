@@ -58,7 +58,7 @@ priv fn group_choice(tag: i64, view: freemix.studio_admin.OutputView) -> Option<
     .Some(freemix.protocol.OutputGroupCommand { action, outputs: move outputs })
 }
 
-priv fn paint_group(mut b: Board, view: freemix.studio_admin.OutputView, blocked: bool) needs { OutputKit } {
+priv fn paint_group(mut b: Board, view: freemix.studio_admin.OutputView, blocked: bool) needs { OutputKit, StudioWords } {
     let armed = b.armed == TAG_GROUP_STOP
     if armed != b.group_armed {
         b.group_armed = armed

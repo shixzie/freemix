@@ -1,0 +1,298 @@
+namespace freemix.video
+
+// Files are laid out here by hand. `tools/e2e/still_reference.sh` reads files that libtiff wrote.
+
+priv struct TiffEntry { tag: u64, values: Vec<u64>, kind: u64 = 3 }
+
+/// Classic or BigTIFF, with the blocks first and the directory last. `next` is the place of the
+/// following directory. The block tags are added here.
+priv fn tb_file(big: bool, wide: bool, tiled: bool, entries: Vec<TiffEntry>, blocks: Vec<Vec<u8>>, next: u64) -> Vec<u8> {
+    let out: Vec<u8> = if big { b"MM".to_vec() } else { b"II".to_vec() }
+    let size: u64 = if wide { 8 } else { 4 }
+    put_photo_number(mut out, if wide { 43 } else { 42 }, 2, big)
+    if wide {
+        put_photo_number(mut out, 8, 2, big)
+        put_photo_number(mut out, 0, 2, big)
+    }
+    let start_at = out.len()
+    put_photo_number(mut out, 0, size, big)
+    let places: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for b in blocks {
+        places.push(out.len())
+        sizes.push(b.len())
+        out.push_bytes(b)
+    }
+    let all = entries.clone()
+    all.push(TiffEntry { tag: if tiled { 324 } else { 273 }, values: move places, kind: if wide { 16 } else { 4 } })
+    all.push(TiffEntry { tag: if tiled { 325 } else { 279 }, values: move sizes, kind: 4 })
+    let table: Vec<u8> = []
+    for e in all {
+        let one: u64 = match e.kind { 3 => 2, 4 => 4, 16 => 8, _ => 1 }
+        put_photo_number(mut table, e.tag, 2, big)
+        put_photo_number(mut table, e.kind, 2, big)
+        put_photo_number(mut table, e.values.len(), size, big)
+        let raw: Vec<u8> = []
+        for v in e.values { put_photo_number(mut raw, v, one, big) }
+        if raw.len() > size {
+            put_photo_number(mut table, out.len(), size, big)
+            out.push_bytes(raw)
+        } else {
+            while raw.len() < size { raw.push(0) }
+            table.push_bytes(raw)
+        }
+    }
+    let start: Vec<u8> = []
+    put_photo_number(mut start, out.len(), size, big)
+    for i in 0..size { out[start_at + i] = start[i] }
+    put_photo_number(mut out, all.len(), if wide { 8 } else { 2 }, big)
+    out.push_bytes(table)
+    put_photo_number(mut out, next, size, big)
+    out
+}
+
+priv fn tb_one(tag: u64, value: u64) -> TiffEntry { TiffEntry { tag, values: [value] } }
+
+priv fn tb_entries(w: u64, h: u64, bits: u64, photometric: u64, samples: u64, compression: u64) -> Vec<TiffEntry> {
+    [tb_one(256, w), tb_one(257, h), TiffEntry { tag: 258, values: Vec.filled(samples, bits) }, tb_one(259, compression),
+        tb_one(262, photometric), tb_one(277, samples)]
+}
+
+/// A value for each sample, different for its neighbours in every direction. In 16 bits the low byte differs too.
+priv fn tb_value(x: u64, y: u64, c: u64, bits: u64) -> u64 {
+    let v = (x * 7 + y * 31 + c * 83 + 5) & 0xff
+    if bits == 16 { v * 256 + (v * 13 & 0xff) } else { v }
+}
+
+/// The samples of a block at `left`, `top`. Those outside the picture are 0xee, which must never show.
+priv fn tb_block(w: u64, h: u64, left: u64, top: u64, bw: u64, bh: u64, first: u64, samples: u64, bits: u64, big: bool, predicted: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in top..top + bh {
+        for x in left..left + bw {
+            for c in first..first + samples {
+                let v = if x < w && y < h { tb_value(x, y, c, bits) } else { 0xeeee >> (16 - bits) }
+                if predicted && x > left {
+                    let before = if x - 1 < w && y < h { tb_value(x - 1, y, c, bits) } else { 0xeeee >> (16 - bits) }
+                    v = (v + (1u64 << bits) - before) & ((1u64 << bits) - 1)
+                }
+                put_photo_number(mut out, v, bits / 8, big)
+            }
+        }
+    }
+    out
+}
+
+/// PackBits with nothing but literal runs.
+priv fn tb_runs(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let n = min_u64(128, data.len() - at)
+        out.push((n - 1).to_u8())
+        out.push_bytes(data[at..at + n])
+        at += n
+    }
+    out
+}
+
+/// LZW with a reset often enough that every code keeps 9 bits.
+priv fn tb_lzw(data: [u8]) -> Vec<u8> {
+    let codes: Vec<(u64, u64)> = []
+    for i in 0..data.len() {
+        if i % 200 == 0 { codes.push((256, 9)) }
+        codes.push((data[i].to_u64(), 9))
+    }
+    codes.push((257, 9))
+    packed_codes(codes)
+}
+
+@derive(Copy)
+priv struct TbShape { tiled: bool, planes: bool, bits: u64, compression: u64, predicted: bool, big: bool, wide: bool }
+
+/// An RGB picture of 21x13 in blocks of 16x5, or in strips of 5 rows.
+priv fn tb_picture(s: TbShape) -> Vec<u8> {
+    let (w, h): (u64, u64) = (21, 13)
+    let (bw, bh): (u64, u64) = (if s.tiled { 16 } else { w }, 5)
+    let blocks: Vec<Vec<u8>> = []
+    for plane in 0..if s.planes { 3u64 } else { 1u64 } {
+        for down in 0..3u64 {
+            for across in 0..if s.tiled { 2u64 } else { 1u64 } {
+                let rows = if s.tiled { bh } else { min_u64(bh, h - down * bh) }
+                let raw = tb_block(w, h, across * bw, down * bh, bw, rows, plane, if s.planes { 1 } else { 3 }, s.bits, s.big, s.predicted)
+                blocks.push(match s.compression { 1 => raw.clone(), 5 => tb_lzw(raw), 32773 => tb_runs(raw), _ => std.compress.deflate.deflate_zlib(raw) })
+            }
+        }
+    }
+    let entries = tb_entries(w, h, s.bits, 2, 3, s.compression)
+    if s.tiled {
+        entries.push(tb_one(322, bw))
+        entries.push(tb_one(323, bh))
+    } else { entries.push(tb_one(278, bh)) }
+    if s.planes { entries.push(tb_one(284, 2)) }
+    if s.predicted { entries.push(tb_one(317, 2)) }
+    tb_file(s.big, s.wide, s.tiled, entries, blocks, 0)
+}
+
+priv fn tb_right(frame: FrameBuffer, bits: u64) -> bool {
+    if frame.width != 21 || frame.height != 13 { return false }
+    for y in 0..13u64 {
+        for x in 0..21u64 {
+            for c in 0..3u64 {
+                if frame.pixels[(y * 21 + x) * 4 + c].to_u64() != tb_value(x, y, c, bits) >> (bits - 8) { return false }
+            }
+            if frame.pixels[(y * 21 + x) * 4 + 3] != 255 { return false }
+        }
+    }
+    true
+}
+
+test "tiff: strips and tiles, joined and separate planes, every packing, both byte orders, classic and big" {
+    let tried: u64 = 0
+    for tiled in [false, true] { for planes in [false, true] { for bits in [8u64, 16] {
+        for compression in [1u64, 5, 8, 32946, 32773] { for big in [false, true] { for wide in [false, true] {
+            for predicted in [false, true] {
+                if predicted && (compression == 1 || compression == 32773) { continue }
+                let shape = TbShape { tiled, planes, bits, compression, predicted, big, wide }
+                let still = decode_still(tb_picture(shape), StillDecodeLimits.default())?
+                assert tb_right(still.frame, bits)
+                assert still.pages == 1 && still.color_loss is .None && still.color_profile == .None
+                tried += 1
+            }
+        } } }
+    } } }
+    assert tried == 2 * 2 * 2 * 8 * 2 * 2
+}
+
+test "tiff: alpha is found by its label among the extra samples" {
+    let limits = StillDecodeLimits.default()
+    // Red, green, blue and three extras, of which one is alpha.
+    let pixel = [100u8, 50, 25, 9, 128, 7].to_vec()
+    for (labels, want) in [([0u64, 2, 0], Rgba8.new(100, 50, 25, 128)), ([0, 1, 0], Rgba8.new(199, 100, 50, 128)), ([0, 0, 0], Rgba8.new(100, 50, 25, 255))] {
+        let entries = tb_entries(1, 1, 8, 2, 6, 1)
+        entries.push(TiffEntry { tag: 338, values: labels.to_vec() })
+        let still = decode_still(tb_file(false, false, false, entries, [pixel.clone()], 0), limits)?
+        assert still.frame.pixel(0, 0) == .Some(want) && still.source_has_alpha == (want.a != 255)
+    }
+}
+
+test "tiff: CMYK without a profile is converted plainly and says so" {
+    let limits = StillDecodeLimits.default()
+    // Paper, full black ink, full cyan, and half of everything: 255 * 0.498 * 0.498 = 63.25.
+    let inks = [0u8, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 128, 128, 128, 128].to_vec()
+    let still = decode_still(tb_file(false, false, false, tb_entries(4, 1, 8, 5, 4, 1), [move inks], 0), limits)?
+    assert still.frame.pixels == [255u8, 255, 255, 255, 0, 0, 0, 255, 0, 255, 255, 255, 63, 63, 63, 255].to_vec()
+    assert still.color_loss == .Some(.NoInkProfile) && still.color_profile == .None
+    // Deep inks round once, at the end: 32767 / 65535 * 32767 / 65535 * 255 = 63.75.
+    let deep: Vec<u8> = []
+    for _ in 0..4 { put_photo_number(mut deep, 32768, 2, true) }
+    let fine = decode_still(tb_file(true, false, false, tb_entries(1, 1, 16, 5, 4, 1), [move deep], 0), limits)?
+    assert fine.frame.pixel(0, 0) == .Some(Rgba8.new(64, 64, 64, 255))
+    // Other sets of four inks are refused.
+    let spot = tb_entries(1, 1, 8, 5, 4, 1)
+    spot.push(tb_one(332, 2))
+    assert unsupported_photo(tb_file(false, false, false, spot, [[0u8, 0, 0, 0].to_vec()], 0))
+}
+
+test "tiff: pages are counted, and a chain of directories that loops ends" {
+    for wide in [false, true] {
+        let one = tb_file(false, wide, false, tb_entries(1, 1, 8, 1, 1, 1), [[7u8].to_vec()], 0)
+        let dir = tiff_directory(one) ?? { fail tiff_bad("fixture") }
+        let size: u64 = if wide { 20 } else { 12 }
+        let head: u64 = if wide { 8 } else { 2 }
+        let link = dir.at + dir.entries * size
+        // The directory copied twice more, each pointing to the next.
+        let file = one.clone()
+        for n in 0..2 {
+            let from = if n == 0 { link } else { file.len() - if wide { 8 } else { 4 } }
+            let place: Vec<u8> = []
+            put_photo_number(mut place, file.len(), if wide { 8 } else { 4 }, false)
+            for i in 0..place.len() { file[from + i] = place[i] }
+            file.push_bytes(one[dir.at - head..one.len()])
+        }
+        let still = decode_still(file, StillDecodeLimits.default())?
+        assert still.pages == 3 && still.frame.pixels == [7u8, 7, 7, 255].to_vec()
+        // The last one points back to the first, or to itself.
+        for target in [dir.at - head, file.len() - (one.len() - dir.at + head)] {
+            let place: Vec<u8> = []
+            put_photo_number(mut place, target, if wide { 8 } else { 4 }, false)
+            let round = file.clone()
+            for i in 0..place.len() { round[round.len() - place.len() + i] = place[i] }
+            assert decode_still(round, StillDecodeLimits.default())?.pages == 3
+        }
+    }
+}
+
+test "tiff: a BigTIFF is recognised, turned and never taken for EXIF" {
+    let entries = tb_entries(3, 2, 8, 1, 1, 1)
+    entries.push(tb_one(274, 6))
+    for big in [false, true] {
+        let file = tb_file(big, true, false, entries, [[1u8, 2, 3, 4, 5, 6].to_vec()], 0)
+        assert sniff_still_format(file) == .Some(.Tiff)
+        assert shows_turned(decode_still(file, StillDecodeLimits.default())?, 6)
+        let png = png_encode_rgba8(numbered_photo(3, 2)?)?
+        assert still_orientation(spliced(png, 33, png_exif(file))) == .Normal
+        // Places of another length than 8 bytes are not allowed.
+        let odd = file.clone()
+        odd[if big { 5u64 } else { 4u64 }] = 4
+        assert refused_photo(odd)
+    }
+}
+
+test "tiff: hostile block tables are refused before any work" {
+    let limits = StillDecodeLimits.default()
+    let block = Vec.filled(256u64, 1u8)
+    // Zero, huge and missing tile sides.
+    for (w, h) in [(0u64, 16u64), (16, 0), (0x10_0001, 16), (0xffff_ffff, 0xffff_ffff)] {
+        let entries = tb_entries(16, 16, 8, 1, 1, 1)
+        entries.push(TiffEntry { tag: 322, values: [w], kind: 4 })
+        entries.push(TiffEntry { tag: 323, values: [h], kind: 4 })
+        assert refused_photo(tb_file(false, false, true, entries, [block.clone()], 0))
+    }
+    // One pixel in a tile of a gigabyte.
+    let entries = tb_entries(1, 1, 8, 1, 1, 8)
+    entries.push(TiffEntry { tag: 322, values: [32768], kind: 4 })
+    entries.push(TiffEntry { tag: 323, values: [32768], kind: 4 })
+    assert over_limit(tb_file(false, false, true, entries, [Vec.filled(2_000_000u64, 0u8)], 0), limits)
+    // A LONG8 place near the end of the number range must not wrap around.
+    let far = tb_file(false, true, false, tb_entries(1, 1, 8, 1, 1, 1), [[7u8].to_vec()], 0)
+    assert !refused_photo(far)
+    let dir = tiff_directory(far) ?? { fail tiff_bad("fixture") }
+    let field = tiff_field(far, dir, 273) ?? { fail tiff_bad("fixture") }
+    for i in 0..8 { far[field.at + i] = 0xff }
+    assert refused_photo(far)
+}
+
+test "tiff: thousands of damaged files of every layout are refused or decoded within the limits" {
+    let files: Vec<Vec<u8>> = []
+    for i in 0..16u64 {
+        let compression: u64 = match i % 4 { 0 => 1, 1 => 5, 2 => 8, _ => 32773 }
+        files.push(tb_picture(TbShape { tiled: i & 1 == 0, planes: i & 2 == 0, bits: if i & 4 == 0 { 8 } else { 16 }, compression,
+            predicted: compression == 5 || compression == 8, big: i & 8 == 0, wide: i % 3 == 0 }))
+    }
+    let limits = StillDecodeLimits.default()
+    limits.max_width = 64
+    limits.max_height = 64
+    limits.max_decoded_rgba_bytes = 64 * 64 * 4
+    limits.max_image_alloc_bytes = 256 * 1024
+    let state: u64 = 77
+    let decoded: u64 = 0
+    for round in 0..12_000u64 {
+        let file = files[round % files.len()].clone()
+        for _ in 0..1 + next_damage(mut state, 5) {
+            // The directory is at the end, and holds what is worth damaging.
+            let span = min_u64(file.len(), if next_damage(mut state, 3) == 0 { file.len() } else { 260 })
+            let at = file.len() - 1 - next_damage(mut state, span)
+            file[at] = match next_damage(mut state, 4) { 0 => 0u8, 1 => 0xff, 2 => file[at] ^ 1, _ => next_damage(mut state, 256).to_u8() }
+        }
+        let before = std.perf.heap_bytes()
+        let result = try decode_still(file, limits)
+        // Rasters, scratch and tables; a claim that got through would be far larger.
+        assert std.perf.heap_bytes() - before < 4 * 1024 * 1024
+        if result is .Ok(still) {
+            assert still.frame.width <= 64 && still.frame.height <= 64
+            decoded += 1
+        }
+    }
+    // Both outcomes are common, so the files are neither all broken nor hardly touched.
+    assert decoded > 1000 && decoded < 11_000
+}

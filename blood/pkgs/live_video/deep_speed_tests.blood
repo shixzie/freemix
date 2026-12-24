@@ -1,0 +1,127 @@
+namespace freemix.live_video
+
+// The fast ways of the linear renderer against the slow ones they replaced.
+
+priv fn ds_picture(w: u64, h: u64) -> freemix.compositor.FloatPicture {
+    let data: Vec<f32> = []
+    for y in 0..h { for x in 0..w {
+        // Black, white, highlights, excursions, soft and clear pixels.
+        let a: f32 = if (x + y) % 13 == 0 { 0.0 } else if (x + y) % 7 == 0 { 0.4 } else { 1.0 }
+        for k in 0..3u64 { data.push(((x * 37 + y * 101 + k * 17) % 1201).to_f32() / 1000.0 * a - (if x % 31 == 5 { 0.02f32 } else { 0.0f32 })) }
+        data.push(a)
+    } }
+    freemix.compositor.FloatPicture { width: w, height: h, data: move data }
+}
+
+priv fn ds_code(data: [u8], p: freemix.types.PixelFormat, i: u64) -> i64 {
+    if p == .P010 { (data[i * 2].to_u64() | (data[i * 2 + 1].to_u64() << 8)).to_i64() >> 6 } else { data[i].to_i64() }
+}
+
+test "deep speed: the fast writer gives the codes of the exact one, or once in a thousand its neighbour" {
+    provide { Bands.Inline } {
+        for (w, h) in [(64u64, 36u64), (33, 17), (1, 1)] {
+            let p = ds_picture(w, h)
+            let c = Canvas { width: w, height: h, design: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FPS_25, frame: 3 }
+            for color in [FULL_709, DEEP_SDR, DEEP_HLG, DEEP_PQ] {
+                for pixel in [freemix.types.PixelFormat.Rgba8, .P010] {
+                    for siting in [freemix.video.ChromaSiting.Left, .Center] {
+                        for dither in [false, true] {
+                            let options = FloatOptions { pixel, color, dither, siting }
+                            let fast = float_write(c, options, p)?
+                            let slow = float_write_exact(c, options, p)?
+                            assert fast.format == slow.format && fast.pts_ns == slow.pts_ns && fast.duration_ns == slow.duration_ns
+                            assert fast.data.len() == slow.data.len()
+                            let count = if pixel == .P010 { fast.data.len() / 2 } else { fast.data.len() }
+                            let other: u64 = 0
+                            for i in 0..count {
+                                let off = (ds_code(fast.data, pixel, i) - ds_code(slow.data, pixel, i)).abs()
+                                assert off <= 1
+                                if off != 0 { other += 1 }
+                            }
+                            assert other <= count / 1000 + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "deep speed: a mapped picture and the float output match the exact writer" {
+    provide { Bands.Inline } {
+        let p = ds_picture(48, 26)
+        let c = Canvas { width: 48, height: 26, design: freemix.types.VideoDimensions { width: 48, height: 26 }, rate: freemix.types.FPS_25, frame: 3 }
+        let options = FloatOptions { tone_map: .HdrToSdr { source: .Pq, source_peak_nits: 1000.0, target_peak_nits: 100.0 } }
+        let fast = float_write(c, options, p)?
+        let slow = float_write_exact(c, options, p)?
+        for i in 0..fast.data.len() { assert (fast.data[i].to_i64() - slow.data[i].to_i64()).abs() <= 1 }
+        let raw = FloatOptions { pixel: .Rgba32F }
+        let a = float_write(c, raw, p)?
+        let b = float_write_exact(c, raw, p)?
+        for i in 0..48u64 * 26 * 4 {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(a.data, i * 4))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(b.data, i * 4))
+            assert (x - y).abs() <= 1.0e-5
+        }
+    }
+}
+
+test "deep speed: the first layer drawn in its own picture has the bits of painting it on the background" {
+    provide { Bands.Inline } {
+        let run = float_run(live_float())
+        let c = Canvas { width: 40, height: 22, design: freemix.types.VideoDimensions { width: 40, height: 22 }, rate: freemix.types.FPS_25, frame: 0 }
+        for gain in [1.0f32, 0.37] {
+            let p = ds_picture(40, 22)
+            let painted = float_solid(run, c, 90, 30, 200, 180)?
+            float_paint(c, mut painted, full_layer(c), p, gain)?
+            assert freemix.compositor.float_covers(full_layer(c), p, 40, 22)
+            freemix.compositor.float_under(mut p.data, float_color(run, 90, 30, 200, 180), gain)
+            assert p == painted
+        }
+        let moved = full_layer(c)
+        moved.translation_x = 1
+        assert !freemix.compositor.float_covers(moved, ds_picture(40, 22), 40, 22)
+        assert !freemix.compositor.float_covers(full_layer(c), ds_picture(39, 22), 40, 22)
+    }
+}
+
+test "deep speed: one thread and the pool draw the same bytes, also in buffers with older pictures in them" {
+    provide { std.tasks.PoolTasks } {
+        provide { Raster.Cpu, Bands.Pooled } {
+            for virtual in [false, true] {
+                let (show, project) = db_show(96, 54, virtual, true)?
+                for pixel in [freemix.types.PixelFormat.Ayuv64, .P010, .Rgba8, .Rgba64] {
+                    let sources = [db_clip(2, pixel, 96, 54, DEEP_HLG), db_clip(4, pixel, 96, 54, freemix.types.BT709_LIMITED)]
+                    let pooled = Cache.new()
+                    pooled.linear.enabled = true
+                    let single = Cache.new()
+                    single.linear.enabled = true
+                    // The second size leaves its buffers among those of the first.
+                    for (w, h) in [(96u64, 54u64), (101, 57), (96, 54)] {
+                        for options in [deep_options(DEEP_PQ), live_float()] {
+                            let a = render_deep_on(mut pooled, show, project, sources, .Bus(.Program), w, h, options)?
+                            let b = render_deep(mut single, show, project, sources, .Bus(.Program), w, h, options)?
+                            assert a == b
+                        }
+                    }
+                    assert pooled.linear.fallbacks == 0 && single.linear.fallbacks == 0
+                }
+            }
+        }
+    }
+}
+
+test "deep speed: a kept buffer goes to one picture at a time, and only at its own size" {
+    provide { std.tasks.PoolTasks } {
+        provide { Bands.Pooled } {
+            Bands.give(Vec.filled(20_000, 1.0f32))
+            assert Bands.take(20_004)[0] == 0.0
+            assert Bands.take(20_000)[0] == 1.0
+            assert Bands.take(20_000)[0] == 0.0
+            for i in 0..SPARE_PICTURES + 5 { Bands.give(Vec.filled(20_000 + i, 1.0f32)) }
+            // The oldest are gone.
+            assert Bands.take(20_004)[0] == 0.0
+            assert Bands.take(20_005)[0] == 1.0
+        }
+    }
+}

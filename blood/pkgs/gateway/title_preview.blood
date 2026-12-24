@@ -109,7 +109,7 @@ priv fn preview_panel(es: bool) -> str {
 
 /// Fixed text: the policy names it by its hash.
 priv const PREVIEW_SCRIPT: str = r##"(()=>{'use strict';
-const es=document.documentElement.lang==='es',t=(en,sp)=>es?sp:en,$=id=>document.getElementById(id);
+const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
 const box=$('preview'),img=$('preview-image'),note=$('preview-note'),form=document.querySelector("form[action^='/titles/action']");
 if(!box||!form)return;
 const input=new URL(form.action).searchParams.get('input');

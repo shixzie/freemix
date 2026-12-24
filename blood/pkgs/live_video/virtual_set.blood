@@ -58,7 +58,7 @@ priv fn set_cut(move f: freemix.types.RawVideo, x: (u64, u64, f32, f32), y: (u64
 // A turned layer is drawn on an empty canvas first and cut out by the bounds
 // of its footprint, so that its floor line is still its own.
 priv fn set_turned(c: Canvas, layer: freemix.model.Layer, f: freemix.types.RawVideo) -> Option<SetPicture>
-    needs { Raster } fails { VideoError } {
+    needs { Raster, Bands } fails { VideoError } {
     let spec = layer_spec(c, 0, layer)
     spec.opacity_bp = 10_000
     let alone = new_scene(c, freemix.compositor.Rgba8.transparent())?
@@ -102,13 +102,13 @@ priv fn set_picture(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, layer: freemix.model.Layer,
     corners: Option<freemix.model.VirtualSetCorners>, depth: u64,
-) -> Option<SetPicture> needs { Raster } fails { VideoError } {
+) -> Option<SetPicture> needs { Raster, Bands } fails { VideoError } {
     let source = match layer.source {
         .Input { id } => source_frame(mut cache, c, show, project, sources, id, depth + 1)?
         .Scene { id } => scene_frame(mut cache, c, show, project, sources, id, depth + 1)?
     }
     let ready = prepared_owned(mut cache, c, show, project, sources, layer, move source, depth)?
-    let f = graded_layer(mut cache, show, scene, layer.id, move ready)?
+    let f = graded_layer(mut cache, show, scene, layer.id, move ready, .Some(c))?
     if corners is .Some(at) { return .Some(SetPicture { plane: freemix.virtualset.saved_plane(at), frame: move f }) }
     let g = layer.geometry
     if g.rotation != .Deg0 || g.tilt_millidegrees != 0 { return set_turned(c, layer, f)? }
@@ -159,7 +159,7 @@ priv fn set_part(
 priv fn virtual_set_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], set: freemix.model.VirtualSet, cameras: [freemix.virtualset.SetCamera], depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let .Some(index) = show.scene_index(set.scene) else { fail VideoError.MissingScene(set.scene.value) }
     // A project may reach this point unchecked.
@@ -221,12 +221,12 @@ priv fn set_pixels(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtua
 /// `set_cut` for a picture of light.
 priv fn set_light_cut(
     move p: freemix.compositor.FloatPicture, x: (u64, u64, f32, f32), y: (u64, u64, f32, f32),
-) -> Option<(freemix.virtualset.NormalizedPlane, freemix.compositor.FloatPicture)> {
+) -> Option<(freemix.virtualset.NormalizedPlane, freemix.compositor.FloatPicture)> needs { Bands } {
     let plane = freemix.virtualset.NormalizedPlane.rectangle(x.2, y.2, x.3, y.3)
     if !plane.is_valid() { return .None }
     if x.0 == 0 && y.0 == 0 && x.1 == p.width && y.1 == p.height { return .Some((plane, move p)) }
     let area = freemix.compositor.CropRect.new(x.0, y.0, x.1 - x.0, y.1 - y.0)
-    .Some((plane, float_resize(p, area, area.width, area.height)))
+    .Some((plane, float_resized(move p, area, area.width, area.height)))
 }
 
 /// `set_picture` in light.
@@ -234,19 +234,20 @@ priv fn set_light(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, layer: freemix.model.Layer,
     corners: Option<freemix.model.VirtualSetCorners>, depth: u64,
-) -> Option<(freemix.virtualset.NormalizedPlane, freemix.compositor.FloatPicture)> fails { VideoError } {
+) -> Option<(freemix.virtualset.NormalizedPlane, freemix.compositor.FloatPicture)> needs { Bands } fails { VideoError } {
     let source = match layer.source {
         .Input { id } => float_source(mut cache, mut run, c, show, project, sources, id, depth + 1)?
         .Scene { id } => float_scene(mut cache, mut run, c, show, project, sources, id, depth + 1)?
     }
     let p = float_prepared(mut cache, mut run, c, show, project, sources, layer, move source, depth)?
-    p = float_layer_grade(mut cache, run, show, scene, layer.id, move p)?
+    p = float_layer_grade(mut cache, run, show, scene, layer.id, move p, .Some(c))?
     if corners is .Some(at) { return .Some((freemix.virtualset.saved_plane(at), move p)) }
     let g = layer.geometry
     if g.rotation != .Deg0 || g.tilt_millidegrees != 0 {
         let spec = layer_spec(c, 0, layer)
         let placed = float_solid(run, c, 0, 0, 0, 0)?
         float_paint(c, mut placed, spec, p, 1.0)?
+        float_done(move p)
         let .Some((x, y)) = turned_bounds(c, layer, spec) else { return .None }
         return set_light_cut(move placed, x, y)
     }
@@ -260,7 +261,7 @@ priv fn set_light(
 priv fn float_virtual_set(
     mut cache: Cache, run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], set: freemix.model.VirtualSet, cameras: [freemix.virtualset.SetCamera], depth: u64,
-) -> freemix.compositor.FloatPicture fails { VideoError } {
+) -> freemix.compositor.FloatPicture needs { Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let run = run.clone()
     let .Some(index) = show.scene_index(set.scene) else { fail VideoError.MissingScene(set.scene.value) }
@@ -302,8 +303,11 @@ priv fn float_virtual_set(
         freemix.virtualset.plan_frame(freemix.virtualset.LayerStack.new(parts)?, camera,
             freemix.virtualset.OutputSize.new(c.width, c.height)?, now)?
     } catch { _ => fail set_refused() }
-    let data = freemix.virtualset.composite_light(plan, pictures) catch { _ => fail set_refused() }
-    freemix.compositor.FloatPicture { width: c.width, height: c.height, data: move data }
+    let ready = freemix.virtualset.LightPlan.new(plan, pictures) catch { _ => fail set_refused() }
+    let out = float_blank(c.width, c.height)
+    let _ = Bands.rows(mut out.data, c.width, .Set { plan: ready, sources: pictures })
+    while !pictures.is_empty() { Bands.give((pictures.pop() catch { _ => break }).into_pixels()) }
+    move out
 }
 
 priv fn push_light(
@@ -319,7 +323,7 @@ pub fn render_virtual_set(
     set: freemix.model.VirtualSet, cameras: [freemix.virtualset.SetCamera], width: u64, height: u64,
 ) -> freemix.types.RawVideo fails { VideoError } {
     let c = begin(mut cache, show, project, width, height)?
-    let out = provide { Raster.Cpu } { virtual_set_frame(mut cache, c, show, project, sources, set, cameras, 0)? }
+    let out = provide { Raster.Cpu, Bands.Inline } { virtual_set_frame(mut cache, c, show, project, sources, set, cameras, 0)? }
     over_black(mut out.data)
     stamp(c, mut out)
     move out

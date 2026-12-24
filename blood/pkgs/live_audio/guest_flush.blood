@@ -26,6 +26,7 @@ pub fn LiveAudio.flush_source(mut a: LiveAudio, input: freemix.types.InputId) ->
     while fresh.try_pop() is .Some((k, processor)) {
         a.channels[k].alignment.reset()
         a.channels[k].processor = move processor
+        a.channels[k].swap = .None
         // Nor does the old voice keep its hold on the group's gain.
         rest_strip(mut a.automix.strips[k])
     }

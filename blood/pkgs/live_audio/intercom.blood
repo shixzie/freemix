@@ -1,0 +1,127 @@
+namespace freemix.live_audio
+
+// Intercom channels in the mixer (AU-008).
+//
+//   strips keyed to a channel --+--> the channel's own line --> an output, a page
+//   the producer's microphone --+--> lines of the guests who are its members
+//
+// A channel is one more return line, so everything in `talkback.blood` holds:
+// talk is added after the tick, to private blocks, and reaches no bus. An
+// output changes only if the project says that it carries a channel.
+//
+// A keyed strip is heard before its delay, processing, fader and mute: in the
+// same tick, 0 samples later than Program has it, and also while it is off air.
+
+/// Keys of lines and talkers here. Guests count up from 2.
+pub const INTERCOM_LINES: u64 = 1_099_511_627_776
+priv const INTERCOM_TALKERS: u64 = 2_199_023_255_552
+
+/// The return line of a channel, for `Returns.block` and `Returns.report`.
+pub fn intercom_line(channel: u8) -> u64 { INTERCOM_LINES + channel.to_u64() }
+
+priv struct CarriedOutput {
+    id: freemix.types.OutputId
+    samples: Vec<f32>
+    fresh: bool = false
+}
+
+/// Somebody at the desk who talks to whole channels. Their sound is among the
+/// talk blocks under `key`.
+@derive(Eq, Show)
+pub struct IntercomCaller {
+    pub key: u64
+    pub channels: Vec<u8> = []
+}
+
+priv fn intercom_plan(c: freemix.model.IntercomChannel) -> ReturnPlan {
+    let source: ReturnSource = match c.feed { .Silent => .Silent, .Master => .Master, .Aux { bus } => .Aux { bus: bus.to_u64() } }
+    ReturnPlan {
+        key: intercom_line(c.number), voice: c.listener, source, gain_millidb: c.feed_gain_millidb,
+        talk_gain_millidb: c.talk_gain_millidb, dim: c.dim,
+    }
+}
+
+/// Whether the strip in row `k` carries the voice of whoever hears the line.
+priv fn own_voice(a: LiveAudio, plan: ReturnPlan, k: u64) -> bool {
+    let .Some(id) = plan.voice else { return false }
+    if !(a.channels.any { ch => ch.id == id }) { return false }
+    excludes(.Some(exclusion(a.channels, id)), a.channels[k].heard, a.channels[k].patch.reads)
+}
+
+priv fn add_route(mut routes: Vec<TalkRoute>, talker: u64, line: u64) {
+    let route = TalkRoute { talker, line }
+    if talker != line && !(routes.any { r => r == route }) { routes.push(route) }
+}
+
+/// Mono, half of both sides, so a mono source keeps its level.
+priv fn strip_talk(a: LiveAudio, show: freemix.engine.ShowState, k: u64, sources: [SourceBlock]) -> Vec<f32> fails { RenderError } {
+    let both = a.source_samples(show, show.inputs[k].id, sources)?
+    let mono: Vec<f32> = Vec.with_capacity(both.len() / 2)
+    for f in 0..both.len() / 2 { mono.push((both[2*f] + both[2*f+1]) * 0.5) }
+    move mono
+}
+
+/// `render_with_returns` with the show's intercom channels. `plans`, `routes`
+/// and `talk` are those of the guests and the producer. Call it in every tick
+/// with the same `r`, also without any channel. A plan that cannot be used
+/// ends every line; an output that carries a channel is silent then and never
+/// falls back to Program.
+pub fn LiveAudio.render_with_intercom(mut a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState,
+    sources: [SourceBlock], tracks: [StingerSound], mut phones: Vec<Headphones>, mut r: Returns, plans: [ReturnPlan],
+    routes: [TalkRoute], talk: [TalkBlock], caller: Option<IntercomCaller> = .None) -> RenderReport fails { RenderError } {
+    if !a.matches_inputs(show) {
+        for h in mut phones { drop_headphones(mut h) }
+        fail RenderError.Topology
+    }
+    let lines = plans.to_vec()
+    let ways = routes.to_vec()
+    let sound: Vec<TalkBlock> = []
+    let heard: Vec<u64> = []
+    for c in show.intercom {
+        let plan = intercom_plan(c)
+        lines.push(plan)
+        if caller is .Some(desk) && desk.channels.contains(c.number) {
+            add_route(mut ways, desk.key, plan.key)
+            for m in c.members {
+                if m.muted { continue }
+                for guest in plans { if guest.voice == .Some(m.input) { add_route(mut ways, desk.key, guest.key) } }
+            }
+        }
+        for key in freemix.engine.intercom_talkers(show, c.number) {
+            let .Some(k) = show.input_index(key.input) else { continue }
+            let talker = INTERCOM_TALKERS + k
+            if !heard.contains(k) {
+                // A source without sound now must not cost the others theirs.
+                let .Ok(samples) = (try strip_talk(a, show, k, sources)) else { continue }
+                sound.push(TalkBlock { key: talker, samples: move samples })
+                heard.push(k)
+            }
+            if !own_voice(a, plan, k) { add_route(mut ways, talker, plan.key) }
+            for m in c.members {
+                if m.muted { continue }
+                for guest in plans { if guest.voice == .Some(m.input) && !own_voice(a, guest, k) { add_route(mut ways, talker, guest.key) } }
+            }
+        }
+    }
+    for block in talk { sound.push(TalkBlock { key: block.key, samples: block.samples.clone() }) }
+    if (try r.set(lines, ways)).is_err() { r.clear() }
+    let report = a.render_with_returns(p, show, sources, tracks, mut phones, mut r, sound)?
+    carry_outputs(mut a, show, r)
+    report
+}
+
+priv fn carry_outputs(mut a: LiveAudio, show: freemix.engine.ShowState, r: Returns) {
+    a.carried.retain { c => show.intercom.any { x => x.output == .Some(c.id) } }
+    for c in show.intercom {
+        let .Some(id) = c.output else { continue }
+        let at = 0u64
+        while at < a.carried.len() && a.carried[at].id != id { at += 1 }
+        if at == a.carried.len() { a.carried.push(CarriedOutput { id, samples: zeros(a.block.len()) }) }
+        if a.carried[at].samples.len() < a.length { a.carried[at].samples = zeros(a.block.len()) }
+        for i in 0..a.length { a.carried[at].samples[i] = 0.0 }
+        if r.block(intercom_line(c.number), 0) is .Some(block) && block.len() == a.length {
+            for i in 0..a.length { a.carried[at].samples[i] = block[i] }
+        }
+        a.carried[at].fresh = true
+    }
+}

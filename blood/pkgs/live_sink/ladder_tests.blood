@@ -1,0 +1,79 @@
+namespace freemix.live_sink
+
+/// Sound alone and two pictures at 30000/1001.
+priv fn abr_ladder() -> RenditionLadder {
+    let l = rendition_ladder()
+    l.rungs = [
+        Rendition.sound(96),
+        Rendition { width: 64, height: 64, video_kbps: 300, audio_kbps: 0 },
+        Rendition { width: 128, height: 128, video_kbps: 900, audio_kbps: 0 },
+    ]
+    move l
+}
+
+test "abr ladder: segment boundaries are whole frames at every rate, near and far" {
+    for (num, den, seconds) in [(25u64, 1u64, 2u64), (30_000, 1001, 2), (60_000, 1001, 1), (24_000, 1001, 3), (50, 1, 10)] {
+        for n in [0u64, 1, 2, 17, 1000, 43_199, 1_000_000] {
+            let at = rung_boundary(n, seconds, num, den)
+            assert rung_segment_at(at, seconds, num, den) == .Some(n) && rung_segment_at(at + 1, seconds, num, den) is .None
+            // Never before the segment's time, and less than a frame after it.
+            assert at * den >= n * seconds * num && at * den < n * seconds * num + num && (at == 0 || (at - 1) * den < n * seconds * num)
+        }
+    }
+}
+
+test "abr ladder: sound is one rung of its own, or every rung has it" {
+    check_renditions(abr_ladder())?
+    let late = abr_ladder()
+    late.rungs = [late.rungs[1], late.rungs[0], late.rungs[2]]
+    let twice = abr_ladder()
+    twice.rungs[1] = Rendition.sound(64)
+    let mixed = abr_ladder()
+    mixed.rungs[2].audio_kbps = 128
+    let silent = abr_ladder()
+    silent.rungs = [silent.rungs[1], silent.rungs[2]]
+    for l in [late, twice, mixed, silent] { assert rendition_refused(l) }
+}
+
+test "abr ladder: each part is encoded once, and what a rung does not carry is still read" {
+    let l = abr_ladder()
+    let sound = sink_args(l.spec(0), .None)?
+    assert !sound.contains("-c:v libx264") && !sound.contains("libx264") && has_pair(sound.view_of(), "-b:a", "96k")
+    assert has_pair(sound.view_of(), "-video_size", "16x16") && has_pair(sound.view_of(), "-hls_time", "2")
+    let picture = sink_args(l.spec(1), .None)?
+    assert !picture.contains("aac") && picture.contains("libx264") && picture[picture.len() - 1] == "-"
+    assert has_pair(picture.view_of(), "-s", "64x64") && has_pair(picture.view_of(), "-video_size", "128x128")
+}
+
+test "abr ladder: an encoder that starts late is told its place in the show" {
+    let spec = abr_ladder().spec(2)
+    // Segment 1 begins at two seconds, and its first frame 2 ms later.
+    spec.rung = .Some(SinkRung { parts: .Picture, first_frame: 60, first_segment: 1 })
+    let args = sink_args(spec, .None)?
+    assert has_pair(args.view_of(), "-itsoffset", "2.002000") && has_pair(args.view_of(), "-start_number", "1")
+    assert has_pair(args.view_of(), "-force_key_frames", "expr:gte(t+0.002001,n_forced*2)")
+    assert has_pair(args.view_of(), "-fps_mode", "passthrough") && !args.contains("-r")
+    spec.rung = .Some(SinkRung { parts: .Picture, first_frame: 61, first_segment: 1 })
+    assert (try check_sink_spec(spec)).is_err()
+    spec.rung = .Some(SinkRung { first_frame: 60, first_segment: 1 })
+    spec.target = .Cmaf { dir: "/x" }
+    assert (try check_sink_spec(spec)).is_err()
+}
+
+test "abr ladder: a lost rung comes back with the first tick of a segment and disturbs nobody" {
+    let calls = RenditionTrouble { dying: 2 }
+    provide { RenditionScript(calls) } {
+        let g = RenditionGroup.start(rendition_ladder())?
+        assert rendition_run(mut g, 0, 5) == 5
+        g.poll()
+        assert g.live() == 2 && g.status()[1].end is .Some(.Failed { .. })
+        assert !g.rejoin(0) && !g.rejoin(9) && g.rejoin(1) && g.status()[1].returning
+        // Frames 5 to 59 are the rest of segment 0.
+        assert rendition_run(mut g, 5, 55) == 55 && g.live() == 2
+        assert rendition_run(mut g, 60, 3) == 3
+        g.poll()
+        let st = g.status()
+        assert g.live() == 3 && st[1].restarts == 1 && st[1].ticks == 3 && !st[1].returning && st[1].end is .None
+        assert st[0].ticks == 63 && st[2].ticks == 63 && st[0].restarts == 0 && g.counts().dropped == 0
+    }
+}

@@ -24,8 +24,9 @@ priv struct TplSvgPart { name: str, x: i32, y: i32, width: u32, height: u32, svg
 @derive(Eq, Show)
 priv struct TplSvgRead { name: str = "", parts: Vec<TplSvgPart> = [], left: Vec<str> = [], why: str = "" }
 
-/// Room for the names, places and styles around the drawings.
-priv const TPL_SVG_ROOM: u64 = 40 * 1024
+/// What the elements of one drawing may take as text. The rest of the longest
+/// list of edits, and of the longest design, is for what is around them.
+priv const TPL_SVG_ROOM: u64 = 240 * 1024
 priv const TPL_SVG_PARTS: u64 = 60
 priv const TPL_SVG_WORDS: u64 = 6
 
@@ -132,7 +133,7 @@ priv fn tpl_svg_open(path: str, width: u32, height: u32) -> TplSvgRead needs { s
 priv fn tpl_svg_name(path: str) -> str {
     let parts = path.split("/")
     let file = parts[parts.len() - 1].clone()
-    if file.len() > 4 && file[file.len() - 4..file.len()] is ".svg" | ".SVG" | ".Svg" { file = file[0..file.len() - 4].clone() }
+    if file.len() > 4 && (file.ends_with(".svg") || file.ends_with(".SVG") || file.ends_with(".Svg")) { file = file[0..file.len() - 4].clone() }
     if tpl_label(file) { file } else { "Drawing" }
 }
 
@@ -146,12 +147,15 @@ priv fn tpl_svg_parts(data: [u8], width: u32, height: u32) -> TplSvgRead {
         }
         let out = TplSvgRead {}
         let bytes: u64 = 0
+        let most: u64 = 0
         for e in layers.elements {
             let .Drawing { svg } = e.kind else { continue }
-            bytes += std.json.encode(svg).len() + 600
+            let size = std.json.encode(svg).len()
+            bytes += size + 600
+            most = std.num.max(most, size)
             out.parts.push(TplSvgPart { name: e.name.clone(), x: e.bounds.x, y: e.bounds.y, width: e.bounds.width, height: e.bounds.height, svg: svg.clone() })
         }
-        if out.parts.is_empty() || out.parts.len() > TPL_SVG_PARTS || bytes > TPL_SVG_ROOM { continue }
+        if out.parts.is_empty() || out.parts.len() > TPL_SVG_PARTS || bytes > TPL_SVG_ROOM || most > freemix.protocol.MAX_DESIGN_DRAWING_BYTES { continue }
         for w in layers.warnings {
             let word = w.word()
             if !out.left.contains(word) { out.left.push(word) }

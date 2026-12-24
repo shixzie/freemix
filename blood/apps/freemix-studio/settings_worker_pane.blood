@@ -6,7 +6,7 @@ namespace freemix_studio_main
 /// Once per pass on every page. `shown`: the page is on screen and the window
 /// can be seen. `epoch` is `NativeFeed.epoch`.
 priv fn settings_mount_turn(mut p: SettingsPane, mut m: SettingsMount, view: freemix.studio_admin.OutputView, epoch: u64, shown: bool, now_ms: u64,
-    w: SettingsWires, board: std.sync.Channel<BoardJob>) needs { OutputKit } {
+    w: SettingsWires, board: std.sync.Channel<BoardJob>) needs { OutputKit, StudioWords } {
     if shown && !m.readonly { settings_pane_collect(p, mut m.desk) }
     while w.replies.try_recv() is .Ok(reply) {
         let d = settings_mount_data(m, view)

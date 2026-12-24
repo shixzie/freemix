@@ -1,0 +1,30 @@
+namespace freemix.server
+
+priv layer PagedPageFake: ProductionHost needs { ProductionHost } {
+    fn paged_page(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
+        assert caller.role is .Admin | .Operator
+        // Page nine is a host that lies about its count.
+        let slide = freemix.protocol.PagedSlide { current: 1, count: 3, title: "Prices", notes: "Say\nthis", next: "End" }
+        .Some(.Ok(freemix.protocol.PagedPageMessage { request_id: request.request_id.clone(), input: request.input, page: request.page, content: .Slide(slide) }))
+    }
+    ..
+}
+
+test "presentation input: only operators and administrators read presenter notes, and a wrong answer is not passed on" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } { provide { PagedPageFake } {
+        for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Audio, .Replay, .Viewer] {
+            for page in [1u32, 9] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                let _ = take_outbound(mut core, id)
+                let ask: freemix.protocol.ClientMessage = .PagedPageRequest(freemix.protocol.PagedPageRequest {
+                    request_id: "q", input: freemix.protocol.WireInputId { value: 4 }, page, thumbnail: false, slide: .Some(.Page)
+                })
+                let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1)
+                let line = take_outbound(mut core, id).lines[0].clone()
+                assert line.contains("Prices") == (page == 1 && role is .Admin | .Operator)
+            }
+        }
+    } }
+}

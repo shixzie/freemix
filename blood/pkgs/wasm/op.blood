@@ -208,6 +208,9 @@ pub enum WasmOp {
     MemoryGrow
     MemoryCopy
     MemoryFill
+    /// `memory.init`, `data.drop`, `table.init`, `elem.drop` and `table.copy`:
+    /// the low half of `imm` is the number behind 0xfc, the high one a segment.
+    Bulk
     Jump
     BranchIf
     BranchIfNot

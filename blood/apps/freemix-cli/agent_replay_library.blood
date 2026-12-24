@@ -1,0 +1,207 @@
+namespace freemix_cli_main
+
+// How agents organise replay: tags, marks and bins, reels made from a filter,
+// and the music under a reel. Events, bins and reels are named by IDs that
+// never come to mean another one; music changes name the version that was read.
+
+priv fn agent_filter_params(mut out: Vec<AgentParam>) {
+    out.push(agent_param("text", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "Part of the name or of a tag, in any case.", true))
+    out.push(agent_param("tags", .Array { limit: freemix.protocol.MAX_REPLAY_TAGS }, "Tags that an event must all have.", true))
+    out.push(agent_param("bin", .Id, "Bin ID from replay.bins.", true))
+    out.push(agent_param("angle", .Id, "Input ID that must be among the event's angles.", true))
+    out.push(agent_param("rating", .Int { low: 1, high: freemix.protocol.MAX_REPLAY_RATING.to_i64() }, "At least this many stars.", true))
+    out.push(agent_param("colour", .Choice(agent_colours()), "The event's colour.", true))
+    out.push(agent_param("keeper", .Flag, "Only keepers, or only others.", true))
+    out.push(agent_param("from", .Counter, "Events that show anything at or after this frame.", true))
+    out.push(agent_param("to", .Counter, "Events that show anything before this frame.", true))
+}
+
+priv fn agent_colours() -> Vec<str> { freemix.protocol.REPLAY_COLOURS.to_vec() }
+
+priv fn agent_replay_library_specs(mut out: Vec<AgentSpec>) {
+    let most = freemix.protocol.MAX_REPLAY_EVENTS
+    let events = agent_param("events", .Array { limit: most }, "Event IDs from replay.events.")
+    let some_events = agent_param("events", .Array { limit: most }, "Event IDs from replay.events.", true)
+    let some_reels = agent_param("reels", .Array { limit: freemix.protocol.MAX_REELS }, "Reel IDs from reels.list.", true)
+    let tags = freemix.protocol.MAX_REPLAY_TAGS
+    let bin = agent_param("bin", .Id, "Bin ID from replay.bins.")
+    let name = agent_param("name", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "Bin name, used once.")
+    out.push(agent_spec("replay.bins", "Bins with the IDs of their events. reels.list tells the bins of reels.", .Viewer, "inspect", false))
+    out.push(agent_spec("replay.tagEvents", "Add and remove tags of events. An event has at most 8.", .Replay, "replay", true, [
+        events.clone(), agent_param("add", .Array { limit: tags }, "Tags to add.", true), agent_param("remove", .Array { limit: tags }, "Tags to remove.", true),
+    ]))
+    out.push(agent_spec("replay.markEvents", "Rate, colour or keep events. What is omitted stays.", .Replay, "replay", true, [
+        events, agent_param("rating", .Int { low: 0, high: freemix.protocol.MAX_REPLAY_RATING.to_i64() }, "Stars, or 0 for unrated.", true)
+        agent_param("colour", .Choice(agent_mark_colours()), "A colour, or none.", true), agent_param("keeper", .Flag, "Whether it is a keeper.", true),
+    ]))
+    out.push(agent_spec("replay.setMainAngle", "Choose the angle that an event plays unless another is asked for.", .Replay, "replay", true, [
+        agent_param("event", .Id, "Event ID from replay.events."), agent_param("angle", .Id, "Input ID among the event's angles."),
+    ]))
+    out.push(agent_spec("replay.addBin", "Add an empty bin for events and reels.", .Replay, "replay", true, [name.clone()]))
+    out.push(agent_spec("replay.renameBin", "Rename a bin.", .Replay, "replay", true, [bin.clone(), name]))
+    out.push(agent_spec("replay.deleteBin", "Delete a bin. Its events and reels stay, and reels.undo brings it back.", .Replay, "replay", true, [bin.clone()]))
+    out.push(agent_spec("replay.placeInBin", "Put events and reels in a bin, and take them out of 'from' if given.", .Replay, "replay", true, [
+        bin.clone(), some_events.clone(), some_reels.clone(), agent_param("from", .Id, "Bin ID to move them out of.", true),
+    ]))
+    out.push(agent_spec("replay.takeFromBin", "Take events and reels out of a bin.", .Replay, "replay", true, [bin, some_events, some_reels]))
+    let build: Vec<AgentParam> = [
+        agent_param("reel", .Id, "'next_id' from reels.list."), agent_param("name", .Text { bytes: freemix.protocol.MAX_REEL_NAME_BYTES }, "Reel name.")
+        agent_param("play", .Id, "Input ID of the angle to use for events that have it. Else their main angle.", true)
+        agent_param("speed", .Int { low: 25, high: 100 }, "Percent: 25, 50, 75 or 100. 100 by default.", true)
+        agent_param("dissolve", .Int { low: 0, high: freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64() }, "Frames of every dissolve, 0 by default.", true)
+    ]
+    agent_filter_params(mut build)
+    out.push(agent_spec("reels.build", "Make a new reel from every event that matches now, oldest first. Refused if none matches. Filters are those of replay.events.",
+        .Graphics, "replay", true, build))
+    let ms = freemix.protocol.MAX_REEL_MUSIC_MS.to_i64()
+    let fade = freemix.protocol.MAX_REEL_FADE_MS.to_i64()
+    let reel = agent_param("reel", .Id, "Reel ID from reels.list.")
+    let print = agent_param("fingerprint", .Text { bytes: 20 }, "The reel's fingerprint from the reels.get it was read from.")
+    out.push(agent_spec("reels.setMusic", "Put music under a reel for its exports, in place of any other. It is ducked while a clip's own sound plays.",
+        .Graphics, "replay", true, [
+            reel.clone(), print.clone(), agent_param("file", .Text { bytes: 512 }, "/music/ and the file's place in the daemon's music directory.")
+            agent_param("level", .Int { low: 0, high: 100 }, "Percent, 80 by default.", true)
+            agent_param("duck", .Int { low: 0, high: 100 }, "Percent of the level under clip sound, 25 by default. 100 does not duck.", true)
+            agent_param("in_ms", .Int { low: 0, high: ms }, "Where in the file it starts, 0 by default.", true)
+            agent_param("out_ms", .Int { low: 1, high: ms }, "Where in the file it ends. The file's end by default.", true)
+            agent_param("fade_in_ms", .Int { low: 0, high: fade }, "0 by default.", true), agent_param("fade_out_ms", .Int { low: 0, high: fade }, "1000 by default.", true)
+            agent_param("repeat", .Flag, "Play it again until the reel ends.", true),
+        ]))
+    out.push(agent_spec("reels.removeMusic", "Take the music from under a reel.", .Graphics, "replay", true, [reel, print]))
+}
+
+priv fn agent_mark_colours() -> Vec<str> {
+    let out = agent_colours()
+    out.push("none")
+    out
+}
+
+priv fn agent_ids(args: std.json.Value, name: str, most: u64) -> Vec<u64> fails { AgentError } {
+    let out: Vec<u64> = []
+    if !agent_has(args, name) { return out }
+    for i in 0..agent_replay_rows(args, name, most)? {
+        let n = if agent_replay_row(args, name, i)? is .Str { value: text } { std.num.parse_u64(text) ?? 0 } else { 0 }
+        if n == 0 || out.contains(n) { fail agent_bad(name) }
+        out.push(n)
+    }
+    out
+}
+
+priv fn agent_event_ids(args: std.json.Value) -> Vec<u32> fails { AgentError } {
+    let out: Vec<u32> = []
+    for n in agent_ids(args, "events", freemix.protocol.MAX_REPLAY_EVENTS)? {
+        if n > 4_294_967_295 { fail agent_bad("events") }
+        out.push(n.to_u32())
+    }
+    out
+}
+
+priv fn agent_tags(args: std.json.Value, name: str) -> Vec<str> fails { AgentError } {
+    let out: Vec<str> = []
+    if !agent_has(args, name) { return out }
+    for i in 0..agent_replay_rows(args, name, freemix.protocol.MAX_REPLAY_TAGS)? {
+        let .Str { value: text } = agent_replay_row(args, name, i)? else { fail agent_bad(name) }
+        if !freemix.protocol.replay_tag_is_valid(text) || out.contains(text) { fail agent_bad(name) }
+        out.push(text.clone())
+    }
+    out
+}
+
+priv fn agent_replay_filter(args: std.json.Value) -> freemix.protocol.ReplayEventFilter fails { AgentError } {
+    let f = freemix.protocol.ReplayEventFilter { tags: agent_tags(args, "tags")?, angle: agent_replay_input_option(args, "angle")? }
+    if agent_has(args, "text") { f.text = .Some(agent_text(args, "text")?) }
+    if agent_has(args, "bin") { f.bin = .Some(agent_replay_u32(args, "bin")?) }
+    if agent_has(args, "rating") { f.rating = .Some(agent_replay_number(args, "rating", 1, 5, 1)?.to_u8()) }
+    if agent_has(args, "colour") {
+        let .Some(c) = freemix.protocol.ReplayColour.from_token(agent_text(args, "colour")?) else { fail agent_bad("colour") }
+        f.colour = .Some(c)
+    }
+    if agent_has(args, "keeper") { f.keeper = .Some(agent_bool(args, "keeper")?) }
+    if agent_has(args, "from") { f.from_frame = .Some(agent_counter(args, "from")?) }
+    if agent_has(args, "to") { f.to_frame = .Some(agent_counter(args, "to")?) }
+    if !f.is_valid() { fail agent_error("invalid_argument", "This filter cannot match anything.") }
+    f
+}
+
+/// `.None` if `path` is another method.
+priv fn agent_library_change(path: str, args: std.json.Value) -> Option<freemix.protocol.ReplayOperation> fails { AgentError } {
+    let change: freemix.protocol.ReplayLibraryChange = match path {
+        "replay.tagEvents" => .Tag { events: agent_event_ids(args)?, add: agent_tags(args, "add")?, remove: agent_tags(args, "remove")? },
+        "replay.markEvents" => {
+            let colour: Option<freemix.protocol.ReplayColourChange> = .None
+            if agent_has(args, "colour") {
+                let text = agent_text(args, "colour")?
+                if text == "none" { colour = .Some(.Clear) } else {
+                    let .Some(c) = freemix.protocol.ReplayColour.from_token(text) else { fail agent_bad("colour") }
+                    colour = .Some(.Set { colour: c })
+                }
+            }
+            .Mark {
+                events: agent_event_ids(args)?, rating: if agent_has(args, "rating") { .Some(agent_replay_number(args, "rating", 0, 5, 0)?.to_u8()) } else { .None }
+                colour, keeper: if agent_has(args, "keeper") { .Some(agent_bool(args, "keeper")?) } else { .None }
+            }
+        }
+        "replay.setMainAngle" => .MainAngle { event: agent_replay_u32(args, "event")?, angle: agent_replay_input(args, "angle")? },
+        "replay.addBin" => .AddBin { name: agent_text(args, "name")? },
+        "replay.renameBin" => .RenameBin { bin: agent_replay_u32(args, "bin")?, name: agent_text(args, "name")? },
+        "replay.deleteBin" => .DeleteBin { bin: agent_replay_u32(args, "bin")? },
+        "replay.placeInBin" => .Place {
+            bin: agent_replay_u32(args, "bin")?, from: if agent_has(args, "from") { .Some(agent_replay_u32(args, "from")?) } else { .None }
+            events: agent_event_ids(args)?, reels: agent_ids(args, "reels", freemix.protocol.MAX_REELS)?
+        },
+        "replay.takeFromBin" => .Take {
+            bin: agent_replay_u32(args, "bin")?, events: agent_event_ids(args)?, reels: agent_ids(args, "reels", freemix.protocol.MAX_REELS)?
+        },
+        _ => return .None,
+    }
+    if !change.is_valid() { fail agent_error("invalid_argument", "This changes nothing, or its names or IDs do not fit together.") }
+    .Some(.Library { change })
+}
+
+/// `.None` if `path` is another method.
+priv fn agent_reel_library(path: str, args: std.json.Value) -> Option<freemix.protocol.ReelOperation> fails { AgentError } {
+    let operation: freemix.protocol.ReelOperation = match path {
+        "reels.build" => .Build { build: freemix.protocol.ReelBuild {
+            reel: agent_id(args, "reel")?, name: agent_text(args, "name")?, filter: agent_replay_filter(args)?, angle: agent_replay_input_option(args, "play")?
+            speed_percent: agent_replay_speed(args)?.percent()
+            dissolve_frames: agent_replay_number(args, "dissolve", 0, freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64(), 0)?.to_u32()
+        } },
+        "reels.setMusic" => {
+            let m = freemix.protocol.ReelMusic {
+                path: agent_text(args, "file")?, level_percent: agent_replay_number(args, "level", 0, 100, 80)?.to_u8()
+                duck_percent: agent_replay_number(args, "duck", 0, 100, 25)?.to_u8()
+            }
+            let ms = freemix.protocol.MAX_REEL_MUSIC_MS.to_i64()
+            let fade = freemix.protocol.MAX_REEL_FADE_MS.to_i64()
+            if agent_has(args, "in_ms") { m.in_ms = .Some(agent_replay_number(args, "in_ms", 0, ms, 0)?.to_u32()) }
+            if agent_has(args, "out_ms") { m.out_ms = .Some(agent_replay_number(args, "out_ms", 1, ms, 1)?.to_u32()) }
+            if agent_has(args, "fade_in_ms") { m.fade_in_ms = .Some(agent_replay_number(args, "fade_in_ms", 0, fade, 0)?.to_u32()) }
+            if agent_has(args, "fade_out_ms") { m.fade_out_ms = .Some(agent_replay_number(args, "fade_out_ms", 0, fade, 0)?.to_u32()) }
+            if agent_has(args, "repeat") { m.repeat = .Some(agent_bool(args, "repeat")?) }
+            if !freemix.protocol.reel_music_file_is_valid(m.path) { fail agent_bad("file") }
+            .Music { edit: freemix.protocol.ReelMusicEdit { reel: agent_id(args, "reel")?, fingerprint: agent_counter(args, "fingerprint")?, music: .Some(m) } }
+        }
+        "reels.removeMusic" => .Music { edit: freemix.protocol.ReelMusicEdit {
+            reel: agent_id(args, "reel")?, fingerprint: agent_counter(args, "fingerprint")?, music: .None
+        } },
+        _ => return .None,
+    }
+    if !operation.is_valid() { fail agent_error("invalid_argument", "These arguments do not fit together.") }
+    .Some(operation)
+}
+
+@derive(std.Json)
+priv struct AgentReplayBin { bin: str, name: str, events: Vec<str> }
+
+@derive(std.Json)
+priv struct AgentReplayBins { bins: Vec<AgentReplayBin> }
+
+priv fn agent_replay_bins_data(s: freemix.protocol.ReplayStatusMessage) -> std.json.Value fails { AgentError } {
+    let bins: Vec<AgentReplayBin> = []
+    for b in s.bins {
+        let events: Vec<str> = []
+        for e in s.events { if e.bins.contains(b.id) { events.push("${e.id}") } }
+        bins.push(AgentReplayBin { bin: "${b.id}", name: remote_clean(b.name), events })
+    }
+    agent_value(AgentReplayBins { bins })?
+}

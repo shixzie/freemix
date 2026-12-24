@@ -45,6 +45,8 @@ pub struct CuePlan {
     pub actions: u64
     /// A due step that could not run. The plan then only records the fault.
     pub refusal: Option<freemix.command.Rejection>
+    /// Which saved step each action came from, for `forecast_cue`.
+    pub ran: Vec<CueRan> = []
 }
 
 // ------------------------------- restoring -------------------------------
@@ -202,6 +204,7 @@ priv struct CueRun {
     public_only: bool
     takes: u64 = 0
     depth: u64 = 0
+    ran: Vec<CueRan> = []
 }
 
 priv struct CueStop {
@@ -366,6 +369,14 @@ priv fn cue_step_command(show: ShowState, list: u64, fired: freemix.automation.F
     automation_action_to_command(show, fired.action, frame)
 }
 
+priv fn cue_ran_input(show: ShowState, list: u64, fired: freemix.automation.FiredCueAction) -> Option<freemix.types.InputId> {
+    let row = show.cues[show.cue_list_index(list)?].clone()
+    let cue = row.saved?.cue(fired.cue)?
+    if fired.step >= cue.actions.len() { return .None }
+    if cue.actions[fired.step] is .Cut { return show.current_preview() }
+    cue_bound(cue.actions[fired.step].target()?, row.targets).ok()
+}
+
 priv fn cue_takes_program(command: EngineCommand) -> bool {
     match command {
         .Cut | .Fade { .. } | .Transition { .. } | .TakeInput { .. } | .TakeWithTransition { .. } | .FireStinger { .. } => true,
@@ -375,6 +386,7 @@ priv fn cue_takes_program(command: EngineCommand) -> bool {
 
 priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.FiredCueAction) -> Result<(), freemix.command.Rejection> {
     let command = cue_step_command(run.show, list, fired, run.frame, run.public_only)?
+    run.ran.push(CueRan { list, cue: fired.cue, step: fired.step, frame: run.frame, input: cue_ran_input(run.show, list, fired) })
     if command is .CueControl { list: to, operation: .Go { cue }, .. } { return cue_run_go(mut run, to, cue) }
     let command = visible_cue_command(run.show, command, run.public_only)?
     if cue_takes_program(command) {
@@ -426,7 +438,7 @@ priv fn cue_run_go(mut run: CueRun, list: u64, cue: Option<u64>) -> Result<(), f
 
 priv fn cue_plan_of(run: CueRun, list: u64, before: u64) -> CuePlan {
     CuePlan { list, frame: run.frame, show: run.show.clone(), commands: run.commands.clone(), events: run.events.clone(),
-        actions: run.used - before, refusal: .None }
+        actions: run.used - before, refusal: .None, ran: run.ran.clone() }
 }
 
 priv fn cue_state_plan(show: ShowState, index: u64, row: ShowCueList, frame: u64) -> CuePlan {
@@ -509,6 +521,12 @@ pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
         },
         .Advance => return plan_cue_advance(run, index),
         .Confirm => return plan_cue_confirm(show, list, frame, public_only),
+        .Hold => {
+            if row.state.pending.is_none() && row.state.armed.is_none() {
+                return .Err(reject_conflict("list", "nothing_running", "this cue list has no timer to hold"))
+            }
+            cue_hold_row(mut row, frame)
+        },
         .Standby { cue } => match (try row.stack.standby(row.state, cue)) {
             .Ok(state) => row.state = state,
             .Err(why) => return .Err(cue_stack_refusal(why)),
@@ -694,14 +712,18 @@ pub fn hold_cue_timers(mut show: ShowState, frame: u64) {
     for i in 0..show.cues.len() {
         let row = show.cues[i].clone()
         if row.unavailable.is_some() || (row.state.pending.is_none() && row.state.armed.is_none()) { continue }
-        row.held = .Some(cue_row_cursor(row, frame))
-        row.state.pending = .None
-        row.state.armed = .None
-        row.armed_targets = .None
-        // Whoever confirms decides the restriction anew.
-        cue_settle_restriction(mut row)
+        cue_hold_row(mut row, frame)
         show.cues[i] = row
     }
+}
+
+priv fn cue_hold_row(mut row: ShowCueList, frame: u64) {
+    row.held = .Some(cue_row_cursor(row, frame))
+    row.state.pending = .None
+    row.state.armed = .None
+    row.armed_targets = .None
+    // Whoever confirms decides the restriction anew.
+    cue_settle_restriction(mut row)
 }
 
 // ------------------------------- saving -------------------------------

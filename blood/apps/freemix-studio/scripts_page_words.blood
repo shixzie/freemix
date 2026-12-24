@@ -1,0 +1,224 @@
+namespace freemix_studio_main
+
+// Every sentence of the Scripts page, in English and Spanish. What a script
+// itself says, and why a module cannot be read, stays as the daemon sent it.
+
+/// Why the server refused, from the code that it names.
+priv fn scripts_page_issue(token: str) -> freemix.ui.GuideText {
+    match token {
+        "permission_denied" | "forbidden" | "role_denied" => freemix.ui.guide_text("This key may not do that.", "Esta clave no puede hacer eso."),
+        "script_missing" | "script_removed" | "not_found" => freemix.ui.guide_text("The project no longer has this script.", "El proyecto ya no tiene este guion."),
+        "script_module_missing" => freemix.ui.guide_text("The project folder no longer has the module of this script. Save the .wasm file again.", "La carpeta del proyecto ya no tiene el módulo de este guion. Guarda otra vez el archivo .wasm."),
+        "script_module_mismatch" => freemix.ui.guide_text("The script does not describe its module. Save the .wasm file again.", "El guion no describe su módulo. Guarda otra vez el archivo .wasm."),
+        "script_running" => freemix.ui.guide_text("The script is running. Stop it first.", "El guion se está ejecutando. Detenlo primero."),
+        "script_invalid" => freemix.ui.guide_text("The script has an error, so it cannot run.", "El guion tiene un error y no se puede ejecutar."),
+        "script_unsupported" => freemix.ui.guide_text("This server cannot run what the script asks for.", "Este servidor no puede ejecutar lo que pide el guion."),
+        "script_not_held" => freemix.ui.guide_text("No run is held.", "No hay ninguna ejecución en espera."),
+        "script_resume_stale" => freemix.ui.guide_text("The held run changed first. Check it and press again.", "La ejecución en espera cambió antes. Compruébala y pulsa otra vez."),
+        "script_changed" => freemix.ui.guide_text("Somebody changed the script first. Check it and press again.", "Alguien cambió el guion antes. Compruébalo y pulsa otra vez."),
+        "project_locked" | "edit_locked" | "locked" => freemix.ui.guide_text("The project is locked.", "El proyecto está bloqueado."),
+        _ => freemix.ui.guide_text("The server refused it (${token}).", "El servidor lo rechazó (${token})."),
+    }
+}
+
+/// The CLI's rules refused the script as it stands now.
+priv fn scripts_page_moved(row: Option<freemix.protocol.ScriptDeskRow>) -> freemix.ui.GuideText {
+    let .Some(r) = row else { return scripts_page_issue("script_missing") }
+    if r.missing { return scripts_page_issue("script_missing") }
+    if r.held.is_some() { return freemix.ui.guide_text("The run is held. Resume or discard it.", "La ejecución está en espera. Reanúdala o descártala.") }
+    if r.run is .Waiting { .. } { return scripts_page_issue("script_running") }
+    if r.syntax.is_some() { return scripts_page_issue("script_invalid") }
+    if r.run is .Idle { return freemix.ui.guide_text("The script is not running, or its number is taken.", "El guion no se está ejecutando, o su número está ocupado.") }
+    scripts_page_issue("script_changed")
+}
+
+priv fn scripts_page_module_problem(why: str) -> freemix.ui.GuideText {
+    let said = feed_page_plain(why)
+    freemix.ui.guide_text("The server refused the module: ${said}. The project was not changed.", "El servidor rechazó el módulo (en inglés: ${said}). El proyecto no cambió.")
+}
+
+/// Why a restart ended a run that the project file had.
+priv fn scripts_page_dropped(token: str) -> freemix.ui.GuideText {
+    match token {
+        "script_interrupted" => freemix.ui.guide_text("INTERRUPTED: the server stopped while it ran", "INTERRUMPIDO: el servidor se detuvo mientras se ejecutaba"),
+        "script_changed" => freemix.ui.guide_text("INTERRUPTED: the script was changed since", "INTERRUMPIDO: el guion cambió después"),
+        "script_missing" => freemix.ui.guide_text("INTERRUPTED: the script is gone", "INTERRUMPIDO: el guion ya no existe"),
+        _ => freemix.ui.guide_text("INTERRUPTED: its saved state cannot be used", "INTERRUMPIDO: su estado guardado no sirve"),
+    }
+}
+
+priv fn scripts_page_capability(word: str) -> freemix.ui.GuideText {
+    match word {
+        "state" => freemix.ui.guide_text("read the show", "leer el programa"),
+        "wait" => freemix.ui.guide_text("wait", "esperar"),
+        "switch" => freemix.ui.guide_text("switch inputs", "cambiar de entrada"),
+        "overlays" => freemix.ui.guide_text("use overlays", "usar superposiciones"),
+        "scores" => freemix.ui.guide_text("change scores", "cambiar marcadores"),
+        "edit" => freemix.ui.guide_text("edit the project", "editar el proyecto"),
+        "audio" => freemix.ui.guide_text("change the sound", "cambiar el sonido"),
+        "playback" => freemix.ui.guide_text("play media", "reproducir medios"),
+        "record" => freemix.ui.guide_text("record", "grabar"),
+        "stream" => freemix.ui.guide_text("stream", "emitir"),
+        "clocks" => freemix.ui.guide_text("run clocks", "manejar relojes"),
+        _ => freemix.ui.guide_text(word, word),
+    }
+}
+
+/// `idle`, `running`, `waiting`, `held` or why it ended.
+priv fn scripts_page_run(row: freemix.protocol.ScriptDeskRow, frame: u64) -> freemix.ui.GuideText {
+    if row.held is .Some(h) {
+        return freemix.ui.guide_count(h.frames_left.to_u64(), "HELD since a restart, with {n} frame of its wait left", "HELD since a restart, with {n} frames of its wait left", "EN ESPERA desde un reinicio, con {n} fotograma de espera pendiente", "EN ESPERA desde un reinicio, con {n} fotogramas de espera pendientes")
+    }
+    match row.run {
+        .Waiting { due_frame, .. } => {
+            let left = due_frame.saturating_sub(frame)
+            // A wait of one frame is how a long computation goes on.
+            if left > 1 { freemix.ui.guide_count(left, "waiting, {n} frame left", "waiting, {n} frames left", "esperando, falta {n} fotograma", "esperando, faltan {n} fotogramas") } else { freemix.ui.guide_text("running", "en ejecución") }
+        }
+        .Faulted { line, .. } => if row.module.is_some() { freemix.ui.guide_text("FAILED, see the log", "FALLÓ, mira el registro") } else { freemix.ui.guide_text("FAILED at line ${line}, see the log", "FALLÓ en la línea ${line}, mira el registro") },
+        .Idle => if row.issue is .Some(token) { scripts_page_dropped(token) }
+            else if row.syntax is .Some(at) { freemix.ui.guide_text("CANNOT RUN: error at line ${at.line}", "NO SE PUEDE EJECUTAR: error en la línea ${at.line}") }
+            else { freemix.ui.guide_text("idle", "en reposo") },
+    }
+}
+
+/// The first line: the problem, or how the chosen script runs.
+priv fn scripts_page_line(s: ScriptsPageState, d: ScriptsPageData) -> freemix.ui.GuideText {
+    let why = scripts_page_blocked(d)
+    if !why.en.is_empty() { return why }
+    let .Some(row) = scripts_page_row(s, d) else {
+        return if d.current { freemix.ui.guide_text("The project has no scripts yet.", "El proyecto todavía no tiene guiones.") } else { freemix.ui.guide_text("Reading the scripts.", "Leyendo los guiones.") }
+    }
+    let run = scripts_page_run(row, d.frame)
+    freemix.ui.guide_text("Script ${row.script}: ${run.en}", "Guion ${row.script}: ${run.es}")
+}
+
+/// The second line: text, or which module.
+priv fn scripts_page_source(s: ScriptsPageState, d: ScriptsPageData) -> freemix.ui.GuideText {
+    let .Some(row) = scripts_page_row(s, d) else { return freemix.ui.guide_text("", "") }
+    if row.missing { return freemix.ui.guide_text("The project no longer has this script.", "El proyecto ya no tiene este guion.") }
+    let .Some(m) = row.module else { return freemix.ui.guide_text("Written in text", "Escrito en texto") }
+    freemix.ui.guide_text("WebAssembly module, ${m.bytes} bytes, SHA-256 ${m.sha256}", "Módulo WebAssembly, ${m.bytes} bytes, SHA-256 ${m.sha256}")
+}
+
+/// The third line: what it may do at most, and whether it says so itself.
+priv fn scripts_page_may(s: ScriptsPageState, d: ScriptsPageData) -> freemix.ui.GuideText {
+    let .Some(row) = scripts_page_row(s, d) else { return freemix.ui.guide_text("", "") }
+    if row.missing || row.syntax.is_some() { return freemix.ui.guide_text("", "") }
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    for word in row.capabilities {
+        let said = scripts_page_capability(word)
+        en.push(said.en)
+        es.push(said.es)
+    }
+    let what = if en.is_empty() { freemix.ui.guide_text("nothing in the show", "nada en el programa") } else { freemix.ui.guide_text(std.text.join(en, ", "), std.text.join(es, ", ")) }
+    let how = if row.declared { freemix.ui.guide_text("declared", "declarado") } else { freemix.ui.guide_text("not declared, read from its text", "no declarado, leído de su texto") }
+    freemix.ui.guide_text("May: ${what.en} (${how.en})", "Puede: ${what.es} (${how.es})")
+}
+
+/// The fourth line: who may run it.
+priv fn scripts_page_who(s: ScriptsPageState, d: ScriptsPageData) -> freemix.ui.GuideText {
+    let .Some(row) = scripts_page_row(s, d) else { return freemix.ui.guide_text("", "") }
+    if row.missing || row.syntax.is_some() { return freemix.ui.guide_text("", "") }
+    if row.needs_edit { return freemix.ui.guide_text("Run by: administrators", "Lo ejecutan: administradores") }
+    freemix.ui.guide_text("Run by: operators and administrators", "Lo ejecutan: operadores y administradores")
+}
+
+/// Under the buttons: the variables of a held run.
+priv fn scripts_page_held(s: ScriptsPageState, d: ScriptsPageData) -> freemix.ui.GuideText {
+    let .Some(detail) = d.detail else { return freemix.ui.guide_text("", "") }
+    if detail.row.script != s.script || detail.row.held.is_none() { return freemix.ui.guide_text("", "") }
+    let .Some(text) = detail.text else { return freemix.ui.guide_text("Its variables are shown to graphics and administrator keys only.", "Sus variables solo se muestran con claves de gráficos o de administrador.") }
+    // Its memory is not text.
+    if detail.row.module.is_some() { return freemix.ui.guide_text("The module goes on after its wait, with its memory as it was.", "El módulo sigue tras su espera, con su memoria tal como estaba.") }
+    let out: Vec<str> = []
+    for v in text.variables {
+        let value = match v.value { .Number { value } => "${value}", .Flag { value } => "${value}", .Text { value } => "“${feed_page_plain(value)}”" }
+        out.push("${feed_page_plain(v.name)} = ${value}")
+    }
+    let more = if detail.pages > 1 { freemix.ui.guide_text(" · more with: script show ${s.script}", " · más con: script show ${s.script}") } else { freemix.ui.guide_text("", "") }
+    if out.is_empty() { return freemix.ui.guide_text("It has no variables${more.en}", "No tiene variables${more.es}") }
+    let list = std.text.join(out, ", ")
+    freemix.ui.guide_text("Variables: ${list}${more.en}", "Variables: ${list}${more.es}")
+}
+
+priv fn scripts_page_log_line(row: freemix.protocol.ScriptLogLine) -> freemix.ui.GuideText {
+    let what = match row.kind {
+        "started" => freemix.ui.guide_text("started", "comenzó"),
+        "said" => freemix.ui.guide_text("said", "dijo"),
+        "acted" => freemix.ui.guide_text("did", "hizo"),
+        "waits" => freemix.ui.guide_text("waits", "espera"),
+        "retry" => freemix.ui.guide_text("tries again", "reintenta"),
+        "done" => freemix.ui.guide_text("ended", "terminó"),
+        "failed" => freemix.ui.guide_text("FAILED", "FALLÓ"),
+        "stopped" => freemix.ui.guide_text("was stopped", "fue detenido"),
+        "held" => freemix.ui.guide_text("is held", "está retenida"),
+        "interrupted" => freemix.ui.guide_text("was INTERRUPTED", "fue INTERRUMPIDA"),
+        _ => freemix.ui.guide_text(row.kind, row.kind),
+    }
+    let text = if row.text.is_empty() { "" } else { ": ${scripts_page_plain(row.text)}" }
+    freemix.ui.guide_text("${row.frame}  run ${row.run} ${what.en}${text}", "${row.frame}  ejecución ${row.run} ${what.es}${text}")
+}
+
+/// A line of the log without control or direction characters.
+priv fn scripts_page_plain(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        let bad = c < 32 || (c >= 127 && c < 160) || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+        if bad { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// The newest `room` lines, oldest first.
+priv fn scripts_page_log(s: ScriptsPageState, d: ScriptsPageData, room: u64) -> Vec<freemix.ui.GuideText> {
+    let out: Vec<freemix.ui.GuideText> = []
+    let own: Vec<freemix.protocol.ScriptLogLine> = []
+    for row in d.log { if row.script == s.script { own.push(row.clone()) } }
+    for i in own.len().saturating_sub(room)..own.len() { out.push(scripts_page_log_line(own[i])) }
+    out
+}
+
+/// Title and explanation of a button.
+priv fn scripts_page_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        SR_RUN => (freemix.ui.guide_text("Run script now", "Ejecutar guion ya"), freemix.ui.guide_text("Starts the chosen script. What it may do is written above.", "Inicia el guion elegido. Arriba dice lo que puede hacer.")),
+        SR_STOP => (freemix.ui.guide_text("Stop script", "Detener guion"), freemix.ui.guide_text("Ends the run at once. What it did stays.", "Termina la ejecución al instante. Lo que hizo se queda.")),
+        SR_RESUME => (freemix.ui.guide_text("Resume held run", "Reanudar en espera"), freemix.ui.guide_text("Press twice. The run that a restart held goes on where it waited.", "Pulsa dos veces. La ejecución que detuvo un reinicio sigue donde esperaba.")),
+        SR_DISCARD => (freemix.ui.guide_text("Discard held run", "Descartar en espera"), freemix.ui.guide_text("Press twice. Gives up the run that a restart held.", "Pulsa dos veces. Abandona la ejecución que detuvo un reinicio.")),
+        SR_SAVE => (freemix.ui.guide_text("Save to this script", "Guardar en este guion"), freemix.ui.guide_text("Replaces the script with the file, and its name. One Undo brings both back.", "Reemplaza el guion con el archivo, y su nombre. Un Deshacer recupera ambos.")),
+        SR_NEW => (freemix.ui.guide_text("Save as new script", "Guardar como nuevo"), freemix.ui.guide_text("Makes a new script from the file. It does not run yet.", "Crea un guion nuevo con el archivo. Todavía no se ejecuta.")),
+        _ => (freemix.ui.guide_text("Refresh scripts", "Leer guiones"), freemix.ui.guide_text("Asks the server for the scripts again.", "Vuelve a pedir los guiones al servidor.")),
+    }
+}
+
+// ---- Help and menus ------------------------------------------------------
+
+priv const SCRIPTS_PAGE_IDS: [(str, i64); 7] = [("scripts.refresh", SR_REFRESH), ("scripts.run", SR_RUN), ("scripts.stop", SR_STOP),
+    ("scripts.resume", SR_RESUME), ("scripts.discard", SR_DISCARD), ("scripts.save", SR_SAVE), ("scripts.new", SR_NEW)]
+priv const GUIDE_SCRIPTS_FIELDS: [str; 3] = ["scripts.script", "scripts.name", "scripts.file"]
+
+priv fn scripts_page_guides(mut o: Vec<GuideEntry>) {
+    for row in SCRIPTS_PAGE_IDS {
+        let (title, help) = scripts_page_button(row.1)
+        let need: GuideNeed = if row.1 == SR_REFRESH { .Open } else if row.1 == SR_SAVE || row.1 == SR_NEW { .Edit } else { .Take }
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn scripts_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "scripts.script", .Open, "Script to look at", "Guion que se mira", "Its state, its rights and its log are below.", "Abajo están su estado, sus permisos y su registro.")
+    guide_field(mut o, "scripts.name", .Edit, "Name of the script", "Nombre del guion", "It is saved with either Save button.", "Se guarda con cualquiera de los dos botones de guardar.")
+    guide_field(mut o, "scripts.file", .Edit, "File to save as a script", "Archivo que se guarda como guion", "The full path on this computer of a text script or a .wasm module.", "La ruta completa en este ordenador de un guion de texto o un módulo .wasm.")
+}
+
+priv fn scripts_page_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Scripts", SR_REFRESH), menu_row("Run Script Now", SR_RUN), menu_row("Stop Script", SR_STOP), menu_row("Resume Held Run", SR_RESUME),
+        menu_row("Discard Held Run", SR_DISCARD), menu_row("Save to This Script", SR_SAVE), menu_row("Save as New Script", SR_NEW)].to_vec()
+}
+
+/// Why a control of the page is off, for the window's Help.
+priv fn guide_scripts_reason(m: ScriptsMount, tag: i64) -> str {
+    guide_joined(if tag == 0 { scripts_page_blocked(m.data) } else { scripts_page_off(m.state, m.data, tag) })
+}

@@ -1,0 +1,187 @@
+namespace freemix.network
+
+// The client against a scripted server, which checks what a real one does. `tools/e2e/rtc_nat.sh` has
+// a real one.
+
+priv const TT_NONCE: str = "nonce-1"
+priv fn tt_seed() -> [u8; 32] { [7; 32] }
+priv fn tt_peer() -> RtcAddress { RtcAddress.v4(198, 51, 100, 7, 5000) }
+priv fn tt_client(stream: bool) -> TurnClient { TurnClient.new(TurnAccount { username: "studio", password: "secret" }, stream, tt_seed()) }
+
+/// A signed success answer to `bytes`.
+priv fn tt_grant(bytes: [u8], relay: Option<RtcAddress>) -> Vec<u8> fails { StunError } {
+    let asked = StunMessage.decode(bytes)?
+    let b = StunBuilder.new(.Success, asked.method, asked.transaction)
+    if relay is .Some(at) {
+        b.attribute(TURN_ATTR_XOR_RELAYED_ADDRESS, turn_address(at, asked.transaction).view_of())?
+        b.attribute(TURN_ATTR_LIFETIME, turn_u32(600))?
+        b.mapped_address(RtcAddress.v4(203, 0, 113, 9, 4000))?
+    }
+    b.integrity(stun_long_term_key("studio", "example.org", "secret"))?
+    b.finish()
+}
+
+priv fn tt_refuse(bytes: [u8], code: u16, nonce: str) -> Vec<u8> fails { StunError } {
+    let asked = StunMessage.decode(bytes)?
+    let b = StunBuilder.new(.Error, asked.method, asked.transaction)
+    b.error(code, "no")?
+    b.attribute(TURN_ATTR_REALM, std.bytes.of_str("example.org"))?
+    b.attribute(TURN_ATTR_NONCE, std.bytes.of_str(nonce))?
+    b.finish()
+}
+
+priv fn tt_ready(mut c: TurnClient) -> () needs { std.test.Asserts } fails { StunError } {
+    let first = c.tick(0)
+    assert first.len() == 1 && StunMessage.decode(first[0].view_of())?.integrity_at is .None
+    assert c.receive(5, tt_refuse(first[0].view_of(), 401, TT_NONCE)?.view_of()) == .Quiet
+    let second = c.tick(10)
+    let m = StunMessage.decode(second[0].view_of())?
+    m.verify(second[0].view_of(), stun_long_term_key("studio", "example.org", "secret"))?
+    assert m.attribute(TURN_ATTR_NONCE) == .Some(std.bytes.of_str(TT_NONCE))
+    assert m.attribute(TURN_ATTR_REQUESTED_TRANSPORT) == .Some([17u8, 0, 0, 0].to_vec())
+    assert c.receive(15, tt_grant(second[0].view_of(), .Some(RtcAddress.v4(192, 0, 2, 1, 50_000)))?.view_of()) == .Ready
+    assert c.relayed() == .Some(RtcAddress.v4(192, 0, 2, 1, 50_000)) && c.mapped() == .Some(RtcAddress.v4(203, 0, 113, 9, 4000))
+}
+
+test "turn: STUN learns our outside address, repeats itself, and forgets it when the server falls silent" {
+    let server = RtcAddress.v4(192, 0, 2, 5, 3478)
+    let c = StunClient.new(server, tt_seed())
+    let .Some(first) = c.tick(0) else { assert false; return }
+    assert c.tick(499) is .None && c.tick(500) == .Some(first.clone())
+    let asked = StunMessage.decode(first.view_of())?
+    let b = StunBuilder.new(.Success, STUN_METHOD_BINDING, asked.transaction)
+    b.mapped_address(tt_peer())?
+    let answer = b.finish()
+    // Not from the server, or not to our question.
+    assert !c.receive(600, tt_peer(), answer.view_of()) && c.mapped() is .None
+    assert c.receive(600, server, answer.view_of()) && c.mapped() == .Some(tt_peer())
+    assert !c.receive(601, server, answer.view_of())
+    assert c.tick(600 + STUN_KEEPALIVE_MS - 1) is .None
+    let .Some(next) = c.tick(600 + STUN_KEEPALIVE_MS) else { assert false; return }
+    assert StunMessage.decode(next.view_of())?.transaction != asked.transaction
+    let sent = 1u64
+    for i in 0u64..1000 { if c.tick(16_000 + i * 100) is .Some(_) { sent += 1 }; if c.mapped() is .None { break } }
+    assert c.mapped() is .None && sent == 7
+}
+
+test "turn: an allocation answers the challenge once, and a wrong password ends it" {
+    let c = tt_client(false)
+    tt_ready(mut c)?
+    let bad = tt_client(false)
+    let first = bad.tick(0)
+    let _ = bad.receive(1, tt_refuse(first[0].view_of(), 401, "a")?.view_of())
+    let second = bad.tick(2)
+    // Signed with another password.
+    let forged = tt_grant(second[0].view_of(), .Some(tt_peer()))?
+    forged[forged.len() - 1] = forged[forged.len() - 1] ^ 1
+    assert bad.receive(3, forged.view_of()) == .Quiet && bad.state() == .Asking
+    assert bad.receive(3, tt_refuse(second[0].view_of(), 401, "b")?.view_of()) == .Down { fault: .Refused }
+    assert bad.tick(10_000).is_empty() && bad.relayed() is .None
+    let quiet = tt_client(false)
+    let sent = 0u64
+    for i in 0..700 { sent += quiet.tick(i * 100).len() }
+    assert sent == STUN_TRIES && quiet.state() == .Down { fault: .Silent }
+}
+
+test "turn: a guest is let in, heard, answered by indication and then over a channel" {
+    let c = tt_client(false)
+    tt_ready(mut c)?
+    c.permit(RtcAddress { port: 1, ..tt_peer() }, 20)
+    let ask = c.tick(20)
+    assert ask.len() == 1 && StunMessage.decode(ask[0].view_of())?.method == TURN_METHOD_PERMIT
+    assert c.receive(21, tt_grant(ask[0].view_of(), .None)?.view_of()) == .Quiet
+    let id: [u8; 12] = [9; 12]
+    let b = StunBuilder.new(.Indication, TURN_METHOD_DATA, id)
+    b.attribute(TURN_ATTR_XOR_PEER_ADDRESS, turn_address(tt_peer(), id).view_of())?
+    b.attribute(TURN_ATTR_DATA, [1, 2, 3])?
+    assert c.receive(30, b.finish().view_of()) == .Data { from: RtcAddress { relayed: true, ..tt_peer() }, bytes: [1u8, 2, 3].to_vec() }
+    // The first answer cannot wait for the channel.
+    let .Some(plain) = c.send(31, RtcAddress { relayed: true, ..tt_peer() }, [4, 5]) else { assert false; return }
+    let m = StunMessage.decode(plain.view_of())?
+    assert m.class == .Indication && m.method == TURN_METHOD_SEND && m.attribute(TURN_ATTR_DATA) == .Some([4u8, 5].to_vec())
+    let bind = c.tick(32)
+    assert bind.len() == 1 && StunMessage.decode(bind[0].view_of())?.method == TURN_METHOD_CHANNEL
+    let _ = c.receive(33, tt_grant(bind[0].view_of(), .None)?.view_of())
+    assert c.send(34, tt_peer(), [4, 5]) == .Some([0x40u8, 1, 0, 2, 4, 5].to_vec())
+    assert c.receive(35, [0x40, 1, 0, 1, 77]) == .Data { from: RtcAddress { relayed: true, ..tt_peer() }, bytes: [77u8].to_vec() }
+    // A channel nobody has, and a length that lies.
+    assert c.receive(35, [0x40, 9, 0, 1, 77]) == .Quiet && c.receive(35, [0x40, 1, 0, 9, 77]) == .Quiet
+    assert c.send(36, tt_peer(), Vec.filled(1401, 0u8).view_of()) is .None
+}
+
+test "turn: address, permission and channel are renewed in time, also with a nonce that grew old" {
+    let c = tt_client(false)
+    tt_ready(mut c)?
+    let _ = c.send(20, tt_peer(), [1])
+    let refreshed = 0u64
+    let bound = 0u64
+    let stale = false
+    // An hour, in which the guest talks all the time.
+    for i in 1..7200 {
+        let now = i * 500
+        let _ = c.send(now, tt_peer(), [1])
+        for x in c.tick(now) {
+            let m = StunMessage.decode(x.view_of())?
+            if m.method == TURN_METHOD_REFRESH && !stale {
+                stale = true
+                let _ = c.receive(now, tt_refuse(x.view_of(), 438, "nonce-2")?.view_of())
+                continue
+            }
+            if m.method == TURN_METHOD_REFRESH { refreshed += 1; assert m.attribute(TURN_ATTR_NONCE) == .Some(std.bytes.of_str("nonce-2")) }
+            if m.method == TURN_METHOD_CHANNEL { bound += 1 }
+            let _ = c.receive(now, tt_grant(x.view_of(), .None)?.view_of())
+        }
+    }
+    assert c.state() == .Ready && refreshed >= 11 && refreshed <= 13 && bound == 15
+    let .Some(bye) = c.close() else { assert false; return }
+    assert StunMessage.decode(bye.view_of())?.attribute(TURN_ATTR_LIFETIME) == .Some([0u8, 0, 0, 0].to_vec())
+}
+
+test "turn: a stream is cut into messages wherever it breaks" {
+    let c = tt_client(true)
+    tt_ready(mut c)?
+    let _ = c.send(20, tt_peer(), [1])
+    for x in c.tick(21) { let _ = c.receive(22, tt_grant(x.view_of(), .None)?.view_of()) }
+    let .Some(data) = c.send(23, tt_peer(), [1, 2, 3, 4, 5]) else { assert false; return }
+    assert data.len() == 12
+    let all = data.clone()
+    let ask = StunBuilder.new(.Request, STUN_METHOD_BINDING, [3; 12]).finish()
+    for b in ask { all.push(b) }
+    for b in data { all.push(b) }
+    for step in 1..all.len() + 1 {
+        let s = TurnStream.new()
+        let got: Vec<Vec<u8>> = []
+        let at = 0u64
+        while at < all.len() {
+            let to = std.num.min(at + step, all.len())
+            assert s.push(all.view_of()[at..to])
+            while s.next() is .Some(one) { got.push(one.clone()) }
+            at = to
+        }
+        assert got == [data.clone(), ask.clone(), data.clone()].to_vec()
+    }
+    let s = TurnStream.new()
+    assert !s.push(std.bytes.of_str("HTTP/1.1 400"))  || s.next() is .None
+    let bad = TurnStream.new()
+    assert !bad.push([0x80, 0, 0, 0])
+}
+
+test "turn: random messages never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let c = tt_client(seed % 2 == 0)
+    let _ = try tt_ready(mut c)
+    let _ = c.send(20, tt_peer(), [1])
+    let _ = c.tick(20)
+    for i in 0u64..20 {
+        let raw: Vec<u8> = t.bytes(80)
+        if raw.len() > 8 && i % 2 == 0 { raw[4] = 0x21; raw[5] = 0x12; raw[6] = 0xa4; raw[7] = 0x42 }
+        let _ = c.receive(21 + i, raw.view_of())
+        let s = TurnStream.new()
+        if s.push(raw.view_of()) { while s.next() is .Some(_) {} }
+    }
+}
+
+test "turn: a shared secret makes the account coturn expects" {
+    let a = turn_shared_account("north", "guest", 1_000_000_000, 3600)
+    assert a.username == "1000003600:guest" && a.password == std.enc.base64_str(std.crypto.hmac_sha1(std.bytes.of_str("north"), std.bytes.of_str("1000003600:guest")), .Standard)
+}

@@ -326,7 +326,7 @@ test "source channels: a live width change keeps the URL and handle, and an unkn
         assert t.sources[0].generation == 2
     }
     let args = decode_args(spec, 0, Span { at_us: 0 }, false, true, 3)?
-    assert args.contains("pan=3c|c0=c0|c1=c1|c2=c2,aresample=48000:async=1:first_pts=0") && !args.contains("-ac")
+    assert args.contains("pan=3c|c0=c0|c1=c1|c2=c2,aresample=48000:async=1:first_pts=0:min_hard_comp=0.02") && !args.contains("-ac")
 }
 
 test "source channels: an inspected file names the bus that carries its stream" {

@@ -39,6 +39,11 @@ priv fn reel_option(args: Vec<str>, key: str, last: bool) -> Option<f64> {
 /// Nothing is started. A source of no channels breaks off at once.
 priv fn reel_child(spec: freemix.process.ProcSpec, script: str = "") -> ReelChild {
     let child = ReelChild { spec: spec.clone(), told: script.clone() }
+    // parec: a device that is there and silent.
+    if spec.program == "/bin/sh" {
+        child.open = true
+        return child
+    }
     let own: u64 = 0
     let names = spec.args.clone()
     for line in script.split("\n") {
@@ -66,7 +71,7 @@ priv fn reel_child(spec: freemix.process.ProcSpec, script: str = "") -> ReelChil
             child.out.push_bytes(std.bytes.of_str("start_time=0.000000\nsize=6\n"))
         }
         child.out.push_bytes(std.bytes.of_str("index=0\ncodec_type=video\nDISPOSITION:attached_pic=0\n"))
-        child.out.push_bytes(std.bytes.of_str("index=1\ncodec_type=audio\nchannels=${own}\nchannel_layout=${layout}\nDISPOSITION:attached_pic=0\nduration=0.400000\n"))
+        child.out.push_bytes(std.bytes.of_str("index=1\ncodec_type=audio\nchannels=${own}\nchannel_layout=${layout}\nDISPOSITION:attached_pic=0\nformat_name=wav\nduration=0.400000\n"))
         return child
     }
     let width: u64 = 2

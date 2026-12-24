@@ -134,6 +134,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
     if !version.ok || !encoders.ok || !muxers.ok || !protocols.ok {
         fail SinkError.Missing { what: "a working ffmpeg" }
     }
+    let rtsp = if (try query(config.ffmpeg, ["-hide_banner", "-h", "demuxer=rtsp"])) is .Ok(run) && run.ok { run.text } else { "" }
     let plain = preset_works(config.ffmpeg, dir, false)?
     let preset_target = !plain && preset_works(config.ffmpeg, dir, true)?
     let eol = std.text.find(version.text, "\n") ?? version.text.len()
@@ -159,6 +160,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         x264_ten: listed(encoders.text, "libx264") && encodes_ten(config.ffmpeg, "libx264", "yuv420p10le")
         x265_ten: listed(encoders.text, "libx265") && encodes_ten(config.ffmpeg, "libx265", "yuv420p10le")
         hevc_videotoolbox_ten: listed(encoders.text, "hevc_videotoolbox") && encodes_ten(config.ffmpeg, "hevc_videotoolbox", "p010le")
+        tls: .Some(tls_checks_of(version.text, rtsp))
     }
 }
 
@@ -187,6 +189,8 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkEr
         .Hls { .. } | .Cmaf { .. } => require(caps.files && caps.hls, "HLS output")?,
         .Rtmp { url, .. } => if url.starts_with("rtmps://") {
             require(caps.rtmps, "RTMPS output")?
+            // The stream key is sent to whoever holds the certificate.
+            if caps.tls is .Some(tls) { require(tls.allows(url), tls_refusal(url))? }
         } else {
             require(caps.rtmp, "RTMP output")?
         }

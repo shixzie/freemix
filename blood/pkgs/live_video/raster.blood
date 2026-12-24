@@ -77,7 +77,7 @@ pub fn render_fast(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
-    provide { Raster.Parallel, Raster.Accelerated } { render_on(mut cache, show, project, sources, bus, width, height)? }
+    provide { Raster.Parallel, Raster.Accelerated, Bands.Pooled } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }
 
 /// The calling thread owns the display and socket loop. Do not give a worker
@@ -86,5 +86,13 @@ pub fn render_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor } fails { VideoError } {
+    provide { Bands.Inline } { render_banded(mut cache, show, project, sources, bus, width, height)? }
+}
+
+/// `render_local` with the work on light wherever `Bands` puts it.
+pub fn render_banded(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, Bands } fails { VideoError } {
     provide { Raster.Cpu, Raster.Accelerated } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }

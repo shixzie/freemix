@@ -193,8 +193,10 @@ pub fn srt_live_classify(log: str) -> SrtLiveFault {
     if srt_live_has(text, ["protocol not found", "unknown keyword", "unknown input format"]) { return .Unsupported }
     if srt_live_has(text, ["matches no streams"]) { return .MissingStream }
     if srt_live_has(text, ["already in use", "already listening", "assign requested address"]) { return .Address }
-    if srt_live_has(text, ["rejected", "password", "security"]) { return .Rejected }
+    if srt_live_has(text, ["rejected", "password", "security", "incorrect passphrase", "badsecret"]) { return .Rejected }
     if srt_live_has(text, ["timed out", "unreachable", "no route", "connection setup failure"]) { return .Unreachable }
+    // All that FFmpeg says when nobody answers a caller.
+    if text.contains("connection to srt://") && text.contains("input/output error") { return .Unreachable }
     .Ended
 }
 

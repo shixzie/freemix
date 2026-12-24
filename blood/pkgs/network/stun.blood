@@ -2,7 +2,7 @@
 ///
 /// Pure and bounded: `StunMessage.decode` accepts exactly one datagram, never reads past it, and
 /// keeps at most `STUN_MAX_ATTRIBUTES` attributes. Integrity tags are compared in constant time.
-/// Only short-term credentials are used; the long-term key form exists for RFC 5769 §2.4.
+/// ICE uses short-term credentials; the long-term key is for `turn_client`.
 namespace freemix.network
 
 pub const STUN_HEADER_BYTES: u64 = 20
@@ -54,6 +54,8 @@ pub struct RtcAddress {
     pub hi: u64
     pub lo: u64
     pub port: u16
+    /// Reached through our TURN server and not directly: another way to the same address.
+    pub relayed: bool = false
 }
 
 pub fn RtcAddress.v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> RtcAddress {

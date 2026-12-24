@@ -1,0 +1,106 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Data Feeds page. Main thread only. The host builds it
+// in an empty page that fills the window, and calls `feed_desk_turn` once per
+// pass, also while another page is shown.
+
+priv struct FeedDeskPane {
+    lang: freemix.ui.GuideLanguage = .En
+    mappings: Picker<str>
+    shown: str = ""
+    line: TextLine
+    place: TextLine
+    row: Ref
+    value: Ref
+    buttons: Vec<PluginDeskButton>
+    note: TextLine
+    head: TextLine
+    fields: Vec<TextLine>
+    sources: Vec<TextLine>
+}
+
+priv fn build_feed_desk_pane(root: Ref, picks: Ref) -> FeedDeskPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let mappings = picker<str>(root, "Data feed", "Data feed to control. / Fuente que se controla.", 16.0, 68.0, 420.0)
+    plugin_desk_button(mut b, root, picks, DF_REFRESH, 530.0, 67.0, 134.0)
+    let line = text_line(root, 20.0, 100.0, 640.0, true)
+    let place = text_line(root, 20.0, 120.0, 640.0)
+    for at in [(DF_TOP, 15.0f64), (DF_BACK, 175.0), (DF_NEXT, 335.0), (DF_END, 495.0)] { plugin_desk_button(mut b, root, picks, at.0, at.1, 144.0, 164.0) }
+    let row = input_field(root, "Row", "Row number, from 0. / Número de fila, desde 0.", 20.0, 182.0, 70.0)
+    for at in [(DF_ROW, 95.0f64), (DF_LOOK, 255.0), (DF_LOOK_NOW, 415.0)] { plugin_desk_button(mut b, root, picks, at.0, at.1, 179.0, 164.0) }
+    let value = input_field(root, "Value", "Value in the key column. / Valor en la columna clave.", 20.0, 217.0, 300.0)
+    plugin_desk_button(mut b, root, picks, DF_KEY, 335.0, 214.0, 164.0)
+    plugin_desk_button(mut b, root, picks, DF_FETCH, 15.0, 249.0, 164.0)
+    plugin_desk_button(mut b, root, picks, DF_RESUME, 175.0, 249.0, 164.0)
+    let note = text_line(root, 20.0, 284.0, 640.0)
+    let head = text_line(root, 20.0, 314.0, 640.0, true)
+    let fields: Vec<TextLine> = []
+    for i in 0..FEED_PAGE_FIELDS { fields.push(text_line(root, 28.0, 336.0 + i.to_f64() * 18.0, 632.0)) }
+    let sources: Vec<TextLine> = []
+    for i in 0..FEED_PAGE_SOURCES { sources.push(text_line(root, 20.0, 500.0 + i.to_f64() * 18.0, 640.0)) }
+    FeedDeskPane { mappings, line, place, row, value, buttons: move b, note, head, fields: move fields, sources: move sources }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn feed_desk_language(mut p: FeedDeskPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn feed_desk_collect(p: FeedDeskPane, mut s: FeedPageState) needs { OutputKit } {
+    // A new choice drops what was typed for the old feed, so it comes last.
+    s.row = exact_text(p.row)
+    s.value = exact_text(p.value)
+    if selected(p.mappings) is .Some(id) && id != p.shown { feed_page_choose(mut s, id) }
+}
+
+priv fn paint_feed_desk(mut p: FeedDeskPane, m: FeedPageMount, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
+    let rows: Vec<(str, str)> = []
+    for row in m.data.mappings {
+        let title = "${row.id}   ${row.input.value}"
+        for name in names { if name.0 == row.input.value { title = "${row.id}   ${row.input.value} ${name.1}" } }
+        rows.push((row.id.clone(), title))
+    }
+    let some = !rows.is_empty()
+    fill_picker(mut p.mappings, rows)
+    pick_value(p.mappings, m.state.mapping)
+    p.shown = selected(p.mappings) ?? ""
+    OutputKit.enable(p.mappings.view, some)
+    tool_line(mut p.line, feed_page_line(m.state, m.data).pick(p.lang))
+    tool_line(mut p.place, feed_page_place(m.state, m.data).pick(p.lang))
+    put_field(p.row, m.state.row)
+    put_field(p.value, m.state.value)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, feed_page_off(m.state, m.data, tag).en.is_empty())
+        let (title, help) = feed_page_button(tag)
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.note, m.state.note.pick(p.lang))
+    tool_line(mut p.head, feed_page_preview_head(m.state, m.data).pick(p.lang))
+    let fields = feed_page_preview_lines(m.state, m.data, p.fields.len())
+    for i in 0..p.fields.len() { tool_line(mut p.fields[i], if i < fields.len() { fields[i].pick(p.lang) } else { "" }) }
+    let sources = feed_page_sources(m.data, p.sources.len())
+    for i in 0..p.sources.len() { tool_line(mut p.sources[i], if i < sources.len() { sources[i].pick(p.lang) } else { "" }) }
+}
+
+priv fn feed_desk_turn(mut p: FeedDeskPane, mut m: FeedPageMount, shown: bool, names: Vec<(u64, str)>, now_ms: u64,
+    jobs: std.sync.Channel<FeedLinkJob>, frames: std.sync.Channel<FeedLinkFrame>) needs { OutputKit, StudioWords } {
+    if shown { feed_desk_collect(p, mut m.state) }
+    feed_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_feed_desk(mut p, m, names) }
+}
+
+priv fn feed_desk_pressed(p: FeedDeskPane, mut m: FeedPageMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<FeedLinkJob>) needs { OutputKit } {
+    feed_desk_collect(p, mut m.state)
+    feed_page_sync(mut m.state, m.data, now_ms)
+    feed_mount_press(mut m, tag, now_ms, jobs)
+}
+
+priv fn guide_bind_feeds(mut g: GuideDesk, l: GuideLists, p: FeedDeskPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Feeds)
+    guide_pair(mut g, l, page, GUIDE_FEED_FIELDS, [p.mappings.view, p.row, p.value])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

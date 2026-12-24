@@ -14,9 +14,10 @@ priv fn gpt_picture(request: freemix.protocol.GradePreviewRequest) -> freemix.pr
     let levels = freemix.protocol.GradePreviewLevels { low: 50, high: 50, mean: 50, samples: 16 }
     let after = freemix.protocol.GradePreviewLevels { low: 188, high: 188, mean: 188, clipped: 25, samples: 16 }
     freemix.protocol.GradePreviewPicture {
-        head: freemix.protocol.GradePreviewHead { target: request.target, values: request.values, revision: 5, width: 8, height: 2, graded: true, approximate: false,
+        head: freemix.protocol.GradePreviewHead { target: request.target, values: request.values, revision: 5, width: 8, height: 2, graded: true, approximate: false, detail: request.detail,
             before: levels, after, png_bytes: png.len().to_u32() },
         png: move png, scopes: Vec.filled(2 * freemix.protocol.GRADE_PREVIEW_SCOPE_BYTES, 0u8),
+        detail: if request.detail { Vec.filled(2 * freemix.protocol.GRADE_PREVIEW_DETAIL_BYTES, 0u8) } else { [] },
     }
 }
 
@@ -180,4 +181,44 @@ test "grade preview: the live wire uses the shared codec both ways" {
         request.size.width = 481
         assert GradeWire.look(request).is_none()
     }
+}
+
+test "grade scopes: the parade and the histograms stand at their codes and need no new still" {
+    let half = freemix.protocol.GRADE_PREVIEW_DETAIL_BYTES
+    let detail: Vec<u8> = Vec.filled(2 * half, 0u8)
+    // Green of the saved grade at the top level of its first column, and the
+    // draft's blue histogram full in its last bin.
+    detail[(64 + 63) * 64] = 255
+    detail[half + 3 * 64 * 64 + 3 * 64 + 63] = 255
+    // The saved luma half as high in the first bin.
+    detail[3 * 64 * 64] = 128
+    let drawn = gp_detail_pixels(detail)
+    let blank = gp_detail_pixels(Vec.filled(2 * half, 0u8))
+    let green = (2 * GP_SCOPES_W + GP_PARADE_STEP) * 4 + 1
+    assert drawn[green] == 210 && blank[green] == 0
+    let blue = ((256 - 30) * GP_SCOPES_W + GP_CHROMA_X + 255) * 4 + 2
+    assert drawn[blue] == 255 && blank[blue] == 0
+    let line = ((GP_BARS_H - 1 - gp_bar(128)) * GP_SCOPES_W + GP_CHROMA_X) * 4
+    assert drawn[line] == 255 && drawn[line + GP_SCOPES_W * 8] == 0
+    assert gp_detail_pixels([1u8]).is_empty() && gp_detail_bitmap([]).is_empty()
+
+    let d = GpDesk {}
+    gp_want(mut d, .Some(gpt_wish()))
+    let .Some(request) = gp_next(mut d, td_server(), "a", 1_000) else { assert false; return }
+    assert request.detail && request.wipe.is_none()
+    gpt_answer(mut d, request, 1_010)?
+    let first = d.sheet.clone()
+    let wish = gpt_wish()
+    wish.parade = true
+    gp_want(mut d, .Some(wish))
+    assert d.sheet.scopes != first.scopes && !d.sheet.scopes.is_empty() && d.sheet.serial > first.serial
+    assert gp_next(mut d, td_server(), "b", 1_400).is_none()
+
+    let s = gbt_page()
+    s.asked = true
+    assert !gb_refusal(s, GP_METER).is_empty()
+    gb_press(mut s, GP_OPEN, 1)
+    gb_press(mut s, GP_METER, 1)
+    assert gb_refusal(s, GP_METER).is_empty() && gp_wish(s, true) is .Some(next) && next.parade
+    for text in [GP_DETAIL_NAME, gp_meter_title(false), gp_meter_title(true)] { assert gbt_both(text) }
 }

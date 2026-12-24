@@ -1,0 +1,46 @@
+namespace freemix.live_video
+
+// Keyframes on the grade of a scene's layer (SW-019, GX-011). A track replaces
+// the number it names in the grade the layer has, its own or the library's, and
+// the result is a stored grade like any other: what is drawn at a time is what
+// the same values set by hand would draw. A layer without a grade has nothing
+// to move, and a LUT's mix does nothing without the LUT.
+
+priv fn keyed_layer_grade(
+    c: Canvas, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId, source: freemix.model.GradeSource,
+) -> freemix.model.GradeSource fails { VideoError } {
+    let .Some(index) = show.scene_index(id) else { return source }
+    let own: Option<freemix.color.GradeKeyed> = .None
+    let at: Option<freemix.animation.ClipPosition> = .None
+    let seen: [bool; 23] = [false; 23]
+    for track in show.scenes[index].animation.tracks {
+        if track.layer != layer || track.keyframes.is_empty() { continue }
+        let .Some(n) = freemix.color.grade_key_index(track.property) else { continue }
+        // Two tracks for one number have no defined winner.
+        if seen[n] { fail VideoError.InvalidLayer(layer.value) }
+        seen[n] = true
+        if own.is_none() {
+            own = .Some((match source {
+                .Inline { values } => values
+                .Library { id: saved } => {
+                    let .Some(entry) = show.grading.grade(saved) else { fail VideoError.InvalidGrade }
+                    entry.grade
+                }
+            }).keyed())
+            at = .Some(timeline_position(c))
+        }
+        let keys: Vec<freemix.animation.KeyPoint> = Vec.with_capacity(track.keyframes.len())
+        for k in track.keyframes {
+            if k.frame > 4_294_967_295 { fail VideoError.InvalidLayer(layer.value) }
+            if keys.len() > 0 && keys[keys.len() - 1].time.to_u64() >= k.frame { fail VideoError.InvalidLayer(layer.value) }
+            let curve = saved_curve(k.easing)
+            keys.push(freemix.animation.KeyPoint { time: k.frame.to_u32(), value: k.value.to_i64(), curve })
+        }
+        if own is .Some(grade) && at is .Some(now) && freemix.animation.sample_numbers(.Grade(n.to_u8()), keys, now) is .Some(value) {
+            let next = grade
+            next.set(n, value)
+            own = .Some(next)
+        }
+    }
+    if own is .Some(grade) { .Inline { values: freemix.model.grade_values_of(grade) } } else { source }
+}

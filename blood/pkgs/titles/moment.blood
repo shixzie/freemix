@@ -1,0 +1,46 @@
+namespace freemix.titles
+
+/// The least that tells apart two moments of a title. Two moments that are
+/// equal draw the same pixels, so a title that stands still has one moment
+/// however long it stays on air.
+@derive(Eq, Show)
+pub struct TitleMoment {
+    /// Zero unless a keyframe still moves something.
+    pub time_ms: u64
+    pub phase: AnimationPhase
+    /// What the clocks read and how far the tickers have come. Empty without any.
+    pub live: str
+}
+
+/// `time_ms` is the time since the phase began, or in `.Hold` since the title did.
+pub fn TitleScene.moment(scene: TitleScene, time_ms: u64, phase: AnimationPhase) -> TitleMoment {
+    let live: str = ""
+    for element in scene.elements {
+        match element.kind {
+            .Clock { spec } => live.push("${evaluate_clock(spec, time_ms)}\n")
+            .ProductionClock { spec } => live.push("${evaluate_production_clock(spec, time_ms)}\n")
+            .Ticker { spec, .. } => live.push("${crawl_distance_px(time_ms.saturating_sub(spec.starts_at_ms), spec.pixels_per_second.to_u64())}\n")
+            _ => {}
+        }
+    }
+    let still = TitleMoment { time_ms: 0, phase: .Hold, live }
+    let anim = scene.animation
+    if phase == .Hold || anim.tracks.is_empty() { return still }
+    // The last keyframe that is reached, and the longest wait before one starts.
+    let end: u64 = 0
+    let wait: u64 = 0
+    for track in anim.tracks {
+        for i in 0..scene.elements.len() {
+            if scene.elements[i].id != track.element { continue }
+            let delay = i.saturating_mul(anim.stagger_ms)
+            wait = std.num.max(wait, delay)
+            end = std.num.max(end, delay.saturating_add(track_last_ms(track)))
+            break
+        }
+    }
+    match phase {
+        .In => if time_ms >= end { still } else { TitleMoment { time_ms, phase: .In, live: still.live.clone() } }
+        .Out => TitleMoment { time_ms: std.num.min(time_ms, wait.saturating_add(anim.out_duration_ms)), phase: .Out, live: still.live.clone() }
+        .Hold => still
+    }
+}

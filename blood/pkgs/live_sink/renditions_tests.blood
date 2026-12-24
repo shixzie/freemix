@@ -165,11 +165,12 @@ test "renditions live: rungs differ only in directory, size and rates" {
         assert spec == first
         let args = sink_args(l.spec(i), .None)?
         assert has_pair(args.view_of(), "-force_key_frames", "expr:gte(t,n_forced*2)")
-        assert has_pair(args.view_of(), "-hls_time", "2")
+        assert has_pair(args.view_of(), "-hls_time", "1.500000") && has_pair(args.view_of(), "-output_ts_offset", "1")
+        assert has_pair(args.view_of(), "-g", "60") && !args.contains("-itsoffset")
         assert has_pair(args.view_of(), "-b:v", "${l.rungs[i].video_kbps}k")
     }
     l.seconds = 3
-    assert l.spec(1).keyframe_s == 1
+    assert l.spec(1).keyframe_s == 3
 }
 
 test "renditions live: every rung gets every tick and the same sound" {

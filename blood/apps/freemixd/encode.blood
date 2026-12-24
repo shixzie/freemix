@@ -209,8 +209,14 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
         d.status.remaining_alert_seconds = .None
         d.status.local = .None
         d.confirmed = false
+        d.fed = .None
+        d.spec.quick = false
         if desired {
             d.take += 1
+            if d.recorder {
+                d.status.repeated = 0
+                d.status.silent = 0
+            }
             d.latched = false
             d.status.fault = .None
             d.status.failure = .None
@@ -221,23 +227,63 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
     }
 }
 
+/// Seconds of ticks missed by a stalled show that an output makes up for. A file is shorter by the rest.
+priv const MADE_UP_S: u64 = 4
+
+/// The show skips frames after a stall. Repeat the last picture for them, silently, so that the file
+/// stays as long as the show.
+priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs { freemix.live_sink.Sinks } {
+    let last = d.fed
+    d.fed = .Some(d.tick)
+    d.missed = 0
+    d.made_up = 0
+    let .Some(before) = last else { return }
+    if d.segment_count == 0 { return }
+    let missed = d.tick.saturating_sub(before).saturating_sub(1)
+    let most = std.num.min<u64>(missed, MADE_UP_S * d.spec.fps_num / d.spec.fps_den)
+    let done = 0u64
+    while done < most && (try freemix.live_sink.Sinks.push(handle, [], [])) == .Ok(.Repeated) { done += 1 }
+    d.segment_count += done
+    d.status.accepted += done
+    d.status.repeated += done
+    d.status.silent += done
+    d.status.dropped += missed - done
+    d.missed = missed
+    d.made_up = done
+}
+
+/// A recording may be this many files behind before it has failed.
+priv const LATE_FILES: u64 = 2
+
 priv fn push_pair(
     mut d: Destination, rgba: [u8], audio: [f32], now_ms: u64,
 ) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     if d.handle is .None { start_encoder(mut d, now_ms) }
     let .Some(handle) = d.handle else { return }
-    match (try freemix.live_sink.Sinks.push(handle, rgba, audio)) {
-        .Ok(.Queued) => {
+    make_up(mut d, handle)
+    let sent = try freemix.live_sink.Sinks.push(handle, rgba, audio)
+    if d.recorder && sent is .Ok(.Dropped) && d.finishing.len() < LATE_FILES {
+        // Seconds behind and still losing ground. Let this file finish, and go on in the next one with
+        // an encoder that needs half the time.
+        finish_segment(mut d, now_ms)
+        d.spec.quick = true
+        start_encoder(mut d, now_ms)
+        let .Some(next) = d.handle else { return }
+        sent = try freemix.live_sink.Sinks.push(next, rgba, audio)
+    }
+    match sent {
+        .Ok(.Queued | .Repeated) => {
             d.segment_count += 1
             d.status.accepted += 1
             d.status.samples += audio.len() / freemix.live_sink.sink_audio_channels(d.spec.tracks)
+            if sent is .Ok(.Repeated) { d.status.repeated += 1 }
         },
         .Ok(.Dropped) => {
             d.status.dropped += 1
             d.status.state = "congested"
             if d.recorder {
                 finish_segment(mut d, now_ms)
-                output_failed(mut d, "recording queue overflow", now_ms, .FellBehind)
+                output_failed(mut d, "the encoder is far too slow for this recording", now_ms, .FellBehind)
             }
         },
         .Ok(.Ended) => refresh_sink(mut d, now_ms),
@@ -305,6 +351,11 @@ pub service PictureRenderer {
     fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
         frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
         -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError }
+    /// The picture of a deep output at the show's size. `only` fails where the
+    /// linear renderer cannot draw it; otherwise it falls back and counts.
+    fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError }
     fn gpu_composites() -> u64
 }
 
@@ -330,6 +381,53 @@ pub layer PictureRenderer.Local: PictureRenderer needs { freemix.metal.MetalComp
         let dims = project.settings.video.dims
         freemix.live_video.render_multiview_local(mut cache, show, project, frames, wall.slot, wall.view,
             dims.width, dims.height, clock, .Some(audio.clone()))?
+    }
+    fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        let dims = project.settings.video.dims
+        if !only { return freemix.live_video.render_deep(mut cache, show, project, frames, route, dims.width, dims.height, options)? }
+        match route {
+            .Bus(bus) => freemix.live_video.render_float(mut cache, show, project, frames, bus, dims.width, dims.height, options)?
+            .Output(id) => freemix.live_video.render_output_float(mut cache, show, project, frames, id, dims.width, dims.height, options)?
+        }
+    }
+}
+
+/// The same pictures, with the work on light wherever `Bands` puts it. The 8-bit
+/// renderer stays on the calling thread, which owns the display and sockets.
+pub layer PictureRenderer.Banded: PictureRenderer needs { freemix.metal.MetalCompositor, freemix.live_video.Bands } {
+    fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
+        project: freemix.model.Project, frames: [freemix.render.SourceFrame]) {
+        freemix.live_video.advance_mixes_banded(mut cache, show, project, frames)
+    }
+    fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        freemix.live_video.render_output_banded(mut cache, show, project, frames, id, width, height)?
+    }
+    fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        freemix.live_video.render_banded(mut cache, show, project, frames, bus, width, height)?
+    }
+    fn gpu_composites() -> u64 { freemix.metal.MetalCompositor.stats().composites }
+    fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
+        let dims = project.settings.video.dims
+        freemix.live_video.render_multiview_banded(mut cache, show, project, frames, wall.slot, wall.view,
+            dims.width, dims.height, clock, .Some(audio.clone()))?
+    }
+    fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        let dims = project.settings.video.dims
+        if !only { return freemix.live_video.render_deep_on(mut cache, show, project, frames, route, dims.width, dims.height, options)? }
+        match route {
+            .Bus(bus) => freemix.live_video.render_float_on(mut cache, show, project, frames, bus, dims.width, dims.height, options)?
+            .Output(id) => freemix.live_video.render_output_float_on(mut cache, show, project, frames, id, dims.width, dims.height, options)?
+        }
     }
 }
 
@@ -372,7 +470,10 @@ priv fn encode_outputs(mut live: MediaState, show: freemix.engine.ShowState, p: 
 }
 
 priv fn output_pump_us(live: MediaState) -> u64 {
-    iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill) + rendition_pump_us(live.renditions)
+    // A little longer while pictures pile up, which matters where a pipe holds only 64 KiB.
+    let behind = 0u64
+    for d in live.destinations { if d.status.queued > 1 { behind += 2000 } }
+    iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill) + rendition_pump_us(live.renditions) + std.num.min<u64>(behind, 6000)
 }
 
 /// The encoders, displays and virtual cameras alone, without physical outputs
@@ -414,7 +515,9 @@ priv fn shared_output_tick(
     // stops on one picture. Recorders come last and hold what was sent.
     for recorders in [false, true] {
         for slot in mut live.destinations {
-            if slot.recorder == recorders { set_desired(mut slot, wants_output(slot, show), show, now_ms) }
+            if slot.recorder != recorders { continue }
+            slot.tick = show.current_frame
+            set_desired(mut slot, wants_output(slot, show), show, now_ms)
         }
     }
     for slot in mut live.destinations {

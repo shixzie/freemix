@@ -52,6 +52,7 @@ pub struct Cache {
     /// Tables of LUTs, and of grades with wheels, curves or a LUT.
     pub luts: GradeLuts = GradeLuts {}
     priv bars: Option<freemix.types.RawVideo>
+    priv generated: Vec<GeneratedPicture> = []
     priv remaining: u64
     // Shared across consumers, even when their resolution-specific rasters
     // are swapped out. Only the frame clock advances this history.
@@ -86,6 +87,7 @@ pub fn Cache.swap_rasters(mut c: Cache, mut other: Cache) {
     std.mem.swap(mut c.titles, mut other.titles)
     std.mem.swap(mut c.grades, mut other.grades)
     std.mem.swap(mut c.bars, mut other.bars)
+    std.mem.swap(mut c.generated, mut other.generated)
     std.mem.swap(mut c.diagnostics, mut other.diagnostics)
     std.mem.swap(mut c.shape_warnings, mut other.shape_warnings)
 }
@@ -159,7 +161,7 @@ pub fn render(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo fails { VideoError } {
-    provide { Raster.Cpu } { render_on(mut cache, show, project, sources, bus, width, height)? }
+    provide { Raster.Cpu, Bands.Inline } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }
 
 // Check the canvas and show time, then reset the per-render cache limits.
@@ -194,9 +196,9 @@ priv fn begin(
 priv fn render_on(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if cache.linear.enabled {
-        match (try render_float(mut cache, show, project, sources, bus, width, height, live_float())) {
+        match (try render_float_on(mut cache, show, project, sources, bus, width, height, live_float())) {
             .Ok(frame) => {
                 cache.linear.pictures = cache.linear.pictures.saturating_add(1)
                 return move frame
@@ -338,6 +340,7 @@ priv fn bars(mut cache: Cache, c: Canvas, project: freemix.model.Project, id: u6
         } catch { _ => fail VideoError.InvalidCanvas }
         return scaled(c, f)?
     }
+    if bars_again(mut cache, c, id)? is .Some(frame) { return move frame }
     // The reference generator paints static vertical bars, two 32-pixel
     // counters and a moving white rectangle. Keep just one clean background.
     // Ask sim for the live counter pixels at its smallest legal resolution.
@@ -376,7 +379,7 @@ priv fn bars(mut cache: Cache, c: Canvas, project: freemix.model.Project, id: u6
 priv fn source_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.InputId, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let .Some(index) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
     let row = show.inputs[index]
@@ -407,7 +410,7 @@ priv fn source_frame(
         return solid(c, 0, 0, 0, 0)
     } else {
         match row.source {
-            .Color { r, g, b, a } => solid(c, r, g, b, a)
+            .Color { r, g, b, a } => color_picture(mut cache, c, r, g, b, a)
             .Bars => bars(mut cache, local, project, id.value)?
             .Scene { scene } => scene_frame(mut cache, local, show, project, sources, scene, depth + 1)?
             .Title => {

@@ -496,6 +496,11 @@ pub enum GuideRouting { OperatorOnly, Explicit }
 // Layers, scenes, immutable render plans.
 // ---------------------------------------------------------------------------
 
+/// Names a frame's pixels: frames with equal keys are equal, so a device that
+/// still holds one need not be sent the other.
+@derive(Copy, Eq, Show)
+pub struct PictureKey { pub high: u64, pub low: u64 }
+
 /// One source layer. The hot parameters are laid out as flat columns so the
 /// derived structure-of-arrays form (`LayerSpec.SoA`) stays compact.
 @derive(Copy, Eq, Show, std.SoA)
@@ -526,6 +531,8 @@ pub struct LayerSpec {
     pub overlay_inclusion: Option<OutputInclusion> = .None
     /// Scene index assigned by plan compilation (stable tie-break).
     pub scene_index: u64 = 0
+    /// What the layer's frame shows, if that is known. It changes no pixel.
+    pub content: Option<PictureKey> = .None
 }
 
 pub fn LayerSpec.source(slot: u64, z: i64, transform: Transform2D) -> LayerSpec {

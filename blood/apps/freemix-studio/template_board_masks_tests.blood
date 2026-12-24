@@ -177,3 +177,69 @@ test "template board svg: many objects become one element, and too much detail i
     long.push("'/></svg>")
     assert tpl_svg_parts(std.bytes.of_str(long), 50, 50).why == TPL_SVG_BIG
 }
+
+test "template board mask: the canvas shows what the masks let through" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    let red = (255u8, 0u8, 0u8)
+    let black = (0u8, 0u8, 0u8)
+    // Panel 1 covers points 30 to 110 across and 30 to 70 down, five of its pixels to a point.
+    // The box of the text in front begins at 50 down, so the points are read above it.
+    assert tplt_dot(template_board_picture(tpl_stage(s)), 100, 40) == red
+    tpl_press(mut s, TPL_TAB + 4, 1)
+    tplm_press(mut s, .MaskForm)
+    assert tpl_type(mut s, .MaskWidth, "200")
+    let half = template_board_picture(tpl_stage(s))
+    assert tplt_dot(half, 40, 40) == red && tplt_dot(half, 66, 40) == red && tplt_dot(half, 75, 40) == black && tplt_dot(half, 100, 40) == black
+    tplm_press(mut s, .MaskInvert)
+    let other = template_board_picture(tpl_stage(s))
+    assert tplt_dot(other, 40, 40) == black && tplt_dot(other, 100, 40) == red
+    tplm_press(mut s, .MaskInvert)
+    // An oval cuts the corners of its box and keeps the middle.
+    tplm_press(mut s, .MaskForm)
+    let oval = template_board_picture(tpl_stage(s))
+    assert tplt_dot(oval, 50, 40) == red && tplt_dot(oval, 34, 34) == black && tplt_dot(oval, 100, 40) == black
+    // A soft edge lies between the two.
+    tplm_press(mut s, .MaskForm)
+    assert tplm_mask(s, 0).source is .Path { .. }
+    let soft = tplt_page()
+    let _ = tpl_choose(mut soft, .Element { id: 1 })
+    tpl_press(mut soft, TPL_TAB + 4, 1)
+    tplm_press(mut soft, .MaskForm)
+    assert tpl_type(mut soft, .MaskWidth, "200") && tpl_type(mut soft, .MaskFeather, "50")
+    let edge = tplt_dot(template_board_picture(tpl_stage(soft)), 72, 40)
+    assert edge.0 > 60 && edge.0 < 195 && edge.1 == 0
+    // A draft that cannot be drawn yet still shows its box.
+    assert tpl_type(mut soft, .MaskRadius, "150") && tplt_dot(template_board_picture(tpl_stage(soft)), 100, 40) == red
+}
+
+test "template board mask: the canvas follows a group's mask, its opacity, and masks of hidden elements" {
+    let sheet = tplt_sheet(6)
+    let one = sheet.elements[0].id
+    let area = sheet.elements[0].clone()
+    let inside: u64 = 0
+    for i in 0..sheet.groups.len() { if sheet.groups[i].elements.contains(one) { inside = i } }
+    sheet.groups[inside].mask = .Some(freemix.protocol.WireDesignMask { source: .Rectangle { x: area.x, y: area.y, width: area.width / 2, height: area.height, radius: 0 } })
+    sheet.groups[inside].opacity = 128
+    let s = tplt_page()
+    tpl_sync(mut s, tplt_data(2, sheet))
+    let v = template_board_picture(tpl_stage(s))
+    assert tplt_dot(v, 40, 40) == (128u8, 0u8, 0u8) && tplt_dot(v, 100, 40) == (0u8, 0u8, 0u8)
+    // The shape of a hidden drawing cuts the panel, and the drawing itself is not shown.
+    let cut = tplt_sheet(6)
+    let shape = tplt_element(9, area.x, area.y, 50, .Drawing { svg: "<svg viewBox='0 0 2 1'><rect width='1' height='1' fill='#0f0'/></svg>" })
+    shape.width = area.width
+    shape.height = area.height
+    shape.visible = false
+    cut.elements.push(shape)
+    cut.elements[0].masks = [freemix.protocol.WireDesignMask { source: .Element { id: 9 } }]
+    tplt_recount(mut cut)
+    let t = tplt_page()
+    tpl_sync(mut t, tplt_data(2, cut))
+    let w = template_board_picture(tpl_stage(t))
+    assert tplt_dot(w, 40, 40) == (255u8, 0u8, 0u8) && tplt_dot(w, 100, 40) == (0u8, 0u8, 0u8)
+    cut.elements[cut.elements.len() - 1].visible = true
+    let u = tplt_page()
+    tpl_sync(mut u, tplt_data(2, cut))
+    assert tplt_dot(template_board_picture(tpl_stage(u)), 40, 40) == (0u8, 255u8, 0u8)
+}

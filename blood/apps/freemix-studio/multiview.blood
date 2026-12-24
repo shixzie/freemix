@@ -248,7 +248,11 @@ priv fn save_picture(mut s: freemix.studio_admin.OutputSession, target: freemix.
         if s.picture() is .Some(picture) {
             let .Some(pixels) = decode_picture(picture) else { return failed(1, "the daemon sent an invalid picture") }
             let png = image.png_encode(pixels) catch { _ => return failed(1, "the picture could not be encoded") }
-            std.sys.Fs.write_atomic(path, png) catch { _ => return failed(1, "could not write ${path}") }
+            match new_file(path, png) {
+                .Done => (),
+                .Exists(_) => return failed(1, "${path} already exists or cannot be checked; choose a new file"),
+                .Refused(_) => return failed(1, "could not write ${path}"),
+            }
             return StudioRunResult { exit_code: 0, stdout: "Wrote ${path}: ${pixels.w}x${pixels.h}, frame ${picture.frame}\n", stderr: "" }
         }
         if now >= until || s.refused() {

@@ -15,6 +15,7 @@ priv const CB_RESET: i64 = 1007
 priv const CB_CONFIRM: i64 = 1008
 priv const CB_PREVIOUS: i64 = 1009
 priv const CB_NEXT: i64 = 1010
+priv const CB_HOLD: i64 = 1011
 priv const CB_ROW: i64 = 1021
 priv const CB_ROWS: u64 = 10
 priv const CB_LAST: i64 = 1099
@@ -92,6 +93,8 @@ priv struct CueBoardState {
     now_ms: u64 = 0
     note: str = ""
     warn: bool = false
+    // What a GO would do, as the daemon last worked it out.
+    preview: Option<freemix.protocol.CueGoPreview> = .None
 }
 
 priv fn cue_board_say(mut s: CueBoardState, text: str, warn: bool = true) {
@@ -124,6 +127,7 @@ priv fn cue_board_close(mut s: CueBoardState) {
 priv fn cue_board_choose_list(mut s: CueBoardState, list: u64) {
     if list == s.list { return }
     s.list = list
+    s.preview = .None
     cue_board_close(mut s)
     cue_board_say(mut s, "")
 }
@@ -183,6 +187,7 @@ priv fn cue_board_receive(mut s: CueBoardState, msg: freemix.protocol.CueDeskMes
     }
     let query: freemix.protocol.CueDeskQuery = match msg.reply {
         .Index { .. } => .Index, .List { status, .. } => .List { list: status.list }, .UnknownList { list } => .List { list },
+        .Preview { .. } => return false,
     }
     if s.asked is .Some(last) && last.0 == query { s.asked = .None }
     match msg.reply {
@@ -206,6 +211,7 @@ priv fn cue_board_receive(mut s: CueBoardState, msg: freemix.protocol.CueDeskMes
                 cue_board_say(mut s, cue_board_reason("unknown_cue"))
             }
         },
+        .Preview { .. } => return false,
         .UnknownList { list } => {
             if list != s.list { return false }
             // The next index says which lists are left.
@@ -304,6 +310,7 @@ priv fn cue_board_plan(s: CueBoardState, view: freemix.studio_admin.OutputView, 
         CB_STOP => .Stop { list },
         CB_RESET => .Reset { list },
         CB_CONFIRM => .Confirm { list },
+        CB_HOLD => .Hold { list },
         _ => return .Err(""),
     }
     if freemix.routing.cue_board_issue(open.status, open.cues, command) is .Some(issue) { return .Err(cue_board_reason(issue)) }
@@ -347,7 +354,7 @@ priv fn cue_board_press(mut s: CueBoardState, view: freemix.studio_admin.OutputV
     let same = seen.list == s.list && (match tag {
         CB_GO | CB_ARM => seen.standby == now.standby,
         CB_STANDBY => seen.cue == now.cue,
-        CB_CONFIRM => seen.waiting == now.waiting && seen.armed == now.armed,
+        CB_CONFIRM | CB_HOLD => seen.waiting == now.waiting && seen.armed == now.armed,
         _ => true,
     })
     if row {
@@ -358,7 +365,7 @@ priv fn cue_board_press(mut s: CueBoardState, view: freemix.studio_admin.OutputV
             return .None
         }
         same = false
-    } else if tag < CB_FIRST || tag > CB_CONFIRM { return .None }
+    } else if tag < CB_FIRST || (tag > CB_CONFIRM && tag != CB_HOLD) { return .None }
     if !same {
         cue_board_say(mut s, "The list changed. Look again before pressing. / La lista cambió. Revisa antes de pulsar.")
         return .None
@@ -400,6 +407,7 @@ priv fn cue_board_answer(mut s: CueBoardState, answer: CueBoardAnswer) -> bool {
             cue_board_say(mut s, match tag {
                 CB_GO => "Cue fired. / Cue lanzado.", CB_ARM => "Cue armed. / Cue armado.", CB_STOP => "Stopped. Program stays as it is. / Detenido.",
                 CB_RESET => "The list starts over. / La lista vuelve al inicio.", CB_CONFIRM => "Timers running. / Temporizadores en marcha.",
+                CB_HOLD => "Timers on hold. / Temporizadores retenidos.",
                 _ => "Standby moved. / Espera cambiada.",
             }, false)
         }
@@ -413,13 +421,13 @@ priv fn cue_board_answer(mut s: CueBoardState, answer: CueBoardAnswer) -> bool {
 // No shortcuts yet: firing a cue needs a deliberate choice of key.
 priv fn cue_board_menu() -> Vec<MenuRow> {
     [menu_row("Go", CB_GO), menu_row("Arm Cue", CB_ARM), menu_row("Put Chosen Cue on Standby", CB_STANDBY), menu_row("Standby Back", CB_BACK),
-        menu_row("Skip Standby Cue", CB_SKIP), menu_row("Confirm Held Timers", CB_CONFIRM), menu_row("Stop Cue List", CB_STOP),
+        menu_row("Skip Standby Cue", CB_SKIP), menu_row("Hold Cue Timers", CB_HOLD), menu_row("Confirm Held Timers", CB_CONFIRM), menu_row("Stop Cue List", CB_STOP),
         menu_row("Reset Cue List", CB_RESET), menu_row("Previous Cues", CB_PREVIOUS), menu_row("Next Cues", CB_NEXT)].to_vec()
 }
 
 /// Whole seconds, rounded up, so that the line changes once a second.
 priv fn cue_board_clock(frames: u64, rate: freemix.types.FrameRate) -> str {
-    if rate.num == 0 || rate.den == 0 { return "${frames} frames" }
+    if rate.num == 0 || rate.den == 0 { return freemix.ui.guide_count(frames, "{n} frame", "{n} frames", "{n} fotograma", "{n} fotogramas").en }
     let ticks = frames.saturating_mul(rate.den)
     let seconds = ticks / rate.num + (if ticks % rate.num == 0 { 0u64 } else { 1u64 })
     let (m, sec) = (seconds / 60 % 60, seconds % 60)
@@ -473,13 +481,13 @@ priv fn cue_board_place(s: CueBoardState) -> str {
     "Standby: ${cue_board_name(s, open.status.standby)}   ·   Live: ${cue_board_name(s, open.status.live)}"
 }
 
-/// The timers, or what is held since a restart.
+/// The timers, or what is on hold.
 priv fn cue_board_timers(s: CueBoardState, view: freemix.studio_admin.OutputView) -> str {
     let .Some(open) = s.open else { return "" }
     let frame = cue_board_frame_now(s, view)
     let parts: Vec<str> = []
     if open.status.confirm is .Some(needs) {
-        parts.push(if needs.blocked is .Some(issue) { "ON HOLD: ${cue_board_reason(issue)}" } else { "ON HOLD since a restart. Confirm or stop" })
+        parts.push(if needs.blocked is .Some(issue) { "ON HOLD: ${cue_board_reason(issue)}" } else { "ON HOLD. Confirm or stop" })
     }
     for (timer, what) in [(open.status.waiting, "continues"), (open.status.armed, "fires")] {
         let .Some(t) = timer else { continue }

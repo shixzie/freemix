@@ -226,15 +226,15 @@ test "omt work: answers from before a renewal, a retirement or a new connection 
         assert theirs.input_status(0) is .Some(st) && st.link.generation == 2 && st.link.phase == .Connected
         theirs.finish_job(OmtJob.run(move read))
         assert theirs.picture(0) is .None
-        for shade in 5..12 {
+        for shade in 5..17 {
             ours.show(0, work_plain(shade.to_u8()))?
             assert work_all(mut ours) == 1
             publish_step(mut ours, mut theirs, mut now, 4)
             assert work_all(mut theirs) == 1
         }
-        // Seven came and the show took none: the newest three are left.
+        // Twelve came and the show took none: the newest eight are left.
         assert theirs.input_status(0) is .Some(st) && st.link.dropped == 4
-        for shade in 9..12 { assert theirs.picture(0) is .Some(p) && p.data[0] == shade.to_u8() }
+        for shade in 9..17 { assert theirs.picture(0) is .Some(p) && p.data[0] == shade.to_u8() }
         assert theirs.picture(0) is .None
         ours.close()
         theirs.close()

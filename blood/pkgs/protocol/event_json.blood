@@ -59,6 +59,7 @@ priv enum AuthorEventJson {
     SceneLifecycleChanged { change: SceneLifecycleRecord, history: EditHistoryStatus }
     GradeChanged { change: GradeDeskChange, history: EditHistoryStatus }
     DspChanged { change: DspDeskChange, history: EditHistoryStatus }
+    AudioRoutesChanged { change: AudioRouteChange, history: EditHistoryStatus }
     TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
     DrawDeskChanged { change: DrawDeskChange, history: EditHistoryStatus }
 }
@@ -68,6 +69,7 @@ priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
         .SceneLifecycleChanged { change, history } => .SceneLifecycleChanged { change, history },
         .GradeChanged { change, history } => .GradeChanged { change, history },
         .DspChanged { change, history } => .DspChanged { change, history },
+        .AudioRoutesChanged { change, history } => .AudioRoutesChanged { change, history },
         .TriggerEditChanged { change, history } => .TriggerEditChanged { change, history },
         .DrawDeskChanged { change, history } => .DrawDeskChanged { change, history },
     }
@@ -136,6 +138,7 @@ priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
         .SceneLifecycleChanged { change, history } => std.Json.to_json<AuthorEventJson>(.SceneLifecycleChanged { change, history }, mut out, mut at),
         .GradeChanged { change, history } => std.Json.to_json<AuthorEventJson>(.GradeChanged { change, history }, mut out, mut at),
         .DspChanged { change, history } => std.Json.to_json<AuthorEventJson>(.DspChanged { change, history }, mut out, mut at),
+        .AudioRoutesChanged { change, history } => std.Json.to_json<AuthorEventJson>(.AudioRoutesChanged { change, history }, mut out, mut at),
         .TriggerEditChanged { change, history } => std.Json.to_json<AuthorEventJson>(.TriggerEditChanged { change, history }, mut out, mut at),
         .DrawDeskChanged { change, history } => std.Json.to_json<AuthorEventJson>(.DrawDeskChanged { change, history }, mut out, mut at),
         .ShortcutChanged { change, total, history } =>

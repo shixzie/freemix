@@ -52,16 +52,52 @@ priv struct Span {
     frames: Option<u64> = .None
     /// Picture decoded and discarded first, for containers that seek to undecodable places.
     lead_us: u64 = 0
+    /// The lead is a whole number of output frames, and the picture standing at its end is kept.
+    held: bool = false
+    /// From the container's start to the source's own.
+    shift_us: u64 = 0
+    /// How much later than this span a stream begins, where FFmpeg would forget it.
+    video_late_us: u64 = 0
+    audio_late_us: u64 = 0
+    /// Where the file says its sound ends, if that is before the span's end.
+    audio_len_us: Option<u64> = .None
+}
+
+/// Sound that starts up to this much before the first picture is cut, so that the picture is frame 0.
+/// Encoders put up to 0.1 s of their own there.
+priv const MAX_SHIFT_US: i64 = 500_000
+
+/// Places a span on the container's clock.
+///
+/// FFmpeg counts from the earliest stream. Sound commonly starts some 20 ms before the first picture, and
+/// that would round to a whole frame. And of an MPEG stream it counts from the earliest stream it
+/// decodes, so our separate demuxers for picture and sound would each begin at zero.
+priv fn placed(span: Span, found: Streams, start_us: u64) -> Span {
+    let out = span
+    out.shift_us = found.shift_us
+    if found.unindexed {
+        let from = found.start_us + (found.shift_us + start_us).to_i64()
+        let picture = from - span.lead_us.to_i64()
+        if found.video_start_us is .Some(at) && at > picture { out.video_late_us = (at - picture).to_u64() }
+        if found.audio_start_us is .Some(at) && at > from { out.audio_late_us = (at - from).to_u64() }
+    }
+    out.audio_len_us = span.len_us
+    if found.audio_end_us is .Some(end) {
+        let from = found.start_us + (found.shift_us + start_us).to_i64()
+        if end > from { out.audio_len_us = .Some(std.num.min<u64>(span.len_us ?? std.u64.MAX, (end - from).to_u64())) }
+    }
+    out
 }
 
 /// How far back MPEG streams start decoding to find a key frame.
 priv const LEAD_US: u64 = 5_000_000
 
-priv fn clip_input(mut args: Vec<str>, path: str, start_us: u64, len_us: Option<u64>) {
+priv fn clip_input(mut args: Vec<str>, path: str, start_us: u64, len_us: Option<u64>, late_us: u64) {
     pair(mut args, "-protocol_whitelist", "file")
     pair(mut args, "-format_whitelist", FILE_FORMATS)
     if start_us > 0 { pair(mut args, "-ss", seconds(start_us)) }
     if len_us is .Some(len) { pair(mut args, "-t", seconds(len)) }
+    if late_us > 0 { pair(mut args, "-itsoffset", seconds(late_us)) }
     pair(mut args, "-i", "file:${path}")
 }
 
@@ -139,11 +175,13 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
                 let len: Option<u64> = .None
                 if span.len_us is .Some(us) { len = .Some(us + span.lead_us) }
                 if look.turn != .Auto { args.push("-noautorotate") }
-                clip_input(mut args, clips[clip].path, start / 1000 * 1000 - span.lead_us, len)
+                // The same for the shift, which the probe rounds.
+                let shift = if span.shift_us > 10 { span.shift_us - 10 } else { 0 }
+                clip_input(mut args, clips[clip].path, start / 1000 * 1000 - span.lead_us + shift, len, span.video_late_us)
             }
             // A second demuxer lets either stream run ahead however the file interleaves them.
             if audio {
-                clip_input(mut args, clips[clip].path, start, span.len_us)
+                clip_input(mut args, clips[clip].path, start + span.shift_us, if span.audio_len_us.is_some() { span.audio_len_us } else { span.len_us }, span.audio_late_us)
                 if video { audio_input = 1 }
             }
         }
@@ -151,8 +189,6 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
                 e => fail SourceError.Device(e),
             }
-            // PulseAudio otherwise mixes down to its own default of two before FFmpeg sees the sound.
-            if d.backend == .Pulse && spec.audio_channels is .Discrete { .. } { pair(mut args, "-channels", "${channels}") }
             for a in more { args.push(a.clone()) }
         }
         .Url(url) => {
@@ -166,7 +202,10 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
         let size = "${c.width}:${c.height}"
         let speed = spec.speed_basis_points
         let clock = if speed == 10000 { "" } else { "settb=AVTB,setpts=PTS*10000/${speed}," }
-        let lead = if span.lead_us == 0 { "" } else {
+        let lead = if span.lead_us == 0 { "" } else if span.held {
+            let s = seconds(span.lead_us)
+            "fps=${c.rate.num}/${c.rate.den}:start_time=0,trim=start=${seconds(span.lead_us - 1000)},setpts=PTS-${s}/TB,"
+        } else {
             let s = seconds(span.lead_us)
             "trim=start=${s},setpts=PTS-${s}/TB,"
         }
@@ -181,7 +220,10 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
     if audio {
         let sound = if spec.audio_stream is .Some(index) { "${audio_input}:${index}" } else { "${audio_input}:a:0" }
         pair(mut args, "-map", sound)
-        let filter = if spec.speed_basis_points == 10000 { "aresample=48000:async=1:first_pts=0" }
+        // Without a limit of its own FFmpeg closes gaps of up to 100 ms, so each lost packet would put the
+        // sound of a network stream further ahead of its pictures.
+        let gaps = if spec.input is .Url(_) { ":min_hard_comp=0.02" } else { "" }
+        let filter = if spec.speed_basis_points == 10000 { "aresample=48000:async=1:first_pts=0${gaps}" }
             else {
                 // 50 kHz is an integer multiple of 10000, so the intermediate
                 // clock is exact even for one-basis-point speed increments.
@@ -203,7 +245,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
 priv fn probe_args(clip: Clip) -> Vec<str> {
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_type,channels,channel_layout,field_order,avg_frame_rate,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=duration,format_name",
+        "-show_entries", "stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,duration,format_name",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -218,7 +260,7 @@ priv const PROBE_END: str = "1000000000"
 priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
     if from_us > 0 { pair(mut args, "-read_intervals", "${seconds(from_us)}%${PROBE_END}") }
-    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type,channels,channel_layout,field_order,avg_frame_rate,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,size,format_name")
+    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE:stream_side_data=displaymatrix:format=start_time,size,format_name")
     pair(mut args, "-of", "default=nw=1")
     args.push("file:${clip.path}")
     args
@@ -266,8 +308,24 @@ priv struct Streams {
     frame_rate: Option<freemix.types.FrameRate> = .None
     /// Set for a picture of more than 8 bits that can be handed over as it is.
     deep: Option<freemix.video.DeepSignal> = .None
+    /// Where the container and its chosen streams start.
     start_us: i64 = 0
+    video_start_us: Option<i64> = .None
+    audio_start_us: Option<i64> = .None
+    /// Only an MP4 or MOV says to the sample where its sound ends. The last packet goes on for longer.
+    audio_end_us: Option<i64> = .None
+    /// From the container's start to the first picture, if that is where the source starts.
+    shift_us: u64 = 0
+    /// Pictures stand for different times.
+    uneven: bool = false
     bytes: Option<u64> = .None
+}
+
+/// More than one picture in a hundred is missing from the stream's finest rate.
+priv fn uneven_rate(fine: Option<freemix.types.FrameRate>, mean: Option<freemix.types.FrameRate>) -> bool {
+    let .Some(f) = fine else { return false }
+    let .Some(m) = mean else { return false }
+    f.num * m.den * 100 > m.num * f.den * 101
 }
 
 /// None for `0/0` and for rates no clip has.
@@ -290,11 +348,18 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let tags = freemix.video.DeepTags {}
     let shown = false
     let matrix: Vec<i64> = []
+    let fine: Option<freemix.types.FrameRate> = .None
+    let began: Option<i64> = .None
+    let container = true
+    let sound_us: Option<i64> = .None
     for raw in text.split("\n") {
         let line = raw.trim()
         if line.starts_with("index=") {
             sounding = false
             shown = false
+            container = false
+            fine = .None
+            began = .None
             matrix = []
             order = .Whole
             rate = .None
@@ -319,6 +384,8 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.video_index = index
                 out.fields = order
                 out.frame_rate = rate
+                out.uneven = uneven_rate(fine, rate)
+                out.video_start_us = began
                 out.deep = freemix.video.DeepSignal.of(tags)
             }
             out.video = true
@@ -340,6 +407,8 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             tags.primaries = line[16..].clone()
         } else if line.starts_with("avg_frame_rate=") {
             rate = file_rate(line[15..])
+        } else if line.starts_with("r_frame_rate=") {
+            fine = file_rate(line[13..])
         } else if shown && (line.starts_with("TAG:rotate=") || line.starts_with("TAG:ROTATE=")) {
             out.turn = turn_of_tag(line[11..])
             out.turned = out.turn != .None
@@ -352,16 +421,29 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.turn = turn_of_matrix(matrix[0], matrix[1], matrix[3], matrix[4])
                 out.turned = out.turn != .None
             }
-        } else if line.starts_with("format_name=mpeg") {
-            out.unindexed = true
+        } else if line.starts_with("format_name=") {
+            container = true
+            if line.starts_with("format_name=mpeg") { out.unindexed = true }
+            if line.starts_with("format_name=mov") && sound_us is .Some(length) { out.audio_end_us = .Some((out.audio_start_us ?? 0) + length) }
         } else if line.starts_with("start_time=") {
-            out.start_us = micros(line[11..]) ?? 0
+            let at = micros(line[11..])
+            if container { out.start_us = at ?? 0 } else {
+                began = at
+                if sounding { out.audio_start_us = at }
+            }
         } else if line.starts_with("size=") {
             out.bytes = try std.num.parse_u64(line[5..])
         } else if line.starts_with("duration=") {
+            if !container {
+                if sounding { sound_us = micros(line[9..]) }
+                continue
+            }
             let s = std.num.parse_f64(line[9..]) ?? -1.0
             if s >= 0.0 && s < 1.0e9 { out.duration_ms = .Some((s * 1000.0).to_u64()) }
         }
+    }
+    if out.video && out.video_start_us is .Some(at) && at > out.start_us && at - out.start_us <= MAX_SHIFT_US {
+        out.shift_us = (at - out.start_us).to_u64()
     }
     out
 }

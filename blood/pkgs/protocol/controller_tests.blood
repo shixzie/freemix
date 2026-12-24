@@ -1,0 +1,16 @@
+namespace freemix.protocol
+
+test "studio rejoin: the controller is an optional part of the diagnostics and is checked" {
+    // A daemon without one writes the bytes that it always wrote.
+    let plain = encode_server_line(.DiagnosticsResponse(test_diagnostics()))?
+    assert !plain.contains("controller")
+    let page = test_diagnostics()
+    page.controller = .Some(ControllerStatus { presence: .Lost, since_utc_ms: 5 })
+    let line = encode_server_line(.DiagnosticsResponse(page.clone()))?
+    assert line.contains("\"controller\":{") && !line.contains("stop_after") && decode_server_line(line)? == .DiagnosticsResponse(page.clone())
+    for bad in [ControllerStatus { presence: .Lost, since_utc_ms: -1 }, ControllerStatus { presence: .Present, since_utc_ms: 1, stop_after_seconds: .Some(0) },
+        ControllerStatus { presence: .Waiting, since_utc_ms: 1, stop_after_seconds: .Some(604_801) }] {
+        page.controller = .Some(bad)
+        assert (try encode_server_line(.DiagnosticsResponse(page.clone()))).is_err()
+    }
+}

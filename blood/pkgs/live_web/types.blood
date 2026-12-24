@@ -31,6 +31,8 @@ pub struct LiveWebConfig {
     pub hls: Option<HlsListen> = .None
     /// `--live-lan-listen`: any address, the local network included.
     pub live_lan: Option<std.sys.SocketAddr> = .None
+    /// Languages of the viewer page besides English and Spanish.
+    pub languages: Vec<ViewerLanguage> = []
 }
 
 /// The addresses really bound.

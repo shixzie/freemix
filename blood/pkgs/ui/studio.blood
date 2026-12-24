@@ -532,7 +532,7 @@ fn studio_apply_event(
     let payload = event.payload.clone()
     if payload is .SceneLayoutChanged { .. } | .TitleChanged { .. } | .MixerChanged { .. } |
         .MicAutomixChanged { .. } | .CueChanged { .. } | .AnimationChanged { .. } | .PluginDeskChanged { .. } |
-        .VirtualSetChanged { .. } | .SceneLifecycleChanged { .. } | .GradeChanged { .. } | .DspChanged { .. } |
+        .VirtualSetChanged { .. } | .SceneLifecycleChanged { .. } | .GradeChanged { .. } | .DspChanged { .. } | .AudioRoutesChanged { .. } |
         .TriggerEditChanged { .. } | .DrawDeskChanged { .. } {
         if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
             revision - model.revision != 1 || (try freemix.protocol.validate_event_message(event)).is_err() {
@@ -839,6 +839,10 @@ pub fn apply_server_message(
                 next.mix_frame = status.frame
                 next.main_mix_busy = status.main_busy
                 next.main_stinger = status.main_stinger
+                if status.starts is .Some(now) && next.playlist_status.times is .Some(times) {
+                    let fresh = times.clone()
+                    if fresh.sample(now, model.show_rate) { next.playlist_status.times = .Some(move fresh) }
+                }
             }
             UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
         }

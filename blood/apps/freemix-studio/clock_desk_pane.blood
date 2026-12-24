@@ -41,18 +41,18 @@ priv struct ClockPagePane {
     seen: ClockPageSeen = ClockPageSeen {}
 }
 
-priv fn clock_page_button(mut buttons: Vec<ClockPageButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn clock_page_button(mut buttons: Vec<ClockPageButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     buttons.push(ClockPageButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
-priv fn clock_page_entry(mut entries: Vec<ClockPageEntry>, root: Ref, field: ClockPageField, x: f64, top: f64, caption: f64, w: f64) needs { OutputKit } {
+priv fn clock_page_entry(mut entries: Vec<ClockPageEntry>, root: Ref, field: ClockPageField, x: f64, top: f64, caption: f64, w: f64) needs { OutputKit, StudioWords } {
     let label: Option<TextLine> = .None
     if caption > 0.0 { label = .Some(text_line(root, x, top + 2.0, caption)) }
     entries.push(ClockPageEntry { field, view: input_field(root, "", "", x + caption, top, w), caption: label })
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { OutputKit } {
+priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { OutputKit, StudioWords } {
     let b: Vec<ClockPageButton> = []
     let entries: Vec<ClockPageEntry> = []
     let summary = text_line(root, 20.0, 66.0, 530.0, true)
@@ -172,7 +172,7 @@ priv fn clock_page_collect(mut p: ClockPagePane, mut s: ClockPageState) needs { 
     clock_page_typed(mut s, form)
 }
 
-priv fn paint_clock_field(view: Ref, field: ClockPageField, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn paint_clock_field(view: Ref, field: ClockPageField, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     let (name, help) = clock_page_field_text(field)
     OutputKit.speak(view, words(name.pick(lang)))
     OutputKit.tip(view, words(help.pick(lang)))
@@ -188,7 +188,7 @@ priv fn clock_page_caption(field: ClockPageField) -> freemix.ui.GuideText {
 }
 
 // Names that stay the same until the language changes.
-priv fn paint_clock_names(mut p: ClockPagePane) needs { OutputKit } {
+priv fn paint_clock_names(mut p: ClockPagePane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     for entry in p.entries { paint_clock_field(entry.view, entry.field, p.lang) }
@@ -197,7 +197,7 @@ priv fn paint_clock_names(mut p: ClockPagePane) needs { OutputKit } {
     paint_clock_field(p.input.view, .Input, p.lang)
 }
 
-priv fn paint_clock_lines(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData) needs { OutputKit } {
+priv fn paint_clock_lines(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData) needs { OutputKit, StudioWords } {
     let rows = clock_page_shown(s)
     for i in 0..p.lines.len() {
         let gone = i >= rows.len()
@@ -248,7 +248,7 @@ priv fn clock_page_inputs(names: [(u64, str)], chosen: u64, lang: freemix.ui.Gui
     rows
 }
 
-priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit } {
+priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit, StudioWords } {
     let form = clock_page_form(s)
     let editable = clock_page_editable(s, data)
     let some = clock_page_row(s).is_some() || clock_page_drafted(s).is_some()
@@ -303,7 +303,7 @@ priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
     }
 }
 
-priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit } {
+priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit, StudioWords } {
     paint_clock_names(mut p)
     tool_line(mut p.summary, clock_page_header(s, data).pick(p.lang))
     paint_clock_lines(mut p, s, data)
@@ -333,7 +333,7 @@ priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 /// `names` are the show's inputs, for the media menu.
 priv fn clock_page_turn(mut p: ClockPagePane, mut m: ClockMount, shown: bool, now_ms: u64, names: [(u64, str)],
-    jobs: std.sync.Channel<ClockLinkJob>, frames: std.sync.Channel<ClockLinkFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<ClockLinkJob>, frames: std.sync.Channel<ClockLinkFrame>) needs { OutputKit, StudioWords } {
     if shown { clock_page_collect(mut p, mut m.state) }
     clock_mount_pull(mut m, shown, now_ms, jobs, frames)
     if shown { paint_clock_page(mut p, m.state, m.data, names) }

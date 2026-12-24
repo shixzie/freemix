@@ -1,0 +1,124 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Control Surfaces page. Main thread only. The host
+// builds it in an empty page that fills the window, and calls
+// `surface_desk_turn` once per pass, also while another page is shown.
+
+priv struct SurfaceDeskPane {
+    lang: freemix.ui.GuideLanguage = .En
+    midis: Picker<str>
+    midi_shown: str = ""
+    profiles: Picker<str>
+    firsts: Picker<u64>
+    roles: Picker<str>
+    picks: Picker<SurfacePick>
+    pick_shown: Option<SurfacePick> = .None
+    uses: Picker<SurfaceUse>
+    typed: Ref
+    line: TextLine
+    buttons: Vec<PluginDeskButton>
+    note: TextLine
+    hint: TextLine
+}
+
+priv fn build_surface_desk_pane(root: Ref, picks: Ref) -> SurfaceDeskPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let midis = picker<str>(root, "Controller", "Controller to set up. / Controlador que se configura.", 16.0, 68.0, 420.0)
+    plugin_desk_button(mut b, root, picks, SP_REFRESH, 500.0, 67.0, 164.0)
+    let line = text_line(root, 20.0, 100.0, 640.0, true)
+    let profiles = picker<str>(root, "Layout", "Ready-made layout. / Disposición preparada.", 16.0, 134.0, 240.0)
+    let firsts = picker<u64>(root, "First input", "First input of the layout. / Primera entrada.", 262.0, 134.0, 220.0)
+    plugin_desk_button(mut b, root, picks, SP_PROFILE, 500.0, 133.0, 164.0)
+    let roles = picker<str>(root, "Access", "What it may reach. / A qué puede acceder.", 16.0, 168.0, 240.0)
+    plugin_desk_button(mut b, root, picks, SP_ADD, 257.0, 167.0, 220.0)
+    plugin_desk_button(mut b, root, picks, SP_REMOVE, 480.0, 167.0, 184.0)
+    let controls = picker<SurfacePick>(root, "Control", "Control or binding. / Control o asignación.", 16.0, 220.0, 420.0)
+    plugin_desk_button(mut b, root, picks, SP_LEARN, 440.0, 219.0, 224.0)
+    let uses = picker<SurfaceUse>(root, "What it does", "What the control does. / Qué hace el control.", 16.0, 254.0, 420.0)
+    plugin_desk_button(mut b, root, picks, SP_BIND, 440.0, 253.0, 224.0)
+    let typed = input_field(root, "Another target", "Such as shortcut.3. / Como shortcut.3.", 20.0, 290.0, 410.0)
+    plugin_desk_button(mut b, root, picks, SP_UNBIND, 440.0, 287.0, 224.0)
+    SurfaceDeskPane { midis, profiles, firsts, roles, picks: controls, uses, typed, line, buttons: move b,
+        note: text_line(root, 20.0, 330.0, 640.0), hint: text_line(root, 20.0, 598.0, 640.0) }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn surface_desk_language(mut p: SurfaceDeskPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn surface_desk_collect(p: SurfaceDeskPane, mut m: SurfaceMount) needs { OutputKit } {
+    m.state.typed = exact_text(p.typed)
+    if selected(p.profiles) is .Some(name) { m.state.profile = name }
+    if selected(p.firsts) is .Some(first) { m.state.skip = first }
+    if selected(p.roles) is .Some(role) { m.state.role = role }
+    if selected(p.uses) is .Some(use) && !use.kind.is_empty() { m.state.use = .Some(use) }
+    // A new choice drops what was made for the old one, so these come last.
+    if selected(p.picks) is .Some(pick) && p.pick_shown != .Some(pick.clone()) { surface_page_choose_pick(mut m.state, m.data, pick) }
+    if selected(p.midis) is .Some(midi) && midi != p.midi_shown { surface_page_choose(mut m.state, m.data, midi) }
+}
+
+priv fn paint_surface_desk(mut p: SurfaceDeskPane, m: SurfaceMount, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
+    let s = m.state
+    let midis = surface_page_midis(m.data).map { name => (name.clone(), name.clone()) }
+    fill_picker(mut p.midis, midis)
+    pick_value(p.midis, s.midi.clone())
+    p.midi_shown = selected(p.midis) ?? ""
+    let profiles: Vec<(str, str)> = []
+    if m.data.status is .Some(status) { for name in status.profiles { profiles.push((name.clone(), surface_profile_word(name))) } }
+    fill_picker(mut p.profiles, profiles)
+    pick_value(p.profiles, s.profile.clone())
+    let firsts: Vec<(u64, str)> = []
+    for i in 0..names.len() { if i % 8 == 0 { firsts.push((i, "${freemix.ui.guide_text("From", "Desde").pick(p.lang)} ${names[i].1}")) } }
+    fill_picker(mut p.firsts, firsts)
+    pick_value(p.firsts, s.skip)
+    fill_picker(mut p.roles, SURFACE_PAGE_ROLES.to_vec().map { role => (role.clone(), surface_role_word(role).pick(p.lang)) })
+    pick_value(p.roles, s.role.clone())
+    let rows: Vec<(SurfacePick, str)> = []
+    for pick in surface_page_picks(s, m.data) { rows.push((pick.clone(), surface_pick_title(s, m.data, pick, names, p.lang))) }
+    fill_picker(mut p.picks, rows)
+    if s.pick is .Some(pick) { pick_value(p.picks, pick) }
+    p.pick_shown = selected(p.picks)
+    let uses: Vec<(SurfaceUse, str)> = []
+    if s.pick is .Some(pick) {
+        // Nothing is chosen for a control that was only moved.
+        if s.use.is_none() { uses.push((SurfaceUse { kind: "", target: "" }, freemix.ui.guide_text("Choose", "Elegir").pick(p.lang))) }
+        let known = surface_page_uses(pick, names)
+        if s.use is .Some(use) && !known.contains(use) { uses.push((use.clone(), surface_use_title(use, names, p.lang))) }
+        for use in known { uses.push((use.clone(), surface_use_title(use, names, p.lang))) }
+    }
+    fill_picker(mut p.uses, uses)
+    if s.use is .Some(use) { pick_value(p.uses, use) }
+    put_field(p.typed, s.typed)
+    tool_line(mut p.line, surface_page_line(s, m.data).pick(p.lang))
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, surface_page_off(s, m.data, tag).en.is_empty())
+        let (title, help) = surface_page_words(tag)
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.note, s.note.pick(p.lang))
+    tool_line(mut p.hint, freemix.ui.guide_text("Bindings belong to this station, not to the project, and cannot be undone.", "Las asignaciones son de este equipo, no del proyecto, y no se pueden deshacer.").pick(p.lang))
+}
+
+priv fn surface_desk_turn(mut p: SurfaceDeskPane, mut m: SurfaceMount, shown: bool, names: Vec<(u64, str)>, now_ms: u64,
+    jobs: std.sync.Channel<SurfaceLinkJob>, frames: std.sync.Channel<SurfaceLinkFrame>) needs { OutputKit, StudioWords } {
+    if shown { surface_desk_collect(p, mut m) }
+    surface_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_surface_desk(mut p, m, names) }
+}
+
+priv fn surface_desk_pressed(mut p: SurfaceDeskPane, mut m: SurfaceMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<SurfaceLinkJob>) needs { OutputKit } {
+    surface_desk_collect(p, mut m)
+    surface_page_sync(mut m.state, m.data, now_ms)
+    surface_mount_press(mut m, tag, now_ms, jobs)
+}
+
+priv fn guide_bind_surface(mut g: GuideDesk, l: GuideLists, p: SurfaceDeskPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Surfaces)
+    guide_pair(mut g, l, page, GUIDE_SURFACE_FIELDS, [p.midis.view, p.profiles.view, p.firsts.view, p.roles.view, p.picks.view, p.uses.view, p.typed])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

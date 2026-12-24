@@ -35,11 +35,11 @@ priv fn guest_input_fits(kind: freemix.model.InputKind) -> bool {
     match kind { .Color | .Simulated { audio: .Silence, .. } => true, _ => false }
 }
 
-/// None without a grant. `run` is fresh and not 0, `authority` is the
+/// None without a grant. The talk desk alone has no guest and no lobby. `run` is fresh and not 0, `authority` is the
 /// server's state epoch. It opens nothing.
 priv fn prepare_guests(launch: GuestLaunch, show: freemix.engine.ShowState, project: freemix.model.Project, authority: u64, run: u64)
     -> Option<GuestMount> fails { MediaError } {
-    if launch.inputs.is_empty() { return .None }
+    if launch.inputs.is_empty() && !launch.desk { return .None }
     let inputs: Vec<GuestVoiceInput> = []
     let roster: Vec<freemix.protocol.TalkInput> = []
     for number in launch.inputs {
@@ -79,6 +79,7 @@ priv fn confirm_guest_inputs(mut g: GuestMount, show: freemix.engine.ShowState, 
         gone.push(row.ticket.input.value)
     }
     for id in gone { drop_guest_input(mut g, id, mut frames) }
+    g.pictures.open = open.map { row => row.input.value }
     g.desk.roster = move open
 }
 
@@ -126,6 +127,7 @@ priv fn hear_guests(mut live: MediaState, show: freemix.engine.ShowState, projec
     g.rendered = false
     pull_guest_sound(mut g.talk, samples)
     let roster = g.desk.roster.clone()
+    talk_desk_channels(mut g.desk, mut g.talk, show.intercom)
     talk_desk_tick(mut g.desk, mut g.talk, roster, g.authority, now_ms)
     let voices = begin_talkback(mut g.talk, project, show.frame_rate, samples)
     flush_guest_lanes(mut live.plugins, g.talk)
@@ -143,10 +145,13 @@ priv fn guest_render(mut live: MediaState, mut mixer: freemix.live_audio.LiveAud
     project: freemix.model.Project, sources: [freemix.live_audio.SourceBlock]) -> freemix.live_audio.RenderReport
     fails { freemix.live_audio.RenderError } {
     let .Some(g) = live.guests.take() else {
-        return mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
+        let report = render_booth(mut live, mut mixer, show, project, sources)?
+        feed_intercom(mut live.intercom.feeds, show, live.intercom.lines, report)
+        return report
     }
     let result = try render_talkback(mut mixer, project, show, sources, live.stingers.tracks, mut live.listeners, mut g.talk)
     g.rendered = result.is_ok()
+    if result is .Ok(report) { feed_intercom(mut live.intercom.feeds, show, g.talk.lines, report) }
     live.guests = .Some(move g)
     result?
 }
@@ -169,9 +174,13 @@ priv fn send_guests(mut live: MediaState, show: freemix.engine.ShowState, projec
 /// None without guests. The answer may hold an invitation secret.
 priv fn answer_guest_lobby(live: MediaState, caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
     -> Option<freemix.protocol.GuestLobbyMessage> needs { GuestDesk, freemix.auth.AuthGate } {
-    if live.guests.is_none() { return .None }
+    let .Some(g) = live.guests else { return .None }
     if caller.web || ptz_denied(caller, request.request_id, true, 0).is_some() {
         return .Some(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply: .Refused { refusal: .PermissionDenied } })
+    }
+    // A screen, like a voice, goes only to an input that was granted at launch.
+    if guest_screen_asked(request.action) is .Some(id) && !g.desk.grants.contains(id) {
+        return .Some(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply: .Refused { refusal: .NotAllowed } })
     }
     // `check_guest_launch` lets no guest in without TLS.
     .Some(manage_guests(caller.role, true, request))
@@ -185,6 +194,7 @@ priv fn answer_guest_talk(mut live: MediaState, show: freemix.engine.ShowState, 
     let .Some(g) = live.guests.take() else { return .None }
     confirm_guest_inputs(mut g, show, mut live.frames)
     g.authority = server.state_epoch
+    talk_desk_channels(mut g.desk, mut g.talk, show.intercom)
     let answer = talk_desk_request(mut g.desk, mut g.talk, caller, server, request, now_ms)
     live.guests = .Some(move g)
     .Some(move answer)

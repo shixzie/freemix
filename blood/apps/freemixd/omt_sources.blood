@@ -220,20 +220,19 @@ priv fn omt_takes(send: OmtSend, route: PictureRoute) -> bool needs { OmtPeers }
 /// never rounded to 8 bits. Without it they share the 8-bit one. So do routes
 /// that renderer cannot draw.
 priv fn omt_send_deep(mut desk: OmtDesk, mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, mut turn: OmtTurn)
-    needs { OmtPeers } {
+    needs { OmtPeers, PictureRenderer } {
     if !live.video.linear.enabled { return }
     let routes: Vec<PictureRoute> = []
     for send in desk.sends { if send.mode.deep() && omt_takes(send, send.route) && !routes.contains(send.route) { routes.push(send.route) } }
-    let dims = p.settings.video.dims
     let options = freemix.live_video.FloatOptions { pixel: .Rgba32F, map_hdr_sources: true }
     for route in routes {
         let drawn: Option<freemix.types.RawVideo> = match route {
-            .Bus(bus) => try freemix.live_video.render_float(mut live.video, show, p, live.frames, bus, dims.width, dims.height, options),
+            .Bus(bus) => try PictureRenderer.light(mut live.video, show, p, live.frames, .Bus(bus), options, true),
             .Output(id) => {
                 let i = output_cache(mut live.output_caches, id)
                 live.video.swap_rasters(mut live.output_caches[i].rasters)
                 let made: Option<freemix.types.RawVideo> =
-                    try freemix.live_video.render_output_float(mut live.video, show, p, live.frames, id, dims.width, dims.height, options)
+                    try PictureRenderer.light(mut live.video, show, p, live.frames, .Output(id), options, true)
                 live.video.swap_rasters(mut live.output_caches[i].rasters)
                 move made
             }

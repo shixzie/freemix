@@ -283,7 +283,8 @@ pub fn found_surface_file(path: str, bundle: str) needs { std.sys.Fs } fails { S
     if (stat.mode & 0o022) != 0 { fail SurfaceFileError.Unprotected }
     let project = feed_project_root(bundle) catch { _ => fail SurfaceFileError.Project }
     if inside_project(path, project) ?? true { fail SurfaceFileError.InsideProject }
-    std.sys.Fs.write_durable(path, freemix.automation.SurfaceDocument.empty().text(), .Stable) catch { _ => fail SurfaceFileError.Unreadable }
+    // One that came meanwhile is kept.
+    let _made = freemix.persistence.create_new_file(path, std.bytes.of_str(freemix.automation.SurfaceDocument.empty().text())) catch { _ => fail SurfaceFileError.Unreadable }
 }
 
 /// Runs the show with the book of its control surface file, if it has one.
@@ -296,6 +297,7 @@ priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
+    StatisticsDesk,
 } {
     if options.surface_file is .Some(path) && (try found_surface_file(path, options.bundle)) is .Err(fault) {
         std.sys.Stdio.eprintln("freemixd: control surface: ${fault.message()}")

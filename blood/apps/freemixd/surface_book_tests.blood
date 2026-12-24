@@ -1,0 +1,134 @@
+namespace freemixd_main
+
+priv const SB_PATH: str = "/etc/fm/desk.json"
+
+priv fn sb_ask(action: freemix.protocol.SurfaceDeskAction, now_ms: u64) -> freemix.protocol.SurfaceDeskMessage needs { SurfaceBook } fails { SurfaceBookRefusal } {
+    let show = SurfaceBookShow { inputs: [freemix.types.InputId { value: 1 }, freemix.types.InputId { value: 2 }], shortcuts: [] }
+    match SurfaceBook.ask(action, show, now_ms) { .Ok(page) => page, .Err(why) => fail why }
+}
+
+priv fn sb_file() -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_regular_bounded_nofollow(SB_PATH, 65_536)) { .Ok(bytes) => bytes.to_str() ?? "", .Err(_) => "" }
+}
+
+priv fn sb_plug(name: str) needs { MidiSim } {
+    MidiSim.plug([MidiEndpoint { id: 1, name: name.clone(), input: true }, MidiEndpoint { id: 2, name: name.clone(), input: false }])
+}
+
+test "surface profiles: a first controller is learned and bound in a running daemon, which keeps it in its file" {
+    let core = su_core()
+    provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, std.sys.Net.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        std.sys.Fs.make_dir_all("/shows/a.freemix")?
+        assert (try found_surface_file("/shows/a.freemix/desk.json", "/shows/a.freemix")) is .Err(_)
+        found_surface_file(SB_PATH, "/shows/a.freemix")?
+        provide { SurfaceBook.Live(.Some(SB_PATH)) } {
+            let none: Vec<u16> = []
+            let config = SurfaceConfig { layout: .Some(load_surface(SB_PATH, "/shows/a.freemix", none)?), run: 9 }
+            provide { OscNet, SuAuthority(core), SurfaceMidi.Live } { provide { ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 0
+                sb_plug("X-Touch")
+                assert sb_ask(.List { from: 0 }, 33)?.ports.is_none()
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(1)
+                let first = sb_ask(.List { from: 0 }, 34)?
+                assert first.ports == .Some(["X-Touch"]) && first.profiles.len() == 7 && first.devices.is_empty() && first.file == "saved"
+                // Moving a control tells what it is, and moves nothing.
+                let before = SuStage.view().revision
+                assert sb_ask(.Learn { midi: "X-Touch" }, 35)?.learning == .Some("X-Touch")
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(2)
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(3)
+                MidiSim.play(1, [0x90u8, 105, 127, 0xE1, 0, 64, 0xE1, 0, 70, 0x90, 105, 0])
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(4)
+                let heard = sb_ask(.List { from: 0 }, 133)?.heard
+                assert heard.len() == 1 && heard[0].control == "bend.2" && heard[0].touch == "note.1.105" && heard[0].kind == "fader"
+                assert SuStage.view().revision == before
+                let made = sb_ask(.Device { version: first.version.clone(), id: "desk", midi: "X-Touch", role: "audio" }, 134)?
+                assert (try sb_ask(.Remove { version: first.version.clone(), id: "desk" }, 134)) is .Err(why) && why.code == "surface_changed" && why.retry
+                let row = freemix.protocol.SurfaceDeskRow { device: "desk", kind: "fader", control: "bend.2", target: "master", touch: "note.1.105", motor: true }
+                let bound = sb_ask(.Bind { version: made.version.clone(), row: row.clone() }, 135)?
+                assert bound.rows == [row] && bound.file == "writing"
+                let _ = sb_ask(.LearnEnd, 136)?
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(20)
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(40)
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(60)
+                assert ControlSurface.report().devices == 1 && ControlSurface.report().connected == 1
+                MidiSim.play(1, [0x90u8, 105, 127, 0xE1, 0, 100])
+                su_turn(61)
+                su_turn(62)
+                assert su_master().gain_millidb == freemix.automation.surface_gain(100 * 128, 16_383, -60_000, 12_000)
+                // The worker writes what the next start reads.
+                assert SurfaceBook.store() && !SurfaceBook.store()
+                assert sb_ask(.List { from: 0 }, 2_000)?.file == "saved"
+                assert load_surface(SB_PATH, "/shows/a.freemix", none)?.layout.faders.len() == 1
+                // A hand that edits the file meanwhile wins.
+                std.sys.Fs.write_atomic(SB_PATH, b"{\"version\":1,\"devices\":[]}")?
+                let _ = sb_ask(.Remove { version: bound.version.clone(), id: "desk" }, 2_001)?
+                assert SurfaceBook.store() && sb_ask(.List { from: 0 }, 2_002)?.file == "conflict" && sb_file() == "{\"version\":1,\"devices\":[]}"
+                ControlSurface.close()
+            } }
+        }
+    }
+}
+
+test "surface profiles: an X-Touch profile puts names, levels and motors of the show on the surface" {
+    let core = su_core()
+    provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { SurfaceBook.Live(.Some(SB_PATH)) } { provide { OscNet, SuAuthority(core), SurfaceMidi.Live } {
+            let config = SurfaceConfig { layout: .Some(freemix.automation.SurfaceDocument.empty().plan()?), run: 9 }
+            provide { ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 0
+                sb_plug("X-Touch")
+                let empty = sb_ask(.List { from: 0 }, 1)?.version
+                let page = sb_ask(.Profile { version: empty, profile: "x-touch", id: "desk", midi: "X-Touch", operator: true, skip: 0 }, 2)?
+                assert page.devices.len() == 1 && page.total == page.rows.len().to_u32()
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(1)
+                for frame in 2..40u64 {
+                    std.sys.Clock.Test.advance(std.time.millis(500))
+                    su_turn(frame)
+                }
+                let sent = MidiSim.sent().map { row => row.1.clone() }
+                let name = freemix.automation.surface_screen_text(SurfaceShow.input_names([freemix.types.InputId { value: 1 }])[0].clone() ?? "", 6, "x")
+                let cell: Vec<u8> = [0xF0, 0, 0, 0x66, 0x14, 0x12, 0]
+                for i in 0..7u64 { cell.push(if i < name.len() { name.byte(i) } else { 32 }) }
+                cell.push(0xF7)
+                assert sent.contains(cell)
+                assert sent.any { m => m.len() == 3 && m[0] == 0xE0 }
+                assert ControlSurface.report().unsent == 0
+                // Another name follows within a second, and nothing else is sent again.
+                let _ = MidiSim.sent()
+                assert MidiSim.sent().is_empty()
+                ControlSurface.close()
+                assert MidiSim.sent().len() > 16
+            }
+        } }
+    }
+}
+
+test "surface profiles: learning ends by itself, and a daemon without a file refuses to set anything up" {
+    provide { std.sys.MemFs } {
+        provide { SurfaceBook.Live(.Some(SB_PATH)) } {
+            let _ = sb_ask(.Learn { midi: "Pad" }, 1_000)?
+            let .Some(plan) = SurfaceBook.next_plan(1_001) else { return assert false }
+            assert plan.layout.devices.len() == 1 && SurfaceBook.next_plan(1_002).is_none() && SurfaceBook.learning() == .Some("Pad")
+            let _ = sb_ask(.List { from: 0 }, 20_000)?
+            assert SurfaceBook.next_plan(50_000).is_none()
+            assert SurfaceBook.next_plan(50_001) is .Some(after) && after.layout.devices.is_empty() && SurfaceBook.learning().is_none()
+            // What the parser refuses changes nothing.
+            let version = sb_ask(.List { from: 0 }, 50_002)?.version
+            assert (try sb_ask(.Profile { version: version.clone(), profile: "nothing", id: "a", midi: "b", operator: false, skip: 0 }, 1)) is .Err(why) && why.code == "invalid_surface"
+            assert (try sb_ask(.Device { version: version.clone(), id: "a", midi: "b", role: "king" }, 1)).is_err()
+            assert sb_ask(.List { from: 0 }, 50_003)?.version == version && !SurfaceBook.store()
+        }
+        provide { SurfaceBook.Live(.None) } {
+            assert (try sb_ask(.List { from: 0 }, 1)) is .Err(why) && why.code == "unavailable" && SurfaceBook.next_plan(2).is_none()
+        }
+    }
+}

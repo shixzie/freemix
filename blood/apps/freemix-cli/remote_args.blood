@@ -33,6 +33,7 @@ pub enum RemoteAction {
     Group { line: freemix.protocol.OutputGroupLine }
     History { redo: bool, edit: Option<u64> }
     ReplayStatus
+    ReplayFind { filter: freemix.protocol.ReplayEventFilter }
     ReplaySet { edit: RemoteReplayEdit }
     Replay { op: freemix.protocol.ReplayOperation }
     ReelStatus
@@ -51,7 +52,9 @@ pub enum RemoteAction {
     Page { action: PageAction }
     VirtualDesk { action: VirtualDeskAction, repeat: Option<ProductionRepeat> }
     Browser { action: BrowserCall, repeat: Option<ProductionRepeat> }
+    Surface { call: SurfaceCall }
     Statistics { action: StatisticsCall }
+    Relay { action: RelayCall }
 }
 
 @derive(Eq, Show)
@@ -180,7 +183,7 @@ priv fn remote_options(args: Vec<str>, guests: bool = false) -> RemoteOptions fa
 /// The first words that also have a `remote-VERB` form, besides the routing words.
 priv fn is_board_word(word: str) -> bool {
     is_desk_word(word) || is_production_word(word) || word is "mic" | "ptz" | "live-delay"
-        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset" | "browser" | "stats" | "alerts"
+        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset" | "browser" | "surface" | "stats" | "alerts" | "relay"
 }
 
 /// The command words of `remote-VERB`: `cues` stays one word, and `cue-go`
@@ -227,6 +230,8 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     if command == "page" || command == "disc" { return parse_page(endpoint, args)? }
     if command == "vset" { return parse_virtual_desk_remote(endpoint, args)? }
     if command == "browser" { return parse_browser(endpoint, args)? }
+    if command == "surface" { return parse_surface_desk(endpoint, args)? }
+    if command == "relay" { return parse_relay(endpoint, args)? }
     if command == "stats" || command == "alerts" { return parse_statistics(endpoint, args)? }
     if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
         let words = if command == "stinger" && remote_word(args, 2) is "list" | "configure" | "remove" | "fire" {
@@ -402,7 +407,9 @@ pub fn remote_help() -> str {
     out.push(page_remote_help())
     out.push(virtual_desk_remote_help())
     out.push(browser_remote_help())
+    out.push(surface_remote_help())
     out.push(statistics_remote_help())
+    out.push(relay_remote_help())
     out.push("  remote-VERB <127.0.0.1:PORT> is short for the cue, patch, mixer, iso, script, feed, clock, mic, ptz,\n")
     out.push("  live-delay, plugin, guest, talk, page, disc and vset commands too, such as remote-cues, remote-cue-go, remote-ptz-stop or remote-live-delay.\n")
     out.push(remote_deck_help())

@@ -343,7 +343,11 @@ test "browser mixer: the first solo asks again and clearing covers every page" {
         assert mix_send(ctx, mix_body(far, "strip-20", "mixer-solo"))?.status == 303 && MixerProbe.show().inputs[19].strip.soloed
         let both = mix_text(mix_open(ctx, .Audio)?)
         assert std.text.contains(both, "Solo: 2") && std.text.contains(mix_part(both, "strip-1"), "value='mixer-unsolo'")
-        let clear = std.text.replace(mix_body(both, "desk", "mixer-clear-solo"), "seen=", "seen=0")
+        let first = std.text.replace(mix_body(both, "desk", "mixer-clear-solo"), "seen=", "seen=0")
+        // The first request only asks.
+        let count_before = MixerProbe.sent().len()
+        assert mix_send(ctx, first)?.status == 200 && MixerProbe.sent().len() == count_before
+        let clear = "${first}&confirm=yes"
         assert mix_send(ctx, clear)?.status == 303
         let show = MixerProbe.show()
         assert !show.inputs[0].strip.soloed && !show.inputs[19].strip.soloed

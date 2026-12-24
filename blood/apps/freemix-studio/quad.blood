@@ -424,7 +424,7 @@ priv fn quad_health(v: QuadView) -> (str, bool) {
     if s.free_bytes is .Some(free) { out.push(", ${free / 1_000_000_000} GB free") }
     if s.remaining_seconds is .Some(left) { out.push(", ${quad_time_left(left)} left") }
     if s.storage != "ok" && s.storage != "unknown" { out.push(", disk ${s.storage}") }
-    if s.lost_frames > 0 { out.push(", ${s.lost_frames} frames lost") }
+    if s.lost_frames > 0 { out.push(", ${freemix.ui.guide_count(s.lost_frames, "{n} frame lost", "{n} frames lost", "{n} fotograma perdido", "{n} fotogramas perdidos").en}") }
     (out, !s.healthy || s.lost_frames > 0 || (s.storage != "ok" && s.storage != "unknown"))
 }
 

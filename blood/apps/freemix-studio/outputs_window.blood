@@ -18,10 +18,10 @@ priv const TAG_MINIMIZE: i64 = 6
 priv const TAG_PAGE: i64 = 3001
 priv const TAG_PAGE_LAST: i64 = 3039
 // Closed intervals in page order for the independently connected desks.
-priv const PAGE_TAG_RANGES: [(i64, i64); 19] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
+priv const PAGE_TAG_RANGES: [(i64, i64); 24] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
     (VS_FIRST, VS_LAST), (PD_FIRST, PD_LAST), (DP_FIRST, DP_LAST), (CK_FIRST, CK_LAST), (MB_FIRST, MB_LAST), (SB_FIRST, SB_LAST),
     (SX_FIRST, SX_PAGE_LAST), (GB_FIRST, GB_LAST), (DB_FIRST, DB_LAST), (TB_FIRST, TB_LAST), (OB_FIRST, OB_LAST),
-    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST)]
+    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST), (DF_FIRST, DF_LAST), (SP_FIRST, SP_LAST), (RN_FIRST, RN_LAST), (ST_FIRST, ST_LAST), (SR_FIRST, SR_LAST)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_GROUP_START: i64 = 13
 priv const TAG_GROUP_STOP: i64 = 14
@@ -87,7 +87,11 @@ priv struct Board {
     priv lang: freemix.ui.GuideLanguage = .En
 }
 
-priv fn words(value: str) -> Ref needs { OutputKit } {
+/// A text of the window, in the language of the window.
+priv fn words(value: str) -> Ref needs { OutputKit, StudioWords } { given(StudioWords.say(value)) }
+
+/// A text of the operator, a file, a device or the system, as it is.
+priv fn given(value: str) -> Ref needs { OutputKit } {
     let bytes = std.bytes.of_str(value)
     OutputKit.autorelease(OutputKit.string(OutputKit.alloc(OutputKit.string_class()), bytes.view_of(), value.len(), 4))
 }
@@ -102,7 +106,7 @@ priv fn select_name(name: str) -> Ref needs { OutputKit } {
 priv fn spot(x: f64, top: f64, w: f64, h: f64, tall: f64 = OUT_H) -> Box { Box { x, y: tall - top - h, w, h } }
 
 priv fn text_line(root: Ref, x: f64, top: f64, w: f64, bold: bool = false, tall: f64 = OUT_H) -> TextLine needs { OutputKit } {
-    let view = OutputKit.label(OutputKit.field_class(), words(""))
+    let view = OutputKit.label(OutputKit.field_class(), given(""))
     OutputKit.frame(view, spot(x, top, w, 18.0, tall))
     OutputKit.truncate(view, 4)
     if bold { OutputKit.set_font(view, OutputKit.bold(OutputKit.font_class(), 13.0)) }
@@ -111,25 +115,25 @@ priv fn text_line(root: Ref, x: f64, top: f64, w: f64, bold: bool = false, tall:
 }
 
 // Rewriting unchanged text would interrupt VoiceOver.
-priv fn put(mut line: TextLine, text: str) needs { OutputKit } {
+priv fn put(mut line: TextLine, text: str) needs { OutputKit, StudioWords } {
     if line.text == text { return }
     line.text = text.clone()
     OutputKit.set_text(line.view, words(text))
 }
 
-priv fn heading(root: Ref, mut faces: Vec<Face>, top: f64, text: str) needs { OutputKit } {
+priv fn heading(root: Ref, mut faces: Vec<Face>, top: f64, text: str) needs { OutputKit, StudioWords } {
     let line = text_line(root, 20.0, top, 300.0, true)
     put(mut line, text)
     faces.push(Face { view: line.view, text: guide_label_text(text) })
 }
 
-priv fn caption(root: Ref, mut faces: Vec<Face>, top: f64, text: str) needs { OutputKit } {
+priv fn caption(root: Ref, mut faces: Vec<Face>, top: f64, text: str) needs { OutputKit, StudioWords } {
     let line = text_line(root, 20.0, top, 120.0)
     put(mut line, text)
     faces.push(Face { view: line.view, text: guide_label_text(text) })
 }
 
-priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box) -> Ref needs { OutputKit } {
+priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.button(OutputKit.button_class(), words(title), picks, select_name("addObject:"))
     OutputKit.set_tag(view, tag)
     OutputKit.frame(view, rect)
@@ -137,21 +141,21 @@ priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box) -> R
     view
 }
 
-priv fn check_box(root: Ref, picks: Ref, title: str, rect: Box) -> Ref needs { OutputKit } {
+priv fn check_box(root: Ref, picks: Ref, title: str, rect: Box) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.checkbox(OutputKit.button_class(), words(title), picks, select_name("addObject:"))
     OutputKit.frame(view, rect)
     OutputKit.add(root, view)
     view
 }
 
-priv fn pop_up(root: Ref, spoken: str, rect: Box) -> Ref needs { OutputKit } {
+priv fn pop_up(root: Ref, spoken: str, rect: Box) -> Ref needs { OutputKit, StudioWords } {
     let view = OutputKit.autorelease(OutputKit.popup(OutputKit.alloc(OutputKit.popup_class()), rect, false))
     OutputKit.speak(view, words(spoken))
     OutputKit.add(root, view)
     view
 }
 
-priv fn run_row(root: Ref, picks: Ref, tag: i64, top: f64) -> RunRow needs { OutputKit } {
+priv fn run_row(root: Ref, picks: Ref, tag: i64, top: f64) -> RunRow needs { OutputKit, StudioWords } {
     RunRow {
         name: text_line(root, 20.0, top + 4.0, 150.0), state: text_line(root, 175.0, top + 4.0, 360.0),
         button: push_button(root, picks, "Start", tag, spot(545.0, top, 120.0, 26.0)),
@@ -165,7 +169,7 @@ priv fn board_page(parent: Ref) -> Ref needs { OutputKit } {
     view
 }
 
-priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
+priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsError } {
     let area = Box { x: 0.0, y: 0.0, w: OUT_W, h: OUT_H }
     // Titled, closable and minimizable.
     let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
@@ -245,7 +249,7 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
         recorders, streams, group, more, undo, redo, note, controls: root, pages, panel, mixes, stingers, sheet, roster, natives, faces }
 }
 
-priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit } {
+priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit, StudioWords } {
     b.page = page
     b.armed = 0
     b.panel.routes.edit.armed_until = 0
@@ -268,7 +272,7 @@ priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit } {
     if page != .Routing { forget_screens(mut b.panel) }
 }
 
-priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: Option<Ref>, tag: i64) needs { OutputKit } {
+priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: Option<Ref>, tag: i64) needs { OutputKit, StudioWords } {
     let entry = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name(action), words(key))
     OutputKit.key_mask(entry, flags)
     OutputKit.set_tag(entry, tag)
@@ -278,8 +282,8 @@ priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: O
     OutputKit.release(entry)
 }
 
-priv fn board_submenu(parent: Ref, title: str) -> Ref needs { OutputKit } {
-    let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name("addObject:"), words(""))
+priv fn board_submenu(parent: Ref, title: str) -> Ref needs { OutputKit, StudioWords } {
+    let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name("addObject:"), given(""))
     let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(title)))
     OutputKit.submenu(holder, menu)
     OutputKit.add_item(parent, holder)
@@ -287,12 +291,12 @@ priv fn board_submenu(parent: Ref, title: str) -> Ref needs { OutputKit } {
     menu
 }
 
-priv fn board_menu_rows(menu: Ref, picks: Ref, locale: freemix.ui.GuideLocale, actions: [GuideEntry], rows: [MenuRow]) needs { OutputKit } {
+priv fn board_menu_rows(menu: Ref, picks: Ref, locale: freemix.ui.GuideLocale, actions: [GuideEntry], rows: [MenuRow]) needs { OutputKit, StudioWords } {
     for row in rows { item(menu, guide_menu_text(locale, row.title, row.tag, actions), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
 }
 
-priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { OutputKit } {
-    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
+priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { OutputKit, StudioWords } {
+    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
     let command = 0x100000u64
     let actions = guide_actions()
     // A constant number of top-level menus keeps the pages accessible on a
@@ -374,13 +378,13 @@ priv fn load_draft(mut b: Board, entry: freemix.protocol.LiveLanEntry) needs { O
     b.applied = false
     OutputKit.set_state(b.enable, if entry.enabled { 1 } else { 0 })
     OutputKit.choose(b.viewers, entry.max_viewers.to_i64() - 1)
-    OutputKit.set_text(b.pin, words(""))
+    OutputKit.set_text(b.pin, given(""))
     OutputKit.set_state(b.clear, 0)
     choose_source(b, entry.source)
 }
 
 // Keeps the chosen source selected when outputs are added, renamed or removed.
-priv fn list_sources(mut b: Board, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn list_sources(mut b: Board, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     let sources: Vec<freemix.protocol.LiveLanSource> = [.Program]
     for row in view.outputs { sources.push(.Output(freemix.protocol.WireOutputId { value: row.id })) }
     let kept = read_draft(b).source
@@ -396,7 +400,7 @@ priv fn list_sources(mut b: Board, view: freemix.studio_admin.OutputView) needs 
     choose_source(b, kept)
 }
 
-priv fn paint_row(mut row: RunRow, shown: bool, name: str, state: str, running: bool, armed: bool, refused: bool) needs { OutputKit } {
+priv fn paint_row(mut row: RunRow, shown: bool, name: str, state: str, running: bool, armed: bool, refused: bool) needs { OutputKit, StudioWords } {
     OutputKit.hide(row.name.view, !shown)
     OutputKit.hide(row.state.view, !shown)
     OutputKit.hide(row.button, !shown)
@@ -421,7 +425,7 @@ priv fn first_reason(view: freemix.studio_admin.OutputView) -> str {
 }
 
 priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u64,
-    inventory: Option<freemix.protocol.DisplayInventory> = .None, problem: str = "") needs { OutputKit } {
+    inventory: Option<freemix.protocol.DisplayInventory> = .None, problem: str = "") needs { OutputKit, StudioWords } {
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
     if b.page == .Mixes || b.page == .Stingers || b.page == .Playlist || b.page == .Inputs {
         let status = if !view.online { first_reason(view) } else {
@@ -462,7 +466,7 @@ priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u6
     }
 }
 
-priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     if view.online {
         list_sources(mut b, view)
         let untouched = read_draft(b) == lan_draft(b.base)
@@ -537,7 +541,7 @@ priv fn toggled(mut b: Board, tag: i64, running: bool, now: u64) -> Option<bool>
 priv struct BoardInput { priv actions: Vec<freemix.studio_admin.OutputAction> = [], priv quit: bool = false, priv natives: Vec<i64> = [],
     priv guides: Vec<i64> = [] }
 
-priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit } {
+priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit, StudioWords } {
     let out = BoardInput {}
     let tags: Vec<i64> = []
     for i in 0..OutputKit.count(b.picks) { tags.push(OutputKit.tag(OutputKit.object(b.picks, i))) }
@@ -604,7 +608,7 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
             if draft != lan_draft(b.base) && draft_problem(draft).len() == 0 {
                 out.actions.push(.LiveLan { settings: draft_settings(draft), base: b.base.clone() })
                 // The secret leaves the window once it is sent.
-                OutputKit.set_text(b.pin, words(""))
+                OutputKit.set_text(b.pin, given(""))
                 OutputKit.set_state(b.clear, 0)
                 b.applied = true
             }
@@ -630,7 +634,7 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
 }
 
 // Presses the real controls of an offscreen window that has no session.
-priv fn check_board() -> bool needs { OutputKit } fails { OutputsError } {
+priv fn check_board() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
     let b = build_board()?
     defer {
         OutputKit.close(b.win)
@@ -649,10 +653,10 @@ priv fn check_board() -> bool needs { OutputKit } fails { OutputsError } {
     OutputKit.click(b.enable, .None)
     OutputKit.choose(b.source, 1)
     OutputKit.choose(b.viewers, 8)
-    OutputKit.set_text(b.pin, words("12"))
+    OutputKit.set_text(b.pin, given("12"))
     paint_board(mut b, view, 2)
     if OutputKit.enabled(b.apply) { return false }
-    OutputKit.set_text(b.pin, words("0246"))
+    OutputKit.set_text(b.pin, given("0246"))
     paint_board(mut b, view, 3)
     OutputKit.click(b.apply, .None)
     // Starting is immediate. Stopping needs a second press.
@@ -823,15 +827,15 @@ priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
     let .Some(rep) = OutputKit.bitmap(root, area) else { return false }
     OutputKit.cache(root, OutputKit.bounds(root), rep)
     let .Some(data) = OutputKit.encode(rep, 4, OutputKit.dictionary(OutputKit.dictionary_class())) else { return false }
-    OutputKit.save(data, words(path), true)
+    OutputKit.save(data, given(path), true)
 }
 
 priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, mut guide: GuideDesk, mut tongue: LanguageDesk, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
     views: std.sync.Channel<BoardFrame>, wires: MediaWires) -> freemix.studio_admin.OutputView
-    needs { OutputKit, ProjectPanelKit, KeyKit, GuestClipboard, freemix.desktop.AppKit, std.sys.Clock } {
+    needs { OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.desktop.AppKit, std.sys.Clock } {
     let frame = BoardFrame {}
     let routing = false
-    let mode = words("kCFRunLoopDefaultMode")
+    let mode = given("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
     let released = 0u64
     loop {
@@ -1001,7 +1005,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
 priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>, quad: Result<QuadTarget, str>, picture: Option<str>,
     locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls, preferences: Option<str> = .None, chosen: bool = false,
     move files: GuideFiles = GuideFiles {})
-    needs { OutputKit, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { OutputsError } {
+    needs { OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
@@ -1049,6 +1053,11 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let mics = fork { if deck is .Some(to) { mic_worker(to, nonce.text(), wires.mic_jobs, wires.mic_frames) } }
             let score = fork { if deck is .Some(to) { score_worker(to, nonce.text(), wires.score_jobs, wires.score_frames) } }
             let pages = fork { if deck is .Some(to) { browser_worker(to, nonce.text(), wires.browser_jobs, wires.browser_frames) } }
+            let station = fork { if deck is .Some(to) { station_worker(to, nonce.text(), wires.station_jobs, wires.station_frames) } }
+            let feeds = fork { if deck is .Some(to) { feed_worker(to, nonce.text(), wires.feed_jobs, wires.feed_frames) } }
+            let controllers = fork { if deck is .Some(to) { surface_worker(to, nonce.text(), wires.surface_jobs, wires.surface_frames) } }
+            let scripts = fork { if deck is .Some(to) { scripts_worker(to, nonce.text(), wires.script_jobs, wires.script_frames) } }
+            let capture = fork { if deck is .Some(to) { relay_page_worker(to, nonce.text(), wires.node_jobs, wires.node_frames) } }
             let grades = fork { if deck is .Some(to) { author_grade_worker(to, nonce.text(), wires.author.grade_jobs, wires.author.grade_frames) } }
             let strips = fork { if deck is .Some(to) { dsp_worker(to, nonce.text(), wires.author.dsp_jobs, wires.author.dsp_frames) } }
             let triggers = fork { if deck is .Some(to) { author_trigger_worker(to, nonce.text(), wires.author.trigger_jobs, wires.author.trigger_frames) } }
@@ -1059,6 +1068,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let writing = fork { if deck is .Some(to) { author_cue_worker(to, wires.author.cue_jobs, wires.author.cue_frames) } }
             // Nor can a snapshot read or write a file of this console.
             let files = fork { if !offscreen { settings_worker(wires.settings.jobs, wires.settings.replies) } }
+            let views_of = fork { if quad is .Ok(from) { browser_view_worker(from, wires.browser_asks, wires.browser_shots) } }
             let angles = fork { if quad is .Ok(from) { quad_worker(from, wires.quad_orders, wires.quad_events) } }
             // Without this worker no microphone or loudspeaker can be opened.
             let voice = fork { if !offscreen && deck is .Some(to) { producer_worker(to, nonce.text(), wires.voice_jobs, wires.voice_frames) } }
@@ -1086,6 +1096,12 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             mics.join_ok()
             score.join_ok()
             pages.join_ok()
+            views_of.join_ok()
+            station.join_ok()
+            feeds.join_ok()
+            capture.join_ok()
+            controllers.join_ok()
+            scripts.join_ok()
             devices.join_ok()
             grades.join_ok()
             strips.join_ok()

@@ -169,12 +169,19 @@ priv fn take_cut(id: str) needs { freemix.ingress.Authority } fails { freemix.ap
     let _ = freemix.api.submit_api_command(caller(.Operator), .Cut, id, .None)?
 }
 
+/// A client that has connected and been greeted.
+priv fn vw_meet(listener: i32) -> i32 needs { VwWire, SessionIo } {
+    let raw = VwWire.dial(listener)
+    let _ = SessionIo.poll_once(0)
+    raw
+}
+
 test "vmix subscriptions: one connection keeps receiving its own topics until it unsubscribes" {
     provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
         freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
         let _ = SessionIo.open()?
-        let desk = VwWire.dial(VW_LISTENER)
-        let panel = VwWire.dial(VW_LISTENER)
+        let desk = vw_meet(VW_LISTENER)
+        let panel = vw_meet(VW_LISTENER)
         VwWire.say(desk, "SUBSCRIBE TALLY\r\nSUBSCRIBE ACTS\r\n")
         assert SessionIo.poll_once(0) == 2
         assert vw_text(desk) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nSUBSCRIBE OK ACTS Subscribed\r\nTALLY OK 1200\r\n"
@@ -217,8 +224,8 @@ test "vmix subscriptions: a slow client gets whole lines, the latest state, and 
     provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
         freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
         let _ = SessionIo.open()?
-        let slow = VwWire.dial(VW_LISTENER)
-        let quick = VwWire.dial(VW_LISTENER)
+        let slow = vw_meet(VW_LISTENER)
+        let quick = vw_meet(VW_LISTENER)
         for raw in [slow, quick] { VwWire.say(raw, "SUBSCRIBE TALLY\r\n") }
         let _ = SessionIo.poll_once(0)
         for raw in [slow, quick] { assert vw_text(raw) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 1200\r\n" }
@@ -249,7 +256,7 @@ test "vmix subscriptions: both sides of a running transition are on air" {
     provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
         freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
         let _ = SessionIo.open()?
-        let desk = VwWire.dial(VW_LISTENER)
+        let desk = vw_meet(VW_LISTENER)
         VwWire.say(desk, "SUBSCRIBE TALLY\r\nFUNCTION Fade Duration=500\r\n")
         let _ = SessionIo.poll_once(0)
         assert vw_text(desk) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nFUNCTION OK Completed\r\nTALLY OK 1100\r\n"
@@ -264,7 +271,7 @@ test "vmix subscriptions: a viewer may watch but not act, and nobody is trusted 
         }
         provide { freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Viewer)) } {
             let _ = SessionIo.open()?
-            let watcher = VwWire.dial(VW_LISTENER)
+            let watcher = vw_meet(VW_LISTENER)
             VwWire.say(watcher, "SUBSCRIBE TALLY\r\nFUNCTION Cut\r\n")
             let _ = SessionIo.poll_once(0)
             assert vw_text(watcher) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nFUNCTION ER forbidden: caller role is not authorized for this command\r\nTALLY OK 1200\r\n"
@@ -303,6 +310,170 @@ test "vmix subscriptions: vMix clients leave room for control and never cross in
         let _ = SessionIo.poll_once(3)
         assert vw_text(clients[0]) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 2100\r\n"
         assert vw_text(clients[1]) == VW_HELLO && !vw_text(viewer).contains("TALLY")
+        SessionIo.close()
+    }
+}
+
+test "vmix compat: 32 clients follow the show at once, one more is turned away" {
+    // Beside another listener, as in the daemon, vMix gets half of the places.
+    let config = Config { ports: Ports { control: .Some(0), vmix_tcp: .Some(0) }, trusted_vmix: .Some(caller(.Operator)) }
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config) } {
+        let _ = SessionIo.open()?
+        let vmix = VW_LISTENER + 1
+        let clients: Vec<i32> = []
+        for i in 0..33 {
+            clients.push(vw_meet(vmix))
+            VwWire.say(clients[i], "SUBSCRIBE TALLY\r\nSUBSCRIBE ACTS\r\n")
+        }
+        for now in 0..12 { let _ = SessionIo.poll_once(now) }
+        let served: u64 = 0
+        for raw in clients {
+            if VwWire.closed(raw) { continue }
+            served += 1
+            assert vw_text(raw) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nSUBSCRIBE OK ACTS Subscribed\r\nTALLY OK 1200\r\n"
+        }
+        assert served == 32
+        VwWire.say(clients[0], "FUNCTION Cut\r\n")
+        for now in 12..14 { let _ = SessionIo.poll_once(now) }
+        let change = "TALLY OK 2100\r\nACTS OK Input 1 0\r\nACTS OK Input 2 1\r\nACTS OK InputPreview 2 0\r\nACTS OK InputPreview 1 1\r\n"
+        for i in 0..32 { assert vw_text(clients[i]) == (if i == 0 { "FUNCTION OK Completed\r\n${change}" } else { change }) }
+        // The place of one that leaves is free again.
+        VwWire.say(clients[31], "QUIT\r\n")
+        let _ = SessionIo.poll_once(14)
+        let late = vw_meet(vmix)
+        VwWire.say(late, "TALLY\r\n")
+        for now in 15..17 { let _ = SessionIo.poll_once(now) }
+        assert vw_text(late) == "${VW_HELLO}TALLY OK 2100\r\n"
+        SessionIo.close()
+    }
+}
+
+test "vmix compat: who subscribes again is brought up to date" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+        let _ = SessionIo.open()?
+        let desk = vw_meet(VW_LISTENER)
+        VwWire.say(desk, "SUBSCRIBE TALLY\r\n")
+        let _ = SessionIo.poll_once(0)
+        VwWire.say(desk, "UNSUBSCRIBE TALLY\r\n")
+        let _ = SessionIo.poll_once(1)
+        take_cut("away")?
+        let _ = SessionIo.poll_once(2)
+        assert vw_text(desk) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 1200\r\nUNSUBSCRIBE OK TALLY Unsubscribed\r\n"
+        VwWire.say(desk, "SUBSCRIBE TALLY\r\n")
+        let _ = SessionIo.poll_once(3)
+        assert vw_text(desk) == "SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 2100\r\n"
+        SessionIo.close()
+    }
+}
+
+test "vmix compat: the greeting is never in one piece with an answer" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+        let _ = SessionIo.open()?
+        let hasty = VwWire.dial(VW_LISTENER)
+        VwWire.say(hasty, "TALLY\r\n")
+        assert SessionIo.poll_once(0) == 1
+        assert vw_text(hasty) == VW_HELLO
+        assert SessionIo.poll_once(1) == 1
+        assert vw_text(hasty) == "TALLY OK 1200\r\n"
+        SessionIo.close()
+    }
+}
+
+/// The listener as `first` and, where that role may not, as graphics.
+priv fn vmix_granted(first: freemix.protocol.Role) -> Config {
+    Config { trusted_vmix_also: .Some(freemix.ingress.CallerContext { principal_id: 8, session_id: 43, role: .Graphics }), ..vmix_config(first) }
+}
+
+test "vmix compat: an operator listener cuts but edits nothing, and says so exactly" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+        let _ = SessionIo.open()?
+        let desk = vw_meet(VW_LISTENER)
+        VwWire.say(desk, "FUNCTION SetInputName Input=1&Value=Wide\r\nFUNCTION Cut\r\n")
+        let _ = SessionIo.poll_once(0)
+        assert vw_text(desk) == "${VW_HELLO}FUNCTION ER forbidden: caller role is not authorized for this command\r\nFUNCTION OK Completed\r\n"
+        let after = freemix.ingress.Authority.snapshot()?
+        assert after.revision == 1 && !(after.inputs.any { row => row.name == "Wide" })
+        SessionIo.close()
+    }
+}
+
+test "vmix compat: with graphics beside operator the same client edits and cuts, each once" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_granted(.Operator)) } {
+        let _ = SessionIo.open()?
+        let desk = vw_meet(VW_LISTENER)
+        VwWire.say(desk, "FUNCTION SetInputName Input=1&Value=Wide\r\nFUNCTION Cut\r\nFUNCTION SetInputName Input=99&Value=X\r\nFUNCTION PreviewInput Input=99\r\n")
+        let _ = SessionIo.poll_once(0)
+        assert vw_text(desk) == "${VW_HELLO}FUNCTION OK Completed\r\nFUNCTION OK Completed\r\nFUNCTION ER input not found: 99\r\nFUNCTION ER input not found: 99\r\n"
+        let after = freemix.ingress.Authority.snapshot()?
+        assert after.revision == 2 && (after.inputs.any { row => row.name == "Wide" })
+        SessionIo.close()
+    }
+}
+
+test "vmix compat: two roles together may no more than either, and neither may be admin" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.SessionServer.Memory } {
+        let sly = vmix_config(.Operator)
+        sly.trusted_vmix_also = .Some(caller(.Admin))
+        provide { freemix.server.NoMediaHost, SessionIo.Live(sly) } {
+            assert (try SessionIo.open()) is .Err(.InvalidConfig)
+        }
+        // A viewer beside graphics still cannot cut.
+        provide { freemix.server.NoMediaHost, SessionIo.Live(vmix_granted(.Viewer)) } {
+            let _ = SessionIo.open()?
+            let desk = vw_meet(VW_LISTENER)
+            VwWire.say(desk, "FUNCTION Cut\r\nFUNCTION SetInputName Input=1&Value=Wide\r\n")
+            let _ = SessionIo.poll_once(0)
+            assert vw_text(desk) == "${VW_HELLO}FUNCTION ER forbidden: caller role is not authorized for this command\r\nFUNCTION OK Completed\r\n"
+            assert freemix.ingress.Authority.snapshot()?.revision == 1
+            SessionIo.close()
+        }
+    }
+}
+
+test "vmix compat: the grant is for TCP alone and the status listener names it" {
+    for granted in [false, true] {
+        let config = if granted { vmix_granted(.Operator) } else { vmix_config(.Operator) }
+        config.ports = Ports { vmix_tcp: .Some(0), vmix_http: .Some(0), status_http: .Some(0) }
+        provide { VmixRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+            freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config) } {
+            let _ = freemix.server.SessionServer.mark_ready()?
+            let _ = SessionIo.open()?
+            for token in ["viewer", "operator"] {
+                let web = VwWire.dial(VW_LISTENER + 1)
+                VwWire.say(web, "GET /api/?Function=SetInputName&Input=1&Value=Wide HTTP/1.1\r\nAuthorization: Bearer ${token}\r\n\r\n")
+                let _ = SessionIo.poll_once(0)
+                assert vw_text(web).contains("forbidden: caller role is not authorized for this command")
+            }
+            assert freemix.ingress.Authority.snapshot()?.revision == 0
+            let status = VwWire.dial(VW_LISTENER + 2)
+            VwWire.say(status, "GET /health HTTP/1.1\r\n\r\n")
+            let _ = SessionIo.poll_once(0)
+            let role = if granted { "operator+graphics" } else { "operator" }
+            assert vw_text(status).ends_with("\r\n\r\n{\"health\":\"Healthy\",\"readiness\":\"Ready\",\"vmix_tcp_role\":\"${role}\"}")
+            SessionIo.close()
+        }
+    }
+    // As before where there is no vMix TCP listener.
+    let plain = std.json.encode(freemix.server.ServiceStatus.new())
+    assert status_body(freemix.server.ServiceStatus.new(), Config { trusted_vmix: .Some(caller(.Operator)) }) == plain
+}
+
+test "vmix compat: a web page cannot post functions to the TCP listener" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_granted(.Operator)) } {
+        let _ = SessionIo.open()?
+        for request in ["POST / HTTP/1.1\r\nHost: 127.0.0.1:8099\r\n\r\nFUNCTION Cut\r\n", "GET /?a=b HTTP/1.0\r\nFUNCTION Cut\r\n"] {
+            let page = vw_meet(VW_LISTENER)
+            VwWire.say(page, request)
+            for now in 0..3 { let _ = SessionIo.poll_once(now) }
+            assert VwWire.closed(page) && vw_text(page) == VW_HELLO
+        }
+        assert freemix.ingress.Authority.snapshot()?.revision == 0
         SessionIo.close()
     }
 }

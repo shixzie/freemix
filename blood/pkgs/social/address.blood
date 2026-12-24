@@ -1,0 +1,243 @@
+namespace freemix.social
+
+// Which addresses a platform's name may lead to, over IPv4 and IPv6, and the
+// one way to reach them. Blood's client checks IPv6 answers but cannot dial
+// them, so the dialing is here:
+//
+//   SocialLookup  resolves a name and refuses it if any answer is not public
+//   SocialRoute   keeps the checked answers under a stand-in IPv4 address
+//   SocialNet     dials what a stand-in stands for, and nothing else
+//
+// The client sees only the stand-in. A socket to an address that was not
+// checked therefore cannot be opened, whatever the client does with it.
+
+/// Used in the order tried; more than this many are not.
+pub const SOCIAL_MAX_ADDRESSES: u64 = 8
+/// How long one try goes on alone before the next one joins it (RFC 8305).
+pub const SOCIAL_NEXT_TRY_MS: u64 = 250
+/// Stand-ins come from 1.0.0.0/12. None is ever dialed as such.
+priv const SOCIAL_STAND_IN: u32 = 0x0100_0000
+priv const SOCIAL_ROUTES: u64 = 16
+
+/// A public address. Only `social_address` makes one.
+@derive(Copy, Eq)
+pub struct SocialAddress { priv ip: std.sys.IpAddr }
+
+pub fn SocialAddress.ip(address: SocialAddress) -> std.sys.IpAddr { address.ip }
+
+@derive(Copy, Eq, Show)
+pub enum AddressFault {
+    /// Not one exact address: a zone, brackets, a port, or an old spelling
+    /// such as `127.1`, `0177.0.0.1` or `0x7f000001`.
+    Malformed
+    /// Private, local, documentation, multicast or otherwise not public.
+    NotPublic
+}
+
+priv fn public4(ip: std.sys.Ipv4Addr) -> bool { !http.is_private(ip.text()) }
+
+/// Only 2000::/3 has been given out as public, so everything else is refused
+/// without a list: `::`, `::1`, fc00::/7, fe80::/10, fec0::/10, ff00::/8.
+/// These parts of it are not public either.
+priv fn public6(ip: std.sys.Ipv6Addr) -> bool {
+    if ip.hi >> 61 != 1 { return false }
+    let top = ip.hi >> 32
+    // Protocol assignments: Teredo, benchmarking, ORCHID and others.
+    if top >> 9 == 0x2001_0000 >> 9 { return false }
+    // Documentation, twice.
+    if top == 0x2001_0db8 || top >> 12 == 0x3fff_0000 >> 12 { return false }
+    // 6to4 carries an IPv4 address through a relay that nobody runs.
+    top >> 16 != 0x2002
+}
+
+/// The address `text` spells, if we may connect to it. An IPv4 address inside
+/// an IPv6 one (`::ffff:0:0/96`, or NAT64's `64:ff9b::/96`) is judged as the
+/// IPv4 address it is.
+pub fn social_address(text: str) -> SocialAddress fails { AddressFault } {
+    let ip = std.sys.IpAddr.parse(text) catch { _ => fail AddressFault.Malformed }
+    match ip {
+        .V4(four) => if !public4(four) { fail AddressFault.NotPublic }
+        .V6(six) => {
+            let inner = std.sys.Ipv4Addr.from_bits((six.lo & 0xffff_ffff).to_u32())
+            if six.hi == 0 && six.lo >> 32 == 0xffff {
+                if !public4(inner) { fail AddressFault.NotPublic }
+                return SocialAddress { ip: .V4(inner) }
+            }
+            let nat64 = six.hi == 0x0064_ff9b_0000_0000 && six.lo >> 32 == 0
+            if !(if nat64 { public4(inner) } else { public6(six) }) { fail AddressFault.NotPublic }
+        }
+    }
+    SocialAddress { ip }
+}
+
+/// Every answer, or none if one of them is not public: a name that mixes them
+/// is an attempt to get at the other.
+pub fn social_addresses(answers: [str]) -> Vec<SocialAddress> fails { AddressFault } {
+    let out: Vec<SocialAddress> = []
+    for text in answers {
+        let found = social_address(text)?
+        if !out.contains(found) { out.push(found) }
+    }
+    out
+}
+
+/// IPv6 first and then in turns, each family in the resolver's order.
+pub fn social_try_order(found: Vec<SocialAddress>) -> Vec<SocialAddress> {
+    let six = found.filter { a => a.ip is .V6(_) }
+    let four = found.filter { a => a.ip is .V4(_) }
+    let out: Vec<SocialAddress> = []
+    for i in 0..found.len() {
+        if i < six.len() { out.push(six[i]) }
+        if i < four.len() { out.push(four[i]) }
+    }
+    out.truncate(SOCIAL_MAX_ADDRESSES)
+    out
+}
+
+// ---------------------------------------------------------------- dialing
+
+priv struct SocialTry { raw: i32, token: u64 }
+
+/// What one round of waiting learned: a finished socket, or how many tries
+/// have failed so far.
+priv fn social_settled(mut tries: Vec<SocialTry>, mut queue: std.sys.Poller, events: Vec<std.sys.PollEvent>) -> Option<i32>
+    needs { std.sys.Net, std.sys.Poll } {
+    for event in events {
+        for i in 0..tries.len() {
+            if tries[i].token != event.token.raw { continue }
+            let raw = tries[i].raw
+            let fd = std.os.from_raw(raw)
+            let done = (try std.sys.Net.connect_finish(fd)).is_ok()
+            let _ = std.os.into_raw(move fd)
+            if (try std.sys.Poll.deregister(mut queue, raw)).is_err() { done = false }
+            let _ = tries.try_remove(i)
+            if done { return .Some(raw) }
+            social_drop(raw)
+            break
+        }
+    }
+    .None
+}
+
+priv fn social_drop(raw: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(raw)) ?? () }
+
+/// Connects to the first of `order` that answers. The next try starts when
+/// the last one has failed or `SOCIAL_NEXT_TRY_MS` have passed, so a broken
+/// IPv6 network costs a quarter of a second. All others are closed.
+pub fn social_dial(order: Vec<SocialAddress>, port: u16, until: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    let tries: Vec<SocialTry> = []
+    let won = try { social_race(order, port, until, mut tries, mut queue)? }
+    for one in tries { social_drop(one.raw) }
+    std.sys.Poll.close(mut queue) ?? ()
+    match won {
+        .Ok(raw) => {
+            let fd = std.os.from_raw(raw)
+            // The caller expects a socket that waits.
+            if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(e) {
+                std.sys.Net.close(move fd) ?? ()
+                fail e
+            }
+            fd
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn social_race(order: Vec<SocialAddress>, port: u16, until: u64, mut tries: Vec<SocialTry>, mut queue: std.sys.Poller) -> i32
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let next: u64 = 0
+    let join_at: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        if next < order.len() && (tries.is_empty() || now >= join_at) {
+            let at = std.sys.SocketAddr.from_ip(order[next].ip, port)
+            next += 1
+            join_at = now.saturating_add(SOCIAL_NEXT_TRY_MS * 1_000_000)
+            // No route to that family is the usual failure here.
+            match move (try std.sys.Net.connect_start(at)) {
+                .Ok(.Connected { fd }) => return std.os.into_raw(move fd)
+                .Ok(.InProgress { fd }) => {
+                    let raw = std.os.into_raw(move fd)
+                    if (try std.sys.Poll.register(mut queue, raw, std.sys.Token { raw: next }, std.sys.Interest.of(.Writable))) is .Err(e) {
+                        social_drop(raw)
+                        fail e
+                    }
+                    tries.push(SocialTry { raw, token: next })
+                }
+                .Err(_) => continue
+            }
+        }
+        if tries.is_empty() {
+            if next < order.len() { continue }
+            fail std.sys.IoError { kind: .Other { code: std.os.EHOSTUNREACH }, path: "" }
+        }
+        let wake = if next < order.len() { std.num.min(until, join_at) } else { until }
+        let _ = std.sys.Poll.wait(mut queue, mut events, .Some(wake.saturating_sub(std.sys.Clock.now())))?
+        if social_settled(mut tries, mut queue, events) is .Some(raw) { return raw }
+    }
+}
+
+// ----------------------------------------------------------------- layers
+
+priv struct SocialRoutes { rows: Vec<(u32, Vec<SocialAddress>)> = [], made: u32 = 0 }
+
+/// The checked answers of the last few lookups.
+pub shareable service SocialRoute {
+    fn keep(found: Vec<SocialAddress>) -> std.sys.Ipv4Addr
+    /// Empty for anything that `keep` did not give out lately.
+    fn find(stand_in: std.sys.Ipv4Addr) -> Vec<SocialAddress>
+}
+
+pub layer SocialRoute.Memory: SocialRoute {
+    let state: std.sync.Mutex<SocialRoutes> = std.sync.Mutex.new(SocialRoutes {})
+    fn keep(found: Vec<SocialAddress>) -> std.sys.Ipv4Addr {
+        state.with { mut m =>
+            m.made = m.made % 0x000f_ffff + 1
+            let name = SOCIAL_STAND_IN + m.made
+            if m.rows.len() >= SOCIAL_ROUTES { let _ = m.rows.try_remove(0) }
+            m.rows.push((name, found.clone()))
+            std.sys.Ipv4Addr.from_bits(name)
+        }
+    }
+    fn find(stand_in: std.sys.Ipv4Addr) -> Vec<SocialAddress> {
+        state.with { m =>
+            for (name, found) in m.rows { if name == stand_in.bits() { return found.clone() } }
+            Vec<SocialAddress>.new()
+        }
+    }
+}
+
+pub layer SocialLookup: http.HostLookup needs { std.sys.Dns, SocialRoute } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let answers = std.sys.Dns.resolve(host) catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+        if answers.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
+        // The address stays out of the error, which could reach a log.
+        let found = social_addresses(answers.view_of()) catch {
+            AddressFault.Malformed => fail http.FetchError.BadAddress { addr: "" }
+            AddressFault.NotPublic => fail http.FetchError.PrivateAddress { host: host.clone(), addr: "" }
+        }
+        [SocialRoute.keep(social_try_order(found)).text()]
+    }
+}
+
+priv fn social_refused_net() -> std.sys.IoError { std.sys.IoError { kind: .Denied, path: "" } }
+
+/// Opens connections to checked addresses only.
+pub layer SocialNet: std.sys.Net needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SocialRoute } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let .V4 { ip, port } = addr else { fail social_refused_net() }
+        let order = SocialRoute.find(ip)
+        if order.is_empty() { fail social_refused_net() }
+        let ns = SOCIAL_CONNECT_TIMEOUT_MS * 1_000_000
+        if timeout is .Some(t) { ns = std.num.min(ns, t.sec.to_u64().saturating_mul(1_000_000_000).saturating_add(t.nsec.to_u64())) }
+        social_dial(order, port, std.sys.Clock.now().saturating_add(ns))?
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail social_refused_net() }
+    fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail social_refused_net() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail social_refused_net() }
+    ..
+}

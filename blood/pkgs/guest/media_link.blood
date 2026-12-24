@@ -118,6 +118,8 @@ priv struct MediaRow {
     /// The largest recent piece, which says how unevenly sound arrives.
     piece: u64 = 0
     photo: Option<Vec<u8>> = .None
+    share: Option<Vec<u8>> = .None
+    share_limit: GuestRateLimiter
     back: Vec<f32> = []
     back_first: u64 = 0
     /// Rises whenever sound already given may no longer be heard.
@@ -196,9 +198,10 @@ priv fn media_silence(mut s: MediaCore, gone: [MediaVoice]) {
 priv fn media_apply(mut row: MediaRow, now: LobbyMedia) {
     let old = row.media
     if now.audio_term < old.audio_term || now.video_term < old.video_term || now.return_audio_term < old.return_audio_term
-        || now.return_video_term < old.return_video_term { return }
+        || now.return_video_term < old.return_video_term || now.share_term < old.share_term { return }
     if !now.audio_in || now.audio_term != old.audio_term { media_quiet(mut row) }
     if !now.video_in || now.video_term != old.video_term { row.photo = .None }
+    if now.share_in is .None || now.share_term != old.share_term { row.share = .None }
     if now.return_audio_term != old.return_audio_term { media_cut(mut row) }
     if now.return_video_term != old.return_video_term { row.screen = [] }
     row.media = now
@@ -211,9 +214,10 @@ priv fn media_add(mut s: MediaCore, media: LobbyMedia, token: str, now: u64) fai
     if s.rows.len() >= MAX_GUEST_SESSIONS { fail LobbyRefusal.Full }
     let sound_limit = GuestRateLimiter.new(100, 4) catch { e => fail LobbyRefusal.Domain(e) }
     let picture_limit = GuestRateLimiter.new(500, 6) catch { e => fail LobbyRefusal.Domain(e) }
+    let share_limit = GuestRateLimiter.new(500, 4) catch { e => fail LobbyRefusal.Domain(e) }
     s.rows.push(MediaRow {
         media, host_audio: media.audio_term, host_back: media.return_audio_term, digest: std.crypto.sha256(token), seen_ms: now,
-        credit_ms: now, sound_limit, picture_limit,
+        credit_ms: now, sound_limit, picture_limit, share_limit,
     })
 }
 
@@ -277,6 +281,16 @@ priv fn media_picture(mut row: MediaRow, seq: u64, term: Option<u64>, jpeg: [u8]
     MediaPicture { media: row.media, number: row.screens, jpeg: move screen }
 }
 
+priv fn media_share(mut row: MediaRow, term: u64, jpeg: [u8], now: u64) fails { LobbyRefusal } {
+    if !row.share_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
+    if row.media.share_in is .None || term != row.media.share_term {
+        row.refused += 1
+        return
+    }
+    if media_share_size(jpeg).is_none() { fail LobbyRefusal.Malformed }
+    row.share = .Some(jpeg.to_vec())
+}
+
 /// Exactly `frames` samples, or none while too few wait.
 priv fn media_voice(mut row: MediaRow, frames: u64) -> Vec<f32> {
     if !row.playing && row.voice.len() < media_voice_target(row) { return [] }
@@ -334,6 +348,8 @@ pub shareable service MediaLinks default MediaLinks.Off {
     /// just now, so its term is the present one.
     fn sound(token: str, seq: u64, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal }
     fn picture(token: str, seq: u64, jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal }
+    /// One picture of the guest's shared screen, taken under `term`. It does not keep the link alive.
+    fn receive_share(token: str, term: u64, jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal }
     fn close(token: str)
     /// Whether a key opens anything, without using it. A request with another
     /// one can be refused before its body is read. The other calls check again.
@@ -348,6 +364,8 @@ pub shareable service MediaLinks default MediaLinks.Off {
     fn take_voice(guest: GuestId, generation: u64, frames: u64) -> Vec<f32>
     /// The newest picture, a checked JPEG header with unchecked content.
     fn take_photo(guest: GuestId, generation: u64) -> Option<Vec<u8>>
+    /// The same for the shared screen. `media_share_size` checked it.
+    fn take_share(guest: GuestId, generation: u64) -> Option<Vec<u8>>
     /// Interleaved stereo at 48 kHz, already without the guest's own voice.
     /// `term` is the `return_audio_term` it was mixed in.
     fn give_sound(guest: GuestId, generation: u64, term: u64, samples: Vec<f32>) -> bool
@@ -368,6 +386,7 @@ pub layer MediaLinks.Off: MediaLinks {
     fn receive_picture(_token: str, _stamp: MediaStamp, _jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn sound(_token: str, _seq: u64, _samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn picture(_token: str, _seq: u64, _jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
+    fn receive_share(_token: str, _term: u64, _jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn close(_token: str) {}
     /// So that the routes themselves say that there are no guests.
     fn known(_token: str) -> bool { true }
@@ -376,6 +395,7 @@ pub layer MediaLinks.Off: MediaLinks {
     fn renewed(_guest: GuestId, _generation: u64) -> MediaRenewed { MediaRenewed { voice: true, back: true } }
     fn take_voice(_guest: GuestId, _generation: u64, _frames: u64) -> Vec<f32> { [] }
     fn take_photo(_guest: GuestId, _generation: u64) -> Option<Vec<u8>> { .None }
+    fn take_share(_guest: GuestId, _generation: u64) -> Option<Vec<u8>> { .None }
     fn give_sound(_guest: GuestId, _generation: u64, _term: u64, _samples: Vec<f32>) -> bool { false }
     fn give_screen(_guest: GuestId, _generation: u64, _term: u64, _source: ReturnVideoSelection, _jpeg: Vec<u8>) -> bool { false }
     fn status(_grants: Vec<GuestManagerPermission>) -> Vec<MediaLinkStatus> fails { LobbyRefusal } { [] }
@@ -494,6 +514,17 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         }
     }
 
+    fn receive_share(token: str, term: u64, jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal } {
+        let (guest, generation) = state.with_try { s => media_find(s, token)? }
+        media_check(state, guest, generation)?
+        let now = lobby_now()
+        state.with_try { mut s =>
+            let i = media_need(s, guest, generation)?
+            media_share(mut s.rows[i], term, jpeg, now)?
+            s.rows[i].media
+        }
+    }
+
     fn close(token: str) {
         state.with { mut s =>
             if (try media_find(s, token)) is .Ok((guest, generation)) { media_drop(mut s, guest, generation) }
@@ -550,6 +581,13 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         if !media_allowed(state, guest, generation) { return .None }
         state.with { mut s =>
             if media_row(s, guest, generation) is .Some(i) { s.rows[i].photo.take() } else { .None }
+        }
+    }
+
+    fn take_share(guest: GuestId, generation: u64) -> Option<Vec<u8>> {
+        if !media_allowed(state, guest, generation) { return .None }
+        state.with { mut s =>
+            if media_row(s, guest, generation) is .Some(i) { s.rows[i].share.take() } else { .None }
         }
     }
 

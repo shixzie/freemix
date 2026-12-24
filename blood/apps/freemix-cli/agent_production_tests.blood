@@ -141,7 +141,7 @@ test "agent production: methods have least grants and unique valid names" {
         let planned = if spec.write { apt_change(spec.path, args).is_some() } else { apt_ask(spec.path, args).is_some() }
         assert "${spec.path} ${planned}" == "${spec.path} true"
     }
-    for path in ["cues.fire", "clocks.list2", "feeds.resume", "scripts.run", "scripts.stop", "iso.start", "mixer.list", ""] {
+    for path in ["cues.fire", "clocks.list2", "feeds.resume", "scripts.resume", "scripts.remove", "iso.start", "mixer.list", ""] {
         assert apt_refused(path, "{\"list\":\"1\",\"clock\":\"1\",\"fingerprint\":\"1\"}").starts_with("unknown_method:")
     }
 }
@@ -157,6 +157,9 @@ test "agent production: reads become typed requests" {
     assert apt_ask("scripts.get", "{\"script\":\"4\"}") ==
         .Some(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: "q", script: .Some(4) }))
     assert apt_ask("iso.status", "{}") == .Some(.IsoDeskRequest(freemix.protocol.IsoDeskRequest { request_id: "q" }))
+    assert apt_ask("cues.preview", "{\"list\":\"4\",\"selected\":\"9\"}") == .Some(.CueDeskRequest(freemix.protocol.CueDeskRequest { request_id: "q",
+        query: .Preview { list: 4, cue: .None, selected: .Some(freemix.protocol.WireInputId { value: 9 }) } }))
+    assert apt_refused("cues.preview", "{\"list\":\"4\",\"cue\":\"0\"}").starts_with("invalid_argument:")
     for args in ["{}", "{\"list\":\"0\"}", "{\"list\":1}", "{\"list\":\"01\"}", "{\"list\":\"1\",\"offset\":-1}", "{\"list\":\"1\",\"offset\":65}"] {
         assert apt_refused("cues.get", args).starts_with("invalid_argument:")
     }
@@ -171,6 +174,7 @@ test "agent production: cue changes become typed commands" {
     assert apt_change("cues.standby", "{\"list\":\"1\",\"cue\":\"2\"}") == .Some(.Cue { operation: .Standby { list: 1, cue: 2 } })
     assert apt_change("cues.stop", "{\"list\":\"1\"}") == .Some(.Cue { operation: .Stop { list: 1 } })
     assert apt_change("cues.confirm", "{\"list\":\"1\"}") == .Some(.Cue { operation: .Confirm { list: 1 } })
+    assert apt_change("cues.hold", "{\"list\":\"1\"}") == .Some(.Cue { operation: .Hold { list: 1 } })
     assert apt_refused("cues.arm", "{\"list\":\"1\"}").contains("'in_ms'")
     assert apt_refused("cues.arm", "{\"list\":\"1\",\"in_ms\":0}").contains("'in_ms'")
     assert apt_refused("cues.arm", "{\"list\":\"1\",\"in_ms\":86400001}").contains("'in_ms'")

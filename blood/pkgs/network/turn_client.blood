@@ -1,0 +1,408 @@
+/// A TURN client (RFC 8656) for one UDP relay address, over UDP or a byte stream (TCP, or TLS over it).
+///
+/// Pure: `tick` and `send` give messages for the server, `receive` takes one message from it. Use
+/// `TurnStream` to cut a byte stream into messages. The allocation, its permissions and channels are
+/// renewed in time. The server must show that it knows the password: an answer whose integrity does
+/// not hold changes nothing, except for the first challenge, which cannot have any.
+///
+/// The relay sees who talks to whom and how much, never what: DTLS-SRTP goes through unopened.
+namespace freemix.network
+
+pub const TURN_METHOD_ALLOCATE: u16 = 0x003
+pub const TURN_METHOD_REFRESH: u16 = 0x004
+pub const TURN_METHOD_SEND: u16 = 0x006
+pub const TURN_METHOD_DATA: u16 = 0x007
+pub const TURN_METHOD_PERMIT: u16 = 0x008
+pub const TURN_METHOD_CHANNEL: u16 = 0x009
+
+pub const TURN_ATTR_CHANNEL_NUMBER: u16 = 0x000c
+pub const TURN_ATTR_LIFETIME: u16 = 0x000d
+pub const TURN_ATTR_XOR_PEER_ADDRESS: u16 = 0x0012
+pub const TURN_ATTR_DATA: u16 = 0x0013
+pub const TURN_ATTR_REALM: u16 = 0x0014
+pub const TURN_ATTR_NONCE: u16 = 0x0015
+pub const TURN_ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016
+pub const TURN_ATTR_REQUESTED_TRANSPORT: u16 = 0x0019
+
+pub const TURN_LIFETIME_S: u64 = 600
+/// Permissions last 5 minutes and channels 10 (RFC 8656 §9, §12). Both are renewed after this.
+pub const TURN_RENEW_MS: u64 = 240_000
+/// Peers at a time: eight guests with a few addresses each.
+pub const TURN_MAX_PEERS: u64 = 64
+/// Largest payload in one message, with room for its header in `STUN_MAX_MESSAGE_BYTES`.
+pub const TURN_MAX_DATA: u64 = 1400
+pub const TURN_MAX_FRAME: u64 = 4096
+priv const TURN_FIRST_CHANNEL: u16 = 0x4000
+
+/// No `Show`: it holds a password.
+pub struct TurnAccount { pub username: str, pub password: str }
+
+@derive(Copy, Eq, Show)
+pub enum TurnFault {
+    /// Nobody answered.
+    Silent
+    /// The server does not take the user name or password.
+    Refused
+    /// Another error code.
+    Failed { code: u16 }
+    /// The relay address could not be renewed.
+    Lost
+    BadAnswer
+}
+
+@derive(Copy, Eq, Show)
+pub enum TurnState { Asking, Ready, Down { fault: TurnFault }, Closed }
+
+@derive(Eq)
+pub enum TurnEvent {
+    Quiet
+    /// The relay address is there.
+    Ready
+    /// A guest's datagram. `from` is marked as relayed.
+    Data { from: RtcAddress, bytes: Vec<u8> }
+    Down { fault: TurnFault }
+}
+
+@derive(Copy, Eq)
+priv enum TurnAsk { Allocate, Refresh, Permit { peer: RtcAddress }, Channel { peer: RtcAddress } }
+
+priv struct TurnRequest {
+    ask: TurnAsk
+    id: [u8; 12]
+    bytes: Vec<u8>
+    due_ms: u64
+    tries: u64
+    /// Repeated because of a nonce that was too old. Once only.
+    again: bool
+}
+
+priv struct TurnPeer {
+    peer: RtcAddress
+    channel: u16
+    /// The server confirmed the channel.
+    bound: bool = false
+    permitted: bool = false
+    /// Media goes there, so it gets a channel. The others are only let in.
+    talks: bool = false
+    renew_ms: u64 = 0
+    used_ms: u64
+}
+
+/// No `Show`: it holds a password.
+pub struct TurnClient {
+    priv account: TurnAccount
+    priv numbers: StunNumbers
+    /// A stream delivers by itself, so nothing is repeated there.
+    priv stream: bool
+    priv state: TurnState
+    priv realm: Vec<u8>
+    priv nonce: Vec<u8>
+    priv key: [u8; 16]
+    priv relayed: Option<RtcAddress>
+    priv mapped: Option<RtcAddress>
+    priv renew_ms: u64
+    priv ends_ms: u64
+    priv open: Vec<TurnRequest>
+    priv peers: Vec<TurnPeer>
+    priv next_channel: u16
+}
+
+pub fn TurnClient.new(move account: TurnAccount, stream: bool, seed: [u8; 32]) -> TurnClient {
+    TurnClient {
+        account: move account, numbers: StunNumbers.new(seed), stream, state: .Asking, realm: [], nonce: [], key: [0; 16], relayed: .None, mapped: .None,
+        renew_ms: 0, ends_ms: 0, open: [], peers: [], next_channel: TURN_FIRST_CHANNEL,
+    }
+}
+
+pub fn TurnClient.state(c: TurnClient) -> TurnState { c.state }
+/// Where guests write to.
+pub fn TurnClient.relayed(c: TurnClient) -> Option<RtcAddress> { if c.state == .Ready { c.relayed } else { .None } }
+/// Our own address as the server sees it.
+pub fn TurnClient.mapped(c: TurnClient) -> Option<RtcAddress> { c.mapped }
+
+priv fn turn_plain(a: RtcAddress) -> RtcAddress { RtcAddress { relayed: false, ..a } }
+
+priv fn turn_address(a: RtcAddress, id: [u8; 12]) -> Vec<u8> {
+    let v = std.bytes.Bytes.with_capacity(20)
+    v.push_byte(0)
+    v.push_byte(if a.v6 { 2 } else { 1 })
+    v.push_u16_be(a.port ^ (STUN_MAGIC_COOKIE >> 16).to_u16())
+    if a.v6 {
+        let (hi, lo) = stun_v6_mask(id)
+        v.push_u64_be(a.hi ^ hi)
+        v.push_u64_be(a.lo ^ lo)
+    } else { v.push_u32_be((a.lo & 0xffff_ffff).to_u32() ^ STUN_MAGIC_COOKIE) }
+    v.into_vec()
+}
+
+priv fn turn_u32(v: u64) -> [u8; 4] {
+    [((v >> 24) & 0xff).to_u8(), ((v >> 16) & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(), (v & 0xff).to_u8()]
+}
+
+priv fn TurnClient.build(c: TurnClient, ask: TurnAsk, id: [u8; 12], lifetime_s: u64) -> Vec<u8> fails { StunError } {
+    let method = match ask { .Allocate => TURN_METHOD_ALLOCATE, .Refresh => TURN_METHOD_REFRESH, .Permit { .. } => TURN_METHOD_PERMIT, .Channel { .. } => TURN_METHOD_CHANNEL }
+    let b = StunBuilder.new(.Request, method, id)
+    match ask {
+        .Allocate => {
+            // 17 is UDP.
+            b.attribute(TURN_ATTR_REQUESTED_TRANSPORT, [17, 0, 0, 0])?
+            b.attribute(TURN_ATTR_LIFETIME, turn_u32(lifetime_s))?
+        }
+        .Refresh => b.attribute(TURN_ATTR_LIFETIME, turn_u32(lifetime_s))?,
+        .Permit { peer } => b.attribute(TURN_ATTR_XOR_PEER_ADDRESS, turn_address(peer, id).view_of())?,
+        .Channel { peer } => {
+            let number: u16 = 0
+            for p in c.peers { if p.peer == peer { number = p.channel } }
+            b.attribute(TURN_ATTR_CHANNEL_NUMBER, [(number >> 8).to_u8(), (number & 0xff).to_u8(), 0, 0])?
+            b.attribute(TURN_ATTR_XOR_PEER_ADDRESS, turn_address(peer, id).view_of())?
+        }
+    }
+    if !c.nonce.is_empty() {
+        b.attribute(STUN_ATTR_USERNAME, std.bytes.of_str(c.account.username))?
+        b.attribute(TURN_ATTR_REALM, c.realm.view_of())?
+        b.attribute(TURN_ATTR_NONCE, c.nonce.view_of())?
+        b.integrity(c.key)?
+    }
+    b.fingerprint()?
+    b.finish()
+}
+
+priv fn TurnClient.ask(mut c: TurnClient, ask: TurnAsk, again: bool) -> () {
+    if (c.open.any { r => r.ask == ask }) { return }
+    let id = c.numbers.next()
+    let bytes = c.build(ask, id, TURN_LIFETIME_S) catch { _ => return }
+    c.open.push(TurnRequest { ask, id, bytes, due_ms: 0, tries: 0, again })
+}
+
+/// Lets `peer` in, so that the guest's checks reach us. Only the address counts, not the port.
+pub fn TurnClient.permit(mut c: TurnClient, peer: RtcAddress, now_ms: u64) -> () { let _ = c.meet(turn_plain(peer), now_ms) }
+
+/// The place of a peer in the list, made if there is room or somebody has been quiet for a minute.
+priv fn TurnClient.meet(mut c: TurnClient, peer: RtcAddress, now_ms: u64) -> Option<u64> {
+    for i in 0..c.peers.len() {
+        if c.peers[i].peer == peer {
+            c.peers[i].used_ms = now_ms
+            return .Some(i)
+        }
+    }
+    if c.peers.len() >= TURN_MAX_PEERS {
+        let old = 0u64
+        for i in 0..c.peers.len() { if c.peers[i].used_ms < c.peers[old].used_ms { old = i } }
+        if now_ms < c.peers[old].used_ms + 60_000 { return .None }
+        let _ = c.peers.try_remove(old)
+    }
+    // A number may not mean another peer for 15 minutes, so none is used twice. 16384 are enough.
+    if c.next_channel >= 0x7fff { return .None }
+    c.peers.push(TurnPeer { peer, channel: c.next_channel, used_ms: now_ms })
+    c.next_channel += 1
+    .Some(c.peers.len() - 1)
+}
+
+priv fn TurnClient.down(mut c: TurnClient, fault: TurnFault) -> TurnEvent {
+    c.state = .Down { fault }
+    c.open = []
+    c.peers = []
+    c.relayed = .None
+    .Down { fault }
+}
+
+/// What to send now. Look at `state` afterwards: a server that fell silent ends the allocation.
+pub fn TurnClient.tick(mut c: TurnClient, now_ms: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if c.state != .Asking && c.state != .Ready { return out }
+    if c.state == .Asking { c.ask(.Allocate, false) }
+    else {
+        if now_ms >= c.ends_ms {
+            let _ = c.down(.Lost)
+            return out
+        }
+        if now_ms >= c.renew_ms {
+            c.renew_ms = now_ms + 30_000
+            c.ask(.Refresh, false)
+        }
+        for i in 0..c.peers.len() {
+            let p = c.peers[i].peer
+            // A guest who is gone is not renewed.
+            if now_ms < c.peers[i].renew_ms || now_ms > c.peers[i].used_ms + TURN_RENEW_MS { continue }
+            c.peers[i].renew_ms = now_ms + TURN_RENEW_MS
+            c.ask(if c.peers[i].talks { .Channel { peer: p } } else { .Permit { peer: p } }, false)
+        }
+    }
+    let silent = false
+    for r in mut c.open {
+        if now_ms < r.due_ms { continue }
+        if r.tries >= (if c.stream { 1 } else { STUN_TRIES }) {
+            silent = silent || r.ask == .Allocate || r.ask == .Refresh
+            r.tries = 99
+            continue
+        }
+        r.due_ms = now_ms + (if c.stream { 20_000 } else { STUN_RTO_MS << r.tries.to_u32() })
+        r.tries += 1
+        out.push(r.bytes.clone())
+    }
+    c.open.retain { r => r.tries != 99 }
+    if silent && c.state == .Asking { let _ = c.down(.Silent) }
+    out
+}
+
+/// Wraps one datagram for `peer`. `None` when it cannot go.
+pub fn TurnClient.send(mut c: TurnClient, now_ms: u64, peer: RtcAddress, bytes: [u8]) -> Option<Vec<u8>> {
+    if c.state != .Ready || bytes.len == 0 || bytes.len > TURN_MAX_DATA { return .None }
+    let plain = turn_plain(peer)
+    let .Some(i) = c.meet(plain, now_ms) else { return .None }
+    if !c.peers[i].talks {
+        c.peers[i].talks = true
+        c.peers[i].renew_ms = now_ms
+    }
+    if c.peers[i].bound {
+        let v = std.bytes.Bytes.with_capacity(bytes.len + 8)
+        v.push_u16_be(c.peers[i].channel)
+        v.push_u16_be(bytes.len.to_u16())
+        v.push_bytes(bytes)
+        // Only a stream needs the padding (RFC 8656 §12.5).
+        if c.stream { while v.len() % 4 != 0 { v.push_byte(0) } }
+        return .Some(v.into_vec())
+    }
+    let id = c.numbers.next()
+    let b = StunBuilder.new(.Indication, TURN_METHOD_SEND, id)
+    try {
+        b.attribute(TURN_ATTR_XOR_PEER_ADDRESS, turn_address(plain, id).view_of())?
+        b.attribute(TURN_ATTR_DATA, bytes)?
+        Option.Some(b.finish())
+    } catch { _ => Option.None }
+}
+
+/// Gives the relay address back.
+pub fn TurnClient.close(mut c: TurnClient) -> Option<Vec<u8>> {
+    let was = c.state
+    c.state = .Closed
+    c.open = []
+    c.peers = []
+    if was != .Ready { return .None }
+    try { Option.Some(c.build(.Refresh, c.numbers.next(), 0)?) } catch { _ => Option.None }
+}
+
+/// One whole message from the server.
+pub fn TurnClient.receive(mut c: TurnClient, now_ms: u64, bytes: [u8]) -> TurnEvent {
+    if c.state != .Asking && c.state != .Ready || bytes.len < 4 { return .Quiet }
+    if bytes[0] >= 0x40 && bytes[0] < 0x80 {
+        let (number, n) = (std.bytes.load_u16_be(bytes, 0), std.bytes.load_u16_be(bytes, 2).to_u64())
+        if n > bytes.len - 4 { return .Quiet }
+        for p in mut c.peers {
+            if p.channel != number { continue }
+            p.used_ms = now_ms
+            return .Data { from: RtcAddress { relayed: true, ..p.peer }, bytes: bytes[4..4 + n].to_vec() }
+        }
+        return .Quiet
+    }
+    let read: Option<StunMessage> = try { Option.Some(StunMessage.decode(bytes)?) } catch { _ => Option.None }
+    let .Some(m) = read else { return .Quiet }
+    if m.class == .Indication {
+        if m.method != TURN_METHOD_DATA { return .Quiet }
+        let .Some(raw) = m.attribute(TURN_ATTR_XOR_PEER_ADDRESS) else { return .Quiet }
+        let .Some(peer) = stun_xor_address_read(raw.view_of(), m.transaction) else { return .Quiet }
+        let .Some(data) = m.attribute(TURN_ATTR_DATA) else { return .Quiet }
+        // The guest's real port is known only now. Answers go there.
+        if c.meet(peer, now_ms) is .None { return .Quiet }
+        return .Data { from: RtcAddress { relayed: true, ..peer }, bytes: data }
+    }
+    if m.class == .Request { return .Quiet }
+    let at = c.open.len()
+    for i in 0..c.open.len() { if c.open[i].id == m.transaction { at = i } }
+    if at == c.open.len() { return .Quiet }
+    let (ask, again) = (c.open[at].ask, c.open[at].again)
+    if m.class == .Success {
+        if (try m.verify(bytes, c.key)).is_err() || c.nonce.is_empty() { return .Quiet }
+        let _ = c.open.try_remove(at)
+        return c.granted(ask, m, now_ms)
+    }
+    let code = m.error_code() ?? 0
+    if code == 401 || code == 438 {
+        let (realm, nonce) = (m.attribute(TURN_ATTR_REALM), m.attribute(TURN_ATTR_NONCE))
+        let _ = c.open.try_remove(at)
+        let .Some(fresh) = nonce else { return c.down(.BadAnswer) }
+        // A challenge to a request that had the password already means that it is wrong.
+        if again && code == 401 { return c.down(.Refused) }
+        if fresh.is_empty() || fresh.len() > 763 { return c.down(.BadAnswer) }
+        if realm is .Some(r) && r.len() <= 763 { c.realm = r.clone() }
+        let name = std.bytes.to_str(c.realm.view_of()) catch { _ => return c.down(.BadAnswer) }
+        c.key = stun_long_term_key(c.account.username, name, c.account.password)
+        c.nonce = fresh
+        c.ask(ask, true)
+        return .Quiet
+    }
+    // Any other error must hold up as well, or somebody else could end the relay with one datagram.
+    if !c.nonce.is_empty() && (try m.verify(bytes, c.key)).is_err() { return .Quiet }
+    let _ = c.open.try_remove(at)
+    match ask {
+        .Allocate => c.down(.Failed { code }),
+        .Refresh => c.down(.Lost),
+        // One guest who may not be reached is no reason to drop the others.
+        .Permit { .. } | .Channel { .. } => .Quiet,
+    }
+}
+
+priv fn TurnClient.granted(mut c: TurnClient, ask: TurnAsk, m: StunMessage, now_ms: u64) -> TurnEvent {
+    match ask {
+        .Allocate | .Refresh => {
+            let life = TURN_LIFETIME_S
+            if m.attribute(TURN_ATTR_LIFETIME) is .Some(v) && v.len() == 4 { life = std.num.min(std.bytes.load_u32_be(v.view_of(), 0).to_u64(), 3600) }
+            c.ends_ms = now_ms + life * 1000
+            c.renew_ms = now_ms + life * 500
+            if ask == .Refresh { return .Quiet }
+            let .Some(raw) = m.attribute(TURN_ATTR_XOR_RELAYED_ADDRESS) else { return c.down(.BadAnswer) }
+            let .Some(at) = stun_xor_address_read(raw.view_of(), m.transaction) else { return c.down(.BadAnswer) }
+            c.relayed = .Some(at)
+            c.mapped = m.mapped_address()
+            c.state = .Ready
+            .Ready
+        }
+        .Permit { peer } => {
+            for p in mut c.peers { if p.peer == peer { p.permitted = true } }
+            .Quiet
+        }
+        .Channel { peer } => {
+            for p in mut c.peers { if p.peer == peer { p.permitted = true; p.bound = true } }
+            .Quiet
+        }
+    }
+}
+
+// ---- Over a byte stream --------------------------------------------------
+
+/// Cuts a TCP or TLS stream into messages (RFC 8656 §3.1). Bounded by one message.
+pub struct TurnStream { priv held: Vec<u8> }
+
+pub fn TurnStream.new() -> TurnStream { TurnStream { held: [] } }
+
+/// Takes what was read. False when this is no TURN stream; close it.
+pub fn TurnStream.push(mut s: TurnStream, bytes: [u8]) -> bool {
+    if s.held.len() + bytes.len > TURN_MAX_FRAME * 64 { return false }
+    for b in bytes { s.held.push(b) }
+    turn_frame(s.held.view_of()) != .Some(0)
+}
+
+/// Size of the first message with its padding. `None` while its header is not there, 0 when it is none.
+priv fn turn_frame(b: [u8]) -> Option<u64> {
+    if b.len < 4 { return .None }
+    let n = std.bytes.load_u16_be(b, 2).to_u64()
+    if n > TURN_MAX_FRAME { return .Some(0) }
+    if b[0] < 0x40 { return if n % 4 == 0 { .Some(n + STUN_HEADER_BYTES) } else { .Some(0) } }
+    if b[0] < 0x80 { .Some(4 + (n + 3) / 4 * 4) } else { .Some(0) }
+}
+
+pub fn TurnStream.next(mut s: TurnStream) -> Option<Vec<u8>> {
+    let .Some(n) = turn_frame(s.held.view_of()) else { return .None }
+    if n == 0 || s.held.len() < n { return .None }
+    let out = s.held[0..n].to_vec()
+    s.held.drop_front(n)
+    .Some(out)
+}
+
+/// The short-lived account that coturn's `use-auth-secret` and others derive from one shared secret:
+/// the name says until when it is good, the password proves it.
+pub fn turn_shared_account(secret: str, name: str, unix_s: u64, lifetime_s: u64) -> TurnAccount {
+    let username = "${unix_s + lifetime_s}:${name}"
+    let tag = std.crypto.hmac_sha1(std.bytes.of_str(secret), std.bytes.of_str(username))
+    TurnAccount { password: std.enc.base64_str(tag, .Standard), username }
+}

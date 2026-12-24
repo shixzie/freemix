@@ -29,14 +29,14 @@ priv struct DevicesPane {
     lang: freemix.ui.GuideLanguage = .En
 }
 
-priv fn devices_button(root: Ref, picks: Ref, mut buttons: Vec<DevicesButton>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn devices_button(root: Ref, picks: Ref, mut buttons: Vec<DevicesButton>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
     // `guide_bind_devices` gives it its tooltip.
     buttons.push(DevicesButton { tag, view, name: title.clone(), help: help.clone() })
 }
 
 /// Writes every title again in this language with the next painting.
-priv fn devices_language(mut p: DevicesPane, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn devices_language(mut p: DevicesPane, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     p.lang = lang
     for i in 0..p.buttons.len() {
         p.buttons[i].title = ""
@@ -46,7 +46,7 @@ priv fn devices_language(mut p: DevicesPane, lang: freemix.ui.GuideLanguage) nee
 }
 
 // VoiceOver reads the title and what the button does.
-priv fn devices_retitle(mut p: DevicesPane, i: u64, english: str) needs { OutputKit } {
+priv fn devices_retitle(mut p: DevicesPane, i: u64, english: str) needs { OutputKit, StudioWords } {
     let title = guide_label(english, p.lang)
     if p.buttons[i].title == title { return }
     p.buttons[i].title = title.clone()
@@ -56,7 +56,7 @@ priv fn devices_retitle(mut p: DevicesPane, i: u64, english: str) needs { Output
 }
 
 /// Builds the page inside `root`, which must fill the content view.
-priv fn build_devices_pane(root: Ref, picks: Ref) -> DevicesPane needs { OutputKit } {
+priv fn build_devices_pane(root: Ref, picks: Ref) -> DevicesPane needs { OutputKit, StudioWords } {
     let buttons: Vec<DevicesButton> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let address = text_line(root, 20.0, 88.0, 640.0)
@@ -114,7 +114,7 @@ priv fn paint_devices_picture(mut p: DevicesPane, s: DevicesState) needs { Outpu
     if made is .Some(one) { OutputKit.release(one) }
 }
 
-priv fn paint_devices(mut p: DevicesPane, s: DevicesState, now_ms: u64) needs { OutputKit } {
+priv fn paint_devices(mut p: DevicesPane, s: DevicesState, now_ms: u64) needs { OutputKit, StudioWords } {
     paint_devices_picture(mut p, s)
     put(mut p.code, devices_code_text(s))
     put(mut p.cover, devices_cover(s))
@@ -144,7 +144,7 @@ priv fn paint_devices(mut p: DevicesPane, s: DevicesState, now_ms: u64) needs { 
 /// and paints. `visible` is false on another page and while nobody can see the
 /// window. With `snapshot`, nothing is asked for and nothing private is drawn.
 priv fn devices_frame(mut p: DevicesPane, mut s: DevicesState, visible: bool, snapshot: bool, now_ms: u64,
-    jobs: std.sync.Channel<DevicesAsk>, replies: std.sync.Channel<DevicesReply>) needs { OutputKit } {
+    jobs: std.sync.Channel<DevicesAsk>, replies: std.sync.Channel<DevicesReply>) needs { OutputKit, StudioWords } {
     while replies.try_recv() is .Ok(reply) { devices_take(mut s, reply, now_ms) }
     devices_turn(mut s, visible, snapshot, now_ms)
     if devices_next(s, now_ms) is .Some(ask) {
@@ -156,7 +156,7 @@ priv fn devices_frame(mut p: DevicesPane, mut s: DevicesState, visible: bool, sn
 }
 
 /// Takes the code off the page. Call before the window closes or is captured.
-priv fn devices_closing(mut p: DevicesPane, mut s: DevicesState, now_ms: u64) needs { OutputKit } {
+priv fn devices_closing(mut p: DevicesPane, mut s: DevicesState, now_ms: u64) needs { OutputKit, StudioWords } {
     devices_leave(mut s)
     paint_devices(mut p, s, now_ms)
 }

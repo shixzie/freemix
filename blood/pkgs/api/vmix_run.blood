@@ -207,8 +207,18 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
     call: VmixCall, id: str, now_ms: u64, mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
     let job = VmixJob { caller, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
     // Those desks time their work with the clock of the vMix listeners.
-    if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .Replay(_) {
+    if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .Replay(_)
+        | .SlowMotion | .SaveDelay {
         fail vmix_unavailable("this function needs the vMix listener")
+    }
+    // Also where nothing would have to change, as with an overlay that is off.
+    if caller.role is .Viewer {
+        fail ApiError.CommandRejected { code: "forbidden", message: "caller role is not authorized for this command",
+            current_revision: snapshot.revision, retryable: false }
+    }
+    // These stay here, so no authority asks who sets them. Later cuts obey them.
+    if call.op is .TransitionEffect(_) | .TransitionDuration(_) | .DynamicInput(_) | .DynamicValue(_) && !caller.role.allows_transition() {
+        fail vmix_denied("not authorized to set what later functions use")
     }
     // A dynamic slot stands for the input that a client put there.
     for parameter in mut job.call.parameters {
@@ -286,6 +296,7 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         .OverlayAllOff => for row in snapshot.overlays {
             if row.active { job.send(.SetOverlay { channel: row.channel, source: .None, active: false, duration_frames: 1 })? }
         },
+        .OverlayZoom(channel) => vmix_overlay_zoom(mut job, mut presets, channel)?,
         .Play | .Pause | .PlayPause | .Restart | .Position | .Rate | .Loop(_) | .Mark(_) => vmix_media(mut job)?,
         .Page(step) => vmix_page(mut job, step)?,
         .List(act) => vmix_list(mut job, act)?,
@@ -294,6 +305,8 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         } })?,
         .InputAudio(_) | .InputAudioAuto(_) | .InputBus(_) | .Solo(_) | .SoloAllOff | .Volume | .Balance | .BusAudio(_, _)
         | .BusVolume(_) | .SendVolume(_) => vmix_audio(mut job)?,
+        .Plugin(want) => vmix_plugin(mut job, want)?,
+        .ChannelVolume(channel) => vmix_channel_volume(mut job, channel)?,
         .Record(want) => vmix_outputs(mut job, want, [.Recorder { slot: vmix_main_recorder() }], state.recording)?,
         .Stream(want) => vmix_stream(mut job, want)?,
         .MultiCorder(want) => vmix_iso(mut job, want)?,
@@ -312,7 +325,7 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
             job.send(.RenameInput { input, name })?
         }
         .MoveInput => vmix_move_input(mut job)?,
-        .LayerSource | .LayerMove | .LayerShow(_) | .LayerPlace(_, _) => vmix_layer(mut job)?,
+        .LayerSource | .LayerMove | .LayerShow(_) | .LayerPlace(_, _) => vmix_layer(mut job, presets.values[0])?,
         .Grade(part) => vmix_grade(mut job, part)?,
         .GradeReset => {
             let input = job.input()?
@@ -323,7 +336,9 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
         .Browser(act) => vmix_browser(mut job, act)?,
         .PtzDrive(pan, tilt, zoom, focus) => vmix_ptz_drive(mut job, [pan, tilt, zoom, focus])?,
         .PtzFocus(_) | .PtzRecall | .PtzStop => vmix_ptz(mut job)?,
-        .Replay(act) => vmix_replay(mut job, act)?,
+        .Replay(act) => vmix_replay(mut job, act, mut presets)?,
+        .SlowMotion => vmix_slow_motion(mut job)?,
+        .SaveDelay => vmix_save_delay(mut job)?,
         .KeyPress => vmix_key(mut job)?,
         .Undo => match snapshot.edit_history.next_undo {
             .Some(expected_edit) => job.send(.Undo { expected_edit })?,
@@ -361,7 +376,13 @@ priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransition
             let number = vmix_wire_mix(mix)
             let bank = job.bank(mix)?
             if target is .Some(input) && bank.program == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { continue }
-            job.send(.Bank { operation: match (kind, target) {
+            // A mix with a Preview takes only what stands there.
+            let aimed = target
+            if bank.preview is .Some(_) && target is .Some(input) {
+                vmix_preview(mut job, mix, input)?
+                aimed = .None
+            }
+            job.send(.Bank { operation: match (kind, aimed) {
                 (.None, .None) => .SecondaryMixCut { number },
                 (.None, .Some(input)) => .SecondaryMixCutTo { number, source: .Input(input) },
                 (.Some(k), .None) => .SecondaryMixTransition { number, kind: k, duration_frames },
@@ -389,10 +410,19 @@ priv fn vmix_button(mut job: VmixJob, presets: VmixPresets, slot: u64) needs { f
 /// The input goes on air and Preview stays as it is.
 priv fn vmix_direct(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
     let input = job.input()?
-    let before = job.snapshot.desired_preview
-    let main = job.mixes()?.contains(1u8) && job.snapshot.desired_program != input
     vmix_take(mut job, .None, 0)?
-    if main && before != input { job.send(.SelectPreview { input: before })? }
+    for mix in job.mixes()? {
+        if mix == 1 {
+            let before = job.snapshot.desired_preview
+            if before != input && job.snapshot.desired_program != input { job.send(.SelectPreview { input: before })? }
+            continue
+        }
+        let bank = job.bank(mix)?
+        let on: freemix.protocol.WireSecondaryMixSource = .Input(input)
+        if bank.preview is .Some(before) && before != on && bank.program != .Some(on) {
+            job.send(.Bank { operation: .SecondaryMixSelectPreview { number: vmix_wire_mix(mix), source: before } })?
+        }
+    }
 }
 
 priv fn vmix_stinger(mut job: VmixJob, number: u8) needs { freemix.ingress.Authority } fails { ApiError } {
@@ -442,6 +472,26 @@ priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { 
             job.send(.SetOverlay { channel, source: want, active: want.is_some(), duration_frames: 1 })?
         }
     }
+}
+
+/// vMix zooms a picture in picture to the full frame and back. FreeMix has
+/// places for a channel, so the place it had is kept for the way back.
+priv fn vmix_overlay_zoom(mut job: VmixJob, mut presets: VmixPresets, number: u8) needs { freemix.ingress.Authority } fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("overlay places are not kept on this address") }
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to place overlays") }
+    let at = number.to_u64() - 1
+    for row in job.snapshot.overlays {
+        if row.channel.number != number { continue }
+        let full = row.position is .FullFrame
+        let position: freemix.protocol.OverlayPositionPreset = if !full { .FullFrame } else {
+            match presets.zoomed[at] { .Some(place) => place, .None => fail vmix_unavailable("overlay ${number} fills the frame already") }
+        }
+        job.send(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel: row.channel,
+            operation: .Appearance { position, border: row.border } } })?
+        presets.zoomed[at] = if full { .None } else { .Some(row.position) }
+        return
+    }
+    fail vmix_unavailable("there is no overlay ${number}")
 }
 
 // ---- Media ------------------------------------------------------------------------

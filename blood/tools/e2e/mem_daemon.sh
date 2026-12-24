@@ -1,14 +1,17 @@
 #!/bin/sh
-# Guards the size of the daemon build. Every `provide` branch in the stage chain
-# of apps/freemixd/main.blood that leads to the rest of the daemon copies all of
-# it, so a second branch doubles the build until it no longer fits the machine.
-# Fails above MEM_BUDGET_MIB (14336) at BLOOD_JOBS (8), or with a second copy of
-# the reactor. Builds from scratch: about two minutes and 10 GiB.
+# Guards the size of the daemon build. Two things make it explode:
+# - A second `provide` branch in the stage chain of apps/freemixd/main.blood that
+#   leads to the rest of the daemon: each copies all of it.
+# - SessionIo or the session server within reach of the HTTP exchange. The compiler's
+#   ownership pass then needs a table of over 20 GiB for one function and dies on a
+#   32 GiB machine (`arena_out_of_memory`). pkgs/session_io/door.blood keeps them apart.
+# Fails with a second copy of the reactor, or above MEM_BUDGET_MIB (17408) at
+# BLOOD_JOBS (8). It took 15291 on 2026-12-24. Builds from scratch: about three minutes.
 . tools/e2e/lib.sh
 . tools/e2e/mem_lib.sh
 need nm awk setsid
 export BLOOD_JOBS="${BLOOD_JOBS:-8}"
-budget="${MEM_BUDGET_MIB:-14336}"
+budget="${MEM_BUDGET_MIB:-17408}"
 rm -rf "$DBS/guard"
 capped guard "${MEM_LIMIT_S:-600}" 2500 blood build --dev --db "$DBS/guard" freemixd_main.main -o "$FM_WORK/freemixd" >"$FM_WORK/result" || true
 cat "$FM_WORK/result"

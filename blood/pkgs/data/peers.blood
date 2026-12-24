@@ -261,7 +261,11 @@ priv fn peer_send(mut s: PeerSocket, bytes: [u8], until: u64) needs { std.sys.Ne
     if bytes.len == 0 { return }
     let out = std.bytes.Bytes.new()
     if s.session.len_linear() == 0 { out.push_bytes(bytes) }
-    else if s.session[0].seal(bytes, mut out).is_err() { fail ProviderFault.Tls }
+    else {
+        // `seal` never grows its buffer: without this room it ends the process.
+        out.reserve(tls.sealed_len(bytes.len))
+        if s.session[0].seal(bytes, mut out).is_err() { fail ProviderFault.Tls }
+    }
     defer out.zeroize()
     peer_push(mut s, out, until)?
 }

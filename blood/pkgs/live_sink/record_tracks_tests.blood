@@ -105,7 +105,7 @@ test "record tracks: blocks of a fractional rate are counted per channel" {
     assert total == 48_048
     // For two channels both limits are what the sink had before.
     assert block_samples(SINK_AUDIO_RATE * 4, 2) is .Some(_) && block_samples(SINK_AUDIO_RATE * 4 + 2, 2) is .None
-    assert audio_limit(2) == 384_000 && audio_limit(64) == 32 * 384_000 && block_samples(0, 0) is .None
+    assert audio_second(2) == 384_000 && audio_second(64) == 32 * 384_000 && block_samples(0, 0) is .None
 }
 
 priv fn rt_spec(container: SinkContainer, wav: Option<str>, tracks: Option<SinkTracks>) -> SinkSpec {

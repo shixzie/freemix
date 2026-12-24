@@ -40,6 +40,8 @@ pub struct WasmInstance {
     pub memory: Vec<u8>
     pub globals: Vec<u64>
     priv table: Vec<u32>
+    /// Segments that hold nothing any more, data before elements.
+    priv dropped: Vec<bool>
     priv slots: Vec<u64>
     priv frames: Vec<WasmFrame>
     priv st: WasmRegisters
@@ -97,17 +99,22 @@ pub fn wasm_instantiate(p: WasmProgram, given: WasmImports) -> Result<WasmInstan
     table.reserve(entries)
     for _ in 0..entries { table.push(0) }
     let memory = std.bytes.Bytes.zeroed(pages * WASM_PAGE_BYTES)
+    let dropped: Vec<bool> = []
+    for s in p.data { dropped.push(s.offset.is_some()) }
     for e in p.elements {
-        let at = init_value(e.offset, globals)
+        dropped.push(e.offset.is_some() || e.declared)
+        let .Some(offset) = e.offset else { continue }
+        let at = init_value(offset, globals)
         if at + e.funcs.len() > entries { return .Err(.TableOutOfBounds) }
-        for i in 0..e.funcs.len() { table[at + i] = e.funcs[i] + 1 }
+        for i in 0..e.funcs.len() { table[at + i] = e.funcs[i] }
     }
     for s in p.data {
-        let at = init_value(s.offset, globals)
+        let .Some(offset) = s.offset else { continue }
+        let at = init_value(offset, globals)
         if at + s.bytes.len() > memory.len() { return .Err(.MemoryOutOfBounds) }
         if !s.bytes.is_empty() { memory.copy_from_slice(at, s.bytes, 0, s.bytes.len()) }
     }
-    .Ok(WasmInstance { memory: memory.into_vec(), globals: move globals, table: move table, slots: [], frames: [],
+    .Ok(WasmInstance { memory: memory.into_vec(), globals: move globals, table: move table, dropped, slots: [], frames: [],
         st: WasmRegisters { max_pages: top, max_frames: p.limits.frames }, running: .None, host: .None, spent: 0 })
 }
 
@@ -181,6 +188,13 @@ pub fn WasmInstance.run(mut m: WasmInstance, p: WasmProgram, fuel: u64) -> WasmO
                 grow_slots(mut m.slots, std.num.min(std.num.max(size, m.slots.len() * 2), p.limits.slots))
             },
             .Fuel => break,
+            .Bulk { what, segment, to, from, n } => {
+                if bulk_step(p, what, segment, to, from, n, mut m.table, mut m.dropped, mut memory) is .Some(why) {
+                    out = .Trapped(why)
+                    break
+                }
+                m.st.fuel = m.st.fuel.saturating_sub(n / if what == 8 { 64 } else { 16 })
+            },
             .Done => {
                 out = .Done
                 break
@@ -200,6 +214,32 @@ pub fn WasmInstance.run(mut m: WasmInstance, p: WasmProgram, fuel: u64) -> WasmO
     m.spent += fuel - m.st.fuel
     if out is .Done | .Trapped(_) { m.running = .None }
     out
+}
+
+/// One bulk operation. Every bound is checked before anything is written.
+priv fn bulk_step(p: WasmProgram, what: u32, segment: u64, to: u64, from: u64, n: u64, mut table: Vec<u32>, mut dropped: Vec<bool>,
+    mut memory: std.bytes.Bytes) -> Option<WasmTrap> {
+    match what {
+        8 => {
+            let have: u64 = if dropped[segment] { 0 } else { p.data[segment].bytes.len() }
+            if from + n > have || to + n > memory.len() { return .Some(.MemoryOutOfBounds) }
+            if n > 0 { memory.copy_from_slice(to, p.data[segment].bytes, from, n) }
+        },
+        9 => dropped[segment] = true,
+        12 => {
+            let have: u64 = if dropped[p.data.len() + segment] { 0 } else { p.elements[segment].funcs.len() }
+            if from + n > have || to + n > table.len() { return .Some(.TableOutOfBounds) }
+            for i in 0..n { table[to + i] = p.elements[segment].funcs[from + i] }
+        },
+        13 => dropped[p.data.len() + segment] = true,
+        _ => {
+            if from + n > table.len() || to + n > table.len() { return .Some(.TableOutOfBounds) }
+            // Away from the overlap.
+            if to <= from { for i in 0..n { table[to + i] = table[from + i] } }
+            else { for i in 0..n { table[to + n - 1 - i] = table[from + n - 1 - i] } }
+        },
+    }
+    .None
 }
 
 /// Fuel left over from the last `run`.

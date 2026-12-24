@@ -50,6 +50,7 @@ priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token
     }
     let .Some(operation) = mixer_command(sent.target, wish) else { return problem(400, es, path) }
     if (try operation.validate()).is_err() { return problem(400, es, path) }
+    if unconfirmed(form) { return confirm_solos(ctx, form) }
 
     for _ in 0..MIXER_TRIES {
         let (server, revision, soloed, seat) = match mixer_find(caller, sent.target, ctx.offset) {

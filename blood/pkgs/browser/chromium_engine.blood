@@ -1,0 +1,553 @@
+namespace freemix.browser
+
+// Chromium as a `WebkitEngine`. It turns the helper's requests into DevTools
+// commands and DevTools events into the helper's. Nothing here waits. Every
+// request of every page, frame and worker is held by `Fetch` until the helper
+// has decided about it, and the sockets behind them go through the proxy.
+
+/// What the watch over Chromium's processes found.
+@derive(Copy, Eq, Show)
+pub enum ChromiumHealth {
+    Good
+    /// A page's process is not under the sandbox.
+    Bare
+    /// The processes together hold more memory than this input may use.
+    Heavy
+}
+
+/// The Chromium process and the clock.
+pub service ChromiumLink {
+    fn start() -> bool
+    fn receive(mut into: [u8]) -> freemix.process.Transfer
+    fn send(bytes: [u8]) -> freemix.process.Transfer
+    /// Waits until there is something to read, at most `wait_ms`.
+    fn pause(wait_ms: u64)
+    fn now_ms() -> u64
+    /// Looks at the processes. With `page`, one with a page must be found.
+    fn health(page: bool) -> ChromiumHealth
+    /// Whether Chromium said that this system gives it no sandbox.
+    fn unconfined() -> bool
+    /// Ends the process, within a second, and clears its profile unless that is kept.
+    fn end_engine()
+}
+
+/// Turns a PNG into straight RGBA8.
+pub service ChromiumPixels {
+    fn decode(png: [u8], width: u64, height: u64) -> Option<Vec<u8>>
+}
+
+/// Why Chromium can no longer be used. Each is an exit code of the helper, so
+/// the host can name it.
+@derive(Copy, Eq, Show)
+pub enum ChromiumEnd { Gone, Garbled, Hung, Memory, Sandbox }
+
+/// The exit codes, which `browser_exit_fault` reads.
+pub fn ChromiumEnd.exit_code(e: ChromiumEnd) -> u8 {
+    match e { .Gone => 20, .Garbled => 21, .Hung => 22, .Memory => 23, .Sandbox => 24 }
+}
+
+priv const CHROMIUM_WORLD: str = "freemix"
+/// A page whose scripts do not get a turn for this long is stopped.
+pub const CHROMIUM_HANG_MS: u64 = 5_000
+priv const CHROMIUM_PROBE_MS: u64 = 1_000
+priv const CHROMIUM_HEALTH_MS: u64 = 2_000
+/// How long one request for a picture may find nothing new.
+priv const CHROMIUM_STILL_MS: u64 = 400
+priv const CHROMIUM_EVENTS: u64 = 4_096
+priv const CHROMIUM_OUTBOX: u64 = 8_388_608
+
+/// Removes what could open a connection past the proxy, in every frame. The
+/// flags in `chromium_arguments` forbid the same; the test page checks this.
+priv const CHROMIUM_GUARD: str = "(()=>{for(const n of ['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','WebTransport']){try{delete globalThis[n];Object.defineProperty(globalThis,n,{value:undefined,writable:false,configurable:false})}catch(e){}}})()"
+
+/// The answer a command waits for.
+@derive(Copy, Eq, Show)
+priv enum CdpWant {
+    Nothing
+    Target
+    Session
+    Navigate { page: u64 }
+    /// The last command of the start.
+    Ready
+    Style
+    Probe
+}
+
+priv struct CdpWait { id: u64, want: CdpWant }
+
+@derive(Eq)
+priv struct HeldRequest { ticket: u64, request: str, response: bool }
+
+priv struct ChromiumEngine {
+    started: bool = false
+    end: Option<ChromiumEnd> = .None
+    inbox: CdpInbox = CdpInbox {}
+    outbox: Vec<u8> = []
+    ids: u64 = 0
+    waits: Vec<CdpWait> = []
+    events: Vec<WebkitEvent> = []
+    target: str = ""
+    session: str = ""
+    ready: bool = false
+    // Requests Chromium holds.
+    tickets: u64 = 0
+    held: Vec<HeldRequest> = []
+    // The page.
+    pages: u64 = 0
+    /// The page on screen.
+    page: u64 = 0
+    /// Commits seen before the answer that says whose they are.
+    early: Option<(str, bool)> = .None
+    /// Loaders that Chromium has named and not yet put on screen.
+    expected: Vec<(str, u64)> = []
+    /// The page asked for last is the helper's own.
+    showing: bool = false
+    hands: ChromiumHands = ChromiumHands {}
+    style: str = ""
+    styled: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    // Pictures. At most one is kept, as the PNG it came in.
+    casting: bool = false
+    kept: Vec<u8> = []
+    unacked: Option<u64> = .None
+    asked_ms: Option<u64> = .None
+    // Watches.
+    probe: Option<u64> = .None
+    probe_ms: u64 = 0
+    health_ms: u64 = 0
+    /// A page's process was found, and in the sandbox.
+    vetted: bool = false
+    scratch: Vec<u8> = Vec.zeroed_u8(262_144)
+}
+
+priv fn engine_say(mut e: ChromiumEngine, method: str, params: str, session: str, want: CdpWant) {
+    e.ids += 1
+    e.outbox.push_bytes(cdp_command(e.ids, method, params, session))
+    if want != .Nothing { e.waits.push(CdpWait { id: e.ids, want }) }
+}
+
+/// A command to the page itself.
+priv fn engine_tell(mut e: ChromiumEngine, method: str, params: str) {
+    let session = e.session.clone()
+    engine_say(mut e, method, params, session, .Nothing)
+}
+
+priv fn engine_event(mut e: ChromiumEngine, move event: WebkitEvent) {
+    if e.events.len() >= CHROMIUM_EVENTS { e.end = .Some(.Garbled) } else { e.events.push(event) }
+}
+
+priv fn engine_begin(mut e: ChromiumEngine) needs { ChromiumLink } {
+    if !ChromiumLink.start() {
+        e.end = .Some(.Gone)
+        return
+    }
+    e.started = true
+    // Before any page exists, so that none can load unseen.
+    engine_say(mut e, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"},{\"urlPattern\":\"*\",\"resourceType\":\"Document\",\"requestStage\":\"Response\"}]}", "", .Nothing)
+    engine_say(mut e, "Browser.setDownloadBehavior", "{\"behavior\":\"deny\"}", "", .Nothing)
+    engine_say(mut e, "Target.createTarget", "{\"url\":\"about:blank\"}", "", .Target)
+}
+
+/// Guards and commands of the page, once its session exists.
+priv fn engine_prepare(mut e: ChromiumEngine) {
+    engine_tell(mut e, "Page.enable", "")
+    engine_tell(mut e, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${cdp_quote(CHROMIUM_GUARD)},\"runImmediately\":true}")
+    engine_tell(mut e, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")
+    engine_tell(mut e, "Page.setInterceptFileChooserDialog", "{\"enabled\":true}")
+    engine_tell(mut e, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
+    engine_ground(mut e, true)
+    engine_size(mut e, WEBKIT_TEST_WIDTH, WEBKIT_TEST_HEIGHT)
+    // Any window or tab but this one is closed as soon as it is seen.
+    engine_say(mut e, "Target.setDiscoverTargets", "{\"discover\":true}", "", .Ready)
+}
+
+priv fn engine_ground(mut e: ChromiumEngine, clear: bool) {
+    // Without a colour the page has the usual white ground.
+    engine_tell(mut e, "Emulation.setDefaultBackgroundColorOverride", if clear { "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}" } else { "" })
+}
+
+priv fn engine_size(mut e: ChromiumEngine, width: u64, height: u64) {
+    if e.width == width && e.height == height { return }
+    e.width = width
+    e.height = height
+    e.inbox.limit = cdp_limit(width, height)
+    engine_tell(mut e, "Emulation.setDeviceMetricsOverride", "{\"width\":${width},\"height\":${height},\"deviceScaleFactor\":1,\"mobile\":false}")
+    engine_recast(mut e)
+}
+
+/// Starts the pictures again, so the next one is whole and new.
+priv fn engine_recast(mut e: ChromiumEngine) {
+    if e.casting { engine_tell(mut e, "Page.stopScreencast", "") }
+    e.casting = true
+    e.kept.clear()
+    e.unacked = .None
+    engine_tell(mut e, "Page.startScreencast", "{\"format\":\"png\",\"maxWidth\":${e.width},\"maxHeight\":${e.height}}")
+}
+
+priv fn engine_ack(mut e: ChromiumEngine) {
+    if e.unacked.take() is .Some(ack) { engine_tell(mut e, "Page.screencastFrameAck", "{\"sessionId\":${ack}}") }
+}
+
+/// Decodes the kept picture for a waiting request.
+priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumPixels } {
+    if e.asked_ms.is_none() || e.kept.is_empty() { return }
+    let png = Vec.zeroed_u8(e.kept.len() / 4 * 3 + 3)
+    let n = std.enc.base64_decode_into(e.kept, .Standard, mut png[0..]) catch { _ => 0 }
+    e.kept.clear()
+    if n == 0 { return }
+    // One of another size was taken before the size changed.
+    let .Some(pixels) = ChromiumPixels.decode(png[0..n], e.width, e.height) else { return }
+    e.asked_ms = .None
+    engine_event(mut e, .Straight { pixels: move pixels })
+}
+
+/// `page` is on screen now, and has loaded when `loaded`.
+priv fn engine_commit(mut e: ChromiumEngine, page: u64, loaded: bool) {
+    e.page = page
+    engine_recast(mut e)
+    engine_event(mut e, .Committed { page })
+    if loaded { engine_event(mut e, .Finished { page }) }
+}
+
+priv fn engine_answer(mut e: ChromiumEngine, want: CdpWant, note: CdpNote) {
+    let .Answer { failed, target, session, loader, script, error, .. } = note else { return }
+    match want {
+        .Nothing => (),
+        .Target => {
+            if failed || target.is_empty() {
+                e.end = .Some(.Garbled)
+                return
+            }
+            e.target = target.clone()
+            engine_say(mut e, "Target.attachToTarget", "{\"targetId\":${cdp_quote(target)},\"flatten\":true}", "", .Session)
+        }
+        .Session => {
+            if failed || session.is_empty() {
+                e.end = .Some(.Garbled)
+                return
+            }
+            e.session = session.clone()
+            engine_prepare(mut e)
+        }
+        .Ready => {
+            if failed {
+                e.end = .Some(.Garbled)
+                return
+            }
+            e.ready = true
+            engine_event(mut e, .Prepared)
+        }
+        .Style => e.styled = script.clone(),
+        .Probe => e.probe = .None,
+        .Navigate { page } => {
+            let early = e.early.take()
+            if failed || !error.is_empty() {
+                // Its error page may still be on the way.
+                if early.is_none() && !loader.is_empty() { engine_expect(mut e, loader, page) }
+                engine_event(mut e, .Failed { page })
+                return
+            }
+            if early is .Some((seen, loaded)) && seen == loader {
+                engine_commit(mut e, page, loaded)
+                return
+            }
+            // It commits later. Remember whose loader this is.
+            engine_expect(mut e, loader, page)
+        }
+    }
+}
+
+priv fn engine_expect(mut e: ChromiumEngine, loader: str, page: u64) {
+    e.expected.push((loader.clone(), page))
+    if e.expected.len() > 8 { let _ = e.expected.try_remove(0) }
+}
+
+priv fn engine_navigating(e: ChromiumEngine) -> bool {
+    for w in e.waits { if w.want is .Navigate { .. } { return true } }
+    false
+}
+
+priv fn engine_navigated(mut e: ChromiumEngine, loader: str, url: str) {
+    for i in 0..e.expected.len() {
+        let (known, page) = e.expected[i]
+        if known != loader { continue }
+        let _ = e.expected.try_remove(i)
+        if !url.starts_with("chrome-error:") { engine_commit(mut e, page, false) }
+        return
+    }
+    if engine_navigating(e) {
+        e.early = .Some((loader.clone(), false))
+        return
+    }
+    // The page went there by itself. Chromium's own error page is no page.
+    if url.starts_with("chrome-error:") {
+        engine_event(mut e, .Gone)
+        return
+    }
+    e.pages += 1
+    let page = e.pages
+    engine_event(mut e, .Started { page })
+    engine_commit(mut e, page, false)
+}
+
+/// Addresses that load nothing over the network.
+priv fn engine_inner(url: str) -> bool { url.starts_with("data:") || url.starts_with("blob:") || url == "about:blank" || url == "about:srcdoc" }
+
+priv fn engine_paused(mut e: ChromiumEngine, note: CdpNote) {
+    let .Paused { request, url, frame, document, redirected, status } = note else { return }
+    let main = document && frame == e.target
+    if engine_inner(url) && (!main || e.showing) {
+        engine_say(mut e, "Fetch.continueRequest", "{\"requestId\":${cdp_quote(request)}}", "", .Nothing)
+        return
+    }
+    e.tickets += 1
+    let ticket = e.tickets
+    e.held.push(HeldRequest { ticket, request: request.clone(), response: status.is_some() })
+    if status is .Some(code) {
+        engine_event(mut e, .Response { ticket, main, status: code, shown: code > 0 })
+        return
+    }
+    let purpose: u32 = if !main { 2 } else if redirected { 1 } else { 0 }
+    engine_event(mut e, .Request { ticket, url: url.clone(), purpose })
+}
+
+priv fn engine_decide(mut e: ChromiumEngine, ticket: u64, allow: bool) {
+    for i in 0..e.held.len() {
+        if e.held[i].ticket != ticket { continue }
+        let .Some(item) = e.held.try_remove(i) else { return }
+        let id = cdp_quote(item.request)
+        // An aborted document leaves the page as it is, without an error page.
+        if allow { engine_say(mut e, "Fetch.continueRequest", "{\"requestId\":${id}}", "", .Nothing) }
+        else { engine_say(mut e, "Fetch.failRequest", "{\"requestId\":${id},\"errorReason\":\"Aborted\"}", "", .Nothing) }
+        return
+    }
+}
+
+priv fn engine_note(mut e: ChromiumEngine, message: [u8], note: CdpNote) needs { ChromiumPixels } {
+    match note {
+        .Answer { id, .. } => {
+            for i in 0..e.waits.len() {
+                if e.waits[i].id != id { continue }
+                let want = e.waits[i].want
+                let _ = e.waits.try_remove(i)
+                engine_answer(mut e, want, note)
+                return
+            }
+        }
+        .Paused { .. } => engine_paused(mut e, note),
+        .Screen { ack, from, to } => {
+            // Chromium has at most two under way. Only the newest matters.
+            engine_ack(mut e)
+            e.unacked = .Some(ack)
+            e.kept = message[from..to].to_vec()
+            engine_develop(mut e)
+        }
+        .Navigated { frame, loader, url } => if frame == e.target { engine_navigated(mut e, loader, url) },
+        .Loaded { session } => {
+            if session != e.session { return }
+            if e.early is .Some((loader, _)) { e.early = .Some((loader.clone(), true)) }
+            else if e.page > 0 { engine_event(mut e, .Finished { page: e.page }) }
+        }
+        .Attached { session, target, kind } => {
+            if target == e.target || session.is_empty() { return }
+            // A frame in another process gets the same guard before it runs.
+            if kind == "iframe" {
+                engine_say(mut e, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${cdp_quote(CHROMIUM_GUARD)},\"runImmediately\":true}", session, .Nothing)
+                engine_say(mut e, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}", session, .Nothing)
+            }
+            engine_say(mut e, "Runtime.runIfWaitingForDebugger", "", session, .Nothing)
+        }
+        .TargetSeen { target, kind } => {
+            if kind == "page" && target != e.target {
+                engine_say(mut e, "Target.closeTarget", "{\"targetId\":${cdp_quote(target)}}", "", .Nothing)
+            }
+        }
+        // Nobody is there to answer. Leaving a page is always allowed.
+        .Dialog { session, before_unload } =>
+            engine_say(mut e, "Page.handleJavaScriptDialog", "{\"accept\":${before_unload}}", session, .Nothing),
+        .Crashed { target } => {
+            if target != e.target { return }
+            e.probe = .None
+            e.kept.clear()
+            e.unacked = .None
+            e.casting = false
+            engine_event(mut e, .Gone)
+        }
+        .Other => (),
+    }
+}
+
+priv fn engine_read(mut e: ChromiumEngine) needs { ChromiumLink, ChromiumPixels } {
+    // One picture's worth, so that a flood cannot hold up the host's pings.
+    let room = e.inbox.limit
+    while room > 0 {
+        match ChromiumLink.receive(mut e.scratch[0..]) {
+            .Moved { bytes } => {
+                cdp_push(mut e.inbox, e.scratch[0..bytes])
+                room = room.saturating_sub(bytes)
+            }
+            .Blocked => break,
+            .Closed => {
+                e.end = .Some(if !e.ready && ChromiumLink.unconfined() { .Sandbox } else { .Gone })
+                return
+            }
+        }
+    }
+    let dropped = e.inbox.dropped
+    for _ in 0..1_024 {
+        let .Some(message) = cdp_next(mut e.inbox) else { break }
+        if message.is_empty() { continue }
+        let note = cdp_note(message) catch {
+            _ => {
+                e.end = .Some(.Garbled)
+                return
+            }
+        }
+        engine_note(mut e, message, note)
+        if e.end.is_some() { return }
+    }
+    // The lost message may have been a picture, whose acknowledgement is lost with it.
+    if e.inbox.dropped != dropped && e.casting { engine_recast(mut e) }
+}
+
+priv fn engine_write(mut e: ChromiumEngine) needs { ChromiumLink } {
+    while !e.outbox.is_empty() {
+        match ChromiumLink.send(e.outbox) {
+            .Moved { bytes } => e.outbox.consume(bytes),
+            .Blocked => break,
+            .Closed => {
+                e.end = .Some(.Gone)
+                return
+            }
+        }
+    }
+    if e.outbox.len() > CHROMIUM_OUTBOX { e.end = .Some(.Garbled) }
+}
+
+/// Asks the page's scripts for a turn, and looks at its processes.
+priv fn engine_watch(mut e: ChromiumEngine, now_ms: u64) needs { ChromiumLink } {
+    if !e.ready { return }
+    if e.probe is .Some(since) {
+        if now_ms.saturating_sub(since) >= CHROMIUM_HANG_MS {
+            e.end = .Some(.Hung)
+            return
+        }
+    } else if now_ms >= e.probe_ms {
+        e.probe = .Some(now_ms)
+        e.probe_ms = now_ms + CHROMIUM_PROBE_MS
+        let session = e.session.clone()
+        engine_say(mut e, "Runtime.evaluate", "{\"expression\":\"1\"}", session, .Probe)
+    }
+    if now_ms < e.health_ms { return }
+    e.health_ms = now_ms + CHROMIUM_HEALTH_MS
+    match ChromiumLink.health(!e.vetted) {
+        .Good => e.vetted = true,
+        .Bare => e.end = .Some(.Sandbox),
+        .Heavy => e.end = .Some(.Memory),
+    }
+}
+
+priv fn engine_turn(mut e: ChromiumEngine, wait_ms: u64) needs { ChromiumLink, ChromiumPixels } {
+    if !e.started || e.end.is_some() { return }
+    engine_write(mut e)
+    ChromiumLink.pause(wait_ms)
+    if e.end.is_none() { engine_read(mut e) }
+    let now_ms = ChromiumLink.now_ms()
+    if e.end.is_none() { engine_watch(mut e, now_ms) }
+    if e.asked_ms is .Some(since) && now_ms.saturating_sub(since) >= CHROMIUM_STILL_MS {
+        // A page at rest sends no pictures.
+        e.asked_ms = .None
+        engine_event(mut e, .Picture { pixels: .None })
+    }
+    if e.end.is_none() { engine_write(mut e) }
+}
+
+priv fn engine_load(mut e: ChromiumEngine, url: str, showing: bool) -> u64 {
+    e.pages += 1
+    let page = e.pages
+    e.early = .None
+    e.showing = showing
+    let session = e.session.clone()
+    engine_say(mut e, "Page.navigate", "{\"url\":${cdp_quote(url)}}", session, .Navigate { page })
+    page
+}
+
+/// Puts the zoom and the operator's CSS into every document of the main frame.
+/// It runs in a world of its own, where the page's scripts cannot reach it.
+priv fn chromium_style_script(zoom: u64, css: str) -> str {
+    let look = if zoom == 100 { css.clone() } else { "html{zoom:${zoom}%}\n${css}" }
+    "(()=>{if(window!==window.top)return;const css=${cdp_quote(look)};const put=()=>{const r=document.documentElement;if(!r)return false;let s=document.querySelector('style[data-freemix]');if(!s){s=document.createElement('style');s.setAttribute('data-freemix','');r.append(s)}s.textContent=css;return true};if(!put())new MutationObserver((l,o)=>{if(put())o.disconnect()}).observe(document,{childList:true})})()"
+}
+
+priv fn engine_configure(mut e: ChromiumEngine, setup: WebkitSetup) {
+    engine_ground(mut e, setup.transparent)
+    engine_size(mut e, setup.width, setup.height)
+    let style = chromium_style_script(setup.zoom, setup.css)
+    if style == e.style { return }
+    e.style = style.clone()
+    if !e.styled.is_empty() {
+        let old = e.styled.clone()
+        e.styled = ""
+        engine_tell(mut e, "Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${cdp_quote(old)}}")
+    }
+    let session = e.session.clone()
+    engine_say(mut e, "Page.addScriptToEvaluateOnNewDocument",
+        "{\"source\":${cdp_quote(style)},\"worldName\":\"${CHROMIUM_WORLD}\",\"runImmediately\":true}", session, .Style)
+}
+
+priv fn engine_snapshot(mut e: ChromiumEngine, width: u64, height: u64, now_ms: u64) -> bool needs { ChromiumPixels } {
+    if width != e.width || height != e.height { return false }
+    e.asked_ms = .Some(now_ms)
+    // Chromium draws the next one only now, so it is never older than this.
+    engine_ack(mut e)
+    engine_develop(mut e)
+    true
+}
+
+/// How the engine ended, for the helper's exit code.
+pub service ChromiumState {
+    fn ended() -> Option<ChromiumEnd>
+    /// Lets Chromium write its cookies and end.
+    fn finish()
+}
+
+pub layer ChromiumEngineLayer: WebkitEngine, ChromiumState needs { ChromiumLink, ChromiumPixels } {
+    let state: std.sync.Mutex<ChromiumEngine> = std.sync.Mutex.new(ChromiumEngine {})
+    fn ended() -> Option<ChromiumEnd> { state.with { e => e.end } }
+    fn finish() {
+        state.with { mut e =>
+            if e.started && e.end.is_none() {
+                engine_say(mut e, "Browser.close", "", "", .Nothing)
+                engine_write(mut e)
+            }
+        }
+        ChromiumLink.end_engine()
+    }
+    /// SOCKS in Chromium knows no passwords, so the proxy checks the caller instead.
+    fn begin(_secret: str) { state.with { mut e => engine_begin(mut e) } }
+    fn turn(wait_ms: u64) { state.with { mut e => engine_turn(mut e, wait_ms) } }
+    fn event() -> Option<WebkitEvent> {
+        state.with { mut e =>
+            if e.end.is_some() { return Option<WebkitEvent>.Some(.Unfit) }
+            e.events.try_remove(0)
+        }
+    }
+    fn decide(ticket: u64, allow: bool) { state.with { mut e => engine_decide(mut e, ticket, allow) } }
+    fn show(html: str) -> u64 {
+        let url = "data:text/html;base64,${std.enc.base64_str(std.bytes.of_str(html), .Standard)}"
+        state.with { mut e => engine_load(mut e, url, true) }
+    }
+    fn configure(setup: WebkitSetup) { state.with { mut e => engine_configure(mut e, setup) } }
+    fn load(url: str) -> u64 { state.with { mut e => engine_load(mut e, url, false) } }
+    fn stop() { state.with { mut e => engine_tell(mut e, "Page.stopLoading", "") } }
+    fn snapshot(width: u64, height: u64) -> bool {
+        let now_ms = ChromiumLink.now_ms()
+        state.with { mut e => engine_snapshot(mut e, width, height, now_ms) }
+    }
+    fn input(event: WebkitInput) {
+        state.with { mut e =>
+            if chromium_event(mut e.hands, event) is .Some((method, params)) { engine_tell(mut e, method, params) }
+        }
+    }
+}

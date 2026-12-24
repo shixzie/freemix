@@ -1,0 +1,152 @@
+namespace freemix.api
+
+// What vMix clients rely on, over the whole function table and the whole state
+// document. The names in the table come from the vMix 29 reference alone;
+// tools/e2e/vmix_functions_29.txt holds the same list for the other side.
+
+priv fn vc_id(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
+
+test "vmix compat: the function table holds every documented name once and says what became of it" {
+    assert vmix_function_counts() == (479, 166, 130)
+    let documented: u64 = 0
+    for i in 0..VMIX_FUNCTIONS.len() {
+        let row = VMIX_FUNCTIONS[i]
+        if row.listed { documented += 1 }
+        assert !row.name.is_empty()
+        for j in i + 1..VMIX_FUNCTIONS.len() { assert VMIX_FUNCTIONS[j].name != row.name }
+    }
+    assert documented == 775 && VMIX_FUNCTIONS.len() == 788
+    // The first and the last of every part of the reference are found by name.
+    for name in ["ActivatorRefresh", "KeyPress", "Undo", "Audio", "SetVolume", "Cut", "CubeZoom", "Fade", "StartRecording", "SetText",
+        "AddInput", "Zoom", "OverlayInput8Zoom", "StartPlayList", "ScriptStart", "ReplayMarkInOut", "PTZHome", "DataSourceNextRow", "BrowserNavigate"] {
+        assert vmix_function(name) is .Some(_)
+    }
+    assert vmix_function("cut") is .None && vmix_function("Cut ") is .None && vmix_function("") is .None
+}
+
+test "vmix compat: a function without support never succeeds, and says why over HTTP and TCP" {
+    let state = VmixCompatState.new("29.0.0.1", [VmixCompatInput.new(vc_id(1), "Camera", "Capture")].to_vec(), vc_id(1), vc_id(1))?
+    let session = VmixTcpSession.new()
+    let refused: u64 = 0
+    for row in VMIX_FUNCTIONS {
+        let why = match row.support {
+            .Mapped(_) => continue,
+            .NotMapped(gap) => gap.reason(),
+            .NoEquivalent(absence) => absence.reason(),
+        }
+        refused += 1
+        assert why.len() > 10
+        match parse_http_query("Function=${row.name}&Input=1&Value=1")? {
+            .Unsupported(report) => assert report.function == row.name && report.reason == why,
+            .Call(_) => assert false,
+        }
+        match session.handle_line("FUNCTION ${row.name} Input=1&Value=1\r\n", state)? {
+            .Respond { payload, close } => assert payload == "FUNCTION ER ${why}\r\n" && !close,
+            .Dispatch(_) => assert false,
+        }
+    }
+    assert refused == 296 && !session.function_pending()
+}
+
+/// One of each thing that the document can hold.
+priv fn vc_state() -> VmixCompatState fails { VmixStateError } {
+    let camera = VmixCompatInput.new(vc_id(1), "Camera & One", "Capture")
+    camera.state = .Running
+    camera.audio = .Some(VmixInputAudio { muted: false, gain_millidb: 0, balance_bp: 0, solo: false, auto: true, buses: 3 })
+    let title = VmixCompatInput.new(vc_id(2), "Lower <third>", "GT").with_text_fields([
+        VmixTextField { name: "Headline.Text", value: "A < B", kind: .Text },
+        VmixTextField { name: "Backdrop.Fill.Color", value: "#173E5A", kind: .Color },
+        VmixTextField { name: "Logo.Source", value: "", kind: .Image },
+    ].to_vec())
+    title.selected_index = .Some(0)
+    title.layers = [VmixInputLayer { index: 1, input: vc_id(1) }, VmixInputLayer { index: 2, input: vc_id(26),
+        position: .Some(VmixLayerPosition { pan_x: -500_000, pan_y: 0, zoom_x: 500_000, zoom_y: 500_000, x: 0, y: 270, width: 960, height: 540 }),
+        crop: .Some(VmixLayerCrop { x1: 100_000, y1: 0, x2: 1_000_000, y2: 750_000 }) }]
+    let list = VmixCompatInput.new(vc_id(26), "Rundown", "VideoList")
+    list.position_ms = 1_500
+    list.duration_ms = 10_000
+    list.looping = true
+    list.selected_index = .Some(2)
+    list.total_position_ms = 6_500
+    list.total_duration_ms = 15_000
+    list.items = [VmixListEntry { label: "one.mp4" }, VmixListEntry { label: "two.mp4", selected: true }]
+    let state = VmixCompatState.new("29.0.0.1", [camera, title, list].to_vec(), vc_id(1), vc_id(2))?
+    state.set_overlay(3, .Some(vc_id(2)))?
+    state.outputs = [
+        VmixOutputRow { kind: "fullscreen", number: 1, source: "Output" }, VmixOutputRow { kind: "output", number: 1, source: "Input", input: .Some(vc_id(2)) },
+        VmixOutputRow { kind: "output", number: 2, source: "Mix", mix: .Some(1) },
+    ]
+    state.recording = true
+    state.recording_ms = 61_900
+    state.streaming = true
+    state.streams = [true, false]
+    state.mixes = [VmixCompatMix { number: 2, program: .Some(vc_id(1)), preview: .None }]
+    state.buses = [VmixBusLevel { bus: 0, gain_millidb: 0, muted: false }, VmixBusLevel { bus: 1, gain_millidb: 0, muted: true }]
+    state.presets.values[1] = "x&y"
+    state.show_name = "Demo"
+    state.revision = 7
+    state
+}
+
+test "vmix compat: the state document is that of vMix 29, with FreeMix data in its own namespace" {
+    let want = [
+        "<vmix><version>29.0.0.1</version><edition>Max</edition><inputs>",
+        "<input key=\"00000000-0000-0000-0000-000000000001\" number=\"1\" type=\"Capture\" title=\"Camera &amp; One\" shortTitle=\"Camera &amp; One\" state=\"Running\" position=\"0\" duration=\"0\" loop=\"False\" muted=\"False\" volume=\"100\" balance=\"0\" solo=\"False\" audiobusses=\"M,A\" meterF1=\"0\" meterF2=\"0\" gainDb=\"0\">Camera &amp; One</input>",
+        "<input key=\"00000000-0000-0000-0000-000000000002\" number=\"2\" type=\"GT\" title=\"Lower &lt;third&gt;\" shortTitle=\"Lower &lt;third&gt;\" state=\"Paused\" position=\"0\" duration=\"0\" loop=\"False\" selectedIndex=\"0\">Lower &lt;third&gt;",
+        "<text index=\"0\" name=\"Headline.Text\">A &lt; B</text><image index=\"0\" name=\"Logo.Source\" /><color index=\"0\" name=\"Backdrop.Fill.Color\">#173E5A</color>",
+        "<overlay index=\"1\" key=\"00000000-0000-0000-0000-000000000001\" /><overlay index=\"2\" key=\"00000000-0000-0000-0000-00000000001a\">",
+        "<position panX=\"-0.5\" panY=\"0\" zoomX=\"0.5\" zoomY=\"0.5\" x=\"0\" y=\"270\" width=\"960\" height=\"540\" /><crop X1=\"0.1\" X2=\"1\" Y1=\"0\" Y2=\"0.75\" /></overlay></input>",
+        "<input key=\"00000000-0000-0000-0000-00000000001a\" number=\"3\" type=\"VideoList\" title=\"Rundown\" shortTitle=\"Rundown\" state=\"Paused\" position=\"1500\" duration=\"10000\" loop=\"True\" selectedIndex=\"2\">Rundown",
+        "<list totalPosition=\"6500\" totalRemaining=\"8500\" totalDuration=\"15000\"><item>one.mp4</item><item selected=\"true\">two.mp4</item></list></input></inputs>",
+        "<outputs><output type=\"fullscreen\" number=\"1\" source=\"Output\" /><output type=\"output\" number=\"1\" source=\"Input\" inputNumber=\"2\" /><output type=\"output\" number=\"2\" source=\"Mix\" mix=\"1\" /></outputs>",
+        "<overlays><overlay number=\"1\" /><overlay number=\"2\" /><overlay number=\"3\">2</overlay><overlay number=\"4\" /><overlay number=\"5\" /><overlay number=\"6\" /><overlay number=\"7\" /><overlay number=\"8\" /></overlays>",
+        "<preview>2</preview><active>1</active><fadeToBlack>False</fadeToBlack>",
+        "<transitions><transition number=\"1\" effect=\"Fade\" duration=\"500\" /><transition number=\"2\" effect=\"Merge\" duration=\"1000\" /><transition number=\"3\" effect=\"Wipe\" duration=\"1000\" /><transition number=\"4\" effect=\"CubeZoom\" duration=\"1000\" /></transitions>",
+        "<recording duration=\"61\">True</recording><external>False</external><streaming channel1=\"True\" channel2=\"False\">True</streaming>",
+        "<playList>False</playList><multiCorder>False</multiCorder><fullscreen>False</fullscreen>",
+        "<mix number=\"2\"><preview></preview><active>1</active></mix>",
+        "<audio><master volume=\"100\" muted=\"False\" meterF1=\"0\" meterF2=\"0\" /><busA volume=\"100\" muted=\"True\" meterF1=\"0\" meterF2=\"0\" /></audio>",
+        "<dynamic><input1></input1><input2></input2><input3></input3><input4></input4><value1></value1><value2>x&amp;y</value2><value3></value3><value4></value4></dynamic>",
+        "<freemix:show xmlns:freemix=\"urn:freemix:vmix-extension:1\" name=\"Demo\" revision=\"7\" /></vmix>",
+    ]
+    let state = vc_state()?
+    let have = state.xml()
+    let at: u64 = 0
+    for part in want {
+        assert have[at..std.num.min(at + part.len(), have.len())] == part
+        at += part.len()
+    }
+    assert at == have.len()
+    // XMLTEXT reads the same document.
+    for (path, value) in [("vmix/version", "29.0.0.1"), ("vmix/inputs/input[2]/text[1]", "A < B"), ("vmix/active", "1"),
+        ("vmix/recording/@duration", "61"), ("vmix/overlays/overlay[@number='3']", "2"), ("vmix/dynamic/value2", "x&y"),
+        ("vmix/inputs/input[3]/list/item[@selected='true']", "two.mp4")] {
+        assert state.xml_text(path)? == value
+    }
+}
+
+test "vmix compat: a TCP conversation is answered byte for byte" {
+    let state = vc_state()?
+    let session = VmixTcpSession.new()
+    for (line, want) in [
+        ("VERSION", "VERSION OK 29.0.0.1\r\n"),
+        ("PING", "PING OK PONG\r\n"),
+        ("TALLY", "TALLY OK 110\r\n"),
+        ("SUBSCRIBE TALLY", "SUBSCRIBE OK TALLY Subscribed\r\n"),
+        ("SUBSCRIBE ACTS", "SUBSCRIBE OK ACTS Subscribed\r\n"),
+        ("XMLTEXT vmix/preview", "XMLTEXT OK 2\r\n"),
+        ("XMLTEXT vmix/none", "XMLTEXT ER XML Entry Not Found\r\n"),
+        ("ACTS Overlay3", "ACTS OK Overlay3 2 1\r\n"),
+        ("FUNCTION NoSuchFunction", "FUNCTION ER unknown function: NoSuchFunction\r\n"),
+        ("BOGUS", "BOGUS ER Unknown Command\r\n"),
+        ("XML", "XML ${state.xml().len() + 2}\r\n${state.xml()}\r\n"),
+        ("UNSUBSCRIBE ACTS", "UNSUBSCRIBE OK ACTS Unsubscribed\r\n"),
+        ("UNSUBSCRIBE TALLY", "UNSUBSCRIBE OK TALLY Unsubscribed\r\n"),
+        ("QUIT", "QUIT OK Bye\r\n"),
+    ] {
+        match session.handle_line("${line}\r\n", state)? {
+            .Respond { payload, close } => assert payload == want && close == (line == "QUIT"),
+            .Dispatch(_) => assert false,
+        }
+    }
+}

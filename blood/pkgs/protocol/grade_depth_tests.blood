@@ -44,3 +44,13 @@ test "grade depth: wheels, curves and a LUT travel in one spelling and within th
     }
     assert (try GradeDeskCommand { operation: .LutRemove { lut: 0 } }.validate()).is_err()
 }
+
+test "grade curves: curves by hue travel within the limits of their kind" {
+    let hues = freemix.color.GradeHueCurves { hue_hue: freemix.color.grade_hue_curve("0,1800"), hue_saturation: freemix.color.grade_hue_curve("0,-1000 1200,0") }
+    let command = GradeDeskCommand { operation: .Set { target: .Program, values: gdw_values(.Some(freemix.color.GradeDepth { hues: .Some(hues) })) } }
+    command.validate()?
+    let text = std.json.encode(command)
+    assert text.contains("\"depth\":{\"hues\":{\"hue_hue\":\"0,1800\",\"hue_saturation\":\"0,-1000 1200,0\"}}") && std.json.decode<GradeDeskCommand>(text)? == command
+    let wide = std.json.decode<GradeDeskCommand>(text.replace("0,-1000 1200,0", "0,-1001 1200,0"))?
+    assert (try wide.validate()) is .Err(.InvalidField { field, .. }) && field.contains("hue_saturation")
+}

@@ -14,5 +14,5 @@ pub fn authorize_surface_desk(core: ControlCore, caller: freemix.ingress.CallerC
 
 /// `retry`: the same request may succeed later or after reading again.
 pub fn surface_desk_refused(core: ControlCore, id: str, code: str, message: str, retry: bool) -> freemix.protocol.CommandResult {
-    simple_rejected(id, code, message, core.revision(), retry, .Some(if code == "unavailable" { .Unavailable } else { .InvalidCommand }))
+    simple_rejected(id, code, message, core.revision(), retry, .Some(match code { "unavailable" => .Unavailable, "surface_changed" => .Conflict, "not_found" => .NotFound, _ => .InvalidCommand }))
 }

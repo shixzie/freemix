@@ -1,0 +1,188 @@
+namespace freemix_studio_main
+
+// The Control Surfaces page over the scripted in-memory transport. There is no
+// daemon, controller or window. `td_*` are the daemon's records.
+
+priv struct SpRig { link: SurfaceLink, page: SurfaceMount = SurfaceMount {}, status: freemix.protocol.SurfaceDeskMessage, now: u64 = 1_000 }
+
+priv fn spt_status() -> freemix.protocol.SurfaceDeskMessage {
+    freemix.protocol.SurfaceDeskMessage { server: td_server(), request_id: "r", version: "v1", file: "saved", running: true, ports: .Some(["X-Touch"]),
+        profiles: ["mackie-control", "x-touch"] }
+}
+
+priv fn spt_pass(mut r: SpRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 250
+    surface_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        surface_mount_take(mut r.page, surface_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    surface_page_sync(mut r.page.state, r.page.data, r.now)
+}
+
+// Answers every read, two rows at a time. What else was sent is returned.
+priv fn spt_serve(mut r: SpRig) -> Vec<freemix.protocol.SurfaceDeskRequest> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.SurfaceDeskRequest> = []
+    for _ in 0..8 {
+        spt_pass(mut r)?
+        for message in td_sent()? {
+            let .SurfaceDeskRequest(ask) = message else { continue }
+            if ask.action is .List { from } { spt_reply(r, ask.request_id, from)? } else { out.push(ask.clone()) }
+        }
+    }
+    spt_pass(mut r)?
+    out
+}
+
+priv fn spt_reply(r: SpRig, id: str, from: u32) needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let page = freemix.protocol.SurfaceDeskMessage { request_id: id.clone(), from, total: r.status.rows.len().to_u32(), rows: [], ..r.status.clone() }
+    for i in 0..r.status.rows.len() { if i >= from.to_u64() && page.rows.len() < 2 { page.rows.push(r.status.rows[i].clone()) } }
+    td_inject(.SurfaceDesk(page))?
+}
+
+priv fn spt_open(role: freemix.protocol.Role) -> SpRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = SpRig { link: new_surface_link("run1"), status: spt_status() }
+    r.link.scrub = false
+    surface_link_job(mut r.link, .Show { visible: true }, r.now)
+    spt_pass(mut r)?
+    td_hello(role)?
+    let _ = spt_serve(mut r)?
+    move r
+}
+
+priv fn spt_press(mut r: SpRig, tag: i64) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(order) = surface_page_press(mut r.page.state, r.page.data, tag, r.now) else { return false }
+    surface_link_job(mut r.link, .Send { epoch, order: move order }, r.now)
+    true
+}
+
+test "surface profiles: Studio adds a controller, learns a fader and binds it without a file by hand" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Admin)?
+        assert surface_mount_reported(r.page) && r.page.state.midi == "X-Touch" && surface_page_line(r.page.state, r.page.data).en == "Not set up yet."
+        assert !spt_press(mut r, SP_BIND) && spt_press(mut r, SP_ADD)
+        let add = spt_serve(mut r)?
+        assert add.len() == 1 && add[0].action == .Device { version: "v1", id: "surface-1", midi: "X-Touch", role: "audio" }
+        r.status.version = "v2"
+        r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "surface-1", midi: "X-Touch", role: "audio", connected: true }]
+        spt_reply(r, add[0].request_id, 0)?
+        assert spt_serve(mut r)?.is_empty() && r.page.state.note.en == "Done." && surface_page_line(r.page.state, r.page.data).en == "Connected."
+
+        assert spt_press(mut r, SP_LEARN)
+        let learn = spt_serve(mut r)?
+        assert learn.len() == 1 && learn[0].action == .Learn { midi: "X-Touch" }
+        r.status.learning = .Some("X-Touch")
+        r.status.heard = [freemix.protocol.SurfaceDeskHeard { control: "bend.2", kind: "fader", touch: "note.1.105", sure: false, seen: 1 }]
+        spt_reply(r, learn[0].request_id, 0)?
+        let _ = spt_serve(mut r)?
+        let .Some(pick) = r.page.state.pick.clone() else { assert false; return }
+        assert pick == SurfacePick { heard: true, kind: "fader", control: "bend.2" } && surface_page_off(r.page.state, r.page.data, SP_BIND).en.contains("further")
+        r.status.heard[0].sure = true
+        let _ = spt_serve(mut r)?
+        assert surface_page_off(r.page.state, r.page.data, SP_BIND).en.contains("Choose")
+        let uses = surface_page_uses(pick, [(4, "Cámara")])
+        assert uses.len() == 9 && surface_use_title(uses[0], [(4, "Cámara")], .Es) == "Fader: Nivel de Cámara"
+        r.page.state.use = .Some(uses[0].clone())
+        assert spt_press(mut r, SP_BIND)
+        let bind = spt_serve(mut r)?
+        let row = freemix.protocol.SurfaceDeskRow { device: "surface-1", kind: "fader", control: "bend.2", target: "strip.4", touch: "note.1.105", motor: true }
+        assert bind.len() == 1 && bind[0].action == .Bind { version: "v2", row: row.clone() }
+        r.status.version = "v3"
+        r.status.rows = [row.clone()]
+        spt_reply(r, bind[0].request_id, 0)?
+        let _ = spt_serve(mut r)?
+        assert surface_page_off(r.page.state, r.page.data, SP_BIND).en.contains("already") && surface_page_off(r.page.state, r.page.data, SP_UNBIND).en.is_empty()
+        // Leaving the page ends learning, once, so that the controller works.
+        surface_link_job(mut r.link, .Show { visible: false }, r.now)
+        let left = spt_serve(mut r)?
+        assert left.len() == 1 && left[0].action == .LearnEnd
+    }
+}
+
+test "surface profiles: Studio reads every row, asks twice before bindings go and never sends an edit again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Operator)?
+        r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: "operator", connected: false }]
+        for i in 1..6u64 { r.status.rows.push(freemix.protocol.SurfaceDeskRow { device: "desk", kind: "button", control: "note.1.${i}", target: "mute.strip.${i}" }) }
+        r.status.version = "v5"
+        let _ = spt_serve(mut r)?
+        let .Some(seen) = r.page.data.status.clone() else { assert false; return }
+        assert seen.rows.len() == 5 && surface_page_picks(r.page.state, r.page.data).len() == 5
+        // Typed text goes into the same binding.
+        r.page.state.typed = "shortcut.3"
+        assert spt_press(mut r, SP_BIND)
+        let sent = spt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].action is .Bind { version, row } && version == "v5" && row.target == "shortcut.3" && row.control == "note.1.1"
+        td_answer(.Rejected { id: sent[0].request_id.clone(), code: "surface_changed", message: "", fields: [], current_revision: 1, retryable: true, reason: .None })?
+        assert spt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("changed the bindings first")
+
+        assert !spt_press(mut r, SP_REMOVE) && r.page.state.note.en.contains("again") && spt_press(mut r, SP_REMOVE)
+        let gone = spt_serve(mut r)?
+        assert gone.len() == 1 && gone[0].action == .Remove { version: "v5", id: "desk" }
+        freemix.client.ClientTransport.reset()
+        spt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.flight.is_none() && r.page.state.note.en.contains("lost")
+        td_hello(.Operator)?
+        assert spt_serve(mut r)?.is_empty()
+    }
+}
+
+test "surface profiles: Studio says why the page is off without the right role or file" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Viewer)?
+        assert surface_page_off(r.page.state, r.page.data, SP_LEARN).en.contains("Only an operator") && !spt_press(mut r, SP_LEARN)
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = SpRig { link: new_surface_link("run2"), status: spt_status() }
+        r.link.scrub = false
+        surface_link_job(mut r.link, .Show { visible: true }, r.now)
+        spt_pass(mut r)?
+        td_hello(.Admin)?
+        for _ in 0..4 {
+            spt_pass(mut r)?
+            for message in td_sent()? {
+                if message is .SurfaceDeskRequest(ask) { td_answer(.Rejected { id: ask.request_id.clone(), code: "unavailable", message: "", fields: [], current_revision: 1, retryable: false, reason: .None })? }
+            }
+        }
+        assert r.page.data.online && surface_page_line(r.page.state, r.page.data).en.contains("without a control surface file")
+    }
+}
+
+test "surface profiles: Studio's page has a tag, title, help and reason for every control in both languages" {
+    let actions = guide_actions()
+    for row in SURFACE_PAGE_IDS {
+        assert native_tag_page(row.1) == .Some(.Surfaces)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != SP_REFRESH { mpt_known(row.0, guide_surface_reason(SurfaceMount {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in surface_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert guide_menu_title(es, "Control Surfaces", 0) == "Superficies de control"
+    for kind in ["button", "encoder", "fader"] {
+        for use in surface_page_uses(SurfacePick { heard: true, kind: kind.clone(), control: "x" }, [(2, "Cam")]) {
+            let text = surface_target_word(use.kind, use.target, [(2, "Cam")])
+            assert text.en != use.target && text.es != text.en
+        }
+    }
+    assert t_options(["--project", "a.freemix", "--surfaces"].to_vec())?.page == .Surfaces
+}
+
+test "surface profiles: Studio starts the daemon with this console's file, but never with one that would stop the show" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let vars: Vec<(str, str)> = [("HOME", "/home/op")]
+        let path = "/home/op/Library/Application Support/FreeMix/control-surfaces.json"
+        assert studio_surface_file(vars, true) == .Some(path.clone()) && studio_surface_file([], true).is_none()
+        assert !(std.sys.Fs.exists(path)?)
+        let good = freemix.automation.SurfaceDocument.empty()
+        good.device("desk", "X-Touch", "audio")?
+        std.sys.Fs.write_atomic(path, good.text())?
+        assert studio_surface_file(vars, true) == .Some(path.clone())
+        std.sys.Fs.write_atomic(path, "{broken")?
+        assert studio_surface_file(vars, true).is_none()
+    }
+}

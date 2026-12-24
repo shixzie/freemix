@@ -61,12 +61,12 @@ test "recorder format: placements stay inside both pictures" (seed: u64, mut t: 
     }
 }
 
-test "recorder format: an unchanged size keeps the arguments it always had" {
+test "recorder format: an unchanged size keeps the arguments of a plain one" {
     let plain = sink_args(pic_spec(.None, .X264), .None)?
     assert pic_after(plain, "-vf") ==
         "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     let words = std.text.join(plain, " ")
-    assert words.contains("-c:v libx264 -preset veryfast -sc_threshold 0 -profile:v high -b:v 6000k -maxrate:v 6000k -bufsize:v 12000k -g 60 ")
+    assert words.contains("-c:v libx264 -preset veryfast -sc_threshold 0 -threads:v 4 -profile:v high -b:v 6000k -maxrate:v 6000k -bufsize:v 12000k -g 60 ")
     assert words.contains("-s 1920x1080 ") && !words.contains("-tag:v")
     assert sink_args(pic_spec(.Some(SinkPicture { width: 1920, height: 1080, fit: .Fill }), .X264), .None)? == plain
 }

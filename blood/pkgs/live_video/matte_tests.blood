@@ -44,7 +44,7 @@ priv fn matte_draw(
     provide { freemix.metal.MetalCompositor.Unavailable } {
         assert render_local(mut cache, show, project, sources, bus, w, h)? == result
     }
-    provide { Raster.MattePlans } { assert render_on(mut cache, show, project, sources, bus, w, h)? == result }
+    provide { Raster.MattePlans, Bands.Inline } { assert render_on(mut cache, show, project, sources, bus, w, h)? == result }
     move result
 }
 

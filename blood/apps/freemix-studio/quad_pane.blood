@@ -18,14 +18,14 @@ priv struct QuadPane {
     warned: bool = false
 }
 
-priv fn quad_button(root: Ref, picks: Ref, mut buttons: Vec<QuadButton>, plain: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn quad_button(root: Ref, picks: Ref, mut buttons: Vec<QuadButton>, plain: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = push_button(root, picks, plain, tag, spot(x, top, w, 28.0))
     OutputKit.tip(view, words(help))
     buttons.push(QuadButton { tag, view, plain: plain.clone(), title: plain.clone() })
 }
 
 /// Builds the page inside `root`, which must fill the content view.
-priv fn build_quad_pane(root: Ref, picks: Ref) -> QuadPane needs { OutputKit } {
+priv fn build_quad_pane(root: Ref, picks: Ref) -> QuadPane needs { OutputKit, StudioWords } {
     let buttons: Vec<QuadButton> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     quad_button(root, picks, mut buttons, "Replay A", "Watch the angles of deck A. / Ver los ángulos de A.", QV_DECK_A, 14.0, 87.0, 100.0)
@@ -61,7 +61,7 @@ priv fn build_quad_pane(root: Ref, picks: Ref) -> QuadPane needs { OutputKit } {
     QuadPane { summary, picture, cover, caption, health, hint, buttons: move buttons }
 }
 
-priv fn paint_quad(mut p: QuadPane, v: QuadView) needs { OutputKit } {
+priv fn paint_quad(mut p: QuadPane, v: QuadView) needs { OutputKit, StudioWords } {
     let shown: Option<u64> = if v.picture.is_some() { .Some(v.serial) } else { .None }
     if p.drawn != shown {
         p.drawn = shown
@@ -104,7 +104,7 @@ priv fn paint_quad(mut p: QuadPane, v: QuadView) needs { OutputKit } {
 /// `visible` is false on another page and while the window is minimized or
 /// hidden. `names` are the show's inputs.
 priv fn quad_frame(mut p: QuadPane, mut v: QuadView, visible: bool, names: Vec<(u64, str)>, now_ms: u64,
-    orders: std.sync.Channel<QuadOrder>, events: std.sync.Channel<QuadEvent>) needs { OutputKit } {
+    orders: std.sync.Channel<QuadOrder>, events: std.sync.Channel<QuadEvent>) needs { OutputKit, StudioWords } {
     while events.try_recv() is .Ok(event) { quad_view_take(mut v, move event, now_ms) }
     quad_view_pass(mut v, visible, names, now_ms)
     quad_flush(mut v, orders)

@@ -1,0 +1,527 @@
+namespace freemix.ui
+
+// What an operator sees of the daemon's counters, alerts and alert rules, and
+// may do about them, without a window or a socket (RC-015). The host shows
+// `station_off` beside each control that is off and sends what `station_press`
+// returns. A counter nobody could measure says so; it never reads zero.
+
+pub const STATION_ROWS: u64 = 10
+pub const STATION_ALERTS: u64 = 4
+priv const STATION_ACK_MINUTES: u64 = 15
+/// After this long an answer is no longer expected.
+pub const STATION_WAIT_MS: u64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub enum StationAct { Save, Toggle, Reset, Acknowledge, Test, Bundle, Earlier, Later }
+
+/// How far a support bundle is.
+@derive(Eq, Show)
+pub enum StationBundle {
+    Idle
+    Gathering
+    Written { files: u64 }
+    Failed { why: GuideText }
+}
+
+/// What the page's session knows.
+@derive(Eq)
+pub struct StationData {
+    pub online: bool = false
+    /// Counts broken connections.
+    pub epoch: u64 = 0
+    pub role: Option<freemix.protocol.Role> = .None
+    pub problem: GuideText = GuideText { en: "", es: "" }
+    pub page: Option<freemix.protocol.StatisticsPage> = .None
+    pub alerts: Option<freemix.protocol.AlertPage> = .None
+    pub bundle: StationBundle = .Idle
+}
+
+@derive(Eq, Show)
+pub enum StationWork {
+    Rule(freemix.protocol.StatisticsAction)
+    Acknowledge { rule: freemix.protocol.HealthAlertRule, minutes: u64 }
+    Bundle { path: str, keep_addresses: bool }
+}
+
+@derive(Eq, Show)
+pub struct StationOperation { pub token: u64, pub work: StationWork }
+
+@derive(Eq, Show)
+pub enum StationOutcome { Done, Refused { issue: str }, Unsent, Unknown }
+
+priv struct StationFlight { token: u64, at_ms: u64 }
+
+pub struct StationState {
+    pub rule: freemix.protocol.HealthAlertRule = .CpuSaturated
+    pub trigger: str = ""
+    pub clear: str = ""
+    pub hold: str = ""
+    pub severity: freemix.protocol.HealthSeverity = .Warning
+    pub path: str = ""
+    pub keep_addresses: bool = false
+    pub note: GuideText = GuideText { en: "", es: "" }
+    /// The first counter shown.
+    pub first: u64 = 0
+    /// The rule as the fields were filled from it.
+    filled: Option<freemix.protocol.AlertRuleConfig> = .None
+    epoch: u64 = 0
+    tokens: u64 = 0
+    flight: Option<StationFlight> = .None
+}
+
+// ---- Rules ---------------------------------------------------------------
+
+pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
+    match rule {
+        .CpuSaturated => guide_text("Processor busy", "Procesador ocupado"),
+        .DiskLow => guide_text("Disk space low", "Poco espacio en disco"),
+        .FrameLate => guide_text("Frames late", "Fotogramas tarde"),
+        .FramesDropped => guide_text("Frames dropped", "Fotogramas perdidos"),
+        .GpuSaturated => guide_text("Graphics busy", "Gráficos ocupados"),
+        .OutputFailed => guide_text("Output failed", "Falló una salida"),
+        .EncoderSaturated => guide_text("Encoder behind", "Codificador retrasado"),
+        .StreamReconnecting => guide_text("Stream reconnecting", "Emisión reconectando"),
+        .SyncDegraded => guide_text("Sync degraded", "Sincronía degradada"),
+        .DiskFilling => guide_text("Disk full soon", "Disco lleno pronto"),
+        .DiskWriteFailed => guide_text("Disk write failed", "Falló la escritura en disco"),
+        .InputLost => guide_text("Input lost", "Entrada perdida"),
+        .ProgramClipping => guide_text("Program audio clipping", "Audio de Programa saturado"),
+        .ProgramSilent => guide_text("Program audio silent", "Programa en silencio"),
+        .MemoryHigh => guide_text("Memory high", "Memoria alta"),
+        .JournalFenced => guide_text("Project cannot be saved", "No se puede guardar el proyecto"),
+        .HelperRestarted => guide_text("Helper restarted", "Se reinició un auxiliar"),
+        .CertificateExpiring => guide_text("Certificate expiring", "Certificado por caducar"),
+    }
+}
+
+/// The unit a rule is typed in, and how many thousandths of the rule's own
+/// unit one of them is.
+priv fn station_unit(rule: freemix.protocol.HealthAlertRule) -> (GuideText, i64) {
+    match rule {
+        .CpuSaturated | .FrameLate | .GpuSaturated | .EncoderSaturated | .MemoryHigh => (guide_text("%", "%"), 10),
+        .DiskLow => (guide_text("GiB", "GiB"), 1_073_741_824_000),
+        .DiskFilling => (guide_text("minutes", "minutos"), 60_000),
+        .ProgramSilent => (guide_text("seconds", "segundos"), 1_000),
+        .CertificateExpiring => (guide_text("days", "días"), 86_400_000),
+        _ => (guide_text("count", "cantidad"), 1_000),
+    }
+}
+
+pub fn station_unit_name(rule: freemix.protocol.HealthAlertRule) -> GuideText { station_unit(rule).0 }
+
+/// `thousandths` as a decimal without idle zeros.
+priv fn station_decimal(thousandths: u64) -> str {
+    let part = thousandths % 1_000
+    if part == 0 { return "${thousandths / 1_000}" }
+    let digits = "${part + 1_000}"
+    let end: u64 = if part % 100 == 0 { 2 } else if part % 10 == 0 { 3 } else { 4 }
+    "${thousandths / 1_000}.${digits[1..end]}"
+}
+
+/// None: not a decimal of at most a million with at most three places.
+priv fn station_thousandths(text: str) -> Option<u64> {
+    let parts = text.trim().replace(",", ".").split(".")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 7 { return .None }
+    let whole = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let part: u64 = 0
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 3 { return .None }
+        part = std.num.parse_u64(parts[1]) catch { _ => return .None }
+        for _ in parts[1].len()..3 { part *= 10 }
+    }
+    if whole > 1_000_000 { .None } else { .Some(whole * 1_000 + part) }
+}
+
+/// A rule's value as it is typed, such as 90 for nine tenths.
+pub fn station_shown(rule: freemix.protocol.HealthAlertRule, milli: i64) -> str {
+    let scale = station_unit(rule).1.to_u64()
+    let n = std.num.max(milli, 0).to_u64()
+    station_decimal(if scale >= 1_000 { (n + scale / 2_000) / (scale / 1_000) } else { n * 1_000 / scale })
+}
+
+pub fn station_typed(rule: freemix.protocol.HealthAlertRule, text: str) -> Option<i64> {
+    let .Some(t) = station_thousandths(text) else { return .None }
+    let scale = station_unit(rule).1.to_u64()
+    .Some((if scale >= 1_000 { t * (scale / 1_000) } else { t * scale / 1_000 }).to_i64())
+}
+
+pub fn station_severity_name(severity: freemix.protocol.HealthSeverity) -> GuideText {
+    match severity { .Info => guide_text("Information", "Información"), .Warning => guide_text("Warning", "Aviso"), .Critical => guide_text("Critical", "Crítica") }
+}
+
+priv fn station_none() -> GuideText { guide_text("", "") }
+
+pub fn station_rule(s: StationState, data: StationData) -> Option<freemix.protocol.AlertRuleConfig> {
+    let .Some(page) = data.alerts else { return .None }
+    for row in page.rules { if row.rule == s.rule { return .Some(row) } }
+    .None
+}
+
+priv fn station_fill(mut s: StationState, row: freemix.protocol.AlertRuleConfig) {
+    s.filled = .Some(row)
+    s.trigger = station_shown(row.rule, row.trigger_milli)
+    s.clear = station_shown(row.rule, row.clear_milli)
+    s.hold = station_decimal(row.hold_ms)
+    s.severity = row.severity
+}
+
+/// Whether the fields say something else than what they were filled from.
+priv fn station_edited(s: StationState) -> bool {
+    let .Some(row) = s.filled else { return false }
+    s.trigger != station_shown(row.rule, row.trigger_milli) || s.clear != station_shown(row.rule, row.clear_milli) ||
+        s.hold != station_decimal(row.hold_ms) || s.severity != row.severity
+}
+
+pub fn station_choose(mut s: StationState, rule: freemix.protocol.HealthAlertRule) {
+    if s.rule == rule { return }
+    s.rule = rule
+    s.filled = .None
+    s.note = station_none()
+}
+
+/// Follows the session. Call once per pass, after collecting the fields and
+/// before any press.
+pub fn station_sync(mut s: StationState, data: StationData, now_ms: u64) {
+    if s.epoch != data.epoch || !data.online {
+        s.epoch = data.epoch
+        if s.flight.is_some() { station_unsure(mut s) }
+    }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= STATION_WAIT_MS { station_unsure(mut s) }
+    // What is being typed stays until it is saved, reset or left.
+    if station_rule(s, data) is .Some(row) && s.filled != .Some(row) && !station_edited(s) { station_fill(mut s, row) }
+    let count: u64 = if data.page is .Some(page) { page.rows.len() } else { 0 }
+    if s.first >= count { s.first = 0 }
+}
+
+priv fn station_unsure(mut s: StationState) {
+    s.flight = .None
+    s.note = guide_text("The answer was lost, so it may have been done. Pressing again is harmless.",
+        "Se perdió la respuesta, así que quizá se hizo. Puedes pulsar otra vez sin riesgo.")
+}
+
+// ---- Presses -------------------------------------------------------------
+
+/// The rule that Save sends, or why it cannot.
+priv fn station_config(s: StationState, row: freemix.protocol.AlertRuleConfig) -> Result<freemix.protocol.AlertRuleConfig, GuideText> {
+    let number = guide_text("Type numbers up to 1000000 with at most three decimals.", "Escribe números de hasta 1000000 con tres decimales como máximo.")
+    let .Some(trigger_milli) = station_typed(s.rule, s.trigger) else { return .Err(number) }
+    let .Some(clear_milli) = station_typed(s.rule, s.clear) else { return .Err(number) }
+    let .Some(hold_ms) = station_thousandths(s.hold) else { return .Err(number) }
+    if hold_ms > freemix.protocol.MAX_ALERT_HOLD_MS { return .Err(guide_text("An alert can wait one hour at most.", "Una alerta puede esperar una hora como máximo.")) }
+    // A field nobody touched keeps the exact value it was rounded from.
+    let same = s.filled ?? row
+    let config = freemix.protocol.AlertRuleConfig { rule: row.rule, enabled: row.enabled, severity: s.severity,
+        trigger_milli: if s.trigger == station_shown(row.rule, same.trigger_milli) { same.trigger_milli } else { trigger_milli },
+        clear_milli: if s.clear == station_shown(row.rule, same.clear_milli) { same.clear_milli } else { clear_milli }, hold_ms }
+    if config.is_valid() { return .Ok(config) }
+    .Err(if row.rule.low_is_bad() { guide_text("This alert starts below a value, so it must end at that value or above.", "Esta alerta empieza por debajo de un valor, así que debe terminar en él o por encima.") }
+        else { guide_text("This alert starts above zero, and it must end at the same value or below.", "Esta alerta empieza por encima de cero y debe terminar en el mismo valor o por debajo.") })
+}
+
+priv fn station_active(s: StationState, data: StationData) -> Option<freemix.protocol.HealthAlert> {
+    let .Some(page) = data.alerts else { return .None }
+    for a in page.health.alerts { if a.rule == s.rule { return .Some(a.clone()) } }
+    .None
+}
+
+/// Why nothing can be done now, or "".
+pub fn station_blocked(s: StationState, data: StationData) -> GuideText {
+    if !data.online { return if data.problem.en.is_empty() { guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() } }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if s.flight.is_some() { return guide_text("Waiting for the last action.", "Esperando la última acción.") }
+    if data.alerts.is_none() { return guide_text("Reading the alerts.", "Leyendo las alertas.") }
+    station_none()
+}
+
+priv fn station_plan(s: StationState, data: StationData, act: StationAct) -> Result<StationWork, GuideText> {
+    let why = station_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    if !((data.role ?? .Viewer) is .Operator | .Admin) {
+        return .Err(guide_text("This needs the operator or administrator role.", "Esto requiere el rol de operador o administrador."))
+    }
+    let gone = guide_text("This server does not have this alert.", "Este servidor no tiene esta alerta.")
+    .Ok(match act {
+        .Save => {
+            let .Some(row) = station_rule(s, data) else { return .Err(gone) }
+            if !station_edited(s) { return .Err(guide_text("Nothing was changed.", "No hay cambios.")) }
+            let config = match station_config(s, row) { .Ok(value) => value, .Err(bad) => return .Err(bad) }
+            .Rule(.SetRule { config })
+        }
+        .Toggle => {
+            let .Some(row) = station_rule(s, data) else { return .Err(gone) }
+            row.enabled = !row.enabled
+            .Rule(.SetRule { config: row })
+        }
+        .Reset => {
+            let .Some(row) = station_rule(s, data) else { return .Err(gone) }
+            if row == freemix.protocol.default_alert_rule(s.rule) && !station_edited(s) { return .Err(guide_text("This alert has its first values already.", "Esta alerta ya tiene sus valores iniciales.")) }
+            .Rule(.ResetRule { rule: s.rule })
+        }
+        .Acknowledge => {
+            let .Some(alert) = station_active(s, data) else { return .Err(guide_text("This alert is not active.", "Esta alerta no está activa.")) }
+            if alert.acknowledged_until_ms.is_some() { return .Err(guide_text("Somebody has seen this alert already.", "Alguien ya ha visto esta alerta.")) }
+            .Acknowledge { rule: s.rule, minutes: STATION_ACK_MINUTES }
+        }
+        .Test => {
+            let on = if data.alerts is .Some(page) { page.webhook.configured } else { false }
+            if !on { return .Err(guide_text("No webhook is set up. It is configured in the station's alert file.", "No hay ningún webhook. Se configura en el archivo de alertas de la estación.")) }
+            .Rule(.TestWebhook)
+        }
+        .Bundle => {
+            if data.bundle == .Gathering { return .Err(guide_text("A support bundle is being made.", "Se está creando un paquete de soporte.")) }
+            let path = s.path.trim()
+            if !path.starts_with("/") || !path.ends_with(".zip") || path.ends_with("/.zip") || path.contains("\n") {
+                return .Err(guide_text("Type the full path of a new file that ends in .zip.", "Escribe la ruta completa de un archivo nuevo que termine en .zip."))
+            }
+            .Bundle { path: path.clone(), keep_addresses: s.keep_addresses }
+        }
+        .Earlier | .Later => return .Err(gone),
+    })
+}
+
+/// Why a control is off, or "".
+pub fn station_off(s: StationState, data: StationData, act: StationAct) -> GuideText {
+    if act is .Earlier | .Later {
+        let count: u64 = if data.page is .Some(page) { page.rows.len() } else { 0 }
+        let more = if act == .Earlier { s.first > 0 } else { s.first + STATION_ROWS < count }
+        return if more { station_none() } else { guide_text("There are no more counters this way.", "No hay más contadores en este sentido.") }
+    }
+    match station_plan(s, data, act) { .Ok(_) => station_none(), .Err(why) => why }
+}
+
+/// Send the result at once, once. It is never kept for later.
+pub fn station_press(mut s: StationState, data: StationData, act: StationAct, now_ms: u64) -> Option<StationOperation> {
+    if act is .Earlier | .Later {
+        if station_off(s, data, act).en.is_empty() { s.first = if act == .Earlier { s.first.saturating_sub(STATION_ROWS) } else { s.first + STATION_ROWS } }
+        return .None
+    }
+    let work = match station_plan(s, data, act) {
+        .Ok(value) => value,
+        .Err(why) => {
+            s.note = why
+            return .None
+        }
+    }
+    s.tokens += 1
+    // A bundle reports its own progress and may take longer.
+    if act != .Bundle { s.flight = .Some(StationFlight { token: s.tokens, at_ms: now_ms }) }
+    s.note = station_none()
+    // The fields follow the server again.
+    if act is .Save | .Reset { s.filled = .None }
+    .Some(StationOperation { token: s.tokens, work })
+}
+
+/// False: late, or for something else.
+pub fn station_answer(mut s: StationState, token: u64, outcome: StationOutcome) -> bool {
+    let .Some(flight) = s.flight else { return false }
+    if flight.token != token { return false }
+    if outcome == .Unknown {
+        station_unsure(mut s)
+        return true
+    }
+    s.flight = .None
+    s.note = match outcome {
+        .Done => guide_text("Done.", "Hecho."),
+        .Unsent => guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
+        .Refused { issue } => match issue {
+            "permission_denied" => guide_text("This session may not do that.", "Esta sesión no puede hacer eso."),
+            "resource_exhausted" => guide_text("Too many actions at once. Wait a moment.", "Demasiadas acciones a la vez. Espera un momento."),
+            _ => guide_text("The server refused this, so nothing was done.", "El servidor lo rechazó, así que no se hizo nada."),
+        },
+        .Unknown => station_none(),
+    }
+    true
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// The value of an alert or rule with its unit.
+priv fn station_amount(rule: freemix.protocol.HealthAlertRule, milli: i64) -> GuideText {
+    let unit = station_unit(rule).0
+    let n = station_shown(rule, milli)
+    if unit.en == "count" { guide_text(n, n) } else { guide_text("${n} ${unit.en}", "${n} ${unit.es}") }
+}
+
+/// Active alerts, critical first. At most STATION_ALERTS lines; the last one
+/// counts what has no room.
+pub fn station_alert_lines(data: StationData) -> Vec<GuideText> {
+    let out: Vec<GuideText> = []
+    let .Some(page) = data.alerts else { return out }
+    if page.health.alerts.is_empty() {
+        out.push(guide_text("No active alerts.", "No hay alertas activas."))
+        return out
+    }
+    for wanted in [freemix.protocol.HealthSeverity.Critical, .Warning, .Info] {
+        for a in page.health.alerts {
+            if a.severity != wanted { continue }
+            let name = station_rule_name(a.rule)
+            let severity = station_severity_name(a.severity)
+            let en = "${severity.en}: ${name.en}"
+            let es = "${severity.es}: ${name.es}"
+            if a.value_milli is .Some(n) {
+                let amount = station_amount(a.rule, n)
+                en.push(", ${amount.en}")
+                es.push(", ${amount.es}")
+            }
+            if a.acknowledged_until_ms.is_some() {
+                en.push(", seen")
+                es.push(", vista")
+            }
+            out.push(guide_text(en, es))
+        }
+    }
+    if out.len() > STATION_ALERTS {
+        let rest = out.len() - STATION_ALERTS + 1
+        out.truncate(STATION_ALERTS - 1)
+        out.push(guide_text("and ${rest} more", "y ${rest} más"))
+    }
+    out
+}
+
+priv fn station_metric_name(metric: str) -> GuideText {
+    match metric {
+        "cpu.system" => guide_text("Processor, whole machine", "Procesador, todo el equipo"),
+        "cpu.process" => guide_text("Processor, FreeMix", "Procesador, FreeMix"),
+        "cpu.cores" => guide_text("Processor cores", "Núcleos"),
+        "cpu.show_thread" => guide_text("Show thread", "Hilo del programa"),
+        "cpu.ffmpeg" => guide_text("FFmpeg processes, processor", "Procesos FFmpeg, procesador"),
+        "cpu.ffmpeg_processes" => guide_text("FFmpeg processes", "Procesos FFmpeg"),
+        "cpu.thread" => guide_text("Thread", "Hilo"),
+        "cpu.threads" => guide_text("Threads", "Hilos"),
+        "cpu.pressure" => guide_text("Waiting for processor", "Espera de procesador"),
+        "memory.resident" => guide_text("Memory, FreeMix", "Memoria, FreeMix"),
+        "memory.proportional" => guide_text("Memory, FreeMix's share", "Memoria, parte de FreeMix"),
+        "memory.total" => guide_text("Memory, whole machine", "Memoria, todo el equipo"),
+        "memory.available" => guide_text("Memory available", "Memoria disponible"),
+        "memory.container_used" => guide_text("Memory, container", "Memoria, contenedor"),
+        "memory.container_limit" => guide_text("Memory limit, container", "Límite de memoria, contenedor"),
+        "memory.used" => guide_text("Memory used", "Memoria usada"),
+        "memory.oom_kills" => guide_text("Processes ended for memory", "Procesos cerrados por memoria"),
+        "memory.pressure" => guide_text("Waiting for memory", "Espera de memoria"),
+        "io.pressure" => guide_text("Waiting for disk", "Espera de disco"),
+        "network.received" => guide_text("Network received", "Red, recibido"),
+        "network.sent" => guide_text("Network sent", "Red, enviado"),
+        "network.tcp_retransmits" => guide_text("Network packets sent again", "Paquetes de red reenviados"),
+        "files.open" => guide_text("Open files", "Archivos abiertos"),
+        "files.limit" => guide_text("Open files allowed", "Archivos permitidos"),
+        "thermal.hottest" => guide_text("Hottest sensor", "Sensor más caliente"),
+        "thermal.clock" => guide_text("Processor speed", "Velocidad del procesador"),
+        "gpu.busy" => guide_text("Graphics processor", "Procesador gráfico"),
+        "show.budget" => guide_text("Time for one frame", "Tiempo por fotograma"),
+        "show.work_p50" => guide_text("Frame work, usual", "Trabajo por fotograma, normal"),
+        "show.work_p95" => guide_text("Frame work, 95 of 100", "Trabajo por fotograma, 95 de 100"),
+        "show.work_p99" => guide_text("Frame work, 99 of 100", "Trabajo por fotograma, 99 de 100"),
+        "show.work_max" => guide_text("Frame work, most of late", "Trabajo por fotograma, máximo reciente"),
+        "show.media_p99" => guide_text("Media work, 99 of 100", "Trabajo de medios, 99 de 100"),
+        "show.used" => guide_text("Frame time used", "Tiempo de fotograma usado"),
+        "show.jitter_p95" => guide_text("Frame jitter, 95 of 100", "Variación, 95 de 100"),
+        "show.jitter_p99" => guide_text("Frame jitter, 99 of 100", "Variación, 99 de 100"),
+        "show.late" => guide_text("Frames late", "Fotogramas tarde"),
+        "show.skipped" => guide_text("Frames skipped", "Fotogramas saltados"),
+        "disk.free" => guide_text("Disk space free", "Espacio libre"),
+        "disk.total" => guide_text("Disk size", "Tamaño del disco"),
+        "disk.read" => guide_text("Disk reading", "Lectura de disco"),
+        "disk.written" => guide_text("Disk writing", "Escritura de disco"),
+        "disk.busy" => guide_text("Disk busy", "Disco ocupado"),
+        "disk.full_in" => guide_text("Disk full in", "Disco lleno en"),
+        // A newer server can measure more.
+        _ => guide_text(metric, metric),
+    }
+}
+
+/// `n` of `each` with one decimal.
+priv fn station_tenths(n: u64, each: u64) -> str {
+    let whole = n / each
+    "${whole}.${(n % each) * 10 / each}"
+}
+
+priv fn station_bytes(n: u64) -> str {
+    if n >= 1_073_741_824 { "${station_tenths(n, 1_073_741_824)} GiB" } else if n >= 1_048_576 { "${station_tenths(n, 1_048_576)} MiB" } else { "${station_tenths(n, 1_024)} KiB" }
+}
+
+priv fn station_value(n: u64, unit: str) -> GuideText {
+    let text = match unit {
+        "permille" => "${station_tenths(n, 10)} %",
+        "core_permille" => return guide_text("${station_tenths(n, 10)} % of a core", "${station_tenths(n, 10)} % de un núcleo"),
+        "centipercent" => "${station_tenths(n, 100)} %",
+        "bytes" => station_bytes(n),
+        "bytes_per_second" => "${station_bytes(n)}/s",
+        "bits_per_second" => if n >= 1_000_000 { "${station_tenths(n, 1_000_000)} Mbit/s" } else { "${station_tenths(n, 1_000)} kbit/s" },
+        "seconds" => if n >= 172_800 { return guide_text("${n / 86_400} days", "${n / 86_400} días") } else if n >= 7_200 { "${station_tenths(n, 3_600)} h" } else if n >= 120 { "${n / 60} min" } else { "${n} s" },
+        "microseconds" => "${station_tenths(n, 1_000)} ms",
+        "millidegrees" => "${station_tenths(n, 1_000)} °C",
+        "per_second" => "${n}/s",
+        _ => "${n}",
+    }
+    guide_text(text, text)
+}
+
+priv fn station_missing(why: str) -> GuideText {
+    match why {
+        "not_exposed" => guide_text("unavailable: this machine does not offer it", "no disponible: este equipo no lo ofrece"),
+        "garbled" => guide_text("unavailable: the system's answer cannot be read", "no disponible: no se entiende la respuesta del sistema"),
+        "first_sample" => guide_text("measuring", "midiendo"),
+        "steady" => guide_text("not filling up", "no se está llenando"),
+        "no_reader" => guide_text("unavailable: FreeMix cannot measure this", "no disponible: FreeMix no puede medirlo"),
+        _ => guide_text("unavailable", "no disponible"),
+    }
+}
+
+pub fn station_row_text(row: freemix.protocol.StatisticsRow) -> GuideText {
+    let name = station_metric_name(row.metric)
+    let value = if row.value is .Some(n) { station_value(n, row.unit) } else { station_missing(row.missing ?? "") }
+    let of = if row.subject.is_empty() { "" } else { " ${row.subject}" }
+    guide_text("${name.en}${of}: ${value.en}", "${name.es}${of}: ${value.es}")
+}
+
+/// The counters on screen, STATION_ROWS at most.
+pub fn station_rows(s: StationState, data: StationData) -> Vec<GuideText> {
+    let out: Vec<GuideText> = []
+    if data.page is .Some(page) {
+        for i in s.first..std.num.min(s.first + STATION_ROWS, page.rows.len()) { out.push(station_row_text(page.rows[i])) }
+    }
+    out
+}
+
+/// Whether one more 1080p60 encode fits, and why it says so.
+pub fn station_capacity(data: StationData) -> GuideText {
+    let .Some(page) = data.page else { return station_none() }
+    match page.extra.reason {
+        "fits" => guide_text("One more 1080p60 encode fits.", "Cabe otra codificación 1080p60."),
+        "encoder_behind" => guide_text("One more 1080p60 encode does not fit: an encoder is behind already.", "No cabe otra codificación 1080p60: un codificador ya va con retraso."),
+        "no_encoder" => guide_text("Unknown whether one more encode fits: nothing is being encoded to measure.", "No se sabe si cabe otra codificación: no hay ninguna en marcha que medir."),
+        "hardware_encoder" => guide_text("Unknown whether one more encode fits: the hardware encoder does not say how full it is.", "No se sabe si cabe otra codificación: el codificador por hardware no dice cuánto le queda."),
+        "not_measured" => guide_text("Unknown whether one more encode fits: not everything needed is measured.", "No se sabe si cabe otra codificación: no se mide todo lo necesario."),
+        _ => if page.extra.answer == "no" { guide_text("One more 1080p60 encode does not fit.", "No cabe otra codificación 1080p60.") }
+            else { guide_text("Unknown whether one more encode fits: it would be close.", "No se sabe si cabe otra codificación: sería muy justo.") },
+    }
+}
+
+/// Where the alerts go and whether the rules last.
+pub fn station_delivery(data: StationData) -> GuideText {
+    let .Some(page) = data.alerts else { return station_none() }
+    let w = page.webhook
+    let en: str = if page.saved { "Changes are saved on this station." } else { "Changes last until the server ends." }
+    let es: str = if page.saved { "Los cambios se guardan en esta estación." } else { "Los cambios duran hasta que el servidor termine." }
+    if !w.configured {
+        en.push(" No webhook.")
+        es.push(" Sin webhook.")
+        return guide_text(en, es)
+    }
+    en.push(" Webhook: ${w.delivered} delivered, ${w.queued} waiting, ${w.failed + w.dropped} lost")
+    es.push(" Webhook: ${w.delivered} entregados, ${w.queued} en espera, ${w.failed + w.dropped} perdidos")
+    if w.last_error is .Some(why) {
+        en.push(" (${why})")
+        es.push(" (${why})")
+    }
+    guide_text("${en}.", "${es}.")
+}
+
+pub fn station_bundle_line(data: StationData) -> GuideText {
+    match data.bundle {
+        .Idle => guide_text("The bundle holds no passwords, keys, names or paths.", "El paquete no contiene contraseñas, claves, nombres ni rutas."),
+        .Gathering => guide_text("Making the support bundle.", "Creando el paquete de soporte."),
+        .Written { files } => guide_count(files, "Support bundle written: {n} file.", "Support bundle written: {n} files.", "Paquete de soporte escrito: {n} archivo.", "Paquete de soporte escrito: {n} archivos."),
+        .Failed { why } => why.clone(),
+    }
+}

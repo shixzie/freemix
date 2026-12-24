@@ -29,12 +29,12 @@ priv struct HighlightsPane {
     seen: HbSeen = HbSeen {}
 }
 
-priv fn hb_button(mut out: Vec<HbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn hb_button(mut out: Vec<HbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     out.push(HbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_highlights_pane(root: Ref, picks: Ref) -> HighlightsPane needs { OutputKit } {
+priv fn build_highlights_pane(root: Ref, picks: Ref) -> HighlightsPane needs { OutputKit, StudioWords } {
     let b: Vec<HbButton> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let reels = picker<u64>(root, "Reel", "Reel to edit. / Resumen que se edita.", 16.0, 88.0, 420.0)
@@ -95,7 +95,7 @@ priv fn highlights_collect(mut p: HighlightsPane, mut s: HbState) needs { Output
     }
 }
 
-priv fn paint_highlights_names(mut p: HighlightsPane) needs { OutputKit } {
+priv fn paint_highlights_names(mut p: HighlightsPane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     let reel = freemix.ui.guide_text("Reel to edit", "Resumen que se edita").pick(p.lang)
@@ -110,7 +110,7 @@ priv fn paint_highlights_names(mut p: HighlightsPane) needs { OutputKit } {
     }
 }
 
-priv fn paint_highlights_rows(mut p: HighlightsPane, s: HbState, names: Vec<(u64, str)>) needs { OutputKit } {
+priv fn paint_highlights_rows(mut p: HighlightsPane, s: HbState, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
     let clips: Vec<freemix.protocol.ReelClip> = if s.draft is .Some(draft) { draft.clips.clone() } else { [] }
     let first = hb_first(s)
     for i in 0..p.rows.len() {
@@ -133,7 +133,7 @@ priv fn paint_highlights_rows(mut p: HighlightsPane, s: HbState, names: Vec<(u64
     }
 }
 
-priv fn paint_highlights(mut p: HighlightsPane, s: HbState, data: HbData, names: Vec<(u64, str)>) needs { OutputKit } {
+priv fn paint_highlights(mut p: HighlightsPane, s: HbState, data: HbData, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
     paint_highlights_names(mut p)
     tool_line(mut p.summary, hb_header(s, data).pick(p.lang))
     let reels: Vec<(u64, str)> = []
@@ -174,7 +174,7 @@ priv fn paint_highlights(mut p: HighlightsPane, s: HbState, data: HbData, names:
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. `names` are the show's inputs.
 priv fn highlights_turn(mut p: HighlightsPane, mut m: HighlightsMount, shown: bool, names: Vec<(u64, str)>, now_ms: u64,
-    jobs: std.sync.Channel<HighlightsJob>, frames: std.sync.Channel<HighlightsFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<HighlightsJob>, frames: std.sync.Channel<HighlightsFrame>) needs { OutputKit, StudioWords } {
     if shown { highlights_collect(mut p, mut m.state) }
     highlights_pull(mut m, shown, now_ms, jobs, frames)
     if shown { paint_highlights(mut p, m.state, m.data, names) }

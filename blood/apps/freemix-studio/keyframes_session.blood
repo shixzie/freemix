@@ -731,7 +731,7 @@ priv fn keyframes_port_unsent(mut port: KeyframesPort, job: KeyframesJob) {
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: a save goes on in the background. It paints only when `shown`.
 priv fn keyframes_turn(mut pane: KeyframesPane, mut port: KeyframesPort, shown: bool,
-    jobs: std.sync.Channel<KeyframesJob>, frames: std.sync.Channel<KeyframesFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<KeyframesJob>, frames: std.sync.Channel<KeyframesFrame>) needs { OutputKit, StudioWords } {
     while frames.try_recv() is .Ok(frame) { keyframes_port_take(mut port, frame) }
     // A release outside the page never arrives here.
     if !shown && port.state.drag.is_some() { keyframes_let_go(mut port.state) }

@@ -1,0 +1,262 @@
+namespace freemix_cli_main
+
+// What an operator does besides switching: shortcuts, slides and discs, PTZ
+// cameras, and the list of inputs. Files, devices and network addresses cannot
+// be named here, so a new input shows a color, bars or a feed of this show.
+
+priv const AGENT_PTZ_SPEED: i64 = 1_000
+
+priv fn agent_operate_owns(path: str) -> bool {
+    path.starts_with("shortcuts.") || path.starts_with("ptz.") || path.starts_with("pages.") ||
+        (path is "inputs.add" | "inputs.duplicate" | "inputs.remove" | "inputs.reorder" | "inputs.close" | "inputs.setColor")
+}
+
+priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
+    let shortcut = agent_param("shortcut", .Id, "Shortcut ID from shortcuts.list.")
+    out.push(agent_spec("shortcuts.list", "Saved shortcuts (macros): ID, name, key, the kinds of their steps, and whether they need a selected input, editing or audio rights. Never the title text a step writes.", .Viewer, "inspect", false))
+    out.push(agent_spec("shortcuts.run", "Runs a saved shortcut now, as its key would. It can take inputs to air. Refused if it is off, or needs editing or audio rights that this role lacks.",
+        .Operator, "automation", true, [shortcut.clone(), agent_param("selected", .Id, "Input that the shortcut acts on, if shortcuts.list says needsSelection.", true)]))
+    out.push(agent_spec("shortcuts.save", "Creates a shortcut under an unused ID, or replaces the name, state and steps of a saved one; its key stays. It runs nothing.",
+        .Graphics, "edit", true, [agent_param("shortcut", .Id, "Unused ID for a new shortcut, or the ID of a saved one."),
+            agent_param("create", .Flag, "True for a new shortcut, false to replace a saved one."),
+            agent_param("name", .Text { bytes: freemix.protocol.MAX_SHORTCUT_NAME_BYTES }, "Name on buttons."), agent_param("enabled", .Flag, "False keeps it from running."),
+            agent_param("steps", .Array { limit: freemix.protocol.MAX_SHORTCUT_ACTIONS }, "1 to 16 texts, run in order. ${freemix.routing.SHORTCUT_ACTION_USAGE}")]))
+    out.push(agent_spec("shortcuts.remove", "Removes a shortcut. Refused while a trigger or drawing button uses it.", .Graphics, "edit", true, [shortcut]))
+
+    let input = agent_param("input", .Id, "Input ID from inputs.list.")
+    let fresh = agent_param("input", .Id, "Unused ID for the new input.")
+    let name = agent_param("name", .Text { bytes: 128 }, "Display name.")
+    out.push(agent_spec("inputs.add", "Adds an input that shows a color, color bars, the replay output or the previous program or preview picture. Files, cameras and network sources are added by an operator.",
+        .Graphics, "edit", true, [fresh.clone(), name.clone(), agent_param("source", .Choice(["color", "bars", "replay", "program", "preview"]), "What it shows."),
+            agent_param("color", .Int { low: 0, high: 16_777_215 }, "Red, green and blue as one number, 0xRRGGBB. Only for color, default black.", true),
+            agent_param("toneHz", .Int { low: 1, high: 20_000 }, "Test tone in Hz. Only for color and bars; silent without it.", true)]))
+    out.push(agent_spec("inputs.duplicate", "Copies an input with its settings to an unused ID.", .Graphics, "edit", true, [
+        agent_param("source", .Id, "Input to copy, from inputs.list."), fresh, agent_param("name", .Text { bytes: 128 }, "Name of the copy.", true)]))
+    out.push(agent_spec("inputs.remove", "Removes inputs as one undoable edit. Refused while one is on air, locked or used by a scene, shortcut, cue or output.",
+        .Graphics, "edit", true, [agent_param("inputs", .Array { limit: freemix.protocol.MAX_LIST_ITEMS }, "Input IDs, as texts.")]))
+    out.push(agent_spec("inputs.reorder", "Puts the inputs in another order. IDs stay.", .Graphics, "edit", true, [
+        agent_param("inputs", .Array { limit: freemix.protocol.MAX_LIST_ITEMS }, "Every input ID once, as texts, in the new order.")]))
+    out.push(agent_spec("inputs.close", "Closes an input and frees its source, or opens it again. A closed input shows nothing. Browser pages, drawings and cameras granted at launch do not come back until a restart.",
+        .Graphics, "edit", true, [input.clone(), agent_param("closed", .Flag, "True closes it, false opens it again.")]))
+    out.push(agent_spec("inputs.setColor", "Sets or clears the color label of an input in the operator's list. The picture stays.", .Graphics, "edit", true, [
+        input.clone(), agent_param("color", .Choice(["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "none"]), "Label.")]))
+
+    out.push(agent_spec("pages.turn", "Turns a slideshow, or goes to a chapter of the DVD title that plays. It stops at both ends. pages.get tells the page of a slideshow afterwards.",
+        .Operator, "media", true, [input.clone(), agent_param("to", .Choice(["next", "previous", "first", "last", "page"]), "Where to go."),
+            agent_param("page", .Int { low: 1, high: freemix.protocol.MAX_PAGED_PAGES.to_i64() }, "Page number, only with to: page.", true)]))
+    out.push(agent_spec("pages.get", "Reads a page of a slideshow: which page is on air, how many there are, and the title and presenter notes of a slide deck. Notes are private; never put them on air. Without page it is the page on air.",
+        .Operator, "inspect", false, [input.clone(), agent_param("page", .Int { low: 1, high: freemix.protocol.MAX_PAGED_PAGES.to_i64() }, "Page number.", true)]))
+    out.push(agent_spec("pages.disc", "Works the remote control of a DVD input. Refused for other inputs.", .Operator, "media", true, [input,
+        agent_param("operation", .Text { bytes: 16 }, "play, pause, stop, next, previous, resume, up, press, skip-still, title:N, title:N:CHAPTER, chapter:N, button:N, menu:title|root|subtitles|audio|angle|chapters, move:up|down|left|right, point:X:Y, audio:N|off or subtitles:N|off.")]))
+
+    let camera = agent_param("input", .Id, "Input ID from ptz.list.")
+    let bound = [camera.clone(), agent_param("run", .Id, "run from ptz.list. Changes when the daemon restarts."),
+        agent_param("generation", .Counter, "generation of this camera from ptz.list."),
+        agent_param("epoch", .Counter, "epoch of this camera from ptz.list. Every stop, preset and lost connection changes it.")].to_vec()
+    let speed: AgentKind = .Int { low: -AGENT_PTZ_SPEED, high: AGENT_PTZ_SPEED }
+    let nudge = bound.clone()
+    nudge.push(agent_param("serial", .Id, "One more than serial of this camera from ptz.list."))
+    nudge.push(agent_param("pan", speed.clone(), "Speed in thousandths of full speed. Positive is right. Default 0.", true))
+    nudge.push(agent_param("tilt", speed.clone(), "Positive is up. Default 0.", true))
+    nudge.push(agent_param("zoom", speed.clone(), "Positive is closer. Default 0.", true))
+    nudge.push(agent_param("focus", speed, "Positive is farther. Default 0.", true))
+    nudge.push(agent_param("holdMs", .Int { low: freemix.protocol.PTZ_MIN_HOLD_MS.to_i64(), high: freemix.protocol.PTZ_MAX_HOLD_MS.to_i64() }, "Milliseconds until the camera stops by itself."))
+    let recall = bound.clone()
+    recall.push(agent_param("preset", .Int { low: 0, high: 65_535 }, "Preset number, below presets of this camera from ptz.list."))
+    let auto = bound.clone()
+    auto.push(agent_param("auto", .Flag, "True for autofocus, false for manual."))
+    let once = "The camera may be on air. A repeat is refused, not repeated: read ptz.list after a lost answer."
+    out.push(agent_spec("ptz.list", "Pan, tilt and zoom cameras granted at launch: state, position, presets, who holds them, and the run, generation, epoch and serial that moves need. Never an address.", .Operator, "inspect", false))
+    out.push(agent_spec("ptz.nudge", "Moves a camera for at most a second. ${once} Refused while an operator holds the camera.", .Operator, "media", true, nudge))
+    out.push(agent_spec("ptz.recall", "Moves a camera to a preset it stores. ${once}", .Operator, "media", true, recall))
+    out.push(agent_spec("ptz.focus", "Switches autofocus. ${once}", .Operator, "media", true, auto))
+    out.push(agent_spec("ptz.stop", "Stops a camera at once. Safe to send again. It ignores the revision and the numbers of ptz.list.", .Operator, "media", true, [camera]))
+}
+
+/// IDs as decimal texts, none twice.
+priv fn agent_input_ids(args: std.json.Value) -> Vec<freemix.protocol.WireInputId> fails { AgentError } {
+    let ids: Vec<freemix.protocol.WireInputId> = []
+    for i in 0..agent_replay_rows(args, "inputs", freemix.protocol.MAX_LIST_ITEMS)? {
+        let row = std.json.object()
+        row.push("input", agent_replay_row(args, "inputs", i)?)
+        let id = freemix.protocol.WireInputId { value: agent_id(row.finish(), "input") catch { _ => fail agent_bad("inputs") } }
+        if ids.contains(id) { fail agent_bad("inputs") }
+        ids.push(id)
+    }
+    if ids.is_empty() { fail agent_bad("inputs") }
+    move ids
+}
+
+/// The message for a bad step never repeats it, as it may hold title text.
+priv fn agent_shortcut_save(args: std.json.Value) -> freemix.protocol.ShortcutCommand fails { AgentError } {
+    let words: Vec<str> = []
+    for i in 0..agent_replay_rows(args, "steps", freemix.protocol.MAX_SHORTCUT_ACTIONS)? {
+        words.push(agent_replay_row(args, "steps", i)?.as_str() ?? fail agent_bad("steps"))
+    }
+    let action = freemix.routing.shortcut_action(words.view_of()) catch { _ => fail agent_bad("steps") }
+    let shortcut = agent_id(args, "shortcut")?
+    let name = agent_text(args, "name")?
+    let enabled = agent_bool(args, "enabled")?
+    if agent_bool(args, "create")? { return .Create { shortcut, spec: freemix.protocol.ShortcutSpec { name, enabled, key: .None, osc: .None, action } } }
+    .Update { shortcut, patch: freemix.protocol.ShortcutPatch { name: .Some(name), enabled: .Some(enabled), action: .Some(action) } }
+}
+
+priv fn agent_new_source(args: std.json.Value) -> freemix.protocol.WireInputSource fails { AgentError } {
+    let kind = agent_text(args, "source")?
+    if kind != "color" && agent_has(args, "color") { fail agent_bad("color") }
+    let tone_hz: Option<u32> = if agent_has(args, "toneHz") { .Some(agent_int(args, "toneHz")?.to_u32()) } else { .None }
+    if !(kind is "color" | "bars") && tone_hz.is_some() { fail agent_bad("toneHz") }
+    match kind {
+        "color" => {
+            let rgb = if agent_has(args, "color") { agent_int(args, "color")? } else { 0i64 }
+            .Generator { video: .Solid { red: (rgb / 65_536).to_u8(), green: (rgb / 256 % 256).to_u8(), blue: (rgb % 256).to_u8(), alpha: 255 }, tone_hz }
+        }
+        "bars" => .Generator { video: .Bars, tone_hz },
+        "replay" => .Replay,
+        "program" => .ProgramFeed,
+        "preview" => .PreviewFeed,
+        _ => fail agent_bad("source"),
+    }
+}
+
+priv fn agent_operate_input(path: str, args: std.json.Value) -> freemix.protocol.InputCommand fails { AgentError } {
+    match path {
+        "inputs.add" => .Create { input: agent_switch_input(args)?, name: agent_text(args, "name")?, source: agent_new_source(args)? },
+        "inputs.duplicate" => .Duplicate { source: freemix.protocol.WireInputId { value: agent_id(args, "source")? }, input: agent_switch_input(args)?,
+            name: if agent_has(args, "name") { .Some(agent_text(args, "name")?) } else { .None } },
+        "inputs.remove" => .Remove { inputs: agent_input_ids(args)? },
+        "inputs.reorder" => .Reorder { inputs: agent_input_ids(args)? },
+        "inputs.close" => .Close { input: agent_switch_input(args)?, closed: agent_bool(args, "closed")? },
+        "inputs.setColor" => {
+            let word = agent_text(args, "color")?
+            .Color { input: agent_switch_input(args)?, color: freemix.routing.input_color(if word == "none" { "-" } else { word }) catch { _ => fail agent_bad("color") } }
+        }
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_ptz_speed(args: std.json.Value, name: str) -> i32 fails { AgentError } { if agent_has(args, name) { agent_int(args, name)?.to_i32() } else { 0 } }
+
+priv fn agent_ptz_command(path: str, args: std.json.Value) -> freemix.protocol.PtzCommand fails { AgentError } {
+    let input = agent_switch_input(args)?
+    if path == "ptz.stop" { return .Stop { input } }
+    let target = freemix.protocol.PtzTarget { input, run: agent_id(args, "run")?, generation: agent_counter(args, "generation")?, epoch: agent_counter(args, "epoch")? }
+    match path {
+        "ptz.nudge" => .Drive { target, serial: agent_id(args, "serial")?, pan: agent_ptz_speed(args, "pan")?, tilt: agent_ptz_speed(args, "tilt")?,
+            zoom: agent_ptz_speed(args, "zoom")?, focus: agent_ptz_speed(args, "focus")?, hold_ms: agent_int(args, "holdMs")?.to_u64() },
+        "ptz.recall" => .Recall { target, slot: agent_int(args, "preset")?.to_u16() },
+        "ptz.focus" => .Focus { target, auto: agent_bool(args, "auto")? },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_operate_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "shortcuts.list" { return .Snapshot }
+    if path == "ptz.list" { return .Ask(.PtzDeskRequest(freemix.protocol.PtzDeskRequest { request_id: id.clone() })) }
+    if path.starts_with("ptz.") {
+        let command = agent_ptz_command(path, args)?
+        command.validate() catch { _ => fail agent_bad("target") }
+        let expected: Option<u64> = if path == "ptz.stop" { .None } else { .Some(agent_counter(args, "revision")?) }
+        return .Page(.Ptz(freemix.protocol.PtzControlRequest { request_id: id.clone(), expected_revision: expected, deadline_ms: .None, command }))
+    }
+    if path.starts_with("inputs.") {
+        let operation = agent_operate_input(path, args)?
+        operation.validate() catch { _ => fail agent_bad(if agent_has(args, "name") { "name" } else { "input" }) }
+        return .Change(.Inputs { operation })
+    }
+    match path {
+        "shortcuts.run" | "shortcuts.save" | "shortcuts.remove" => {
+            let operation: freemix.protocol.ShortcutCommand = match path {
+                "shortcuts.run" => .Invoke { shortcut: agent_id(args, "shortcut")?,
+                    selected: if agent_has(args, "selected") { .Some(freemix.protocol.WireInputId { value: agent_id(args, "selected")? }) } else { .None } },
+                "shortcuts.remove" => .Remove { shortcut: agent_id(args, "shortcut")? },
+                _ => agent_shortcut_save(args)?,
+            }
+            operation.validate() catch { _ => fail agent_bad(if path == "shortcuts.save" { "name" } else { "shortcut" }) }
+            .Change(.Shortcut { operation })
+        }
+        "pages.turn" => {
+            let to = agent_text(args, "to")?
+            if (to == "page") != agent_has(args, "page") { fail agent_bad("page") }
+            let navigation: freemix.protocol.PagedNavigation = match to {
+                "next" => .Next, "previous" => .Previous, "first" => .First, "last" => .Last,
+                _ => .Goto((agent_int(args, "page")? - 1).to_u32()),
+            }
+            .Change(.PageNavigate { input: agent_switch_input(args)?, navigation })
+        }
+        "pages.get" => {
+            let page: Option<u32> = if agent_has(args, "page") { .Some((agent_int(args, "page")? - 1).to_u32()) } else { .None }
+            .Ask(page_request(id, agent_switch_input(args)?, page))
+        }
+        "pages.disc" => {
+            let operation = agent_text(args, "operation")?
+            if !freemix.protocol.valid_disc_operation(operation) { fail agent_bad("operation") }
+            .Change(.Disc { input: agent_switch_input(args)?, operation })
+        }
+        _ => fail agent_unsupported(),
+    }
+}
+
+@derive(std.Json)
+priv struct AgentShortcutRow {
+    shortcut: str
+    name: str
+    enabled: bool
+    key: Option<str>
+    osc: Option<str>
+    runs: str
+    needsSelection: bool
+    needsEdit: bool
+    needsAudio: bool
+}
+
+@derive(std.Json)
+priv struct AgentShortcuts {
+    items: Vec<AgentShortcutRow>
+    /// More than there are items if the show is too large to list them.
+    total: u64
+}
+
+priv fn agent_shortcuts(s: freemix.protocol.SnapshotMessage) -> AgentShortcuts {
+    let items: Vec<AgentShortcutRow> = []
+    for row in s.shortcuts {
+        items.push(AgentShortcutRow { shortcut: "${row.id}", name: agent_display_name(row.name), enabled: row.enabled,
+            key: if row.key is .Some(key) { .Some(freemix.protocol.shortcut_key_text(key)) } else { .None }, osc: row.osc.clone(),
+            runs: freemix.routing.shortcut_run_text(row.run), needsSelection: row.needs_selection, needsEdit: row.needs_edit, needsAudio: row.needs_audio })
+    }
+    AgentShortcuts { items, total: s.shortcut_count.to_u64() }
+}
+
+@derive(std.Json)
+priv struct AgentPtzCamera {
+    input: str
+    generation: str
+    epoch: str
+    serial: str
+    state: str
+    resting: bool
+    held: bool
+    recalling: Option<u16>
+    presets: u16
+    pan: Option<i32>
+    tilt: Option<i32>
+    last: Option<str>
+}
+
+@derive(std.Json)
+priv struct AgentPtzCameras { run: str, closing: bool, cameras: Vec<AgentPtzCamera> }
+
+priv fn agent_operate_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
+    -> Option<AgentReply> fails { AgentError } {
+    if msg is .PagedPage(page) { return if page.request_id == id { .Some(agent_page_reply(page)?) } else { .None } }
+    let .PtzDesk(status) = msg else { return .None }
+    if status.request_id != id { return .None }
+    if status.server != server { fail agent_foreign() }
+    let cameras: Vec<AgentPtzCamera> = []
+    for c in status.cameras {
+        cameras.push(AgentPtzCamera { input: "${c.input.value}", generation: "${c.generation}", epoch: "${c.epoch}", serial: "${c.serial}", state: c.state.token(),
+            resting: c.resting, held: c.held, recalling: c.recalling, presets: c.presets, last: c.last.clone(),
+            pan: if c.position is .Some(p) { .Some(p.pan) } else { .None }, tilt: if c.position is .Some(p) { .Some(p.tilt) } else { .None } })
+    }
+    .Some(AgentReply { revision: status.revision, data: agent_value(AgentPtzCameras { run: "${status.run}", closing: status.closing, cameras })? })
+}

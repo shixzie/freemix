@@ -14,7 +14,7 @@ priv const INK_SCRIPT: str = r##"
 (()=>{
 'use strict';
 const es=document.documentElement.lang==='es';
-const t=(en,sp)=>es?sp:en;
+const W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en);
 const $=id=>document.getElementById(id);
 const desk=$('desk'),key=desk.dataset.key,cv=$('board'),g=cv.getContext('2d'),low=$('under'),lg=low.getContext('2d');
 const words={

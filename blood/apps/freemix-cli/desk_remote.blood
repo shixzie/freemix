@@ -39,6 +39,8 @@ priv fn desk_ask_cues(fd: std.os.Fd, mut w: RemoteWire, query: freemix.protocol.
                 (.Index, .Index { .. }) => true,
                 (.List { list }, .List { status, .. }) => status.list == list,
                 (.List { list }, .UnknownList { list: other }) => other == list,
+                (.Preview { list, .. }, .Preview { preview }) => preview.list == list,
+                (.Preview { list, .. }, .UnknownList { list: other }) => other == list,
                 _ => false,
             }
             if !fits || w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered another cue query") }

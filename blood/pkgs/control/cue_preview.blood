@@ -1,0 +1,71 @@
+namespace freemix.control
+
+// A GO's preview for the control session (RC-017): the same checks as the GO,
+// then the engine's forecast. It takes no rights, since any session may see
+// what cues do; `needs` tells which ones the GO takes.
+
+priv fn cue_wire_picture(p: freemix.engine.CuePicture) -> freemix.protocol.CueGoPicture {
+    freemix.protocol.CueGoPicture {
+        preview: cue_wire_input(p.preview), program: cue_wire_input(p.program),
+        overlays: p.overlays.map { o => freemix.protocol.CueGoOverlay { channel: o.channel, input: snapshot_wire_input(o.input) } },
+    }
+}
+
+priv fn cue_ran_step(show: freemix.engine.ShowState, ran: freemix.engine.CueRan, frame: u64) -> Option<freemix.protocol.CueGoStep> {
+    let row = show.cues[show.cue_list_index(ran.list)?].clone()
+    let cue = row.saved?.cue(ran.cue)?
+    if ran.step >= cue.actions.len() { return .None }
+    .Some(freemix.protocol.CueGoStep {
+        in_frames: ran.frame.saturating_sub(frame), list: ran.list, cue: ran.cue, step: ran.step.to_u32(),
+        does: shortcut_public_step(cue.actions[ran.step]), input: cue_wire_input(ran.input),
+    })
+}
+
+/// `None` for a list that does not exist. With `public_only` a browser asked.
+pub fn cue_go_preview(show: freemix.engine.ShowState, list: u64, cue: Option<u64>, selected: Option<freemix.protocol.WireInputId>, frame: u64,
+    public_only: bool = false) -> Option<freemix.protocol.CueGoPreview> {
+    let at = show.cue_list_index(list)?
+    let id = if cue.is_some() { cue } else { show.cues[at].state.standby }
+    let picture = cue_wire_picture(freemix.engine.cue_picture(show))
+    let out = freemix.protocol.CueGoPreview {
+        list, cue: id, refused: .None, needs: freemix.protocol.CueDeskNeeds {}, steps: [], more: false, fault: .None,
+        before: picture.clone(), now: picture.clone(), after: picture, standby: show.cues[at].state.standby,
+    }
+    if cue_row_issue(show.cues[at]).is_none() && id is .Some(cue) && show.cues[at].saved is .Some(saved) && saved.position(cue) is .Some(pos) {
+        let map = cue_reach_map(show)
+        let reach = cue_reach(show, at, pos, mut map)
+        out.needs = cue_needs(reach, reach.late_selected, reach.selected || reach.fired_selected)
+    }
+    let input: Option<freemix.types.InputId> = .None
+    let access = match cue_go_access(show, list, cue) {
+        .Ok(access) => access,
+        .Err(why) => {
+            out.refused = .Some(why.issue.clone())
+            return .Some(out)
+        },
+    }
+    match cue_selection(show, access, selected) {
+        .Ok(found) => input = found,
+        .Err(why) => {
+            out.refused = .Some(why.issue.clone())
+            return .Some(out)
+        },
+    }
+    match freemix.engine.forecast_cue(show, list, cue, frame, input, public_only) {
+        .Err(why) => out.refused = .Some(if why.fields.is_empty() { "refused" } else { why.fields[0].code.clone() }),
+        .Ok(found) => {
+            for ran in found.ran { if cue_ran_step(show, ran, frame) is .Some(step) { out.steps.push(step) } }
+            if found.fault is .Some((place, why)) {
+                out.fault = .Some(freemix.protocol.CueGoFault {
+                    in_frames: place.frame.saturating_sub(frame), list: place.list, cue: place.cue, step: place.step.to_u32(),
+                    issue: if why.fields.is_empty() { "refused" } else { why.fields[0].code.clone() },
+                })
+            }
+            out.more = found.more
+            out.now = cue_wire_picture(found.now)
+            out.after = cue_wire_picture(found.after)
+            out.standby = found.standby
+        },
+    }
+    .Some(out)
+}

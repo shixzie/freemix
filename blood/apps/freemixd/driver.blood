@@ -30,6 +30,8 @@ pub struct MediaStatus {
     pub srt: Option<SrtReport> = .None
     pub publishers: Option<RtmpPublishReport> = .None
     pub headphones: Option<HeadphoneOutputStatus> = .None
+    /// The multichannel device of the output patch.
+    pub patch_output: Option<HeadphoneOutputStatus> = .None
     pub plugins: Option<PluginReport> = .None
     pub discs: Vec<DiscReport> = []
 }
@@ -82,6 +84,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         omt: live.omt_status.clone(),
         srt: describe_srt(live.srt),
         headphones: headphone_status(live),
+        patch_output: patch_status(live.patch_output),
         plugins: describe_plugins(live.plugins),
         discs: describe_discs(live.discs),
     }
@@ -137,6 +140,14 @@ pub service MediaDriver default MediaDriver.Generated {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep>
     fn service_io(mut live: MediaState, draining: bool) -> bool
+    /// Pairing of capture nodes. None and refusals without a sealed relay.
+    fn relay_book() -> Option<freemix.capture_node.RelayBook> { .None }
+    fn relay_pair(_node: freemix.capture_node.RelayPaired, _replace: bool) fails { freemix.capture_node.RelayStoreError } {
+        fail freemix.capture_node.RelayStoreError.Storage
+    }
+    fn relay_unpair(_id: str, _code: freemix.capture_node.RelayCode) fails { freemix.capture_node.RelayStoreError } {
+        fail freemix.capture_node.RelayStoreError.Storage
+    }
 }
 
 pub layer MediaDriver.Generated: MediaDriver {
@@ -217,7 +228,9 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.virtual_cameras = prepare_virtual(options.virtual_cameras, project)?
     live.device_ports = prepare_device_ports(options.device_ports, prepared, project, config, mut live.frames)?
     prepare_headphones(mut live, project, options.headphones, prepared.frame_rate)?
+    live.patch_output = prepare_patch(options.patch)?
     prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt, options.recorder_formats, options.record_tracks)?
+    size_streams(mut live, options.renditions)?
     prepare_deep_outputs(mut live)
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
     live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd)?
@@ -565,8 +578,16 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures, freemix.playback.LiveClips,
     freemix.capture_node.RelayLink, freemix.capture_node.RelayGate,
     OmtPeers, SrtFeeds, RtmpInlets, RtmpTape, DiscFeeds, GuestStudio, TelestratorDesk, freemix.discovery.Responder, DirectControl, freemix.live_source.ScreenFeeds,
-    freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
+    freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.live_sink.Volume,
 } {
+    fn relay_book() -> Option<freemix.capture_node.RelayBook> { freemix.capture_node.RelayGate.book() }
+    fn relay_pair(node: freemix.capture_node.RelayPaired, replace: bool) fails { freemix.capture_node.RelayStoreError } {
+        freemix.capture_node.RelayGate.pair(node, replace)?
+    }
+    fn relay_unpair(id: str, code: freemix.capture_node.RelayCode) fails { freemix.capture_node.RelayStoreError } {
+        freemix.capture_node.RelayGate.unpair(id, code)?
+    }
+
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool {
         (try plugin_restart(mut live.plugins, show, target)).is_ok()
     }
@@ -615,6 +636,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         follow_direct(live.direct, show, project)
         let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
         begin_session(mut live, show)
+        if !live.direct.sources.is_empty() && live.session.log is .Some(log) { tick_direct(log, show.current_frame) }
         feed_iso(mut live.iso, show, project, live.frames, blocks, samples)
         if !live.omt.sends.is_empty() { omt_note_sound(mut live.omt, blocks) }
         // Copy only granted strips while the input blocks are still dry.
@@ -622,6 +644,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         capture_destination_tracks(mut live, show, project, blocks.view_of(), samples)
         plugin_tick(mut live.plugins, show, mut blocks, samples, now_ms)
         sync_headphones(mut live, project, show.frame_rate)
+        sync_patch(mut live.patch_output, show)
         advance_media(mut live, show, project, blocks.view_of())
         PictureRenderer.advance_mixes(mut live.video, show, project, live.frames)
         if live.guests.is_some() { GuestStudio.send(mut live, show, project, now_ms) }
@@ -678,6 +701,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             if !stop_virtual(mut live.virtual_cameras) { ok = false }
             if !stop_helpers(mut live.cameras) { ok = false }
             if !close_headphones(mut live) { ok = false }
+            if !close_patch(mut live.patch_output) { ok = false }
             close_sting_images(mut live.sting_images, mut live.stingers, mut live.video)
             close_stingers(mut live.stingers, mut live.video)
             for feed in mut live.feeds {
@@ -702,6 +726,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         if !live.device_ports.bridge.lanes.is_empty() { pump_device_ports(mut live.device_ports, std.sys.Clock.now() / 1_000_000) }
         if !live.virtual_cameras.lanes.is_empty() { pump_virtual(mut live.virtual_cameras, std.sys.Clock.now() / 1_000_000) }
         if live.headphone_output.is_some() { service_headphones(mut live, std.sys.Clock.now() / 1_000_000) }
+        if live.patch_output.is_some() { service_patch(mut live.patch_output, std.sys.Clock.now() / 1_000_000) }
         if !live.feeds.is_empty() {
             freemix.live_source.Sources.poll(2)
             pump_stingers(mut live.stingers, mut live.video, live.feeds)

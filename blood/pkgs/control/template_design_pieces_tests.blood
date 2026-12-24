@@ -1,0 +1,97 @@
+namespace freemix.control
+
+priv fn tdp_ask(text: str, offset: u64, size: u64) -> freemix.protocol.TitleDesignRequest {
+    let whole = std.bytes.of_str(text)
+    let data = whole[offset..std.num.min(offset + size, whole.len())].to_vec()
+    freemix.protocol.TitleDesignRequest { request_id: "p", query: freemix.protocol.TitleDesignQuery { input: tdc_wire(), part: .Overview, offset: 0 },
+        piece: .Some(freemix.protocol.DesignPiece { sha256: freemix.persistence.sha256_text(text), bytes: whole.len(), offset, data: std.enc.base64_str(data, .Standard) }) }
+}
+
+/// Sends a piece and gives what the authority has then.
+priv fn tdp_send(mut core: ControlCore, text: str, offset: u64, size: u64 = 32_768) -> u64 {
+    let request = tdp_ask(text, offset, size)
+    let .Ok(msg) = editor_design(mut core, pc_caller(.Graphics), request) else { return 999_999 }
+    if (try msg.validate()).is_err() || msg.revision != core.revision() { return 999_998 }
+    if msg.reply is .Received { bytes } { bytes } else { 999_997 }
+}
+
+priv fn tdp_named(text: str) -> freemix.protocol.CommandPayload {
+    .TitleDesign { operation: .EditSent { input: tdc_wire(), sha256: freemix.persistence.sha256_text(text), bytes: text.len() } }
+}
+
+priv fn tdp_style() -> freemix.protocol.WireDesignStyle {
+    freemix.protocol.WireDesignStyle { family: "Sans", weight: .Regular, size: 20, color: freemix.protocol.WireDesignColor { red: 255, green: 255, blue: 255, alpha: 255 },
+        spacing: 0, line_height: 0, horizontal: .Start, vertical: .Center, fit_min: 0, width_permille: 1_000, max_lines: 0, ellipsis: "…" }
+}
+
+/// `count` drawings of about 20 KB each, from element 100 on.
+priv fn tdp_drawings(count: u64) -> str {
+    let edits: Vec<freemix.protocol.WireDesignEdit> = []
+    for i in 0..count {
+        let svg: str = "<svg viewBox='0 0 9 9'><path d='M0 0"
+        for n in 0..4_000u64 { svg.push("L${n % 9} ${(n + i) % 7}") }
+        svg.push("'/></svg>")
+        edits.push(.PutElement { element: freemix.protocol.WireDesignElement { id: 100 + i, name: "Part ${i}", x: 0, y: 0, width: 50, height: 50, z: 9, visible: true, opacity: 255,
+            style: tdp_style(), kind: .Drawing { svg } } })
+    }
+    std.json.encode(edits)
+}
+
+test "svg layer: a drawing too large for one message arrives in pieces and is one change" {
+    provide { AatHost } {
+        let core = aat_saved()?
+        let author = pc_caller(.Graphics)
+        let _ = aat_commit(mut core, author, "create", aat_edit(.Title, core.show()))?
+        let id = freemix.types.InputId { value: 77 }
+        let before = freemix.engine.saved_title_design(core.show(), id)
+        let text = tdp_drawings(7)
+        assert text.len() > 100_000 && text.len() < freemix.protocol.MAX_DESIGN_SENT_BYTES
+        // Pieces alone change no show and no history.
+        let at: u64 = 0
+        while at < text.len() {
+            let have = tdp_send(mut core, text, at)
+            assert have == std.num.min(at + 32_768, text.len())
+            at = have
+        }
+        assert core.revision() == 1 && freemix.engine.saved_title_design(core.show(), id) == before
+        let _ = aat_commit(mut core, author, "drawing", tdp_named(text))?
+        let after = freemix.engine.saved_title_design(core.show(), id)
+        assert core.revision() == 2 && after is .Some(now) && before is .Some(old) && now.elements.len() == old.elements.len() + 7
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        let _ = aat_commit(mut core, author, "undo", .Undo { expected_edit: edit })?
+        assert freemix.engine.saved_title_design(core.show(), id) == before
+    }
+}
+
+test "svg layer: lost, repeated, false and forgotten pieces never become a change" {
+    provide { AatHost } {
+        let core = aat_saved()?
+        let text = tdp_drawings(4)
+        // One that comes too early, one that comes twice, and one that starts over.
+        assert tdp_send(mut core, text, 32_768) == 0 && tdp_send(mut core, text, 0) == 32_768 && tdp_send(mut core, text, 65_536) == 32_768
+        assert tdp_send(mut core, text, 32_768) == 65_536 && tdp_send(mut core, text, 32_768) == 65_536 && tdp_send(mut core, text, 0, 100) == 100
+        let show = core.show()
+        let half = sent_design(core.design_files, .EditSent { input: tdc_wire(), sha256: freemix.persistence.sha256_text(text), bytes: text.len() })
+        assert half is .Err(why) && why.issue == "edits_not_sent"
+        // Bytes that do not have the digest are dropped whole.
+        let short = "[{\"RemoveElement\":{\"id\":1}}]"
+        let lie = tdp_ask(short, 0, 1_000)
+        if lie.piece is .Some(piece) {
+            let other = piece.clone()
+            other.sha256 = freemix.persistence.sha256_text("something else")
+            lie.piece = .Some(other)
+        }
+        assert editor_design(mut core, pc_caller(.Graphics), lie) is .Ok(msg) && msg.reply is .Received { bytes } && bytes == 0
+        // A whole list needs no second sending, and goes when enough others came after it.
+        assert tdp_send(mut core, short, 0) == short.len() && tdp_send(mut core, short, 0, 5) == short.len()
+        let named: freemix.protocol.TitleDesignCommand = .EditSent { input: tdc_wire(), sha256: freemix.persistence.sha256_text(short), bytes: short.len() }
+        assert sent_design(core.design_files, named) is .Ok(found) && found == (.Edit { input: tdc_wire(), edits: [.RemoveElement { id: 1 }] })
+        for i in 0..MAX_DESIGN_LISTS { assert tdp_send(mut core, "[${i}]", 0) == 3 }
+        assert core.design_files.lists.len() == MAX_DESIGN_LISTS && sent_design(core.design_files, named).is_err()
+        assert sent_design(core.design_files, .EditSent { input: tdc_wire(), sha256: freemix.persistence.sha256_text("[1]"), bytes: 3 }) is .Err(unread) && unread.issue == "invalid_design_command"
+        // Readers may not send, and a piece must fit.
+        assert editor_design(mut core, pc_caller(.Viewer), tdp_ask(short, 0, 1_000)).is_err()
+        assert (try tdp_ask(short, 0, 40_000).validate()).is_ok() && (try tdp_ask(text, 0, 40_000).validate()).is_err()
+        assert core.show() == show && core.revision() == 0
+    }
+}

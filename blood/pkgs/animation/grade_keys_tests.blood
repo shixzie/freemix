@@ -1,0 +1,30 @@
+namespace freemix.animation
+
+test "grade keys: a scene file keeps the curve of a grade key and reads it back" {
+    let doc = KeyDoc { kind: .Scene }
+    doc.set(1, .Grade(0), KeyPoint { time: 0, value: -500, curve: .QuadIn })?
+    doc.set(1, .Grade(0), KeyPoint { time: 30, value: 700, curve: .Hold })?
+    doc.set(1, .Grade(13), KeyPoint { time: 0, value: 1_000_000 })?
+    doc.set(1, .Grade(13), KeyPoint { time: 30, value: 4_000_000 })?
+    assert (try doc.set(1, .Grade(0), KeyPoint { time: 5, value: 10_001 })) is .Err(.BadValue)
+    let saved = doc.write()?
+    assert std.json.encode(saved.scene_keys()?).contains("\"easing\":\"QuadIn\"") && KeyDoc.read(saved)? == doc
+    let title = KeyDoc { kind: .Title }
+    assert (try title.set(1, .Grade(0), KeyPoint { time: 0, value: 0 })) is .Err(.NotSaved)
+    // The graph in Studio and the renderer agree on the way between.
+    let .Some(gain) = doc.track_of(1, .Grade(13)) else { assert false; return }
+    assert (gain.at(15.0) - 2_000_000.0).abs() < 0.01 && sample_numbers(.Grade(13), gain.keys, ClipPosition.frame(15)) == .Some(2_000_000)
+    for t in 0..31u32 {
+        let .Some(own) = sample_numbers(.Grade(13), gain.keys, ClipPosition.frame(t)) else { assert false; return }
+        assert (gain.at(t.to_f64()) - own.to_f64()).abs() < 100.0
+    }
+    // A curve without a saved name becomes short lines that stay near it.
+    let bent = KeyTrack { target: 1, channel: .Grade(13), keys: [KeyPoint { time: 0, value: 1_000_000, curve: .BounceOut }, KeyPoint { time: 60, value: 4_000_000 }] }
+    let plain = bent.plain(.Scene)
+    for t in 0..61u32 { assert (plain.at(t.to_f64()) - bent.at(t.to_f64())).abs() < 1_001.0 }
+}
+
+priv fn SavedKeys.scene_keys(s: SavedKeys) -> SavedSceneKeys fails { std.NotFound } {
+    let .Scene(keys) = s else { fail std.NotFound {} }
+    keys.clone()
+}

@@ -14,6 +14,9 @@ pub fn OutputSession.show_cues(mut s: OutputSession, shown: bool) {
 /// itself. Safe to call on every pass.
 pub fn OutputSession.open_cue(mut s: OutputSession, list: u64) { s.editors.cues.select(list) }
 
+/// The GO to keep a preview of while the page is open.
+pub fn OutputSession.wish_cue_preview(mut s: OutputSession, wish: Option<CueWish>) { s.editors.cues.wish_preview(wish) }
+
 priv fn ask_cues(mut s: OutputSession, now_ms: u64) -> Option<(str, freemix.protocol.ClientMessage)> {
     let rate = s.model.show_rate
     let .Some(request) = s.editors.cues.next(now_ms, 0, rate) else { return .None }
@@ -56,6 +59,7 @@ priv fn cue_label(operation: freemix.protocol.CueDeskCommand) -> str {
     let what = match operation {
         .Go { .. } => "GO", .Arm { .. } => "Arm GO", .Standby { .. } => "Standby", .Back { .. } => "Back", .Skip { .. } => "Skip",
         .Stop { .. } => "Stop", .Reset { .. } => "Reset", .Confirm { .. } => "Confirm timers",
+        .Hold { .. } => "Hold timers",
     }
     "${what}, cue list ${operation.list()}"
 }

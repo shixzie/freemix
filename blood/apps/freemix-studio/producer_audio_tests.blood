@@ -125,6 +125,7 @@ priv fn pat_reply(mut r: PatRig, action: freemix.protocol.TalkbackAction) -> fre
             r.listening = false
         },
         .Talk { guest, on, .. } => if guest == r.guest { r.talking = on } else { return .Refused(.Stale) },
+        .TalkChannel { .. } => {},
         .Listen { guest, on, .. } => if guest == r.guest { r.listening = on } else { return .Refused(.Stale) },
         .Bind { .. } => r.bound += 1,
         .Levels { .. } => {},

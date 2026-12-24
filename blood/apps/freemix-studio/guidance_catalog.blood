@@ -208,7 +208,8 @@ priv fn guide_cue_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "cue.skip", CB_SKIP, 1, .Take, "Skip standby cue", "Saltar el cue en espera", "Moves standby on without firing.", "Avanza la espera sin lanzar.")
     guide_add(mut o, "cue.stop", CB_STOP, 1, .Take, "Stop cue list", "Detener lista de cues", "Press twice. Drops waiting steps, the armed cue and held timers.", "Pulsa dos veces. Descarta pasos pendientes, el cue armado y los temporizadores retenidos.")
     guide_add(mut o, "cue.reset", CB_RESET, 1, .Take, "Reset cue list", "Reiniciar lista de cues", "Press twice. Starts the list over.", "Pulsa dos veces. Vuelve al inicio de la lista.")
-    guide_add(mut o, "cue.confirm", CB_CONFIRM, 1, .Take, "Confirm held timers", "Confirmar temporizadores retenidos", "Runs the timers held since a restart. Their steps can go on air.", "Reanuda los temporizadores retenidos tras un reinicio. Sus pasos pueden salir al aire.")
+    guide_add(mut o, "cue.confirm", CB_CONFIRM, 1, .Take, "Confirm held timers", "Confirmar temporizadores retenidos", "Runs the timers on hold. Their steps can go on air.", "Reanuda los temporizadores retenidos tras un reinicio. Sus pasos pueden salir al aire.")
+    guide_add(mut o, "cue.hold", CB_HOLD, 1, .Take, "Hold cue timers", "Retener temporizadores", "Stops the waiting step and the armed cue where they are, until you confirm.", "Detiene el paso pendiente y el cue armado donde están, hasta que confirmes.")
     guide_add(mut o, "cue.previous", CB_PREVIOUS, 1, .Open, "Previous cues", "Cues anteriores", "Shows the cues before.", "Muestra los cues anteriores.")
     guide_add(mut o, "cue.next", CB_NEXT, 1, .Open, "Next cues", "Cues siguientes", "Shows the next cues.", "Muestra los cues siguientes.")
     guide_add(mut o, "cue.row", CB_ROW, CB_ROWS.to_i64(), .Open, "Cue line {n}", "Línea de cue {n}", "Chooses this cue. Nothing fires.", "Elige este cue. No lanza nada.")
@@ -240,6 +241,11 @@ priv fn guide_actions() -> Vec<GuideEntry> {
     settings_guide_entries(mut out)
     guide_author_entries(mut out)
     browser_desk_guides(mut out)
+    station_guides(mut out)
+    feed_page_guides(mut out)
+    relay_page_guides(mut out)
+    surface_page_guides(mut out)
+    scripts_page_guides(mut out)
     guide_add(mut out, "guide.language", GUIDE_LANGUAGE, freemix.ui.GUIDE_LANGUAGES.len().to_i64(), .Open, "Language of the explanations", "Idioma de las explicaciones",
         "Changes this window only, at once.", "Cambia solo esta ventana, al instante.")
     guide_add(mut out, "guide.here", GUIDE_HERE, 1, .Open, "Explain this control", "Explicar este control", "Explains the control that has the keyboard.", "Explica el control que tiene el teclado.")
@@ -258,6 +264,6 @@ priv fn guide_page_name(page: WindowPage) -> freemix.ui.GuideText {
         .VirtualSet => "Set virtual", .Plugins => "Plugins de audio", .Devices => "Dispositivos",
         .Clocks => "Relojes", .Mics => "Mezcla de micrófonos", .Scoreboard => "Marcador",
         .Settings => "Ajustes", .Grades => "Color", .Dsp => "Procesado", .Triggers => "Disparadores", .Overlays => "Superposiciones",
-        .Highlights => "Resúmenes", .CueAuthor => "Editor de cues", .MediaLists => "Listas de medios", .Templates => "Plantillas", .Browser => "Páginas web",
+        .Highlights => "Resúmenes", .CueAuthor => "Editor de cues", .MediaLists => "Listas de medios", .Templates => "Plantillas", .Browser => "Páginas web", .Statistics => "Estadísticas y alertas", .Feeds => "Fuentes de datos", .Nodes => "Nodos de captura", .Surfaces => "Superficies de control", .Scripts => "Guiones",
     })
 }

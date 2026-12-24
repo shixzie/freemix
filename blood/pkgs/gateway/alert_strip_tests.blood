@@ -1,0 +1,37 @@
+namespace freemix.gateway
+
+priv layer FiringSource: TallySource {
+    fn tally_rows() -> Option<Vec<TallyRow>> { .None }
+    fn alert_rows() -> Vec<WebAlert> {
+        [WebAlert { rule: .CpuSaturated, severity: .Warning, seen: true }, WebAlert { rule: .DiskLow, severity: .Critical, seen: false }].to_vec()
+    }
+}
+
+priv layer QuietTicker: http.Ticker { fn on_tick(now_ms: u64) -> http.TickAction { .Continue } }
+
+test "alerts: the browser's status and operator pages name what is wrong, in both languages and without numbers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live, FiringSource } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp, QuietTicker } { provide { TallyTicker } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "read-only"), COOKIE)
+            assert !server.call(get("/status", jar)).body_text()?.contains("id='alerts'")
+            assert http.Ticker.on_tick(5_000) is .Continue
+            let page = server.call(get("/status", jar)).body_text()?
+            assert page.contains("role='alert' id='alerts'") && page.contains("Active alerts · 2") && page.contains("Processor busy · Seen")
+            // The serious one is first.
+            assert (std.text.find(page, "Disk space low") ?? 0) < (std.text.find(page, "Processor busy") ?? 0)
+            assert server.call(get("/status?lang=es", jar)).body_text()?.contains("Poco espacio en disco") && server.call(get("/operator", jar)).body_text()?.contains("Disk space low")
+            assert !server.call(get("/inputs", jar)).body_text()?.contains("id='alerts'")
+        } } }
+    }
+}
+
+test "alerts: the browser's pages stay as they were while nothing is wrong" {
+    assert alert_strip(false, []).is_empty()
+    let old = freemix.protocol.HealthAlert { rule: .MemoryHigh, severity: .Critical, since_ms: 1, value_milli: .Some(912), acknowledged_until_ms: .None }
+    let rows = web_alerts([old].to_vec())
+    assert rows == [WebAlert { rule: .MemoryHigh, severity: .Critical, seen: false }].to_vec() && !alert_strip(false, rows).contains("912")
+}

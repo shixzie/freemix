@@ -164,7 +164,10 @@ priv fn note_recorders(mut desk: SessionDesk, mut log: freemix.record.SessionLog
             } else { .Program { recorder: d.status.id } }
             open_session_slot(mut desk, mut log, origin, role, spec, "Program", frame)
         }
-        if session_slot(desk, origin) is .Some(k) { log.note(desk.slots[k].take, frame, false, false) }
+        if session_slot(desk, origin) is .Some(k) {
+            for i in 0..d.made_up { log.note(desk.slots[k].take, frame - d.missed + i, true, true) }
+            log.note(desk.slots[k].take, frame, false, false)
+        }
     }
 }
 

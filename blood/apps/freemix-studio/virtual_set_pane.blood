@@ -56,11 +56,11 @@ priv fn vs_say(text: str, lang: freemix.ui.GuideLanguage) -> str {
     both.pick(lang)
 }
 
-priv fn vs_button(root: Ref, picks: Ref, mut out: Vec<VsButton>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn vs_button(root: Ref, picks: Ref, mut out: Vec<VsButton>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     out.push(VsButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)), title: title.clone(), help: help.clone() })
 }
 
-priv fn vs_cell(root: Ref, mut out: Vec<VsCell>, field: VsField, name: str, help: str, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn vs_cell(root: Ref, mut out: Vec<VsCell>, field: VsField, name: str, help: str, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     out.push(VsCell { field, view: input_field(root, name, help, x, top, w), name: name.clone(), help: help.clone() })
 }
 
@@ -71,7 +71,7 @@ priv fn vs_caption(root: Ref, mut out: Vec<VsCaption>, text: str, x: f64, top: f
     out.push(VsCaption { line: move line, text: text.clone() })
 }
 
-priv fn vs_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64) -> Vec<VsLine> needs { OutputKit } {
+priv fn vs_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64) -> Vec<VsLine> needs { OutputKit, StudioWords } {
     let out: Vec<VsLine> = []
     for i in 0..count {
         let y = top + i.to_f64() * 21.0
@@ -82,7 +82,7 @@ priv fn vs_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64) -> Vec
 }
 
 /// Builds the page inside `root`, which must fill the content view.
-priv fn build_virtual_set_pane(root: Ref, picks: Ref) -> VirtualSetPane needs { OutputKit } {
+priv fn build_virtual_set_pane(root: Ref, picks: Ref) -> VirtualSetPane needs { OutputKit, StudioWords } {
     let b: Vec<VsButton> = []
     let c: Vec<VsCell> = []
     let t: Vec<VsCaption> = []
@@ -259,7 +259,7 @@ priv fn vs_range(what: str, page: u64, size: u64, count: u64, lang: freemix.ui.G
 priv fn virtual_set_language(mut p: VirtualSetPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
 
 // Names and explanations that change only with the language.
-priv fn paint_virtual_set_words(mut p: VirtualSetPane) needs { OutputKit } {
+priv fn paint_virtual_set_words(mut p: VirtualSetPane) needs { OutputKit, StudioWords } {
     if p.spoken_in == .Some(p.lang) { return }
     p.spoken_in = .Some(p.lang)
     let lang = p.lang
@@ -298,7 +298,7 @@ priv fn vs_button_title(s: VsState, tag: i64, title: str) -> str {
     }
 }
 
-priv fn paint_virtual_set_buttons(mut p: VirtualSetPane, s: VsState) needs { OutputKit } {
+priv fn paint_virtual_set_buttons(mut p: VirtualSetPane, s: VsState) needs { OutputKit, StudioWords } {
     for i in 0..p.buttons.len() {
         let tag = p.buttons[i].tag
         let title = vs_say(vs_button_title(s, tag, p.buttons[i].title), p.lang)
@@ -317,7 +317,7 @@ priv fn paint_virtual_set_buttons(mut p: VirtualSetPane, s: VsState) needs { Out
     }
 }
 
-priv fn paint_vs_line(mut line: VsLine, title: str, spoken: str, name: str, text: str) needs { OutputKit } {
+priv fn paint_vs_line(mut line: VsLine, title: str, spoken: str, name: str, text: str) needs { OutputKit, StudioWords } {
     OutputKit.hide(line.button, title.is_empty())
     if !title.is_empty() && line.spoken != "${title} ${spoken}" {
         line.spoken = "${title} ${spoken}"
@@ -328,7 +328,7 @@ priv fn paint_vs_line(mut line: VsLine, title: str, spoken: str, name: str, text
     tool_line(mut line.text, text)
 }
 
-priv fn paint_virtual_set_rows(mut p: VirtualSetPane, s: VsState) needs { OutputKit } {
+priv fn paint_virtual_set_rows(mut p: VirtualSetPane, s: VsState) needs { OutputKit, StudioWords } {
     let lang = p.lang
     let layers: Vec<freemix.protocol.VirtualDeskSceneLayer> = if s.source is .Some(source) { source.layers.clone() } else { [] }
     let chosen = ""
@@ -360,7 +360,7 @@ priv fn paint_virtual_set_rows(mut p: VirtualSetPane, s: VsState) needs { Output
     }
 }
 
-priv fn paint_virtual_set_menus(mut p: VirtualSetPane, s: VsState, data: VsData) needs { OutputKit } {
+priv fn paint_virtual_set_menus(mut p: VirtualSetPane, s: VsState, data: VsData) needs { OutputKit, StudioWords } {
     let lang = p.lang
     let scenes: Vec<(u64, str)> = []
     let listed = false
@@ -408,7 +408,7 @@ priv fn paint_virtual_set_fields(mut p: VirtualSetPane, s: VsState) needs { Outp
 }
 
 /// Paints the page. `now` is in nanoseconds.
-priv fn paint_virtual_set(mut p: VirtualSetPane, mut s: VsState, data: VsData, now: u64) needs { OutputKit } {
+priv fn paint_virtual_set(mut p: VirtualSetPane, mut s: VsState, data: VsData, now: u64) needs { OutputKit, StudioWords } {
     if s.confirm != 0 && now >= s.confirm_until {
         // The question is over, and so is the sentence that asked it.
         s.confirm = 0

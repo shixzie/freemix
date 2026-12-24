@@ -1,0 +1,24 @@
+namespace freemix_studio_main
+
+test "grade keys: the page offers a graded layer's numbers and sends their curves" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    link_open(mut l, .Scene, 7)
+    link_take(mut l, klt_message(1, 5, klt_tracks([klt_track("grade_exposure", "0,-500,2;30,700,0")].to_vec())))
+    let rest: Vec<i32> = [250, 1_000, 1_000, 6_500, 0, 0, 0, 0, 0, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 0, 0, 0, 0, 1_000_000]
+    let one = freemix.protocol.AnimationTarget { id: 1, name: "Camera", x: 0, y: 0, width: 960, height: 540, rotation: 0, tilt: 0, opacity: 255, grade: .Some(rest) }
+    link_take(mut l, klt_message(1, 5, .Targets { offset: 0, total: 1, targets: [one].to_vec() }))
+    klt_pass(mut l, mut s)
+    assert keyframes_ready(s) && s.channel == .Grade(0)
+    // No LUT, so its mix is not offered.
+    assert kf_offered(s, .Grade(13)) && !kf_offered(s, .Grade(22))
+    assert kf_text(.Grade(0), 700) == "0.7" && kf_text(.Grade(13), 1_500_000) == "150" && kf_text(.Grade(3), 6_500) == "6500"
+    s.edit.select([freemix.animation.KeyMark { target: 1, channel: .Grade(0), time: 30 }])
+    keyframes_press(mut s, KeyframesForm { time: "30", value: "0.9" }, KF_SET)
+    keyframes_press(mut s, KeyframesForm {}, KF_SAVE)
+    let .Some(save) = s.edit.next_save() else { assert false; return }
+    let .Ok(sent) = link_submit(l, save) else { assert false; return }
+    assert sent.change.tracks == [klt_track("grade_exposure", "0,-500,2;30,900,0")].to_vec()
+    for n in 0..23u8 { assert !kf_channel_title(.Grade(n)).is_empty() }
+}

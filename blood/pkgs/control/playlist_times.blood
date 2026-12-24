@@ -58,18 +58,24 @@ priv fn timed_zones_wanted(starts: [freemix.protocol.WireTimedStart]) -> Vec<str
     out
 }
 
-/// The playlist with its timed starts as they stand now.
-pub fn show_playlist_status(show: freemix.engine.ShowState) -> freemix.protocol.PlaylistStatus {
-    let out = playlist_status(show.playlist)
-    let .Some(times) = show.playlist.times.clone() else { return out }
+/// What the wall clock says about the starts, for the frame sample.
+pub fn timed_starts_now(show: freemix.engine.ShowState) -> Option<freemix.protocol.TimedStartsNow> {
+    if show.playlist.times.is_none() { return .None }
     let next: Option<freemix.protocol.PlaylistNextStart> = .None
     if freemix.engine.next_timed_start(show) is .Some(n) {
         next = .Some(freemix.protocol.PlaylistNextStart { start: n.start, utc_ms: n.at_ms, frame: n.frame })
     }
+    .Some(freemix.protocol.TimedStartsNow { next, missed: freemix.engine.missed_timed_starts(show) })
+}
+
+/// The playlist with its timed starts as they stand now.
+pub fn show_playlist_status(show: freemix.engine.ShowState) -> freemix.protocol.PlaylistStatus {
+    let out = playlist_status(show.playlist)
+    let (.Some(times), .Some(now)) = (show.playlist.times.clone(), timed_starts_now(show)) else { return out }
     let waiting: Option<u64> = .None
     for row in times.starts { if row.waiting_ms.is_some() { waiting = .Some(row.id) } }
     out.times = .Some(freemix.protocol.PlaylistTimes {
-        starts: times.starts.map { row => timed_to_wire(row) }, next, waiting, missed: freemix.engine.missed_timed_starts(show),
+        starts: times.starts.map { row => timed_to_wire(row) }, next: now.next, waiting, missed: now.missed.clone(),
     })
     out
 }

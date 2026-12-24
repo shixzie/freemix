@@ -1,0 +1,117 @@
+namespace freemixd_main
+
+// Memory-backed files; the worker's two halves are called in turn. A real daemon and real converters
+// do the same in tools/e2e/presentation_input.sh.
+
+priv fn dw_ask(page: Option<u32>, input: u64 = 40) -> freemix.protocol.PagedPageRequest {
+    freemix.protocol.PagedPageRequest {
+        request_id: "q", input: freemix.protocol.WireInputId { value: input }, page: page ?? 0, thumbnail: false
+        slide: .Some(if page.is_some() { .Page } else { .Current })
+    }
+}
+
+priv fn dw_slide(live: MediaState, core: freemix.control.ControlCore, page: Option<u32>) -> Option<freemix.protocol.PagedSlide>
+    needs { freemix.auth.AuthGate } {
+    let .Ok(m) = answer_page(live, core, page_caller(.Operator), dw_ask(page)) else { return .None }
+    assert (try m.validate()).is_ok()
+    if m.content is .Slide(slide) { return .Some(slide.clone()) }
+    .None
+}
+
+/// As the worker does it, when the file has come to rest.
+priv fn dw_stage(name: str) -> freemix.presentations.StagedPresentation
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes } fails { freemix.presentations.PlayoutError } {
+    provide { freemix.presentations.RenderStop.Never } {
+        freemix.presentations.stage_drawn_presentation(DECK_ROOT, freemix.presentations.grant_deck("/private/${name}")?, [],
+            freemix.presentations.PlayoutSettings {}, freemix.persistence.ImportBudget { available: DECK_FREE, reserve: IMPORT_RESERVE_BYTES }, "/tmp")?
+    }
+}
+
+/// Follows the edit into the reel, as `refresh_roster` does.
+priv fn dw_follow(mut live: MediaState, core: freemix.control.ControlCore, old: InputTicket) -> InputTicket {
+    let show = core.show()
+    let .Some(ticket) = keep_edited_reel(mut live.images, show, core.project_template, old) else { return old }
+    ticket
+}
+
+test "presentation input: a changed file is drawn once it rests, and a missing one is waited for" {
+    provide { std.sys.MemFs } {
+        put_launch_deck("a.pptx", [10])?
+        let look = DeckLook { launch: launch_deck(40, "a.pptx") }
+        assert deck_changed(mut look).is_none() && deck_changed(mut look).is_some()
+        assert deck_changed(mut look).is_none() && deck_changed(mut look).is_none()
+        std.sys.Fs.remove("/private/a.pptx")?
+        assert deck_changed(mut look).is_none()
+        put_launch_deck("a.pptx", [10, 20])?
+        assert deck_changed(mut look).is_none()
+        // Still being written.
+        put_launch_deck("a.pptx", [10, 20, 30])?
+        assert deck_changed(mut look).is_none()
+        assert deck_changed(mut look).is_some() && deck_changed(mut look).is_none()
+    }
+}
+
+test "presentation input: a new version keeps the page and the operator's times, and never overrides an operator's pages" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20, 30])?
+        let mounted = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.decks = [deck_playing(mounted[0])]
+        for i in 0..3 { live.decks[0].pages[i].title = "Page ${i + 1}"; live.decks[0].pages[i].notes = "Say\n${i + 1}\u{7}" }
+        let input = freemix.types.InputId { value: 40 }
+        let .Some(row) = core.project_template.input(input) else { return assert false }
+        let .Some(at) = core.show().input_index(input) else { return assert false }
+        let ticket = input_ticket(core.show().inputs[at])
+        assert answer_page(live, core, page_caller(.Operator), dw_ask(.None)) is .Err(.Rejected { retryable: true, .. })
+        register_timed_image(mut live.images, row, ticket, native_canvas(core.project_template)?)?
+        assert turn_page(mut live.images, input, .Goto(1)).is_some()
+        let .Some(slide) = dw_slide(live, core, .None) else { return assert false }
+        assert slide.current == 1 && slide.count == 3 && slide.title == "Page 2" && slide.notes == "Say\n2 " && slide.next == "Page 3" && slide.notice.is_empty()
+        assert dw_slide(live, core, .Some(2)) is .Some(last) && last.current == 1 && last.title == "Page 3" && last.next.is_empty()
+        assert answer_page(live, core, page_caller(.Operator), dw_ask(.Some(3))).is_err()
+        assert answer_page(live, core, page_caller(.Viewer), dw_ask(.None)).is_err()
+        assert answer_page(live, core, page_caller(.Operator), dw_ask(.None, 1)).is_err()
+
+        // The operator sets a time; that is no change of the pages.
+        let timed = mounted[0].config.clone()
+        timed.slide_frames = 77
+        assert mount_presentation(mut core, 40, "", timed, true, 2)? == .Replaced
+        ticket = dw_follow(mut live, core, ticket)
+        assert page_position(live.images, input) == .Some(PagePosition { page: 1, count: 3 })
+        put_launch_deck("a.pptx", [11, 21, 31, 41])?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(dw_stage("a.pptx")?) })
+        assert follow_decks(mut live, mut core, 3) == 0 && DeckQueue.verdict() && follow_decks(mut live, mut core, 3) == 0
+        let .Some(.Some(saved)) = saved_pages(core, input) else { return assert false }
+        assert saved.slide_frames == 77 && deck_pictures(saved).len() == 4 && deck_pictures(saved) != deck_pictures(timed)
+        let next = dw_follow(mut live, core, ticket)
+        assert next != ticket && page_position(live.images, input) == .Some(PagePosition { page: 1, count: 4 })
+        ticket = next
+
+        // What cannot be drawn leaves the show alone and says so.
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Err("LibreOffice could not convert the presentation") })
+        let revision = core.revision()
+        assert follow_decks(mut live, mut core, 4) == 1 && core.revision() == revision
+        assert dw_slide(live, core, .None) is .Some(kept) && kept.count == 4 && kept.notice.contains("could not convert")
+
+        // Fewer pages than the page on air: the last one shows.
+        put_launch_deck("a.pptx", [12])?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(dw_stage("a.pptx")?) })
+        assert follow_decks(mut live, mut core, 5) == 0 && DeckQueue.verdict()
+        ticket = dw_follow(mut live, core, ticket)
+        assert dw_slide(live, core, .None) is .Some(one) && one.current == 0 && one.count == 1 && one.notice.is_empty()
+
+        // The operator chose other pages.
+        assert mount_presentation(mut core, 40, "", deck_settings(["asset://pics/a.png"]), true, 6)? == .Replaced
+        put_launch_deck("a.pptx", [13, 23])?
+        let staged = dw_stage("a.pptx")?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(staged) })
+        revision = core.revision()
+        assert follow_decks(mut live, mut core, 7) == 1 && core.revision() == revision && !DeckQueue.verdict()
+        assert live.decks[0].notice.contains("an operator changed the pages")
+        DeckQueue.close()
+        assert DeckQueue.closed() && !DeckQueue.rest(1_000) && DeckQueue.verdict()
+        close_timed_images(mut live.images)
+    }
+}

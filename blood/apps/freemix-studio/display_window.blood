@@ -19,7 +19,7 @@ priv struct DisplayEditor {
     for_screen: Option<freemix.protocol.DisplaySelector> = .None
 }
 
-priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> DisplayEditor needs { OutputKit } {
+priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> DisplayEditor needs { OutputKit, StudioWords } {
     heading(root, mut faces, 332.0, "Fullscreen displays")
     let presenter = text_line(root, 171.0, 332.0, 489.0)
     let signals = [text_line(root, 20.0, 356.0, 640.0), text_line(root, 20.0, 377.0, 640.0)].to_vec()
@@ -49,9 +49,9 @@ priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> Dis
     DisplayEditor { presenter, signals, slot, screen, source, mode, scaling, hdr, detail, edit }
 }
 
-priv fn forget_screens(mut panel: RoutePanel) needs { OutputKit } { clear_private(mut panel.screens) }
+priv fn forget_screens(mut panel: RoutePanel) needs { OutputKit, StudioWords } { clear_private(mut panel.screens) }
 
-priv fn clear_private(mut e: DisplayEditor) needs { OutputKit } {
+priv fn clear_private(mut e: DisplayEditor) needs { OutputKit, StudioWords } {
     e.initial = .None
     e.saved = .None
     e.slot_loaded = .None
@@ -63,7 +63,7 @@ priv fn clear_private(mut e: DisplayEditor) needs { OutputKit } {
     fill_picker(mut e.mode, [])
     if !e.detail.text.is_empty() {
         put(mut e.detail, "")
-        OutputKit.tip(e.detail.view, words(""))
+        OutputKit.tip(e.detail.view, given(""))
     }
 }
 
@@ -130,7 +130,7 @@ priv fn screen_row(inventory: freemix.protocol.DisplayInventory, selector: freem
 }
 
 priv fn screen_modes(mut e: DisplayEditor, inventory: freemix.protocol.DisplayInventory, saved: Option<freemix.protocol.ModeRequest>)
-    needs { OutputKit } {
+    needs { OutputKit, StudioWords } {
     let screen = selected(e.screen)
     let keep: Option<freemix.protocol.ModeRequest> = if saved.is_some() { saved.clone() }
         else if screen == e.for_screen { selected(e.mode) } else { .None }
@@ -156,7 +156,7 @@ priv fn screen_modes(mut e: DisplayEditor, inventory: freemix.protocol.DisplayIn
 }
 
 priv fn load_display(mut e: DisplayEditor, inventory: freemix.protocol.DisplayInventory,
-    saved: Option<freemix.protocol.DisplayOutputConfig>, revision: u64) needs { OutputKit } {
+    saved: Option<freemix.protocol.DisplayOutputConfig>, revision: u64) needs { OutputKit, StudioWords } {
     let slot = screen_slot(e)
     e.slot_loaded = .Some(slot)
     e.saved = saved.clone()
@@ -207,7 +207,7 @@ priv fn public_screen(view: freemix.studio_admin.OutputView, number: u64) -> str
 // Read-only users can still inspect the saved route. Never leave an old
 // selection, a mode from the inventory, or a previous editor's draft visible.
 priv fn show_public_route(mut e: DisplayEditor, view: freemix.studio_admin.OutputView,
-    slot: freemix.protocol.DisplayOutputSlot) needs { OutputKit } {
+    slot: freemix.protocol.DisplayOutputSlot) needs { OutputKit, StudioWords } {
     if e.slot_loaded.is_some() || !e.screen.values.is_empty() { clear_private(mut e) }
     for d in view.displays {
         if d.slot != slot { continue }
@@ -227,7 +227,7 @@ priv fn show_public_route(mut e: DisplayEditor, view: freemix.studio_admin.Outpu
 }
 
 priv fn paint_physical(mut e: DisplayEditor, view: freemix.studio_admin.OutputView, inventory: Option<freemix.protocol.DisplayInventory>,
-    problem: str, now: u64) needs { OutputKit } {
+    problem: str, now: u64) needs { OutputKit, StudioWords } {
     for i in 0..2 { put(mut e.signals[i], public_screen(view, i + 1)) }
     fill_picker(mut e.source, screen_sources(view))
     let slot = screen_slot(e)

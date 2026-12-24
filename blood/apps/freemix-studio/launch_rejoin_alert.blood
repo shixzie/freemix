@@ -21,7 +21,7 @@ pub extern service RejoinAlertKit {
 }
 
 /// Standard alerts, before the first window opens. Main thread only.
-pub layer RejoinChoice.Mac(es: bool): RejoinChoice needs { OutputKit, RejoinAlertKit, std.sys.Stdio } {
+pub layer RejoinChoice.Mac(es: bool): RejoinChoice needs { OutputKit, StudioWords, RejoinAlertKit, std.sys.Stdio } {
     fn ask(problem: str, can_stop: bool) -> RejoinAnswer {
         std.sys.Stdio.eprintln("freemix-studio: ${problem}")
         if std.os.target() is .MacOs {
@@ -46,7 +46,7 @@ pub layer RejoinChoice.Mac(es: bool): RejoinChoice needs { OutputKit, RejoinAler
     }
 }
 
-priv fn rejoin_alert(title: str, detail: str, buttons: Vec<str>) -> i64 needs { OutputKit, RejoinAlertKit } {
+priv fn rejoin_alert(title: str, detail: str, buttons: Vec<str>) -> i64 needs { OutputKit, StudioWords, RejoinAlertKit } {
     if std.os.target() is .MacOs {
         let alert = OutputKit.autorelease(RejoinAlertKit.create(OutputKit.alloc(RejoinAlertKit.alert_class())))
         RejoinAlertKit.title(alert, words(title))
@@ -62,7 +62,7 @@ priv fn rejoin_text(problem: str, es: bool) -> str {
     if problem.starts_with("Another Studio") { return "Otro Studio controla esta producción. Ciérrelo primero y vuelva a intentarlo." }
     if problem.starts_with("Another user") { return "Otro usuario de este equipo ejecuta esta producción. Solo esa persona puede controlarla o detenerla." }
     if problem.contains("another version") { return "La producción usa otra versión de FreeMix, que este Studio no puede controlar." }
-    if problem.contains("does not respond") { return "La producción está en marcha, pero su servicio no responde." }
+    if problem.contains("is not answering") { return "La producción está en marcha, pero su servicio no responde. Las grabaciones y transmisiones pueden seguir activas. Espere un momento y vuelva a intentarlo." }
     if problem.contains("shutting down") { return "La producción se está cerrando y aún no ha terminado." }
     if problem.contains("private socket") { return "La producción está en marcha, pero este Studio no puede tomar el control: se inició a mano o se eliminó su conexión privada. Deténgala donde se inició y vuelva a intentarlo." }
     "La producción está en marcha, pero su servicio rechazó este Studio."

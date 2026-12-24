@@ -1,0 +1,96 @@
+namespace freemix.control
+
+priv fn sk_value(core: ControlCore) -> i64 { core.show().clocks[0].value_ms }
+
+test "zone clocks: a machine clock set back or forward while a countdown runs neither moves it nor costs a restart the step" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for step in [-60 * PT_MINUTE, 60 * PT_MINUTE] {
+            let root = "step${step}.freemix"
+            let config = pc_config(root).with_checkpoint_cadence(0, 0)
+            let core = ControlCore.from_project(config, pt_project()?)?
+            let _ = save_control_project(mut core)?
+            let noon = pt_ten() + 120 * PT_MINUTE
+            pt_tick(mut core, noon)
+            let definition = pj_def(8, "Intro", .CountDown { preset_ms: 600_000 })
+            assert recovery_submit(mut core, pc_caller(.Graphics), clock_order("add", .Create { definition: definition.clone() })?)? is .Accepted { .. }
+            let start = clock_order("start", .Operate { clock: 8, fingerprint: definition.fingerprint(), operation: .Start })?
+            assert recovery_submit(mut core, pc_caller(.Operator), start)? is .Accepted { .. }
+            for i in 1i64..=50 { pt_tick(mut core, noon + i * 40) }
+            assert sk_value(core) == 598_000
+            let .Some(plain) = core.idle_position()? else { assert false; return }
+            assert plain.timers.is_empty()
+            // The step, then one more second of the show.
+            for i in 51i64..=75 { pt_tick(mut core, noon + step + i * 40) }
+            assert sk_value(core) == 597_000
+            let revision = core.revision()
+            let .Some(mark) = core.idle_position()? else { assert false; return }
+            assert mark.timers.len() == 1 && mark.timers[0].clock == 8 && core.revision() == revision
+            freemix.persistence.write_journal_progress(root, mark)?
+            // Killed there. Seven seconds pass on the new clock.
+            let back = recover_control_core(config, root)?
+            pt_tick(mut back, noon + step + 75 * 40 + 7_000)
+            assert back.revision() == revision && std.i64.unsigned_abs(sk_value(back) - 590_000) <= 40
+            // The next command after it saves the same anchor for good.
+            assert recovery_submit(mut back, pc_caller(.Operator), pt_name("later"))? is .Accepted { .. }
+            let last = recover_control_core(config, root)?
+            pt_tick(mut last, noon + step + 75 * 40 + 9_000)
+            assert std.i64.unsigned_abs(sk_value(last) - 588_000) <= 40
+        }
+    }
+}
+
+priv fn pt_name(id: str) -> freemix.protocol.CommandMessage { pc_cmd(id, id, .SelectPreview { input: freemix.protocol.WireInputId { value: 3 } }) }
+
+test "zone clocks: a mark of new anchors cannot start, add or double a timer" {
+    let project = pt_project()?
+    project.production_clocks = [freemix.model.ProductionClock { id: 8, name: "T", kind: .ShowElapsed }]
+    let mark = freemix.persistence.JournalProgress { sequence: 0, revision: 0, project_sha256: "", frame: 5,
+        timers: [freemix.persistence.ProgressTimer { clock: 8, value_ms: 1, utc_ms: 2 }] }
+    assert (try freemix.persistence.verify_progress(project, mark)).is_err()
+    project.production_clock_runs = [freemix.model.ProductionClockRun { clock: 8, value_ms: 7, running: true }]
+    freemix.persistence.verify_progress(project, mark)?
+    let twice = freemix.persistence.JournalProgress { timers: [mark.timers[0], mark.timers[0]], ..mark.clone() }
+    assert (try freemix.persistence.verify_progress(project, twice)).is_err()
+    mark.apply(mut project)
+    assert project.production_clock_runs[0].value_ms == 1 && project.production_clock_runs[0].utc_ms == .Some(2) && project.playlist.observed_frame == 5
+    // A mark without any is written as it always was.
+    let plain = freemix.persistence.JournalProgress { timers: [], ..mark.clone() }
+    assert !std.json.encode(plain).contains("timers")
+}
+
+test "timed starts: after the machine's clock is set, the frame sample corrects the time left on every console" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let config = pc_config("sample.freemix").with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pt_project()?)?
+        let _ = save_control_project(mut core)?
+        assert timed_starts_now(core.show()).is_none()
+        pt_tick(mut core, pt_ten() - 10 * PT_MINUTE)
+        assert zc_issue(zc_submit(mut core, pc_caller(.Graphics), pt_times("one", [pt_row(1, 10)]), .Ok(zc_file()))?) == "ok"
+        let .Some(held) = show_playlist_status(core.show()).times else { assert false; return }
+        let console = held.clone()
+        pt_tick(mut core, pt_ten() - 10 * PT_MINUTE + 40)
+        // An ordinary frame leaves the console's countdown as it is.
+        assert console.sample(sk_sample(core)?, freemix.types.FPS_25) && console == held
+        pt_tick(mut core, pt_ten() - 30 * PT_MINUTE)
+        assert console.sample(sk_sample(core)?, freemix.types.FPS_25)
+        assert console.next is .Some(next) && next.left_ms(core.now_frame, freemix.types.FPS_25) == 30 * 60_000
+        // Set forward past the grace: today's start is gone, and says so.
+        pt_tick(mut core, pt_ten() + 20 * PT_MINUTE)
+        assert console.sample(sk_sample(core)?, freemix.types.FPS_25)
+        assert console.missed == [1u64].to_vec() && console.next is .Some(next) && next.utc_ms == pt_ten() + 24 * 60 * PT_MINUTE
+        // A sample about another list changes nothing.
+        let other = freemix.protocol.TimedStartsNow { missed: [9] }
+        let kept = console.clone()
+        assert !console.sample(other, freemix.types.FPS_25) && console == kept
+    }
+}
+
+/// The sample as a console gets it.
+priv fn sk_sample(core: ControlCore) -> freemix.protocol.TimedStartsNow fails { freemix.protocol.WireError } {
+    let show = core.show()
+    let message = freemix.protocol.MixStatusMessage { server: core.server.clone(), revision: core.revision(), frame: show.current_frame,
+        states: [], stingers: [], starts: timed_starts_now(show) }
+    let line = freemix.protocol.encode_server_line(.SecondaryMixStatus(message))?
+    let .SecondaryMixStatus(back) = freemix.protocol.decode_server_line(line)? else { fail freemix.protocol.WireError.InvalidField { field: "test", value: "" } }
+    back.starts ?? freemix.protocol.TimedStartsNow {}
+}

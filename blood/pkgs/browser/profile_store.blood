@@ -43,7 +43,7 @@ priv fn fs_make_dir_all(path: str) -> () needs { std.sys.Fs } fails { ProfileSto
 priv fn fs_write_atomic(path: str, text: str) -> () needs { std.sys.Fs } fails { ProfileStoreError } {
     let buffer = std.bytes.Bytes.with_capacity(text.len())
     buffer.push_str(text)
-    try { std.sys.Fs.write_atomic(path, buffer.view_of())? } catch { _ => fail ProfileStoreError.Io }
+    try { std.sys.Fs.write_durable(path, buffer.view_of(), .Ordered)? } catch { _ => fail ProfileStoreError.Io }
     ()
 }
 

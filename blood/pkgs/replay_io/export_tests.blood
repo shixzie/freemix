@@ -159,7 +159,8 @@ test "a two-camera reel exports to a real MP4 and only then frees its media" {
             let out = "${dir}/goal.mp4"
             s.submit_export(job(1), out, reel()?)?
             s.remove_event(freemix.replay.EventId { value: 1 })?
-            assert s.status().protected_bytes > 0
+            // Without undo, only the export holds the media.
+            assert freemix.replay.ReplayState.free_deleted(mut s.state) && s.status().protected_bytes > 0
             // Recording goes on during the export.
             record(mut s, 46, 50)?
             let e = exporter()?
@@ -182,7 +183,7 @@ test "a two-camera reel exports to a real MP4 and only then frees its media" {
             let names: Vec<str> = []
             for f in std.sys.Fs.list(dir)? { names.push(f.name.clone()) }
             names.sort()
-            assert names == ["goal.mp4", "goal.mp4.clips.json", "replay"]
+            assert names == ["goal.mp4", "goal.mp4.clips.json", "goal.mp4.edl", "replay"]
         }
     } }
 }

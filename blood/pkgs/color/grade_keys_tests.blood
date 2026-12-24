@@ -1,0 +1,44 @@
+namespace freemix.color
+
+test "grade keys: every number has a name, limits and one place in a grade" {
+    let base = GradeKeyed { basic: [0, 1_000, 1_000, 6_500, 0], depth: .Some(GradeDepth { lut: .Some(GradeLutUse { lut: 4, mix: 800 }) }) }
+    for i in 0..GRADE_KEY_COUNT {
+        assert grade_key_index(grade_key_name(i)) == .Some(i)
+        let (low, high) = grade_key_limits(i)
+        let .Some(rest) = base.value(i) else { assert false; return }
+        assert rest >= low && rest <= high
+        for (asked, held) in [(low, low), (high, high), (low - 1, low), (high + 1, high)] {
+            let next = base
+            next.set(i, asked)
+            assert next.value(i) == .Some(held)
+            for j in 0..GRADE_KEY_COUNT { if j != i { assert next.value(j) == base.value(j) } }
+        }
+    }
+    assert grade_key_index("grade_curves").is_none() && grade_key_index("x").is_none()
+    let plain = GradeKeyed { basic: base.basic }
+    plain.set(GRADE_KEY_LUT_MIX, 300)
+    assert plain.depth.is_none() && plain.value(GRADE_KEY_LUT_MIX).is_none()
+    // Neutral wheels are no wheels, as when they are set by hand.
+    plain.set(13, 1_000_000)
+    assert plain.depth.is_some() && plain.settled() == GradeKeyed { basic: base.basic }
+}
+
+test "grade keys: gain and power move evenly in their logarithm, the rest in a line" {
+    for i in [9u64, 12, 13, 16] { assert (grade_key_between(i, 1_000_000, 4_000_000, 0.5) - 2_000_000.0).abs() < 1.0e-3 }
+    for i in [0u64, 3, 5, 17, 21, 22] { assert grade_key_between(i, 0, 1_000, 0.5) == 500.0 }
+    // Nothing has a logarithm at zero.
+    assert grade_key_between(13, 0, 1_000_000, 0.25) == 250_000.0
+}
+
+test "grade keys: lift that would pass gain between two keys stops there" {
+    let g = GradeKeyed { basic: [0, 1_000, 1_000, 6_500, 0] }
+    g.set(5, 700_000)
+    g.set(6, 200_000)
+    g.set(13, 300_000)
+    let own = g.settled()
+    let .Some(depth) = own.depth else { assert false; return }
+    depth.validate()?
+    let .Some(wheels) = depth.wheels else { assert false; return }
+    let slope = wheels.cdl().slope
+    for s in slope { assert s >= 0.0 && s < 1.0e-6 }
+}

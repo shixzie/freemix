@@ -123,7 +123,7 @@ test "omt peer: launch options approve exact endpoints and never repeat them" {
     assert rest == opt_strings(["serve", "--port", "8123"])
     assert l.inputs[0].port == .Some(6400) && l.inputs[0].quality == .High && !l.inputs[0].preview
     assert l.inputs[1].name == .Some("cam@work (One)") && l.inputs[1].port.is_none() && l.inputs[1].preview
-    assert l.outputs[0].output == 0 && l.outputs[0].name == "Main = One" && l.outputs[0].mode == .Opaque
+    assert l.outputs[0].output == 0 && l.outputs[0].name == "Main = One" && l.outputs[0].mode == .Vmx
     assert l.outputs[1].name == "Output 2" && l.outputs[1].mode == .Audio && l.advertise && l.allow.len() == 1
     assert omt_input_ids(l) == [3u64, 4]
     for bad in [
@@ -234,7 +234,7 @@ test "omt peer: the sound clock rides out jitter and restarts on a jump" {
         omt_push(mut clock, omt_tone(1_600, 6, 0.25, (n * 33_333_333).to_i64() + wobble), rate)
         let _ = omt_pull(mut clock, 1_600)
     }
-    assert clock is .Some(c) && c.next == 32_000 && c.left.telemetry().resyncs == 0
+    assert clock is .Some(c) && c.next == 32_000 && c.lanes[0].telemetry().resyncs == 0
     omt_push(mut clock, omt_tone(1_600, 2, 0.25, -5), rate)
     assert clock is .Some(d) && d.next == 1_600 && d.anchor_ns == -5
     omt_push(mut clock, omt_tone(1_600, 2, 0.25, 9_223_372_036_854_775_807), rate)
@@ -243,6 +243,50 @@ test "omt peer: the sound clock rides out jitter and restarts on a jump" {
     odd.samples.push(0.5)
     omt_push(mut clock, odd, rate)
     assert clock is .Some(f) && f.next == 1_600
+}
+
+test "omt peer: a wide sound keeps every channel, and silence where the source has none" {
+    let rate = freemix.types.FPS_30
+    let clock: Option<OmtClock> = .None
+    let last: Option<Vec<f32>> = .None
+    for n in 0..12 {
+        omt_push(mut clock, omt_tone(1_600, 4, 0.25, (n * 33_333_333).to_i64()), rate, 6)
+        last = omt_pull(mut clock, 1_600)
+    }
+    let .Some(out) = last.take() else { assert false; return }
+    assert out.len() == 9_600
+    for c in 0..4 { assert (out[9_594 + c] - 0.25).abs() < 0.001 }
+    assert out[9_598] == 0.0 && out[9_599] == 0.0
+    // Another width starts the clock again.
+    omt_push(mut clock, omt_tone(1_600, 4, 0.25, 400_000_000), rate, 2)
+    assert clock is .Some(c) && c.lanes.len() == 2 && c.anchor_ns == 400_000_000
+}
+
+priv fn omt_dated(pts_ns: i64) -> freemix.types.RawVideo {
+    let p = omt_sample(1)
+    p.pts_ns = pts_ns
+    p
+}
+
+test "omt peer: pictures wait for the sound that came with them" {
+    let tick: i64 = 33_333_333
+    let held: Vec<freemix.types.RawVideo> = []
+    assert omt_pick(mut held, .Some(0), tick) is .None
+    for n in 0..4 { held.push(omt_dated(n.to_i64() * tick)) }
+    // Too early for all of them, then one at a time.
+    assert omt_pick(mut held, .Some(-tick), tick) is .None && held.len() == 4
+    for n in 0..2 { assert omt_pick(mut held, .Some(n.to_i64() * tick), tick) is .Some(p) && p.pts_ns == n.to_i64() * tick }
+    // A late show skips what is past. Without sound the newest is shown.
+    held.push(omt_dated(4 * tick))
+    assert omt_pick(mut held, .Some(3 * tick), tick) is .Some(p) && p.pts_ns == 3 * tick && held.len() == 1
+    held.push(omt_dated(5 * tick))
+    assert omt_pick(mut held, .None, tick) is .Some(q) && q.pts_ns == 5 * tick && held.is_empty()
+    // Clocks that have nothing to do with each other are not compared.
+    held.push(omt_dated(3_600_000_000_000))
+    assert omt_pick(mut held, .Some(0), tick) is .Some(r) && r.pts_ns == 3_600_000_000_000
+    // Sound that stands still cannot hold pictures for ever.
+    for n in 1..18 { held.push(omt_dated(n.to_i64() * tick)) }
+    assert omt_pick(mut held, .Some(0), tick) is .Some(s) && s.pts_ns == tick && held.len() == 16
 }
 
 test "omt peer: outputs send only what receivers want and keep their own routes" {

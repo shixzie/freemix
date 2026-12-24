@@ -59,8 +59,10 @@ priv fn plugin_desk_header(s: PluginDeskState, data: PluginDeskData) -> freemix.
             if !slot.bypassed && slot.live is .Some(live) && (live.edit_refused || live.phase is .NotGranted | .Restarting | .Quarantined | .Refused) { bad += 1 }
         }
     }
-    let en = "Audio plugins   ·   ${total} on ${picture.chains.len()} inputs"
-    let es = "Plugins de audio   ·   ${total} en ${picture.chains.len()} entradas"
+    let on = freemix.ui.guide_count(picture.chains.len(), "on {n} input", "on {n} inputs", "en {n} entrada", "en {n} entradas")
+    let all = freemix.ui.guide_count(total, "{n} plugin", "{n} plugins", "{n} plugin", "{n} plugins")
+    let en = "Audio plugins   ·   ${all.en}, ${on.en}"
+    let es = "Plugins de audio   ·   ${all.es}, ${on.es}"
     if bad == 0 { return freemix.ui.guide_text(en, es) }
     freemix.ui.guide_text("${en}   ·   ${bad} NEED ATTENTION", "${es}   ·   ${bad} REQUIEREN ATENCIÓN")
 }

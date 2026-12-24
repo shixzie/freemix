@@ -1,0 +1,71 @@
+namespace freemix.gateway
+
+// A second look before a command that stops, blackens or deletes something.
+// The first request answers with a page that asks; only its button sends
+// `confirm=yes`. The form keeps the session's CSRF value, the revision that
+// the operator saw and the language, so every check of the command runs again.
+
+priv fn must_confirm(op: str) -> bool {
+    op == "black" || op == "stop-record" || op == "stop-stream" || op == "replay-event-delete" || op == "mixer-clear-solo"
+}
+
+priv fn unconfirmed(form: str) -> bool { must_confirm(field(form, "op")) && field(form, "confirm") != "yes" }
+
+/// The question, what follows from yes, and the words on the button.
+priv fn confirm_words(es: bool, form: str) -> (str, str, str) {
+    let slot = std.num.parse_u64(field(form, "slot")) ?? 0
+    let event = std.num.parse_u64(field(form, "event")) ?? 0
+    match field(form, "op") {
+        "black" => (tr(es, "Fade Program to black?", "¿Fundir Programa a negro?"),
+            tr(es, "Viewers will see black until someone brings the picture back.", "Los espectadores verán negro hasta que alguien recupere la imagen."),
+            tr(es, "Fade to black now", "Fundir a negro ahora")),
+        "stop-record" => ("${tr(es, "Stop recording?", "¿Detener la grabación?")} ${tr(es, "Recorder", "Grabador")} ${slot}",
+            tr(es, "What follows will not be in the file.", "Lo que siga no estará en el archivo."), tr(es, "Stop recording now", "Detener la grabación ahora")),
+        "stop-stream" => ("${tr(es, "Stop the stream?", "¿Detener la transmisión?")} ${tr(es, "Target", "Destino")} ${slot}",
+            tr(es, "Its viewers will lose picture and sound.", "Sus espectadores perderán la imagen y el sonido."), tr(es, "Stop stream now", "Detener la transmisión ahora")),
+        "replay-event-delete" => ("${tr(es, "Delete this event?", "¿Eliminar este evento?")} #${event}",
+            tr(es, "It disappears for everyone and cannot be brought back here.", "Desaparece para todos y aquí no se puede recuperar."), tr(es, "Delete event now", "Eliminar el evento ahora")),
+        _ => (tr(es, "Clear all solos?", "¿Quitar todos los solos?"),
+            tr(es, "Inputs that a solo silences can be heard on Program again.", "Las entradas que un solo silencia pueden volver a oírse en Programa."), tr(es, "Clear all solos now", "Quitar todos los solos ahora")),
+    }
+}
+
+/// `keep` names the fields of the first form that the second one repeats, and
+/// `back` is where the operator came from.
+priv fn confirm_page(base: Context, form: str, action: str, keep: [str], back: str) -> http.Response {
+    let es = base.es
+    // Neither reloads itself nor shows the notice of an earlier action.
+    let ctx = Context { live: false, done: false, focus: 0, push: false, ..base.clone() }
+    let op = field(form, "op")
+    let (question, follows, yes) = confirm_words(es, form)
+    let out = "<section id='confirm' class='confirm' tabindex='-1' autofocus aria-labelledby='confirm-title' aria-describedby='confirm-why'>"
+    out.push("<h2 id='confirm-title'>${question}</h2><p id='confirm-why'>${follows} ${tr(es, "Nothing has changed yet.", "Aún no ha cambiado nada.")}</p>")
+    out.push("<form method='post' action='${esc(action)}'>${hidden("csrf", ctx.csrf)}${hidden("confirm", "yes")}")
+    for name in keep { if freemix.api.form_field(form, name) is .Some(value) { out.push(hidden(name, value)) } }
+    out.push("<button name='op' value='${esc(op)}' data-guide='confirm.${esc(op)}'>${yes}</button><a data-guide='confirm.no' href='${esc(back)}'>${tr(es, "Cancel", "Cancelar")}</a></form></section>")
+    shell(ctx, out)
+}
+
+/// Asks about a form of `/action`, once it could be carried out as it is.
+priv fn confirm_action(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, form: str, revision: u64) -> http.Response
+    fails { freemix.api.ApiError } {
+    let page = origin_page(form, ctx.deck)
+    let place = ""
+    if ctx.deck && field(form, "op").starts_with("replay-") {
+        let _ = deck_command(form)?
+        if !caller.role.allows_replay() { fail freemix.api.ApiError.Forbidden { detail: "not authorized for this replay action" } }
+        place = deck_anchor(form)
+    } else {
+        let _ = command(form, state)?
+        if !caller.role.allows_transition() { fail freemix.api.ApiError.Forbidden { detail: "not authorized for this action" } }
+        if revision != state.revision { return problem(409, ctx.es, page) }
+        place = anchor(form)
+    }
+    confirm_page(Context { path: page, ..ctx.clone() }, form, url("/action", ctx.es, false), ["page", "live", "revision", "ms", "slot", "event"], "${destination(form, ctx.es, ctx.deck)}#${place}")
+}
+
+/// Asks before the solos of all inputs go, on both pages of the mixer.
+priv fn confirm_solos(ctx: Context, form: str) -> http.Response {
+    confirm_page(ctx, form, mixer_link("/mixer/action", ctx.es, ctx.live, ctx.offset), ["page", "live", "server", "once", "target", "seen"],
+        "${mixer_link(ctx.path, ctx.es, ctx.live, ctx.offset)}#desk")
+}

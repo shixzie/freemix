@@ -20,7 +20,7 @@ priv struct StingerPage {
     initial: Option<freemix.protocol.BankCommand> = .None
 }
 
-priv fn build_stinger_page(root: Ref, picks: Ref) -> StingerPage needs { OutputKit } {
+priv fn build_stinger_page(root: Ref, picks: Ref) -> StingerPage needs { OutputKit, StudioWords } {
     let faces: Vec<Face> = []
     heading(root, mut faces, 65.0, "Stinger slots")
     face_at(root, mut faces, 370.0, 65.0, 290.0, "Readiness comes from the live daemon")
@@ -53,7 +53,7 @@ priv fn build_stinger_page(root: Ref, picks: Ref) -> StingerPage needs { OutputK
     face_at(root, mut faces, 20.0, 502.0, 135.0, "Duration in frames")
     let duration = route_field(root, "Stinger duration", "1–3600 frames, including the cut point. / Duración en fotogramas.",
         153.0, 500.0, 82.0)
-    OutputKit.set_text(duration, words("30"))
+    OutputKit.set_text(duration, given("30"))
     let fire = push_button(root, picks, "Fire Stinger", FIRE_STINGER, spot(249.0, 497.0, 173.0, 28.0))
     OutputKit.tip(fire, words("Take all selected Preview buses together. / Lanzar en todos los previos seleccionados."))
     let reason = text_line(root, 20.0, 539.0, 641.0)
@@ -90,7 +90,7 @@ priv fn read_stinger(p: StingerPage) -> Option<freemix.protocol.BankCommand> nee
 }
 
 priv fn load_stinger(mut p: StingerPage, view: freemix.studio_admin.OutputView,
-    n: u8, row: Option<freemix.protocol.StingerStatus>) needs { OutputKit } {
+    n: u8, row: Option<freemix.protocol.StingerStatus>) needs { OutputKit, StudioWords } {
     p.number = n
     let choices: Vec<(u64, str)> = [(0, "Choose an input…")]
     for input in view.inputs { choices.push((input.id, "${input.id} · ${input.name}")) }
@@ -98,13 +98,13 @@ priv fn load_stinger(mut p: StingerPage, view: freemix.studio_admin.OutputView,
     if row is .Some(s) {
         pick_value(p.media, s.media_input.value)
         OutputKit.set_state(p.preload, if s.preload { 1 } else { 0 })
-        OutputKit.set_text(p.cut, words("${s.cut_point_frames}"))
+        OutputKit.set_text(p.cut, given("${s.cut_point_frames}"))
         pick_value(p.sound, s.audio_policy)
         pick_value(p.fallback, s.missing_media_fallback)
     } else {
         pick_value(p.media, 0u64)
         OutputKit.set_state(p.preload, 1)
-        OutputKit.set_text(p.cut, words("15"))
+        OutputKit.set_text(p.cut, given("15"))
         pick_value(p.sound, freemix.protocol.StingerAudioPolicy.Muted)
         pick_value(p.fallback, freemix.protocol.StingerMissingMediaFallback.KeepProgram)
     }
@@ -123,7 +123,7 @@ priv fn fire_refusal(p: StingerPage, view: freemix.studio_admin.OutputView) -> O
         view.main_mix_busy, view.secondary_mix_states, view.stingers)
 }
 
-priv fn paint_stingers(mut p: StingerPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_stingers(mut p: StingerPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     if view.online && p.number == 0 && !view.stingers.is_empty() {
         OutputKit.choose(p.slot, view.stingers[0].slot.number.to_i64()-1)
     }

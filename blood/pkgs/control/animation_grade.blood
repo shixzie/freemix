@@ -1,0 +1,24 @@
+namespace freemix.control
+
+// A layer's grade as the keyframe desk sees it (SW-019). A layer without a
+// grade has none to move, just as one without a chroma key has no key color.
+
+/// The numbers of the layer's own or library grade at rest.
+priv fn layer_grade_numbers(show: freemix.engine.ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId) -> Option<Vec<i32>> {
+    for item in show.grading.layers {
+        if item.target.scene != scene || item.target.layer != layer { continue }
+        let values = match item.source {
+            .Inline { values } => values,
+            .Library { id } => {
+                let .Some(saved) = show.grading.grade(id) else { return .None }
+                saved.grade
+            },
+        }
+        if (try values.validate()).is_err() { return .None }
+        let own = values.keyed()
+        let out: Vec<i32> = []
+        for i in 0..freemix.color.GRADE_KEY_COUNT { if own.value(i) is .Some(v) { out.push(v.to_i32()) } }
+        return .Some(move out)
+    }
+    .None
+}

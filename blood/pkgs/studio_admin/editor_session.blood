@@ -378,7 +378,7 @@ priv fn note_payload(mut b: EditorBatch, payload: freemix.protocol.EventPayload)
         .VirtualSetChanged { .. } | .SceneLifecycleChanged { .. } | .AnimationChanged { owner: .Scene { .. }, .. } =>
             note_audit(mut b, .Scenes),
         .DspChanged { .. } => { b.mixer.reread = true }
-        .GradeChanged { .. } | .TriggerEditChanged { .. } => { b.edited = true }
+        .GradeChanged { .. } | .TriggerEditChanged { .. } | .AudioRoutesChanged { .. } => { b.edited = true }
         .AnimationChanged { owner: .Title { input }, .. } => b.animated_titles.push(input),
         .TitleChanged { change, .. } => b.titles.push(.Fields { change: change.clone() }),
         .ShortcutChanged { change, .. } => { if !(change is .Fired { .. }) { b.shortcuts = true } }

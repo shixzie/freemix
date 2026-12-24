@@ -26,6 +26,10 @@ struct LayoutFace {
     sets: u64
     /// Changes of a variable face's positions, away from its default.
     vary: Option<DeltaStore>
+    /// Features that stand in for others at this face's place on its axes, for
+    /// the table that rules are read from, and for GPOS.
+    swaps: u64 = 0
+    gpos_swaps: u64 = 0
 }
 
 /// One lookup chosen by a feature.
@@ -147,6 +151,58 @@ fn LayoutFace.lookup(face: LayoutFace, data: [u8], index: u64) -> Option<PlanLoo
     })
 }
 
+/// Chooses the features that a table swaps at `shares`, a place on every axis.
+/// Gives where its first fitting `FeatureTableSubstitution` is, or 0.
+fn layout_swaps(data: [u8], table: u64, end: u64, shares: [f64]) -> u64 {
+    if table == 0 || be16(data, table + 2) == 0 || shares.is_empty() { return 0 }
+    let offset = be32(data, table + 10)
+    let list = table + offset
+    if offset == 0 || list + 8 > end || be16(data, list) != 1 { return 0 }
+    for i in 0..std.num.min(be32(data, list + 4), MAX_LAYOUT_FEATURES) {
+        let record = list + 8 + i * 8
+        if record + 8 > end { return 0 }
+        let set = be32(data, record)
+        let fits = true
+        if set != 0 {
+            let conditions = list + set
+            if conditions + 2 > end { return 0 }
+            for k in 0..be16(data, conditions) {
+                let at = conditions + be32(data, conditions + 2 + k * 4)
+                if conditions + 6 + k * 4 > end || at + 8 > end { return 0 }
+                let axis = be16(data, at + 2)
+                // A condition of a kind that is not known is not met.
+                if be16(data, at) != 1 || axis >= shares.len() || shares[axis] < f2dot14(data, at + 4) || shares[axis] > f2dot14(data, at + 6) {
+                    fits = false
+                    break
+                }
+            }
+        }
+        if !fits { continue }
+        let swaps = list + be32(data, record + 4)
+        return if swaps == list || swaps + 6 > end || be16(data, swaps) != 1 { 0 } else { swaps }
+    }
+    0
+}
+
+/// Sets which features stand in for others at a place on the axes.
+fn LayoutFace.swap_features(mut face: LayoutFace, data: [u8], shares: [f64]) {
+    face.swaps = layout_swaps(data, face.gsub, face.gsub_end, shares)
+    face.gpos_swaps = layout_swaps(data, face.gpos, face.gpos_end, shares)
+}
+
+/// Where feature number `index` is, or what stands in for it.
+fn LayoutFace.feature(face: LayoutFace, data: [u8], features: u64, index: u64) -> u64 {
+    if face.swaps != 0 {
+        for i in 0..std.num.min(be16(data, face.swaps + 4), MAX_LAYOUT_FEATURES) {
+            let record = face.swaps + 6 + i * 6
+            if be16(data, record) != index { continue }
+            let other = face.swaps + be32(data, record + 2)
+            if other + 4 <= face.gsub_end { return other }
+        }
+    }
+    features + be16(data, features + 2 + index * 6 + 4)
+}
+
 /// Adds feature number `index` to a stage. False when it names a bad lookup.
 fn LayoutFace.add_feature(
     face: LayoutFace, data: [u8], index: u64, mask: u64, local: bool, mut stage: Vec<PlanLookup>,
@@ -154,7 +210,7 @@ fn LayoutFace.add_feature(
 ) -> bool {
     let features = face.gsub + be16(data, face.gsub + 6)
     if index >= be16(data, features) { return false }
-    let feature = features + be16(data, features + 2 + index * 6 + 4)
+    let feature = face.feature(data, features, index)
     let sound = true
     for i in 0..std.num.min(be16(data, feature + 2), MAX_FEATURE_LOOKUPS) {
         if budget.left == 0 { return false }

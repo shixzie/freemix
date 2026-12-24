@@ -46,6 +46,21 @@ pub fn DataProvider.link_held(p: DataProvider, link_id: str) -> bool {
     }
 }
 
+pub fn DataProvider.has_link(p: DataProvider, link_id: str) -> bool { provider_link_index(p, link_id) is .Some(_) }
+
+/// Why a link is held, as in its summary: `conflict` or `refused`.
+pub fn DataProvider.hold_reason(p: DataProvider, link_id: str) -> Option<str> {
+    let .Some(i) = provider_link_index(p, link_id) else { return .None }
+    p.links[i].held.clone()
+}
+
+/// Holds a link again that was held when the host last stopped.
+pub fn DataProvider.hold_link(mut p: DataProvider, link_id: str, reason: str) -> bool {
+    let .Some(i) = provider_link_index(p, link_id) else { return false }
+    p.links[i].held = .Some(reason.clone())
+    true
+}
+
 /// Whether a cell reads as `text`. Fractions, times and nested values never do:
 /// they have more than one way to be written.
 priv fn provider_reads_as(cell: DataValue, text: str) -> bool {

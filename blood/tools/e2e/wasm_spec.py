@@ -8,6 +8,8 @@ int_exprs int_literals br br_if block loop if call return local_get local_set lo
 memory_trap memory_redundancy memory_copy memory_fill address align load store endianness stack unreachable unreached-valid
 unreached-invalid traps binary binary-leb128 custom start func type unwind fac forward labels switch left-to-right nop const
 data elem exports names token skip-stack-guard-page utf8-custom-section-id utf8-import-field utf8-import-module""".split()
+# Bulk operations on the one table that a module may have; the 2.0 files use two.
+BULK = ["bulk", "memory_init", "table_init", "table_copy"]
 LETTER = {"i32": "i", "i64": "I", "f32": "f", "f64": "F"}
 
 
@@ -22,7 +24,8 @@ def value(v):
 
 def convert(work, tag, name):
     source = work / f"{name}.wast"
-    url = f"https://raw.githubusercontent.com/WebAssembly/spec/{tag}/test/core/{name}.wast"
+    repository = "bulk-memory-operations" if tag == "master" else "spec"
+    url = f"https://raw.githubusercontent.com/WebAssembly/{repository}/{tag}/test/core/{name}.wast"
     source.write_bytes(urllib.request.urlopen(url, timeout=60).read())
     out = work / f"{name}.json"
     done = subprocess.run(["wast2json", source.name, "-o", out.name], cwd=work, capture_output=True, text=True)
@@ -95,7 +98,7 @@ def unpack():
 
 def main():
     work = pathlib.Path(sys.argv[1])
-    texts = [convert(work, tag, name) for tag, names in (("wg-1.0", V1), ("wg-2.0", V2)) for name in names]
+    texts = [convert(work, tag, name) for tag, names in (("wg-1.0", V1), ("wg-2.0", V2), ("master", BULK)) for name in names]
     packed = base64.b85encode(lzma.compress("\0".join(t for t in texts if t).encode(), preset=9 | lzma.PRESET_EXTREME)).decode()
     # The sandbox shows only the last few hundred lines, and only the start of a long one.
     print("BEGIN", *[packed[i : i + 500] for i in range(0, len(packed), 500)], "END", sep="\n")

@@ -35,7 +35,7 @@ pub enum SessionRole {
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum SessionGapKind {
-    /// No picture arrived. The file has black frames here.
+    /// No picture arrived. The file has black frames here, or for Program its last picture again.
     SourceLost
     /// No sound arrived. The file has silence here.
     SoundLost

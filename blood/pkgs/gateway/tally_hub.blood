@@ -80,6 +80,8 @@ priv struct TallyHub {
     published_ms: u64 = 0
     read_ms: u64 = 0
     closed: bool = false
+    alerts: Vec<WebAlert> = []
+    alerts_ms: Option<u64> = .None
 }
 
 priv fn tally_find(hub: TallyHub, request: u64) -> Option<u64> {
@@ -328,6 +330,10 @@ pub shareable service TallyDesk default TallyDesk.Off {
     fn due(now_ms: u64) -> bool
     fn publish(rows: Option<Vec<TallyRow>>, now_ms: u64)
     fn viewers() -> u64
+    /// The active alerts, for the pages.
+    fn alerts() -> Vec<WebAlert>
+    fn alerts_due(now_ms: u64) -> bool
+    fn keep_alerts(alerts: Vec<WebAlert>, now_ms: u64)
     /// Ends every stream, for good.
     fn close()
 }
@@ -347,6 +353,9 @@ pub layer TallyDesk.Off: TallyDesk {
     fn due(now_ms: u64) -> bool { false }
     fn publish(rows: Option<Vec<TallyRow>>, now_ms: u64) {}
     fn viewers() -> u64 { 0 }
+    fn alerts() -> Vec<WebAlert> { [] }
+    fn alerts_due(now_ms: u64) -> bool { false }
+    fn keep_alerts(alerts: Vec<WebAlert>, now_ms: u64) {}
     fn close() {}
 }
 
@@ -385,5 +394,13 @@ pub layer TallyDesk.Live: TallyDesk needs { std.sys.Random } {
     fn due(now_ms: u64) -> bool { state.with { hub => tally_due(hub, now_ms) } }
     fn publish(rows: Option<Vec<TallyRow>>, now_ms: u64) { state.with { mut hub => tally_publish(mut hub, rows, now_ms) } }
     fn viewers() -> u64 { state.with { hub => hub.viewers.len() } }
+    fn alerts() -> Vec<WebAlert> { state.with { hub => hub.alerts.clone() } }
+    fn alerts_due(now_ms: u64) -> bool { state.with { hub => if hub.alerts_ms is .Some(last) { now_ms.saturating_sub(last) >= ALERT_READ_MS } else { true } } }
+    fn keep_alerts(alerts: Vec<WebAlert>, now_ms: u64) {
+        state.with { mut hub =>
+            hub.alerts = alerts.clone()
+            hub.alerts_ms = .Some(now_ms)
+        }
+    }
     fn close() { state.with { mut hub => { hub.closed = true } } }
 }

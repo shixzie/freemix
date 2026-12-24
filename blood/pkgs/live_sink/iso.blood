@@ -277,7 +277,7 @@ priv fn iso_push(mut r: IsoRow, rgba: [u8], stereo: [f32], tick: u64) -> bool ne
     r.fed = true
     let .Some(handle) = r.handle else { return false }
     match (try Sinks.push(handle, rgba, stereo)) {
-        .Ok(.Queued) => {
+        .Ok(.Queued | .Repeated) => {
             r.ticks += 1
             return true
         },

@@ -38,7 +38,7 @@ priv fn free_ports() -> (u16, u16) needs { std.sys.Net } fails { std.sys.IoError
 }
 
 pub fn plan_launch(project: str, daemon: Option<str>, grants: freemix.studio.StudioDaemonGrants) -> LaunchPlan
-    needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random } fails { StudioUsageError } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { StudioUsageError } {
     let bundle = launch_bundle(project)?
     let program = launch_program(daemon)?
     let (http_port, control_port) = free_ports() catch { _ => fail StudioUsageError { message: "no free loopback port" } }
@@ -49,7 +49,7 @@ pub fn plan_launch(project: str, daemon: Option<str>, grants: freemix.studio.Stu
 /// For a daemon that `join_daemon` joined: its addresses and new keys. The
 /// command is only for starting another one if that daemon dies.
 priv fn plan_joined(project: str, daemon: Option<str>, grants: freemix.studio.StudioDaemonGrants, move joined: JoinedDaemon) -> LaunchPlan
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { StudioUsageError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { StudioUsageError } {
     let bundle = launch_bundle(project)?
     let program = launch_program(daemon) catch { _ => "freemixd" }
     let JoinedDaemon { keys, instance, http_port, control_port, .. } = move joined
@@ -81,9 +81,13 @@ priv fn launch_program(daemon: Option<str>) -> str needs { std.sys.Fs, std.sys.P
 }
 
 priv fn launch_plan(bundle: str, program: str, http_port: u16, control_port: u16, move keys: freemix.studio.StudioDaemonKeys,
-    grants: freemix.studio.StudioDaemonGrants, joined: Option<str>) -> LaunchPlan needs { std.sys.Env } {
+    grants: freemix.studio.StudioDaemonGrants, joined: Option<str>) -> LaunchPlan needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = freemix.studio.studio_daemon_argv(bundle, http_port, control_port, grants)
     args.push("--rejoin")
+    if !grants.has("--control-surface") && studio_surface_file(std.sys.Env.vars(), std.os.macos()) is .Some(path) {
+        args.push("--control-surface")
+        args.push(path)
+    }
     LaunchPlan {
         spec: freemix.process.ProcSpec {
             program: program.clone(), args,

@@ -1,0 +1,167 @@
+namespace freemix_cli_main
+
+// `remote ... relay`: the capture nodes of a running daemon (IN-012). The list
+// belongs to the station, not to the project: a change needs no revision and
+// no undo takes it back. Every change names the whole code it is meant for.
+
+@derive(Eq, Show)
+pub enum RelayCall {
+    Nodes
+    Approve { node: str, code: str, sources: Vec<freemix.protocol.RelaySource>, replace: bool }
+    Revoke { node: str, code: str }
+}
+
+pub const RELAY_CLI_USAGE: str = "relay [nodes] | relay approve NODE CODE camera[,screen][,application_audio] [replace] | relay revoke NODE CODE"
+
+priv fn relay_usage() -> CliUsageError { remote_usage(RELAY_CLI_USAGE) }
+
+/// `words` start with `relay`.
+pub fn parse_relay_words(words: [str]) -> RelayCall fails { CliUsageError } {
+    let count = words.len()
+    if count == 1 || (count == 2 && words[1] == "nodes") { return .Nodes }
+    if count < 4 || !freemix.protocol.valid_relay_node(words[2]) { fail relay_usage() }
+    let (node, code): (str, str) = (words[2].clone(), words[3].clone())
+    if !freemix.protocol.valid_relay_code(code) {
+        fail remote_usage("give the whole code, as `freemix-capture-node relay-code` shows it on the node itself")
+    }
+    match words[1] {
+        "revoke" if count == 4 => .Revoke { node, code },
+        "approve" if count == 5 || (count == 6 && words[5] == "replace") => {
+            let sources: Vec<freemix.protocol.RelaySource> = []
+            for word in words[4].split(",") {
+                let .Some(kind) = freemix.protocol.RelaySource.from_token(word) else { fail relay_usage() }
+                if sources.contains(kind) { fail relay_usage() }
+                sources.push(kind)
+            }
+            .Approve { node, code, sources, replace: count == 6 }
+        }
+        _ => fail relay_usage(),
+    }
+}
+
+priv fn parse_relay(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = parse_relay_words(o.words)?
+    if o.expected.is_some() || o.key.is_some() || o.repeat.is_some() {
+        fail remote_usage("relay takes no --expect, --key or --repeat; it changes nothing in the project")
+    }
+    RemoteInvocation { endpoint: endpoint.clone(), action: .Relay { action }, json: o.json, timeout_ms: o.timeout_ms }
+}
+
+priv fn relay_call_action(call: RelayCall) -> freemix.protocol.RelayDeskAction {
+    match call {
+        .Nodes => .List,
+        .Approve { node, code, sources, replace } => .Approve { node: node.clone(), code: code.clone(), sources: sources.clone(), replace },
+        .Revoke { node, code } => .Revoke { node: node.clone(), code: code.clone() },
+    }
+}
+
+pub fn relay_page_text(page: freemix.protocol.RelayDeskMessage) -> str {
+    let out = "studio ${page.code}\n"
+    for n in page.nodes {
+        let words: Vec<str> = []
+        for s in n.sources { words.push(s.token()) }
+        out.push("paired ${n.node} ${n.code} ${std.text.join(words, ",")} ${if n.online { "online offers=${n.offers}" } else { "offline" }}")
+        if !n.name.is_empty() { out.push(" name=${remote_clean(n.name)}") }
+        out.push("\n")
+    }
+    for k in page.waiting { out.push("waiting ${k.code}\n") }
+    for code in page.revoked { out.push("revoked ${code}\n") }
+    if !page.waiting.is_empty() { out.push("Before approving, compare the whole code with the one that the node itself shows.\n") }
+    out
+}
+
+/// Asks once. After a change without an answer the list shows what happened.
+priv fn relay_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: RelayCall, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.RelayDeskRequest(freemix.protocol.RelayDeskRequest { request_id: id.clone(), action: relay_call_action(action) })) catch {
+        _ => fail CliFailure.domain("invalid capture node request")
+    }
+    w.only_read = action is .Nodes
+    w.sent = !w.only_read
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .Server(.RelayDesk(page)) if page.request_id == id => {
+                if w.server != .Some(page.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+                w.sent = false
+                return if call.json { "${std.json.encode(page)}\n" } else { relay_page_text(page) }
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                w.sent = false
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            _ => desk_refusal(w, frame, id)?,
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+priv fn relay_remote_help() -> str {
+    let out: str = "\nCapture nodes of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${RELAY_CLI_USAGE}\n")
+    out.push("  All of it needs admin access. A node waits here once it was started with this studio's code. Approve it only\n")
+    out.push("  with the code that the node itself shows (`freemix-capture-node relay-code`), and compare all of it.\n")
+    out.push("  Approving again changes what a node may send, at once. `replace` gives its name to another machine and ends\n")
+    out.push("  the old pairing. The daemon needs --capture-relay with a file that names a private folder in `sealed`.\n")
+    out
+}
+
+// ---- Agents --------------------------------------------------------------
+
+priv fn agent_relay_owns(path: str) -> bool { path.starts_with("relay.") }
+
+/// Pairing lets another machine's pictures into the studio, so it is the one
+/// thing here that takes an administrator's token. It has a launch grant of
+/// its own, which no other grant includes.
+priv fn agent_relay_specs(mut out: Vec<AgentSpec>) {
+    let node = agent_param("node", .Text { bytes: 64 }, "Name of the node: letters, digits, - and _.")
+    let code = agent_param("code", .Text { bytes: freemix.protocol.RELAY_CODE_BYTES },
+        "The whole code, eight groups of eight digits. Ask the operator to read it from the node itself; the list alone proves nothing.")
+    out.push(agent_spec("relay.nodes", "Capture nodes that may send pictures to this studio, with codes, sources and whether they are online; nodes that wait; revoked codes.", .Admin, "pairing", false))
+    out.push(agent_spec("relay.approve", "Pair a node that waits, or change what a paired one may send. Do it only after the operator compared the code on the node with the one in relay.nodes.", .Admin, "pairing", false, [
+        node.clone(), code.clone(), agent_param("camera", .Flag, "It may send cameras and microphones."), agent_param("screen", .Flag, "It may send screens and windows."),
+        agent_param("application_audio", .Flag, "It may send an application's sound.", true),
+        agent_param("replace", .Flag, "Give the name of another node to this one, ending the other's pairing.", true),
+    ].to_vec()))
+    out.push(agent_spec("relay.revoke", "End a pairing at once. Its pictures leave the show.", .Admin, "pairing", false, [node, code].to_vec()))
+}
+
+priv fn agent_relay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let action: freemix.protocol.RelayDeskAction = match path {
+        "relay.nodes" => .List,
+        "relay.revoke" => .Revoke { node: agent_text(args, "node")?, code: agent_text(args, "code")? },
+        "relay.approve" => {
+            let sources: Vec<freemix.protocol.RelaySource> = []
+            if agent_bool(args, "camera")? { sources.push(.Camera) }
+            if agent_bool(args, "screen")? { sources.push(.Screen) }
+            if agent_optional_flag(args, "application_audio")? { sources.push(.ApplicationAudio) }
+            if sources.is_empty() { fail agent_bad("camera") }
+            .Approve { node: agent_text(args, "node")?, code: agent_text(args, "code")?, sources, replace: agent_optional_flag(args, "replace")? }
+        }
+        _ => fail agent_unsupported(),
+    }
+    let request = freemix.protocol.RelayDeskRequest { request_id: id.clone(), action }
+    request.validate() catch { _ => fail agent_bad(if freemix.protocol.valid_relay_node(agent_text(args, "node") ?? "") { "code" } else { "node" }) }
+    .Ask(.RelayDeskRequest(request))
+}
+
+@derive(std.Json)
+priv struct AgentRelayNodes {
+    studio_code: str
+    nodes: Vec<freemix.protocol.RelayDeskNode>
+    waiting: Vec<freemix.protocol.RelayDeskKnock>
+    revoked: Vec<str>
+}
+
+/// The answer carries no show revision; the transport keeps the session's.
+priv fn agent_relay_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
+    -> Option<AgentReply> fails { AgentError } {
+    let .RelayDesk(page) = msg else { return .None }
+    if page.request_id != id { return .None }
+    if page.server != server { fail agent_foreign() }
+    .Some(AgentReply { revision: 0, data: agent_value(AgentRelayNodes {
+        studio_code: page.code.clone(), nodes: page.nodes.clone(), waiting: page.waiting.clone(), revoked: page.revoked.clone(),
+    })? })
+}

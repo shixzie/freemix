@@ -51,3 +51,12 @@ test "srt live: Studio says what is known of an SRT output" {
     row.sample = .Some(sample)
     assert stream_text(row).contains("SRT listener 200 ms encrypted, 3 audio tracks, 40 ms queued")
 }
+
+test "abr ladder: Studio's stream row names every rendition" {
+    let row = ogs_stream(1, true, .Live)
+    let .Some(sample) = row.sample.clone() else { assert false; return }
+    sample.renditions = [freemix.protocol.StreamRendition { rung: 0, width: 0, height: 0, state: .Live, bandwidth_bps: 150_000, average_bps: 97_000 },
+        freemix.protocol.StreamRendition { rung: 1, width: 1280, height: 720, state: .Failed, restarts: 1 }]
+    row.sample = .Some(sample)
+    assert stream_text(row).ends_with(" [sound live 97 kbps; 1280x720 failed, restarted 1x]")
+}

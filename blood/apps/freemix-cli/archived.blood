@@ -1,13 +1,14 @@
 namespace freemix_cli_main
 
 // `archived-report` describes an old XAML, SWF or FLV file, and
-// `archived-import` turns static XAML into a title input of a closed project.
-// Neither runs anything in the file nor opens a path or address named by it.
-// The title is stored and added exactly like one from `psd-import`.
+// `archived-import` turns static XAML or the first frame of a Flash movie into a
+// title input of a closed project. Neither runs anything in the file nor opens
+// a path or address named by it. A XAML title is stored and added exactly like
+// one from `psd-import`, a movie's exactly like one from `svg-import`.
 
 pub const ARCHIVED_IMPORT_WORD: str = "archived-import"
 pub const ARCHIVED_REPORT_WORD: str = "archived-report"
-pub const ARCHIVED_IMPORT_USAGE: str = "archived-import <show.freemix> <file.xaml> [--name NAME] [--id N] [--canvas WxH] [--expect N] [--key KEY] [--json]"
+pub const ARCHIVED_IMPORT_USAGE: str = "archived-import <show.freemix> <file.xaml|file.swf> [--name NAME] [--id N] [--canvas WxH] [--expect N] [--key KEY] [--json]"
 pub const ARCHIVED_REPORT_USAGE: str = "archived-report <file.xaml|file.swf|file.flv> [--json]"
 
 @derive(Eq, Show)
@@ -52,7 +53,7 @@ pub fn archived_cli_help() -> str {
     let out: str = "  freemix-cli ${ARCHIVED_REPORT_USAGE}\n"
     out.push("  Lists what an old graphics file holds. Nothing in it is run or opened.\n")
     out.push("  freemix-cli ${ARCHIVED_IMPORT_USAGE}\n")
-    out.push("  Adds the static texts and shapes of a WPF XAML file as a title input, and lists what was left out.\n")
+    out.push("  Adds the static texts and shapes of a WPF XAML file, or the first frame of a Flash movie, as a title input, and lists what was left out.\n")
     out
 }
 
@@ -160,7 +161,7 @@ pub fn run_archived_cli(call: ArchivedCli) -> CliOutcome needs { std.sys.Fs } fa
         let report = freemix.titles.inspect_archived(bytes.view_of()) catch { e => fail archived_failure(e) }
         return CliOutcome.success(if call.json { "${std.json.encode(report)}\n" } else { archived_text(report) })
     }
-    if freemix.titles.archived_format(bytes.view_of()) is .Some(format) && format != .Xaml {
+    if freemix.titles.archived_format(bytes.view_of()) is .Some(format) && format == .Flv {
         let report = freemix.titles.inspect_archived(bytes.view_of()) catch { e => fail archived_failure(e) }
         return CliOutcome {
             exit_code: 1, stdout: if call.json { "${std.json.encode(report)}\n" } else { archived_text(report) },
@@ -201,6 +202,16 @@ pub fn run_archived_cli(call: ArchivedCli) -> CliOutcome needs { std.sys.Fs } fa
 
     // Ask the engine before storing anything. A refusal goes through the
     // normal path, which records its receipt.
+    if title.design is .Some(drawn) {
+        let design = drawn.clone()
+        design.template.id = freemix.titles.TemplateId.new(input.value)
+        design.template.name = name.clone()
+        let command: freemix.engine.EngineCommand = .CreateDesignedTitle { input, name: name.clone(), design }
+        let refusal = freemix.engine.step(session.show, command).rejection
+        let next = apply_engine_command(path, session, command, 0, "title_import_archived", retry, fingerprint)?
+        if refusal is .Some(reason) { fail CliFailure.domain(reason.message) }
+        return archived_outcome(call, title, next.revision, .Some((input.value, name)))
+    }
     let trial = psd_command(session.show, input, name, "asset://pending")?
     if freemix.engine.step(session.show, trial).rejection is .Some(reason) {
         let _ = apply_engine_command(path, session, trial, 0, "title_import_archived", retry, fingerprint)?

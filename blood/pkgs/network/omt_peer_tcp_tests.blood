@@ -78,6 +78,7 @@ priv layer FakePoll: std.sys.Poll needs { std.sys.Poll, FakeWire } {
 
 priv layer FakeName: OmtPeerName {
     fn of(raw: i32) -> Option<std.sys.IpAddr> { if raw == 701 { .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 7]))) } else { .None } }
+    fn keep_short(raw: i32) { assert raw == 701 }
 }
 
 test "omt peer: the TCP link never waits and closes every socket once" {

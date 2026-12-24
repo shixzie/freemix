@@ -1,0 +1,110 @@
+namespace freemix.engine
+
+// What a GO would do, worked out before anyone presses it (RC-017). It runs
+// the real planner on copies of the show, so it cannot drift from what a GO
+// does, and nothing it finds is ever committed.
+
+/// One action that a GO runs. The action itself is in the saved list.
+@derive(Copy, Eq, Show)
+pub struct CueRan {
+    pub list: u64
+    pub cue: u64
+    pub step: u64
+    pub frame: u64
+    /// The input it acts on, once a dynamic target is known.
+    pub input: Option<freemix.types.InputId> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct CueOverlay { pub channel: u8, pub input: freemix.types.InputId }
+
+/// The main mix and the overlays at one moment.
+@derive(Eq, Show)
+pub struct CuePicture {
+    pub preview: Option<freemix.types.InputId>
+    pub program: Option<freemix.types.InputId>
+    pub overlays: Vec<CueOverlay>
+}
+
+@derive(Eq, Show)
+pub struct CueForecast {
+    pub ran: Vec<CueRan>
+    pub before: CuePicture
+    /// Once what the GO starts at once has settled, or its first timer is due.
+    pub now: CuePicture
+    pub after: CuePicture
+    pub standby: Option<u64>
+    /// A later step that would be refused, and why.
+    pub fault: Option<(CueRan, freemix.command.Rejection)> = .None
+    /// It runs on for longer than was looked at.
+    pub more: bool = false
+}
+
+pub const MAX_CUE_FORECAST: u64 = 64
+/// Longest transition that is played through between two steps.
+priv const CUE_FORECAST_SETTLE: u64 = 3_600
+
+pub fn cue_picture(show: ShowState) -> CuePicture {
+    let overlays: Vec<CueOverlay> = []
+    for i in 0..show.switcher.overlays.len() {
+        let ch = show.switcher.overlays[i].clone()
+        if ch.active && ch.source is .Some(input) { overlays.push(CueOverlay { channel: (i + 1).to_u8(), input }) }
+    }
+    CuePicture { preview: show.current_preview(), program: show.current_program(), overlays }
+}
+
+/// Plays running transitions on for at most `frames`.
+priv fn cue_settle_show(mut show: ShowState, frames: u64) {
+    let left = std.num.min(frames, CUE_FORECAST_SETTLE)
+    let events: Vec<EngineEvent> = []
+    while left > 0 && !show.main_settled() {
+        if apply_switcher(mut show, freemix.switcher.SwitcherCommand.Tick, mut events) is .Err(_) { return }
+        events.clear()
+        left -= 1
+    }
+}
+
+/// What a GO of `cue`, or of the one on standby, on `frame` leads to. `Err`
+/// is the refusal the GO itself would get. The timers that run already are
+/// left out: they are no part of this GO.
+pub fn forecast_cue(show: ShowState, list: u64, cue: Option<u64>, frame: u64, selected: Option<freemix.types.InputId> = .None,
+    public_only: bool = false) -> Result<CueForecast, freemix.command.Rejection> {
+    let draft = show.clone()
+    let runtime = 0u64
+    for i in 0..draft.cues.len() {
+        draft.cues[i].state.pending = .None
+        draft.cues[i].state.armed = .None
+        draft.cues[i].held = if draft.cues[i].unavailable.is_some() { draft.cues[i].held.clone() } else { .None }
+    }
+    let first = plan_cue(draft, list, .Go { cue }, frame, selected, 0, public_only)?
+    let out = CueForecast { ran: first.ran.clone(), before: cue_picture(show), now: cue_picture(first.show), after: cue_picture(first.show), standby: .None }
+    draft = first.show.clone()
+    let at = frame
+    let begun = false
+    while runtime < MAX_CUE_FORECAST {
+        runtime += 1
+        let next = next_cue_frame(draft)
+        cue_settle_show(mut draft, if next is .Some(due) { due.saturating_sub(at) } else { CUE_FORECAST_SETTLE })
+        if !begun { out.now = cue_picture(draft) }
+        begun = true
+        let .Some(due) = next else { break }
+        if out.ran.len() >= MAX_CUE_FORECAST { break }
+        at = due
+        for row in due_cue_lists(draft, due) {
+            // As the authority does: a list whose turn is refused tries again on the next frame.
+            let .Ok(plan) = plan_cue(draft, row, .Advance, due) else { continue }
+            draft = plan.show.clone()
+            for ran in plan.ran { out.ran.push(ran) }
+            if plan.refusal is .Some(why) && out.fault.is_none() {
+                let place = CueRan { list: row, cue: 0, step: 0, frame: due }
+                if draft.cue_list_index(row) is .Some(i) && draft.cues[i].state.fault is .Some(f) { place = CueRan { cue: f.cue, step: f.step, ..place } }
+                out.fault = .Some((place, why.clone()))
+            }
+        }
+    }
+    out.more = next_cue_frame(draft).is_some() || out.ran.len() > MAX_CUE_FORECAST
+    out.after = cue_picture(draft)
+    if draft.cue_list_index(list) is .Some(i) { out.standby = draft.cues[i].state.standby }
+    out.ran.truncate(MAX_CUE_FORECAST)
+    .Ok(out)
+}

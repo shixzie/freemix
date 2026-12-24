@@ -71,8 +71,12 @@ pub fn SavedTitleProperty.is_color(property: SavedTitleProperty) -> bool {
 }
 
 /// Whether a scene key has what `property` animates. Numbers move in straight
-/// lines and name no curve. A chroma key has no alpha to animate.
+/// lines and name no curve, but for those of a grade, which stay in range. A chroma key has no alpha to animate.
 pub fn AnimationKeyframe.fits(key: AnimationKeyframe, property: str) -> bool {
+    if freemix.color.grade_key_index(property) is .Some(n) {
+        let (low, high) = freemix.color.grade_key_limits(n)
+        return key.color.is_none() && key.value.to_i64() >= low && key.value.to_i64() <= high
+    }
     if !animation_property_is_color(property) { return key.color.is_none() && key.easing.is_none() }
     let .Some(color) = key.color else { return false }
     key.value == 0 && color.is_opaque()

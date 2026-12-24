@@ -1,0 +1,9 @@
+namespace freemix.io
+
+test "hostile: a D-Bus signature that is not ASCII is refused" {
+    for text in ["é", "aé", "a{sé}", "(sé)", "日", "s😀", "a", "(", "()", "z"] { assert (try dbus_types(text)).is_err() }
+    let deep: str = ""
+    for _ in 0..200 { deep.push("a") }
+    assert (try dbus_types("${deep}y")).is_err()
+    assert dbus_types("sa{sv}(ii)")? == ["s", "a{sv}", "(ii)"]
+}

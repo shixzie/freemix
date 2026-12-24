@@ -1,0 +1,285 @@
+"""The real freemixd and freemix-cli in front of the peers of data_feeds.py.
+
+Every mapped title has a twin that an operator types by hand before any feed runs. Both go on Program in
+one recording, so what the feed put on air is judged against what a person would have made of the same row.
+"""
+import http.client, json, os, secrets, signal, socket, subprocess, time
+
+BIN, W, H = os.environ["FM_BIN"], 1280, 720
+#       input, source, columns of the two text fields, the first row, the row after the restart
+MAPPED = [
+    (11, "json", ("home", "score"), ("Águilas", "1"), ("Cóndores", "8")),
+    (20, "push", ("home", "score"), ("Pushed", "3"), None),
+    (21, "pg", ("home", "score"), ("Ñandú", "12"), ("Ñandú", "31")),
+    (26, "sqlite", ("home", "score"), ("Lynx", "5"), None),
+    (27, "xlsx", ("Team", "Points"), ("Águilas & Co", "12"), None),
+    (29, "irc", ("nick", "text"), ("caster", "Hola mundo rojo"), None),
+    (32, "ws", ("home", "score"), ("Web", "4"), None),
+]
+TYPED = ("Typed by hand", "9")
+TWIN, RESTARTED, OPERATOR = 100, 200, 300
+
+
+def free_ports(n):
+    held = [socket.socket() for _ in range(n)]
+    for s in held: s.bind(("127.0.0.1", 0))
+    out = [s.getsockname()[1] for s in held]
+    for s in held: s.close()
+    return out
+
+
+class Daemon:
+    count = 0
+
+    def __init__(self, p, bundle, *more, feeds=None, extra=(), wait=60):
+        Daemon.count += 1
+        self.p, self.log = p, "%s/daemon%d.log" % (p.RUN, Daemon.count)
+        self.port, self.control = free_ports(2)
+        self.keys = p.keys
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FREEMIX", "PG", "XDG"))}
+        env.update(HOME=p.RUN + "/home", FREEMIX_OPERATOR_TOKEN=self.keys["operator"], FREEMIX_VIEWER_TOKEN=self.keys["viewer"], FREEMIX_ADMIN_TOKEN=self.keys["admin"])
+        args = [BIN + "/freemixd", "serve", bundle, "--native-media", "--port", str(self.port), "--control-listen", "127.0.0.1:%d" % self.control, *more]
+        if feeds:
+            args += ["--data-feeds", feeds]
+            env.update({"FREEMIXD_FEED_" + k: v for k, v in p.SECRETS.items()})
+        os.makedirs(env["HOME"], exist_ok=True)
+        env.update(extra)
+        self.child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=env)
+        p.daemons.append(self)
+        end = time.monotonic() + wait
+        while True:
+            try:
+                if self.http("GET", "/api/status", key="viewer")[0] == 200: break
+            except OSError: pass
+            if self.child.poll() is not None or time.monotonic() > end: self.bad("the daemon did not start")
+            time.sleep(0.05)
+        self.serial = 0
+
+    def bad(self, why):
+        self.p.fail("%s\n%s" % (why, open(self.log).read()[-2500:]))
+
+    def http(self, method, path, body=None, key="operator"):
+        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            link.request(method, path, body if isinstance(body, bytes) or body is None else json.dumps(body), {"Authorization": "Bearer " + self.keys[key], "Content-Type": "application/json"})
+            r = link.getresponse(); return r.status, r.read()
+        finally: link.close()
+
+    def cli(self, *words, key="admin", ok=True):
+        r = subprocess.run([BIN + "/freemix-cli", *words], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=self.keys[key]))
+        self.p.said.append(r.stdout + r.stderr)
+        if ok and r.returncode: self.bad("freemix-cli %s: %s %s" % (" ".join(words)[:200], r.stdout[-500:], r.stderr[-500:]))
+        return r.stdout
+
+    def feed(self, *words, **more): return self.cli("remote", "127.0.0.1:%d" % self.control, *words, **more)
+
+    def agent(self, method, values, grant=None):
+        more = ["--grant", "graphics-read"]
+        if grant:
+            now = self.agent("show.get", {}); self.serial += 1
+            values = dict(values, project=now["project"], log=now["log"], revision=now["revision"], retryKey="feeds-%d-%d" % (self.port, self.serial))
+            more = ["--project", now["project"], "--grant", grant]
+        return json.loads(self.cli("agent", "call", method, json.dumps(values), "--control", "127.0.0.1:%d" % self.control, *more))
+
+    def title(self, number): return self.agent("titles.get", {"title": str(number)})
+
+    def words(self, number): return tuple(str(f.get("text", f.get("value"))) for f in sorted(self.title(number)["fields"], key=lambda f: int(f["field"]))[:2])
+
+    def type(self, number, row):
+        self.agent("titles.setFields", {"title": str(number), "titleRevision": self.title(number)["titleRevision"], "fields": [{"field": str(i + 1), "text": t} for i, t in enumerate(row)]}, "edit")
+
+    def shows(self, number, row, seconds=30):
+        end = time.monotonic() + seconds
+        while (seen := self.words(number)) != row:
+            if time.monotonic() > end: self.bad("title %d shows %r, not %r; feeds: %s" % (number, seen, row, self.feed("feeds", "--details")[-1500:]))
+            time.sleep(0.1)
+
+    def rows(self): return {r["mapping"]: r for r in self.agent("feeds.mappings", {})["mappings"]}
+
+    def state(self, name, wanted, seconds=20):
+        end = time.monotonic() + seconds
+        while (row := self.rows()[name])["state"] != wanted:
+            if time.monotonic() > end: self.bad("mapping %s is %r" % (name, row))
+            time.sleep(0.1)
+        return row
+
+    def cut(self, number):
+        """Takes the input to Program. A feed may change the show in between, so a conflict is tried again."""
+        end = time.monotonic() + 5
+        if self.program() == number: return time.monotonic()
+        while True:
+            replies = []
+            for what, body in (("preview", {"input": number}), ("cut", {})):
+                self.serial += 1
+                replies.append(self.http("POST", "/api/switch/" + what, dict(body, idempotency_key="cut-%d-%d" % (self.port, self.serial))))
+                if replies[-1][0] != 200: break
+            at = time.monotonic()
+            if self.program() == number: return at
+            if at > end: self.bad("cut to %d: %r" % (number, replies))
+            time.sleep(0.1)
+
+    def program(self): return json.loads(self.http("GET", "/api/status", key="viewer")[1])["realized_program"]
+
+    def stop(self):
+        began = time.monotonic(); self.child.send_signal(signal.SIGTERM)
+        try: code = self.child.wait(20)
+        except subprocess.TimeoutExpired: self.bad("SIGTERM did not end the daemon in 20 s")
+        if code: self.bad("SIGTERM ended the daemon with %d" % code)
+        return time.monotonic() - began
+
+
+# ---- pixels ---------------------------------------------------------------
+def frame(path, at):
+    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", "%.3f" % at, "-i", path, "-frames:v", "1", "-vf", "scale=%d:%d" % (W, H), "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True)
+    return r.stdout if len(r.stdout) == W * H else None
+
+
+def ink(a):
+    """The box of what is not background, which a title input leaves black."""
+    lit = [i for i in range(0, W * H, 3) if a[i] > 60]
+    if len(lit) < 500: return None
+    xs, ys = [i % W for i in lit], [i // W for i in lit]
+    return min(xs), min(ys), max(xs) + 1, max(ys) + 1
+
+
+def differ(a, b, box):
+    """(mean difference, share of pixels off by more than 40) inside the box"""
+    total = loud = count = 0
+    for y in range(box[1], box[3]):
+        for p, q in zip(a[y * W + box[0]:y * W + box[2]], b[y * W + box[0]:y * W + box[2]]):
+            d = abs(p - q); total += d; loud += d > 40; count += 1
+    return total / count, loud / count
+
+
+def judge(p, record, holds, pairs, what):
+    """`holds` are (title, moment of the cut). The first cut away from the bars places the recording in time."""
+    if subprocess.run(["ffprobe", "-v", "error", record], capture_output=True, text=True).stderr: p.fail("ffprobe refuses the recording")
+    small = subprocess.run(["ffmpeg", "-v", "error", "-i", record, "-vf", "fps=20,scale=32:18", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+    means = [sum(small[i:i + 576]) / 576 for i in range(0, len(small), 576)]
+    first = next((i for i in range(4, len(means) - 4) if abs(means[i] - means[i - 1]) > 8 and min(means[i:i + 4]) < means[i - 1] - 6), None)
+    if first is None: p.fail("the recording never leaves the bars: %r" % [round(m) for m in means[:40]])
+    # The moment of the cut comes last in the pair, so the picture is a little later at most.
+    shots = {n: frame(record, first / 20 + (at - holds[0][1]) + 0.9) for n, at in holds}
+    if any(s is None for s in shots.values()): p.fail("the recording is shorter than the show")
+    worst, nearest = (0, 0), 255
+    for fed, typed in pairs:
+        box = ink(shots[typed])
+        if box is None: p.fail("title %d is not on Program" % typed)
+        mean, loud = differ(shots[fed], shots[typed], box); worst = max(worst, (mean, loud))
+        if mean > 1.5 or loud > 0.004: p.fail("title %d is not its twin %d: mean %.2f, %.2f%% loud, in %r" % (fed, typed, mean, 100 * loud, box))
+        for _, other in pairs:
+            if other != typed: nearest = min(nearest, differ(shots[fed], shots[other], box)[0])
+    if len(pairs) > 1 and nearest < 2 * max(worst[0], 0.5): p.fail("the judge cannot tell titles apart (%.2f against %.2f)" % (nearest, worst[0]))
+    p.passed("%s: %d titles filled by feeds match the ones typed by hand, on Program in FFmpeg's recording (mean difference at most %.2f of 255 with %.2f%% of pixels off by over 40; any other title differs by at least %.2f)" % (what, len(pairs), worst[0], 100 * worst[1], nearest))
+
+
+def on_air(d, order):
+    d.cut(1); time.sleep(1.5); holds = []
+    for number in order: holds.append((number, d.cut(number))); time.sleep(1.8)
+    return holds
+
+
+# ---- the show -------------------------------------------------------------
+def run(p):
+    p.daemons, p.said, p.keys = [], [], {role: secrets.token_hex(32) for role in ("operator", "viewer", "admin")}
+    try: show(p)
+    finally:
+        for d in p.daemons:
+            if d.child.poll() is None: d.child.kill(); d.child.wait()
+
+
+def show(p):
+    bundle = p.RUN + "/show.freemix"
+    Daemon.count = 0
+    d = Daemon(p, bundle)
+    typed = {}
+    for number, _, _, first, later in MAPPED:
+        typed[number + TWIN] = first
+        if later: typed[number + RESTARTED] = later
+    typed[26 + OPERATOR] = TYPED
+    for number in [m[0] for m in MAPPED] + sorted(typed):
+        d.agent("designs.create", {"title": str(number), "name": "Title %d" % number, "preset": "lower_third", "width": 1920, "height": 1080}, "edit")
+    for number, row in typed.items(): d.type(number, row)
+    d.stop()
+
+    base = {s["id"]: s for s in p.sources}
+    titles = [{"id": "m-" + name, "source": name, "input": n, "row": 0,
+               "fields": [{"field": i + 1, "column": c, "kind": "text"} for i, c in enumerate(columns)]} for n, name, columns, _, _ in MAPPED]
+    # Kept from the probe's file: a source whose address is private. Here nothing may read it.
+    inside = {"id": "inside", "https": {"url": "https://other.example.test/score.json"}, "format": "json", "interval_ms": 1000, "stale_ms": 4000}
+    titles.append({"id": "m-inside", "source": "inside", "input": 11 + TWIN, "row": 0, "fields": [{"field": 1, "column": "home", "kind": "text"}]})
+    config = p.SHARED + "/daemon-feeds.json"
+    with open(config, "w") as f: json.dump({"version": 1, "sources": [base[m[1]] for m in MAPPED] + [inside], "titles": titles}, f)
+    os.chmod(config, 0o600)
+
+    record = p.RUN + "/first.mp4"
+    d = Daemon(p, bundle, "--record-program", record, "--record-on-start", feeds=config)
+    p.irc.joined("fmplain"); p.irc.say("Hola \x02mundo\x02 \x0304rojo")
+    p.ws.ready(1); p.ws.send('{"home":"Web","score":4}')
+
+    def push(home, n):
+        body, stamp = p.score(home, n).encode(), int(time.time() * 1000)
+        mark = p.hmac.new(p.PUSH.encode(), b"freemix-data-push-v1\npush\n%d\n" % stamp + body, "sha256").hexdigest()
+        link = http.client.HTTPConnection("127.0.0.1", d.port, timeout=10)
+        link.request("POST", "/v1/data/push", body, {"X-FreeMix-Timestamp": str(stamp), "X-FreeMix-Signature": mark, "Content-Type": "application/json"})
+        r = link.getresponse(); text = r.read(); p.said.append(text.decode("utf-8", "replace")); return r.status
+    end = time.monotonic() + 90
+    while (code := push("Pushed", 3)) != 202:  # a push may not carry a stamp from before the start
+        if time.monotonic() > end: d.bad("a signed push got %d" % code)
+        time.sleep(1.1)
+    for number, _, _, first, _ in MAPPED: d.shows(number, first)
+    p.passed("daemon: HTTPS with a bearer, a signed push, PostgreSQL, SQLite, a workbook, IRC and WebSocket rows reach their titles")
+    if p.State.hits.get("other/score.json"): d.bad("a private address was read")
+    p.passed("daemon: an HTTPS source on a private address is never read")
+    holds = on_air(d, [n for m in MAPPED for n in (m[0], m[0] + TWIN)])
+
+    # ---- the desk: CLI and agent
+    text = d.feed("feed", "preview", "m-json", "1")
+    if "Second" not in text or d.words(11) != MAPPED[0][3]: d.bad("feed preview: " + text)
+    d.feed("feed", "row", "m-json", "1"); d.shows(11, ("Second", "77")); d.feed("feed", "previous", "m-json"); d.shows(11, MAPPED[0][3])
+    if "m-xlsx" not in d.feed("feeds", key="operator") or "xlsx" not in d.feed("feeds", "sources"): d.bad("the lists of feeds")
+    if d.cli("remote", "127.0.0.1:%d" % d.control, "feed", "row", "m-json", "1", key="operator", ok=False).strip(): d.bad("an operator may change a feed")
+    p.passed("CLI: feeds, feed preview, row and previous work over --control, and an operator's token changes nothing")
+    now = d.agent("show.get", {})
+    code = """const page = await fm.feeds.mappings({});
+const row = page.mappings.find(r => r.mapping === "m-json");
+const seen = await fm.data.preview({ mapping: "m-json", row: 1 });
+return { states: page.mappings.map(r => r.mapping + " " + r.state), fields: seen };"""
+    got = json.loads(d.cli("code", "--grant", "graphics-read", "--control", "127.0.0.1:%d" % d.control, "--eval", code))["result"]
+    if "m-json current" not in got["states"]: d.bad("agent session: %r" % got)
+    p.passed("agent: one Code Mode session lists the mappings and previews a row")
+
+    # ---- an operator's text wins, and the mapping waits
+    d.type(26, TYPED); p.sqlite("UPDATE game SET score=6 WHERE id=2;"); held = d.state("m-sqlite", "conflict")
+    if d.words(26) != TYPED: d.bad("the feed wrote over the operator")
+    time.sleep(1.2)  # the list of held mappings is saved within a second
+    took = d.stop(); judge(p, record, holds, [(m[0], m[0] + TWIN) for m in MAPPED], "first run")
+    p.passed("SIGTERM ends the daemon in %.1f s with exit code 0 while every source is live" % took)
+
+    # ---- the same again after a restart, with new rows waiting
+    p.put("/score.json", p.score(*[MAPPED[0][4][0], int(MAPPED[0][4][1])]), tag='"two"')
+    p.psql("UPDATE game SET score = 31 WHERE id = 1"); p.sqlite("UPDATE game SET home='Puma', score=7 WHERE id=2;")
+    record = p.RUN + "/second.mp4"
+    d = Daemon(p, bundle, "--record-program", record, "--record-on-start", feeds=config)
+    d.shows(11, MAPPED[0][4]); d.shows(21, MAPPED[2][4])
+    d.state("m-sqlite", "conflict"); time.sleep(2)
+    if d.words(26) != TYPED or d.rows()["m-sqlite"]["state"] != "conflict": d.bad("the held mapping wrote after the restart")
+    p.passed("restart: the feeds go on with the newest rows, and the held one still waits with the operator's text")
+    holds = on_air(d, [11, 11 + RESTARTED, 21, 21 + RESTARTED, 26, 26 + OPERATOR])
+    d.feed("feed", "resume", "m-sqlite", "revision:%s" % d.title(26)["titleRevision"]); d.shows(26, ("Puma", "7"))
+    p.passed("restart: resuming it from the CLI lets the row through")
+    shown = "".join(open("/proc/%d/%s" % (d.child.pid, "cmdline")).read() for _ in (0,)) + subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+    d.stop(); judge(p, record, holds, [(11, 11 + RESTARTED), (21, 21 + RESTARTED), (26, 26 + OPERATOR)], "second run")
+
+    # ---- secrets
+    places = 0
+    for folder in (bundle, p.RUN):
+        for at, _, names in os.walk(folder):
+            for name in names:
+                path = os.path.join(at, name)
+                if name.endswith((".mp4", ".log.irc")) or not os.path.isfile(path): continue
+                shown += open(path, "rb").read().decode("latin-1"); places += 1
+    shown += "".join(p.said) + open(config).read()
+    for name, value in {**p.SECRETS, **p.keys}.items():
+        if value in shown: p.fail("the secret %s was shown" % name)
+    p.passed("no secret or token is in ps, the project and its journal, the state folder, the logs or an answer (%d files, %d answers)" % (places, len(p.said)))

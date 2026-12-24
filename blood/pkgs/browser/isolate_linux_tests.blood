@@ -1,0 +1,121 @@
+namespace freemix.browser
+
+// The host's side of the Linux helper, over scripted pipes.
+
+priv fn linux_isolates(grant: BrowserGrant, settings: BrowserSettings) -> BrowserIsolates needs { std.sys.Fs, freemix.process.Processes }
+    fails { std.sys.IoError, BrowserIsolateError } {
+    std.sys.Fs.write_atomic("helper", b"fixture")?
+    let b = BrowserIsolates.new(BrowserProgram { path: "helper", stamp: std.sys.Fs.lstat("helper")? }, settings)
+    b.admit(grant)?
+    b.update(grant.input, true, false, 0)?
+    move b
+}
+
+priv fn setting(id: u64, name: str) -> Option<str> needs { HelperDesk } {
+    for row in HelperDesk.spec(id).env ?? [] { if strip_prefix_opt(row, "${name}=") is .Some(value) { return .Some(value) } }
+    .None
+}
+
+test "browser host: options name the engine, its memory, its sandbox and what a page keeps" {
+    let launch = BrowserLaunch.new()
+    for row in [("--browser-helper", "/opt/freemix-browser"), ("--allow-browser", "7=http://127.0.0.1:8080/a"), ("--browser-options", "7=private,keep"),
+        ("--browser-engine", "/usr/lib/chromium/chromium"), ("--browser-memory", "1024"), ("--browser-allow-host", "7=10.0.0.5:9000")] {
+        assert is_browser_option(row.0)
+        browser_option(mut launch, row.0, row.1)?
+    }
+    check_browser_launch(launch, true)?
+    assert launch.pages[0].keep && launch.engine == .Some("/usr/lib/chromium/chromium") && launch.memory == .Some(1_024) && !launch.bare()
+    for bad in [("--browser-engine", "/other"), ("--browser-memory", "2048"), ("--browser-allow-host", "7=10.0.0.5:0"), ("--browser-allow-host", "7=*.a.example:80")] {
+        let copy = launch.clone()
+        assert (try browser_option(mut copy, bad.0, bad.1)).is_err()
+    }
+    for bad in [("--browser-engine", "chromium"), ("--browser-memory", "100"), ("--browser-memory", "lots"), ("--browser-sandbox", "no")] {
+        let fresh = BrowserLaunch.new()
+        assert (try browser_option(mut fresh, bad.0, bad.1)).is_err()
+    }
+    let same = launch.clone()
+    browser_option(mut same, "--browser-sandbox", "required")?
+    assert !same.bare() && (try browser_option(mut same, "--browser-sandbox", "off")).is_err()
+    browser_option(mut launch, "--browser-sandbox", "off")?
+    assert launch.bare()
+    for word in ["--browser-engine", "--browser-memory", "--browser-sandbox", "keep"] { assert BROWSER_OPTION_HELP.contains(word) }
+}
+
+test "browser host: the helper learns its settings from its environment, and forget renews a kept profile" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let grant = test_grant(7)
+        grant.keep = true
+        let b = linux_isolates(grant, BrowserSettings { engine: .Some("/c"), space: "/show/browser-profiles", memory_mib: 512 })?
+        turns(mut b, 0)
+        assert setting(1, BROWSER_ENV_ENGINE) == .Some("/c") && setting(1, BROWSER_ENV_SPACE) == .Some("/show/browser-profiles")
+        assert setting(1, BROWSER_ENV_MEMORY) == .Some("512") && setting(1, BROWSER_ENV_PROFILE) == .Some("keep") && setting(1, BROWSER_ENV_SANDBOX).is_none()
+        say_ready(1, 31)
+        turns(mut b, 10)
+        assert b.status(7)?.state == .Loading
+        b.forget(7, 20)?
+        turns(mut b, 30)
+        // The old engine gets time to leave the profile.
+        assert HelperDesk.count() == 1 && HelperDesk.live() == 0
+        turns(mut b, 1_600)
+        assert HelperDesk.count() == 2 && setting(2, BROWSER_ENV_PROFILE) == .Some("renew")
+        assert b.status(7)?.fault.is_none()
+        HelperDesk.end(2)
+        turns(mut b, 1_700)
+        turns(mut b, 10_000)
+        assert HelperDesk.count() == 3 && setting(3, BROWSER_ENV_PROFILE) == .Some("keep")
+        assert refusal((try b.forget(8, 0))) == .Some(.Unknown { input: 8 })
+        assert b.shutdown()
+    }
+}
+
+test "browser host: only an accepted loss of the sandbox runs a bare page, and a page without its sound says so" {
+    for bare in [false, true] {
+        provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+            let b = linux_isolates(test_grant(7), BrowserSettings { bare })?
+            turns(mut b, 0)
+            assert setting(1, BROWSER_ENV_SANDBOX) == (if bare { .Some("off") } else { .None })
+            // Everything but the sandbox and sound.
+            say_ready(1, 31 - BROWSER_CAN_SANDBOX.to_u64() - BROWSER_CAN_AUDIO.to_u64())
+            turns(mut b, 10)
+            let status = b.status(7)?
+            if bare { assert status.state == .Loading && status.silent && status.fault.is_none() }
+            else { assert status.fault == .Some(.Unsandboxed) }
+            assert b.shutdown()
+        }
+    }
+}
+
+test "browser host: private opens the page's own port and named places, never the rest of the machine" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let grant = test_grant(7)
+        grant.url = "http://127.0.0.1:8080/a"
+        grant.allow_private = true
+        grant.hosts = ["10.0.0.5"]
+        grant.places = ["10.0.0.5:9000"]
+        let b = linux_isolates(grant, BrowserSettings {})?
+        turns(mut b, 0)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        let rows: Vec<(u32, str, str)> = [(0u32, "http://127.0.0.1:8080/a", "127.0.0.1"), (2, "http://127.0.0.1:8080/data.json", "127.0.0.1"), (2, "http://127.0.0.1:9000/", "127.0.0.1"),
+            (2, "ws://127.0.0.1:4455/", "127.0.0.1"), (2, "http://10.0.0.5:9000/x", "10.0.0.5"), (2, "http://10.0.0.5/x", "10.0.0.5"), (2, "http://10.0.0.6:9000/x", "10.0.0.6")]
+        for i in 0..rows.len() {
+            let (purpose, url, address) = rows[i].clone()
+            HelperDesk.say(1, test_ask(i + 1, purpose, url, [address])?)
+        }
+        for _ in 0..40 { turns(mut b, 20) }
+        assert verdicts(1) == [true, true, false, false, true, false, false].to_vec()
+        assert b.shutdown()
+    }
+    // Without the option even the page's own address is refused.
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = linux_isolates(test_grant(7), BrowserSettings {})?
+        turns(mut b, 0)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        HelperDesk.say(1, test_ask(1, 0, "https://overlay.example/live", ["127.0.0.1"])?)
+        HelperDesk.say(1, test_ask(2, 0, "https://overlay.example/live", ["169.254.169.254"])?)
+        for _ in 0..40 { turns(mut b, 20) }
+        assert verdicts(1) == [false, false].to_vec()
+        assert b.shutdown()
+    }
+}

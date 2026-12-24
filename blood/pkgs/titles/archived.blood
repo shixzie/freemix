@@ -2,8 +2,9 @@ namespace freemix.titles
 
 // Archived graphics formats. Nothing in such a file is ever run, and no name
 // or address it declares is ever opened. Static XAML becomes a title template
-// (`archived_xaml.blood`); SWF and FLV are only described
-// (`archived_media.blood`), because converting them would need a player.
+// (`archived_xaml.blood`), and so does the first frame of a Flash movie
+// (`swf_import.blood`). FLV is video: it is only described here
+// (`archived_media.blood`).
 
 /// Largest file the inspector accepts, of any format.
 pub const MAX_ARCHIVED_BYTES: u64 = 268_435_456
@@ -18,6 +19,10 @@ pub enum ArchivedError {
     Unsupported { detail: str }
     /// Larger than the importer or a title allows.
     Limit { detail: str }
+}
+
+pub fn ArchivedError.detail(e: ArchivedError) -> str {
+    match e { .Malformed { detail } | .Unsupported { detail } | .Limit { detail } => detail.clone() }
 }
 
 fn arch_bad(detail: str) -> ArchivedError { ArchivedError.Malformed { detail: detail.clone() } }
@@ -144,6 +149,8 @@ pub struct ArchivedTitle {
     pub placeholder: Option<Vec<u8>>
     pub fonts: Vec<ArchivedFont>
     pub report: ArchivedReport
+    /// The same title as a design, whose elements can be edited in the project.
+    pub design: Option<TitleDesign> = .None
 }
 
 /// The template with `uri` as the asset of every image field.
@@ -194,9 +201,10 @@ pub fn inspect_archived(data: [u8]) -> ArchivedReport fails { ArchivedError } {
     }
 }
 
-/// Makes a title from static XAML. Returns nothing partial on failure.
+/// Makes a title from static XAML or a movie's first frame. Returns nothing partial on failure.
 pub fn import_archived(data: [u8], options: ArchivedOptions) -> ArchivedTitle fails { ArchivedError } {
     let format = arch_known(data)?
+    if format == .Swf { return import_swf(data, SvgOptions { id: options.id, name: options.name.clone() }, TitleAssets.empty())? }
     if format != .Xaml { fail arch_no("${format.label()} files cannot become a title; inspect them instead") }
     let title = xaml_title(data, options)?
     if !title.report.importable { fail arch_no("the file has no static text, shape or picture to import") }

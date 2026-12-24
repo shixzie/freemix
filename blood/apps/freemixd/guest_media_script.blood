@@ -19,6 +19,10 @@ namespace freemixd_main
 // connection comes about, or it fails, the requests above go on under numbers
 // so high that the studio knows the page took the link back.
 //
+// A screen is shared over WebRTC only, and never without the guest: the producer's permission shows a
+// button, the browser then asks which screen, and nothing else starts it. It ends for good when the
+// guest or the browser stops it, or the permission ends or changes; then the guest must choose again.
+//
 // The studio's own sound and picture have a mark. When it changes, what still
 // waits to be played or shown here is dropped as well.
 priv const GUEST_MEDIA_SCRIPT: str = r##"
@@ -28,7 +32,7 @@ const PATH='/v1/guest/media/',KEY='X-FreeMix-Media',HEARS=1,SEES=2,PICTURE=8;
 const pause=ms=>new Promise(done=>setTimeout(done,ms));
 
 async function start(host){
-  const t=(en,sp)=>host.language==='es'?sp:en;
+  const t=host.t||((en,sp)=>host.language==='es'?sp:en);
   const began=performance.now();
   let key='',flags=0,over=false,tracks=host.tracks,good=began,trip=null,sent=0,counted=began,rate=null;
   let source=null,mic=null,heard=null,pcm=[],seen=null,screen=null,quality=.6,turn=0;
@@ -36,12 +40,14 @@ async function start(host){
   const carrying={sound:null,picture:null};
   // The number of the present permission, 0 before the first answer, and how
   // often sharing stopped without the studio having confirmed it.
-  const terms={sound:0,picture:0},cuts={sound:0,picture:0};
+  const terms={sound:0,picture:0,share:0},cuts={sound:0,picture:0,share:0};
   // The last mark of each return, and the worklet that plays the sound.
   const marks={sound:0,picture:0};
   let player=null;
   // WebRTC, while it carries this.
   let peer=null,senders={},wake=()=>{},numbers=null,first=1;
+  // The guest's screen while it is shared, and whether it may be.
+  let desk=null,mayShare=false;
   const audio=new AudioContext();
   // Never shown: the camera as it is, and the small copy that is sent.
   const camera=document.createElement('video'),small=document.createElement('canvas'),big=document.createElement('canvas');
@@ -50,6 +56,36 @@ async function start(host){
   button.type='button';
   button.textContent=t('Disconnect from the studio','Desconectar del estudio');
   button.onclick=()=>host.ended(t('Disconnected. Nothing is sent.','Desconectado. No se envía nada.'));
+
+  const sharing=document.createElement('button');
+  sharing.type='button';sharing.id='screenshare';sharing.hidden=true;
+  sharing.onclick=()=>{if(desk)unshare();else share();};
+
+  const sendsDesk=()=>!over&&!!desk&&desk.readyState==='live'&&mayShare&&terms.share>0&&cuts.share===0;
+  function label(){
+    sharing.hidden=!peer||!mayShare;
+    sharing.setAttribute('aria-pressed',desk?'true':'false');
+    sharing.textContent=desk?t('Stop sharing my screen','Dejar de compartir mi pantalla'):t('Share my screen','Compartir mi pantalla');
+  }
+  function unshare(){
+    if(!desk)return;
+    desk.onended=null;desk.stop();desk=null;
+    cuts.share++;
+    label();
+    if(peer){steer();tell();wake();}
+  }
+  async function share(){
+    let picked=null;
+    try{picked=(await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{max:10},width:{max:1280},height:{max:1280}},audio:false})).getVideoTracks()[0];}
+    catch(e){host.note(told=t('The screen is not shared.','La pantalla no se comparte.'));return;}
+    // The browser's question may have stood open for long.
+    if(over||!peer||!mayShare||desk){picked.stop();return;}
+    // Sharp text before smooth motion.
+    if('contentHint' in picked)picked.contentHint='detail';
+    picked.onended=unshare;
+    desk=picked;
+    label();steer();tell();
+  }
 
   const sendsSound=()=>!over&&!!tracks.audio&&tracks.audio.readyState==='live'&&(flags&HEARS)!==0&&terms.sound>0&&cuts.sound===0;
   const sendsPicture=()=>!over&&!!tracks.video&&tracks.video.readyState==='live'&&(flags&SEES)!==0&&terms.picture>0&&cuts.picture===0;
@@ -120,9 +156,10 @@ async function start(host){
     seen=null;camera.srcObject=null;
     audio.close().catch(()=>{});
     if(screen)for(const x of screen.getTracks())x.stop();
+    if(desk){desk.onended=null;desk.stop();desk=null;}
     if(peer)peer.close();
     wake();
-    button.remove();
+    button.remove();sharing.remove();
     // The page's own `fetch` is over by now. This one names only this link.
     if(key)fetch(PATH+'close',{method:'POST',headers:{'Content-Type':'application/json',[KEY]:key},body:'{}',keepalive:true,cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'}).catch(()=>{});
     key='';
@@ -130,7 +167,7 @@ async function start(host){
 
   /// In place of `apply` over WebRTC.
   function steer(){
-    for(const [kind,on,track] of [['audio',sendsSound(),tracks.audio],['video',sendsPicture(),tracks.video]]){
+    for(const [kind,on,track] of [['audio',sendsSound(),tracks.audio],['video',sendsPicture(),tracks.video],['share',sendsDesk(),desk]]){
       const want=on?track:null;
       if(senders[kind].track!==want)senders[kind].replaceTrack(want).catch(()=>{});
     }
@@ -147,6 +184,7 @@ async function start(host){
     let up=false;
     try{
       const a=mine.addTransceiver('audio',{direction:'sendrecv'}),v=mine.addTransceiver('video',{direction:'sendrecv'});
+      const d=mine.addTransceiver('video',{direction:'sendonly'});
       const stream=new MediaStream();
       mine.ontrack=e=>stream.addTrack(e.track);
       await mine.setLocalDescription(await mine.createOffer());
@@ -165,7 +203,7 @@ async function start(host){
         look();
       });
       if(up){
-        senders={audio:a.sender,video:v.sender};
+        senders={audio:a.sender,video:v.sender,share:d.sender};
         peer=mine;
         host.view.srcObject=stream;
         host.view.play().catch(()=>{});
@@ -194,17 +232,21 @@ async function start(host){
   async function follow(){
     let shaky=0,rounds=0;
     while(!over){
-      const said={sound:cuts.sound,picture:cuts.picture};
+      const said={sound:cuts.sound,picture:cuts.picture,share:cuts.share};
       let got=null,refusal='Network';
       try{
-        const r=await ask('rtc/state',{cut_sound:said.sound>0,cut_picture:said.picture>0}),body=await r.json();
+        const r=await ask('rtc/state',{cut_sound:said.sound>0,cut_picture:said.picture>0,cut_share:said.share>0}),body=await r.json();
         if(r.ok)got=body;else refusal=body.refusal||'Network';
       }catch(e){}
       if(over)return false;
       const now=performance.now();
       if(got){
         good=now;
-        cuts.sound-=said.sound;cuts.picture-=said.picture;
+        cuts.sound-=said.sound;cuts.picture-=said.picture;cuts.share-=said.share;
+        // Not our own doing, so the permission ended meanwhile, or is for another place now.
+        if(!got.shares||(got.share_term!==terms.share&&!said.share))unshare();
+        terms.share=got.share_term;
+        if(mayShare!==got.shares){mayShare=got.shares;label();}
         terms.sound=got.sound_term;terms.picture=got.picture_term;
         flags=got.flags;
         steer();
@@ -226,6 +268,7 @@ async function start(host){
     peer.onconnectionstatechange=null;
     peer.close();
     peer=null;numbers=null;sent=0;
+    unshare();mayShare=false;label();
     host.view.srcObject=null;host.view.hidden=true;
     terms.sound=terms.picture=0;flags=0;
   }
@@ -281,6 +324,7 @@ async function start(host){
     const list=[];
     if(sendsSound())list.push(t('microphone','micrófono'));
     if(sendsPicture())list.push(t('camera','cámara'));
+    if(sendsDesk())list.push(t('screen','pantalla'));
     const text=t('Connected to the studio. Sending: ','Conectado con el estudio. Enviando: ')+(list.join(', ')||t('nothing','nada'))+'.';
     if(text!==told)host.note(told=text);
   }
@@ -364,6 +408,7 @@ async function start(host){
     }
     good=performance.now();
     host.view.after(button);
+    button.after(sharing);
     // Not waited for: until then the page can already take tracks away.
     (async()=>{
       if(await direct()&&await follow())leave();

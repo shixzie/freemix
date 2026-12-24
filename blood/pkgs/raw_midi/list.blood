@@ -11,7 +11,7 @@ priv const RAW_MAX_NAME: u64 = 128
 priv const RAW_MAX_TEXT: u64 = 65_536
 
 /// Where the kernel shows them. Only evidence and tests use other folders.
-pub struct RawPlace { pub devices: str = "/dev/snd", pub cards: str = "/proc/asound" }
+pub struct RawPlace { pub devices: str = "/dev/snd", pub cards: str = "/proc/asound", pub hid: str = "/sys/class/hidraw", pub nodes: str = "/dev" }
 
 /// One direction of one device. `id` is the same whenever the device sits in the same place.
 @derive(Eq, Show)

@@ -145,8 +145,9 @@ priv fn picker_missing_text(state: ProjectPicker) -> freemix.ui.GuideText {
 priv fn picker_project_text(state: ProjectPicker) -> (freemix.ui.GuideText, str) {
     let .Some(project) = state.launcher.chosen else { return (freemix.ui.guide_text("No project is open.", "No hay un proyecto abierto."), "") }
     let name = project_plain(project.name)
-    let en = "${name}: ${project.inputs} inputs, revision ${project.revision}"
-    let es = "${name}: ${project.inputs} entradas, revisión ${project.revision}"
+    let inputs = freemix.ui.guide_count(project.inputs, "{n} input", "{n} inputs", "{n} entrada", "{n} entradas")
+    let en = "${name}: ${inputs.en}, revision ${project.revision}"
+    let es = "${name}: ${inputs.es}, revisión ${project.revision}"
     if project.interrupted {
         en.push(". The last write was interrupted; starting drops it")
         es.push(". La última escritura se interrumpió; al iniciar se descarta")
@@ -156,11 +157,13 @@ priv fn picker_project_text(state: ProjectPicker) -> (freemix.ui.GuideText, str)
 
 priv fn picker_copy_text(copy: freemix.studio.LauncherCopy) -> freemix.ui.GuideText {
     let mib = (copy.bytes + 1_048_575) / 1_048_576
-    let en = "${copy.files} files, ${mib} MiB."
-    let es = "${copy.files} archivos, ${mib} MiB."
+    let files = freemix.ui.guide_count(copy.files, "{n} file", "{n} files", "{n} archivo", "{n} archivos")
+    let en = "${files.en}, ${mib} MiB."
+    let es = "${files.es}, ${mib} MiB."
     if copy.left_out > 0 {
-        en.push(" ${copy.left_out} unknown entries were not copied.")
-        es.push(" No se copiaron ${copy.left_out} elementos desconocidos.")
+        let left = freemix.ui.guide_count(copy.left_out, "{n} unknown entry was not copied.", "{n} unknown entries were not copied.", "No se copió {n} elemento desconocido.", "No se copiaron {n} elementos desconocidos.")
+        en.push(" ${left.en}")
+        es.push(" ${left.es}")
     }
     freemix.ui.guide_text(en, es)
 }

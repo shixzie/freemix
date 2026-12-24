@@ -147,11 +147,26 @@ priv fn x_add_input(mut doc: Vec<XNode>, parent: u64, state: VmixCompatState, in
         }
     }
     for layer in input.layers {
-        let _ = x_add_node(mut doc, at, x_node_with_attrs("overlay",
+        let row = x_add_node(mut doc, at, x_node_with_attrs("overlay",
             x_attrs([("index", "${layer.index}"), ("key", vmix_uuid(layer.input))]), ""))
+        if layer.position is .Some(p) {
+            let _ = x_add_node(mut doc, row, x_node_with_attrs("position", x_attrs([
+                ("panX", vmix_millionths(p.pan_x)), ("panY", vmix_millionths(p.pan_y)), ("zoomX", vmix_millionths(p.zoom_x)),
+                ("zoomY", vmix_millionths(p.zoom_y)), ("x", "${p.x}"), ("y", "${p.y}"), ("width", "${p.width}"), ("height", "${p.height}"),
+            ]), ""))
+        }
+        if layer.crop is .Some(c) {
+            let _ = x_add_node(mut doc, row, x_node_with_attrs("crop", x_attrs([
+                ("X1", vmix_millionths(c.x1)), ("X2", vmix_millionths(c.x2)), ("Y1", vmix_millionths(c.y1)), ("Y2", vmix_millionths(c.y2)),
+            ]), ""))
+        }
     }
     if !input.items.is_empty() {
-        let list = x_add_leaf(mut doc, at, "list", "")
+        // Clients read these three without looking whether they are there.
+        let list = x_add_node(mut doc, at, x_node_with_attrs("list", x_attrs([
+            ("totalPosition", "${input.total_position_ms}"), ("totalRemaining", "${input.total_duration_ms.saturating_sub(input.total_position_ms)}"),
+            ("totalDuration", "${input.total_duration_ms}"),
+        ]), ""))
         for item in input.items {
             let attrs: Vec<XAttr> = []
             if item.selected { attrs.push(x_attr_pair("selected", "true")) }
@@ -162,8 +177,9 @@ priv fn x_add_input(mut doc: Vec<XNode>, parent: u64, state: VmixCompatState, in
     if input.replay is .Some(deck) {
         let first = if state.decks.is_empty() { deck } else { state.decks[0] }
         let second = if state.decks.len() < 2 { VmixReplayDeck { camera: first.camera } } else { state.decks[1] }
+        // FreeMix has one list of events, so both decks play from list 1.
         let _ = x_add_node(mut doc, at, x_node_with_attrs("replay", x_attrs([
-            ("live", vmix_flag(deck.live)), ("recording", vmix_flag(state.replay_recording)), ("channelMode", "AB"),
+            ("live", vmix_flag(deck.live)), ("recording", vmix_flag(state.replay_recording)), ("channelMode", vmix_replay_channel(state.presets)),
             ("events", "1"), ("eventsA", "1"), ("eventsB", "1"),
             ("cameraA", "${first.camera}"), ("cameraB", "${second.camera}"),
             ("speed", vmix_millionths(deck.speed_milli.to_i64() * 1_000)),
@@ -171,6 +187,8 @@ priv fn x_add_input(mut doc: Vec<XNode>, parent: u64, state: VmixCompatState, in
         ]), ""))
     }
 }
+
+priv fn vmix_replay_channel(presets: VmixPresets) -> str { match presets.replay_channel { 0 => "A", 1 => "B", _ => "AB" } }
 
 priv fn x_ordinal(state: VmixCompatState, input: Option<freemix.protocol.WireInputId>) -> str {
     match input {
@@ -194,6 +212,8 @@ priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
         if row.mix is .Some(mix) { attrs.push(x_attr_pair("mix", "${mix}")) }
         let _ = x_add_node(mut doc, outputs, x_node_with_attrs("output", attrs, ""))
     }
+    // vMix 29 lists 16 channels. FreeMix has eight and lists only those: the
+    // functions reach no more either, and no client needs the empty rows.
     let overlays = x_add_leaf(mut doc, 0, "overlays", "")
     for index in 0..state.overlays.len() {
         let _ = x_add_node(mut doc, overlays,
@@ -222,6 +242,8 @@ priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
         let _ = x_add_leaf(mut doc, at, "preview", x_ordinal(state, mix.preview))
         let _ = x_add_leaf(mut doc, at, "active", x_ordinal(state, mix.program))
     }
+    // Without solo and sendToMaster of a bus and the headphone level, which
+    // FreeMix does not have. A preset is left out too: no path is given away.
     let audio = x_add_leaf(mut doc, 0, "audio", "")
     for row in state.buses {
         let name = if row.bus == 0 { "master" } else { "bus${vmix_bus_letter(row.bus)}" }
@@ -229,10 +251,6 @@ priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
             ("volume", vmix_float(vmix_gain(row.gain_millidb) * 100.0)), ("muted", vmix_flag(row.muted)),
             ("meterF1", vmix_millionths(row.meter.left.to_i64())), ("meterF2", vmix_millionths(row.meter.right.to_i64())),
         ])
-        if row.bus > 0 {
-            attrs.push(x_attr_pair("solo", "False"))
-            attrs.push(x_attr_pair("sendToMaster", "False"))
-        }
         let _ = x_add_node(mut doc, audio, x_node_with_attrs(name, attrs, ""))
     }
     let dynamic = x_add_leaf(mut doc, 0, "dynamic", "")

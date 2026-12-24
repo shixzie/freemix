@@ -68,6 +68,8 @@ priv struct PictureEntry {
     job: PictureJob
     step: PictureStep
     key: str = ""
+    /// Of the unpacked picture that `key` names.
+    size: u64 = 0
     blocked: bool = false
     failures: u32 = 0
     retry_ms: u64 = 0
@@ -289,6 +291,7 @@ pub fn PictureCache.finish(mut c: PictureCache, id: str, result: Result<Picture,
                     c.pictures.insert(key.clone(), StoredPicture { picture: picture.clone(), used: c.turn })
                 }
                 entry.key = key
+                entry.size = size
                 entry.step = .Done
                 entry.failures = 0
                 entry.retry_ms = 0
@@ -311,3 +314,29 @@ pub fn PictureCache.finish(mut c: PictureCache, id: str, result: Result<Picture,
 
 /// Keeps exactly these pictures from being dropped, in place of the last ones.
 pub fn PictureCache.pin(mut c: PictureCache, keys: Vec<str>) { c.pinned = keys.clone() }
+
+/// The key and unpacked size of a picture that was read, or `None`. Asks for
+/// nothing.
+pub fn PictureCache.known(c: PictureCache, account: str, source: PictureSource) -> Option<(str, u64)> {
+    let .Some(entry) = c.entries.get_view(picture_id(account, source)) else { return .None }
+    if !(entry.step is .Done) || entry.key.is_empty() { return .None }
+    .Some((entry.key.clone(), entry.size))
+}
+
+/// Puts back a picture of an earlier run. `want` still judges its address, so
+/// one that is no longer allowed is not shown. False if there is no room.
+pub fn PictureCache.restore(mut c: PictureCache, kept: KeptPicture, picture: Picture) -> bool {
+    let size = picture.rgba.len()
+    if c.entries.len() >= c.limits.max_entries { return false }
+    if !c.pictures.contains(kept.key) {
+        if !picture_room(mut c, size, 0) { return false }
+        c.bytes += size
+        c.pictures.insert(kept.key.clone(), StoredPicture { picture: picture.clone(), used: c.turn })
+    }
+    let id = picture_id(kept.account, kept.source)
+    c.entries.insert(id.clone(), PictureEntry {
+        job: PictureJob { id, account: kept.account.clone(), source: kept.source.clone(), hosts: [] }
+        step: .Done, key: kept.key.clone(), size, used: c.turn
+    })
+    true
+}

@@ -52,6 +52,7 @@ pub fn ReelClipEdit.is_valid(e: ReelClipEdit) -> bool {
 pub fn ReelSpec.without_ids(spec: ReelSpec) -> ReelSpec {
     let out = spec.clone()
     for c in mut out.clips { c.id = .None }
+    if spec.music is .Some(m) { out.music = .Some(ReelMusic { id: .None, ..m.clone() }) }
     out
 }
 

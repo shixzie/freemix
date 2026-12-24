@@ -15,6 +15,9 @@ pub enum WebkitEvent {
     Unfit
     /// A document wants to load. `opens` is a new window or a download.
     Action { ticket: u64, url: str, main: bool, opens: bool }
+    /// Any request at all, from an engine that holds every one of them.
+    /// `purpose` is that of BROWSER_IN_ASK: 0, 1 or 2.
+    Request { ticket: u64, url: str, purpose: u32 }
     /// `status` is zero when it is not HTTP.
     Response { ticket: u64, main: bool, status: u64, shown: bool }
     Started { page: u64 }
@@ -23,6 +26,8 @@ pub enum WebkitEvent {
     Failed { page: u64 }
     /// Premultiplied BGRA of the size last asked for, or None after an error.
     Picture { pixels: Option<Vec<u8>> }
+    /// Straight RGBA of that size, which differs from the one before.
+    Straight { pixels: Vec<u8> }
     /// The page's process ended.
     Gone
 }
@@ -72,7 +77,7 @@ pub enum WebkitExit {
     /// The test page looked wrong, or had an interface that skips the proxy.
     PageUnsafe
     Timeout
-    /// The host wants the page's sound, or approval of every single request.
+    /// The host grants the other way of asking for approval.
     Unsupported
 }
 
@@ -90,6 +95,8 @@ priv const WEBKIT_TEST_MS: u64 = 10_000
 priv const WEBKIT_ASK_MS: u64 = 10_000
 priv const WEBKIT_SHOT_MS: u64 = 5_000
 priv const WEBKIT_HELD: u64 = 64
+/// Pages ask for many things at once, and nothing else limits them here.
+priv const WEBKIT_HELD_REQUESTS: u64 = 1_024
 priv const WEBKIT_BACKLOG: u64 = 1_048_576
 
 /// The left half stays clear. The right half is painted only by a page whose
@@ -110,7 +117,19 @@ priv struct HeldAction {
     since_ms: u64
 }
 
+/// What the engine under the helper can do.
+@derive(Copy, Eq, Show)
+pub struct WebkitWays {
+    /// It reports every request as a `Request`, redirects included, so the host
+    /// can approve each. The proxy then also asks about each connection, which
+    /// covers WebSockets, and leaves private addresses to the host's judgement.
+    pub holds: bool = false
+    /// Its pages run in the engine's sandbox.
+    pub sandbox: bool = true
+}
+
 pub struct WebkitHelper {
+    priv ways: WebkitWays = WebkitWays {}
     priv stage: WebkitStage = .Preparing
     priv stage_ms: u64
     priv begun_ns: u64
@@ -140,11 +159,11 @@ pub struct WebkitHelper {
     priv scratch: Vec<u8> = Vec.zeroed_u8(65_536)
 }
 
-pub fn WebkitHelper.start() -> WebkitHelper needs { WebkitEngine, WebkitHost, std.sys.Random } fails { WebkitExit } {
+pub fn WebkitHelper.start(ways: WebkitWays = WebkitWays {}) -> WebkitHelper needs { WebkitEngine, WebkitHost, std.sys.Random } fails { WebkitExit } {
     let .Some(secret) = webkit_secret() else { fail WebkitExit.Engine }
     WebkitEngine.begin(secret)
     let now = WebkitHost.now_ns()
-    WebkitHelper { proxy: WebkitProxy { secret }, stage_ms: now / NS_PER_MS, begun_ns: now }
+    WebkitHelper { ways, proxy: WebkitProxy { secret, holds: ways.holds }, stage_ms: now / NS_PER_MS, begun_ns: now }
 }
 
 priv fn webkit_post(mut h: WebkitHelper, kind: u32, body: [u8]) {
@@ -192,12 +211,16 @@ priv fn hold_action(mut h: WebkitHelper, ticket: u64, address: str, main: bool, 
         WebkitEngine.decide(ticket, true)
         return true
     }
+    hold_url(mut h, ticket, address, if !main { 2 } else if h.arriving { 1 } else { 0 }, now_ms)
+}
+
+priv fn hold_url(mut h: WebkitHelper, ticket: u64, address: str, purpose: u32, now_ms: u64) -> bool needs { WebkitNet } {
     let url = NormalizedUrl.parse(address, DEFAULT_MAX_URL_BYTES) catch { _ => return false }
-    if !web_document(url) || h.held.len() >= WEBKIT_HELD { return false }
+    if !web_document(url) || h.held.len() >= (if h.ways.holds { WEBKIT_HELD_REQUESTS } else { WEBKIT_HELD }) { return false }
     let .Some(host) = url.host() else { return false }
-    if webkit_direct_host(host) || !connection_host(host) { return false }
-    let purpose: u32 = if !main { 2 } else if h.arriving { 1 } else { 0 }
-    let item = HeldAction { ticket, url: url.as_str(), purpose, main, since_ms: now_ms }
+    // The host sees such a request whole and judges it by its own grant.
+    if !h.ways.holds && (webkit_direct_host(host) || !connection_host(host)) { return false }
+    let item = HeldAction { ticket, url: url.as_str(), purpose, main: purpose < 2, since_ms: now_ms }
     if host.ip() is .Some(ip) {
         h.held.push(item)
         ask_held(mut h, h.held.len() - 1, [ip])
@@ -226,7 +249,7 @@ priv fn step_held(mut h: WebkitHelper, now_ms: u64) needs { WebkitEngine, Webkit
                 .Done { addresses } => {
                     WebkitNet.forget(lookup)
                     h.held[i].lookup = .None
-                    if !public_addresses(addresses) {
+                    if addresses.is_empty() || (!h.ways.holds && !public_addresses(addresses)) {
                         refuse_held(mut h, i)
                         continue
                     }
@@ -274,7 +297,9 @@ priv fn take_order(mut h: WebkitHelper, record: WebkitRecord, now_ms: u64)
     needs { WebkitEngine, WebkitNet } fails { WebkitExit } {
     if h.stage != .Waiting && h.stage != .Running { fail WebkitExit.Protocol }
     if record.order is .Configure(setup) {
-        if setup.audio || !setup.connections { fail WebkitExit.Unsupported }
+        // Sound may be granted, but no engine here captures it. The host knows
+        // that from the abilities and says that the page is silent.
+        if setup.connections == h.ways.holds { fail WebkitExit.Unsupported }
         if h.setup is .Some(before) {
             // Only its look may change while the helper runs.
             let same = WebkitSetup { zoom: setup.zoom, css: setup.css.clone(), ..before }
@@ -336,18 +361,19 @@ priv fn read_host(mut h: WebkitHelper, now_ms: u64) needs { WebkitEngine, Webkit
 priv fn near(a: u8, b: u8) -> bool { a <= b.saturating_add(12) && b <= a.saturating_add(12) }
 
 /// Whether the test page was painted, and whether its clear half stayed clear.
-priv fn judge_test(pixels: [u8]) -> (bool, bool) {
+priv fn judge_test(pixels: [u8], blue: u64 = 0) -> (bool, bool) {
     if pixels.len() != WEBKIT_TEST_WIDTH * WEBKIT_TEST_HEIGHT * 4 { return (false, false) }
     let row = 16 * WEBKIT_TEST_WIDTH * 4
     let left = row + 16 * 4
     let right = row + 48 * 4
-    let painted = near(pixels[right], 224) && near(pixels[right + 1], 96) && near(pixels[right + 2], 16) && pixels[right + 3] == 255
+    let painted = near(pixels[right + blue], 224) && near(pixels[right + 1], 96) && near(pixels[right + 2 - blue], 16) && pixels[right + 3] == 255
     (painted, pixels[left + 3] == 0)
 }
 
 priv fn webkit_ready(mut h: WebkitHelper, clear: bool, now_ms: u64) {
-    // Never BROWSER_CAN_ASK: WebKit shows no single request of an https page.
-    let can = BROWSER_CAN_SANDBOX | BROWSER_CAN_INTERACT | BROWSER_CAN_ASK_CONNECTION
+    // WebKit shows no single request of an https page, so it never says ASK.
+    let can = BROWSER_CAN_INTERACT | (if h.ways.holds { BROWSER_CAN_ASK } else { BROWSER_CAN_ASK_CONNECTION })
+    if h.ways.sandbox { can |= BROWSER_CAN_SANDBOX }
     if clear { can |= BROWSER_CAN_ALPHA }
     h.proxy.probing = false
     h.visible = false
@@ -355,10 +381,11 @@ priv fn webkit_ready(mut h: WebkitHelper, clear: bool, now_ms: u64) {
     webkit_post(mut h, BROWSER_IN_READY, webkit_pair(BROWSER_WIRE_VERSION.to_u64(), can.to_u64()))
 }
 
-priv fn take_picture(mut h: WebkitHelper, pixels: Option<Vec<u8>>, now_ns: u64) fails { WebkitExit } {
+/// `p` is empty when the engine had nothing new.
+priv fn take_picture(mut h: WebkitHelper, p: [u8], now_ns: u64, straight: bool = false) fails { WebkitExit } {
     let taken = h.shot.take()
     if h.stage == .PageTest {
-        let (painted, clear) = match pixels { .Some(p) => judge_test(p), .None => (false, false) }
+        let (painted, clear) = if p.is_empty() { (false, false) } else { judge_test(p, if straight { 2 } else { 0 }) }
         if painted {
             webkit_ready(mut h, clear, now_ns / NS_PER_MS)
             return
@@ -370,14 +397,14 @@ priv fn take_picture(mut h: WebkitHelper, pixels: Option<Vec<u8>>, now_ns: u64) 
         return
     }
     let .Some(setup) = h.setup.clone() else { return }
-    let .Some(p) = pixels else { return }
+    if p.is_empty() { return }
     if taken != .Some(h.generation) || !h.visible || p.len() != setup.width * setup.height * 4 { return }
     // The host keeps the last picture, so an unchanged one is not sent.
-    if h.last.len() == p.len() && std.bytes.cmp(h.last, p) == .Equal { return }
+    if !straight && h.last.len() == p.len() && std.bytes.cmp(h.last, p) == .Equal { return }
     h.sequence += 1
     let duration = setup.rate_den * 1_000_000_000 / setup.rate_num
-    webkit_frame(mut h.outbox, h.generation, p, h.sequence, now_ns - h.begun_ns, std.num.max<u64>(duration, 1))
-    h.last = p.clone()
+    webkit_frame(mut h.outbox, h.generation, p, h.sequence, now_ns - h.begun_ns, std.num.max<u64>(duration, 1), if straight { 0 } else { 3 })
+    if !straight { h.last = p.to_vec() }
 }
 
 priv fn take_action(mut h: WebkitHelper, ticket: u64, url: str, main: bool, opens: bool, now_ms: u64)
@@ -400,6 +427,17 @@ priv fn take_action(mut h: WebkitHelper, ticket: u64, url: str, main: bool, open
     if main && !opens { webkit_outcome(mut h, true) }
 }
 
+priv fn take_request(mut h: WebkitHelper, ticket: u64, url: str, purpose: u32, now_ms: u64)
+    needs { WebkitEngine, WebkitNet } {
+    if h.stage == .ProxyTest {
+        WebkitEngine.decide(ticket, purpose == 0 && url == "http://${WEBKIT_PROBE_HOST}/")
+        return
+    }
+    if h.ways.holds && h.stage == .Running && hold_url(mut h, ticket, url, purpose, now_ms) { return }
+    WebkitEngine.decide(ticket, false)
+    if purpose < 2 && h.stage == .Running { webkit_outcome(mut h, true) }
+}
+
 priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
     needs { WebkitEngine, WebkitNet } fails { WebkitExit } {
     let now_ms = now_ns / NS_PER_MS
@@ -410,6 +448,7 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
             h.page = WebkitEngine.load("http://${WEBKIT_PROBE_HOST}/")
         }
         .Unfit => fail WebkitExit.Engine,
+        .Request { ticket, url, purpose } => take_request(mut h, ticket, url, purpose, now_ms),
         .Action { ticket, url, main, opens } => take_action(mut h, ticket, url, main, opens, now_ms),
         .Response { ticket, main, status, shown } => {
             // An error page must not go on air. The host tries again later.
@@ -444,7 +483,11 @@ priv fn take_event(mut h: WebkitHelper, event: WebkitEvent, now_ns: u64)
                 webkit_outcome(mut h, true)
             }
         }
-        .Picture { pixels } => take_picture(mut h, pixels, now_ns)?,
+        .Picture { pixels } => match pixels {
+            .Some(p) => take_picture(mut h, p, now_ns)?,
+            .None => take_picture(mut h, [], now_ns)?,
+        },
+        .Straight { pixels } => take_picture(mut h, pixels, now_ns, true)?,
         .Gone => {
             if h.stage != .Running { fail WebkitExit.Engine }
             leave_page(mut h)
@@ -480,7 +523,10 @@ priv fn pass_notes(mut h: WebkitHelper) {
     std.mem.swap(mut notes, mut h.proxy.notes)
     for note in notes {
         match note {
-            .Ask { id, url, addresses } => webkit_post(mut h, BROWSER_IN_ASK, webkit_ask_body(id, 3, url, addresses)),
+            .Ask { id, url, addresses } => {
+                let purpose: u32 = if h.ways.holds { 2 } else { 3 }
+                webkit_post(mut h, BROWSER_IN_ASK, webkit_ask_body(id, purpose, url, addresses))
+            }
             .Spent { id, bytes } => {
                 let body: Vec<u8> = []
                 body.push_u64_le(id)
@@ -535,8 +581,9 @@ pub fn WebkitHelper.turn(mut h: WebkitHelper) needs { WebkitEngine, WebkitNet, W
 }
 
 /// Runs until the host closes the pipe or something is wrong.
-pub fn run_webkit_helper() -> WebkitExit needs { WebkitEngine, WebkitNet, WebkitHost, std.sys.Random } {
-    let h = WebkitHelper.start() catch { reason => return reason }
+pub fn run_webkit_helper(ways: WebkitWays = WebkitWays {}) -> WebkitExit
+    needs { WebkitEngine, WebkitNet, WebkitHost, std.sys.Random } {
+    let h = WebkitHelper.start(ways) catch { reason => return reason }
     loop {
         if (try h.turn()) is .Err(reason) { break reason }
         continue

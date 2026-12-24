@@ -29,7 +29,7 @@ priv fn variant(rung: u64) -> RenditionVariant {
 
 test "renditions live: the master playlist carries what a player chooses by" {
     let (peak, average) = rendition_rates(1000, 128, 2)
-    assert (peak, average) == (2_380_800, 1_280_800)
+    assert (peak, average) == (1_830_800, 1_280_800)
     // A long segment dilutes one buffer.
     assert rendition_rates(1000, 128, 10).0 < peak
     let low = variant(0)

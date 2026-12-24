@@ -209,6 +209,10 @@ pub fn Replica.apply_mix_status(mut replica: Replica, report: freemix.protocol.M
     updated.frame = report.frame
     updated.secondary_mix_states = report.states.clone()
     updated.stingers = report.stingers.clone()
+    if report.starts is .Some(now) && replica.playlist.times is .Some(times) {
+        let fresh = times.clone()
+        if fresh.sample(now, updated.frame_rate) { replica.playlist.times = .Some(move fresh) }
+    }
     replica.snapshot = .Some(move updated)
     true
 }
@@ -281,7 +285,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
         .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } | .MicAutomixChanged { history, .. }
         | .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. }
         | .VirtualSetChanged { history, .. } | .SceneLifecycleChanged { history, .. } | .GradeChanged { history, .. }
-        | .DspChanged { history, .. } | .TriggerEditChanged { history, .. } | .DrawDeskChanged { history, .. } => {
+        | .DspChanged { history, .. } | .AudioRoutesChanged { history, .. } | .TriggerEditChanged { history, .. } | .DrawDeskChanged { history, .. } => {
             snapshot.edit_history = history
             replica.last_edit_history = .Some(history)
         }
@@ -603,7 +607,7 @@ priv fn is_projection(kind: str) -> bool {
         "input_order_changed" | "input_renamed" | "input_added" | "input_removed" | "input_lifecycle_changed"
         | "shortcut_changed" | "scene_layout_changed" | "title_changed" | "mixer_changed" | "mic_automix_changed"
         | "plugin_desk_changed" | "animation_changed" | "virtual_set_changed"
-        | "scene_lifecycle_changed" | "grade_changed" | "dsp_changed" | "trigger_edit_changed" | "draw_desk_changed" | "cue_changed"
+        | "scene_lifecycle_changed" | "grade_changed" | "dsp_changed" | "audio_routes_changed" | "trigger_edit_changed" | "draw_desk_changed" | "cue_changed"
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"

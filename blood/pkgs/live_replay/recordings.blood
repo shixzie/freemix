@@ -60,6 +60,7 @@ priv fn with_angles(w: Worker, action: ReplayAction) -> ReplayAction {
             .SetPlaylist { deck, items: next }
         }
         .SetReel { id, name, timeline } => .SetReel { id, name: name.clone(), timeline: angled_reel(events, timeline) },
+        .SetReelMusic { id, name, timeline, music } => .SetReelMusic { id, name: name.clone(), timeline: angled_reel(events, timeline), music: music.clone() },
         .EditReel { id, base, name, timeline } => .EditReel { id, base, name: name.clone(), timeline: angled_reel(events, timeline) },
         _ => action.clone(),
     }
@@ -156,6 +157,83 @@ priv fn recorded_file(mut w: Worker, m: freemix.record.SessionManifest, dir: str
     .Some(r)
 }
 
+/// The sheets of direct recordings that belong to a session, with their directories.
+priv fn direct_sheets(dirs: Vec<str>, session: str) -> Vec<(str, freemix.record.ArrivalSheet)> needs { std.sys.Fs } {
+    let out: Vec<(str, freemix.record.ArrivalSheet)> = []
+    for dir in dirs {
+        let .Ok(names) = (try std.sys.Fs.list(dir)) else { continue }
+        for n in names {
+            if !n.name.ends_with(freemix.record.ARRIVAL_SUFFIX) || out.len() >= 64 { continue }
+            let path = "${dir}/${n.name}"
+            let .Ok(st) = (try std.sys.Fs.lstat(path)) else { continue }
+            if st.kind != .File || st.len > 4096 { continue }
+            let read: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(text) = read else { continue }
+            let .Some(s) = freemix.record.read_arrival_sheet(text) else { continue }
+            if s.session == session && freemix.record.arrival_sheet_path(s.file) == n.name { out.push((dir.clone(), s.clone())) }
+        }
+    }
+    out
+}
+
+/// A direct recording as far as its arrivals have been measured. Its end is not the file's.
+priv fn direct_file(mut w: Worker, m: freemix.record.SessionManifest, dir: str, s: freemix.record.ArrivalSheet) -> Option<freemix.replay.RecordingRef>
+    needs { std.sys.Fs } {
+    let start_us = s.start_us() ?? return .None
+    let path = "${dir}/${s.file}"
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
+    let .Some(id) = st.file_id() else { return .None }
+    if st.kind != .File { return .None }
+    let .Some(movie) = follow_movie(mut w, path, st) else { return .None }
+    if movie.frames < s.pictures { return .None }
+    let second = m.fps_den * 1_000_000
+    // To the nearest frame; `uncertain_frames` has the rest.
+    let early = start_us < 0
+    let near = ((if early { -start_us } else { start_us }).to_u64() * m.fps_num + second / 2) / second
+    let have = s.length_us * m.fps_num / second
+    if early && near >= have || have == 0 { return .None }
+    let start = if early { 0u64 } else { near }
+    let skip = if early { near } else { 0u64 }
+    .Some(freemix.replay.RecordingRef {
+        segment: freemix.replay.SegmentId { value: 0 }, input: s.input, session: m.session.clone(), reel: "DIR${s.input}", path
+        volume: id.dev, file: id.low, file_high: id.high, codec: movie.codec.clone(), width: s.width, height: s.height
+        fps_num: m.fps_num, fps_den: m.fps_den, zero_ns: ((m.start_unix_ms ?? return .None) * 1_000_000).to_i64()
+        zero_timecode: freemix.record.timecode_number(m.start_timecode, m.fps_num, m.fps_den) ?? 0
+        start, end: start + have - skip, bytes: movie.at, gaps: [], skip: if skip > 0 { .Some(skip) } else { .None }
+        loose: .Some(std.num.min<u64>(s.uncertain_frames(m.fps_num, m.fps_den), 1_000_000).to_u32())
+    })
+}
+
+/// An input that has no camera recording, but whose own packets were stored. Such a file is used only when the
+/// operator said how late its pictures are, and only while what was measured keeps it near enough.
+priv fn direct_part(mut w: Worker, m: freemix.record.SessionManifest, input: u64, from: u64, to: u64) -> RecordedPart needs { std.sys.Fs } {
+    let any = false
+    let why = "input ${input} was not recorded all of that time"
+    for (dir, s) in direct_sheets(w.config.store.recordings, m.session) {
+        if s.input != input { continue }
+        any = true
+        if s.delay_ms is .None {
+            why = "input ${input} was only recorded directly, and nobody said how late its pictures are; see --record-direct-delay"
+            continue
+        }
+        let .Some(r) = direct_file(mut w, m, dir, s) else {
+            if !s.finished { return .Later }
+            continue
+        }
+        if r.start > from { continue }
+        if r.end < to {
+            if !s.finished { return .Later }
+            continue
+        }
+        if (r.loose ?? 0) > freemix.replay.MAX_LOOSE_FRAMES {
+            why = "the direct recording of input ${input} may be ${r.loose ?? 0} frames off, which is too uncertain"
+            continue
+        }
+        return .Files([r])
+    }
+    .Lacking(if any { why } else { "input ${input} was not recorded in this session" })
+}
+
 /// The files of one input that show all of `[from, to)`.
 priv fn recorded_part(mut w: Worker, m: freemix.record.SessionManifest, dir: str, input: u64, from: u64, to: u64) -> RecordedPart
     needs { std.sys.Fs } {
@@ -176,7 +254,8 @@ priv fn recorded_part(mut w: Worker, m: freemix.record.SessionManifest, dir: str
     }
     if at >= to && files.len() > 0 { return .Files(files) }
     if growing { return .Later }
-    .Lacking(if any { "input ${input} was not recorded all of that time" } else { "input ${input} was not recorded in this session" })
+    if !any { return direct_part(mut w, m, input, from, to) }
+    .Lacking("input ${input} was not recorded all of that time")
 }
 
 /// Finds the frames of a range, or `NotYet` while a recorder still has to write them.
@@ -201,6 +280,9 @@ priv fn capture_recorded(mut w: Worker, ask: RecordedEvent) -> ReplayDone needs 
     for f in m.files {
         reach = std.num.max<u64>(reach, f.end ?? f.gaps_known_to)
         if ask.inputs.is_empty() && f.role is .Iso { input, .. } && !inputs.contains(input) { inputs.push(input) }
+    }
+    if ask.inputs.is_empty() {
+        for (_, s) in direct_sheets(w.config.store.recordings, m.session) { if s.delay_ms is .Some(_) && !inputs.contains(s.input) { inputs.push(s.input) } }
     }
     // The label comes back every day. The newest one that is recorded is meant.
     while from + day + length <= reach { from += day }
@@ -260,6 +342,18 @@ priv fn serve_captures(mut w: Worker, now_ns: u64)
         report_view(mut w, now_ns, true)
         ReplayFeed.finish(c.ticket, match got { .Ok(d) => .Done(d), .Err(e) => .Failed(e) })
     }
+}
+
+/// Angles of an event whose place in time is only known to within some frames.
+priv fn loose_angles(recordings: Vec<freemix.replay.RecordingRef>, e: freemix.replay.ReplayEvent) -> Vec<freemix.protocol.ReplayLooseAngle> {
+    let out: Vec<freemix.protocol.ReplayLooseAngle> = []
+    for r in recordings {
+        let .Some(frames) = r.loose else { continue }
+        let .Some(camera) = freemix.replay.recorded_camera(r.input) else { continue }
+        if !e.has_angle(camera) || !r.range().overlaps(e.timeline) || (out.any { x => x.angle.value == r.input }) { continue }
+        out.push(freemix.protocol.ReplayLooseAngle { angle: freemix.protocol.WireInputId { value: r.input }, frames })
+    }
+    out
 }
 
 priv fn recorded_label(r: freemix.replay.RecordingRef, day: u64, at_ns: i64) -> str {

@@ -1,0 +1,25 @@
+namespace freemix.titles
+
+priv fn sh_check(inner: str) {
+    let _ = try check_svg_layer("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 9'>${inner}</svg>")
+}
+
+test "hostile: a hash colour with anything but hex digits is no colour" {
+    for word in ["#abé", "#éab", "#aéb", "#abcdeéf", "#abcdefé", "#é", "#日日é", "#", "#12", "#ggggg", "#ab d"] { assert svg_color(word) == .None }
+    // Opacity is last in a drawing, for both lengths.
+    assert svg_color("#1234") == .Some(Color.new(0x11, 0x22, 0x33, 0x44))
+    assert svg_color("#11223344") == .Some(Color.new(0x11, 0x22, 0x33, 0x44))
+    assert svg_color("#ABC") == .Some(Color.rgb(0xaa, 0xbb, 0xcc))
+    sh_check("<rect width='9' height='9' fill='#abé'/>")
+    sh_check("<rect width='9' height='9' fill='#abcdeéf'/>")
+}
+
+test "hostile: a drop shadow with words that are not ASCII is refused" {
+    let black = Color.rgb(0, 0, 0)
+    for text in ["drop-shadow(é(1) 2)", "drop-shadow(1 2 é)", "drop-shadow(日 1 2)", "drop-shadow(1 2 #abé)", "é(1)"] {
+        assert svg_filter_functions(text, black).is_none()
+        sh_check("<rect width='9' height='9' filter='${text}'/>")
+    }
+    assert svg_filter_functions("drop-shadow(rgb(1, 2, 3) 1 2 3)", black).is_some()
+    assert svg_filter_functions("drop-shadow(1 2 rgb(1, 2, 3))", black).is_some()
+}

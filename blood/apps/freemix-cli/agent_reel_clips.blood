@@ -19,8 +19,8 @@ priv fn agent_reel_clip_specs(mut out: Vec<AgentSpec>) {
         reel, clip, position, base
         agent_param("settings", .Array { limit: 1 }, "One object with the fields that reels.set takes for a clip.")
     ]))
-    out.push(agent_spec("reels.undo", "Take back the last change of any reel, whoever made it. Clips keep their IDs.", .Graphics, "replay", true))
-    out.push(agent_spec("reels.redo", "Make the reel change again that reels.undo took back.", .Graphics, "replay", true))
+    out.push(agent_spec("reels.undo", "Take back the last change of reels, tags, marks or bins, or a renamed or deleted event, whoever made it. All IDs come back.", .Graphics, "replay", true))
+    out.push(agent_spec("reels.redo", "Make the change again that reels.undo took back.", .Graphics, "replay", true))
 }
 
 priv fn agent_clip_id(args: std.json.Value) -> u64 fails { AgentError } {

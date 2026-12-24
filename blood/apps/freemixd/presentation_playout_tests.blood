@@ -226,7 +226,7 @@ priv fn launch_deck(input: u64, name: str) -> DeckLaunch { DeckLaunch { input, f
 
 /// The refusal, which must not name a private file.
 priv fn launch_fault(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch>, free: Option<u64>) -> str
-    needs { std.sys.Fs, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let before = core.revision()
     let text: str = "mounted"
     provide { DeckSpace(free) } {
@@ -237,7 +237,7 @@ priv fn launch_fault(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunc
 }
 
 test "presentation playout: launch grants and checks every deck before it writes or saves anything" {
-    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let core = launch_core()?
         put_launch_deck("Secret1.pptx", [10, 20])?
         put_launch_deck("Secret2.pptx", [30, 0])?
@@ -248,8 +248,10 @@ test "presentation playout: launch grants and checks every deck before it writes
         assert launch_fault(mut core, [good.clone(), launch_deck(1, "Secret2.pptx")], .Some(DECK_FREE)) ==
             "input 1 already has another source"
         assert !std.sys.Fs.exists("${DECK_ROOT}/assets/decks")?
-        // Slide two of the second deck has no picture: the first deck's copies go again.
-        assert launch_fault(mut core, [good.clone(), launch_deck(41, "Secret2.pptx")], .Some(DECK_FREE)).starts_with("input 41: slide 2 ")
+        // Slide two of the second deck has to be drawn, and no converter is installed: the first
+        // deck's copies go again.
+        assert launch_fault(mut core, [good.clone(), launch_deck(41, "Secret2.pptx")], .Some(DECK_FREE)) ==
+            "input 41: ${freemix.presentations.CONVERTER_UNAVAILABLE}"
         for free in [Option<u64>.None, .Some(IMPORT_RESERVE_BYTES), .Some(IMPORT_RESERVE_BYTES + 10)] {
             assert launch_fault(mut core, [good.clone()], free).contains("free-space reserve")
         }
@@ -259,7 +261,7 @@ test "presentation playout: launch grants and checks every deck before it writes
 }
 
 test "presentation playout: launched decks are saved once, keep edits and leave no copies of a refused one" {
-    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)) } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)) } {
         let core = launch_core()?
         put_launch_deck("a.pptx", [10, 20])?
         put_launch_deck("b.pptx", [30])?

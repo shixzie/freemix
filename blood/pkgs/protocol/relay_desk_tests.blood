@@ -1,0 +1,31 @@
+namespace freemix.protocol
+
+priv fn rdp_code(n: u64) -> str { "0123456${n % 10}-89abcdef-01234567-89abcdef-01234567-89abcdef-01234567-0000${1_000 + n}" }
+
+test "relay desk: requests and the list cross the wire whole, and a code that is not whole is refused" {
+    for action in [RelayDeskAction.List, .Approve { node: "edit-1", code: rdp_code(1), sources: [.Camera, .ApplicationAudio], replace: true },
+        .Revoke { node: "edit-1", code: rdp_code(1) }] {
+        let request = RelayDeskRequest { request_id: "r", action: action.clone() }
+        assert decode_client_line(encode_client_line(.RelayDeskRequest(request.clone()))?)? == .RelayDeskRequest(request)
+    }
+    for bad in [rdp_code(1)[0..70].clone(), "${rdp_code(1)}0", rdp_code(1).replace("a", "A"), rdp_code(1).replace("-", ":"), ""] {
+        assert (try RelayDeskRequest { request_id: "r", action: .Revoke { node: "e", code: bad.clone() } }.validate()).is_err()
+    }
+    for (node, sources) in [("a b", [RelaySource.Camera].to_vec()), ("", [.Camera]), ("a", []), ("a", [.Camera, .Camera])] {
+        assert (try RelayDeskRequest { request_id: "r", action: .Approve { node: node.clone(), code: rdp_code(1), sources: sources.clone(), replace: false } }.validate()).is_err()
+    }
+    let nodes: Vec<RelayDeskNode> = []
+    for i in 0..MAX_RELAY_NODES {
+        nodes.push(RelayDeskNode { node: "${"n".repeat(60)}-${i}", code: rdp_code(i), sources: [.Camera, .Screen, .ApplicationAudio], paired_at_ms: 1, online: true,
+            name: "\"".repeat(256), offers: 9 })
+    }
+    let message = RelayDeskMessage { server: ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, request_id: "a", code: rdp_code(99),
+        nodes, waiting: Vec.filled(MAX_RELAY_WAITING, RelayDeskKnock { code: rdp_code(50), seen_at_ms: 3 }), revoked: Vec.filled(MAX_RELAY_REVOKED, rdp_code(60)) }
+    let line = encode_server_line(.RelayDesk(message.clone()))?
+    assert line.len() <= MAX_LINE_BYTES && decode_server_line(line)? == .RelayDesk(message.clone())
+    let twice = message.clone()
+    twice.nodes[1].code = twice.nodes[0].code.clone()
+    assert (try twice.validate()).is_err()
+    message.code = "short"
+    assert (try message.validate()).is_err()
+}

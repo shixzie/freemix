@@ -68,11 +68,15 @@ priv fn input_request(roster: InputRoster, show: freemix.engine.ShowState, row: 
 priv fn open_capture(
     mut live: MediaState, id: freemix.types.InputId, device: freemix.devices.Device,
     canvas: freemix.live_source.Canvas, mode: Option<freemix.devices.VideoMode>, paused: bool, loss_slate: bool,
+    sound: freemix.live_source.AudioChannels = .Stereo,
 ) needs { freemix.live_source.Sources } fails { MediaError } {
     let audio = device.kind == .Microphone || device.kind == .SystemAudio
-    let _ = open_feed(mut live, id, std.text.show(device.kind), freemix.live_source.SourceSpec {
+    let spec = freemix.live_source.SourceSpec {
         input: .Device(device.clone()), video: if audio { .None } else { .Some(canvas) }, device_mode: mode, audio, paused,
-    }, loss_slate)?
+        audio_channels: if audio { sound } else { .Stereo },
+    }
+    let _ = open_feed(mut live, id, std.text.show(device.kind), spec, loss_slate)?
+    if audio { live.feeds[live.feeds.len() - 1].sound.device = .Some(move spec) }
 }
 
 priv fn grant_index(roster: InputRoster, row: freemix.model.Input) -> Option<u64> {
@@ -233,11 +237,11 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
                         if m.kind != .Microphone || capture.audio_device != .Some(m.key.clone()) {
                             fail input_error(id, "unexpected microphone")
                         }
-                        open_capture(mut live, id, m, canvas, .None, paused, false)?
+                        open_capture(mut live, id, m, canvas, .None, paused, false, required_sound(show, id))?
                     }
                 },
-                .SystemAudio { config } if mic.is_none() && device.kind == .SystemAudio && device.key == config.device =>
-                    open_capture(mut live, id, device, canvas, .None, paused, false)?,
+                .SystemAudio { config } if mic.is_none() && (device.kind == .SystemAudio || device.kind == .Microphone) && device.key == config.device =>
+                    open_capture(mut live, id, device, canvas, .None, paused, false, required_sound(show, id))?,
                 _ => fail input_error(id, "capture changed"),
             }
             .None

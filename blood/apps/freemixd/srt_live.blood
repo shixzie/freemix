@@ -10,6 +10,8 @@ priv const SRT_PRIME_FRAMES: u64 = 2
 priv const SRT_RATE: u64 = 48_000
 /// All queued pictures of all SRT inputs together.
 priv const SRT_MAX_BYTES: u64 = 1_073_741_824
+/// Reads of each input in one look after its first: 4 MiB, a few milliseconds.
+priv const SRT_PULLS: u64 = 64
 /// How long a new connection leaves the old child to give up the address both need.
 priv const SRT_HANDOVER_MS: u64 = 2_000
 
@@ -319,6 +321,23 @@ priv fn srt_pump(mut r: SrtReader, mut dead: Vec<u64>, readers: u64, now_ms: u64
     }
 }
 
+/// Reads on while a picture is half here. A pipe holds 64 KiB and a UHD picture is 33 MB, so one
+/// read for each look would never end. False once nothing came within a millisecond.
+priv fn srt_pull(mut r: SrtReader, mut dead: Vec<u64>, now_ms: u64) -> bool needs { freemix.process.Processes } {
+    let .Some(id) = r.child else { return false }
+    if !r.plan.grant.video || r.filled == 0 { return false }
+    let (filled, pictures) = (r.filled, r.pictures)
+    let read = try {
+        let _ = freemix.process.Processes.wait(id, false, 1)?
+        srt_drain(mut r, id, now_ms)?
+    }
+    if read is .Err(_) {
+        srt_lose(mut r, mut dead, .Process, now_ms)
+        return false
+    }
+    r.filled != filled || r.pictures != pictures
+}
+
 /// NaN and infinity become silence, as does sound that has not arrived.
 priv fn srt_take_sound(mut r: SrtReader, n: u64) -> Vec<f32> {
     let width = r.plan.grant.channels
@@ -417,6 +436,11 @@ pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env
             reader_reap(mut t.dead)
             let readers = t.readers.len()
             for r in mut t.readers { srt_pump(mut r, mut t.dead, readers, now_ms) }
+            for _ in 0..SRT_PULLS {
+                let moved = false
+                for r in mut t.readers { if srt_pull(mut r, mut t.dead, now_ms) { moved = true } }
+                if !moved { break }
+            }
         }
     }
     fn take(input: u64, samples: u64) -> Option<SrtTick> {

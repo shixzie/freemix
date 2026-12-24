@@ -1,0 +1,89 @@
+namespace freemixd_main
+
+priv service EbTape { fn rows() -> Vec<str> }
+
+/// Recorders that write down every push as "file:kind". The first `slow` pushes of each file before
+/// `healthy_from` are taken, and every later one is refused.
+priv layer EbSinks(slow: u64, healthy_from: u64): freemix.live_sink.Sinks, EbTape {
+    let seen: std.sync.Mutex<Vec<(u64, str)>> = std.sync.Mutex.new([])
+    let opened: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn rows() -> Vec<str> {
+        seen.with { all =>
+            let out: Vec<str> = []
+            for r in all { out.push("${r.0}:${r.1}") }
+            move out
+        }
+    }
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let id = opened.with { mut n =>
+            n += 1
+            n
+        }
+        seen.with { mut all => all.push((id, if spec.quick { "open quick" } else { "open" })) }
+        freemix.live_sink.SinkHandle { id }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        let empty = rgba.is_empty()
+        seen.with { mut all =>
+            let taken = 0u64
+            for r in all { if r.0 == handle.id && r.1 is "new" | "held" { taken += 1 } }
+            let refused = handle.id < healthy_from && taken >= slow
+            all.push((handle.id, if refused { "refused" } else if empty { "held" } else { "new" }))
+            if refused { .Dropped } else if empty { .Repeated } else { .Queued }
+        }
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        fail .TooManySinks
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        fail .TooManySinks
+    }
+}
+
+priv fn eb_tick(mut d: Destination, tick: u64) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    d.tick = tick
+    push_pair(mut d, [1u8], [0.5f32, 0.5f32], tick * 40)
+}
+
+test "recorder backlog: ticks the show skipped are held in silence, and only four seconds of them" {
+    provide { EbSinks(100_000, 0), StorageReadings([]) } {
+        let d = local_test_recorder(1, "/safe", false)?
+        let second = d.spec.fps_num / d.spec.fps_den
+        for t in [100u64, 101, 105] { eb_tick(mut d, t) }
+        assert EbTape.rows() == ["1:open", "1:new", "1:new", "1:held", "1:held", "1:held", "1:new"]
+        assert d.missed == 3 && d.made_up == 3 && d.segment_count == 6
+        assert d.status.accepted == 6 && d.status.repeated == 3 && d.status.silent == 3 && d.status.dropped == 0
+        // A stall longer than the limit is counted, not hidden.
+        eb_tick(mut d, 105 + 1 + second * 10)
+        let most = 4 * d.spec.fps_num / d.spec.fps_den
+        assert d.status.silent == 3 + most && d.status.dropped == second * 10 - most
+        assert recorder_sample(d.status).dropped_frames == d.status.dropped + d.status.repeated
+    }
+}
+
+test "recorder backlog: a file that falls too far behind ends and the take goes on in a quicker one" {
+    provide { EbSinks(3, 2), StorageReadings([]) } {
+        let d = local_test_recorder(1, "/safe", false)?
+        for t in 0..8 { eb_tick(mut d, t) }
+        assert EbTape.rows() == ["1:open", "1:new", "1:new", "1:new", "1:refused", "2:open quick", "2:new", "2:new", "2:new", "2:new", "2:new"]
+        // The refused tick is the first of the second file, so none is missing.
+        assert d.status.accepted == 8 && d.status.dropped == 0 && d.finishing.len() == 1 && d.status.failure is .None
+    }
+}
+
+test "recorder backlog: a recording fails only when two late files are still being written" {
+    provide { EbSinks(3, 100), StorageReadings([]) } {
+        let d = local_test_recorder(1, "/safe", false)?
+        for t in 0..9 { eb_tick(mut d, t) }
+        assert d.status.failure is .None && d.finishing.len() == 2 && d.status.accepted == 9
+        eb_tick(mut d, 9)
+        assert d.status.failure is .Some(f) && f.code == .FellBehind
+        assert d.status.accepted == 9 && d.status.dropped == 1
+    }
+}

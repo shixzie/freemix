@@ -1,0 +1,141 @@
+namespace freemix.live_replay
+
+priv fn lib(change: freemix.protocol.ReplayLibraryChange) -> freemix.protocol.ReplayOperation { .Library { change: change.clone() } }
+
+priv fn lib_tag(events: Vec<u32>, add: Vec<str>, remove: Vec<str>) -> freemix.protocol.ReplayOperation {
+    lib(.Tag { events: events.clone(), add: add.clone(), remove: remove.clone() })
+}
+
+priv fn lib_ids(events: Vec<freemix.protocol.ReplayEventStatus>, f: freemix.protocol.ReplayEventFilter) -> Vec<u32> { f.pick(events).map { e => e.id } }
+
+/// The desk does not restart with the worker, so its action goes to the worker and the report has to be asked for.
+priv fn lib_status(mut w: Worker) -> freemix.protocol.ReplayStatusMessage
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } fails { freemix.protocol.WireError } {
+    w.stale = true
+    status_now(mut w)?
+}
+
+/// Three events that start two seconds apart.
+priv fn lib_events(mut w: Worker) needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts } {
+    feed(mut w, 0, 60)
+    assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+    feed(mut w, 60, 20)
+    assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+    feed(mut w, 80, 20)
+    assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+}
+
+test "replay bins: tags, marks and bins are listed, bounded and still there after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            lib_events(mut w)
+            assert tell(mut w, lib_tag([1, 3], ["goal", "home"], [])) == .Done(.Done)
+            assert tell(mut w, lib_tag([3], [], ["home"])) == .Done(.Done)
+            assert tell(mut w, lib(.Mark { events: [3], rating: .Some(4), colour: .Some(.Set { colour: .Green }), keeper: .Some(true) })) == .Done(.Done)
+            assert tell(mut w, lib(.MainAngle { event: 3, angle: wid(2) })) == .Done(.Done)
+            assert tell(mut w, lib(.AddBin { name: "First half" })) == .Done(.Done) && tell(mut w, lib(.AddBin { name: "Best" })) == .Done(.Done)
+            assert refused(tell(mut w, lib(.AddBin { name: "Best" })))
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(5, [wire_clip(1, 1, 100, 0)]) }) is .Done(.Reel(_))
+            assert tell(mut w, lib(.Place { bin: 1, from: .None, events: [1, 3], reels: [5] })) == .Done(.Done)
+            // A move leaves the old bin; a copy would not.
+            assert tell(mut w, lib(.Place { bin: 2, from: .Some(1), events: [3], reels: [] })) == .Done(.Done)
+            for bad in [lib_tag([9], ["x"], []), lib(.Place { bin: 7, from: .None, events: [1], reels: [] }), lib(.MainAngle { event: 1, angle: wid(9) }),
+                lib(.Place { bin: 1, from: .None, events: [], reels: [6] }), lib_tag([1], [" x"], []), lib(.DeleteBin { bin: 3 })] {
+                assert refused(tell(mut w, bad))
+            }
+            // Nine tags do not fit, and then none of them is kept.
+            assert refused(tell(mut w, lib_tag([1], ["a", "b", "c", "d", "e", "f", "g"], [])))
+            stop_worker(mut w)?
+
+            let again = mount_worker(c)?
+            let s = lib_status(mut again)?
+            assert s.bins == [freemix.protocol.ReplayBin { id: 1, name: "First half" }, freemix.protocol.ReplayBin { id: 2, name: "Best" }]
+            assert s.events[0].tags == ["goal", "home"] && s.events[0].bins == [1u32] && s.events[0].rating == .None
+            let third = s.events[2].clone()
+            assert third.tags == ["goal"] && third.bins == [2u32] && third.rating == .Some(4) && third.colour == .Some(.Green)
+            assert third.keeper == .Some(true) && third.main_angle == .Some(wid(2))
+            assert reels_now("/t")?.reels[0].bins == [1u32]
+        }
+    }
+}
+
+test "replay bins: undo takes back tags, bins and a deleted event with its media, also after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            lib_events(mut w)
+            assert tell(mut w, lib_tag([2], ["goal"], [])) == .Done(.Done)
+            assert tell(mut w, lib(.AddBin { name: "Best" })) == .Done(.Done)
+            assert tell(mut w, lib(.Place { bin: 1, from: .None, events: [2], reels: [] })) == .Done(.Done)
+            // Until all of the last event's media is written, it is listed as incomplete.
+            feed(mut w, 100, 10)
+            let was = status_now(mut w)?.events
+            assert tell(mut w, lib(.DeleteBin { bin: 1 })) == .Done(.Done) && status_now(mut w)?.events[1].bins.is_empty()
+            assert tell_reel(mut w, "/t", .Undo) == .Done(.Done) && status_now(mut w)?.events == was
+            assert tell(mut w, .DeleteEvent { event: 2 }) == .Done(.Done) && status_now(mut w)?.events.len() == 2
+            stop_worker(mut w)?
+
+            let again = mount_worker(c)?
+            assert act_on(mut again, .ReelHistory { forward: false })? == .Done
+            // The same event in the same place, with its tag, bin and pictures.
+            let back = lib_status(mut again)?.events
+            assert back == was
+            assert act_on(mut again, .ReelHistory { forward: true })? == .Done && lib_status(mut again)?.events.len() == 2
+            assert act_on(mut again, .ReelHistory { forward: false })? == .Done
+            for _ in 0..3 { assert act_on(mut again, .ReelHistory { forward: false })? == .Done }
+            let bare = lib_status(mut again)?
+            assert bare.bins.is_empty() && bare.events[1].tags.is_empty()
+            assert (try act_on(mut again, .ReelHistory { forward: false })).is_err()
+        }
+    }
+}
+
+test "replay bins: a deleted event gives its media up when the disk budget needs it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        c.store.max_bytes = 5_400_000
+        c.store.segment_bytes = 1_000_000
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            assert tell(mut w, .DeleteEvent { event: 1 }) == .Done(.Done) && w.store.status().protected_bytes > 0
+            let lost: u64 = 0
+            for n in 60..460 { for c in 1..3 { if record_frame(mut w, picture(c, n, n * FRAME)) is .Full | .Rejected { lost += 1 } } }
+            assert w.store.status().protected_bytes == 0 && lost == 0
+            assert refused(tell_reel(mut w, "/t", .Undo)) && status_now(mut w)?.events.is_empty()
+        }
+    }
+}
+
+test "replay bins: a reel is built from a filter in the order of time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            lib_events(mut w)
+            assert tell(mut w, lib_tag([3, 1], ["Goal"], [])) == .Done(.Done)
+            assert tell(mut w, lib(.Mark { events: [1, 2], rating: .Some(3), colour: .None, keeper: .None })) == .Done(.Done)
+            assert tell(mut w, lib(.MainAngle { event: 3, angle: wid(2) })) == .Done(.Done)
+            let goals = freemix.protocol.ReplayEventFilter { tags: ["Goal"] }
+            let build = freemix.protocol.ReelBuild { reel: 8, name: "Goals", filter: goals.clone() }
+            assert tell_reel(mut w, "/t", .Build { build: build.clone() }) == .Done(.Reel(freemix.replay.ReelId { value: 8 }))
+            let made = reels_now("/t")?.reels[0].spec.clone()
+            assert made.clips.map { x => (x.event, x.angle.value) } == [(1u32, 1u64), (3u32, 2u64)]
+            assert refused(tell_reel(mut w, "/t", .Build { build }))
+            let none = freemix.protocol.ReelBuild { reel: 9, name: "None", filter: freemix.protocol.ReplayEventFilter { tags: ["miss"] } }
+            assert refused(tell_reel(mut w, "/t", .Build { build: none }))
+
+            let events = status_now(mut w)?.events
+            assert lib_ids(events, goals) == [1u32, 3] && lib_ids(events, freemix.protocol.ReplayEventFilter { text: .Some("gOA") }) == [1u32, 3]
+            assert lib_ids(events, freemix.protocol.ReplayEventFilter { rating: .Some(3), tags: ["Goal"] }) == [1u32]
+            assert lib_ids(events, freemix.protocol.ReplayEventFilter { angle: .Some(wid(2)) }) == [1u32, 2, 3] && lib_ids(events, freemix.protocol.ReplayEventFilter { angle: .Some(wid(7)) }).is_empty()
+            // Ranges are half open: an event that ends where the range starts shows nothing of it.
+            assert lib_ids(events, freemix.protocol.ReplayEventFilter { to_frame: .Some(events[1].in_frame) }) == [1u32]
+            assert lib_ids(events, freemix.protocol.ReplayEventFilter { from_frame: .Some(events[0].out_frame) }) == [2u32, 3]
+        }
+    }
+}

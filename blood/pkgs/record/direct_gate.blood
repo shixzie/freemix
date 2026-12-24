@@ -32,6 +32,9 @@ pub struct DirectGate {
     /// Holes no longer than DIRECT_MAX_GAP_MS that the file keeps as they were.
     pub gaps: u64 = 0
     pub broken: Option<DirectBreak> = .None
+    /// Picture time from the first fragment's begin to the last one's end.
+    first_tick: Option<u64> = .None
+    pub length_ns: u64 = 0
 }
 
 pub fn DirectGate.append(mut g: DirectGate, chunk: [u8]) fails { DirectBreak } {
@@ -99,6 +102,12 @@ priv fn direct_times(mut g: DirectGate, part: Fmp4ParsedFragment) fails { Direct
                 if run.base_decode_time > due + slack { gaps += 1 }
             }
             lane.due = .Some(run.base_decode_time + length)
+            if lane.picture {
+                let first = g.first_tick ?? run.base_decode_time
+                g.first_tick = .Some(first)
+                let ticks = (run.base_decode_time + length).saturating_sub(first)
+                g.length_ns = ticks / lane.scale * 1_000_000_000 + ticks % lane.scale * 1_000_000_000 / lane.scale
+            }
         }
     }
     if !pictured { fail DirectBreak.NotSync }

@@ -32,6 +32,11 @@ priv fn spectest() -> WasmImports {
     for (name, params) in prints {
         out.funcs.push(WasmHostFunc { module: "spectest", name: name.clone(), ty: WasmFuncType { params: params.clone(), results: [] } })
     }
+    // The bulk memory files import these from a module of their own, in which
+    // `efN` returns N. Here the host answers in its place.
+    for i in 0..5u64 {
+        out.funcs.push(WasmHostFunc { module: "a", name: "ef${i}", ty: WasmFuncType { params: [], results: [WASM_I32] } })
+    }
     let globals: Vec<(str, u8, u64)> = [("global_i32", WASM_I32, 666), ("global_i64", WASM_I64, 666),
         ("global_f32", WASM_F32, canon_f32(666.6)), ("global_f64", WASM_F64, canon_f64(666.6))]
     for (name, ty, value) in globals {
@@ -80,12 +85,15 @@ priv fn spec_same(want: str, got: u64) -> bool {
     }
 }
 
-/// Runs to the end. The spectest functions take values and give none.
+/// Runs to the end. The spectest functions take values and give none; `efN`
+/// gives N.
 priv fn spec_finish(mut m: WasmInstance, p: WasmProgram) -> WasmOutcome {
     while true {
         let out = m.run(p, 400_000_000)
-        if out is .Host { .. } {
-            if (try m.answer(p, [])).is_err() { return out }
+        if out is .Host { func } {
+            let name = p.imports[func.to_u64()].name.clone()
+            let results: Vec<u64> = if name.starts_with("ef") { [std.num.parse_u64(name[2..]) ?? 99] } else { [] }
+            if (try m.answer(p, results)).is_err() { return out }
             continue
         }
         return out
@@ -112,6 +120,8 @@ priv fn spec_start(p: WasmProgram) -> Result<WasmInstance, str> {
 }
 
 priv fn spec_trap_matches(text: str, trap: WasmTrap) -> bool {
+    // The older files do not say what was out of bounds.
+    if text == "out of bounds" { return trap is .MemoryOutOfBounds | .TableOutOfBounds }
     match trap {
         .Unreachable => text == "unreachable",
         .TableOutOfBounds => text.starts_with("undefined") || text.starts_with("out of bounds table"),
@@ -220,7 +230,9 @@ priv fn spec_line(mut run: SpecRun, line: str) {
         .Err(why) => why.describe(),
         .Ok(p) => match spec_start(p) { .Ok(_) => "ran", .Err(why) => if why.starts_with("link") { "L" } else { "U" } },
     }
-    if verdict == kind { run.passed += 1 } else { run.failures.push("${kind} ${text} (${words[1].len()}) got ${verdict}: ${loaded.is_ok()}") }
+    // Files older than the standard call this one invalid.
+    let older = verdict == "B" && text == "unknown data segment" && loaded is .Err(why) && why.describe().contains("data count section required")
+    if verdict == kind || older { run.passed += 1 } else { run.failures.push("${kind} ${text} (${words[1].len()}) got ${verdict}: ${loaded.is_ok()}") }
 }
 
 /// `passed N`, then what was left out, then the first failures.

@@ -5,9 +5,14 @@ namespace freemixd_main
 
 priv const GUEST_VOICE_HELP: str = "  --guest-voice ID[,ID...]       admit remote guests at /guest and let a producer put them on these\n                                open colour or silent test pattern inputs (up to 8). Requires\n                                --native-media, --web-listen with TLS and an Admin token; an\n                                administrator opens the lobby and invites\n"
 
+priv const TALK_DESK_OPTION: str = "--talk-desk"
+priv const TALK_DESK_HELP: str = "  --talk-desk                    let one operator talk on the intercom channels with the microphone\n                                of Studio, also without --guest-voice. Requires --native-media\n"
+
 @derive(Eq)
 priv struct GuestLaunch {
     inputs: Vec<u64> = []
+    /// The producer's talkback without any guest.
+    desk: bool = false
     /// `IP:PORT` for WebRTC.
     rtc: Option<str> = .None
 }
@@ -24,6 +29,11 @@ priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { fr
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
         at += 1
+        if raw == TALK_DESK_OPTION {
+            if launch.desk { fail talk_option_error("duplicate option `${TALK_DESK_OPTION}`") }
+            launch.desk = true
+            continue
+        }
         if name != TALK_VOICE_OPTION && name != GUEST_RTC_OPTION {
             rest.push(raw.clone())
             continue
@@ -51,6 +61,7 @@ priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { fr
 /// After every option is known. Only an administrator can open the lobby, so
 /// guests without one could never be let in.
 priv fn check_guest_launch(launch: GuestLaunch, native: bool, tls: bool, admin: bool) fails { freemix.daemon_arguments.ArgError } {
+    if launch.desk && !native { fail talk_option_error("${TALK_DESK_OPTION} requires --native-media") }
     if !guest_enabled(launch) {
         if launch.rtc is .Some(_) { fail talk_option_error("${GUEST_RTC_OPTION} requires ${TALK_VOICE_OPTION}") }
         return

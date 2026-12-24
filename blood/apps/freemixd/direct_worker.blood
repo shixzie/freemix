@@ -60,6 +60,9 @@ pub shareable service DirectControl default DirectControl.Off {
     fn look() -> DirectView
     /// Finish the current files. Later roster changes are ignored.
     fn close()
+    /// On a media tick: the recording session and where its first frame lies on the machine's steady clock.
+    fn tick(session: str, zero_ns: i64, now_ns: u64)
+    fn session() -> Option<DirectSessionClock>
 }
 
 /// Nothing is granted. A worker mounted on it ends at once.
@@ -69,12 +72,15 @@ pub layer DirectControl.Off: DirectControl {
     fn publish(_reports: Vec<DirectReport>, _now_ms: u64, _finished: bool) {}
     fn look() -> DirectView { DirectView {} }
     fn close() {}
+    fn tick(_session: str, _zero_ns: i64, _now_ns: u64) {}
+    fn session() -> Option<DirectSessionClock> { .None }
 }
 
 priv struct DirectMail {
     orders: Vec<DirectOrder> = []
     closed: bool = false
     view: DirectView = DirectView {}
+    clock: DirectTicks = DirectTicks {}
 }
 
 priv fn direct_mail(count: u64) -> std.sync.Mutex<DirectMail> {
@@ -110,6 +116,8 @@ pub layer DirectControl.Live(count: u64): DirectControl {
     }
     fn look() -> DirectView { mail.with { mut m => m.view.clone() } }
     fn close() { mail.with { mut m => { m.closed = true } } }
+    fn tick(session: str, zero_ns: i64, now_ns: u64) { mail.with { mut m => { note_tick(mut m.clock, session, zero_ns, now_ns) } } }
+    fn session() -> Option<DirectSessionClock> { mail.with { mut m => session_clock(m.clock) } }
 }
 
 /// On every media tick, with the show and project of that tick.
@@ -153,6 +161,7 @@ priv fn direct_turn(mut desk: DirectDesk, ffmpeg: str) -> bool
             direct_rebind(mut row, order.generation)
         }
         if pump_direct_row(mut row, ffmpeg, closed || order.closed, 1, direct_now()) { busy = true }
+        direct_sync(mut row, DirectControl.session(), direct_now())
     }
     busy
 }
@@ -207,6 +216,7 @@ priv fn direct_worker(job: DirectJob) -> bool
             break
         }
     }
+    for row in mut desk.rows { direct_sync(mut row, DirectControl.session(), direct_now()) }
     DirectControl.publish(describe_direct(desk), direct_now(), true)
     direct_ok(desk)
 }

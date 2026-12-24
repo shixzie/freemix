@@ -296,6 +296,7 @@ pub fn cue_desk_plan(show: freemix.engine.ShowState, cmd: freemix.protocol.CueDe
         },
         .Standby { cue, .. } => .Standby { cue },
         .Back { .. } => .Back, .Skip { .. } => .Skip, .Stop { .. } => .Stop, .Reset { .. } => .Reset, .Confirm { .. } => .Confirm,
+        .Hold { .. } => .Hold,
     }
     .Ok(ControlCommandPlan { commands: [.CueControl { list: cmd.list(), operation, frame, selected: input }] })
 }
@@ -400,7 +401,7 @@ priv fn cue_desk_cues(show: freemix.engine.ShowState, at: u64) -> Vec<freemix.pr
 
 /// Answers a query from one consistent show. Any session may see the answer.
 pub fn cue_desk_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64, frame: u64,
-    request: freemix.protocol.CueDeskRequest) -> Result<freemix.protocol.CueDeskMessage, ControlRefusal> {
+    request: freemix.protocol.CueDeskRequest, public_only: bool = false) -> Result<freemix.protocol.CueDeskMessage, ControlRefusal> {
     if (try request.validate()).is_err() {
         return .Err(ControlRefusal.invalid("cue", "invalid_cue_query", "the cue query is invalid"))
     }
@@ -415,6 +416,10 @@ pub fn cue_desk_reply(show: freemix.engine.ShowState, server: freemix.protocol.S
         },
         .List { list } => match cue_desk_status(show, list) {
             .Some(status) => .List { cues: if status.cues == 0 { [] } else { cue_desk_cues(show, show.cue_list_index(list) ?? 0) }, status },
+            .None => .UnknownList { list },
+        },
+        .Preview { list, cue, selected } => match cue_go_preview(show, list, cue, selected, frame, public_only) {
+            .Some(preview) => .Preview { preview },
             .None => .UnknownList { list },
         },
     }

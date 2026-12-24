@@ -45,6 +45,16 @@ priv fn live_text(id: u64) -> str needs { Processes } fails { ProcError } {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// What `env` printed, without the one variable that names a guarded child.
+priv fn live_env(id: u64) -> str needs { Processes } fails { ProcError } {
+    let out = ""
+    let marks = 0u64
+    for line in live_text(id)?.split("\n") {
+        if line.starts_with(MARK_NAME) { marks += 1 } else if !line.is_empty() { out.push("${line}\n") }
+    }
+    if marks == 1 { out } else { "${marks} marks" }
+}
+
 /// Whether our own child `pid` was reaped: the system no longer knows it as a child, and it has not
 /// even a zombie's entry in Linux's process table.
 priv fn live_reaped(pid: i32) -> bool needs { std.sys.ProcSys, std.sys.Fs } fails { std.sys.IoError } {
@@ -240,19 +250,74 @@ test "posix live: grandchildren in the group end with an abort, a stop and a lea
     } }
 }
 
-test "posix live: a grandchild that leaves the group for its own session is out of reach" {
-    // The known limit of a process group. `setsid` is a Linux tool.
+/// A helper that forks twice into a session of its own, away from any group and any parent, and tells
+/// its number. `setsid` is a Linux tool. `$$$$` of the inner shell is the number of the sleep.
+priv const LIVE_RUNAWAY: str = "setsid sh -c '(sh -c \"echo \\$$\\$$; exec sleep 31\" &)'; "
+
+test "orphans: a double fork into another session ends with its child, however that ends" {
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig } {
+        let left: Vec<i32> = []
+        provide { Processes.Posix } {
+            // Aborted, ended by itself, one that nobody guards, and one left to the scope.
+            for kind in 0..4 {
+                let spec = live_sh("${LIVE_RUNAWAY} ${if kind == 1 { "exit 3" } else { "sleep 32" }}", [])
+                if kind == 2 { spec.orphan = .Keep }
+                let id = Processes.start(spec)?
+                let pid = live_pid(live_line(id)?)
+                assert pid > 1 && live_runs(pid)
+                left.push(pid)
+                if kind == 1 {
+                    assert finish(id)? == .Some(.Code { code: 3 })
+                    Processes.release(id)?
+                } else if kind != 3 { Processes.abort(id)? }
+                if kind < 2 { assert live_dies(pid) }
+            }
+            assert live_runs(left[2]) && live_runs(left[3])
+        }
+        assert live_dies(left[3]) && live_runs(left[2])
+        let _ = std.sys.ProcSys.kill(left[2], std.sys.SIGKILL)
+        assert live_dies(left[2])
+    }
+}
+
+test "orphans: a runaway of one child never takes that of another" {
     if !(std.os.target() is .Linux) { return }
     provide { LiveRig } { provide { Processes.Posix } {
-        let id = Processes.start(live_sh("setsid sh -c 'echo $$$$; exec sleep 5' & wait", []))?
-        let pid = live_pid(live_line(id)?)
-        assert pid > 1
-        Processes.abort(id)?
-        std.sys.Clock.sleep(std.time.millis(30))
-        let survived = live_runs(pid)
-        let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
-        assert survived && live_dies(pid)
+        let a = Processes.start(live_sh("${LIVE_RUNAWAY} sleep 32", []))?
+        let b = Processes.start(live_sh("${LIVE_RUNAWAY} sleep 32", []))?
+        let (x, y) = (live_pid(live_line(a)?), live_pid(live_line(b)?))
+        assert x > 1 && y > 1
+        Processes.abort(a)?
+        assert live_dies(x)
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert live_runs(y)
+        Processes.abort(b)?
+        assert live_dies(y)
     } }
+}
+
+test "orphans: runaways end when their daemon is killed" {
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig } {
+        let dir = std.test.TempDir.with_prefix("fmaway")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = std.test.TempDir.path(dir).clone()
+        // Each shell writes its runaway's number to a file; it is asked, saves and goes.
+        let polite = live_sh("(${LIVE_RUNAWAY}) > \"$$1\"; echo ready; exec sleep 33", ["${at}/one"])
+        let deaf = live_sh("trap '' TERM; (${LIVE_RUNAWAY}) > \"$$1\"; echo ready; while :; do sleep 1; done", ["${at}/two"])
+        deaf.orphan = .End { terminate_ms: 300 }
+        let kept = live_sh("(${LIVE_RUNAWAY}) > \"$$1\"; echo ready; exec sleep 33", ["${at}/three"])
+        kept.orphan = .Keep
+        let .Some(pids) = live_killed_daemon(at, [polite, deaf, kept], 500)? else { assert false; return }
+        let away: Vec<i32> = []
+        for name in ["one", "two", "three"] { away.push(live_pid(std.sys.Fs.read_text("${at}/${name}")?.trim())) }
+        for pid in away { assert pid > 1 }
+        assert live_dies(pids[0]) && live_dies(pids[1])
+        assert live_dies(away[0]) && live_dies(away[1])
+        assert live_runs(away[2]) && live_runs(pids[2])
+        for pid in [away[2], pids[2]] { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+    }
 }
 
 test "posix live: failed and finished spawns leak no descriptor and no zombie" {
@@ -290,15 +355,15 @@ test "posix live: failed and finished spawns leak no descriptor and no zombie" {
 test "posix live: the child gets exactly the arguments and environment it was given" {
     provide { LiveRig } { provide { Processes.Posix } {
         let given = Processes.start(ProcSpec { program: "/usr/bin/env", env: .Some(["FM_ONLY=one two"]), stdout: true })?
-        assert live_text(given)? == "FM_ONLY=one two\n"
+        assert live_env(given)? == "FM_ONLY=one two\n"
         let none: Vec<str> = []
         let empty = Processes.start(ProcSpec { program: "/usr/bin/env", env: .Some(none), stdout: true })?
-        assert live_text(empty)? == ""
+        assert live_env(empty)? == ""
         // None is documented to pass on everything this process has.
         let inherited = Processes.start(ProcSpec { program: "/usr/bin/env", stdout: true })?
         let want = std.bytes.Bytes.new()
         for e in std.sys.inherited_env() { want.push_str("${e}\n") }
-        assert live_text(inherited)? == want.to_str()?
+        assert live_env(inherited)? == want.to_str()?
         let args = Processes.start(live_sh("printf '<%s>' \"$$0\" \"$$@\"", ["a b", "", "$$HOME", "*"]))?
         assert live_text(args)? == "<sh><a b><><$$HOME><*>"
     } }
@@ -634,8 +699,8 @@ test "posix live: an ffmpeg recording is complete after its daemon was killed" {
 test "posix live: a daemon that dies before naming the child still ends it" {
     provide { LiveRig } {
         let line = -1
-        let guard = spawn_guard(200, mut line)?
-        let child = spawn_child(ProcSpec { program: "sleep", args: ["30"] }, Ends {}, guard, false)?
+        let guard = spawn_guard(200, 1, mut line)?
+        let child = spawn_child(ProcSpec { program: "sleep", args: ["30"] }, "", Ends {}, guard, false)?
         shut(mut line)
         let exit: Option<ProcExit> = .None
         for _ in 0..200 {

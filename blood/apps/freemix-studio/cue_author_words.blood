@@ -139,8 +139,9 @@ priv fn ca_header(s: CaState, data: CaData) -> freemix.ui.GuideText {
             else { ca_text("Cue Editor   ·   OFFLINE, last known cues", "Editor de cues   ·   SIN CONEXIÓN, últimos cues conocidos") }
     }
     let .Some(sheet) = s.sheet else { return if s.lists.is_empty() && data.current { ca_text("Cue Editor   ·   No cue lists yet", "Editor de cues   ·   Aún no hay listas") } else { ca_text("Cue Editor   ·   Loading", "Editor de cues   ·   Cargando") } }
-    let en = "Cue Editor   ·   List ${sheet.list}   ·   ${sheet.cues.len()} cues"
-    let es = "Editor de cues   ·   Lista ${sheet.list}   ·   ${sheet.cues.len()} cues"
+    let cues = freemix.ui.guide_count(sheet.cues.len(), "{n} cue", "{n} cues", "{n} cue", "{n} cues")
+    let en = "Cue Editor   ·   List ${sheet.list}   ·   ${cues.en}"
+    let es = "Editor de cues   ·   Lista ${sheet.list}   ·   ${cues.es}"
     if sheet.busy.is_some() {
         en.push("   ·   RUNNING, locked")
         es.push("   ·   EN MARCHA, bloqueada")
@@ -167,8 +168,9 @@ priv fn ca_steps_text(s: CaState) -> freemix.ui.GuideText {
 
 /// A cue in its row: what runs after it and whether it is switched off.
 priv fn ca_cue_text(cue: freemix.protocol.CueEditCue, off: bool) -> freemix.ui.GuideText {
-    let en = "${cue.name}   ·   ${cue.steps.len()} steps"
-    let es = "${cue.name}   ·   ${cue.steps.len()} pasos"
+    let steps = freemix.ui.guide_count(cue.steps.len(), "{n} step", "{n} steps", "{n} paso", "{n} pasos")
+    let en = "${cue.name}   ·   ${steps.en}"
+    let es = "${cue.name}   ·   ${steps.es}"
     if cue.auto_follow {
         en.push(", follows on")
         es.push(", continúa")

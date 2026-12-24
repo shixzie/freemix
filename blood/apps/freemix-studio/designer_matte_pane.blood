@@ -26,7 +26,7 @@ priv struct MattePane {
 }
 
 /// Builds the controls hidden. `root` is the designer page's own root.
-priv fn build_matte_pane(root: Ref, picks: Ref) -> MattePane needs { OutputKit } {
+priv fn build_matte_pane(root: Ref, picks: Ref) -> MattePane needs { OutputKit, StudioWords } {
     let buttons: Vec<(i64, Ref)> = []
     buttons.push((MT_SAVE, push_button(root, picks, "Save", MT_SAVE, spot(176.0, 392.0, 100.0, 28.0))))
     buttons.push((MT_RELOAD, push_button(root, picks, "Reload", MT_RELOAD, spot(274.0, 392.0, 84.0, 28.0))))
@@ -157,7 +157,7 @@ priv fn paint_matte_picture(mut p: MattePane, form: MatteForm, layer: Option<Mat
 }
 
 /// Repaints from the drafts. Collect what was typed before calling this.
-priv fn paint_matte(mut p: MattePane, m: MatteState, c: MatteContext, visible: bool) needs { OutputKit } {
+priv fn paint_matte(mut p: MattePane, m: MatteState, c: MatteContext, visible: bool) needs { OutputKit, StudioWords } {
     show_matte(mut p, visible)
     if !visible {
         p.layer = 0

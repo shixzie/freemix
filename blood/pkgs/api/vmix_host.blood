@@ -8,7 +8,7 @@ pub bundle VmixHost = {
     freemix.server.ReplayHost, freemix.server.IsoHost,
 }
 
-/// The transition buttons and dynamic slots of vMix. FreeMix saves none of
+/// The transition buttons, dynamic slots and replay selection of vMix. FreeMix saves none of
 /// them, so they last as long as the listener that serves vMix clients.
 @derive(Eq, Show)
 pub struct VmixPresets {
@@ -17,6 +17,14 @@ pub struct VmixPresets {
     pub millis: Vec<u32>
     pub inputs: Vec<str>
     pub values: Vec<str>
+    /// The replay deck that functions without a channel mean: A, B or both.
+    pub replay_channel: u8 = 0
+    /// The event selected for each deck, 0 for none.
+    pub replay_events: Vec<u32>
+    /// Whether replay jumps count seconds instead of frames.
+    pub replay_seconds: bool = false
+    /// Where an overlay channel was before it was zoomed to the full frame.
+    pub zoomed: Vec<Option<freemix.protocol.OverlayPositionPreset>>
     /// False where nothing outlives one request, so that setting is refused.
     pub kept: bool = true
 }
@@ -25,6 +33,7 @@ pub fn VmixPresets.new() -> VmixPresets {
     VmixPresets {
         effects: [freemix.protocol.AutoTransitionKind.Fade, .Merge, .Wipe, .CubeZoom], cuts: [false, false, false, false],
         millis: [500u32, 1_000, 1_000, 1_000], inputs: ["", "", "", ""], values: ["", "", "", ""],
+        replay_events: [0, 0], zoomed: [.None, .None, .None, .None, .None, .None, .None, .None],
     }
 }
 

@@ -37,12 +37,12 @@ priv struct DspBoardPane {
     seen: DspBoardSeen = DspBoardSeen {}
 }
 
-priv fn dsp_board_button(root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) -> DspBoardButton needs { OutputKit } {
+priv fn dsp_board_button(root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) -> DspBoardButton needs { OutputKit, StudioWords } {
     DspBoardButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) }
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_dsp_board_pane(root: Ref, picks: Ref) -> DspBoardPane needs { OutputKit } {
+priv fn build_dsp_board_pane(root: Ref, picks: Ref) -> DspBoardPane needs { OutputKit, StudioWords } {
     let b: Vec<DspBoardButton> = []
     let summary = text_line(root, 20.0, 66.0, 540.0, true)
     b.push(dsp_board_button(root, picks, DB_REFRESH, 564.0, 60.0, 100.0))
@@ -128,7 +128,7 @@ priv fn dsp_board_collect(mut p: DspBoardPane, mut m: DspMount) needs { OutputKi
 }
 
 // Names that stay the same until the language changes.
-priv fn paint_dsp_names(mut p: DspBoardPane) needs { OutputKit } {
+priv fn paint_dsp_names(mut p: DspBoardPane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     let input = freemix.ui.guide_text("Input or bus whose processing is shown", "Entrada o bus cuyo procesado se muestra").pick(p.lang)
@@ -140,7 +140,7 @@ priv fn paint_dsp_names(mut p: DspBoardPane) needs { OutputKit } {
 }
 
 // Writes the title and the spoken text of a button when they change.
-priv fn paint_dsp_button(mut b: DspBoardButton, title: str, spoken: str, help: str, on: bool) needs { OutputKit } {
+priv fn paint_dsp_button(mut b: DspBoardButton, title: str, spoken: str, help: str, on: bool) needs { OutputKit, StudioWords } {
     OutputKit.enable(b.view, on)
     let said = "${title}. ${spoken}. ${help}"
     if b.said == said { return }
@@ -150,7 +150,7 @@ priv fn paint_dsp_button(mut b: DspBoardButton, title: str, spoken: str, help: s
     OutputKit.tip(b.view, words(help))
 }
 
-priv fn paint_dsp_rows(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+priv fn paint_dsp_rows(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit, StudioWords } {
     let lang = p.lang
     for i in 0..p.lines.len() {
         let gone = s.editor.is_none()
@@ -185,7 +185,7 @@ priv fn paint_dsp_rows(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData
     }
 }
 
-priv fn paint_dsp_cells(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+priv fn paint_dsp_cells(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit, StudioWords } {
     let lang = p.lang
     p.fields = if s.editor.is_some() { dsp_board_fields(s.stage) } else { [] }
     let editable = dsp_board_fixed(s).en.is_empty()
@@ -232,7 +232,7 @@ priv fn paint_dsp_cells(mut p: DspBoardPane, s: DspBoardState, data: DspBoardDat
     OutputKit.enable(p.shapes.view, editable)
 }
 
-priv fn paint_dsp_inputs(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+priv fn paint_dsp_inputs(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit, StudioWords } {
     let rows: Vec<(u64, str)> = []
     // The number keeps titles apart: a menu drops one of two that are equal.
     for row in data.stage.inputs { rows.push((row.0, "${row.0}   ${row.1}")) }
@@ -246,7 +246,7 @@ priv fn paint_dsp_inputs(mut p: DspBoardPane, s: DspBoardState, data: DspBoardDa
     OutputKit.enable(p.inputs.view, some)
 }
 
-priv fn paint_dsp_board(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+priv fn paint_dsp_board(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit, StudioWords } {
     let lang = p.lang
     paint_dsp_names(mut p)
     tool_line(mut p.summary, dsp_board_header(s, data).pick(lang))
@@ -281,7 +281,7 @@ priv fn dsp_board_lines(text: str) -> (str, str) {
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 priv fn dsp_board_turn(mut p: DspBoardPane, mut m: DspMount, shown: bool, stage: DspBoardStage, now_ms: u64,
-    jobs: std.sync.Channel<DspLinkJob>, frames: std.sync.Channel<DspLinkFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<DspLinkJob>, frames: std.sync.Channel<DspLinkFrame>) needs { OutputKit, StudioWords } {
     if shown { dsp_board_collect(mut p, mut m) }
     dsp_mount_pull(mut m, shown, stage, now_ms, jobs, frames)
     if shown { paint_dsp_board(mut p, m.state, m.data) }

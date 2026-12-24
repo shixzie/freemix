@@ -25,6 +25,7 @@ priv const BW_ESCAPE: i64 = 3116
 priv const BW_ZOOM_OUT: i64 = 3117
 priv const BW_ZOOM_IN: i64 = 3118
 priv const BW_MUTE: i64 = 3119
+priv const BW_FORGET: i64 = 3120
 priv const BW_LAST: i64 = 3199
 
 priv const BROWSER_JOB_ROOM: u64 = 8
@@ -37,7 +38,7 @@ priv fn browser_desk_act(tag: i64) -> Option<freemix.ui.BrowserDeskAct> {
     .Some(match tag {
         BW_OPEN => .Open, BW_SAVE => .Save, BW_RELOAD => .Reload, BW_BACK => .Back, BW_FORWARD => .Forward, BW_HOME => .Home, BW_CLICK => .Click,
         BW_UP => .Up, BW_DOWN => .Down, BW_TOP => .Top, BW_BOTTOM => .Bottom, BW_TYPE => .Type, BW_ENTER => .Enter, BW_TAB => .Tab,
-        BW_ESCAPE => .Escape, BW_ZOOM_OUT => .ZoomOut, BW_ZOOM_IN => .ZoomIn, BW_MUTE => .Mute,
+        BW_ESCAPE => .Escape, BW_ZOOM_OUT => .ZoomOut, BW_ZOOM_IN => .ZoomIn, BW_MUTE => .Mute, BW_FORGET => .Forget,
         _ => return .None,
     })
 }
@@ -53,7 +54,7 @@ priv fn browser_desk_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideT
         BW_BACK => (freemix.ui.guide_text("Page back", "Página anterior"), freemix.ui.guide_text("Steps back through the addresses opened here.", "Retrocede por las direcciones abiertas aquí.")),
         BW_FORWARD => (freemix.ui.guide_text("Page forward", "Página siguiente"), freemix.ui.guide_text("Steps forward through the addresses opened here.", "Avanza por las direcciones abiertas aquí.")),
         BW_HOME => (freemix.ui.guide_text("Page home", "Página inicial"), freemix.ui.guide_text("Returns to the approved address and zoom.", "Vuelve a la dirección y al zoom aprobados.")),
-        BW_CLICK => (freemix.ui.guide_text("Click there", "Hacer clic ahí"), freemix.ui.guide_text("Clicks the page at X and Y. A page can sign in, post or buy.", "Hace clic en X e Y. Una página puede iniciar sesión, publicar o comprar.")),
+        BW_CLICK => (freemix.ui.guide_text("Click there", "Hacer clic ahí"), freemix.ui.guide_text("Clicks the page at X and Y, like a click on its picture. A page can sign in, post or buy.", "Hace clic en X e Y, como un clic en la imagen. Una página puede iniciar sesión, publicar o comprar.")),
         BW_UP => (freemix.ui.guide_text("Scroll up", "Subir"), freemix.ui.guide_text("Turns the wheel up.", "Gira la rueda hacia arriba.")),
         BW_DOWN => (freemix.ui.guide_text("Scroll down", "Bajar"), freemix.ui.guide_text("Turns the wheel down.", "Gira la rueda hacia abajo.")),
         BW_TOP => (freemix.ui.guide_text("Page top", "Inicio de la página"), freemix.ui.guide_text("Presses Home in the page.", "Pulsa Inicio en la página.")),
@@ -65,14 +66,15 @@ priv fn browser_desk_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideT
         BW_ZOOM_OUT => (freemix.ui.guide_text("Page zoom out", "Alejar página"), freemix.ui.guide_text("One step smaller, for this run only.", "Un paso menos, solo en esta sesión.")),
         BW_ZOOM_IN => (freemix.ui.guide_text("Page zoom in", "Acercar página"), freemix.ui.guide_text("One step larger, for this run only.", "Un paso más, solo en esta sesión.")),
         BW_MUTE => (freemix.ui.guide_text("Mute or unmute page", "Silenciar o activar página"), freemix.ui.guide_text("Silences the page's sound before the mixer.", "Silencia el sonido de la página antes del mezclador.")),
+        BW_FORGET => (freemix.ui.guide_text("Sign page out", "Cerrar sesión"), freemix.ui.guide_text("Press twice. Clears the page's cookies and storage and loads it anew.", "Pulsa dos veces. Borra las cookies y los datos de la página y la carga de nuevo.")),
         _ => (freemix.ui.guide_text("Refresh pages", "Leer páginas"), freemix.ui.guide_text("Reads the pages again.", "Vuelve a leer las páginas.")),
     }
 }
 
-priv const BROWSER_DESK_IDS: [(str, i64); 19] = [("browser.refresh", BW_REFRESH), ("browser.open", BW_OPEN), ("browser.save", BW_SAVE), ("browser.reload", BW_RELOAD),
+priv const BROWSER_DESK_IDS: [(str, i64); 20] = [("browser.refresh", BW_REFRESH), ("browser.open", BW_OPEN), ("browser.save", BW_SAVE), ("browser.reload", BW_RELOAD),
     ("browser.back", BW_BACK), ("browser.forward", BW_FORWARD), ("browser.home", BW_HOME), ("browser.click", BW_CLICK), ("browser.up", BW_UP),
     ("browser.down", BW_DOWN), ("browser.top", BW_TOP), ("browser.bottom", BW_BOTTOM), ("browser.type", BW_TYPE), ("browser.enter", BW_ENTER),
-    ("browser.tab", BW_TAB), ("browser.escape", BW_ESCAPE), ("browser.zoom.out", BW_ZOOM_OUT), ("browser.zoom.in", BW_ZOOM_IN), ("browser.mute", BW_MUTE)]
+    ("browser.tab", BW_TAB), ("browser.escape", BW_ESCAPE), ("browser.zoom.out", BW_ZOOM_OUT), ("browser.zoom.in", BW_ZOOM_IN), ("browser.mute", BW_MUTE), ("browser.forget", BW_FORGET)]
 priv const GUIDE_BROWSER_FIELDS: [str; 5] = ["browser.input", "browser.address", "browser.text", "browser.x", "browser.y"]
 
 priv fn browser_desk_guides(mut o: Vec<GuideEntry>) {
@@ -431,6 +433,7 @@ priv struct BrowserMount {
     state: freemix.ui.BrowserDeskState = freemix.ui.BrowserDeskState {}
     data: freemix.ui.BrowserDeskData = freemix.ui.BrowserDeskData {}
     told: bool = false
+    view: BrowserViewState = BrowserViewState {}
 }
 
 priv fn browser_mount_take(mut m: BrowserMount, move frame: BrowserLinkFrame) {

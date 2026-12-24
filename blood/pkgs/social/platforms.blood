@@ -230,7 +230,9 @@ priv fn social_time(text: Option<str>, now: Timestamp) -> u64 {
     let .Some(raw) = text else { return now.ms }
     let given = raw.clone()
     let n = given.len()
-    if n > 5 && (given.byte(n - 5) == '+' || given.byte(n - 5) == '-') {
+    let zone = n > 5 && (given.byte(n - 5) == '+' || given.byte(n - 5) == '-')
+    if zone { for i in n - 4..n { if given.byte(i) < '0' || given.byte(i) > '9' { zone = false } } }
+    if zone {
         let head: str = given[0..n - 2].clone()
         let tail: str = given[n - 2..].clone()
         given = "${head}:${tail}"

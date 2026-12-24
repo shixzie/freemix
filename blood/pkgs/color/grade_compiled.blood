@@ -252,6 +252,7 @@ pub fn CompiledGrade.apply_rgb8(g: CompiledGrade, rgb: [u8; 3]) -> [u8; 3] {
 /// trailing partial pixel is ignored.
 pub fn CompiledGrade.apply_rgba8_in_place(g: CompiledGrade, mut pixels: [u8]) {
     if g.identity { return }
+    if g.direct.is_none() && g.saturation_active && g.simple() { return g.lanes_rgba8(mut pixels) }
     let count = pixels.len() / 4
     let i: u64 = 0
     while i < count {

@@ -40,7 +40,7 @@ priv fn over_black(mut data: [u8]) {
 priv fn bus_source(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], source: freemix.switcher.MixSource, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     match source {
         .Input(id) => {
             let frame = source_frame(mut cache, c, show, project, sources, id, depth)?
@@ -120,7 +120,7 @@ priv fn blend_premultiplied(mut dst: [u8], src: [u8], alpha: u8) {
 priv fn switched(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     visit(mut cache, depth)?
     let (kind, from, to, num, den) = if mix.t_bar is .Some(bar) {
         (bar.kind, bar.from, bar.to, bar.mix_numerator(), bar.mix_denominator())
@@ -281,7 +281,7 @@ priv fn keyed(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
     only: Option<Vec<bool>>, move base: freemix.types.RawVideo, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if mix.number == 1 { return overlays(mut cache, c, show, project, sources, only, move base)? }
     let layer = freemix.compositor.LayerSpec { scale_width: c.width, scale_height: c.height }
     for n in 0..mix.keys.len() {
@@ -301,7 +301,7 @@ priv fn keyed(
 priv fn overlays(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], only: Option<Vec<bool>>, move base: freemix.types.RawVideo,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     for n in 0..show.switcher.overlays.len() {
         if only is .Some(chosen) {
             if n >= chosen.len() || !chosen[n] { continue }
@@ -348,8 +348,12 @@ priv fn overlays(
                 if mask.width == 0 || mask.height == 0 { continue }
             }
         }
+        cache.titles.picture_key = .None
+        cache.titles.lend = plain_title(show, id)
         let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
         paint_on_bus(mut base.data, frame.data, c, layer, ch.opacity)
+        // Nothing above changed the picture, so an unmoved title is used again as it is.
+        if plain_title(show, id) && cache.titles.picture_key is .Some(known) { cache.titles.give_back(known, move frame) }
     }
     move base
 }

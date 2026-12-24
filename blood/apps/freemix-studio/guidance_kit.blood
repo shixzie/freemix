@@ -318,14 +318,14 @@ priv fn guide_reason(b: Board, p: NativePanes, n: NativeState, view: freemix.stu
 
 // Writes a menu of fixed words again and keeps the chosen line. Whoever reads
 // it goes by position.
-priv fn guide_refill(view: Ref, titles: [str], language: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn guide_refill(view: Ref, titles: [str], language: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     let at = OutputKit.chosen(view)
     OutputKit.clear_choices(view)
     for title in titles { OutputKit.add_choice(view, words(guide_label(title, language))) }
     if at >= 0 { OutputKit.choose(view, at) }
 }
 
-priv fn guide_relist<T>(mut m: Picker<T>, language: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn guide_relist<T>(mut m: Picker<T>, language: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     m.lang = language
     guide_refill(m.view, m.titles, language)
 }
@@ -336,14 +336,14 @@ priv fn guide_count(name: str, first: u64, last: u64) -> Vec<str> {
     out
 }
 
-priv fn guide_faces(faces: [Face], language: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn guide_faces(faces: [Face], language: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     for face in faces {
         let text = words(face.text.pick(language))
         if face.button { OutputKit.title(face.view, text) } else { OutputKit.set_text(face.view, text) }
     }
 }
 
-priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { OutputKit } {
+priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
     b.lang = l
     for i in 0..b.recorders.len() { b.recorders[i].lang = l }
     for i in 0..b.streams.len() { b.streams[i].lang = l }
@@ -391,7 +391,7 @@ priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { Out
     guide_relist(mut b.roster.images.motion, l)
 }
 
-priv fn guide_label_natives(mut p: NativePanes, l: freemix.ui.GuideLanguage, buttons: [(i64, i64, str)]) needs { OutputKit } {
+priv fn guide_label_natives(mut p: NativePanes, l: freemix.ui.GuideLanguage, buttons: [(i64, i64, str)]) needs { OutputKit, StudioWords } {
     p.keymap.lang = l
     p.designer.lang = l
     p.titles.lang = l
@@ -423,7 +423,7 @@ priv fn guide_label_natives(mut p: NativePanes, l: freemix.ui.GuideLanguage, but
     guide_author_language(mut p.author, l)
 }
 
-priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs { OutputKit } {
+priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs { OutputKit, StudioWords } {
     let buttons = guide_buttons()
     for i in 0..g.controls.len() {
         g.controls[i].known = false
@@ -444,7 +444,7 @@ priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs 
 }
 
 /// Call once, after `build_native_panes`.
-priv fn build_guidance(mut b: Board, mut p: NativePanes, locale: freemix.ui.GuideLocale, move files: GuideFiles = GuideFiles {}) -> GuideDesk needs { OutputKit } {
+priv fn build_guidance(mut b: Board, mut p: NativePanes, locale: freemix.ui.GuideLocale, move files: GuideFiles = GuideFiles {}) -> GuideDesk needs { OutputKit, StudioWords } {
     OutputKit.direction(OutputKit.content(b.win), if locale.direction == .RightToLeft { 1 } else { 0 })
     // Two lines of text beside Undo and Redo.
     let line = text_line(OutputKit.content(b.win), locale.place(324.0, 340.0, OUT_W), 616.0, 340.0)
@@ -464,18 +464,18 @@ priv fn guide_visible(g: GuideDesk, page: WindowPage) -> Vec<bool> needs { Outpu
     out
 }
 
-priv fn guide_show(mut g: GuideDesk) needs { OutputKit } {
+priv fn guide_show(mut g: GuideDesk) needs { OutputKit, StudioWords } {
     let .Some(at) = g.at else { return }
     let c = g.controls[at]
     let lines = guide_loaded_lines(g.files, c.entry, g.locale, c.place, c.reason, c.key)
     // The reason comes before the description when there is room for one.
     if !c.reason.is_empty() && lines.len() > 1 { lines = [guide_name(c.entry, g.locale, c.place), lines[1].clone(), lines[0].clone()].to_vec() }
     let text = std.text.join(lines, "  ·  ")
-    if g.line.text != text { OutputKit.tip(g.line.view, words(std.text.join(guide_loaded_lines(g.files, c.entry, g.locale, c.place, c.reason, c.key), "\n"))) }
+    if g.line.text != text { OutputKit.tip(g.line.view, given(std.text.join(guide_loaded_lines(g.files, c.entry, g.locale, c.place, c.reason, c.key), "\n"))) }
     put(mut g.line, text)
 }
 
-priv fn guide_refresh(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn guide_refresh(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     let shown = guide_visible(g, b.page)
     for i in 0..g.controls.len() {
         if !shown[i] { continue }
@@ -484,19 +484,19 @@ priv fn guide_refresh(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState
         g.controls[i].known = true
         g.controls[i].reason = reason.clone()
         let c = g.controls[i]
-        if c.tip { OutputKit.tip(c.view, words(std.text.join(guide_loaded_lines(g.files, c.entry, g.locale, c.place, reason, c.key), "\n"))) }
+        if c.tip { OutputKit.tip(c.view, given(std.text.join(guide_loaded_lines(g.files, c.entry, g.locale, c.place, reason, c.key), "\n"))) }
     }
     if g.at is .Some(at) && !shown[at] {
         g.at = .None
         put(mut g.line, "")
-        OutputKit.tip(g.line.view, words(""))
+        OutputKit.tip(g.line.view, given(""))
     }
     guide_show(mut g)
 }
 
 /// Call at the end of each pass, after `native_pass`. Moving the keyboard to a
 /// control explains it in the line at the bottom.
-priv fn paint_guidance(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, KeyKit } {
+priv fn paint_guidance(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords, KeyKit } {
     let focus = if KeyKit.responder(b.win) is .Some(who) { who.raw } else { 0 }
     let moved = focus != g.focus
     g.focus = focus
@@ -516,9 +516,10 @@ priv fn guide_find(g: GuideDesk, raw: u64, page: WindowPage) -> Option<u64> {
 }
 
 /// Changes the language of the window. True: build the menus again.
-priv fn guidance_language(mut g: GuideDesk, mut b: Board, mut p: NativePanes, language: freemix.ui.GuideLanguage) -> bool needs { OutputKit } {
+priv fn guidance_language(mut g: GuideDesk, mut b: Board, mut p: NativePanes, language: freemix.ui.GuideLanguage) -> bool needs { OutputKit, StudioWords } {
     if language == g.locale.language && g.locale.display.is_none() { return false }
     g.locale = freemix.ui.guide_locale(language)
+    StudioWords.built_in(if language == .Es { "es" } else { "en" })
     guide_files_use(mut g.files, if language == .Es { "es" } else { "en" })
     OutputKit.direction(OutputKit.content(b.win), 0)
     guide_relabel(mut g, mut b, mut p)
@@ -527,7 +528,7 @@ priv fn guidance_language(mut g: GuideDesk, mut b: Board, mut p: NativePanes, la
 
 /// Handles a tag for which `guide_tag` is true. True when the language
 /// changed: build the menus again with `guide_menu_title`.
-priv fn guidance_press(mut g: GuideDesk, mut b: Board, mut p: NativePanes, tag: i64) -> bool needs { OutputKit, KeyKit } {
+priv fn guidance_press(mut g: GuideDesk, mut b: Board, mut p: NativePanes, tag: i64) -> bool needs { OutputKit, StudioWords, KeyKit } {
     g.due = 0
     if guide_tag_language(tag) is .Some(language) { return guidance_language(mut g, mut b, mut p, language) }
     if tag == GUIDE_HERE {

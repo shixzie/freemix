@@ -51,7 +51,7 @@ priv struct PlaylistPage {
     lang: freemix.ui.GuideLanguage = .En
 }
 
-priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { OutputKit } {
+priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { OutputKit, StudioWords } {
     let faces: Vec<Face> = []
     let progress = text_line(root, 20.0, 68.0, 412.0, true)
     let clock = text_line(root, 438.0, 68.0, 221.0)
@@ -62,7 +62,7 @@ priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { Outpu
     let when = pop_up(root, "Playlist start time", spot(16.0, 122.0, 145.0, 26.0))
     for title in ["Start now", "After frames", "At frame"] { OutputKit.add_choice(when, words(title)) }
     let offset = route_field(root, "Start frame or delay", "Enter a show frame or a delay in frames. / Inicio o demora en fotogramas.", 167.0, 124.0, 107.0)
-    OutputKit.set_text(offset, words("90"))
+    OutputKit.set_text(offset, given("90"))
     let from = check_box(root, picks, "From selection", spot(285.0, 123.0, 140.0, 22.0))
     OutputKit.tip(from, words("Start at the selected entry instead of the first enabled entry. / Empezar en la selección."))
     let buttons: Vec<Ref> = []
@@ -118,7 +118,7 @@ priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { Outpu
     let starts = picker<u64>(root, "Timed start", "Select a start to change, or add one. / Selecciona un inicio programado o añade otro.", 16.0, 518.0, 168.0)
     let start_at = route_field(root, "Wall time", "20:00, or 2027-03-28 20:00 for one date. / Hora, con fecha si es una sola vez.", 192.0, 520.0, 126.0)
     let start_zone = route_field(root, "Time zone", "Such as Europe/Madrid, UTC or UTC+05:30. / Zona horaria del inicio.", 324.0, 520.0, 142.0)
-    let start_days = route_field(root, "Weekdays", "Such as mon+wed+fri. Empty for every day. / Días en inglés: mon, tue, wed, thu, fri, sat, sun. Vacío: todos.", 472.0, 520.0, 187.0)
+    let start_days = route_field(root, "Weekdays", "Such as mon+wed+fri. Empty for every day. / Por ejemplo lun+mié+vie. Vacío: todos los días.", 472.0, 520.0, 187.0)
     let start_entry = picker<u64>(root, "Start from", "The whole playlist or one entry. / Toda la lista o una entrada.", 16.0, 546.0, 146.0)
     let start_busy = picker<freemix.protocol.TimedBusy>(root, "If an entry is on air", "What happens to the entry on air. / Qué pasa con la entrada al aire.", 162.0, 546.0, 134.0)
     fill_picker(mut start_busy, [(freemix.protocol.TimedBusy.Cut, "Cut in"), (.Wait, "Wait for its end"), (.Overlap, "Overlap")].to_vec())
@@ -145,7 +145,7 @@ priv fn playlist_indicator(view: freemix.studio_admin.OutputView, entry: Option<
     "—"
 }
 
-priv fn paint_order(mut page: PlaylistPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+priv fn paint_order(mut page: PlaylistPage, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     let p = view.playlist
     let pos = freemix.routing.playlist_position(p, view.mix_frame)
     tool_line(mut page.progress, playlist_summary(p, view.mix_frame, view.show_rate))

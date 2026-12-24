@@ -1,0 +1,198 @@
+namespace freemix.presentations
+
+// The converters here are small shell scripts, so every way they can go wrong is played for real.
+// Real LibreOffice, poppler and MuPDF run in tools/e2e/presentation_input.sh.
+
+priv bundle RenderRig = {
+    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, RenderStop.Never,
+}
+
+priv struct FakeTools { dir: str, tools: RenderTools }
+
+priv fn fake_program(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/${name}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o700)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n${body}\n"))
+    std.sys.Fs.close(move fd)?
+    wrote?
+    path
+}
+
+/// An office that copies the deck and notes each start, and a page tool that draws `pages` pages.
+priv const GOOD_OFFICE: str = "echo x >> \"DIR/starts\"\nwhile [ $$# -gt 2 ]; do shift; done\ncp \"$$2\" \"$$1/presentation.pdf\""
+priv const GOOD_PAGES: str = "for p; do :; done\nfor n in 1 2 3; do cp \"DIR/$$n.png\" \"$$p-$$n.png\"; done"
+
+priv fn fake_tools(dir: str, office: str, pages: str) -> FakeTools needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/scratch")?
+    for n in 1..4u64 { std.sys.Fs.write_atomic("${dir}/${n}.png", solid_png((n * 20).to_u8(), 255).view_of())? }
+    let soffice = fake_program(dir, "soffice", std.text.replace(office, "DIR", dir))?
+    let ppm = fake_program(dir, "pdftoppm", std.text.replace(pages, "DIR", dir))?
+    FakeTools { dir: dir.clone(), tools: RenderTools { office: .Some(soffice), pages: .Some(.Pdftoppm { program: ppm }) } }
+}
+
+priv fn draw_with(f: FakeTools, limits: RenderLimits) -> Result<Vec<PagePicture>, RenderFault>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } {
+    try draw_deck(.Pptx, b"deck", "${f.dir}/scratch", f.tools, limits)
+}
+
+test "presentation input: programs are found by absolute path only, and are told what a slide needs" {
+    let known: Vec<str> = ["/opt/bin/pdftoppm", "/usr/bin/mutool"]
+    assert find_program(.None, ["pdftoppm"], .Some("relative::/opt/bin"), |p| known.contains(p)) == .Some("/opt/bin/pdftoppm")
+    assert find_program(.None, ["pdftoppm"], .Some("relative"), |p| p == "relative/pdftoppm") == .None
+    assert find_program(.Some("/nowhere"), ["mutool"], .Some("/usr/bin"), |p| known.contains(p)) == .None
+    assert find_program(.Some("mutool"), ["mutool"], .Some("/usr/bin"), |_p| true) == .None
+    let args = office_args(ConversionSandbox.new("/tmp/x", .Odp))
+    assert args.contains("-env:UserInstallation=file:///tmp/x/profile") && args[args.len() - 1] == "/tmp/x/presentation.odp"
+    assert !args.contains("pdf") && (args.any { a => a.starts_with("pdf:impress_pdf_Export:{") && a.contains("ExportHiddenSlides") })
+    assert page_tool_args(.Pdftoppm { program: "p" }, "/a.pdf", "/o", 9).contains("9")
+    assert page_tool_args(.Mutool { program: "m" }, "/a.pdf", "/o", 9).contains("1-9")
+    for (name, page) in [("page-1.png", Option<u64>.Some(1)), ("page-012.png", .Some(12)), ("page-0.png", .None), ("page-x.png", .None), ("other.png", .None), ("page-1.ppm", .None)] {
+        assert drawn_page(name) == page
+    }
+    let settings = office_settings()
+    for word in ["DisableMacrosExecution", "DisableActiveContent", "BlockUntrustedRefererLinks", "ooInetProxyType"] { assert settings.contains(word) }
+    let words = walled_args(.Namespace { program: "/usr/bin/unshare", user: true }, "/usr/bin/soffice", ["a b", "$$(id)"])
+    assert words[0] == "-c" && words[words.len() - 1] == "$$(id)" && words.contains("-n")
+}
+
+test "presentation input: a good conversion gives its pages in order and leaves no file behind" {
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fm-draw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let f = fake_tools(std.test.TempDir.path(tmp), GOOD_OFFICE, GOOD_PAGES)?
+        let pages = draw_with(f, RenderLimits {})?
+        assert pages.len() == 3
+        for i in 0..3u64 { assert pages[i].bytes == solid_png((i * 20 + 20).to_u8(), 255) }
+        assert std.sys.Fs.list("${f.dir}/scratch")?.is_empty()
+    } }
+}
+
+test "presentation input: hanging, failing, flooding and lying converters end with their own reason" {
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fm-draw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let quick = RenderLimits { office_ms: 700, pages_ms: 700, disk_bytes: 3_000_000 }
+        let cases: Vec<(str, str, RenderFault)> = [
+            // A child of the converter must not outlive it either.
+            ("sleep 60 & sleep 60", GOOD_PAGES, .TimedOut { step: .Office }),
+            ("exit 3", GOOD_PAGES, .Failed { step: .Office }),
+            ("exit 0", GOOD_PAGES, .Failed { step: .Office }),
+            ("while :; do cat /dev/zero | head -c 9000000 > \"$$HOME/flood\"; sleep 0.1; done", GOOD_PAGES, .TooLarge { step: .Office }),
+            (GOOD_OFFICE, "sleep 60", .TimedOut { step: .Pages }),
+            (GOOD_OFFICE, "exit 1", .Failed { step: .Pages }),
+            (GOOD_OFFICE, "exit 0", .Failed { step: .Pages }),
+            (GOOD_OFFICE, "for p; do :; done; cp \"DIR/1.png\" \"$$p-1.png\"; cp \"DIR/1.png\" \"$$p-3.png\"", .Failed { step: .Pages }),
+            (GOOD_OFFICE, "for p; do :; done; echo text > \"$$p-1.png\"", .Failed { step: .Pages }),
+            (GOOD_OFFICE, "for p; do :; done; ln -s /etc/passwd \"$$p-1.png\"", .TooLarge { step: .Pages }),
+        ]
+        for i in 0..cases.len() {
+            let (office, pages, wanted) = cases[i].clone()
+            let f = fake_tools("${base}/${i}", office, pages)?
+            assert draw_with(f, quick) == .Err(wanted)
+            assert std.sys.Fs.list("${f.dir}/scratch")?.is_empty()
+            assert !wanted.message().contains("/")
+        }
+        let f = fake_tools("${base}/few", GOOD_OFFICE, GOOD_PAGES)?
+        assert draw_with(f, RenderLimits { pages: 2 }) == .Err(.TooManyPages { count: 3 })
+        assert draw_with(f, RenderLimits { picture_bytes: 90 }) == .Err(.TooLarge { step: .Pages })
+        f.tools.pages = .None
+        assert draw_with(f, quick) == .Err(.PageToolMissing)
+        let g = fake_tools("${base}/bare", GOOD_OFFICE, GOOD_PAGES)?
+        g.tools.office = .None
+        assert draw_with(g, quick) == .Err(.OfficeMissing)
+    } }
+}
+
+priv layer StopAtOnce: RenderStop { fn asked() -> bool { true } }
+
+test "presentation input: a conversion ends when its owner asks" {
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix, StopAtOnce } {
+        let tmp = std.test.TempDir.with_prefix("fm-draw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let f = fake_tools(std.test.TempDir.path(tmp), "sleep 60", GOOD_PAGES)?
+        assert draw_with(f, RenderLimits {}) == .Err(.Cancelled)
+    } }
+}
+
+test "presentation input: a deck is converted once, and a damaged kept page is drawn again" {
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fm-draw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let f = fake_tools(dir, GOOD_OFFICE, GOOD_PAGES)?
+        let root = "${dir}/talk.freemix"
+        std.sys.Fs.make_dir_all(root)?
+        // Slide one is a whole picture, two is text and hidden, three is text.
+        let slides = pictures(3)
+        slides[1].tree = title_shape("Hidden")
+        slides[1].hidden = true
+        slides[2].tree = title_shape("Prices")
+        std.sys.Fs.write_atomic("${dir}/deck.pptx", fake_pptx(slides, 255).view_of())?
+        let grant = grant_deck("${dir}/deck.pptx")?
+        provide { std.sys.Env.Test } {
+            use_tools("${dir}/soffice", "${dir}/pdftoppm")
+            let first = stage_talk(root, grant)?
+            assert first.pages.len() == 2 && first.pages[1].title == "Prices" && first.pages[1].notes == "Say 2"
+            assert first.remarks.contains(.Drawn { pages: 1, kept: false }) && first.remarks.contains(.HiddenSkipped { source: 1 })
+            let .List { items } = first.config.source else { return assert false }
+            let drawn = "${root}/assets/${items[1].asset_uri[8..]}"
+            assert std.sys.Fs.read(drawn)? == solid_png(60, 255) && std.sys.Fs.read("${dir}/starts")?.len() == 2
+            let again = stage_talk(root, grant)?
+            assert again.config == first.config && again.remarks.contains(.Drawn { pages: 1, kept: true })
+            assert std.sys.Fs.read("${dir}/starts")?.len() == 2
+            std.sys.Fs.write_atomic(drawn, b"broken")?
+            assert (try stage_talk(root, grant)) is .Err(.Collision)
+            assert std.sys.Fs.read("${dir}/starts")?.len() == 4
+            std.sys.Fs.remove(drawn)?
+            assert stage_talk(root, grant)?.remarks.contains(.Drawn { pages: 1, kept: false })
+        }
+        provide { std.sys.Env.Test } {
+            use_tools("/nowhere/soffice", "${dir}/pdftoppm")
+            slides[2].tree = title_shape("New prices")
+            std.sys.Fs.write_atomic("${dir}/new.pptx", fake_pptx(slides, 255).view_of())?
+            let other = grant_deck("${dir}/new.pptx")?
+            let result = try stage_drawn_presentation(root, other, [], PlayoutSettings {}, DECK_ROOM, "${dir}/scratch")
+            assert result is .Err(.Render { fault: .OfficeMissing })
+            if result is .Err(e) { assert e.message() == CONVERTER_UNAVAILABLE }
+        }
+    } }
+}
+
+priv fn use_tools(office: str, pages: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.TestControl.set("PATH", "/usr/bin:/bin")
+    std.sys.Env.TestControl.set(CONVERTER_ENV, office)
+    std.sys.Env.TestControl.set(PDFTOPPM_ENV, pages)
+}
+
+/// Next to the project, the scratch folder of [[fake_tools]].
+priv fn stage_talk(root: str, grant: DeckGrant) -> StagedPresentation
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { PlayoutError } {
+    stage_drawn_presentation(root, grant, [], PlayoutSettings {}, DECK_ROOM, std.path.join(freemix.persistence.path_parent(root), "scratch"))?
+}
+
+test "presentation input: a PDF has as many pages as were drawn, and the next start knows them" {
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fm-draw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let _ = fake_tools(dir, "exit 9", GOOD_PAGES)?
+        let root = "${dir}/talk.freemix"
+        std.sys.Fs.make_dir_all(root)?
+        // No page object is readable here, as in a PDF with compressed objects.
+        std.sys.Fs.write_atomic("${dir}/deck.pdf", b"%PDF-1.7 compressed")?
+        let grant = grant_deck("${dir}/deck.pdf")?
+        provide { std.sys.Env.Test } {
+            use_tools("/nowhere/soffice", "${dir}/pdftoppm")
+            for kept in [false, true] {
+                let ready = stage_drawn_presentation(root, grant, [], PlayoutSettings {}, DECK_ROOM, "${dir}/scratch")?
+                assert ready.pages.len() == 3 && ready.remarks.contains(.Drawn { pages: 3, kept })
+            }
+        }
+    } }
+}

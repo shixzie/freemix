@@ -2,9 +2,20 @@ namespace freemixd_main
 
 // `OmtPeers` over the real OMT hub. Only a launch approval reaches it.
 
-/// Names accepted sockets for the outlets' approval lists.
+/// What the kernel may hold back for one receiver. A full link still runs at
+/// its speed: on Linux this counts only bytes that TCP could not send yet.
+priv const OMT_KERNEL_BYTES: i32 = 131_072
+
+/// Names accepted sockets for the outlets' approval lists, and bounds them.
 pub layer OmtNames: freemix.network.OmtPeerName needs { std.os.Libc } {
     fn of(raw: i32) -> Option<std.sys.IpAddr> { omt_peer_ip(raw) }
+    fn keep_short(raw: i32) {
+        let fd = std.os.from_raw(raw)
+        // Refused, the socket still works, only later on a slow link.
+        let _ = if std.os.target() is .Linux { try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, OMT_KERNEL_BYTES) }
+            else { try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, OMT_KERNEL_BYTES * 2) }
+        let _ = std.os.into_raw(move fd)
+    }
 }
 
 priv fn omt_fault_token(fault: freemix.network.OmtPeerFault) -> str {
@@ -61,15 +72,15 @@ priv fn omt_input_health(s: freemix.network.OmtHubInputStatus) -> OmtInputHealth
     OmtInputHealth {
         connected: l.phase == .Connected, generation: l.generation,
         fault: if l.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None },
-        pictures: l.video_frames, sounds: l.audio_frames, dropped: l.dropped, corrupt: l.corrupt, unsupported: s.unsupported,
+        pictures: l.video_frames, sounds: l.audio_frames, dropped: l.dropped, corrupt: l.corrupt, unsupported: s.unsupported, waiting: s.waiting,
     }
 }
 
-priv fn omt_output_health(s: freemix.network.OmtOutletStatus) -> OmtOutputHealth {
+priv fn omt_output_health(s: freemix.network.OmtOutletStatus, waiting: u64) -> OmtOutputHealth {
     OmtOutputHealth {
         port: s.port, receivers: s.peers, refused: s.refused, dropped: s.dropped, sent: s.sent_frames,
         preview: s.tally.preview, program: s.tally.program,
-        fault: if s.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None },
+        fault: if s.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None }, waiting,
     }
 }
 
@@ -90,9 +101,11 @@ priv fn omt_trade(mut hub: freemix.network.OmtHub) needs { OmtWork } {
 /// `picture` only touch queues; `whole` then keeps every bit of deep pictures.
 /// `host` names this machine in the discovery server's list. Leaving the scope
 /// closes every connection.
-pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.network.OmtLink, OmtWork } {
+pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.network.OmtLink, OmtWork, OmtCameras } {
     let state: std.sync.Mutex<freemix.network.OmtHub> = std.sync.Mutex.new(freemix.network.OmtHub.new())
     defer omt_shut(state)
+    let closing: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let steered: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new<Vec<u64>>([])
 
     fn start(launch: OmtLaunch) fails { OmtStartError } {
         state.with_try { mut hub =>
@@ -102,11 +115,17 @@ pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.networ
                 hub.close()
                 fail omt_start_error(fault)
             }
+            for grant in launch.inputs {
+                let .Some(port) = grant.ptz else { continue }
+                OmtCameras.open(grant.input, port)?
+                steered.with { mut rows => rows.push(grant.input) }
+            }
         }
     }
     fn pump_once(now_ms: u64) {
         state.with { mut hub =>
             omt_trade(mut hub)
+            steered.with { rows => omt_steer_cameras(mut hub, rows) }
             hub.pump(now_ms)
             omt_trade(mut hub)
         }
@@ -140,7 +159,11 @@ pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.networ
         state.with { mut hub => if hub.input_status(input) is .Some(s) { omt_input_health(s) } else { OmtInputHealth {} } }
     }
     fn output_health(output: u64) -> OmtOutputHealth {
-        state.with { mut hub => if hub.output_status(output) is .Some(s) { omt_output_health(s) } else { OmtOutputHealth {} } }
+        state.with { mut hub => if hub.output_status(output) is .Some(s) { omt_output_health(s, hub.output_waiting(output)) } else { OmtOutputHealth {} } }
     }
-    fn close() { state.with { mut hub => hub.close() } }
+    fn close() {
+        // The first time, cameras stay within reach of the PTZ desk's last stops.
+        let again = closing.swap(true, .AcqRel)
+        state.with { mut hub => if again { hub.close() } else { steered.with { rows => hub.close_but(rows) } } }
+    }
 }

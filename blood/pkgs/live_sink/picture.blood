@@ -156,13 +156,25 @@ priv fn picture_filter(spec: SinkSpec) -> str {
 
 /// Up to and including the profile. Every forced keyframe must start a
 /// fragment that decodes by itself, which for HEVC means an IDR picture.
+/// x264 takes 1.5 threads per core by default and holds back a picture for each: two seconds of them at
+/// 32 cores, during which FFmpeg reads no sound. Four threads encode 1920x1080 at 150 to 190 pictures per
+/// second (veryfast, 19 ms of processor time each), so there is one per 20 such pictures a second, which
+/// is twice what is needed, and the mixer keeps the other cores.
+priv fn x264_threads(spec: SinkSpec) -> u64 {
+    let (width, height) = spec.encoded_size()
+    let load = width * height * spec.fps_num / spec.fps_den / 41_472_000 + 1
+    if spec.deep.is_some() { load *= 2 }
+    std.num.max<u64>(4, std.num.min<u64>(load, 16))
+}
+
 priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
     add(mut args, ["-c:v", spec.encoder.name()])
+    let preset = if spec.quick { "ultrafast" } else { "veryfast" }
     match spec.encoder {
-        .X264 => add(mut args, ["-preset", "veryfast", "-sc_threshold", "0"])
+        .X264 => add(mut args, ["-preset", preset, "-sc_threshold", "0", "-threads:v", "${x264_threads(spec)}"])
         // Its own log goes to stderr, where a managed recording reads progress.
         .X265 => add(mut args, [
-            "-preset", "veryfast", "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0",
+            "-preset", preset, "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0",
         ])
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
     }

@@ -1,0 +1,35 @@
+namespace freemix.guest
+
+priv fn ms_allows(id: u64) -> LobbyAllows { LobbyAllows { audio: true, video: true, screen: .Some(freemix.types.InputId { value: id }) } }
+
+test "guest screen: a picture passes only under its own permission, input and term" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (ana, seat) = lt_live(lobby, "Ana")?
+        let key = MediaLinks.open(seat, GuestLobby.ticket(ana)?.token)?
+        let picture = ml_jpeg(1280, 1024)
+        // The camera's limits are smaller, and the camera's permission is another one.
+        assert media_jpeg_size(picture).is_none() && media_share_size(picture) == .Some((1280, 1024)) && media_share_size(ml_jpeg(1281, 10)).is_none()
+        let shut = MediaLinks.receive_share(key.token, 1, picture.clone())?
+        assert shut.share_in is .None && MediaLinks.take_share(shut.guest, shut.generation) is .None
+        let grants = lobby_operator_grants()
+        GuestLobby.run(grants, lobby, .Allow { guest: ana.guest, allows: ms_allows(20) })?
+        let open = MediaLinks.receive_share(key.token, 1, picture.clone())?
+        assert open.share_in == .Some(freemix.types.InputId { value: 20 }) && open.share_term == 1
+        // To another input: the picture that waits was meant for the first.
+        GuestLobby.run(grants, lobby, .Allow { guest: ana.guest, allows: ms_allows(21) })?
+        assert MediaLinks.take_share(open.guest, open.generation) is .None
+        let moved = MediaLinks.receive_share(key.token, 1, picture.clone())?
+        assert moved.share_term == 2 && MediaLinks.take_share(open.guest, open.generation) is .None
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        let _ = MediaLinks.receive_share(key.token, 2, picture.clone())?
+        // It stands beside the camera's.
+        assert MediaLinks.take_photo(open.guest, open.generation) is .None
+        assert MediaLinks.take_share(open.guest, open.generation) == .Some(picture.clone())
+        let _ = MediaLinks.receive_share(key.token, 2, picture.clone())?
+        GuestLobby.withdraw_share(open.guest, open.generation)?
+        assert MediaLinks.take_share(open.guest, open.generation) is .None
+        assert (try MediaLinks.receive_share(key.token, 3, [0xffu8, 0xd8].to_vec())) is .Err(.Malformed)
+        assert GuestLobby.media(open.guest, open.generation)?.video_term == 1
+    } } }
+}

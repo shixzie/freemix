@@ -1,0 +1,377 @@
+namespace freemix_studio_main
+
+// The Capture Nodes page's session and its mount. The session has a connection
+// of its own, like Data Feeds. It reads the whole list at once and sends every
+// change at most once.
+
+priv const RELAY_PAGE_JOB_ROOM: u64 = 8
+priv const RELAY_PAGE_FRAME_ROOM: u64 = 2
+priv const RELAY_LINK_COMMAND_MS: u64 = 8_000
+priv const RELAY_LINK_POLL_MS: u64 = 2_000
+
+priv enum RelayLinkJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Refresh
+    /// `epoch` is that of the list the change was made on.
+    Send { epoch: u64, order: RelayPageOrder }
+}
+
+priv struct RelayLinkAnswer { token: u64, outcome: RelayPageOutcome }
+
+priv struct RelayLinkFrame { data: RelayPageData, answers: Vec<RelayLinkAnswer> = [] }
+
+priv struct RelayLinkSent { token: u64, id: str, until_ms: u64 }
+
+priv struct RelayPageLink {
+    nonce: str
+    phase: PluginLinkPhase = .Idle
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    serial: u64 = 0
+    page: Option<freemix.protocol.RelayDeskMessage> = .None
+    current: bool = false
+    ask: Option<(str, u64)> = .None
+    poll_at: u64 = 0
+    sent: Option<RelayLinkSent> = .None
+    last_token: u64 = 0
+    answers: Vec<RelayLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line. A live session drops them at once:
+    // one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every request's name.
+priv fn new_relay_page_link(nonce: str) -> RelayPageLink { RelayPageLink { nonce: nonce.clone() } }
+
+priv fn relay_link_report(mut s: RelayPageLink, token: u64, outcome: RelayPageOutcome) {
+    s.answers.push(RelayLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+priv fn relay_link_write(s: RelayPageLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn relay_link_offline(mut s: RelayPageLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.page = .None
+    s.current = false
+    s.ask = .None
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= PLUGIN_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = freemix.ui.guide_text(en, es)
+    s.changed = true
+}
+
+priv fn relay_link_lost(mut s: RelayPageLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    relay_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn relay_link_greet(mut s: RelayPageLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext, so it stays on this computer.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return relay_link_offline(mut s, "Capture nodes are managed only over local control.", "Los nodos de captura solo se gestionan con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return relay_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return relay_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !relay_link_write(s, "Bearer ${target.token}\n") || !relay_link_write(s, hello) { relay_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting. Call it every few milliseconds.
+priv fn relay_link_step(mut s: RelayPageLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        relay_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PLUGIN_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return relay_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            relay_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            if s.phase == .Greeting && s.server.is_none() {
+                return relay_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return relay_link_lost(mut s, now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= PLUGIN_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= PLUGIN_LINK_GREET_MS) {
+        return relay_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && now_ms >= sent.until_ms { relay_link_settle(mut s, .Unknown) }
+    if s.sent.is_some() { return }
+    if !s.wanted {
+        if now_ms.saturating_sub(s.hidden_at) >= PLUGIN_LINK_HIDDEN_MS {
+            relay_link_offline(mut s, "", "", now_ms)
+            s.attempts = 0
+            s.stopped = false
+        }
+        return
+    }
+    // The server tells only an administrator.
+    if s.role != .Some(.Admin) { return }
+    if s.ask is .Some(ask) && now_ms.saturating_sub(ask.1) < PLUGIN_LINK_ASK_MS { return }
+    if now_ms < s.poll_at { return }
+    s.serial += 1
+    let id = "${s.nonce}-nodes-read-${s.serial}"
+    let line = freemix.protocol.encode_client_line(.RelayDeskRequest(freemix.protocol.RelayDeskRequest { request_id: id.clone(), action: .List })) catch { _ => return }
+    s.ask = .Some((id, now_ms))
+    s.poll_at = now_ms.saturating_add(RELAY_LINK_POLL_MS)
+    if !relay_link_write(s, line) { relay_link_lost(mut s, now_ms) }
+}
+
+priv fn relay_link_accept(mut s: RelayPageLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => return relay_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms)
+    }
+    if frame is .CommandResult(.Rejected { id, code, .. }) { return relay_link_refused(mut s, id, code, now_ms) }
+    let .Server(message) = move frame else { return }
+    match move message {
+        .HandshakeResponse(response) => {
+            if response.outcome is .Rejected { .. } {
+                return relay_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+            }
+            if s.phase != .Greeting || s.server.is_some() { return relay_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms) }
+            s.role = .Some(response.granted_role)
+            s.server = .Some(response.server.clone())
+        }
+        .Snapshot(_) => {
+            if s.phase == .Live { return }
+            if s.server.is_none() { return relay_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+            s.phase = .Live
+            s.problem = freemix.ui.guide_text("", "")
+            s.changed = true
+            s.poll_at = 0
+        }
+        .Heartbeat(beat) => {
+            if s.server != .Some(beat.server.clone()) { return relay_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+            if s.phase == .Live { s.attempts = 0 }
+            let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                freemix.protocol.HeartbeatAcknowledgementMessage {
+                    server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                })) catch { _ => return }
+            if !relay_link_write(s, answer) { relay_link_lost(mut s, now_ms) }
+        }
+        .RelayDesk(page) => {
+            if s.server != .Some(page.server.clone()) || (try page.validate()).is_err() { return }
+            let mine = s.sent is .Some(sent) && sent.id == page.request_id
+            // An answer to a read that was out when a change was sent is from before it.
+            let read = s.sent.is_none() && s.ask is .Some(ask) && ask.0 == page.request_id
+            if !mine && !read { return }
+            s.page = .Some(page)
+            s.current = true
+            s.ask = .None
+            s.problem = freemix.ui.guide_text("", "")
+            s.changed = true
+            s.poll_at = now_ms.saturating_add(RELAY_LINK_POLL_MS)
+            if mine { relay_link_settle(mut s, .Done) }
+        }
+        .Error(error) => {
+            if s.phase == .Greeting {
+                return relay_link_offline(mut s, "The server refused the session.", "El servidor rechazó la sesión.", now_ms, true)
+            }
+            if error.request_id is .Some(id) { relay_link_refused(mut s, id, error.error.code, now_ms) }
+        }
+        _ => (),
+    }
+}
+
+/// The server answered with a code instead of the list.
+priv fn relay_link_refused(mut s: RelayPageLink, id: str, code: str, now_ms: u64) {
+    if s.sent is .Some(sent) && sent.id == id {
+        // The storage may have failed after the change was written.
+        let outcome: RelayPageOutcome = if code == "relay_storage" || code == "internal" { .Unknown } else { .Refused { code: code.clone() } }
+        s.current = false
+        s.ask = .None
+        s.poll_at = now_ms
+        return relay_link_settle(mut s, outcome)
+    }
+    if s.ask is .Some(ask) && ask.0 == id {
+        s.ask = .None
+        s.poll_at = now_ms.saturating_add(PLUGIN_LINK_REST_MS)
+        if code == "resource_exhausted" { return }
+        s.page = .None
+        s.current = false
+        s.problem = relay_page_refusal(code)
+        s.changed = true
+    }
+}
+
+priv fn relay_link_settle(mut s: RelayPageLink, outcome: RelayPageOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    if outcome is .Unknown {
+        s.current = false
+        s.poll_at = 0
+    }
+    relay_link_report(mut s, sent.token, outcome)
+}
+
+priv fn relay_link_send(mut s: RelayPageLink, epoch: u64, order: RelayPageOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke, or sent already.
+    if epoch != s.epoch || order.token <= s.last_token { return }
+    s.last_token = order.token
+    if s.phase != .Live || s.sent.is_some() { return relay_link_report(mut s, order.token, .Unsent) }
+    let id = "${s.nonce}-nodes-${order.token}"
+    let line = freemix.protocol.encode_client_line(.RelayDeskRequest(freemix.protocol.RelayDeskRequest { request_id: id.clone(), action: order.action.clone() })) catch {
+        _ => return relay_link_report(mut s, order.token, .Unsent)
+    }
+    s.ask = .None
+    s.sent = .Some(RelayLinkSent { token: order.token, id, until_ms: now_ms.saturating_add(RELAY_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !relay_link_write(s, line) { relay_link_lost(mut s, now_ms) }
+}
+
+priv fn relay_link_job(mut s: RelayPageLink, job: RelayLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let retry = false
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            retry = visible
+        }
+        .Refresh => {
+            retry = true
+            s.ask = .None
+            s.poll_at = now_ms
+        }
+        .Send { epoch, order } => relay_link_send(mut s, epoch, order, now_ms),
+    }
+    if retry && s.phase == .Idle {
+        s.stopped = false
+        s.attempts = 0
+        s.retry_at = now_ms
+        s.problem = freemix.ui.guide_text("", "")
+    }
+    s.changed = true
+}
+
+priv fn relay_link_frame(s: RelayPageLink) -> RelayLinkFrame {
+    let answers: Vec<RelayLinkAnswer> = []
+    for a in s.answers { answers.push(RelayLinkAnswer { token: a.token, outcome: a.outcome.clone() }) }
+    let data = RelayPageData { online: s.phase == .Live, epoch: s.epoch, role: s.role, problem: s.problem.clone(), current: s.current }
+    if s.page is .Some(page) {
+        data.code = page.code.clone()
+        data.nodes = page.nodes.clone()
+        data.waiting = page.waiting.clone()
+        data.revoked = page.revoked.clone()
+    }
+    RelayLinkFrame { data: move data, answers }
+}
+
+/// Owns the session until `jobs` is closed. Nothing that still waits then is sent.
+priv fn relay_page_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<RelayLinkJob>, frames: std.sync.Channel<RelayLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_relay_page_link(nonce)
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..RELAY_PAGE_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => relay_link_job(mut s, job, now),
+                    .Err(.Closed) => {
+                        freemix.client.ClientTransport.reset()
+                        return
+                    }
+                    .Err(.Empty) => break,
+                }
+            }
+            relay_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(relay_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch {
+                _ => {
+                    freemix.client.ClientTransport.reset()
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The page and what it knows of its session. Main thread.
+priv struct RelayPageMount {
+    state: RelayPageState = RelayPageState {}
+    data: RelayPageData = RelayPageData {}
+    told: bool = false
+}
+
+priv fn relay_mount_take(mut m: RelayPageMount, move frame: RelayLinkFrame, now_ms: u64) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
+        for answer in frame.answers { relay_page_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    m.data = frame.data.clone()
+    relay_page_sync(mut m.state, m.data, now_ms)
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+priv fn relay_mount_pull(mut m: RelayPageMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<RelayLinkJob>, frames: std.sync.Channel<RelayLinkFrame>) {
+    while frames.try_recv() is .Ok(frame) { relay_mount_take(mut m, move frame, now_ms) }
+    relay_page_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || m.state.out.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+}
+
+priv fn relay_mount_press(mut m: RelayPageMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<RelayLinkJob>) {
+    if tag == RN_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let .Some(order) = relay_page_press(mut m.state, m.data, tag, now_ms) else { return }
+    let token = order.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, order: move order }) is .Err(_) { relay_page_answer(mut m.state, token, .Unsent) }
+}
+
+/// Call after the worker has ended. Nothing here is saved, so nothing is lost.
+priv fn relay_mount_end(mut m: RelayPageMount, frames: std.sync.Channel<RelayLinkFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.state = RelayPageState {}
+    m.data = RelayPageData {}
+}
+
+priv fn relay_mount_reported(m: RelayPageMount) -> bool {
+    !m.data.problem.en.is_empty() || (m.data.online && (m.data.current || m.data.role != .Some(.Admin)))
+}

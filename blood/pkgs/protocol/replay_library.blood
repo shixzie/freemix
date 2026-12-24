@@ -1,0 +1,217 @@
+namespace freemix.protocol
+
+// How replay events and reels are organised: tags, marks and bins, one filter
+// that every client and the daemon read the same way, and reels made from it.
+
+pub const MAX_REPLAY_TAGS: u64 = 8
+pub const MAX_REPLAY_TAG_BYTES: u64 = 32
+pub const MAX_REPLAY_BINS: u64 = 32
+pub const MAX_REPLAY_RATING: u8 = 5
+/// Longest music fade.
+pub const MAX_REEL_FADE_MS: u32 = 60_000
+/// Music files play from at most two hours in.
+pub const MAX_REEL_MUSIC_MS: u32 = 7_200_000
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReplayColour { Red, Orange, Yellow, Green, Blue, Purple, Pink, Grey }
+
+pub const REPLAY_COLOURS: [str; 8] = ["red", "orange", "yellow", "green", "blue", "purple", "pink", "grey"]
+
+pub fn ReplayColour.token(c: ReplayColour) -> str {
+    match c {
+        .Red => "red", .Orange => "orange", .Yellow => "yellow", .Green => "green"
+        .Blue => "blue", .Purple => "purple", .Pink => "pink", .Grey => "grey"
+    }
+}
+
+pub fn ReplayColour.from_token(t: str) -> Option<ReplayColour> {
+    for c in [ReplayColour.Red, .Orange, .Yellow, .Green, .Blue, .Purple, .Pink, .Grey] { if c.token() == t { return .Some(c) } }
+    .None
+}
+
+/// Tags are compared exactly, so they carry no spaces at their ends.
+pub fn replay_tag_is_valid(tag: str) -> bool {
+    tag.len() > 0 && tag.len() <= MAX_REPLAY_TAG_BYTES && no_control_bytes(tag) && tag.trim() == tag
+}
+
+pub fn replay_bin_name_is_valid(name: str) -> bool { replay_event_name_is_valid(name) }
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayBin {
+    pub id: u32
+    pub name: str
+}
+
+/// An angle whose place in time is only known to within some frames.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayLooseAngle {
+    pub angle: WireInputId
+    /// It may be this many show frames early or late against the other angles.
+    pub frames: u32
+}
+
+/// One change of how the library is organised. Every ID stays with its event,
+/// bin or reel, so a change never lands on another one.
+@derive(Eq, Show, std.Json)
+pub enum ReplayLibraryChange {
+    /// Tags that an event has already, or has not, are left as they are.
+    Tag { events: Vec<u32>, add: Vec<str>, remove: Vec<str> }
+    /// Only what is given changes. Rating 0 is unrated.
+    Mark { events: Vec<u32>, rating: Option<u8>, colour: Option<ReplayColourChange>, keeper: Option<bool> }
+    /// The angle that plays unless another one is asked for.
+    MainAngle { event: u32, angle: WireInputId }
+    AddBin { name: str }
+    RenameBin { bin: u32, name: str }
+    /// Its events and reels stay.
+    DeleteBin { bin: u32 }
+    /// Puts events and reels in a bin, and takes them out of `from` if there is one.
+    Place { bin: u32, from: Option<u32>, events: Vec<u32>, reels: Vec<u64> }
+    Take { bin: u32, events: Vec<u32>, reels: Vec<u64> }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReplayColourChange {
+    Set { colour: ReplayColour }
+    Clear
+}
+
+priv fn library_events(ids: Vec<u32>, least: u64) -> bool {
+    if ids.len() < least || ids.len() > MAX_REPLAY_EVENTS { return false }
+    for i in 0..ids.len() {
+        if ids[i] == 0 { return false }
+        for j in 0..i { if ids[i] == ids[j] { return false } }
+    }
+    true
+}
+
+priv fn library_reels(ids: Vec<u64>) -> bool {
+    if ids.len() > MAX_REELS { return false }
+    for i in 0..ids.len() {
+        if ids[i] == 0 { return false }
+        for j in 0..i { if ids[i] == ids[j] { return false } }
+    }
+    true
+}
+
+priv fn library_tags(tags: Vec<str>) -> bool {
+    if tags.len() > MAX_REPLAY_TAGS { return false }
+    for i in 0..tags.len() {
+        if !replay_tag_is_valid(tags[i]) { return false }
+        for j in 0..i { if tags[i] == tags[j] { return false } }
+    }
+    true
+}
+
+pub fn ReplayLibraryChange.is_valid(c: ReplayLibraryChange) -> bool {
+    match c {
+        .Tag { events, add, remove } => {
+            if !library_events(events, 1) || !library_tags(add) || !library_tags(remove) || add.len() + remove.len() == 0 { return false }
+            for t in add { if remove.contains(t) { return false } }
+            true
+        }
+        .Mark { events, rating, colour, keeper } =>
+            library_events(events, 1) && (rating ?? 0) <= MAX_REPLAY_RATING && (rating is .Some(_) || colour is .Some(_) || keeper is .Some(_)),
+        .MainAngle { event, angle } => event != 0 && angle.value != 0,
+        .AddBin { name } => replay_bin_name_is_valid(name),
+        .RenameBin { bin, name } => bin != 0 && replay_bin_name_is_valid(name),
+        .DeleteBin { bin } => bin != 0,
+        .Place { bin, from, events, reels } => bin != 0 && from != .Some(0) && from != .Some(bin) &&
+            library_events(events, 0) && library_reels(reels) && events.len() + reels.len() > 0,
+        .Take { bin, events, reels } => bin != 0 && library_events(events, 0) && library_reels(reels) && events.len() + reels.len() > 0,
+    }
+}
+
+pub fn ReplayLibraryChange.token(c: ReplayLibraryChange) -> str {
+    match c {
+        .Tag { .. } => "replay_tag"
+        .Mark { .. } => "replay_mark"
+        .MainAngle { .. } => "replay_main_angle"
+        .AddBin { .. } => "replay_bin_add"
+        .RenameBin { .. } => "replay_bin_rename"
+        .DeleteBin { .. } => "replay_bin_delete"
+        .Place { .. } => "replay_bin_place"
+        .Take { .. } => "replay_bin_take"
+    }
+}
+
+/// What an event has to be. Everything that is given has to hold.
+@derive(Eq, Show, std.Json)
+pub struct ReplayEventFilter {
+    /// Part of the name or of a tag, in any case of A to Z.
+    @std.Json(omit_empty: true) pub text: Option<str> = .None
+    /// Every one of them.
+    @std.Json(omit_empty: true) pub tags: Vec<str> = []
+    @std.Json(omit_empty: true) pub bin: Option<u32> = .None
+    /// An input that the event can be seen from.
+    @std.Json(omit_empty: true) pub angle: Option<WireInputId> = .None
+    /// At least this many stars.
+    @std.Json(omit_empty: true) pub rating: Option<u8> = .None
+    @std.Json(omit_empty: true) pub colour: Option<ReplayColour> = .None
+    @std.Json(omit_empty: true) pub keeper: Option<bool> = .None
+    /// Events that show anything of `[from_frame, to_frame)`, counted as `in_frame` is.
+    @std.Json(omit_empty: true) pub from_frame: Option<u64> = .None
+    @std.Json(omit_empty: true) pub to_frame: Option<u64> = .None
+}
+
+pub fn ReplayEventFilter.is_valid(f: ReplayEventFilter) -> bool {
+    if f.text is .Some(t) { if t.is_empty() || t.len() > MAX_REPLAY_EVENT_NAME_BYTES || !no_control_bytes(t) { return false } }
+    if !library_tags(f.tags) || f.bin == .Some(0) || (f.rating ?? 0) > MAX_REPLAY_RATING { return false }
+    if f.angle is .Some(a) { if a.value == 0 { return false } }
+    !(f.from_frame is .Some(a) && f.to_frame is .Some(b) && b <= a)
+}
+
+priv fn has_text(text: str, part: str) -> bool { std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(part)) }
+
+pub fn ReplayEventFilter.matches(f: ReplayEventFilter, e: ReplayEventStatus) -> bool {
+    if f.text is .Some(t) { if !has_text(e.name, t) && !(e.tags.any { x => has_text(x, t) }) { return false } }
+    for t in f.tags { if !e.tags.contains(t) { return false } }
+    if f.bin is .Some(b) { if !e.bins.contains(b) { return false } }
+    if f.angle is .Some(a) { if !e.angles.contains(a) { return false } }
+    if (e.rating ?? 0) < (f.rating ?? 0) { return false }
+    if f.colour is .Some(c) { if e.colour != .Some(c) { return false } }
+    if f.keeper is .Some(k) { if (e.keeper ?? false) != k { return false } }
+    e.out_frame > (f.from_frame ?? 0) && e.in_frame < (f.to_frame ?? std.u64.MAX)
+}
+
+/// The events of a status that match, oldest moment first.
+pub fn ReplayEventFilter.pick(f: ReplayEventFilter, events: Vec<ReplayEventStatus>) -> Vec<ReplayEventStatus> {
+    let keys: Vec<(u64, u32, u64)> = []
+    for i in 0..events.len() { if f.matches(events[i]) { keys.push((events[i].in_frame, events[i].id, i)) } }
+    keys.sort()
+    let out: Vec<ReplayEventStatus> = []
+    for (_, _, i) in keys { out.push(events[i].clone()) }
+    out
+}
+
+/// A new reel with one whole clip for each event that matches now, oldest first.
+/// The daemon looks once, so nothing can change between looking and making it.
+@derive(Eq, Show, std.Json)
+pub struct ReelBuild {
+    pub reel: u64
+    pub name: str
+    pub filter: ReplayEventFilter
+    /// Used for the events that have it. The others play their main angle.
+    @std.Json(omit_empty: true) pub angle: Option<WireInputId> = .None
+    pub speed_percent: u8 = 100
+    pub dissolve_frames: u32 = 0
+}
+
+pub fn ReelBuild.is_valid(b: ReelBuild) -> bool {
+    if b.angle is .Some(a) { if a.value == 0 { return false } }
+    b.reel != 0 && reel_name_is_valid(b.name) && b.filter.is_valid() && b.dissolve_frames <= MAX_REEL_DISSOLVE_FRAMES &&
+        ReplaySpeed.from_percent(b.speed_percent) is .Some(_)
+}
+
+/// Other music for a reel, or none. Its clips stay.
+@derive(Eq, Show, std.Json)
+pub struct ReelMusicEdit {
+    pub reel: u64
+    /// `ReelSpec.fingerprint` of the reel that was read.
+    pub fingerprint: u64
+    pub music: Option<ReelMusic>
+}
+
+pub fn ReelMusicEdit.is_valid(e: ReelMusicEdit) -> bool {
+    if e.music is .Some(m) { if !m.is_valid() { return false } }
+    e.reel != 0
+}

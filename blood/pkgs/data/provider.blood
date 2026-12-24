@@ -62,7 +62,7 @@ pub fn ProviderFault.code(f: ProviderFault) -> str {
         .Cancelled => "cancelled"
         .LoginRefused => "login_refused"
         .LoginUnsafe => "login_needs_tls"
-        .Database { state } => "sql_${pg_state_text(state)}"
+        .Database { state } => "sql_${std.text.ascii_lower_str(pg_state_text(state))}"
         .Unsupported => "unsupported"
     }
 }

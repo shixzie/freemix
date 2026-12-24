@@ -42,11 +42,11 @@ priv fn wire_guest_refusal(refusal: freemix.guest.LobbyRefusal) -> freemix.proto
 }
 
 priv fn guest_allows(grant: freemix.protocol.GuestGrantSet) -> freemix.guest.LobbyAllows {
-    freemix.guest.LobbyAllows { audio: grant.audio, video: grant.video, chat: grant.chat }
+    freemix.guest.LobbyAllows { audio: grant.audio, video: grant.video, chat: grant.chat, screen: grant.screen.map { move id => freemix.types.InputId { value: id } } }
 }
 
 priv fn wire_guest_grant(allows: freemix.guest.LobbyAllows) -> freemix.protocol.GuestGrantSet {
-    freemix.protocol.GuestGrantSet { audio: allows.audio, video: allows.video, chat: allows.chat }
+    freemix.protocol.GuestGrantSet { audio: allows.audio, video: allows.video, chat: allows.chat, screen: allows.screen.map { move id => id.value } }
 }
 
 priv fn guest_audience(to: freemix.protocol.GuestAddress) -> freemix.guest.LobbyAudience {

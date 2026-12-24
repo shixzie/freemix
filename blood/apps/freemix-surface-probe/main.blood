@@ -153,7 +153,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.os.Libc } {
         let words = args.view_of()
         if words.len == 1 && words[0] == "list" {
-            for row in freemix.raw_midi.raw_endpoints(freemix.raw_midi.RawPlace {}) {
+            let found = freemix.raw_midi.raw_endpoints(freemix.raw_midi.RawPlace {})
+            for row in freemix.raw_midi.hid_endpoints(freemix.raw_midi.RawPlace {}) { found.push(row.clone()) }
+            for row in found {
                 say(std.json.encode(DeviceLine { id: row.id, name: row.name.clone(), input: row.input, path: row.path.clone() }))
             }
             say("{\"kind\":\"listed\"}")

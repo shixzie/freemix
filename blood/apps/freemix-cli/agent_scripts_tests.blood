@@ -1,0 +1,95 @@
+namespace freemix_cli_main
+
+// The simulated daemon of the other agent tests. Script 1 waits as run AGS_AT.
+
+priv fn ags_show() -> (freemix.engine.ShowState, u64) {
+    let show = pt_show()
+    let run = show.next_run
+    let live = freemix.engine.step(show, .RunScript { script: 1, frame: 0 }).show.clone()
+    let grants = freemix.engine.ScriptGrants {}
+    pt_first_wait(mut live, mut grants, run)
+    (live, run)
+}
+
+priv const AGS_RUN: str = r#"{"project":"1","log":"log-1","revision":"5","retryKey":"run.1","script":"4"}"#
+
+priv fn ags_guard(grants: Vec<str>, path: str, json: str) -> str {
+    let access = AgentAccess { project: "1", grants: grants.clone() }
+    for spec in agent_catalogue() {
+        if spec.path != path { continue }
+        if !agent_enabled(access, spec) { return "grant_required" }
+        let .Ok(args) = (try std.json.Value.parse(json)) else { return "json" }
+        return match (try agent_guards(access, spec, args)) { .Ok(_) => "ok", .Err(e) => e.code.clone() }
+    }
+    "none"
+}
+
+test "script grants: a launch names each script, and nothing wider is a grant" {
+    for good in ["script:4", "script:4,script:9", "edit,script:18446744073709551615"] {
+        let launch = agent_launch(["mcp", "--control", "127.0.0.1:9", "--project", "1", "--grant", good.clone()])?
+        assert launch.access.grants.len() == good.split(",").len()
+    }
+    for bad in ["script", "script:", "script:0", "script:04", "script:+4", "script:*", "script:all", "script:4-9", "script:4,script:4", "Script:4", "scripts"] {
+        assert (try agent_launch(["mcp", "--control", "127.0.0.1:9", "--project", "1", "--grant", bad.clone()])).is_err()
+    }
+    // Like every grant to change, it needs the project.
+    assert (try agent_launch(["mcp", "--control", "127.0.0.1:9", "--grant", "script:4"])).is_err()
+}
+
+test "script grants: without the grant of that very script a run or a stop is refused before anything is sent" {
+    let stop = r#"{"project":"1","log":"log-1","revision":"5","retryKey":"run.1","script":"4","run":"8"}"#
+    for (path, json) in [("scripts.run", AGS_RUN), ("scripts.stop", stop)] {
+        let every: Vec<str> = []
+        for grant in AGENT_GRANTS { if grant != AGENT_SCRIPT_GRANT { every.push(grant.clone()) } }
+        assert ags_guard([], path, json) == "grant_required" && ags_guard(every, path, json) == "grant_required"
+        assert ags_guard(["script:5", "script:44"], path, json) == "grant_required"
+        assert ags_guard(["script:5", "script:4"], path, json) == "ok"
+        // The bare name is no grant, however it got here.
+        assert ags_guard(["script"], path, json) == "grant_required"
+    }
+    // Whoever may run a script may not put another module in its place.
+    let save = r##"{"project":"1","log":"log-1","revision":"5","retryKey":"m.1","script":"4","name":"A","manifest":"# freemix-wasm 1"}"##
+    assert ags_guard(["edit"], "scripts.module", save) == "ok" && ags_guard(["edit", "script:5"], "scripts.module", save) == "ok"
+    assert ags_guard(["edit", "script:4"], "scripts.module", save) == "grant_required"
+}
+
+priv fn ags_change(key: str, script: u64, more: str = "") -> str {
+    "{\"project\":\"1\",\"log\":\"log-1\",\"revision\":\"5\",\"retryKey\":\"${key}\",\"script\":\"${script}\"${more}}"
+}
+
+test "script grants: a run is one command, marked as an agent's, and nothing is sent without the grant" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(pt_show()) } {
+        for grant in ["", "edit", "script:5"] {
+            let _ = agt_err(agt_call("scripts.run", ags_change("run.1", 2), grant)?, "grant_required")?
+        }
+        assert DtDaemon.commands().is_empty()
+        assert agent_bool(agt_ok(agt_call("scripts.run", ags_change("run.1", 2), "script:2")?)?, "accepted")?
+        let sent = DtDaemon.commands()
+        assert sent.len() == 1 && sent[0].payload == .RunScript { script: 2 }
+        assert sent[0].id.starts_with("agent-") && sent[0].expected_revision == .Some(5)
+    }
+}
+
+test "script grants: a stop first finds the run at that script, whatever the call says" {
+    let (show, run) = ags_show()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(show) } {
+        let at = ",\"run\":\"${run}\""
+        // A number that no run has, and the run of a script that is not granted.
+        let _ = agt_err(agt_call("scripts.stop", ags_change("stop.1", 1, ",\"run\":\"999\""), "script:1")?, "not_found")?
+        let _ = agt_err(agt_call("scripts.stop", ags_change("stop.2", 2, at), "script:2")?, "not_found")?
+        assert DtDaemon.commands().is_empty()
+        let _ = agt_ok(agt_call("scripts.stop", ags_change("stop.3", 1, at), "script:1")?)?
+        let sent = DtDaemon.commands()
+        assert sent.len() == 1 && sent[0].payload == .StopScript { runs: [run] } && sent[0].expected_revision.is_none()
+    }
+}
+
+test "script grants: Code Mode goes through the same gate" {
+    let code = "const s = await fm.show.get({}); const r = await fm.scripts.run({project: s.project, log: s.log, revision: s.revision, retryKey: \"c.1\", script: \"2\"}); return r;"
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(pt_show()) } {
+        let _ = agt_err(agt_code(code, "edit")?, "grant_required")?
+        assert DtDaemon.commands().is_empty()
+        let _ = agt_ok(agt_code(code, "script:2")?)?
+        assert DtDaemon.commands().len() == 1
+    }
+}

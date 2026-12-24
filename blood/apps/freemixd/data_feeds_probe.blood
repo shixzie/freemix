@@ -156,7 +156,7 @@ priv fn data_probe_serve(launch: FeedLaunch, port: u16) -> bool needs { DataProb
 
 pub fn data_feeds_probe(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let (file, project, port, seconds): (str, str, u64, u64) = ("", "", 0, 0)
-    for i in 1..args.len() {
+    for i in 0..args.len() {
         if i + 1 >= args.len() { break }
         match args[i] {
             "--feeds" => file = args[i + 1].clone()

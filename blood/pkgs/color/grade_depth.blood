@@ -10,7 +10,10 @@ namespace freemix.color
 //   3. saturation                              /
 //   4. wheels, as one ASC CDL: slope, offset, power, then CDL saturation
 //   5. curves: master, then red, green and blue
-//   6. the LUT, mixed with its own input
+//   6. hue curves: hue against hue, then saturation against hue and luma
+//   7. the LUT, mixed with its own input
+// Step 6 reads hue and luma once, from what step 5 made, so its three curves
+// do not chase each other. It keeps luma, and greys stay as they are.
 // Steps 1 to 3 bring a camera to neutral. The CDL stays one piece, so a file
 // written from it means the same elsewhere. The LUT is last because a look is
 // made for a corrected picture. All of it works on the signal that the basic
@@ -65,6 +68,26 @@ pub struct GradeCurveSet {
     @std.Json(omit_empty: true) pub blue: Option<GradeCurve> = .None
 }
 
+/// One to 16 points of a change against a hue or a luma. Written
+/// "0,0 1200,-500 2400,0": the place, then the change there, 0 being none.
+@derive(Copy, Eq)
+pub struct GradeHueCurve {
+    priv count: u8
+    // Unused places are zero, so that equal curves are equal.
+    priv places: [HuePoint; 16]
+}
+
+/// Hues are tenths of a degree, 0 red, 1200 green, 2400 blue; the curve closes
+/// round the circle. Luma is in hundredths of a percent and the ends hold.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeHueCurves {
+    /// Turns the hue by tenths of a degree, -1800 to 1800.
+    @std.Json(omit_empty: true) pub hue_hue: Option<GradeHueCurve> = .None
+    /// More or less saturation in thousandths: -1000 is grey, 1000 is double.
+    @std.Json(omit_empty: true) pub hue_saturation: Option<GradeHueCurve> = .None
+    @std.Json(omit_empty: true) pub luma_saturation: Option<GradeHueCurve> = .None
+}
+
 /// A LUT of the project by its id. `mix` is in thousandths.
 @derive(Copy, Eq, Show, std.Json)
 pub struct GradeLutUse {
@@ -77,16 +100,18 @@ pub struct GradeDepth {
     @std.Json(omit_empty: true) pub wheels: Option<GradeWheels> = .None
     @std.Json(omit_empty: true) pub curves: Option<GradeCurveSet> = .None
     @std.Json(omit_empty: true) pub lut: Option<GradeLutUse> = .None
+    @std.Json(omit_empty: true) pub hues: Option<GradeHueCurves> = .None
 }
 
 /// The first part that is out of its range.
 @derive(Copy, Eq, Show)
-pub enum GradeDepthError { Lift, Power, Gain, Offset, Saturation, Lut, LutMix }
+pub enum GradeDepthError { Lift, Power, Gain, Offset, Saturation, Lut, LutMix, HueHue, HueSaturation, LumaSaturation }
 
 pub fn GradeDepthError.field(e: GradeDepthError) -> str {
     match e {
         .Lift => "lift", .Power => "power", .Gain => "gain", .Offset => "offset",
         .Saturation => "wheel_saturation", .Lut => "lut", .LutMix => "lut_mix",
+        .HueHue => "hue_hue", .HueSaturation => "hue_saturation", .LumaSaturation => "luma_saturation",
     }
 }
 
@@ -233,10 +258,110 @@ pub fn GradeCurveSet.is_identity(s: GradeCurveSet) -> bool {
     true
 }
 
+// ---- Hue curves -------------------------------------------------------------
+
+/// The widest change of any of them: half a turn of hue.
+pub const MAX_DEPTH_HUE_TURN: i16 = 1_800
+
+/// `None` for anything but 1 to 16 points whose places rise.
+pub fn GradeHueCurve.new(points: [HuePoint]) -> Option<GradeHueCurve> {
+    let n = points.len()
+    if n == 0 || n > MAX_HUE_CURVE_POINTS { return .None }
+    let out = GradeHueCurve { count: n.to_u8(), places: [HuePoint { position: 0, value: 0 }; 16] }
+    for i in 0..n {
+        let p = points[i]
+        if p.position > MAX_CURVE_COORDINATE || p.value < -MAX_DEPTH_HUE_TURN || p.value > MAX_DEPTH_HUE_TURN { return .None }
+        if i > 0 && p.position <= points[i - 1].position { return .None }
+        out.places[i] = p
+    }
+    .Some(out)
+}
+
+pub fn GradeHueCurve.points(c: GradeHueCurve) -> Vec<HuePoint> {
+    let out: Vec<HuePoint> = []
+    for i in 0..c.count.to_u64() { out.push(c.places[i]) }
+    move out
+}
+
+pub fn GradeHueCurve.is_identity(c: GradeHueCurve) -> bool {
+    for i in 0..c.count.to_u64() { if c.places[i].value != 0 { return false } }
+    true
+}
+
+priv fn GradeHueCurve.within(c: GradeHueCurve, last: u16, most: i16) -> bool {
+    for i in 0..c.count.to_u64() {
+        let p = c.places[i]
+        if p.position > last || p.value < -most || p.value > most { return false }
+    }
+    true
+}
+
+pub fn GradeHueCurve.text(c: GradeHueCurve) -> str {
+    let out = ""
+    for p in c.points() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${p.position},${p.value}")
+    }
+    out
+}
+
+/// Reads exactly what `text` writes.
+pub fn grade_hue_curve(text: str) -> Option<GradeHueCurve> {
+    // 16 points of at most 11 bytes, and the spaces between them.
+    if text.len() > 191 { return .None }
+    let points: Vec<HuePoint> = []
+    for part in std.text.split(text, " ") {
+        let pair = std.text.split(part, ",")
+        if pair.len() != 2 || points.len() == MAX_HUE_CURVE_POINTS { return .None }
+        let below = pair[1].starts_with("-")
+        let size = curve_number(if below { pair[1][1..].clone() } else { pair[1].clone() })?
+        if size > MAX_DEPTH_HUE_TURN.to_u16() || (below && size == 0) { return .None }
+        points.push(HuePoint { position: curve_number(pair[0])?, value: if below { -size.to_i16() } else { size.to_i16() } })
+    }
+    GradeHueCurve.new(points)
+}
+
+impl std.Show for GradeHueCurve {
+    fn show(c: Self, mut out: str) { out.push(c.text()) }
+}
+
+impl std.Json for GradeHueCurve {
+    fn to_json(c: Self, mut out: [u8], mut at: u64) { std.Json.to_json<str>(c.text(), mut out, mut at) }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<GradeHueCurve>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let .Some(curve) = grade_hue_curve(text) else {
+            fail std.json.Bad { at: start, field: .Some("hue curve"), expected: "places from 0 to 10000 with changes", found: .Str }
+        }
+        curve
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("hue curve"), expected: "places from 0 to 10000 with changes", found: .Missing }
+    }
+}
+
+pub fn GradeHueCurves.is_identity(s: GradeHueCurves) -> bool {
+    for one in [s.hue_hue, s.hue_saturation, s.luma_saturation] { if one is .Some(c) && !c.is_identity() { return false } }
+    true
+}
+
+pub fn GradeHueCurves.validate(s: GradeHueCurves) fails { GradeDepthError } {
+    if s.hue_hue is .Some(c) && !c.within(MAX_HUE_POSITION, MAX_DEPTH_HUE_TURN) { fail GradeDepthError.HueHue }
+    if s.hue_saturation is .Some(c) && !c.within(MAX_HUE_POSITION, MAX_HUE_CURVE_VALUE) { fail GradeDepthError.HueSaturation }
+    if s.luma_saturation is .Some(c) && !c.within(MAX_CURVE_COORDINATE, MAX_HUE_CURVE_VALUE) { fail GradeDepthError.LumaSaturation }
+}
+
 // ---- The whole -------------------------------------------------------------
 
 pub fn GradeDepth.validate(d: GradeDepth) fails { GradeDepthError } {
     if d.wheels is .Some(w) { w.validate()? }
+    if d.hues is .Some(h) { h.validate()? }
     if d.lut is .Some(l) {
         if l.lut == 0 { fail GradeDepthError.Lut }
         if l.mix > MAX_DEPTH_LUT_MIX { fail GradeDepthError.LutMix }
@@ -257,13 +382,20 @@ pub fn GradeDepth.tidy(d: GradeDepth) -> Option<GradeDepth> {
         if s.blue is .Some(c) && c.is_identity() { kept.blue = .None }
         out.curves = if kept == (GradeCurveSet {}) { .None } else { .Some(kept) }
     }
+    if d.hues is .Some(s) {
+        let kept = s
+        if s.hue_hue is .Some(c) && c.is_identity() { kept.hue_hue = .None }
+        if s.hue_saturation is .Some(c) && c.is_identity() { kept.hue_saturation = .None }
+        if s.luma_saturation is .Some(c) && c.is_identity() { kept.luma_saturation = .None }
+        out.hues = if kept == (GradeHueCurves {}) { .None } else { .Some(kept) }
+    }
     if out == (GradeDepth {}) { .None } else { .Some(out) }
 }
 
 /// Whether a picture stays as it is, whatever the LUT holds.
 pub fn GradeDepth.is_identity(d: GradeDepth) -> bool {
     let .Some(rest) = d.tidy() else { return true }
-    rest.wheels.is_none() && rest.curves.is_none() && (rest.lut is .Some(l) && l.mix == 0)
+    rest.wheels.is_none() && rest.curves.is_none() && rest.hues.is_none() && (rest.lut is .Some(l) && l.mix == 0)
 }
 
 /// For people. It quotes nothing of the file.

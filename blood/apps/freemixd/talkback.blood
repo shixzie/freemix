@@ -57,6 +57,11 @@ priv struct Talkback {
     config: freemix.audio.SourceSyncConfig
     desk: freemix.guest.GuestReturns = freemix.guest.GuestReturns.new()
     lines: freemix.live_audio.Returns = freemix.live_audio.Returns.new()
+    /// This tick's lines and routes, without those of the intercom.
+    plans: Vec<freemix.live_audio.ReturnPlan> = []
+    routes: Vec<freemix.live_audio.TalkRoute> = []
+    /// Intercom channels the producer talks on.
+    channels: Vec<u8> = []
     paths: Vec<TalkPath> = []
     /// Guest and generation of every page whose media link was open this tick.
     linked: Vec<(u64, u64)> = []
@@ -175,6 +180,7 @@ priv fn claim_talk(mut t: Talkback, session: u64, role: freemix.protocol.Role) f
 priv fn release_talk(mut t: Talkback, session: u64) {
     if t.seat is .Some(seat) && seat.session != session { return }
     t.seat = .None
+    t.channels.clear()
     freemix.guest.release_guest_talk(mut t.desk)
 }
 
@@ -238,6 +244,8 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
     t.frames = frames
     if rate != t.rate && (try retime_talkback(mut t, rate)).is_err() {
         t.lines.clear()
+        t.plans.clear()
+        t.routes.clear()
         let nobody: Vec<VoiceFeed> = []
         settle_voice_feeds(mut t, move nobody)
         return []
@@ -289,8 +297,8 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         t.seat = .Some(move seat)
     }
     settle_voice_feeds(mut t, move feeds)
-    // Never leave an old plan running.
-    if (try t.lines.set(plans, routes)).is_err() { t.lines.clear() }
+    t.plans = move plans
+    t.routes = move routes
     move sources
 }
 
@@ -326,7 +334,10 @@ priv fn render_talkback(mut mixer: freemix.live_audio.LiveAudio, project: freemi
     mut phones: Vec<freemix.live_audio.Headphones>, mut t: Talkback) -> freemix.live_audio.RenderReport
     fails { freemix.live_audio.RenderError } {
     flush_guest_strips(mut mixer, t)?
-    let report = mixer.render_with_returns(project, show, sources, tracks, mut phones, mut t.lines, t.talk)?
+    let caller: Option<freemix.live_audio.IntercomCaller> = if t.seat.is_some() {
+        .Some(freemix.live_audio.IntercomCaller { key: TALK_PRODUCER, channels: t.channels.clone() })
+    } else { .None }
+    let report = mixer.render_with_intercom(project, show, sources, tracks, mut phones, mut t.lines, t.plans, t.routes, t.talk, caller)?
     t.stale.clear()
     report
 }
@@ -350,6 +361,9 @@ priv fn finish_talkback(mut t: Talkback) {
 /// Shutdown, or the lobby is switched off.
 priv fn close_talkback(mut t: Talkback) {
     t.lines.clear()
+    t.plans.clear()
+    t.routes.clear()
+    t.channels.clear()
     t.paths.clear()
     t.talk.clear()
     t.feeds.clear()

@@ -1,0 +1,241 @@
+namespace freemixd_main
+
+// An adaptive ladder through the daemon's own media tick, first with scripted
+// encoders and then with real ones.
+
+test "abr ladder: options take separate sound and sizes of single streams, and refuse every mixture" {
+    let (rest, l) = take_rendition_options(["--renditions=5=audio:96,320x180:300,640x360:900", "--stream-rendition", "6=640x360:1500:128", "--port=1"])?
+    assert rest == ["--port=1"] && l.grants[0].rungs[0] == freemix.live_sink.Rendition.sound(96) && l.grants[0].rungs[2].parts() == .Picture
+    assert l.single == [(6u64, freemix.live_sink.Rendition { width: 640, height: 360, video_kbps: 1500, audio_kbps: 128 })]
+    let none = KeyFillLaunch {}
+    assert (try check_rendition_launch(l, .Some(rend_config()), none)) is .Err(e) && e.message.contains("--allow-stream 6")
+    let granted = rend_config()
+    granted.stream_targets = [6]
+    check_rendition_launch(l, .Some(granted), none)?
+    for bad in ["5=320x180:300,audio:96", "5=audio:96,audio:64", "5=audio:96,320x180:300:64", "5=audio:20,320x180:300", "5=320x180:300,640x360:900:128"] {
+        let fresh = RenditionLaunch {}
+        assert (try set_rendition_option(mut fresh, "--renditions", bad)).is_err()
+    }
+    for bad in ["6=audio:96", "6=640x360:1500", "6=640x360:1500:128"] { assert (try set_rendition_option(mut l, "--stream-rendition", bad)).is_err() }
+}
+
+test "abr ladder: a lost rendition returns by itself at a segment, and the operator's retry skips the wait" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { RendCalls(RendTrouble { dying: 1 }) } {
+        std.sys.Fs.make_dir_all("/live")?
+        let show = rend_show(rend_project()?, true)?
+        let desk = rend_desk(rend_project()?)?
+        let seen = ""
+        // Two seconds are 60 frames here. It dies on the third.
+        for i in 1..=150 {
+            let _ = rend_tick(mut desk, mut show, rend_good(), i * 33)
+            let state = describe_renditions(desk)[0].rungs[0].state.clone()
+            if !seen.ends_with(state) { seen.push(" ${state}") }
+            if i == 60 { assert !rend_master("/live/main/index.m3u8").contains("\n0/index.m3u8") && !std.sys.Fs.exists("/live/main/old-0")? }
+        }
+        assert seen == " live failed returning starting live"
+        let report = describe_renditions(desk)[0].clone()
+        assert report.state == "live" && report.rungs[0].restarts == 1 && report.rungs[0].published && report.rungs[1].restarts == 0
+        assert report.rungs[1].ticks == 150 && report.dropped == 0 && report.rungs[0].ticks < 90
+        assert rend_master("/live/main/index.m3u8").contains("\n0/index.m3u8")
+    } }
+}
+
+/// Segment `n` of a rung: the first time stamp of its `kind`, in 1/90000 s.
+priv fn abr_first(dir: str, rung: u64, name: str, kind: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = av_tool("ffprobe", ["-v", "error", "-select_streams", "${kind}:0", "-show_entries", "packet=pts", "-of", "csv=p=0", "-read_intervals", "%+#1",
+        "${dir}/${rung}/${name}"].to_vec(), 65_536)?
+    let line = std.text.split(std.text.trim(std.text.from_utf8_lossy(out.stdout)), "\n")
+    std.num.parse_u64(std.text.replace(line[0], ",", "")) ?? 0
+}
+
+priv fn abr_diag(live: MediaState) -> str needs { freemix.live_sink.Sinks } {
+    let out = "ticks=${live.renditions.runs[0].counts.ticks}"
+    for row in live.renditions.runs[0].rows { if row.sink is .Some(st) { if (try freemix.live_sink.Sinks.status(st.handle)) is .Ok(n) { out.push(" [q${n.queued_frames} room=${n.audio_room} ${n.phase}]") } else { out.push(" [gone]") } } }
+    if live.destinations[0].handle is .Some(h) { if (try freemix.live_sink.Sinks.status(h)) is .Ok(n) { out.push(" rec[q${n.queued_frames} room=${n.audio_room} ${n.phase}]") } }
+    out
+}
+
+/// The daemon's tick for sound, pictures, recorders and ladders.
+priv fn abr_tick(mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+        freemix.process.Processes, std.sys.Fs, std.sys.Clock } {
+    show.current_frame += 1
+    let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 1600 }
+    let blocks = [freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: Vec.filled(samples * 2, 0.1f32) }].to_vec()
+    advance_media(mut live, show, p, blocks.view_of())
+    // The clock of `service_outputs`, as in the daemon.
+    encode_outputs(mut live, show, p, std.sys.Clock.now() / 1_000_000)
+}
+
+/// Ends the encoder that works in directory `$1`. Nothing else has that directory, and no other
+/// process is needed to find it: on a busy machine hundreds of them would take seconds. Never look
+/// for its arguments: tests run side by side, and another one's encoder may have the same.
+priv const ABR_KILL: str = "for p in /proc/[0-9]*; do if [ \"$$p/cwd\" -ef \"$$1\" ]; then kill -9 $${p#/proc/} && echo killed; fi; done; true"
+/// For whatever a slow machine may take its time with, inside the thirty seconds any test has.
+priv const ABR_PATIENCE_NS: u64 = 25_000_000_000
+
+/// Whether every encoder that lives has room. A machine too slow for the show's pace gets a slower
+/// show, so a tick that is missing at the end was lost by the ladder and not by the machine.
+priv fn abr_room(live: MediaState) -> bool needs { freemix.live_sink.Sinks } {
+    let handles: Vec<freemix.live_sink.SinkHandle> = []
+    for run in live.renditions.runs { for row in run.rows { if row.end is .None && row.sink is .Some(st) { handles.push(st.handle) } } }
+    for d in live.destinations { if d.handle is .Some(h) { handles.push(h) } }
+    for h in handles {
+        if (try freemix.live_sink.Sinks.status(h)) is .Ok(st) && !st.ended && !(st.phase is .Failed { .. }) && (st.queued_frames >= 4 || !st.audio_room) { return false }
+    }
+    true
+}
+
+test "abr ladder: with real FFmpeg a killed rendition returns on the others' clock while they and the recording miss nothing" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        if !std.sys.Fs.exists("/proc/self/stat")? { return }
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let caps = try freemix.live_sink.Sinks.probe()
+            if !(caps is .Ok(c) && c.hls && c.x264 && c.scaling) {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("freemix-ladder")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+            let p = og_project([og_target(5, .Hls, "hls://${dir}/web")])?
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 320, height: 180 }
+            let show = og_show(p)
+            let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+            config.record_program = .Some("${dir}/show.mp4")
+            let live = new_media()
+            live.native = true
+            prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {})?
+            let (_, launch) = take_rendition_options(["--renditions=5=audio:64,160x90:150,320x180:400", "--rendition-seconds=1"])?
+            live.renditions = prepare_renditions(live, mut show, p, config, launch, "/")?
+            let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 5 }, .Recorder { slot: 1 }]
+            assert og_send(mut show, .Start, all)
+            let states = ""
+            let killed = false
+            let retried = false
+            let began = std.sys.Clock.now()
+            // Up to twice the show's pace, as the encoders allow.
+            loop {
+                let tick = std.sys.Clock.now()
+                abr_tick(mut live, mut show, p)
+                let now = describe_renditions(live.renditions)[0].clone()
+                let state = now.rungs[1].state.clone()
+                // A slow encoder may be called congested in between.
+                if state != "congested" && !states.ends_with(state) { states.push(" ${state}") }
+                // After four seconds of show, so that the first segments cannot be its second encoder's.
+                if !killed && state == "live" && now.ticks >= 125 {
+                    killed = std.text.from_utf8_lossy(av_tool("sh", ["-c", ABR_KILL, "sh", "${dir}/web/1"].to_vec(), 4_096)?.stdout).contains("killed")
+                    std.test.assert_eq("found an encoder to kill:${states} ${abr_diag(live)}", "${killed}", "true")
+                }
+                // Inside a segment, so that it has to wait for the next. On a slow machine it may already be returning by itself.
+                if killed && !retried && state == "failed" && now.ticks % 30 >= 5 && now.ticks % 30 <= 20 {
+                    assert og_send(mut show, .Retry, all)
+                    retried = true
+                }
+                // Five segments of its second encoder.
+                if state == "live" && now.rungs[1].restarts > 0 && now.rungs[1].ticks >= 150 { break }
+                if std.sys.Clock.now() - began > ABR_PATIENCE_NS { std.test.assert_eq("not back in time:${states} ${abr_diag(live)}", "late", "") }
+                loop {
+                    let _ = service_outputs(mut live, false)
+                    if (std.sys.Clock.now() - tick >= 16_666_667 && abr_room(live)) || std.sys.Clock.now() - began > ABR_PATIENCE_NS { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+            }
+            let report = describe_renditions(live.renditions)[0].clone()
+            std.test.assert_eq("the lost rendition went through${states}", states, " starting live failed returning starting live")
+            let sum = "${report.state} ${report.reason ?? "-"} dropped=${report.dropped} skipped=${report.skipped}"
+            std.test.assert_eq("the ladder: ${sum}", sum, "live - dropped=0 skipped=0")
+            assert report.state == "live" && report.dropped == 0 && report.rungs[1].restarts == 1
+            for i in [0u64, 2] { assert report.rungs[i].restarts == 0 && report.rungs[i].ticks == report.ticks }
+            let root = "${dir}/web"
+            let master = std.sys.Fs.read_text("${root}/index.m3u8")?
+            assert master.contains("TYPE=AUDIO") && master.contains("\n1/index.m3u8\n") && master.contains("\n2/index.m3u8\n") && master.ends_with("\n0/index.m3u8\n")
+            for rung in report.rungs { assert rung.average_bps > 0 && rung.average_bps <= rung.bandwidth_bps }
+
+            assert og_send(mut show, .Stop, all)
+            while std.sys.Clock.now() - began < ABR_PATIENCE_NS {
+                abr_tick(mut live, mut show, p)
+                let _ = service_outputs(mut live, false)
+                if live.renditions.runs[0].group.is_none() && live.destinations[0].handle.is_none() && live.destinations[0].finishing.is_empty() { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            std.test.assert_eq("the recorder finished: ladder=${describe_renditions(live.renditions)[0].reason ?? "-"} ${live.destinations[0].status}", "${live.destinations[0].finishing.is_empty()}", "true")
+            assert live.destinations[0].status.dropped == 0 && live.destinations[0].status.fault.is_none() && renditions_ok(live.renditions)
+            assert !std.sys.Fs.exists("${root}/old-1")?
+            // Bounded: the window and what FFmpeg has yet to delete.
+            assert std.sys.Fs.list("${root}/2")?.len() <= 6 + 3
+            let shared = 0u64
+            for entry in std.sys.Fs.list("${root}/1")? {
+                if !entry.name.ends_with(".ts") { continue }
+                // Four seconds of show had passed before it came back.
+                assert entry.name != "seg-000000.ts" && entry.name != "seg-000001.ts"
+                if !std.sys.Fs.exists("${root}/2/${entry.name}")? { continue }
+                let picture = abr_first(root, 2, entry.name, "v")?
+                assert picture > 0 && abr_first(root, 1, entry.name, "v")? == picture
+                let sound = abr_first(root, 0, entry.name, "a")?
+                let off = if sound > picture { sound - picture } else { picture - sound }
+                assert off <= 2 * 1920 + 3003
+                shared += 1
+            }
+            assert shared >= 3
+            // As a player does: one picture with the sound, or the sound alone.
+            for (list, maps) in [("index.m3u8", "-map 0:v:0 -map 0:a:0"), ("index.m3u8", "-map 0:v:1 -map 0:a:0"), ("0/index.m3u8", "-map 0:a:0")] {
+                let args = std.text.split("-nostdin -v error -i ${root}/${list} ${maps} -f null -", " ")
+                let play = av_tool("ffmpeg", args, 65_536)?
+                assert play.status == .Code(0) && "${list}: ${std.text.from_utf8_lossy(play.stderr)}" == "${list}: "
+            }
+        }
+    } }
+}
+
+test "abr ladder: streams to a platform's separate ingests each get their own size and rates from one Program" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let caps = try freemix.live_sink.Sinks.probe()
+            if !(caps is .Ok(c) && c.hls && c.x264 && c.scaling) {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("freemix-ingests")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+            let p = og_project([og_target(5, .Hls, "hls://${dir}/low"), og_target(6, .Hls, "hls://${dir}/high")])?
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 320, height: 180 }
+            let show = og_show(p)
+            let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+            config.stream_targets = [5, 6]
+            let live = new_media()
+            live.native = true
+            prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {})?
+            let (_, launch) = take_rendition_options(["--stream-rendition=5=160x90:150:64", "--stream-rendition=6=320x180:500:128"])?
+            size_streams(mut live, launch)?
+            let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 5 }, .Stream { target: 6 }]
+            assert og_send(mut show, .Start, all)
+            let began = std.sys.Clock.now()
+            for _ in 0..90 {
+                let tick = std.sys.Clock.now()
+                abr_tick(mut live, mut show, p)
+                loop {
+                    let _ = service_outputs(mut live, false)
+                    if (std.sys.Clock.now() - tick >= 16_666_667 && abr_room(live)) || std.sys.Clock.now() - began > ABR_PATIENCE_NS { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+            }
+            assert og_send(mut show, .Stop, all)
+            while std.sys.Clock.now() - began < ABR_PATIENCE_NS {
+                abr_tick(mut live, mut show, p)
+                let _ = service_outputs(mut live, false)
+                if live.destinations.all({ d => d.handle.is_none() && d.finishing.is_empty() }) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            for d in live.destinations {
+                std.test.assert_eq("an ingest finished whole: ${d.status}", "${d.finishing.is_empty()} ${d.status.fault ?? "-"} ${d.status.reconnects}", "true - 0")
+            }
+            for (name, size) in [("low", "160,90"), ("high", "320,180")] {
+                let out = av_tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", "${dir}/${name}/index.m3u8"].to_vec(), 4_096)?
+                assert std.text.trim(std.text.from_utf8_lossy(out.stdout)).starts_with(size)
+            }
+            for d in live.destinations { assert d.status.dropped == 0 && d.status.accepted == live.destinations[0].status.accepted }
+        }
+    } }
+}

@@ -31,6 +31,19 @@ test "replay: command lines parse strictly" {
     assert parse_deck_line("reel export 2 /exports/a.mkv") == .Some(.Export { reel: 2, destination: "/exports/a.mkv" })
 }
 
+test "replay bins: Studio reads tags, bins, filters and music as the command line does" {
+    assert parse_deck_line("replay tag 1,2 +goal") == .Some(.Do(.Library { change: .Tag { events: [1, 2], add: ["goal"], remove: [] } }))
+    assert parse_deck_line("replay bin add First  half") == .Some(.Do(.Library { change: .AddBin { name: "First  half" } }))
+    assert parse_deck_line("replay bin rename 2 Second half") == .Some(.Do(.Library { change: .RenameBin { bin: 2, name: "Second half" } }))
+    assert parse_deck_line("replay find tag=goal rating=3") is .Some(.Find(f)) && f.tags == ["goal"] && f.rating == .Some(3)
+    assert parse_deck_line("reel build tag=goal speed=50 name=All goals") is .Some(.Build(b)) && b.name == "All goals" && b.speed_percent == 50
+    assert parse_deck_line("reel music 3 bed.wav level=40") is .Some(.Music { reel: 3, music: .Some(m) }) && m.path == "/music/bed.wav" && m.level_percent == 40
+    assert parse_deck_line("reel undo") == .Some(.DoReel(.Undo)) && parse_deck_line("reel music 3 off") == .Some(.Music { reel: 3, music: .None })
+    for bad in ["replay tag 1 goal", "replay bin add", "replay find x=1", "reel build tag=goal", "reel music 0 off", "reel music 1"] {
+        assert parse_deck_line(bad) is .Some(.Usage(_))
+    }
+}
+
 test "replay: a settings line keeps what it omits and never sends a directory" {
     let base = freemix.protocol.ReplaySettings.default()
     base.sources = [deck_wire(1)]

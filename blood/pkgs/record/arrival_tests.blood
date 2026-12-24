@@ -1,0 +1,57 @@
+namespace freemix.record
+
+const MS: i64 = 1_000_000
+
+/// Fragments of half a second whose arrivals are `late` ms behind the line 200 ms after the start.
+priv fn run_line(mut l: ArrivalLine, from: u64, late: Vec<i64>) {
+    for i in 0..late.len() {
+        let media = (from + i + 1) * 500_000_000
+        l.note(media, media.to_i64() + (200 + late[i]) * MS)
+    }
+}
+
+test "direct timecode: the earliest arrivals of a calm window fix the line and later ones only widen it" {
+    let l = ArrivalLine {}
+    run_line(mut l, 0, [900, 500, 100, 40])
+    assert l.zero_ns is .None
+    run_line(mut l, 4, [10, 0, 30, 20])
+    assert l.zero_ns == .Some(200 * MS) && l.spread_ns == 30_000_000 && l.known_ns == 4_000_000_000
+    let before = l.drift_ns
+    // One late packet among timely ones says nothing about the clock.
+    run_line(mut l, 8, [5, 2000, 5, 8])
+    assert l.zero_ns == .Some(200 * MS) && l.drift_ns == std.num.max<u64>(before, 5_000_000) && l.jumps == 0
+    // Its clock runs slow: by now every packet is 70 ms behind the line.
+    run_line(mut l, 12, [70, 72, 75, 90])
+    assert l.drift_ns == 70_000_000 && l.jumps == 0
+    // One packet before the line cannot be a late one.
+    run_line(mut l, 16, [-95])
+    assert l.drift_ns == 95_000_000
+    run_line(mut l, 17, [400, 400, 400])
+    run_line(mut l, 20, [400, 400, 400, 400])
+    assert l.drift_ns == 400_000_000 && l.jumps == 2 && l.zero_ns == .Some(200 * MS)
+}
+
+test "direct timecode: a network that is never calm gives a line with all of its spread" {
+    let l = ArrivalLine {}
+    for n in 0..4 { run_line(mut l, n * 4, [0, 300, 120, 200]) }
+    assert l.zero_ns == .Some(200 * MS) && l.spread_ns == 300_000_000
+}
+
+test "direct timecode: a sheet states its frames, needs the operator's delay and refuses nonsense" {
+    let s = ArrivalSheet {
+        version: 1, session: "20260101-000000-1-2", input: 3, file: "cam.mp4", width: 320, height: 180, hevc: false, arrival_us: 1_250_000, delay_ms: .None
+        spread_us: 20_000, drift_us: 14_000, jumps: 0, length_us: 9_000_000, pictures: 270, finished: false
+    }
+    assert s.start_us() is .None
+    s.delay_ms = .Some(250)
+    assert s.start_us() == .Some(1_000_000)
+    // 34 ms are two frames at 30 per second, and one for rounding.
+    assert s.uncertain_frames(30, 1) == 3 && s.uncertain_frames(50, 1) == 3
+    assert read_arrival_sheet(std.json.encode(s)) == .Some(s.clone())
+    for i in 0..5 {
+        let bad = s.clone()
+        match i { 0 => bad.file = "../x.mp4", 1 => bad.session = "a/b", 2 => bad.version = 2, 3 => bad.delay_ms = .Some(20_000), _ => bad.width = 0 }
+        assert read_arrival_sheet(std.json.encode(bad)) is .None
+    }
+    assert read_arrival_sheet("{}") is .None
+}

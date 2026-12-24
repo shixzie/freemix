@@ -72,13 +72,23 @@ priv fn social_key() -> Vec<u8> needs { std.sys.Random } {
 
 priv fn social_esc(text: str) -> str { freemix.api.xml_escape(text) }
 
+/// In both languages; `page_in_words` and `PageLanguages` choose.
+priv fn social_tr(english: str, spanish: str) -> str { freemix.catalog.catalog_mark(english, spanish) }
+
+priv fn social_count(n: u64, one: str, many: str, uno: str, varios: str) -> str {
+    freemix.catalog.catalog_mark(freemix.catalog.catalog_counted(n, one, many), freemix.catalog.catalog_counted(n, uno, varios))
+}
+
+/// A name of the show or of somebody outside, with a direction of its own.
+priv fn social_name(text: str) -> str { "<bdi>${social_esc(text)}</bdi>" }
+
 priv fn social_shell(body: str, live: bool) -> str {
-    let refresh = if live { "<meta http-equiv='refresh' content='5;url=/social?live=1'>" } else { "" }
-    "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${refresh}<title>Social - FreeMix</title><style>body{font:16px/1.45 system-ui,sans-serif;margin:0 auto;max-width:52rem;padding:1rem;color-scheme:light dark}article{border-top:1px solid #8886;padding:.75rem 0}p{margin:.25rem 0;overflow-wrap:anywhere}form{display:inline}button{font:inherit;min-height:2.75rem;margin:.25rem .25rem 0 0;padding:0 .9rem}small{opacity:.75}</style></head><body>${body}</body></html>"
+    let refresh = if live { "<meta http-equiv='refresh' content='5;url=/social?lang=${social_tr("en", "es")}&amp;live=1'>" } else { "" }
+    "<!doctype html><html lang='${social_tr("en", "es")}' dir='${social_tr("ltr", "ltr")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${refresh}<title>${social_tr("Social", "Redes sociales")} - FreeMix</title><style>body{font:16px/1.45 system-ui,sans-serif;margin:0 auto;max-width:52rem;padding:1rem;color-scheme:light dark}article{border-top:1px solid #8886;padding:.75rem 0}p{margin:.25rem 0;overflow-wrap:anywhere}form{display:inline}button{font:inherit;min-height:2.75rem;margin:.25rem .25rem 0 0;padding:0 .9rem}small{opacity:.75}</style></head><body>${body}</body></html>"
 }
 
 priv fn social_problem(status: u16, text: str) -> http.Response {
-    let body = "<h1>Social</h1><p role='alert'>${social_esc(text)}</p><p><a href='/social'>Back to messages</a> <a href='/operator'>Sign in</a></p>"
+    let body = "<h1>${social_tr("Social", "Redes sociales")}</h1><p role='alert'>${text}</p><p><a href='/social?lang=${social_tr("en", "es")}'>${social_tr("Back to messages", "Volver a los mensajes")}</a> <a href='/operator?lang=${social_tr("en", "es")}'>${social_tr("Sign in", "Iniciar sesión")}</a></p>"
     social_guard(http.Response.text(status, social_shell(body, false)).with_content_type("text/html; charset=utf-8"))
 }
 
@@ -87,76 +97,98 @@ priv fn social_button(op: str, label: str, csrf: str, row: Option<SocialRow>) ->
     if row is .Some(r) {
         target = "<input type='hidden' name='platform' value='${social_esc(r.platform)}'><input type='hidden' name='source' value='${social_esc(r.source)}'><input type='hidden' name='message' value='${social_esc(r.message)}'>"
     }
-    "<form method='post' action='/social/action'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='${op}'>${target}<button>${label}</button></form>"
+    "<form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='${op}'>${target}<button>${label}</button></form>"
 }
 
 priv fn social_blocked_item(row: SocialBlockedRow, csrf: str) -> str {
     let id = if row.name == row.author { "" } else { " <small>${social_esc(row.author)}</small>" }
-    "<article><p><strong>${social_esc(row.name)}</strong>${id} <small>${social_esc(row.platform)} / ${social_esc(row.source)}</small></p><form method='post' action='/social/action'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='unblock'><input type='hidden' name='platform' value='${social_esc(row.platform)}'><input type='hidden' name='source' value='${social_esc(row.source)}'><input type='hidden' name='author' value='${social_esc(row.author)}'><button>Unblock author</button></form></article>"
+    "<article><p><strong>${social_name(row.name)}</strong>${id} <small>${social_esc(row.platform)} / ${social_esc(row.source)}</small></p><form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='unblock'><input type='hidden' name='platform' value='${social_esc(row.platform)}'><input type='hidden' name='source' value='${social_esc(row.source)}'><input type='hidden' name='author' value='${social_esc(row.author)}'><button>${social_tr("Unblock author", "Desbloquear autor")}</button></form></article>"
 }
 
 priv fn social_article(row: SocialRow, buttons: str) -> str {
     let notes: str = ""
-    if row.on_air { notes.push(" · <strong>On air</strong>") }
-    if row.in_rotation { notes.push(" · In rotation") }
-    if row.hidden { notes.push(" · Hidden") }
+    if row.on_air { notes.push(" · <strong>${social_tr("On air", "Al aire")}</strong>") }
+    if row.in_rotation { notes.push(" · ${social_tr("In rotation", "En rotación")}") }
+    if row.hidden { notes.push(" · ${social_tr("Hidden", "Oculto")}") }
     let handle = if row.handle is .Some(h) { " ${social_esc(h)}" } else { "" }
-    "<article><p><strong>${social_esc(row.author)}</strong>${handle} <small>${social_esc(row.platform)} / ${social_esc(row.source)}${notes}</small></p><p>${social_esc(row.body)}</p>${social_pictures_html(row)}${buttons}</article>"
+    "<article><p><strong>${social_name(row.author)}</strong>${handle} <small>${social_esc(row.platform)} / ${social_esc(row.source)}${notes}</small></p><p dir='auto'>${social_esc(row.body)}</p>${social_pictures_html(row)}${buttons}</article>"
 }
 
 priv fn social_page(view: SocialView, csrf: str, live: bool) -> str {
-    let out: str = "<h1>Social</h1><p><a href='/social'>Refresh</a> · "
-    out.push(if live { "<a href='/social'>Stop updating</a>" } else { "<a href='/social?live=1'>Update every 5 s</a>" })
-    out.push(" · <a href='/operator'>Operator</a></p>")
+    let out: str = "<h1>${social_tr("Social", "Redes sociales")}</h1><p><a href='/social?lang=${social_tr("en", "es")}'>${social_tr("Refresh", "Actualizar")}</a> · "
+    out.push(if live { "<a href='/social?lang=${social_tr("en", "es")}'>${social_tr("Stop updating", "Dejar de actualizar")}</a>" } else { "<a href='/social?lang=${social_tr("en", "es")}&amp;live=1'>${social_tr("Update every 5 s", "Actualizar cada 5 s")}</a>" })
+    out.push(" · <a href='/operator?lang=${social_tr("en", "es")}'>${social_tr("Operator", "Operador")}</a></p>")
     if view.title == "held" {
-        out.push("<p role='alert'>Somebody else changed the title. Messages are not being shown on it.</p>")
-        if view.produce { out.push(social_button("resume_title", "Take the title back", csrf, .None)) }
+        out.push("<p role='alert'>${social_tr("Somebody else changed the title. Messages are not being shown on it.", "Alguien más cambió el título. Los mensajes no se muestran en él.")}</p>")
+        if view.produce { out.push(social_button("resume_title", social_tr("Take the title back", "Recuperar el título"), csrf, .None)) }
     } else if view.title == "detached" {
-        out.push("<p role='alert'>The title is no longer the one set at startup. Messages are not being shown on it.</p>")
+        out.push("<p role='alert'>${social_tr("The title is no longer the one set at startup. Messages are not being shown on it.", "El título ya no es el que se eligió al iniciar. Los mensajes no se muestran en él.")}</p>")
     }
-    if view.produce { out.push(social_button("clear", "Take message off air", csrf, .None)) }
-    out.push("<h2>Waiting (${view.waiting})</h2>")
-    if view.pending.is_empty() { out.push("<p>No messages are waiting.</p>") }
+    if view.produce { out.push(social_button("clear", social_tr("Take message off air", "Quitar mensaje del aire"), csrf, .None)) }
+    out.push("<h2>${social_tr("Waiting (${view.waiting})", "En espera (${view.waiting})")}</h2>")
+    if view.pending.is_empty() { out.push("<p>${social_tr("No messages are waiting.", "No hay mensajes en espera.")}</p>") }
     for row in view.pending {
-        let buttons = social_button("approve", "Approve", csrf, .Some(row.clone()))
-        buttons.push(social_button("reject", "Reject", csrf, .Some(row.clone())))
-        buttons.push(social_button("block", "Block author", csrf, .Some(row.clone())))
+        let buttons = social_button("approve", social_tr("Approve", "Aprobar"), csrf, .Some(row.clone()))
+        buttons.push(social_button("reject", social_tr("Reject", "Rechazar"), csrf, .Some(row.clone())))
+        buttons.push(social_button("block", social_tr("Block author", "Bloquear autor"), csrf, .Some(row.clone())))
         out.push(social_article(row, buttons))
     }
     let next = view.offset + view.pending.len()
-    if view.offset > 0 { out.push("<p><a href='/social'>First page</a></p>") }
-    if next < view.waiting { out.push("<p><a href='/social?offset=${next}'>Next page</a></p>") }
-    out.push("<h2>Approved</h2>")
-    if view.approved.is_empty() { out.push("<p>No messages are approved.</p>") }
+    if view.offset > 0 { out.push("<p><a href='/social?lang=${social_tr("en", "es")}'>${social_tr("First page", "Primera página")}</a></p>") }
+    if next < view.waiting { out.push("<p><a href='/social?lang=${social_tr("en", "es")}&amp;offset=${next}'>${social_tr("Next page", "Página siguiente")}</a></p>") }
+    out.push("<h2>${social_tr("Approved", "Aprobados")}</h2>")
+    if view.approved.is_empty() { out.push("<p>${social_tr("No messages are approved.", "No hay mensajes aprobados.")}</p>") }
     for row in view.approved {
         let buttons: str = ""
-        if row.hidden { buttons.push(social_button("unhide", "Unhide", csrf, .Some(row.clone()))) }
+        if row.hidden { buttons.push(social_button("unhide", social_tr("Unhide", "Mostrar"), csrf, .Some(row.clone()))) }
         else {
             if view.produce {
-                if !row.on_air { buttons.push(social_button("feature", "Put on air", csrf, .Some(row.clone()))) }
-                if row.in_rotation { buttons.push(social_button("unrotate", "Remove from rotation", csrf, .Some(row.clone()))) }
-                else { buttons.push(social_button("rotate", "Add to rotation", csrf, .Some(row.clone()))) }
+                if !row.on_air { buttons.push(social_button("feature", social_tr("Put on air", "Poner al aire"), csrf, .Some(row.clone()))) }
+                if row.in_rotation { buttons.push(social_button("unrotate", social_tr("Remove from rotation", "Quitar de la rotación"), csrf, .Some(row.clone()))) }
+                else { buttons.push(social_button("rotate", social_tr("Add to rotation", "Añadir a la rotación"), csrf, .Some(row.clone()))) }
             }
-            buttons.push(social_button("hide", "Hide", csrf, .Some(row.clone())))
+            buttons.push(social_button("hide", social_tr("Hide", "Ocultar"), csrf, .Some(row.clone())))
         }
         out.push(social_article(row, buttons))
     }
     if view.produce {
-        out.push("<h2>Blocked authors (${view.blocked.len()})</h2>")
-        if view.blocked.is_empty() { out.push("<p>No authors are blocked.</p>") }
-        else { out.push("<p>After you unblock an author, only their new messages appear.</p>") }
+        out.push("<h2>${social_tr("Blocked authors (${view.blocked.len()})", "Autores bloqueados (${view.blocked.len()})")}</h2>")
+        if view.blocked.is_empty() { out.push("<p>${social_tr("No authors are blocked.", "No hay autores bloqueados.")}</p>") }
+        else { out.push("<p>${social_tr("After you unblock an author, only their new messages appear.", "Al desbloquear a un autor, solo aparecen sus mensajes nuevos.")}</p>") }
         for row in view.blocked { out.push(social_blocked_item(row, csrf)) }
     }
-    out.push("<h2>Sources</h2><ul>")
+    out.push("<h2>${social_tr("Sources", "Fuentes")}</h2><ul>")
     for s in view.sources {
         let fault = if s.fault is .Some(code) { ", ${code}" } else { "" }
-        out.push("<li>${social_esc(s.id)} (${s.platform}): ${s.state}${fault}, ${s.accepted} received, ${s.refused} refused</li>")
+        out.push("<li>${social_esc(s.id)} (${s.platform}): ${social_state_words(s.state)}${fault}, ${social_count(s.accepted, "{n} message received", "{n} messages received", "{n} mensaje recibido", "{n} mensajes recibidos")}, ${social_count(s.refused, "{n} refused", "{n} refused", "{n} rechazado", "{n} rechazados")}</li>")
     }
     out.push("</ul>")
     out
 }
 
+/// How a source is, for people. The API keeps the token.
+priv fn social_state_words(token: str) -> str {
+    match token {
+        "waiting" => social_tr("waiting", "en espera"),
+        "live" => social_tr("live", "en directo"),
+        "backing_off" => social_tr("trying again later", "reintentará más tarde"),
+        "rate_limited" => social_tr("limited by the platform", "limitada por la plataforma"),
+        "denied" => social_tr("not allowed", "sin permiso"),
+        "ended" => social_tr("ended", "terminada"),
+        "pending" => social_tr("loading", "cargando"),
+        "failed" => social_tr("failed", "falló"),
+        "blocked" => social_tr("blocked", "bloqueada"),
+        _ => token.clone(),
+    }
+}
+
 priv fn social_web(req: http.Request, path: str, key: Vec<u8>, tls: bool) -> http.Response
+    needs { SocialDesk, freemix.api.TokenAuthenticator, std.sys.Clock } {
+    let lang = freemix.catalog.catalog_tag(freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", "lang") ?? "")
+    page_in_words(social_marked(req, path, key, tls, if lang.is_empty() { "en" } else { lang }), lang)
+}
+
+priv fn social_marked(req: http.Request, path: str, key: Vec<u8>, tls: bool, lang: str) -> http.Response
     needs { SocialDesk, freemix.api.TokenAuthenticator, std.sys.Clock } {
     let posting = path == SOCIAL_FORM
     if posting && req.method() != .Post { return http.Response.wrong_method("POST") }
@@ -164,35 +196,35 @@ priv fn social_web(req: http.Request, path: str, key: Vec<u8>, tls: bool) -> htt
     let form: str = ""
     if posting {
         if !freemix.server.web_same_origin(req.header("Host"), req.header("Origin"), tls, true)
-            || (req.header("Sec-Fetch-Site") ?? "same-origin") != "same-origin" { return social_problem(403, "This request did not come from this page.") }
-        if req.body_bytes().len() > SOCIAL_MAX_FORM_BYTES { return social_problem(413, "The request is too large.") }
-        if req.header("Content-Type") != .Some("application/x-www-form-urlencoded") { return social_problem(415, "The request has the wrong type.") }
+            || (req.header("Sec-Fetch-Site") ?? "same-origin") != "same-origin" { return social_problem(403, social_tr("This request did not come from this page.", "Esta solicitud no vino de esta página.")) }
+        if req.body_bytes().len() > SOCIAL_MAX_FORM_BYTES { return social_problem(413, social_tr("The request is too large.", "La solicitud es demasiado grande.")) }
+        if req.header("Content-Type") != .Some("application/x-www-form-urlencoded") { return social_problem(415, social_tr("The request has the wrong type.", "La solicitud tiene un tipo incorrecto.")) }
         form = std.bytes.to_str(req.body_bytes()) ?? ""
     }
-    if key.len() != 32 { return social_problem(503, "This page is not available. Restart FreeMix.") }
+    if key.len() != 32 { return social_problem(503, social_tr("This page is not available. Restart FreeMix.", "Esta página no está disponible. Reinicia FreeMix.")) }
     let token = social_cookie(req)
     let caller: Option<freemix.ingress.CallerContext> = if token.is_empty() { .None } else { freemix.api.TokenAuthenticator.authenticate(token) }
-    let .Some(who) = caller else { return social_problem(401, "Pair this device to moderate messages.") }
+    let .Some(who) = caller else { return social_problem(401, social_tr("Pair this device to moderate messages.", "Empareja este dispositivo para moderar mensajes.")) }
     if path == SOCIAL_PICTURE { return social_picture_reply(who, req) }
     let csrf = social_csrf(key, token, req.header("Host") ?? "")
     if posting {
-        if !social_same_secret(csrf, freemix.api.form_field(form, "csrf") ?? "") { return social_problem(403, "This page is out of date. Go back and try again.") }
+        if !social_same_secret(csrf, freemix.api.form_field(form, "csrf") ?? "") { return social_problem(403, social_tr("This page is out of date. Go back and try again.", "Esta página está desactualizada. Vuelve atrás e inténtalo de nuevo.")) }
         let ask = SocialAsk {
             op: freemix.api.form_field(form, "op") ?? "", platform: freemix.api.form_field(form, "platform") ?? ""
             source: freemix.api.form_field(form, "source") ?? "", message: freemix.api.form_field(form, "message") ?? ""
             author: freemix.api.form_field(form, "author") ?? ""
         }
         match (try SocialDesk.act(who, ask, social_ms())) {
-            .Ok(_) => return social_guard(http.Response.empty(303).with_header("Location", SOCIAL_PAGE))
+            .Ok(_) => return social_guard(http.Response.empty(303).with_header("Location", "${SOCIAL_PAGE}?lang=${lang}"))
             .Err(why) => {
                 let text = match why {
-                    .Denied => "Your role cannot do this."
-                    .Malformed => "The request is not valid."
-                    .Gone => "This message is no longer here."
-                    .Conflict => "Somebody else already changed this."
-                    .Full => "The rotation is full. Remove a message first."
-                    .NotHeld => "The title does not need to be taken back."
-                    .Unavailable => "Social messages are not available right now."
+                    .Denied => social_tr("Your role cannot do this.", "Tu rol no puede hacer esto.")
+                    .Malformed => social_tr("The request is not valid.", "La solicitud no es válida.")
+                    .Gone => social_tr("This message is no longer here.", "Este mensaje ya no está aquí.")
+                    .Conflict => social_tr("Somebody else already changed this.", "Alguien más ya cambió esto.")
+                    .Full => social_tr("The rotation is full. Remove a message first.", "La rotación está llena. Quita antes un mensaje.")
+                    .NotHeld => social_tr("The title does not need to be taken back.", "No hace falta recuperar el título.")
+                    .Unavailable => social_tr("Social messages are not available right now.", "Los mensajes de redes sociales no están disponibles ahora.")
                 }
                 return social_problem(social_status(why), text)
             }
@@ -203,8 +235,8 @@ priv fn social_web(req: http.Request, path: str, key: Vec<u8>, tls: bool) -> htt
     let offset = std.num.parse_u64(freemix.api.form_field(query, "offset") ?? "") ?? 0
     match (try SocialDesk.view(who, offset, social_ms())) {
         .Ok(view) => social_guard(http.Response.text(200, social_shell(social_page(view, csrf, live), live)).with_content_type("text/html; charset=utf-8"))
-        .Err(.Denied) => social_problem(403, "Your role cannot see social messages.")
-        .Err(_) => social_problem(503, "Social messages are not available right now.")
+        .Err(.Denied) => social_problem(403, social_tr("Your role cannot see social messages.", "Tu rol no puede ver los mensajes de redes sociales."))
+        .Err(_) => social_problem(503, social_tr("Social messages are not available right now.", "Los mensajes de redes sociales no están disponibles ahora."))
     }
 }
 

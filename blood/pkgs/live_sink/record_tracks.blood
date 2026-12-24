@@ -163,9 +163,12 @@ priv fn block_samples(values: u64, channels: u64) -> Option<u64> {
     .Some(values / channels)
 }
 
-/// A second of queued sound in bytes, whatever its width. FFmpeg reads audio
-/// ahead of video, so more than this means it stopped.
-priv fn audio_limit(channels: u64) -> u64 { SINK_AUDIO_RATE * 4 * channels }
+/// A second of queued sound in bytes, whatever its width.
+priv fn audio_second(channels: u64) -> u64 { SINK_AUDIO_RATE * 4 * channels }
+
+/// The most sound one sink holds. FFmpeg stops reading sound while the encoder holds back its first
+/// pictures, so it can wait for some seconds longer than they do.
+priv fn audio_limit(channels: u64) -> u64 { audio_second(channels) * (SINK_BACKLOG_S + 4) }
 
 /// The ordinary mix alone, for the stereo sidecar of a managed recording.
 priv fn main_pair(block: [f32], channels: u64, mut out: Vec<f32>) {

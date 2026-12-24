@@ -2,10 +2,11 @@ namespace freemixd_main
 
 /// Upgrades GET /v1/control to an authenticated control session and leaves
 /// every other request to the exchange beneath it. The session socket is
-/// handed to SessionIo, so its records, limits and revocation are those of
-/// managed TCP. `tls` comes from the listener, never from a header.
+/// handed to SessionIo at the next tick, through ControlDoor, so its records,
+/// limits and revocation are those of managed TCP. Neither SessionIo nor the
+/// session server may be needed here: the daemon would no longer build. `tls` comes from the listener, never from a header.
 priv layer ControlUpgrade(hosts: Vec<str>, port: u16, tls: bool): http.Exchange
-    needs { http.Exchange, freemix.session_io.SessionIo, std.sys.Clock } {
+    needs { http.Exchange, freemix.session_io.ControlDoor, std.sys.Net, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !std.bytes.eq(req.path(), std.bytes.of_str(freemix.api.CONTROL_PATH).view_of()) {
             return http.Exchange.handle(meta, mut req, body)
@@ -16,7 +17,7 @@ priv layer ControlUpgrade(hosts: Vec<str>, port: u16, tls: bool): http.Exchange
             return .Reply(control_refusal(426).with_header("Sec-WebSocket-Version", "13"))
         }
         let origin = freemix.session_io.WebOrigin { hosts: hosts.clone(), tls }
-        match (try freemix.session_io.SessionIo.upgrade(request, origin, std.sys.Clock.now() / 1_000_000)) {
+        match (try freemix.session_io.ControlDoor.knock(request, origin, std.sys.Clock.now() / 1_000_000)) {
             .Ok(accept) => {
                 let head = http.ResponseHead.new(101)
                 for h in accept.headers {
@@ -38,9 +39,11 @@ priv layer ControlUpgrade(hosts: Vec<str>, port: u16, tls: bool): http.Exchange
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn)
         -> Option<http.DetachedConn> {
         let (fd, early) = detached.into_fd()
-        // Closes the socket itself when the ticket has expired meanwhile.
-        let _ = freemix.session_io.SessionIo.adopt(flight.raw(), move fd, early.view_of(),
-            std.sys.Clock.now() / 1_000_000)
+        let raw = std.os.into_raw(move fd)
+        // The ticket may have expired meanwhile.
+        if !freemix.session_io.ControlDoor.hand(flight.raw(), raw, early.view_of(), std.sys.Clock.now() / 1_000_000) {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }
         .None
     }
 

@@ -109,7 +109,7 @@ priv fn au_high_pass_params() -> Vec<AgentParam> {
 priv fn au_band_params() -> Vec<AgentParam> {
     let gain = freemix.protocol.MAX_DSP_DESK_BAND_MILLIDB.to_i64()
     [au_on(), agent_param("kind", .Choice(["low_shelf", "peak", "high_shelf"]), "Shape of the band."),
-        au_amount("frequencyHz", freemix.protocol.MIN_DSP_DESK_BAND_HZ, freemix.protocol.MAX_DSP_DESK_BAND_HZ, "Hz."),
+        au_amount("frequencyHz", freemix.protocol.MIN_DSP_DESK_BAND_HZ, freemix.protocol.MAX_DSP_DESK_BAND_HZ, "Center or corner in Hz."),
         agent_param("gainMillidb", .Int { low: -gain, high: gain }, "Thousandths of a dB. 0 is flat."),
         au_amount("qMilli", freemix.protocol.MIN_DSP_DESK_Q_MILLI, freemix.protocol.MAX_DSP_DESK_Q_MILLI, "Q in thousandths.")]
 }

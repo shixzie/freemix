@@ -1,9 +1,9 @@
 namespace freemix_studio_main
 
-// Explanations in a language from a file, with `--locale-dir` or from the
-// app itself. The window's labels, menus and pages stay in English or Spanish:
-// those texts were measured for their controls. An explanation is never mixed:
-// when one of its texts is missing in the file, all of it stays built-in.
+// The language files of Studio, from `--locale-dir` or from the app itself.
+// Labels, menus, pages and alerts are translated in `words`. An explanation is
+// made here, because it is never mixed: when one of its texts is missing in
+// the file, all of it stays built-in.
 
 priv struct GuideFiles {
     files: Vec<freemix.catalog.Catalog> = []
@@ -60,9 +60,36 @@ priv fn guide_loaded_lines(f: GuideFiles, e: GuideEntry, locale: freemix.ui.Guid
 
 /// Reads the files at start. A file with mistakes is reported and what is
 /// right in it is used.
-priv fn guidance_files(dir: Option<str>) -> GuideFiles needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn guidance_files(dir: Option<str>, quiet: bool = false) -> GuideFiles needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(path) = freemix.catalog_files.locale_dir(dir, std.sys.Env.var("FREEMIX_LOCALE_DIR")) else { return GuideFiles {} }
     let (files, problems) = freemix.catalog_files.load_catalogs(path)
-    for problem in problems { std.sys.Stdio.eprintln("freemix-studio: language file ${problem.message()}") }
+    if !quiet { for problem in problems { std.sys.Stdio.eprintln("freemix-studio: language file ${problem.message()}") } }
     GuideFiles { files: move files }
+}
+
+/// The tag of a file to start with: `--lang`, or without it the first language
+/// that the environment names, when a file has it and the program does not.
+priv fn guide_file_tag(f: GuideFiles, built_in: bool, option: Option<str>, tags: [str]) -> Option<str> {
+    if built_in { return .None }
+    if option.is_some() { return option.clone() }
+    for tag in tags {
+        if tag.is_empty() { continue }
+        if freemix.ui.guide_locale_from_tag(tag).is_none() && guide_file_locale(f, tag).is_some() { return .Some(tag.clone()) }
+        return .None
+    }
+    .None
+}
+
+priv fn guide_environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in GUIDE_VARIABLES { out.push(std.sys.Env.var(name) ?? "") }
+    out
+}
+
+/// The files, with the one in use, for these launch options.
+priv fn guide_files_for(built_in: bool, option: Option<str>, dir: Option<str>, quiet: bool) -> GuideFiles
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let files = guidance_files(dir, quiet)
+    if guide_file_tag(files, built_in, option, guide_environment().view_of()) is .Some(tag) { guide_files_use(mut files, freemix.catalog.catalog_tag(tag)) }
+    files
 }

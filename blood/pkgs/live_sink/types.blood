@@ -4,6 +4,18 @@ pub const SINK_MAX: u64 = 16
 pub const SINK_AUDIO_RATE: u64 = 48_000
 /// Queued video one sink may hold, whatever `queue_frames` asks for.
 pub const SINK_MAX_QUEUE_BYTES: u64 = 1_073_741_824
+/// How far an encoder may fall behind, in seconds, before a push is refused. Only sound is held for all
+/// of it, as pictures past `queue_frames` are repeats, so this bounds the delay and not the memory. A
+/// stop has to encode all of it within `drain_ms`.
+pub const SINK_BACKLOG_S: u64 = 8
+/// Pictures one queue holds by default: eight of 1920x1080.
+priv const QUEUE_BYTES: u64 = 66_355_200
+
+/// A queue for up to half a second of pictures that stays within `QUEUE_BYTES`, but at least three.
+pub fn SinkSpec.fit_queue(mut spec: SinkSpec) {
+    let half = std.num.max<u64>(3, spec.fps_num / (2 * spec.fps_den))
+    spec.queue_frames = std.num.min<u64>(120, std.num.min<u64>(half, std.num.max<u64>(3, QUEUE_BYTES / spec.frame_bytes())))
+}
 
 /// A stream key or passphrase. It never appears in `Show`, logs or the child's arguments.
 @derive(Eq)
@@ -76,14 +88,21 @@ pub struct SinkSpec {
     pub audio_kbps: u64 = 160
     /// Segment and HLS durations are multiples of this.
     pub keyframe_s: u64 = 2
-    /// Whole frames held while the encoder is behind; a push past this is dropped.
+    /// Whole pictures held while the encoder is behind. Past this a push repeats the last one.
     pub queue_frames: u64 = 8
+    /// The encoder's cheapest preset, for a machine that has shown it cannot keep up. The same bit
+    /// rate then looks worse.
+    pub quick: bool = false
     /// How long queued data may wait with no progress before the sink fails.
     pub stall_ms: u64 = 10_000
     /// How long a stop may take to encode the queue and finish the output.
     pub drain_ms: u64 = 15_000
+    /// Bytes of AES key for an SRT target with a passphrase: 16, 24 or 32. The sender's choice holds.
+    pub srt_key_bytes: u64 = 32
     /// Timecode of the first frame of a `File`, as frames since midnight. See `freemix.record.timecode_text`.
     pub timecode: Option<u64> = .None
+    /// One HLS encoder of an adaptive ladder.
+    pub rung: Option<SinkRung> = .None
 }
 
 @derive(Copy, Eq)
@@ -151,7 +170,7 @@ pub struct SinkStatus {
     pub ended: bool
     pub accepted_frames: u64
     pub accepted_samples: u64
-    /// Whole ticks, video and audio together, refused because the queue was full.
+    /// Whole ticks, video and audio together, refused because the encoder was `SINK_BACKLOG_S` behind.
     pub dropped_frames: u64
     /// Audio values that were NaN or infinite and were replaced by silence.
     pub repaired_values: u64
@@ -167,12 +186,19 @@ pub struct SinkStatus {
     pub committed_frames: u64 = 0
     /// Whether the queued sound leaves room for another tick. Pictures are counted by `queued_frames`.
     pub audio_room: bool = true
+    /// Accepted ticks that show the picture before them again, with their own sound.
+    pub repeated_frames: u64 = 0
+    /// Ticks not yet handed to the encoder, repeats included.
+    pub waiting_frames: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
 pub enum PushOutcome {
     Queued
-    /// The queue was full, so this frame and its audio are missing from the output.
+    /// The tick is in the output with its sound, but shows the picture before it: the picture queue
+    /// was full, or none was given.
+    Repeated
+    /// The encoder is `SINK_BACKLOG_S` behind. This tick, sound included, is missing from the output.
     Dropped
     /// The sink is stopping or has failed.
     Ended
@@ -214,6 +240,8 @@ pub struct SinkCaps {
     pub x264_ten: bool = false
     pub x265_ten: bool = false
     pub hevc_videotoolbox_ten: bool = false
+    /// `.None` if nobody asked, which only a scripted encoder leaves so.
+    pub tls: Option<TlsChecks> = .None
 }
 
 /// `ffmpeg` is a `PATH` name or an absolute path. Secrets wait in `secret_dir` (the user's
@@ -236,10 +264,12 @@ pub service Sinks {
     /// at 48 kHz. On rational rates block lengths alternate; from any starting phase their sum
     /// must stay within one sample of the video's duration. Dropped ticks count towards it.
     /// With `tracks`, every sample is that stereo pair and then each track's channels in order.
+    /// An empty `rgba` repeats the last picture. With an empty `master` too, the tick is silent and as
+    /// long as the clock needs: the way to put in ticks the caller missed.
     fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError }
     /// Moves queued data for every sink until it is gone or `budget_us` has passed, and advances
     /// stops, stalls and exits. A budget of 0 makes one nonblocking pass, which moves about one
-    /// pipeful (64 KiB); a 1080p frame is 127 of those, so give large frames a few milliseconds.
+    /// pipeful (64 KiB, 1 MiB on Linux); a 1080p frame is 8 MB, so give large frames a few milliseconds.
     /// A managed recorder can exceed this budget while committing one fragment to disk.
     fn pump(budget_us: u64) fails { SinkError }
     fn status(handle: SinkHandle) -> SinkStatus fails { SinkError }
@@ -330,6 +360,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
     check_picture(spec)?
     check_deep(spec)?
+    check_rung(spec)?
     if spec.tracks is .Some(tracks) { check_sink_tracks(tracks, spec.target, spec.recording)? }
     between(spec.fps_num, 1, 1_000_000, "fps_num")?
     between(spec.fps_den, 1, 1_000_000, "fps_den")?
@@ -368,6 +399,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
             if ca_file is .Some(ca) { check_path(ca)? }
         }
         .Srt { host, port, latency_ms, stream_id, passphrase, .. } => {
+            if spec.srt_key_bytes != 16 && spec.srt_key_bytes != 24 && spec.srt_key_bytes != 32 { bad("the SRT key must be 16, 24 or 32 bytes")? }
             check_host(host)?
             between(port, 1, 65_535, "port")?
             between(latency_ms, 0, 60_000, "latency_ms")?

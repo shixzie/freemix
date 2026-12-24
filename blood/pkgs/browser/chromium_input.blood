@@ -1,0 +1,96 @@
+namespace freemix.browser
+
+// Operator events as DevTools input commands. `webkit_event` has already
+// checked them and keeps track of held keys and double clicks.
+
+/// The DOM code and the Windows key number of every key FreeMix sends besides
+/// letters and digits.
+priv const CHROMIUM_KEYS: [(str, u64); 49] = [
+    ("Space", 32), ("Enter", 13), ("NumpadEnter", 13), ("Tab", 9), ("Backspace", 8), ("Escape", 27),
+    ("Minus", 189), ("Equal", 187), ("BracketLeft", 219), ("BracketRight", 221), ("Backslash", 220),
+    ("Semicolon", 186), ("Quote", 222), ("Backquote", 192), ("Comma", 188), ("Period", 190), ("Slash", 191),
+    ("NumpadDecimal", 110), ("NumpadAdd", 107), ("NumpadSubtract", 109), ("NumpadMultiply", 106), ("NumpadDivide", 111),
+    ("ArrowUp", 38), ("ArrowDown", 40), ("ArrowLeft", 37), ("ArrowRight", 39),
+    ("F1", 112), ("F2", 113), ("F3", 114), ("F4", 115), ("F5", 116), ("F6", 117), ("F7", 118), ("F8", 119),
+    ("F9", 120), ("F10", 121), ("F11", 122), ("F12", 123),
+    ("Delete", 46), ("Home", 36), ("End", 35), ("PageUp", 33), ("PageDown", 34),
+    ("ShiftLeft", 16), ("ShiftRight", 16), ("ControlLeft", 17), ("ControlRight", 17), ("AltLeft", 18), ("AltRight", 18),
+]
+
+/// The DOM code and key number of a key that `webkit_key` returned.
+priv fn chromium_key(key: WebkitKey) -> Option<(str, u64)> {
+    for (name, number) in CHROMIUM_KEYS {
+        if webkit_key(name) is .Some(k) && k.code == key.code { return .Some((name.clone(), number)) }
+    }
+    for i in 0..26 {
+        let letter = std.text.from_utf8_lossy([65u8 + i.to_u8()])
+        if webkit_key("Key${letter}") is .Some(k) && k.code == key.code { return .Some(("Key${letter}", 65 + i)) }
+    }
+    for i in 0..10 {
+        if webkit_key("Digit${i}") is .Some(k) && k.code == key.code { return .Some(("Digit${i}", 48 + i)) }
+        if webkit_key("Numpad${i}") is .Some(k) && k.code == key.code { return .Some(("Numpad${i}", 96 + i)) }
+    }
+    .None
+}
+
+/// DevTools counts Alt 1, Control 2, Meta 4 and Shift 8.
+priv fn chromium_modifiers(flags: u64) -> u64 {
+    let out: u64 = 0
+    if flags & WEBKIT_OPTION != 0 { out |= 1 }
+    if flags & WEBKIT_CONTROL != 0 { out |= 2 }
+    if flags & WEBKIT_SHIFT != 0 { out |= 8 }
+    out
+}
+
+/// The DOM `key` value: the character, or the key's name.
+priv fn chromium_key_name(code: str, char: u32) -> str {
+    if code == "Space" { return " " }
+    if code.starts_with("Shift") { return "Shift" }
+    if code.starts_with("Control") { return "Control" }
+    if code.starts_with("Alt") { return "Alt" }
+    if code == "NumpadEnter" { return "Enter" }
+    if char > 32 && char < 127 { return std.text.from_utf8_lossy([char.to_u8()]) }
+    code.clone()
+}
+
+priv struct ChromiumHands { buttons: u64 = 0, modifiers: u64 = 0 }
+
+priv fn chromium_button(button: u32) -> (str, u64) {
+    match button { 0 => ("left", 1), 1 => ("middle", 4), _ => ("right", 2) }
+}
+
+/// The method and parameters of one event, or None for a key without a name.
+priv fn chromium_event(mut hands: ChromiumHands, event: WebkitInput) -> Option<(str, str)> {
+    match event {
+        .Move { x, y } => .Some(("Input.dispatchMouseEvent",
+            "{\"type\":\"mouseMoved\",\"x\":${x},\"y\":${y},\"buttons\":${hands.buttons},\"modifiers\":${hands.modifiers}}")),
+        .Button { x, y, button, down, clicks } => {
+            let (name, bit) = chromium_button(button)
+            hands.buttons = if down { hands.buttons | bit } else { hands.buttons & ~bit }
+            let kind = if down { "mousePressed" } else { "mouseReleased" }
+            .Some(("Input.dispatchMouseEvent",
+                "{\"type\":\"${kind}\",\"x\":${x},\"y\":${y},\"button\":\"${name}\",\"buttons\":${hands.buttons},\"clickCount\":${clicks},\"modifiers\":${hands.modifiers}}"))
+        }
+        .Scroll { x, y, dx, dy } => .Some(("Input.dispatchMouseEvent",
+            "{\"type\":\"mouseWheel\",\"x\":${x},\"y\":${y},\"deltaX\":${dx},\"deltaY\":${dy},\"modifiers\":${hands.modifiers}}")),
+        .Key { key, down, flags } => {
+            hands.modifiers = chromium_modifiers(flags)
+            let .Some((code, number)) = chromium_key(key) else { return .None }
+            let char = if flags & WEBKIT_SHIFT != 0 { key.shifted } else { key.plain }
+            let named = chromium_key_name(code, char)
+            let text = if code == "Enter" || code == "NumpadEnter" { "\r" }
+                else if char >= 32 && char < 127 { std.text.from_utf8_lossy([char.to_u8()]) } else { "" }
+            // A chord such as Control+A is a command and types nothing.
+            if flags & (WEBKIT_CONTROL | WEBKIT_OPTION) != 0 { text = "" }
+            let kind = if !down { "keyUp" } else if text.is_empty() { "rawKeyDown" } else { "keyDown" }
+            let typed = if down && !text.is_empty() { ",\"text\":${cdp_quote(text)}" } else { "" }
+            .Some(("Input.dispatchKeyEvent",
+                "{\"type\":\"${kind}\",\"modifiers\":${hands.modifiers},\"code\":\"${code}\",\"key\":${cdp_quote(named)},\"windowsVirtualKeyCode\":${number}${typed}}"))
+        }
+        .Text(text) => .Some(("Input.insertText", "{\"text\":${cdp_quote(text)}}")),
+        .Focus(on) => {
+            if !on { hands = ChromiumHands {} }
+            .Some(("Emulation.setFocusEmulationEnabled", "{\"enabled\":${on}}"))
+        }
+    }
+}

@@ -1,0 +1,123 @@
+namespace freemix.color
+
+priv fn gr_cube() -> LutTable fails { CubeError } {
+    LutTable.new(gd_cube(17, |r, g, b| color.Rgb.new(r * 0.9 + 0.05 * b, g * g, (b + r) * 0.5))?)
+}
+
+priv fn gr_hues() -> GradeHueCurves {
+    GradeHueCurves { hue_hue: grade_hue_curve("0,300 1200,-450 2400,100"), hue_saturation: grade_hue_curve("300,500 2100,-700"),
+        luma_saturation: grade_hue_curve("0,-1000 3000,200 10000,-300") }
+}
+
+/// Every mix of parts, each with and without the basic values.
+priv fn gr_grades() -> Vec<Grade> {
+    let wheels = GradeWheels { lift: GradeWheel { master: 20_000, red: 0, green: -10_000, blue: 5_000 },
+        power: GradeWheel { master: 700_000, red: DEPTH_UNIT, green: 1_300_000, blue: 400_000 },
+        gain: GradeWheel { master: 1_100_000, red: DEPTH_UNIT, green: 900_000, blue: DEPTH_UNIT }, offset: GradeWheel.of(-3_000), saturation: 1_400_000 }
+    let curves = GradeCurveSet { master: .Some(gd_curve([(0, 0), (4_000, 3_000), (10_000, 10_000)])), blue: .Some(gd_curve([(0, 800), (10_000, 9_000)])) }
+    let out: Vec<Grade> = []
+    for n in 0..32 {
+        let grade = if n % 2 == 0 { Grade.identity() } else { gd_basic() }
+        if n % 2 == 1 { grade.saturation_permille = 1_350 }
+        grade.depth = .Some(GradeDepth { wheels: if n / 2 % 2 == 1 { .Some(wheels) } else { .None }, curves: if n / 4 % 2 == 1 { .Some(curves) } else { .None },
+            hues: if n / 8 % 2 == 1 { .Some(gr_hues()) } else { .None }, lut: if n / 16 == 1 { .Some(GradeLutUse { lut: 1, mix: 650 }) } else { .None } })
+        out.push(move grade)
+    }
+    move out
+}
+
+test "grade depth: eight pixels at once give the codes of one colour at a time" {
+    let table = gr_cube()?
+    let raw: Vec<u8> = []
+    for i in 0..12_001u64 { for v in [i * 73 % 256, i * 151 % 251, i * 199 % 241 + 9, i % 256] { raw.push(v.to_u8()) } }
+    for grade in gr_grades() {
+        let deep = DeepGrade.new(grade)?
+        let pixels = raw.clone()
+        deep.apply_rgba8(table, mut pixels)
+        for p in 0..raw.len() / 4 {
+            let i = p * 4
+            let v = deep.evaluate(table, color.Rgb.new(normalize_code(raw[i]), normalize_code(raw[i + 1]), normalize_code(raw[i + 2])), true)
+            for (n, want) in [(0u64, v.r), (1u64, v.g), (2u64, v.b)] { assert (want * 255.0 - pixels[i + n].to_f32()).abs() < 0.502 }
+            assert pixels[i + 3] == raw[i + 3]
+        }
+    }
+}
+
+test "grade depth: float rows follow the computed steps, above white and below black too" {
+    let table = gr_cube()?
+    let signal = FloatSignal.new(float_grading_metadata(), .Straight)
+    for grade in gr_grades() {
+        let deep = DeepGrade.new(grade)?
+        // An odd number of pixels, some without coverage.
+        let coded: Vec<f32> = []
+        for i in 0..1_013u64 {
+            for v in [i * 73 % 256, i * 151 % 251, i * 199 % 241] { coded.push(v.to_f32() / 180.0 - 0.05) }
+            coded.push(if i % 7 == 3 { 0.0 } else { 1.0 })
+        }
+        let light = coded.clone()
+        signal.decode_row(mut light)
+        let given = light.clone()
+        signal.encode_row(mut given)
+        deep.apply_working_row(table, signal, mut light)
+        let out = light.clone()
+        signal.encode_row(mut out)
+        for p in 0..out.len() / 4 {
+            let i = p * 4
+            if coded[i + 3] == 0.0 {
+                assert light[i] == 0.0 && light[i + 1] == 0.0 && light[i + 2] == 0.0 && light[i + 3] == 0.0
+                continue
+            }
+            let v = deep.evaluate(table, color.Rgb.new(given[i], given[i + 1], given[i + 2]), false)
+            // A fifth of a 10-bit code, or as much of what is above white.
+            for (n, want) in [(0u64, v.r), (1u64, v.g), (2u64, v.b)] { assert (want - out[i + n]).abs() < 2.0e-4 * std.f32.max(1.0, want.abs()) }
+        }
+    }
+}
+
+test "grade depth: the basic values alone keep the very bytes of one pixel at a time" {
+    let raw = gd_picture()
+    for saturation in [0u16, 370, 1_000, 1_001, 2_990] {
+        for neutral in [true, false] {
+            let grade = if neutral { Grade.identity() } else { gd_basic() }
+            grade.saturation_permille = saturation
+            let g = CompiledGrade.new(grade.clone(), .None)?
+            let pixels = raw.clone()
+            g.apply_rgba8_in_place(mut pixels)
+            let deep = raw.clone()
+            DeepGrade.new(grade)?.apply_rgba8(LutTable.empty(), mut deep)
+            assert pixels == deep
+            for p in 0..raw.len() / 4 {
+                let i = p * 4
+                let want = g.apply_rgb8([raw[i], raw[i + 1], raw[i + 2]])
+                assert pixels[i] == want[0] && pixels[i + 1] == want[1] && pixels[i + 2] == want[2]
+            }
+        }
+    }
+}
+
+test "grade depth: a pool of workers gives the same picture" {
+    let table = gr_cube()?
+    let signal = FloatSignal.new(float_grading_metadata(), .Straight)
+    let raw: Vec<u8> = []
+    for i in 0..300_007u64 { for v in [i * 73 % 256, i * 151 % 251, i * 199 % 241, 255] { raw.push(v.to_u8()) } }
+    let rows: Vec<f32> = []
+    for v in raw { rows.push(v.to_f32() / 200.0) }
+    provide { std.tasks.PoolTasks } {
+        let deep = DeepGrade.new(gr_grades()[31])?
+        let (a, b) = (raw.clone(), raw.clone())
+        deep.apply_rgba8(table, mut a)
+        deep.apply_rgba8_wide(table, mut b)
+        assert a == b && a != raw
+        let (c, e) = (rows.clone(), rows.clone())
+        deep.apply_working_row(table, signal, mut c)
+        deep.apply_working_wide(table, signal, mut e)
+        assert c == e
+        let grade = gd_basic()
+        grade.saturation_permille = 700
+        let g = CompiledGrade.new(grade, .None)?
+        let (x, y) = (raw.clone(), raw.clone())
+        g.apply_rgba8_in_place(mut x)
+        g.apply_rgba8_wide(mut y)
+        assert x == y
+    }
+}

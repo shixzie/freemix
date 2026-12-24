@@ -77,7 +77,7 @@ pub fn restrict_to_public(command: EngineCommand) -> EngineCommand {
 /// of who started a timer. Lists set by command use it too while a browser
 /// is involved, so a restricted timer never reaches the plain stack.
 priv fn cue_needs_plan(row: ShowCueList, operation: CueOperation, public_only: bool) -> bool {
-    row.saved.is_some() || row.held.is_some() || operation is .Confirm || public_only || cue_row_restricted(row)
+    row.saved.is_some() || row.held.is_some() || operation is .Confirm | .Hold || public_only || cue_row_restricted(row)
 }
 
 /// A timer of this list was started from a browser.

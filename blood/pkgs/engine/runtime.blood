@@ -67,7 +67,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .SetStripPan { .. } | .SetStripMute { .. } | .SetStripSolo { .. }
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
         | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .StripDsp { .. } | .BusDsp { .. } | .SetBusGain { .. }
-        | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
+        | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .Intercom { .. } | .SetAudioPatch { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
         .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .SetTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
         | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
         | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
@@ -461,6 +461,8 @@ pub fn tick_show(
             diagnostics.push(.RefusedWork { frame, detail: rejection.message.clone() })
         }
     }
+
+    cue_next_movies(mut draft, frame)
 
     // 5. Cue pre/post-wait timers and armed GOs.
     let c = 0

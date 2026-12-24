@@ -1,0 +1,74 @@
+namespace freemix_cli_main
+
+// `remote ... controller` and `control.status` against a daemon in memory.
+
+priv const CTT_SINCE: i64 = 1_798_093_805_000
+
+priv layer CttDesk(status: Option<freemix.protocol.ControllerStatus>): DtDaemon needs { DtDaemon } {
+    let rx: std.sync.Mutex<freemix.transport.TcpLineSplitter> = std.sync.Mutex.new(freemix.transport.TcpLineSplitter.new())
+    let out: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn hear(bytes: [u8]) {
+        let lines = rx.with { mut r => r.feed(bytes) ?? [] }
+        for line in lines {
+            if (try freemix.protocol.decode_client_line(line)) is .Ok(.DiagnosticsRequest(ask)) {
+                let page = ctt_page(ask.request_id, status)
+                out.with { mut o => o.push(dt_line(.DiagnosticsResponse(page.clone()))) }
+            }
+        }
+        DtDaemon.hear(bytes)
+    }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        if DtDaemon.take(max) is .Some(got) { return .Some(got) }
+        out.with { mut o =>
+            if o.is_empty() { return .None }
+            let got = std.bytes.of_str(o).view_of().to_vec()
+            o = ""
+            .Some(got)
+        }
+    }
+    ..
+}
+
+priv fn ctt_page(id: str, status: Option<freemix.protocol.ControllerStatus>) -> freemix.protocol.DiagnosticsResponse {
+    freemix.protocol.DiagnosticsResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(),
+        engine: freemix.control.ControlConfig.default_server().engine_identity(), current_revision: 5,
+        oldest_retained_revision: .None, newest_retained_revision: .None, subscriber_count: 1, retained_events_limit: 1_024,
+        subscriber_limit: 8, subscriber_queue_limit: 256, source_sync: [], health: freemix.protocol.DaemonHealth { uptime_ms: 1, cpu_permille: .None, gpu_permille: .None, alerts: [], notifications: [], silences: [] }, production_clocks: [],
+        controller: status,
+    }
+}
+
+test "studio rejoin: the CLI says who controls the daemon, since when and whether it stops" {
+    assert remote_parsed("127.0.0.1:9 controller --json")?.action == .Controller && remote_role(.Controller) == .Viewer
+    for bad in ["controller now", "controller --expect 5", "controller --key a"] { assert remote_refused("127.0.0.1:9 ${bad}") }
+    assert controller_time("0") == "1970-01-01T00:00:00Z" && controller_time("1709164800000") == "2024-02-29T00:00:00Z"
+    assert controller_time("${CTT_SINCE}") == "2026-12-24T06:30:05Z"
+    let rows: Vec<(Option<freemix.protocol.ControllerStatus>, str)> = [
+        (.None, "controller=untracked\n"),
+        (.Some(freemix.protocol.ControllerStatus { presence: .Waiting, since_utc_ms: CTT_SINCE }), "controller=waiting since=2026-12-24T06:30:05Z\n"),
+        (.Some(freemix.protocol.ControllerStatus { presence: .Present, since_utc_ms: CTT_SINCE }), "controller=present since=2026-12-24T06:30:05Z\n"),
+        (.Some(freemix.protocol.ControllerStatus { presence: .Lost, since_utc_ms: CTT_SINCE, stop_after_seconds: .Some(600) }), "controller=lost since=2026-12-24T06:30:05Z stop_after_seconds=600\n")]
+    for row in rows {
+        provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(dt_show()) } {
+            provide { CttDesk(row.0) } { provide { DtNet } {
+                let said = dt_run("controller")?
+                assert said.stdout == row.1 && said.stderr == "" && said.exit_code == 0 && DtDaemon.commands().is_empty()
+                assert dt_run("controller --json")?.stdout == "${std.json.encode(ctt_view(row.0))}\n"
+            } }
+        }
+    }
+}
+
+priv fn ctt_view(status: Option<freemix.protocol.ControllerStatus>) -> ControllerView { controller_view(ctt_page("x", status)) }
+
+test "studio rejoin: agents read the controller without a grant and learn no key" {
+    let specs = agent_catalogue().filter { s => s.path.starts_with("control.") }
+    assert specs.len() == 1 && specs[0].path == "control.status" && specs[0].role == .Viewer && specs[0].grant == "inspect" && !specs[0].write
+    let lost = freemix.protocol.ControllerStatus { presence: .Lost, since_utc_ms: CTT_SINCE, stop_after_seconds: .Some(600) }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { CttDesk(.Some(lost)) } {
+        let got = agt_ok(agt_call("control.status")?)?
+        assert agent_text(got, "controller")? == "lost" && agent_text(got, "since_utc_ms")? == "${CTT_SINCE}" && agent_text(got, "stop_after_seconds")? == "600"
+        let _ = agt_err(agt_call("control.status", "{\"key\":\"1\"}")?, "invalid_argument")?
+    } }
+}

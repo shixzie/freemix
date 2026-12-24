@@ -1,0 +1,109 @@
+namespace freemixd_main
+
+// The desk over real key and list files, without a socket: what waits is what
+// a node with a proved key leaves behind when the seal is asked about it.
+
+priv layer RelayDeskDriver: MediaDriver needs { MediaDriver, freemix.capture_node.RelayGate } {
+    fn relay_book() -> Option<freemix.capture_node.RelayBook> { freemix.capture_node.RelayGate.book() }
+    fn relay_pair(node: freemix.capture_node.RelayPaired, replace: bool) fails { freemix.capture_node.RelayStoreError } {
+        freemix.capture_node.RelayGate.pair(node, replace)?
+    }
+    fn relay_unpair(id: str, code: freemix.capture_node.RelayCode) fails { freemix.capture_node.RelayStoreError } {
+        freemix.capture_node.RelayGate.unpair(id, code)?
+    }
+    ..
+}
+
+priv fn rd_ask(action: freemix.protocol.RelayDeskAction) -> freemix.protocol.RelayDeskRequest {
+    freemix.protocol.RelayDeskRequest { request_id: "q", action: action.clone() }
+}
+
+priv fn rd_code(n: u8) -> freemix.capture_node.RelayCode { freemix.capture_node.RelayIdentity.from_seed([n; 32]).code() }
+
+/// The code of a refusal, or "" and the page.
+priv fn rd_run(action: freemix.protocol.RelayDeskAction) -> (str, Option<freemix.protocol.RelayDeskMessage>) needs { MediaDriver } {
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+    defer { let _ = std.sync.Mutex.into_inner(move media) }
+    let server = freemix.control.ControlConfig.demo().server
+    match answer_relay_desk(media, server, 7, rd_ask(action)) {
+        .Ok(page) => {
+            let whole = (try page.validate()).is_ok() && page.request_id == "q"
+            (if whole { "" } else { "invalid" }, .Some(page))
+        }
+        .Err(.Rejected { code, current_revision, .. }) => {
+            (if current_revision == 7 { code } else { "wrong revision" }, .None)
+        }
+        .Err(_) => ("accepted", .None),
+    }
+}
+
+priv fn rd_approve(node: str, code: str, sources: Vec<freemix.protocol.RelaySource>, replace: bool = false) -> freemix.protocol.RelayDeskAction {
+    .Approve { node: node.clone(), code: code.clone(), sources: sources.clone(), replace }
+}
+
+test "relay desk: approving needs a node that waits and its whole code, and changes only the station's private folder" {
+    provide { RelayDisk } {
+        let dir = relay_seal_home()?
+        let own = freemix.capture_node.relay_identity(dir)?
+        own.wipe()
+        let first = rd_code(1).text()
+        let second = rd_code(2).text()
+        provide { freemix.capture_node.RelaySeal.Studio(freemix.capture_node.RelayStudioConfig { dir: .Some(dir.clone()) }) } {
+            provide { MediaDriver.Generated } { provide { RelayDeskDriver } {
+                assert rd_run(rd_approve("edit", first, [.Camera])).0 == "not_waiting"
+                assert freemix.capture_node.RelaySeal.admit(rd_code(1)) == .Waiting && freemix.capture_node.RelaySeal.admit(rd_code(2)) == .Waiting
+                let .Some(page) = rd_run(.List).1 else { assert false; return }
+                assert page.nodes.is_empty() && page.waiting.len() == 2 && page.waiting[0].code == first
+                let .Some(paired) = rd_run(rd_approve("edit", first, [.Camera])).1 else { assert false; return }
+                assert paired.nodes.len() == 1 && paired.nodes[0].node == "edit" && paired.nodes[0].code == first && !paired.nodes[0].online
+                assert paired.nodes[0].paired_at_ms > 0 && paired.waiting.len() == 1 && paired.code == page.code
+                assert freemix.capture_node.RelaySeal.admit(rd_code(1)) == .Paired
+
+                // Another machine under the same name, and the same one under another.
+                assert rd_run(rd_approve("edit", second, [.Camera])).0 == "node_taken" && rd_run(rd_approve("two", first, [.Camera])).0 == "code_used"
+                // What it may send can change.
+                let .Some(more) = rd_run(rd_approve("edit", first, [.Camera, .Screen])).1 else { assert false; return }
+                assert more.nodes.len() == 1 && more.nodes[0].sources == [freemix.protocol.RelaySource.Camera, .Screen]
+                // Ending it names the code that was on the screen.
+                assert rd_run(.Revoke { node: "edit", code: second.clone() }).0 == "conflict" && rd_run(.Revoke { node: "gone", code: first.clone() }).0 == "not_found"
+                let .Some(swapped) = rd_run(rd_approve("edit", second, [.Camera], true)).1 else { assert false; return }
+                assert swapped.nodes.len() == 1 && swapped.nodes[0].code == second && swapped.revoked == [first.clone()]
+                assert freemix.capture_node.RelaySeal.admit(rd_code(1)) == .Revoked
+                let .Some(ended) = rd_run(.Revoke { node: "edit", code: second.clone() }).1 else { assert false; return }
+                assert ended.nodes.is_empty() && ended.revoked == [first.clone(), second.clone()]
+                // The operator's command reads the same list.
+                assert relay_do("approve --dir ${dir} --node-id edit --code ${first} --sources screen")? == "paired edit\n"
+            } }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay desk: a daemon without a sealed relay says how to get one, and only an administrator is asked" {
+    provide { freemix.auth.AuthGate.Memory, MediaDriver.Generated } {
+        assert rd_run(.List).0 == "unavailable"
+        let core = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo())
+        for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Viewer] {
+            for web in [false, true] {
+                let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role, web }
+                assert freemix.control.authorize_relay_desk(core, caller, rd_ask(.List)).is_none() == (role == .Admin && !web)
+            }
+        }
+    }
+}
+
+priv fn rd_listing(name: str) -> freemix.capture_node.RelayListing {
+    freemix.capture_node.RelayListing { node_id: "edit", node_name: name.clone(), trust: .Tls, allowed: true,
+        offer: freemix.capture_node.RelayOffer { id: 1, source: .Camera, key: "k", name: "n", formats: [], sound: .None } }
+}
+
+test "relay desk: a node's own name never carries control or direction characters" {
+    let book = freemix.capture_node.RelayBook { code: rd_code(9), waiting: [], roster: freemix.capture_node.RelayRoster {
+        nodes: [freemix.capture_node.RelayPaired { id: "edit", code: rd_code(1), sources: [.Camera] }],
+    } }
+    let server = freemix.control.ControlConfig.demo().server
+    for (name, shown) in [("Edit Suite", "Edit Suite"), ("a\u{202e}b", ""), ("a\nb", "")] {
+        let page = relay_desk_page(book, [rd_listing(name), rd_listing(name)], server, "q")
+        assert page.nodes[0].online && page.nodes[0].offers == 2 && page.nodes[0].name == shown
+    }
+}

@@ -19,7 +19,7 @@ priv fn input_check_view() -> freemix.studio_admin.OutputView {
     }
 }
 
-priv fn input_press(mut b: Board, view: freemix.studio_admin.OutputView, tag: i64, now: u64) -> Vec<freemix.studio_admin.OutputAction> needs { OutputKit } {
+priv fn input_press(mut b: Board, view: freemix.studio_admin.OutputView, tag: i64, now: u64) -> Vec<freemix.studio_admin.OutputAction> needs { OutputKit, StudioWords } {
     paint_board(mut b, view, now)
     let button = if tag == IN_FREEZE { b.roster.freeze } else { b.roster.buttons[(tag - IN_FIRST).to_u64()] }
     OutputKit.click(button, .None)
@@ -35,15 +35,15 @@ priv fn clip_check_mark(edit: u64) -> freemix.studio_admin.ClipMark {
     }
 }
 
-priv fn check_clip_panel(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit } {
+priv fn check_clip_panel(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
     pick_value(b.roster.selection, 5000000000)
     pick_value(b.roster.views, true)
     clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(1)) })
     paint_board(mut b, view, 24)
     let save = b.roster.clip.save
     if b.roster.loaded != 5000000000 || OutputKit.covered(save) || !OutputKit.covered(b.roster.source) || OutputKit.enabled(save) { return false }
-    OutputKit.set_text(b.roster.clip.trim_in, words("0"))
-    OutputKit.set_text(b.roster.clip.speed, words("50"))
+    OutputKit.set_text(b.roster.clip.trim_in, given("0"))
+    OutputKit.set_text(b.roster.clip.speed, given("50"))
     // An edit by someone else needs one more press before the save.
     clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(2)) })
     paint_board(mut b, view, 24)
@@ -62,7 +62,7 @@ priv fn check_clip_panel(mut b: Board, view: freemix.studio_admin.OutputView) ->
 }
 
 /// Presses the real controls of a private offscreen board with no session.
-priv fn check_input_page() -> bool needs { OutputKit } fails { OutputsError } {
+priv fn check_input_page() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
     let b = build_board()?
     defer {
         OutputKit.close(b.win)
@@ -80,7 +80,7 @@ priv fn check_input_page() -> bool needs { OutputKit } fails { OutputsError } {
     paint_board(mut b, view, 4)
     if b.roster.loaded != 2 || exact_text(b.roster.name) != "朝の \"News\"" || selected(b.roster.category) != .Some(7) { return false }
     // Unsaved text keeps its selection, and survives an unrelated edit.
-    OutputKit.set_text(b.roster.name, words("Night"))
+    OutputKit.set_text(b.roster.name, given("Night"))
     pick_value(b.roster.selection, 4)
     paint_board(mut b, view, 5)
     if b.roster.loaded != 2 || exact_text(b.roster.name) != "Night" { return false }
@@ -102,7 +102,7 @@ priv fn check_input_page() -> bool needs { OutputKit } fails { OutputsError } {
     if !input_press(mut b, view, IN_REMOVE, 14).is_empty() || b.roster.confirm == 0 { return false }
     let remove = input_press(mut b, view, IN_REMOVE, 17)
     if remove.len() != 1 || !(remove[0] is .Inputs { operation: .Remove { inputs }, revision: 11 } && inputs[0].value == 4) { return false }
-    OutputKit.set_text(b.roster.files, words("a.mov\nb.txt | Notes"))
+    OutputKit.set_text(b.roster.files, given("a.mov\nb.txt | Notes"))
     let batch = input_press(mut b, view, IN_IMPORT, 20)
     if batch.len() != 1 { return false }
     view.catalogue.push(input_check_row(5000000001, "a"))

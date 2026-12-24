@@ -6,7 +6,18 @@ namespace freemix.catalog
 //                             spanish, does/hace)
 //   ("English", "Español")    in a function that ends in _phrases, _words or _texts
 //   "English" => "Español"    in a function with the parameter english: str
+//   if es { "Español" } else { "English" }   also with `lang == .Es`
 //   "English / Español"       anywhere in Studio
+//   (id, "English", "Español")   in Studio, with or without the first part
+//   let en = "English"        and right after it the same with `es`, also for
+//                             `en.push(...)`
+//   (tag, "English")          in a function of Studio that ends in _menus,
+//                             _buttons or _titles
+//   words("English")          and the like in Studio, see SCAN_WINDOW; without
+//                             Spanish unless another form has it
+//   f(n, "{n} input", "{n} inputs", "{n} entrada", "{n} entradas")
+//                             where f names its parameters one/many/uno/varios
+//   t('English','Español')    in the script of a page
 // `${value}` becomes a slot with the value's name.
 
 @derive(Eq, Show)
@@ -16,10 +27,13 @@ pub struct CatalogMessage {
     /// "" when the source has no Spanish that fits.
     pub es: str = ""
     pub place: str = ""
+    /// A message that counts has a second text in both languages.
+    pub many: str = ""
+    pub varios: str = ""
 }
 
 @derive(Copy, Eq)
-priv enum TokenKind { Word, Text, Mark }
+priv enum TokenKind { Word, Text, Mark, Raw }
 
 priv struct Token { kind: TokenKind, text: str, line: u64 }
 
@@ -100,7 +114,7 @@ priv fn scan_tokens(s: str, first: u64 = 1) -> Vec<Token> {
         } else if b == ' ' || b == '\t' || b == '\r' { i += 1 }
         else if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' { i = std.text.find_from(s, "\n", i) ?? s.len() }
         else if b == 'r' && i + 1 < s.len() && (s.byte(i + 1) == '#' || s.byte(i + 1) == '"') && (i == 0 || !scan_word(s.byte(i - 1))) {
-            // Raw text holds scripts and test data, not messages.
+            // Raw text holds scripts and test data, see `catalog_script_texts`.
             let marks: u64 = 0
             while i + 1 + marks < s.len() && s.byte(i + 1 + marks) == '#' { marks += 1 }
             let close = "\""
@@ -108,7 +122,7 @@ priv fn scan_tokens(s: str, first: u64 = 1) -> Vec<Token> {
             let end = (std.text.find_from(s, close, i + 2 + marks) ?? s.len()) + close.len()
             if end > s.len() { end = s.len() }
             for k in i..end { if s.byte(k) == '\n' { line += 1 } }
-            out.push(Token { kind: .Mark, text: "raw", line })
+            out.push(Token { kind: .Raw, text: s[i..end].clone(), line })
             i = end
         } else if b == '"' {
             let end = scan_string_end(s, i)
@@ -144,7 +158,11 @@ priv fn scan_slot_name(raw: str) -> str {
     let parts = name.split(".")
     let last = parts[parts.len() - 1].clone()
     // `${why.en}` is a text of its own, best called `why`.
-    if parts.len() > 1 && (last == "en" || last == "es") { last = parts[parts.len() - 2].clone() }
+    if parts.len() > 1 && (last == "en" || last == "es") {
+        last = parts[parts.len() - 2].clone()
+        // It has two languages, so it is no name that somebody typed.
+        if speech_name(last) { last = "${last}_text" }
+    }
     if catalog_slot_name(last) { last } else { "value" }
 }
 
@@ -235,7 +253,8 @@ priv fn scan_letters(text: str) -> bool {
         if part.slot { continue }
         for i in 0..part.text.len() {
             let b = part.text.byte(i)
-            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 0x80 { return true }
+            // Not the marks between parts: they start with C2 or E2.
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= 0xC3 && b <= 0xDF) || b >= 0xE3 { return true }
         }
     }
     false
@@ -252,6 +271,13 @@ priv fn scan_add(mut out: Vec<CatalogMessage>, surface: str, en: str, es: str, p
         let left: Vec<str> = []
         for i in 0..first { if !b.contains("{${known[i].1}}") { left.push(known[i].1.clone()) } }
         if left.len() == 1 { b = b.replace("{${known[first].1}}", "{${left[0]}}") }
+    }
+    if surface == "studio" && a.contains(SCAN_JOIN) {
+        // The window joins such parts itself, and `CatalogSpeech` divides them.
+        let first_parts = a.split(SCAN_JOIN)
+        let twins = b.split(SCAN_JOIN)
+        for i in 0..first_parts.len() { scan_push(mut out, surface, first_parts[i].trim(), if twins.len() == first_parts.len() { twins[i].trim() } else { "" }, place) }
+        return
     }
     if surface == "studio" || surface == "cli" {
         scan_push(mut out, surface, a, b, place)
@@ -307,7 +333,7 @@ priv fn scan_arguments(t: [Token], open: u64) -> Vec<(u64, u64)> {
     out
 }
 
-priv struct ScanFunction { name: str, pairs: Vec<u64> }
+priv struct ScanFunction { name: str, pairs: Vec<u64>, counts: Vec<u64> = [] }
 
 /// Functions that take an English text and then its Spanish twin.
 priv fn scan_functions(t: [Token], mut out: Vec<ScanFunction>) {
@@ -322,7 +348,11 @@ priv fn scan_functions(t: [Token], mut out: Vec<ScanFunction>) {
             let twin = ((a == "en" || a == "english") && (b == "es" || b == "spanish" || b == "sp")) || (a == "does" && b == "hace")
             if twin && t[rows[n].0 + 2].text == "str" { pairs.push(n) }
         }
-        if !pairs.is_empty() { out.push(ScanFunction { name: t[i + 1].text.clone(), pairs }) }
+        let counts: Vec<u64> = []
+        for n in 0..rows.len() {
+            if n + 3 < rows.len() && t[rows[n].0].text == "one" && t[rows[n + 1].0].text == "many" && t[rows[n + 2].0].text == "uno" && t[rows[n + 3].0].text == "varios" { counts.push(n) }
+        }
+        if !pairs.is_empty() || !counts.is_empty() { out.push(ScanFunction { name: t[i + 1].text.clone(), pairs, counts }) }
     }
 }
 
@@ -343,6 +373,74 @@ priv fn scan_split(text: str) -> Option<(str, str)> {
     .Some((en, es))
 }
 
+priv const SCAN_JOIN: str = "   ·   "
+
+/// The pairs of a tuple at `open`: its texts two by two, after a name.
+priv fn scan_tuple(t: [Token], open: u64) -> Vec<(u64, u64)> {
+    let texts: Vec<u64> = []
+    for row in scan_arguments(t, open) { if row.1 - row.0 == 1 && t[row.0].kind == .Text { texts.push(row.0) } }
+    let from: u64 = if texts.len() % 2 == 1 { 1 } else { 0 }
+    let out: Vec<(u64, u64)> = []
+    while from + 1 < texts.len() {
+        let en = t[texts[from]].text.clone()
+        let es = t[texts[from + 1]].text.clone()
+        if texts[from + 1] == texts[from] + 2 && !en.contains(" / ") && scan_label(en) && scan_label(es) { out.push((texts[from], texts[from + 1])) }
+        from += 2
+    }
+    out
+}
+
+/// Words, not a path, a key or a number.
+priv fn scan_label(text: str) -> bool { !text.is_empty() && !text.contains("/") && !text.contains("_") && !(text.contains(".") && !text.contains(" ")) && scan_letters(text) }
+
+/// Texts of an expression for `en` and then the same one for `es`.
+priv fn scan_twins(t: [Token], at: u64) -> Vec<(u64, u64)> {
+    let push = t[at].text == "en.push"
+    if !scan_is(t, at + 1, if push { "(" } else { "=" }) || scan_is(t, at + 2, "=") { return [] }
+    let next = at + 2
+    while next < t.len && next < at + 60 && t[next].text != (if push { "es.push" } else { "es" }) { next += 1 }
+    if next >= t.len || t[next].kind != .Word || !scan_is(t, next + 1, if push { "(" } else { "=" }) { return [] }
+    let end = if next > 0 && t[next - 1].text == "let" { next - 1 } else { next }
+    let first: Vec<u64> = []
+    let second: Vec<u64> = []
+    for i in at + 2..end { if t[i].kind == .Text { first.push(i) } }
+    let last = if push { scan_close(t, next + 1) } else { next + 2 + (end - at - 2) }
+    for i in next + 2..std.num.min(last, t.len) { if t[i].kind == .Text { second.push(i) } }
+    if first.len() != second.len() { return [] }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..first.len() { out.push((first[i], second[i])) }
+    out
+}
+
+/// Functions of Studio that show a text in a window.
+priv const SCAN_WINDOW: [str; 12] = ["words", "put", "heading", "caption", "push_button", "check_box", "pop_up", "tool_line", "guide_label", "menu_row", "item", "pick_button"]
+
+/// The texts in the call at `open`, without those that are compared or matched.
+priv fn scan_shown(t: [Token], open: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in open + 1..scan_close(t, open) - 1 {
+        if t[i].kind != .Text || t[i].text.contains(" / ") || scan_is(t, i - 1, "=") || scan_is(t, i + 1, "=") || scan_is(t, i + 1, "=>") || scan_is(t, i + 1, "|") || scan_is(t, i - 1, "|") { continue }
+        if scan_is(t, i - 1, "(") && i > 1 && t[i - 2].kind == .Word && !(SCAN_WINDOW.any({ n => n == scan_last_name(t[i - 2].text) })) { continue }
+        if !scan_words(t[i].text) || (scan_is(t, i - 1, "{") && i > 1 && scan_spanish(t[i - 2].text)) { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// Ends a condition that asks for Spanish: `if es {`, `if lang == .Es {`.
+priv fn scan_spanish(word: str) -> bool { match scan_last_name(word) { "es" | "Es" | "spanish" => true, _ => false } }
+
+/// Whether a text starts as a label does, not as a tag or an address.
+priv fn scan_words(text: str) -> bool {
+    if text.len() < 2 { return false }
+    let b = text.byte(0)
+    if b == '$' { return text.contains(" ") }
+    (b >= 'A' && b <= 'Z') || (text.contains(" ") && b >= 'a' && b <= 'z')
+}
+
+/// Where a scan stops being about words: no message has fewer.
+priv fn scan_wordless(parts: [CatalogPart]) -> bool { !(parts.any { p => !p.slot && scan_letters(catalog_escape(p.text)) }) }
+
 /// The messages of one surface. `files` are paths and their contents.
 pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
     let out: Vec<CatalogMessage> = []
@@ -357,17 +455,28 @@ pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
         let t = sources[f].view_of()
         let table = false
         let arms = false
+        let labels = false
         for i in 0..t.len {
             let place = "${files[f].0}:${t[i].line}"
             if t[i].kind == .Word {
                 if t[i].text == "fn" && i + 2 < t.len {
                     let name = t[i + 1].text.clone()
                     table = name.ends_with("_phrases") || name.ends_with("_words") || name.ends_with("_texts")
+                    labels = surface == "studio" && (name.ends_with("_menus") || name.ends_with("_buttons") || name.ends_with("_titles"))
                     arms = scan_is(t, i + 2, "(") && i + 5 < t.len && t[i + 3].text == "english" && t[i + 5].text == "str" && scan_is(t, i + 6, ")")
+                    continue
+                }
+                if surface == "studio" && (t[i].text == "en" || t[i].text == "en.push") {
+                    for row in scan_twins(t, i) { scan_add(mut out, surface, t[row.0].text, t[row.1].text, place) }
+                }
+                if scan_spanish(t[i].text) && scan_is(t, i + 1, "{") && i + 7 < t.len && t[i + 2].kind == .Text
+                    && scan_is(t, i + 3, "}") && t[i + 4].text == "else" && scan_is(t, i + 5, "{") && t[i + 6].kind == .Text && scan_is(t, i + 7, "}") {
+                    scan_add(mut out, surface, t[i + 6].text, t[i + 2].text, place)
                     continue
                 }
                 if !scan_is(t, i + 1, "(") || (i > 0 && t[i - 1].text == "fn") { continue }
                 let name = scan_last_name(t[i].text)
+                if surface == "studio" && SCAN_WINDOW.any({ n => n == name }) { for at in scan_shown(t, i + 1) { scan_add(mut out, surface, t[at].text, "", place) } }
                 for known in functions {
                     if scan_last_name(known.name) != name { continue }
                     let rows = scan_arguments(t, i + 1)
@@ -376,11 +485,24 @@ pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
                         let (a, b) = (rows[n].0, rows[n + 1].0)
                         if t[a].kind == .Text && t[b].kind == .Text { scan_add(mut out, surface, t[a].text, t[b].text, place) }
                     }
+                    for n in known.counts {
+                        let texts: Vec<str> = []
+                        for k in n..n + 4 { if k < rows.len() && rows[k].1 - rows[k].0 == 1 && t[rows[k].0].kind == .Text { texts.push(t[rows[k].0].text.clone()) } }
+                        if texts.len() == 4 { out.push(CatalogMessage { surface: surface.clone(), en: texts[0].clone(), es: texts[2].clone(), place: place.clone(), many: texts[1].clone(), varios: texts[3].clone() }) }
+                    }
                     break
                 }
                 continue
             }
+            if t[i].kind == .Raw && surface != "cli" && surface != "studio" {
+                for row in catalog_script_texts(t[i].text) { scan_push(mut out, surface, catalog_escape(row.0), catalog_escape(row.1), place) }
+                continue
+            }
+            if surface == "studio" && scan_is(t, i, "(") && (i == 0 || t[i - 1].kind != .Word) {
+                for row in scan_tuple(t, i) { scan_add(mut out, surface, t[row.0].text, t[row.1].text, place) }
+            }
             if t[i].kind != .Text { continue }
+            if labels && !t[i].text.contains(" / ") && scan_words(t[i].text) && !scan_is(t, i - 1, "=") && !scan_is(t, i + 1, "=") { scan_add(mut out, surface, t[i].text, "", place) }
             if table && i > 0 && scan_is(t, i - 1, "(") && scan_is(t, i + 1, ",") && i + 3 < t.len && t[i + 2].kind == .Text && scan_is(t, i + 3, ")")
                 && (i < 2 || t[i - 2].kind != .Word) {
                 scan_add(mut out, surface, t[i].text, t[i + 2].text, place)
@@ -393,6 +515,22 @@ pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
                 }
             } else if surface == "studio" && scan_split(t[i].text) is .Some(both) { scan_add(mut out, surface, both.0, both.1, place) }
         }
+    }
+    out
+}
+
+/// Texts that these calls start with, such as `usage("...")` or
+/// `UsageError { message: "..." }`, as patterns, each with its line.
+pub fn scan_calls(source: str, names: [str]) -> Vec<(str, u64)> {
+    let tokens = scan_tokens(source)
+    let t = tokens.view_of()
+    let out: Vec<(str, u64)> = []
+    for i in 0..t.len {
+        if t[i].kind != .Word || !(names.any { n => n == t[i].text }) { continue }
+        let at = if scan_is(t, i + 1, "(") { i + 2 } else if scan_is(t, i + 1, "{") && scan_is(t, i + 3, ":") { i + 4 } else { continue }
+        if at >= t.len || t[at].kind != .Text { continue }
+        let known: Vec<(str, str)> = []
+        if scan_pattern(t[at].text, mut known) is .Some(text) { out.push((text, t[at].line)) }
     }
     out
 }
@@ -424,7 +562,10 @@ pub fn catalog_entries(messages: [CatalogMessage]) -> Vec<(PoEntry, str)> {
         }
         let _ = at.insert(id.clone(), out.len())
         let notes: Vec<str> = if id.split(".").len() == 3 { ["Spanish: ${m.es.replace("\n", " ")}"].to_vec() } else { [] }
-        out.push((PoEntry { id, en: m.en.clone(), notes, places: [m.place.clone()].to_vec() }, m.es.clone()))
+        let plural: Option<str> = .None
+        if !m.many.is_empty() { plural = .Some(m.many.clone()) }
+        let texts: Vec<str> = if m.many.is_empty() { [] } else { [m.es.clone(), m.varios.clone()].to_vec() }
+        out.push((PoEntry { id, en: m.en.clone(), plural, texts, notes, places: [m.place.clone()].to_vec() }, m.es.clone()))
     }
     out
 }
@@ -434,11 +575,13 @@ pub fn catalog_file(entries: [(PoEntry, str)], tag: str) -> PoFile {
     let rows: Vec<PoEntry> = []
     for e in entries {
         let text = match tag { "en" => e.0.en.clone(), "es" => e.1.clone(), _ => "" }
-        rows.push(PoEntry { texts: [text].to_vec(), ..e.0.clone() })
+        let texts = [text].to_vec()
+        if e.0.plural is .Some(many) { texts = match tag { "en" => [e.0.en.clone(), many.clone()].to_vec(), "es" => e.0.texts.clone(), _ => ["", ""].to_vec() } }
+        rows.push(PoEntry { texts, ..e.0.clone() })
     }
     PoFile {
         header: [("Project-Id-Version", "FreeMix"), ("Language", tag.clone()), ("MIME-Version", "1.0"), ("Content-Type", "text/plain; charset=UTF-8"),
-            ("Content-Transfer-Encoding", "8bit")].to_vec(),
+            ("Content-Transfer-Encoding", "8bit"), ("Plural-Forms", if tag.is_empty() { "nplurals=INTEGER; plural=EXPRESSION;" } else { catalog_plural_header(tag) })].to_vec(),
         entries: rows,
     }
 }

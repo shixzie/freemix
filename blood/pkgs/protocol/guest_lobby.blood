@@ -29,15 +29,23 @@ pub struct GuestGrantSet {
     pub audio: bool = false
     pub video: bool = false
     pub chat: bool = true
+    /// The input their shared screen goes to. Without one it may not be shared.
+    @std.Json(omit_empty: true) pub screen: Option<u64> = .None
 }
 
-/// Reads `none`, or `mic`, `camera` and `chat` once each, joined by commas.
+/// Reads `none`, or `mic`, `camera`, `chat` and `screen=INPUT` once each, joined by commas.
 /// What is not named is not allowed.
 pub fn parse_guest_grant(text: str) -> Option<GuestGrantSet> {
     let out = GuestGrantSet { audio: false, video: false, chat: false }
     if text == "none" { return .Some(out) }
-    if text.len() > 32 { return .None }
+    if text.len() > 56 { return .None }
     for word in text.split(",") {
+        if word.starts_with("screen=") && out.screen is .None {
+            let id = std.num.parse_u64(word["screen=".len()..]) ?? 0
+            if id == 0 { return .None }
+            out.screen = .Some(id)
+            continue
+        }
         match word {
             "mic" if !out.audio => out.audio = true,
             "camera" if !out.video => out.video = true,
@@ -53,6 +61,7 @@ pub fn GuestGrantSet.text(grant: GuestGrantSet) -> str {
     if grant.audio { words.push("mic") }
     if grant.video { words.push("camera") }
     if grant.chat { words.push("chat") }
+    if grant.screen is .Some(id) { words.push("screen=${id}") }
     if words.is_empty() { "none" } else { std.text.join(words, ",") }
 }
 

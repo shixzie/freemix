@@ -219,7 +219,8 @@ priv fn dbus_type_end(s: str, at: u64, depth: u64) -> u64 fails { DbusFault } {
         if next >= s.len() || next == at + 1 { fail DbusFault.Signature }
         return next + 1
     }
-    if !"ybnqiuxtdsoghv".contains(s[at..at + 1]) { fail DbusFault.Signature }
+    // Before the cut: the signature comes from another program and may hold any character.
+    if c >= 128 || !"ybnqiuxtdsoghv".contains(s[at..at + 1]) { fail DbusFault.Signature }
     at + 1
 }
 

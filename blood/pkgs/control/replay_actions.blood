@@ -56,8 +56,7 @@ priv fn write_decision(
     let digest = ""
     if mark is .Some(position) {
         let projected = core.project_template.clone()
-        projected.playlist.observed_frame = position.frame
-        projected.playlist.movie = position.movie
+        position.apply(mut projected)
         digest = freemix.persistence.project_digest(projected) catch { _ => return false }
     }
     let written = try {
@@ -77,8 +76,7 @@ priv fn write_decision(
         },
     }
     if mark is .Some(position) {
-        core.project_template.playlist.observed_frame = position.frame
-        core.project_template.playlist.movie = position.movie
+        position.apply(mut core.project_template)
         core.project_sha256 = move digest
     }
     after_append(mut core, root, mutation.sequence, now_ms)

@@ -22,14 +22,17 @@ pub enum SurfaceProfile {
     Launchpad
     /// The jog wheel, Play and Cue of the left deck of a DJ controller.
     DjJog
+    /// Contour ShuttlePRO or ShuttleXpress: jog, ring and buttons. Linux only,
+    /// where the driver gives its reports these numbers.
+    Shuttle
 }
 
-pub const SURFACE_PROFILES: [SurfaceProfile; 6] = [SurfaceProfile.Mackie, .MackieExtender, .XTouch, .ApcMini, .Launchpad, .DjJog]
+pub const SURFACE_PROFILES: [SurfaceProfile; 7] = [SurfaceProfile.Mackie, .MackieExtender, .XTouch, .ApcMini, .Launchpad, .DjJog, .Shuttle]
 
 pub fn SurfaceProfile.token(p: SurfaceProfile) -> str {
     match p {
         .Mackie => "mackie-control", .MackieExtender => "mackie-extender", .XTouch => "x-touch",
-        .ApcMini => "apc-mini", .Launchpad => "launchpad", .DjJog => "dj-jog",
+        .ApcMini => "apc-mini", .Launchpad => "launchpad", .DjJog => "dj-jog", .Shuttle => "shuttle",
     }
 }
 
@@ -120,7 +123,7 @@ priv fn ProfileRows.mackie(mut p: ProfileRows, u: SurfaceProfileUse, main: bool)
 /// everything that was bound on it.
 pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse) fails { SurfacePlanError } {
     let p = ProfileRows { file: d.file.clone(), id: u.id.clone() }
-    let role: str = if u.operator { "operator" } else if u.profile is .DjJog { "replay" } else { "audio" }
+    let role: str = if u.operator { "operator" } else if u.profile is .DjJog | .Shuttle { "replay" } else { "audio" }
     let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: role.clone() }
     saved_without(mut p.file, u.id)
     if p.file.devices.find_index({ r => r.id == u.id }) is .Some(i) { p.file.devices[i] = move made } else { p.file.devices.push(move made) }
@@ -150,6 +153,16 @@ pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse)
             p.button("note.1.12", "replay.mark-in")
             p.lamp("note.1.11", "replay.playing.selected")
             p.lamp("note.1.12", "replay.mark-in")
+        }
+        .Shuttle => {
+            p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.1", does: "jog", style: "twos-complement" })
+            p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.2", does: "shuttle", style: "absolute" })
+            // Five to nine are the row that both models have.
+            p.button("note.1.5", "replay.mark-in")
+            p.button("note.1.6", "replay.previous")
+            p.button("note.1.7", "replay.play-pause")
+            p.button("note.1.8", "replay.next")
+            p.button("note.1.9", "replay.mark-out")
         }
     }
     document_keep(mut d, p.file)?

@@ -1,0 +1,13 @@
+namespace freemix.model
+
+// The way between a stored grade and the numbers that keyframes move.
+
+pub fn GradeValues.keyed(v: GradeValues) -> freemix.color.GradeKeyed {
+    freemix.color.GradeKeyed { basic: [v.exposure_millistops, v.contrast_milli, v.saturation_milli, v.temperature_kelvin, v.tint_milli], depth: v.depth }
+}
+
+pub fn grade_values_of(keyed: freemix.color.GradeKeyed) -> GradeValues {
+    let own = keyed.settled()
+    GradeValues { exposure_millistops: own.basic[0], contrast_milli: own.basic[1], saturation_milli: own.basic[2],
+        temperature_kelvin: own.basic[3], tint_milli: own.basic[4], depth: own.depth }
+}

@@ -42,11 +42,11 @@ priv struct ListBoardPane {
     seen: LbSeen = LbSeen {}
 }
 
-priv fn lb_push(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn lb_push(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     out.push(LbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
 }
 
-priv fn lb_check(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+priv fn lb_check(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = check_box(root, picks, "", spot(x, top, w, 22.0))
     OutputKit.set_tag(view, tag)
     out.push(LbButton { tag, view })
@@ -58,12 +58,12 @@ priv fn lb_caption(mut out: Vec<LbCaption>, root: Ref, en: str, es: str, x: f64,
     out.push(LbCaption { line: move line, text: lb_text(en, es) })
 }
 
-priv fn lb_cell(mut out: Vec<LbCell>, root: Ref, id: str, x: f64, top: f64, w: f64, h: f64 = 22.0) needs { OutputKit } {
+priv fn lb_cell(mut out: Vec<LbCell>, root: Ref, id: str, x: f64, top: f64, w: f64, h: f64 = 22.0) needs { OutputKit, StudioWords } {
     out.push(LbCell { id: id.clone(), view: input_field(root, lb_field_name(id).en, lb_field_help(id).en, x, top, w, h) })
 }
 
 /// Builds the page inside `root`, which must fill the window's content view.
-priv fn build_list_board_pane(root: Ref, picks: Ref) -> ListBoardPane needs { OutputKit } {
+priv fn build_list_board_pane(root: Ref, picks: Ref) -> ListBoardPane needs { OutputKit, StudioWords } {
     let b: Vec<LbButton> = []
     let c: Vec<LbCell> = []
     let t: Vec<LbCaption> = []
@@ -221,7 +221,7 @@ priv fn list_board_collect(mut p: ListBoardPane, mut s: LbState) needs { OutputK
 }
 
 // Names that stay the same until the language changes.
-priv fn paint_lb_names(mut p: ListBoardPane) needs { OutputKit } {
+priv fn paint_lb_names(mut p: ListBoardPane) needs { OutputKit, StudioWords } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
     for i in 0..p.captions.len() {
@@ -236,7 +236,7 @@ priv fn paint_lb_names(mut p: ListBoardPane) needs { OutputKit } {
     }
 }
 
-priv fn paint_lb_lines(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+priv fn paint_lb_lines(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit, StudioWords } {
     tool_line(mut p.list, lb_list_text(s).pick(p.lang))
     let items = lb_page_items(s)
     for i in 0..p.lines.len() {
@@ -263,7 +263,7 @@ priv fn paint_lb_lines(mut p: ListBoardPane, s: LbState, data: LbData) needs { O
     }
 }
 
-priv fn paint_lb_menus(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+priv fn paint_lb_menus(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit, StudioWords } {
     let inputs: Vec<(u64, str)> = []
     let listed = s.input == 0
     for row in data.inputs {
@@ -291,13 +291,13 @@ priv fn paint_lb_cells(mut p: ListBoardPane, s: LbState, data: LbData) needs { O
     for i in 0..p.cells.len() {
         let text = lb_cell_text(s, p.cells[i].id)
         // Setting unchanged text would move the insertion point.
-        if lb_read_cell(p.cells[i]) != text { OutputKit.set_text(p.cells[i].view, words(text)) }
+        if lb_read_cell(p.cells[i]) != text { OutputKit.set_text(p.cells[i].view, given(text)) }
         p.cells[i].shown = lb_read_cell(p.cells[i])
         OutputKit.enable(p.cells[i].view, lb_cell_open(s, data, p.cells[i].id))
     }
 }
 
-priv fn paint_lb_buttons(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+priv fn paint_lb_buttons(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit, StudioWords } {
     let form = lb_shown_options(s) ?? LbOptions { auto_next: false }
     for i in 0..p.buttons.len() {
         let (tag, view) = (p.buttons[i].tag, p.buttons[i].view)
@@ -319,7 +319,7 @@ priv fn paint_lb_buttons(mut p: ListBoardPane, s: LbState, data: LbData) needs {
     }
 }
 
-priv fn paint_list_board(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+priv fn paint_list_board(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit, StudioWords } {
     paint_lb_names(mut p)
     tool_line(mut p.summary, lb_header(s, data).pick(p.lang))
     tool_line(mut p.playing, lb_playing_text(s, data).pick(p.lang))
@@ -335,7 +335,7 @@ priv fn paint_list_board(mut p: ListBoardPane, s: LbState, data: LbData) needs {
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 priv fn list_board_turn(mut p: ListBoardPane, mut port: ListBoardPort, shown: bool, now_ms: u64,
-    jobs: std.sync.Channel<LbJob>, frames: std.sync.Channel<LbFrame>) needs { OutputKit } {
+    jobs: std.sync.Channel<LbJob>, frames: std.sync.Channel<LbFrame>) needs { OutputKit, StudioWords } {
     if shown { list_board_collect(mut p, mut port.state) }
     list_board_port_pull(mut port, shown, now_ms, jobs, frames)
     if shown { paint_list_board(mut p, port.state, port.data) }

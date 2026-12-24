@@ -18,6 +18,12 @@ pub struct GuideText { pub en: str, pub es: str }
 
 pub fn guide_text(en: str, es: str) -> GuideText { GuideText { en: en.clone(), es: es.clone() } }
 
+/// A text that counts, with the number in the first slot:
+/// `guide_count(n, "{n} step", "{n} steps", "{n} paso", "{n} pasos")`.
+pub fn guide_count(n: u64, one: str, many: str, uno: str, varios: str) -> GuideText {
+    GuideText { en: freemix.catalog.catalog_counted(n, one, many), es: freemix.catalog.catalog_counted(n, uno, varios) }
+}
+
 pub fn GuideText.pick(t: GuideText, language: GuideLanguage) -> str {
     match language { .En => t.en.clone(), .Es => t.es.clone() }
 }

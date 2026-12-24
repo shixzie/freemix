@@ -1,0 +1,85 @@
+namespace freemix.engine
+
+test "timed starts: a clock set back just before, on or just after a start still starts it exactly once, at the new time" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    // Where the clock reads when it is set back by twenty seconds, against the start.
+    for at in [-400i64, -40, 0, 40, 400] {
+        let show = ts_show()
+        assert ts_set(mut show, [ts_row(1, 10)], ten - TS_MINUTE)? == "ok"
+        let takes: Vec<i64> = []
+        let utc = ten - 1_000
+        let back = false
+        while utc < ten + 2_000 {
+            let before = show.playlist.next_take
+            ts_tick(mut show, utc)
+            if show.playlist.next_take != before { takes.push(utc - ten) }
+            if !back && utc - ten >= at {
+                back = true
+                utc -= 20_000
+            }
+            utc += 40
+        }
+        std.test.assert_eq("set back at ${at}", takes, [0i64].to_vec())
+        assert missed_timed_starts(show).is_empty()
+    }
+}
+
+test "timed starts: a clock that is slewed or smeared over a start starts it once, on the first frame at or past it" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    // A leap second smeared over a day, the most that NTP slews (500 ppm), and a slew ten times as fast.
+    for ppm in [-5_000i64, -500, -12, 12, 500, 5_000] {
+        let show = ts_show()
+        assert ts_set(mut show, [ts_row(1, 10)], ten - TS_MINUTE)? == "ok"
+        let takes: Vec<i64> = []
+        for i in 0i64..500 {
+            let before = show.playlist.next_take
+            // Ten seconds before, by a clock that is `ppm` wrong.
+            let utc = ten - 10_000 + i * 40 + i * 40 * ppm / 1_000_000
+            ts_tick(mut show, utc)
+            if show.playlist.next_take != before { takes.push(utc - ten) }
+        }
+        assert takes.len() == 1 && takes[0] >= 0 && takes[0] <= 41
+    }
+}
+
+test "timed starts: a repeated second, as in a leap second, starts nothing twice" {
+    // UTC on Linux without a smear: 23:59:59 comes twice, and the start is midnight UTC.
+    let midnight = zk_utc(2027, 1, 13, 0)
+    let show = ts_show()
+    let row = ts_row(1, 19)
+    assert ts_set(mut show, [row], midnight - TS_MINUTE)? == "ok"
+    let takes: Vec<i64> = []
+    for i in 0i64..150 {
+        let before = show.playlist.next_take
+        let run = midnight - 2_000 + i * 40
+        // The kernel sets the clock back as it reaches midnight.
+        ts_tick(mut show, if run >= midnight { run - 1_000 } else { run })
+        if show.playlist.next_take != before { takes.push(i) }
+    }
+    // One second after 50 frames would have reached it: the real midnight.
+    assert takes == [75i64].to_vec()
+}
+
+test "zone clocks: a clock set back in a countdown moves only what counts to a wall time" {
+    let at = freemix.clock.WallTarget { hour: 10, minute: 0 }
+    let ten = zk_utc(2027, 1, 12, 15)
+    let show = ShowState.demo()
+    show.frame_rate = freemix.types.FPS_25
+    assert zk_edit(mut show, zk_put(.ZoneTarget { at }, .Some(zk_york()?))) == "ok"
+    let events: Vec<EngineEvent> = []
+    let timer = freemix.model.ProductionClockSetup { clock: 9, direction: .Down, preset_ms: 60_000 }
+    assert edit_production_clock(mut show, .Put { clock: pk_def(9, "T"), setup: timer }, mut events) is .Ok(())
+    show.utc_ms = .Some(ten - 30_000)
+    assert pk_do(mut show, .Start) == "ok"
+    for i in 1i64..=100 {
+        // Set back by ten seconds after two.
+        show.utc_ms = .Some(ten - 30_000 + i * 40 - (if i > 50 { 10_000i64 } else { 0i64 }))
+        tick_production_clocks(mut show, 1, mut events)
+        assert pk_read(show).value_ms == .Some(60_000 - i * 40)
+        let left = if i > 50 { 40_000i64 } else { 30_000i64 }
+        assert zk_read(show, show.utc_ms).1 == .Some(left - i * 40)
+    }
+    // What a restart would go on from is the new clock.
+    let run = saved_production_clock_runs(show)[0]
+    assert run.utc_ms == .Some(ten - 40_000 + 51 * 40) && run.value_ms == 60_000 - 51 * 40
+}

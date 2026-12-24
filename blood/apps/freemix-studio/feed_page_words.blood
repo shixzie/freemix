@@ -1,0 +1,332 @@
+namespace freemix_studio_main
+
+// Every sentence of the Data Feeds page, in English and Spanish. Addresses,
+// file paths, column names and secrets never reach Studio.
+
+priv fn feed_page_fault(fault: freemix.protocol.FeedDeskFault) -> freemix.ui.GuideText {
+    match fault {
+        .Denied => freemix.ui.guide_text("This key may not change data feeds.", "Esta clave no puede cambiar las fuentes de datos."),
+        .NotGranted => freemix.ui.guide_text("No data feeds were granted when the server started.", "No se concedieron fuentes de datos al arrancar el servidor."),
+        .NotReady => freemix.ui.guide_text("The feed or its title is still being prepared.", "La fuente o su título aún se están preparando."),
+        .Unknown => freemix.ui.guide_text("This feed is no longer there.", "Esta fuente ya no existe."),
+        .Stale => freemix.ui.guide_text("The feed changed first. Check it and press again.", "La fuente cambió antes. Compruébala y pulsa otra vez."),
+        .Detached => freemix.ui.guide_text("The title input was removed or replaced. Restart the server to use it again.", "La entrada del título se quitó o se cambió. Reinicia el servidor para volver a usarla."),
+        .Locked => freemix.ui.guide_text("The project or the title is locked.", "El proyecto o el título está bloqueado."),
+        .Busy => freemix.ui.guide_text("The last change to this feed is still running.", "El último cambio de esta fuente sigue en curso."),
+        .TitleMoved => freemix.ui.guide_text("The title was edited again. Check it, then resume.", "El título se editó otra vez. Compruébalo y reanuda."),
+        .NotHeld => freemix.ui.guide_text("This feed is not on hold.", "Esta fuente no está en pausa."),
+        .KeyColumn => freemix.ui.guide_text("This feed has no key column. Choose a row instead.", "Esta fuente no tiene columna clave. Elige una fila."),
+        .Closing => freemix.ui.guide_text("The server is closing its data feeds.", "El servidor está cerrando las fuentes de datos."),
+    }
+}
+
+priv fn feed_page_result(result: freemix.protocol.FeedDeskResult) -> freemix.ui.GuideText {
+    match result {
+        .Done => freemix.ui.guide_text("Done.", "Hecho."),
+        .NotHeld => feed_page_fault(.NotHeld),
+        .NoData => freemix.ui.guide_text("Not done: the source has no usable rows.", "No se hizo: la fuente no tiene filas utilizables."),
+        .NoRow => freemix.ui.guide_text("Not done: there is no such row.", "No se hizo: no existe esa fila."),
+        .RepeatedKey => freemix.ui.guide_text("Not done: more than one row has this value.", "No se hizo: más de una fila tiene ese valor."),
+        .UnknownColumn => freemix.ui.guide_text("Not done: the source has no such column.", "No se hizo: la fuente no tiene esa columna."),
+        .NotPolled => freemix.ui.guide_text("Nothing to read: this source sends its own data.", "Nada que leer: esta fuente envía sus propios datos."),
+        .BackingOff => freemix.ui.guide_text("Not read: the source failed and is waiting to try again.", "No se leyó: la fuente falló y espera para reintentar."),
+        .TooSoon => freemix.ui.guide_text("Not read: it was read a moment ago.", "No se leyó: se acaba de leer."),
+        .Detached => feed_page_fault(.Detached),
+        .Refused => freemix.ui.guide_text("The title refused the change.", "El título rechazó el cambio."),
+    }
+}
+
+priv fn feed_page_state_words(state: freemix.protocol.FeedDeskState) -> freemix.ui.GuideText {
+    match state {
+        .Waiting => freemix.ui.guide_text("waiting for its title", "espera su título"),
+        .Preparing => freemix.ui.guide_text("the title is loading", "el título se está cargando"),
+        .Idle => freemix.ui.guide_text("nothing to write yet", "nada que escribir todavía"),
+        .Current => freemix.ui.guide_text("the title is up to date", "el título está al día"),
+        .Pending => freemix.ui.guide_text("writing to the title", "escribiendo en el título"),
+        .Blocked => freemix.ui.guide_text("ROW WITHHELD: a field cannot be used", "FILA RETENIDA: un campo no sirve"),
+        .Conflict => freemix.ui.guide_text("ON HOLD: someone edited a mapped field", "EN PAUSA: alguien editó un campo vinculado"),
+        .Refused => freemix.ui.guide_text("ON HOLD: the title refused the data", "EN PAUSA: el título rechazó los datos"),
+        .Detached => freemix.ui.guide_text("OFF: the title was removed or replaced", "APAGADA: el título se quitó o se cambió"),
+    }
+}
+
+/// Why a source could not be read. `token` is one of `ProviderFault.code`.
+priv fn feed_page_reason(token: str) -> freemix.ui.GuideText {
+    if token.starts_with("http_") {
+        let code = token[5..token.len()].clone()
+        return freemix.ui.guide_text("the server answered HTTP ${code}", "el servidor respondió HTTP ${code}")
+    }
+    if token.starts_with("sql_") {
+        let code = token[4..token.len()].clone()
+        return freemix.ui.guide_text("the database refused the query (${code})", "la base de datos rechazó la consulta (${code})")
+    }
+    match token {
+        "denied" => freemix.ui.guide_text("access was refused", "acceso rechazado"),
+        "not_found" => freemix.ui.guide_text("it was not found", "no se encontró"),
+        "not_regular_file" => freemix.ui.guide_text("it is not a plain file", "no es un archivo normal"),
+        "changed_while_reading" => freemix.ui.guide_text("the file is still being written", "el archivo aún se está escribiendo"),
+        "too_large" => freemix.ui.guide_text("the answer is too large", "la respuesta es demasiado grande"),
+        "unreachable" => freemix.ui.guide_text("it cannot be reached", "no se puede alcanzar"),
+        "timeout" => freemix.ui.guide_text("it answered too slowly", "respondió demasiado tarde"),
+        "tls" => freemix.ui.guide_text("its secure connection failed", "falló su conexión segura"),
+        "redirect_refused" => freemix.ui.guide_text("it redirects to an address that was not granted", "redirige a una dirección no concedida"),
+        "secret_unavailable" => freemix.ui.guide_text("its secret is missing", "falta su clave secreta"),
+        "encoding" => freemix.ui.guide_text("its text cannot be decoded", "su texto no se puede decodificar"),
+        "parse" => freemix.ui.guide_text("its data is not in the expected format", "sus datos no tienen el formato esperado"),
+        "schema" => freemix.ui.guide_text("its columns have changed", "sus columnas cambiaron"),
+        "table_limit" => freemix.ui.guide_text("it has too many rows or columns", "tiene demasiadas filas o columnas"),
+        "cancelled" => freemix.ui.guide_text("the read was cancelled", "la lectura se canceló"),
+        "login_refused" => freemix.ui.guide_text("it refused the login", "rechazó el inicio de sesión"),
+        "login_needs_tls" => freemix.ui.guide_text("it asks for a login that is not safe without TLS", "pide un inicio de sesión inseguro sin TLS"),
+        "unsupported" => freemix.ui.guide_text("it uses something that is not supported", "usa algo que no se admite"),
+        _ => freemix.ui.guide_text("it failed (${token})", "falló (${token})"),
+    }
+}
+
+priv fn feed_page_kind(kind: str) -> freemix.ui.GuideText {
+    match kind {
+        "file" => freemix.ui.guide_text("file", "archivo"),
+        "https" => freemix.ui.guide_text("web address", "dirección web"),
+        "push" => freemix.ui.guide_text("sent to us", "nos envía datos"),
+        "postgres" => freemix.ui.guide_text("PostgreSQL", "PostgreSQL"),
+        "lines" => freemix.ui.guide_text("line stream", "flujo de líneas"),
+        "websocket" => freemix.ui.guide_text("WebSocket", "WebSocket"),
+        "irc" => freemix.ui.guide_text("IRC chat", "chat IRC"),
+        _ => freemix.ui.guide_text(kind, kind),
+    }
+}
+
+/// `1.4 s`, `35 s`, `12 min` or `3 h`.
+priv fn feed_page_time(ms: u64) -> str {
+    if ms < 10_000 { return "${ms / 1_000}.${ms % 1_000 / 100} s" }
+    if ms < 120_000 { return "${ms / 1_000} s" }
+    if ms < 7_200_000 { "${ms / 60_000} min" } else { "${ms / 3_600_000} h" }
+}
+
+/// Text from a feed on one line, without control or direction characters.
+priv fn feed_page_plain(text: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c: u32 in text.chars() {
+        if count == 60 {
+            out.push("…")
+            break
+        }
+        count += 1
+        let bad = c < 32 || (c >= 127 && c < 160) || (c >= 0x200E && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+        if bad { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// Title and explanation of a button.
+priv fn feed_page_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        DF_FETCH => (freemix.ui.guide_text("Read source now", "Leer la fuente ya"), freemix.ui.guide_text("Reads the source early, if its limits allow it.", "Adelanta la lectura de la fuente, si sus límites lo permiten.")),
+        DF_TOP => (freemix.ui.guide_text("First data row", "Primera fila"), freemix.ui.guide_text("Puts the first row on the title, for this run only.", "Pone la primera fila en el título, solo en esta sesión.")),
+        DF_BACK => (freemix.ui.guide_text("Previous data row", "Fila anterior"), freemix.ui.guide_text("Puts the row before on the title.", "Pone la fila anterior en el título.")),
+        DF_NEXT => (freemix.ui.guide_text("Next data row", "Fila siguiente"), freemix.ui.guide_text("Puts the row after on the title.", "Pone la fila siguiente en el título.")),
+        DF_END => (freemix.ui.guide_text("Last data row", "Última fila"), freemix.ui.guide_text("Puts the last row on the title.", "Pone la última fila en el título.")),
+        DF_ROW => (freemix.ui.guide_text("Use this row", "Usar esta fila"), freemix.ui.guide_text("Puts the row with this number on the title.", "Pone la fila con este número en el título.")),
+        DF_KEY => (freemix.ui.guide_text("Follow this value", "Seguir este valor"), freemix.ui.guide_text("Follows the row that has this value in the key column, wherever it moves.", "Sigue la fila que tiene este valor en la columna clave, aunque cambie de lugar.")),
+        DF_LOOK => (freemix.ui.guide_text("Preview this row", "Ver esta fila"), freemix.ui.guide_text("Shows below what this row would write. The title does not change.", "Muestra abajo lo que escribiría esta fila. El título no cambia.")),
+        DF_LOOK_NOW => (freemix.ui.guide_text("Preview row in use", "Ver la fila en uso"), freemix.ui.guide_text("Shows below the row that the title is on.", "Muestra abajo la fila que usa el título.")),
+        DF_RESUME => (freemix.ui.guide_text("Resume feed", "Reanudar fuente"), freemix.ui.guide_text("Press twice. Ends the hold: the feed replaces the mapped fields again.", "Pulsa dos veces. Termina la pausa: la fuente vuelve a reemplazar los campos vinculados.")),
+        _ => (freemix.ui.guide_text("Refresh feeds", "Leer fuentes"), freemix.ui.guide_text("Asks the server for the state of the feeds again.", "Vuelve a pedir al servidor el estado de las fuentes.")),
+    }
+}
+
+/// The first line: the problem, an alarm, or how the chosen feed is.
+priv fn feed_page_line(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideText {
+    let late: Vec<str> = []
+    for row in d.sources { if row.detail is .Some(detail) && detail.alarm == .Some(true) { late.push(row.id.clone()) } }
+    if d.online && !late.is_empty() {
+        let names = std.text.join(late, ", ")
+        return freemix.ui.guide_text("OLD DATA ON A TITLE: ${names}", "DATOS VIEJOS EN UN TÍTULO: ${names}")
+    }
+    // A key that may only read still sees the states.
+    let .Some(row) = feed_page_mapping(s, d) else { return feed_page_blocked(s, d) }
+    if !d.online { return feed_page_blocked(s, d) }
+    let state = feed_page_state_words(row.state)
+    freemix.ui.guide_text("${row.id}: ${state.en}", "${row.id}: ${state.es}")
+}
+
+/// The second line: the row in use and its source.
+priv fn feed_page_place(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideText {
+    let .Some(row) = feed_page_mapping(s, d) else { return freemix.ui.guide_text("", "") }
+    let en = "Source ${row.source}"
+    let es = "Fuente ${row.source}"
+    if row.detail is .Some(detail) {
+        if detail.row is .Some(n) {
+            en.push(", row ${n}")
+            es.push(", fila ${n}")
+        } else {
+            en.push(", no row")
+            es.push(", sin fila")
+        }
+        if detail.by_key {
+            en.push(", following a value")
+            es.push(", siguiendo un valor")
+        }
+        let bad = detail.problems.len() + detail.more_problems.to_u64()
+        if bad > 0 {
+            let fields = freemix.ui.guide_count(bad, "{n} field with a problem", "{n} fields with a problem", "{n} campo con problema", "{n} campos con problema")
+            en.push(", ${fields.en}")
+            es.push(", ${fields.es}")
+        }
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// One source: how it is, what it holds, its last failure and its next read.
+priv fn feed_page_source(row: freemix.protocol.FeedDeskSource) -> freemix.ui.GuideText {
+    let kind = feed_page_kind(row.kind)
+    let state = match row.status {
+        "fresh" => freemix.ui.guide_text("fresh", "al día"),
+        "stale" => freemix.ui.guide_text("OLD", "VIEJA"),
+        _ => freemix.ui.guide_text("NO DATA", "SIN DATOS"),
+    }
+    let en = "${row.id} (${kind.en}): ${state.en}"
+    let es = "${row.id} (${kind.es}): ${state.es}"
+    let .Some(d) = row.detail else { return freemix.ui.guide_text(en, es) }
+    if d.fault is .Some(token) {
+        let why = feed_page_reason(token)
+        en.push(", ${why.en}")
+        es.push(", ${why.es}")
+    }
+    let rows = freemix.ui.guide_count(d.rows, "{n} row", "{n} rows", "{n} fila", "{n} filas")
+    en.push(" · ${rows.en}")
+    es.push(" · ${rows.es}")
+    if d.age_ms is .Some(ms) {
+        en.push(" · last good ${feed_page_time(ms)} ago")
+        es.push(" · última buena hace ${feed_page_time(ms)}")
+    }
+    if d.failed_ms is .Some(ms) {
+        en.push(" · last failure ${feed_page_time(ms)} ago (${d.failures} in all)")
+        es.push(" · último fallo hace ${feed_page_time(ms)} (${d.failures} en total)")
+    }
+    if d.refused_pushes > 0 {
+        en.push(" · ${d.refused_pushes} pushes refused")
+        es.push(" · ${d.refused_pushes} envíos rechazados")
+    }
+    if d.reading {
+        en.push(" · reading")
+        es.push(" · leyendo")
+    } else if d.next_read_ms is .Some(ms) {
+        // After a failure this is the next try.
+        let retry = d.fault.is_some()
+        en.push(if retry { " · tries again in ${feed_page_time(ms)}" } else { " · next read in ${feed_page_time(ms)}" })
+        es.push(if retry { " · reintenta en ${feed_page_time(ms)}" } else { " · próxima lectura en ${feed_page_time(ms)}" })
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// Up to `room` lines, sources in trouble first. The last one counts the rest.
+priv fn feed_page_sources(d: FeedPageData, room: u64) -> Vec<freemix.ui.GuideText> {
+    let out: Vec<freemix.ui.GuideText> = []
+    if !d.online || room == 0 { return out }
+    let shown = if d.sources.len() > room { room - 1 } else { d.sources.len() }
+    for trouble in [true, false] {
+        for row in d.sources {
+            let alarm = row.detail is .Some(detail) && detail.alarm == .Some(true)
+            if (row.status != "fresh" || alarm) == trouble && out.len() < shown { out.push(feed_page_source(row)) }
+        }
+    }
+    let rest = d.sources.len() - shown
+    if rest > 0 { out.push(freemix.ui.guide_count(rest, "and {n} more source", "and {n} more sources", "y {n} fuente más", "y {n} fuentes más")) }
+    out
+}
+
+priv fn feed_page_field(f: freemix.protocol.FeedDeskValue) -> freemix.ui.GuideText {
+    let name = if f.name.is_empty() { "${f.field}" } else { feed_page_plain(f.name) }
+    if f.status != "mapped" {
+        let why = match f.status {
+            "missing" => freemix.ui.guide_text("the source has no value for it", "la fuente no tiene un valor"),
+            "coercion" => freemix.ui.guide_text("the value has the wrong type", "el valor es de otro tipo"),
+            "path" => freemix.ui.guide_text("its column is not in the source", "su columna no está en la fuente"),
+            "transform" => freemix.ui.guide_text("its conversion failed", "falló su conversión"),
+            "rule_not_text" => freemix.ui.guide_text("the value cannot be shown as text", "el valor no se puede mostrar como texto"),
+            "rule_not_number" => freemix.ui.guide_text("the value is not a number", "el valor no es un número"),
+            "rule_fraction" => freemix.ui.guide_text("the number has decimals that are not allowed", "el número tiene decimales no permitidos"),
+            "rule_out_of_range" => freemix.ui.guide_text("the number is out of range", "el número está fuera de rango"),
+            _ => freemix.ui.guide_text("the value cannot be used (${f.status})", "el valor no sirve (${f.status})"),
+        }
+        return freemix.ui.guide_text("${name}: PROBLEM, ${why.en}", "${name}: PROBLEMA, ${why.es}")
+    }
+    let .Some(value) = f.value else { return freemix.ui.guide_text("${name}: an image, or as it is now", "${name}: una imagen, o como está ahora") }
+    let next = feed_page_plain(value)
+    if f.shown is .Some(now) && now == value { return freemix.ui.guide_text("${name}: “${next}”, no change", "${name}: “${next}”, sin cambio") }
+    let .Some(now) = f.shown else { return freemix.ui.guide_text("${name}: “${next}”", "${name}: “${next}”") }
+    freemix.ui.guide_text("${name}: “${next}”, now “${feed_page_plain(now)}”", "${name}: “${next}”, ahora “${feed_page_plain(now)}”")
+}
+
+/// The preview that belongs to what the page asked for, if it is here.
+priv fn feed_page_preview(s: FeedPageState, d: FeedPageData) -> Option<freemix.protocol.FeedDeskPreview> {
+    if !d.online { return .None }
+    let .Some(p) = d.preview else { return .None }
+    if p.mapping != s.mapping || p.asked != s.look || !p.ready { return .None }
+    .Some(p.clone())
+}
+
+priv fn feed_page_preview_head(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideText {
+    let .Some(want) = feed_page_wanted(s, d) else { return freemix.ui.guide_text("", "") }
+    if !d.online { return freemix.ui.guide_text("", "") }
+    let .Some(p) = feed_page_preview(s, d) else { return freemix.ui.guide_text("Reading the preview.", "Leyendo la vista previa.") }
+    let .Some(n) = p.row else {
+        if want.row is .Some(asked) { return freemix.ui.guide_text("There is no row ${asked}. The source has ${p.rows}.", "No existe la fila ${asked}. La fuente tiene ${p.rows}.") }
+        return freemix.ui.guide_text("No row to preview.", "No hay fila que ver.")
+    }
+    let en = if want.row.is_some() { "Preview of row ${n} of ${p.rows}, from 0" } else { "Row in use: ${n} of ${p.rows}, from 0" }
+    let es = if want.row.is_some() { "Vista previa de la fila ${n} de ${p.rows}, desde 0" } else { "Fila en uso: ${n} de ${p.rows}, desde 0" }
+    if p.stale {
+        en.push(" · OLD DATA")
+        es.push(" · DATOS VIEJOS")
+    }
+    if !p.writes {
+        en.push(" · WITHHELD, nothing would be written")
+        es.push(" · RETENIDA, no se escribiría nada")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// Up to `room` lines, fields with a problem first.
+priv fn feed_page_preview_lines(s: FeedPageState, d: FeedPageData, room: u64) -> Vec<freemix.ui.GuideText> {
+    let out: Vec<freemix.ui.GuideText> = []
+    let .Some(p) = feed_page_preview(s, d) else { return out }
+    if room == 0 || p.row.is_none() { return out }
+    let total = p.fields.len() + p.more_fields.to_u64()
+    let shown = if total > room { std.num.min(room - 1, p.fields.len()) } else { p.fields.len() }
+    for trouble in [true, false] { for f in p.fields { if (f.status != "mapped") == trouble && out.len() < shown { out.push(feed_page_field(f)) } } }
+    if total > shown { out.push(freemix.ui.guide_count(total - shown, "and {n} more field", "and {n} more fields", "y {n} campo más", "y {n} campos más")) }
+    out
+}
+
+// ---- Help and menus ------------------------------------------------------
+
+priv const FEED_PAGE_IDS: [(str, i64); 11] = [("feeds.refresh", DF_REFRESH), ("feeds.fetch", DF_FETCH), ("feeds.first", DF_TOP), ("feeds.previous", DF_BACK),
+    ("feeds.next", DF_NEXT), ("feeds.last", DF_END), ("feeds.row.use", DF_ROW), ("feeds.value.follow", DF_KEY), ("feeds.row.preview", DF_LOOK),
+    ("feeds.preview.current", DF_LOOK_NOW), ("feeds.resume", DF_RESUME)]
+priv const GUIDE_FEED_FIELDS: [str; 3] = ["feeds.mapping", "feeds.row", "feeds.value"]
+
+priv fn feed_page_guides(mut o: Vec<GuideEntry>) {
+    for row in FEED_PAGE_IDS {
+        let (title, help) = feed_page_button(row.1)
+        guide_add(mut o, row.0, row.1, 1, if row.1 == DF_REFRESH || row.1 == DF_LOOK || row.1 == DF_LOOK_NOW { .Open } else { .Take }, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn feed_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "feeds.mapping", .Open, "Data feed to control", "Fuente que se controla", "Feeds are granted in a file when the server starts.", "Las fuentes se conceden en un archivo al arrancar el servidor.")
+    guide_field(mut o, "feeds.row", .Open, "Data row number", "Número de fila", "Counted from 0. Nothing happens until you press a button.", "Se cuenta desde 0. No pasa nada hasta que pulses un botón.")
+    guide_field(mut o, "feeds.value", .Open, "Value in the key column", "Valor en la columna clave", "For example a player's number. Only one row may have it.", "Por ejemplo, el dorsal de un jugador. Solo una fila puede tenerlo.")
+}
+
+priv fn feed_page_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Data Feeds", DF_REFRESH), menu_row("Read Data Source Now", DF_FETCH), menu_row("First Data Row", DF_TOP), menu_row("Previous Data Row", DF_BACK),
+        menu_row("Next Data Row", DF_NEXT), menu_row("Last Data Row", DF_END), menu_row("Resume Data Feed", DF_RESUME)].to_vec()
+}
+
+/// Why a control of the page is off, for the window's Help.
+priv fn guide_feed_reason(m: FeedPageMount, tag: i64) -> str {
+    guide_joined(if tag == 0 { feed_page_blocked(m.state, m.data) } else { feed_page_off(m.state, m.data, tag) })
+}

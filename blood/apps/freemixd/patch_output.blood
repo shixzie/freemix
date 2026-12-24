@@ -1,0 +1,196 @@
+namespace freemixd_main
+
+// Plays the output patch (AU-003) on one granted multichannel device.
+//
+//   mixer tick -> crosspoints -> one queue a channel -> child -> device
+//
+// The project says which bus goes to which channel and how many there are; the
+// launch says which device. Without a patch the device is closed. The queues,
+// restarts and limits are those of the headphones.
+//
+// On macOS the child is FFmpeg, as for the headphones. On Linux it is pacat,
+// for a PulseAudio or PipeWire sink. FFmpeg cannot do that: its layouts lose
+// channels past the 14th, and a sink that is not there plays on the default
+// one. pacat names every channel by number and asks PipeWire neither to remix
+// nor to move or replace the sink. (PulseAudio itself refuses a missing sink,
+// but its module-rescue-streams, if loaded, may move a lost one.)
+//
+// The sink's pace is the pipe's: pacat reads no faster than the sink plays,
+// and the queue corrects the difference to the show.
+
+priv const PATCH_OUTPUT_HELP: str = "  --patch-output DEVICE          play the project's output patch on this device: pulse:SINK on Linux\n                                (`pactl list short sinks`) or coreaudio:UID on macOS. No other device is\n                                used. Needs --native-media and --patch-player\n  --patch-player FILE            the absolute path of the program that plays it, not a link: pacat on\n                                Linux, FFmpeg on macOS\n"
+
+/// Frames of the pipe to pacat: 43 ms.
+priv const SINK_PIPE: u64 = 2048
+priv const SINK_STEP: u64 = 480
+
+/// As `HeadphoneGrant`: no Show, and never in an error or a status.
+@derive(Eq)
+priv struct PatchGrant { device: Option<str> = .None, program: Option<str> = .None }
+
+priv struct PatchOutput {
+    device: str
+    program: HelperProgram
+    mix: Option<freemix.live_audio.OutputPatch> = .None
+    out: Option<HeadphoneOutput> = .None
+    /// Children of a closed channel count.
+    retiring: Vec<u64> = []
+}
+
+priv fn is_patch_option(name: str) -> bool { name == "--patch-output" || name == "--patch-player" }
+
+priv fn patch_error(text: str) -> freemix.daemon_arguments.ArgError { freemix.daemon_arguments.ArgError { message: text.clone() } }
+
+/// A sink's exact name. A number or `@DEFAULT_SINK@` could mean another one later.
+priv fn sink_name(device: str) -> Option<str> {
+    if !device.starts_with("pulse:") || device.len() < 7 || device.len() > 262 { return .None }
+    let name = device[6..].clone()
+    let digits = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let digit = c >= '0' && c <= '9'
+        if !digit { digits = false }
+        if !(digit || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '-' || c == '.') { return .None }
+    }
+    if digits || name == "default" || name.byte(0) == '-' { .None } else { .Some(move name) }
+}
+
+priv fn patch_option(mut grant: PatchGrant, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--patch-output" {
+        if grant.device.is_some() { fail patch_error("duplicate option `--patch-output`") }
+        let mac = value.starts_with("coreaudio:") && value.len() > 10 && freemix.model.validate_audio_monitor_device(value)
+        if !mac && sink_name(value).is_none() { fail patch_error("--patch-output needs pulse:SINK or coreaudio:UID") }
+        grant.device = .Some(value.clone())
+    } else {
+        if grant.program.is_some() { fail patch_error("duplicate option `--patch-player`") }
+        if !value.starts_with("/") || value.len() > 1024 { fail patch_error("--patch-player needs an absolute file path") }
+        grant.program = .Some(value.clone())
+    }
+}
+
+priv fn check_patch_grant(grant: PatchGrant, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if grant.device.is_some() != grant.program.is_some() { fail patch_error("--patch-output and --patch-player belong together") }
+    if grant.device.is_some() && !native { fail patch_error("--patch-output requires --native-media") }
+}
+
+/// None without a grant. Nothing is started here.
+priv fn prepare_patch(grant: PatchGrant) -> Option<PatchOutput> needs { std.sys.Fs } fails { MediaError } {
+    let .Some(device) = grant.device else { return .None }
+    let .Some(path) = grant.program else { return .None }
+    if sink_name(device).is_some() != std.os.linux() { fail MediaError { message: "--patch-output needs pulse:SINK on Linux and coreaudio:UID on macOS" } }
+    let .Ok(program) = (try camera_program(path)) else {
+        fail MediaError { message: "expected a trusted, executable, non-symlink player for the output patch" }
+    }
+    .Some(PatchOutput { device: device.clone(), program: move program })
+}
+
+/// Every tick, before the mix. Another channel count or frame rate opens the
+/// device anew, since a running stream can change neither.
+priv fn sync_patch(mut slot: Option<PatchOutput>, show: freemix.engine.ShowState) needs { freemix.process.Processes } {
+    let .Some(p) = slot.take() else { return }
+    let channels = if show.audio_patch is .Some(patch) { patch.channels } else { 0 }
+    let fits = if p.out is .Some(o) { o.channels == channels && o.rate == show.frame_rate } else { channels == 0 }
+    if !fits {
+        let revoked = false
+        if p.out.take() is .Some(old) {
+            revoked = old.revoked
+            close_output(mut old)
+            for child in old.retiring { p.retiring.push(child) }
+        }
+        p.mix = .None
+        if channels != 0 && (try freemix.live_audio.OutputPatch.new(channels)) is .Ok(mix) &&
+            (try make_output(p.device, p.program, show.frame_rate, channels)) is .Ok(next) {
+            next.sink = sink_name(p.device)
+            next.revoked = revoked
+            p.mix = .Some(move mix)
+            p.out = .Some(move next)
+        }
+    }
+    slot = .Some(move p)
+}
+
+/// After a tick that was mixed. Without one the queues run into silence.
+priv fn feed_patch(mut slot: Option<PatchOutput>, mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState) {
+    let .Some(p) = slot.take() else { return }
+    if p.mix.take() is .Some(mix) {
+        mix.render(mixer, show.audio_patch)
+        if p.out.take() is .Some(out) {
+            push_headphones(mut out, mix.block())
+            p.out = .Some(move out)
+        }
+        p.mix = .Some(move mix)
+    }
+    slot = .Some(move p)
+}
+
+priv fn service_patch(mut slot: Option<PatchOutput>, now_ms: u64) needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } {
+    let .Some(p) = slot.take() else { return }
+    reap_cameras(mut p.retiring)
+    if p.retiring.is_empty() && p.out.take() is .Some(out) {
+        pump_headphones(mut out, true, now_ms)
+        p.out = .Some(move out)
+    }
+    slot = .Some(move p)
+}
+
+priv fn close_patch(mut slot: Option<PatchOutput>) -> bool needs { freemix.process.Processes } {
+    let .Some(p) = slot.take() else { return true }
+    let ok = true
+    if p.out.take() is .Some(out) { ok = stop_headphones(mut out) }
+    for child in p.retiring { if (try freemix.process.Processes.abort(child)).is_err() { ok = false } }
+    ok
+}
+
+priv fn patch_status(slot: Option<PatchOutput>) -> Option<HeadphoneOutputStatus> {
+    let .Some(p) = slot else { return .None }
+    let .Some(out) = p.out else { return .Some(HeadphoneOutputStatus { state: "off" }) }
+    let status = describe_headphones(out)
+    status.available = out.stage == .Playing
+    .Some(move status)
+}
+
+// ---- PulseAudio and PipeWire ----
+
+/// Channel c of stdin is channel c of the sink.
+priv fn sink_args(sink: str, channels: u64) -> Vec<str> {
+    let map = "aux0".clone()
+    for c in 1..channels { map.push(",aux${c}") }
+    ["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=${channels}", "--channel-map=${map}", "--no-remix",
+        "--latency-msec=60", "--client-name=FreeMix", "--stream-name=Output patch",
+        "--property=node.dont-reconnect=true", "--property=node.dont-fallback=true", "--device=${sink}"].to_vec()
+}
+
+priv fn sink_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C", "PATH=/usr/bin:/bin"]
+    for name in ["HOME", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
+    }
+    env
+}
+
+/// The pipe is kept full. The opening silence is twice what it holds, so once
+/// that is gone pacat is reading.
+priv fn service_sink(mut o: HeadphoneOutput, child: u64, now: u64) needs { freemix.process.Processes } fails { OutputFault } {
+    let before = o.piped
+    let room = flush_output(mut o, child)?
+    if o.stage is .Opening {
+        if !room {
+            if now.saturating_sub(o.opened_ms) >= OUTPUT_OPEN_MS { fail OutputFault.Timeout }
+            return
+        }
+        o.queues = output_sides(o.config, o.channels) catch { _ => fail OutputFault.Protocol }
+        o.stage = .Playing
+        o.opened_ms = now
+        o.moved_ms = now
+        o.fault = .None
+    }
+    let steps = 0u64
+    while room && steps < OUTPUT_LEAD / SINK_STEP {
+        pull_output(mut o, SINK_STEP)
+        room = flush_output(mut o, child)?
+        steps += 1
+    }
+    if o.piped != before { o.moved_ms = now }
+    if now.saturating_sub(o.moved_ms) >= OUTPUT_STALL_MS { fail OutputFault.Stalled }
+    if now.saturating_sub(o.opened_ms) >= OUTPUT_STEADY_MS { o.attempts = 0 }
+}

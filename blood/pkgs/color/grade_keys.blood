@@ -1,0 +1,154 @@
+namespace freemix.color
+
+// The numbers of a grade that keyframes can move (SW-019, GX-011), under the
+// names that scenes save them by. Everything is a whole number in the unit of
+// the grade itself, so a keyed grade is one that could have been set by hand.
+//
+// Gain and power are ratios and move evenly in their logarithm: from 1 to 4 the
+// middle is 2. With lift at rest gain is the CDL's slope. Exposure is in stops,
+// which is a logarithm already. Everything else moves in a straight line.
+// Curves have no keys, for there is no way between two of them that is always
+// one; and nothing here is a hue, whose way round the circle would matter.
+
+pub const GRADE_KEY_COUNT: u64 = 23
+/// The one key that needs something else: a LUT in the grade.
+pub const GRADE_KEY_LUT_MIX: u64 = 22
+
+priv const GRADE_KEY_NAMES: [str; 23] = [
+    "grade_exposure", "grade_contrast", "grade_saturation", "grade_temperature", "grade_tint",
+    "grade_lift", "grade_lift_red", "grade_lift_green", "grade_lift_blue",
+    "grade_power", "grade_power_red", "grade_power_green", "grade_power_blue",
+    "grade_gain", "grade_gain_red", "grade_gain_green", "grade_gain_blue",
+    "grade_offset", "grade_offset_red", "grade_offset_green", "grade_offset_blue",
+    "grade_wheel_saturation", "grade_lut_mix",
+]
+
+/// The numbers of one grade. Curves come along unchanged.
+@derive(Copy, Eq, Show)
+pub struct GradeKeyed {
+    /// Exposure in thousandths of a stop, contrast and saturation in
+    /// thousandths, temperature in kelvin and tint in thousandths.
+    pub basic: [i64; 5]
+    pub depth: Option<GradeDepth> = .None
+}
+
+/// The name of key `i` below `GRADE_KEY_COUNT`.
+pub fn grade_key_name(i: u64) -> str { GRADE_KEY_NAMES[i].clone() }
+
+pub fn grade_key_index(name: str) -> Option<u64> {
+    if !name.starts_with("grade_") { return .None }
+    for i in 0..GRADE_KEY_COUNT { if GRADE_KEY_NAMES[i] == name { return .Some(i) } }
+    .None
+}
+
+/// The values a key may hold.
+pub fn grade_key_limits(i: u64) -> (i64, i64) {
+    match i {
+        0 => (-10_000, 10_000)
+        1 | 2 => (0, 4_000)
+        3 => (2_000, 12_000)
+        4 => (-1_000, 1_000)
+        5 | 6 | 7 | 8 => (-MAX_DEPTH_LIFT.to_i64(), MAX_DEPTH_LIFT.to_i64())
+        9 | 10 | 11 | 12 => (MIN_DEPTH_POWER.to_i64(), MAX_DEPTH_POWER.to_i64())
+        13 | 14 | 15 | 16 => (0, MAX_DEPTH_GAIN.to_i64())
+        17 | 18 | 19 | 20 => (-MAX_DEPTH_OFFSET.to_i64(), MAX_DEPTH_OFFSET.to_i64())
+        21 => (0, MAX_DEPTH_SATURATION.to_i64())
+        _ => (0, MAX_DEPTH_LUT_MIX.to_i64())
+    }
+}
+
+/// Between two keys, where `part` has gone from 0 to 1 by the key's curve and
+/// may pass either for a moment.
+pub fn grade_key_between(i: u64, from: i64, to: i64, part: f64) -> f64 {
+    let ratio = i >= 9 && i <= 16 && from > 0 && to > 0
+    if ratio { return from.to_f64() * std.f64.pow(to.to_f64() / from.to_f64(), part) }
+    from.to_f64() + (to - from).to_f64() * part
+}
+
+priv fn GradeWheel.part(w: GradeWheel, n: u64) -> i64 {
+    (match n { 0 => w.master, 1 => w.red, 2 => w.green, _ => w.blue }).to_i64()
+}
+
+priv fn GradeWheel.with(w: GradeWheel, n: u64, value: i32) -> GradeWheel {
+    match n {
+        0 => GradeWheel { master: value, ..w }
+        1 => GradeWheel { red: value, ..w }
+        2 => GradeWheel { green: value, ..w }
+        _ => GradeWheel { blue: value, ..w }
+    }
+}
+
+priv fn GradeKeyed.wheels(g: GradeKeyed) -> GradeWheels {
+    if g.depth is .Some(depth) && depth.wheels is .Some(wheels) { return wheels }
+    GradeWheels.neutral()
+}
+
+/// What key `i` is worth in this grade. `None`: a LUT's mix, without a LUT.
+pub fn GradeKeyed.value(g: GradeKeyed, i: u64) -> Option<i64> {
+    if i < 5 { return .Some(g.basic[i]) }
+    if i == GRADE_KEY_LUT_MIX {
+        if g.depth is .Some(depth) && depth.lut is .Some(chosen) { return .Some(chosen.mix.to_i64()) }
+        return .None
+    }
+    let wheels = g.wheels()
+    let n = (i - 5) % 4
+    .Some(match i {
+        5 | 6 | 7 | 8 => wheels.lift.part(n)
+        9 | 10 | 11 | 12 => wheels.power.part(n)
+        13 | 14 | 15 | 16 => wheels.gain.part(n)
+        17 | 18 | 19 | 20 => wheels.offset.part(n)
+        _ => wheels.saturation.to_i64()
+    })
+}
+
+/// Sets key `i`, held within its limits. A LUT's mix without a LUT stays away.
+pub fn GradeKeyed.set(mut g: GradeKeyed, i: u64, value: i64) {
+    let (low, high) = grade_key_limits(i)
+    let held = std.num.min(std.num.max(value, low), high)
+    if i < 5 {
+        g.basic[i] = held
+        return
+    }
+    let depth = g.depth ?? GradeDepth {}
+    if i == GRADE_KEY_LUT_MIX {
+        let .Some(chosen) = depth.lut else { return }
+        depth.lut = .Some(GradeLutUse { lut: chosen.lut, mix: held.to_u32() })
+        g.depth = .Some(depth)
+        return
+    }
+    let wheels = g.wheels()
+    let n = (i - 5) % 4
+    let v = held.to_i32()
+    match i {
+        5 | 6 | 7 | 8 => { wheels.lift = wheels.lift.with(n, v) }
+        9 | 10 | 11 | 12 => { wheels.power = wheels.power.with(n, v) }
+        13 | 14 | 15 | 16 => { wheels.gain = wheels.gain.with(n, v) }
+        17 | 18 | 19 | 20 => { wheels.offset = wheels.offset.with(n, v) }
+        _ => { wheels.saturation = v }
+    }
+    depth.wheels = .Some(wheels)
+    g.depth = .Some(depth)
+}
+
+/// The grade as it is stored. Lift and gain go their own ways and may cross
+/// between keys that are both right; lift then stops at gain, where the slope
+/// is zero, instead of taking the picture away.
+pub fn GradeKeyed.settled(g: GradeKeyed) -> GradeKeyed {
+    let out = g
+    let .Some(depth) = g.depth else { return out }
+    if depth.wheels is .Some(wheels) {
+        let unit = DEPTH_UNIT.to_i64()
+        for n in 1..4u64 {
+            let most = std.i64.div_floor(wheels.gain.master.to_i64() * wheels.gain.part(n), unit) - wheels.lift.master.to_i64()
+            if wheels.lift.part(n) > most { wheels.lift = wheels.lift.with(n, std.num.max(most, -MAX_DEPTH_LIFT.to_i64()).to_i32()) }
+        }
+        // Only a master lift far above gain is left over.
+        for n in 1..4u64 {
+            let over = wheels.lift.master.to_i64() + wheels.lift.part(n) - std.i64.div_floor(wheels.gain.master.to_i64() * wheels.gain.part(n), unit)
+            if over > 0 { wheels.lift.master = (wheels.lift.master.to_i64() - over).to_i32() }
+        }
+        depth.wheels = .Some(wheels)
+    }
+    out.depth = depth.tidy()
+    out
+}

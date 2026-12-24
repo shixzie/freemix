@@ -96,9 +96,9 @@ test "wasm: spec unreached_invalid" { assert spec_file(SPEC_UNREACHED_INVALID) =
 
 test "wasm: spec traps" { assert spec_file(SPEC_TRAPS) == "passed 36" }
 
-test "wasm: spec binary" { assert spec_file(SPEC_BINARY) == "passed 127; 2 refusal of a module with passive data segments; 2 refusal of a module with passive or typed element segments; 2 module with passive or typed element segments; 2 refusal of a module with exception handling; 1 refusal of a module with threads" }
+test "wasm: spec binary" { assert spec_file(SPEC_BINARY) == "passed 133; 2 refusal of a module with exception handling; 1 refusal of a module with threads" }
 
-test "wasm: spec binary_leb128" { assert spec_file(SPEC_BINARY_LEB128) == "passed 87; 4 module with passive or typed element segments" }
+test "wasm: spec binary_leb128" { assert spec_file(SPEC_BINARY_LEB128) == "passed 91" }
 
 test "wasm: spec custom" { assert spec_file(SPEC_CUSTOM) == "passed 11" }
 
@@ -124,15 +124,15 @@ test "wasm: spec nop" { assert spec_file(SPEC_NOP) == "passed 88" }
 
 test "wasm: spec const" { assert spec_file(SPEC_CONST) == "passed 702; 76 text format" }
 
-test "wasm: spec data" { assert spec_file(SPEC_DATA) == "passed 59; 1 module with passive data segments; 1 refusal of a module with reference types" }
+test "wasm: spec data" { assert spec_file(SPEC_DATA) == "passed 60; 1 refusal of a module with reference types" }
 
-test "wasm: spec elem" { assert spec_file(SPEC_ELEM) == "passed 55; 4 module with passive or typed element segments; 3 check on a module with passive or typed element segments; 1 module with table instructions; 1 check on a module with table instructions; 4 refusal of a module with reference types; 6 refusal of a module with passive or typed element segments; 3 register; 2 module with imports from another module; 6 check on a module with imports from another module; 4 module with reference types; 1 check on a module with reference types; 8 reference values" }
+test "wasm: spec elem" { assert spec_file(SPEC_ELEM) == "passed 68; 6 refusal of a module with reference types; 3 register; 2 module with imports from another module; 6 check on a module with imports from another module; 4 module with reference types; 1 check on a module with reference types; 8 reference values" }
 
 test "wasm: spec exports" { assert spec_file(SPEC_EXPORTS) == "passed 94; 1 module with more than one table; 1 refusal of a module with more than one table" }
 
 test "wasm: spec names" { assert spec_file(SPEC_NAMES) == "passed 486" }
 
-test "wasm: spec token" { assert spec_file(SPEC_TOKEN) == "passed 20; 15 module with passive data segments; 23 text format" }
+test "wasm: spec token" { assert spec_file(SPEC_TOKEN) == "passed 35; 23 text format" }
 
 test "wasm: spec skip_stack_guard_page" { assert spec_file(SPEC_SKIP_STACK_GUARD_PAGE) == "passed 11" }
 
@@ -143,3 +143,11 @@ test "wasm: spec utf8_import_field" { assert spec_file(SPEC_UTF8_IMPORT_FIELD) =
 test "wasm: spec utf8_import_module" { assert spec_file(SPEC_UTF8_IMPORT_MODULE) == "passed 176" }
 
 test "wasm: spec globals" { assert spec_file(SPEC_GLOBALS) == "passed 78" }
+
+test "wasm: spec bulk" { assert spec_file(SPEC_BULK) == "passed 117" }
+
+test "wasm: spec memory_init" { assert spec_file(SPEC_MEMORY_INIT) == "passed 240" }
+
+test "wasm: spec table_init" { assert spec_file(SPEC_TABLE_INIT) == "passed 669; 1 register" }
+
+test "wasm: spec table_copy" { assert spec_file(SPEC_TABLE_COPY) == "passed 845; 1 register" }

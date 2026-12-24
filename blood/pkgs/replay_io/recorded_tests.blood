@@ -58,8 +58,11 @@ test "direct replay: the store's budget never touches a recording, and a kept ev
         s.remove_event(freemix.replay.EventId { value: 1 })?
         s.release_recordings()
         assert s.state.recordings.len() == 1
-        // The last reference goes. The file is the recorder's and stays, byte for byte.
+        // Undo can still bring both events back. After that the last reference goes. The file is the recorder's and stays, byte for byte.
         s.remove_event(freemix.replay.EventId { value: 2 })?
+        s.release_recordings()
+        assert s.state.recordings.len() == 1
+        while freemix.replay.ReplayState.free_deleted(mut s.state) {}
         s.release_recordings()
         assert s.state.recordings.is_empty() && freemix.replay.RollingSegmentCatalog.segment(s.state.catalog, segment) is .None
         for n in 400..500 { let _ = put(mut s, 1, n)? }
@@ -86,6 +89,8 @@ test "direct replay: an export holds its recording after the event is gone, unti
         freemix.replay.ReelTimeline.push(mut r, c)?
         s.submit_export(job(1), "${dir}/goal.mp4", r)?
         s.remove_event(freemix.replay.EventId { value: 1 })?
+        // Without undo, only the export holds it.
+        while freemix.replay.ReplayState.free_deleted(mut s.state) {}
         s.release_recordings()
         assert s.state.recordings.len() == 1 && freemix.replay.ReplayState.needs_recording(s.state, s.state.recordings[0])
         // A restart in between keeps it too.

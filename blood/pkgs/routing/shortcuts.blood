@@ -132,7 +132,8 @@ priv fn parse_shortcut(words: [str]) -> Action fails { Usage } {
     .Shortcut(move operation)
 }
 
-priv fn shortcut_run_text(run: freemix.protocol.ShortcutRun) -> str {
+/// What a fired shortcut does, without the title text it writes.
+pub fn shortcut_run_text(run: freemix.protocol.ShortcutRun) -> str {
     match run {
         .Actions { steps } => {
             let names = steps.map { step => step.token() }

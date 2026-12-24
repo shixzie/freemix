@@ -105,13 +105,13 @@ priv struct WallShot {
 
 priv fn wall_spot(at: (f64, f64, f64, f64)) -> Box { spot(at.0, at.1, at.2, at.3, WALL_H) }
 
-priv fn wall_text(root: Ref, x: f64, top: f64, w: f64, text: str = "", bold: bool = false) -> TextLine needs { OutputKit } {
+priv fn wall_text(root: Ref, x: f64, top: f64, w: f64, text: str = "", bold: bool = false) -> TextLine needs { OutputKit, StudioWords } {
     let line = text_line(root, x, top, w, bold, WALL_H)
     put(mut line, text)
     line
 }
 
-priv fn picture_pane(root: Ref, spoken: str, at: (f64, f64, f64, f64)) -> Pane needs { OutputKit } {
+priv fn picture_pane(root: Ref, spoken: str, at: (f64, f64, f64, f64)) -> Pane needs { OutputKit, StudioWords } {
     let back = text_line(root, 0.0, 0.0, 10.0)
     OutputKit.frame(back.view, wall_spot(at))
     OutputKit.background(back.view, OutputKit.black(OutputKit.color_class()))
@@ -126,7 +126,7 @@ priv fn picture_pane(root: Ref, spoken: str, at: (f64, f64, f64, f64)) -> Pane n
     Pane { view, text }
 }
 
-priv fn choices(root: Ref, spoken: str, at: (f64, f64, f64, f64), titles: Vec<str>) -> Ref needs { OutputKit } {
+priv fn choices(root: Ref, spoken: str, at: (f64, f64, f64, f64), titles: Vec<str>) -> Ref needs { OutputKit, StudioWords } {
     let view = pop_up(root, spoken, wall_spot(at))
     for title in titles { OutputKit.add_choice(view, words(title)) }
     view
@@ -134,7 +134,7 @@ priv fn choices(root: Ref, spoken: str, at: (f64, f64, f64, f64), titles: Vec<st
 
 priv fn wall_say(lang: freemix.ui.GuideLanguage, en: str, es: str) -> str { freemix.ui.guide_text(en, es).pick(lang) }
 
-priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKit } fails { OutputsError } {
+priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKit, StudioWords } fails { OutputsError } {
     let area = Box { x: 0.0, y: 0.0, w: WALL_W, h: WALL_H }
     let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
         fail OutputsError.WindowUnavailable
@@ -215,13 +215,13 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
         meters, meters_all, meters_none, hint, save, revert, keep, wipe, undo, redo, note, lang, desk: wall_meter_desk(new_grid(1)) }
 }
 
-priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref needs { OutputKit } {
-    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
+priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref needs { OutputKit, StudioWords } {
+    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
     let command = 0x100000u64
     let option = 0x180000u64
     for name in ["FreeMix Studio", "Edit", "Multiview", "Meters"] {
         let title = match name { "Edit" => wall_say(lang, "Edit", "Edición"), "Meters" => wall_say(lang, "Meters", "Medidores"), _ => name.clone() }
-        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name("addObject:"), words(""))
+        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name("addObject:"), given(""))
         let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(title)))
         OutputKit.submenu(holder, menu)
         OutputKit.add_item(bar, holder)
@@ -318,7 +318,7 @@ priv fn read_grid(b: WallBoard) -> freemix.protocol.WireMultiviewDefinition need
 
 // Lists the show's sources, and any source of `grid` that the show lost. Every
 // cell keeps its choice, also those outside the grid.
-priv fn list_cells(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit } {
+priv fn list_cells(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit, StudioWords } {
     let sources: Vec<freemix.protocol.WireMultiviewSource> = [.Program, .Preview]
     for row in view.inputs { sources.push(.Input(freemix.protocol.WireInputId { value: row.id })) }
     for i in 1..=16 { sources.push(.Mix(i.to_u8())) }
@@ -342,7 +342,7 @@ priv fn choose_cell(b: WallBoard, cell: u64, source: freemix.protocol.WireMultiv
 }
 
 // Lists the confidence choices for `grid` and selects its own.
-priv fn list_confidence(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit } {
+priv fn list_confidence(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit, StudioWords } {
     let modes: Vec<freemix.protocol.WireMultiviewConfidence> = [.None, .InputsOnly]
     for source in grid.sources { if source is .Input(id) && !modes.contains(.SingleInput(id)) { modes.push(.SingleInput(id)) } }
     // A removed cell stays selected here, and the hint explains the problem.
@@ -360,9 +360,9 @@ priv fn list_confidence(mut b: WallBoard, view: freemix.studio_admin.OutputView,
     b.confidence_titles = move titles
 }
 
-priv fn write_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit } {
+priv fn write_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit, StudioWords } {
     list_cells(mut b, view, grid)
-    OutputKit.set_text(b.name, words(grid.name))
+    OutputKit.set_text(b.name, given(grid.name))
     let columns = grid.columns.to_u64()
     let rows = grid.rows.to_u64()
     OutputKit.choose(b.columns, columns.to_i64() - 1)
@@ -378,7 +378,7 @@ priv fn write_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid
     OutputKit.set_state(b.clocks, if grid.overlays.clocks { 1 } else { 0 })
 }
 
-priv fn load_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit } {
+priv fn load_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit, StudioWords } {
     b.slot = slot
     b.base = view.grid(slot)
     b.armed_until = 0
@@ -388,7 +388,7 @@ priv fn load_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot:
 }
 
 // Goes on with the draft of this grid, or loads the saved one.
-priv fn open_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit } {
+priv fn open_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit, StudioWords } {
     let rest: Vec<WallDraft> = []
     let mine: Option<WallDraft> = .None
     for draft in b.shelf { if draft.slot == slot { mine = .Some(draft.clone()) } else { rest.push(draft.clone()) } }
@@ -422,7 +422,7 @@ priv fn follow_cells(mut b: WallBoard) needs { OutputKit } {
 
 // Takes in a new view of the show: settles the save on its way, loads changed
 // grids where no draft would be lost, then shows the chosen slot.
-priv fn follow_show(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit } {
+priv fn follow_show(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit, StudioWords } {
     let confirmed: Option<WallOrder> = .None
     if b.order.clone() is .Some(order) {
         let end = wall_order_end(order, view, b.done)
@@ -523,7 +523,7 @@ priv fn wall_hint(b: WallBoard, view: freemix.studio_admin.OutputView, draft: fr
 
 // The boxes show the draft. Each is named after its cell and source.
 priv fn paint_meters(mut b: WallBoard, view: freemix.studio_admin.OutputView, draft: freemix.protocol.WireMultiviewDefinition,
-    loaded: bool, editable: bool) needs { OutputKit } {
+    loaded: bool, editable: bool) needs { OutputKit, StudioWords } {
     let columns = draft.columns.to_u64()
     for i in 0..16 {
         let inside = loaded && i % 4 < columns && i / 4 < draft.rows.to_u64()
@@ -560,7 +560,7 @@ priv fn wall_keep_open(mut b: WallBoard, now: u64) -> bool needs { OutputKit } {
     true
 }
 
-priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     let lang = b.lang
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { wall_say(lang, "No show", "Sin proyecto") })
     put(mut b.link, wall_reason(view, lang))
@@ -668,7 +668,7 @@ priv fn wall_click(b: WallBoard, event: Ref) -> Option<freemix.studio_admin.Outp
     .None
 }
 
-priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit } {
+priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit, StudioWords } {
     let out = BoardInput {}
     let tags: Vec<i64> = []
     for i in 0..OutputKit.count(b.picks) { tags.push(OutputKit.tag(OutputKit.object(b.picks, i))) }
@@ -782,7 +782,7 @@ priv fn edit_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot:
 
 // Uses the real controls and a real mouse event value on an offscreen window
 // that has no session.
-priv fn check_wall() -> bool needs { OutputKit } fails { OutputsError } {
+priv fn check_wall() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
     let b = build_wall(.En)?
     defer {
         OutputKit.close(b.win)
@@ -896,9 +896,9 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
 
 // Returns why the live view was incomplete, or empty text.
 priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.Channel<WallJob>,
-    views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>) -> str needs { OutputKit, std.sys.Clock } {
+    views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>) -> str needs { OutputKit, StudioWords, std.sys.Clock } {
     let view = freemix.studio_admin.OutputView {}
-    let mode = words("kCFRunLoopDefaultMode")
+    let mode = given("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
     let asked: Vec<freemix.studio_admin.WallTarget> = []
     loop {
@@ -966,7 +966,7 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
 pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>)
-    needs { OutputKit, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+    needs { OutputKit, StudioWords, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }

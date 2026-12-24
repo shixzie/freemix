@@ -190,6 +190,7 @@ priv fn ca_link_desk(mut l: CaLink, msg: freemix.protocol.CueDeskMessage, now_ms
             for cue in cues { if !cue.enabled { l.off.push(cue.id) } }
             ca_link_wait(mut l, now_ms)
         }
+        .Preview { .. } => return ca_link_unreadable(mut l, now_ms),
         // Removed since its definition was read. The event is on its way.
         .UnknownList { .. } => {
             ca_link_restart(mut l)

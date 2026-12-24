@@ -1,0 +1,58 @@
+namespace freemix.protocol
+
+pub const MAX_STREAM_RENDITIONS: u64 = 8
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StreamRenditionState { Off, Starting, Returning, Live, Congested, Draining, Finished, Failed }
+
+pub fn StreamRenditionState.token(state: StreamRenditionState) -> str {
+    match state {
+        .Off => "off", .Starting => "starting", .Returning => "returning", .Live => "live", .Congested => "congested",
+        .Draining => "draining", .Finished => "finished", .Failed => "failed",
+    }
+}
+
+pub fn StreamRenditionState.from_token(token: str) -> Option<StreamRenditionState> {
+    for s in [StreamRenditionState.Off, .Starting, .Returning, .Live, .Congested, .Draining, .Finished, .Failed] {
+        if s.token() == token { return .Some(s) }
+    }
+    .None
+}
+
+/// One encoding of an adaptive stream. A rendition that fails leaves the
+/// others on air and returns at the start of a later segment.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StreamRendition {
+    pub rung: u32
+    /// Both zero for sound alone.
+    pub width: u32
+    pub height: u32
+    pub state: StreamRenditionState
+    /// Viewers are sent to it now.
+    pub published: bool = false
+    /// As declared to viewers, from what was made; zero before that.
+    pub bandwidth_bps: u64 = 0
+    pub average_bps: u64 = 0
+    /// Encoders started for it after the first of this take.
+    pub restarts: u32 = 0
+}
+
+pub fn StreamRendition.is_valid(r: StreamRendition) -> bool {
+    r.width <= 16_384 && r.height <= 16_384 && (r.width == 0) == (r.height == 0) && r.average_bps <= r.bandwidth_bps
+}
+
+/// "1280x720 live 3.1 Mb/s" for people; sound alone is "sound".
+pub fn StreamRendition.text(r: StreamRendition) -> str {
+    let out = if r.width == 0 { "sound" } else { "${r.width}x${r.height}" }
+    out.push(" ${r.state.token()}")
+    if r.average_bps > 0 { out.push(" ${r.average_bps / 1000} kbps") }
+    if r.restarts > 0 { out.push(", restarted ${r.restarts}x") }
+    out
+}
+
+/// Numbered from zero in order, each once.
+priv fn stream_renditions_valid(list: [StreamRendition]) -> bool {
+    if list.len() > MAX_STREAM_RENDITIONS { return false }
+    for i in 0..list.len() { if list[i].rung.to_u64() != i || !list[i].is_valid() { return false } }
+    true
+}

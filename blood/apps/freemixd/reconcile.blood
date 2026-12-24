@@ -51,6 +51,12 @@ priv fn refresh_roster(mut live: MediaState, show: freemix.engine.ShowState, pro
     let i = 0u64
     while i < live.roster.owners.len() {
         if owns_input(show, live.roster.owners[i]) { i += 1; continue }
+        // An edited slideshow goes on from its page; the old picture stays until the new one is read.
+        if keep_edited_reel(mut live.images, show, project, live.roster.owners[i]) is .Some(ticket) {
+            live.roster.owners[i] = ticket
+            i += 1
+            continue
+        }
         if live.roster.owners.try_remove(i) is .Some(ticket) { retire_input(mut live, ticket) }
     }
     for input in show.inputs {

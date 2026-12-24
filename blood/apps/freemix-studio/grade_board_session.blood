@@ -41,6 +41,8 @@ priv enum GbJob {
     Send { epoch: u64, order: GbOrder }
     /// The picture that the page shows, if it does.
     Look { wish: Option<GpWish> }
+    /// A CDL file to read, or to write if there is a text.
+    Cdl { path: str, text: Option<str> }
 }
 
 /// From the worker to the page. The answers belong to `epoch`.
@@ -50,6 +52,7 @@ priv struct GbFrame {
     answers: Vec<GbAnswer> = []
     /// Only when the picture is another one.
     look: Option<GpSheet> = .None
+    cdl: Option<GbCdlDone> = .None
 }
 
 // One part, read in pages.
@@ -96,6 +99,7 @@ priv struct GbSession {
     sent: Option<GbSent> = .None
     answers: Vec<GbAnswer> = []
     look: GpDesk = GpDesk {}
+    cdl: Option<GbCdlDone> = .None
     problem: str = ""
     refusal: str = ""
     changed: bool = true
@@ -648,6 +652,8 @@ priv fn grade_board_session_job(mut s: GbSession, job: GbJob, now_ms: u64) {
             }
         }
         .Look { wish } => gp_want(mut s.look, wish)
+        // The worker's own: it has the disk.
+        .Cdl { .. } => {}
     }
     s.changed = true
 }
@@ -657,7 +663,7 @@ priv fn grade_board_session_frame(s: GbSession) -> GbFrame {
     let data = GbData { online, server: s.known.clone(), role: s.role, source: s.source.clone(), problem: s.problem.clone(), refusal: s.refusal.clone() }
     if online && !freemix.protocol.grade_desk_allowed(s.role, false) { data.refusal = GBS_ROLE.clone() }
     for row in s.scenes.rows { data.choices.push(GbChoice { scene: row.owner, name: row.name.clone() }) }
-    GbFrame { epoch: s.epoch, data, answers: s.answers.clone(), look: if s.look.changed { .Some(s.look.sheet.clone()) } else { .None } }
+    GbFrame { epoch: s.epoch, data, answers: s.answers.clone(), look: if s.look.changed { .Some(s.look.sheet.clone()) } else { .None }, cdl: s.cdl.clone() }
 }
 
 /// The page has the last frame. One without room is made again, whole.
@@ -665,12 +671,13 @@ priv fn grade_board_session_told(mut s: GbSession) {
     s.changed = false
     s.answers = []
     s.look.changed = false
+    s.cdl = .None
 }
 
 /// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
 /// Nothing that still waits when the window closes is sent.
 priv fn grade_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<GbJob>, frames: std.sync.Channel<GbFrame>)
-    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, GradeWire } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, GradeWire } {
     provide { freemix.client.ClientTransport.Tcp } {
         let s = new_grade_board_session(nonce)
         defer s.close()
@@ -679,6 +686,10 @@ priv fn grade_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channe
             let now = std.sys.Clock.now() / 1_000_000
             for _ in 0..KS_JOBS {
                 match jobs.try_recv() {
+                    .Ok(.Cdl { path, text }) => {
+                        s.cdl = .Some(gb_cdl_work(path, text))
+                        s.changed = true
+                    }
                     .Ok(job) => grade_board_session_job(mut s, job, now),
                     .Err(.Closed) => return,
                     .Err(.Empty) => break,
@@ -721,6 +732,7 @@ priv fn grade_board_port_take(mut port: GradeBoardPort, frame: GbFrame) {
     for answer in frame.answers { gb_answer(mut port.state, answer) }
     port.data = frame.data.clone()
     if frame.look is .Some(sheet) { port.state.look.sheet = sheet.clone() }
+    if frame.cdl is .Some(done) { gb_cdl_take(mut port.state, done) }
 }
 
 priv fn grade_board_port_job(port: GradeBoardPort, request: GbRequest) -> GbJob {
@@ -736,7 +748,7 @@ priv fn grade_board_port_unsent(mut port: GradeBoardPort, job: GbJob) {
         .Show { .. } => {}
         .Open { .. } => { port.state.asked = false }
         // Told again with the next pass.
-        .Look { .. } => {}
+        .Look { .. } | .Cdl { .. } => {}
         .Send { order, .. } => gb_answer(mut port.state, .Refused { token: order.token,
             why: "The session is busy. Nothing was sent; try again. / La sesión está ocupada. No se envió nada; repite." })
     }

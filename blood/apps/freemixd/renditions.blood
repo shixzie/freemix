@@ -10,8 +10,8 @@ namespace freemixd_main
 // `Sinks.pump`, `poll_renditions`, `publish_renditions`.
 //
 // A rendition that fails is taken off the master playlist and its encoder is
-// killed; the rest go on. It returns with the next take. Only when none is
-// left does the target fail.
+// killed; the rest go on, and it returns at the start of a later segment (see
+// renditions_return.blood). Only when none is left does the target fail.
 
 priv const RENDITION_STOP_MS: u64 = 18_000
 priv const RENDITION_SAMPLE_MS: u64 = 1000
@@ -29,7 +29,7 @@ pub struct RenditionRungReport {
     pub height: u64
     pub video_kbps: u64
     pub audio_kbps: u64
-    /// off, starting, live, congested, draining, finished or failed.
+    /// off, starting, returning, live, congested, draining, finished or failed.
     pub state: str = "off"
     pub reason: Option<str> = .None
     /// On the master playlist now.
@@ -40,6 +40,10 @@ pub struct RenditionRungReport {
     pub ticks: u64 = 0
     pub queued: u64 = 0
     pub encoded: u64 = 0
+    /// As declared, from the segments listed at the time.
+    pub average_bps: u64 = 0
+    /// Encoders started for it after the first of this take.
+    pub restarts: u64 = 0
 }
 
 @derive(Eq, Show, std.Json)
@@ -87,6 +91,11 @@ priv struct RenditionRun {
     /// By rung: what the master playlist says of it, once it has played.
     variants: Vec<Option<freemix.live_web.RenditionVariant>> = []
     misses: Vec<u64> = []
+    returns: Vec<RungReturn> = []
+    /// Observed `output_retries` of the show.
+    retries_seen: u64 = 0
+    /// The master playlist on disk.
+    master: str = ""
     /// Rungs on the master playlist on disk.
     published: Vec<u64> = []
     /// Every rendition failed, so the master playlist must go.
@@ -181,9 +190,12 @@ priv fn open_rendition(mut r: RenditionRun, now_ms: u64)
         r.segments = 0
         r.variants = []
         r.misses = []
+        r.returns = []
+        r.master = ""
         for _ in 0..r.plan.ladder.rungs.len() {
             r.variants.push(.None)
             r.misses.push(0)
+            r.returns.push(RungReturn {})
         }
         return
     }
@@ -222,6 +234,7 @@ priv fn sync_renditions(mut desk: RenditionDesk, show: freemix.engine.ShowState,
             // A take still waiting for its first picture is as good as new.
             if !wanted || r.group is .Some(_) { halt_rendition(mut r, false, now_ms) }
         }
+        retry_rendition(mut r, show, now_ms)
         open_rendition(mut r, now_ms)
     }
 }
@@ -350,7 +363,7 @@ priv fn miss_rendition(mut r: RenditionRun, mut g: freemix.live_sink.RenditionGr
     needs { freemix.live_sink.Sinks } {
     r.misses[i] += 1
     let limit = RENDITION_READY_MS + r.plan.ladder.seconds * 3000
-    let gone = if r.variants[i] is .None { now_ms.saturating_sub(r.opened_ms) >= limit } else { r.misses[i] >= RENDITION_MISSES }
+    let gone = if r.variants[i] is .None { now_ms.saturating_sub(std.num.max<u64>(r.opened_ms, r.returns[i].since_ms)) >= limit } else { r.misses[i] >= RENDITION_MISSES }
     if gone { g.evict(i, .Unusable) }
 }
 
@@ -361,16 +374,20 @@ priv fn rendition_variant(l: freemix.live_sink.RenditionLadder, i: u64, s: freem
     freemix.live_web.RenditionVariant {
         rung: i, width: rung.width, height: rung.height, fps_num: l.fps_num, fps_den: l.fps_den,
         // A hardware encoder may exceed the rate it was given.
-        bandwidth_bps: std.num.max<u64>(peak, s.measured_bps), average_bps: average, codecs: s.codecs.clone(),
+        bandwidth_bps: std.num.max<u64>(peak, std.num.max<u64>(s.measured_bps, s.peak_bps)),
+        average_bps: if s.average_bps > 0 { std.num.min<u64>(s.average_bps, peak) } else { average }, codecs: s.codecs.clone(),
+        kind: rendition_kind(rung),
     }
 }
 
 /// The rung most others agree with, and the lowest of those. A single odd one
 /// can then never cost the others their place.
-priv fn rendition_lead(samples: [(u64, freemix.live_web.RenditionSample)], tolerance: u64) -> u64 {
+priv fn rendition_lead(samples: [(u64, freemix.live_web.RenditionSample)], tolerance: u64, sound: Option<u64> = .None) -> u64 {
     let best = 0u64
     let most = 0u64
     for i in 0..samples.len() {
+        // Cut between any two blocks of sound, so it cannot set the measure.
+        if sound == .Some(samples[i].0) && samples.len() > 1 { continue }
         let agree = 0u64
         for (_, other) in samples { if freemix.live_web.renditions_aligned(samples[i].1, other, tolerance) { agree += 1 } }
         if agree > most {
@@ -392,7 +409,7 @@ priv fn sample_renditions(mut r: RenditionRun, mut g: freemix.live_sink.Renditio
         let i = row.rung
         if row.end is .Some(_) { continue }
         let seen: Option<freemix.live_web.RenditionSample> = if row.directory_id is .Some(id) {
-            freemix.live_web.rendition_sample(root.path, root.identity, i, id)
+            freemix.live_web.rendition_sample(root.path, root.identity, i, id, rendition_kind(ladder.rungs[i]))
         } else { .None }
         match move seen {
             .Some(sample) => samples.push((i, move sample)),
@@ -400,21 +417,28 @@ priv fn sample_renditions(mut r: RenditionRun, mut g: freemix.live_sink.Renditio
         }
     }
     if samples.is_empty() { return }
-    let lead = samples[rendition_lead(samples, tolerance)].1.clone()
+    let sound: Option<u64> = if ladder.rungs[0].parts() == .Sound { .Some(0) } else { .None }
+    let lead = samples[rendition_lead(samples, tolerance, sound)].1.clone()
     r.segments = lead.durations_ns.len()
     r.target_ms = lead.target_duration_ms
     for (i, sample) in samples {
-        if !freemix.live_web.renditions_aligned(lead, sample, tolerance) {
+        // Two blocks of 1024 samples at the segment's ends, and a late start's frame.
+        let off = if sound == .Some(i) { tolerance * 2 + 45_000_000 } else { tolerance }
+        if !freemix.live_web.renditions_aligned(lead, sample, off) {
             g.evict(i, .Misaligned)
             continue
         }
         r.misses[i] = 0
-        if r.variants[i] is .None { r.variants[i] = .Some(rendition_variant(ladder, i, sample)) }
+        if r.variants[i].take() is .Some(v) {
+            measure_variant(mut v, sample)
+            r.variants[i] = .Some(move v)
+        } else { r.variants[i] = .Some(rendition_variant(ladder, i, sample)) }
     }
 }
 
-/// Rewrites the master playlist when its list of renditions changes. The first
-/// one waits until every live rendition can be played.
+/// Rewrites the master playlist when its renditions or their rates change. The
+/// first one waits until every live rendition can be played; later, one that
+/// returns is added when it can.
 priv fn write_renditions(mut r: RenditionRun, g: freemix.live_sink.RenditionGroup, root: ViewerRoot) -> bool needs { std.sys.Fs } {
     let list: Vec<freemix.live_web.RenditionVariant> = []
     let rungs: Vec<u64> = []
@@ -423,12 +447,14 @@ priv fn write_renditions(mut r: RenditionRun, g: freemix.live_sink.RenditionGrou
         if r.variants[row.rung] is .Some(v) {
             list.push(v.clone())
             rungs.push(row.rung)
-        } else { return true }
+        } else if r.published.is_empty() { return true }
     }
-    if rungs.is_empty() || rungs == r.published { return true }
+    if rungs.is_empty() { return true }
     let .Some(text) = freemix.live_web.rendition_master(list) else { return false }
+    if text == r.master { return true }
     if !freemix.live_web.publish_renditions_master(root.path, root.identity, text) { return false }
     r.published = move rungs
+    r.master = text
     true
 }
 
@@ -457,6 +483,7 @@ priv fn publish_renditions(mut desk: RenditionDesk, now_ms: u64)
                 if now_ms >= r.sample_ms {
                     r.sample_ms = now_ms.saturating_add(RENDITION_SAMPLE_MS)
                     sample_renditions(mut r, mut g, root, now_ms)
+                    return_renditions(mut r, mut g, root, now_ms)
                 }
                 if !write_renditions(mut r, g, root) { fault = .Some("storage") }
             }
@@ -523,11 +550,13 @@ priv fn rendition_rung_report(r: RenditionRun, i: u64) -> RenditionRungReport {
     }
     if i < r.variants.len() && r.variants[i] is .Some(v) {
         out.bandwidth_bps = v.bandwidth_bps
+        out.average_bps = v.average_bps
         out.codecs = .Some(v.codecs.clone())
     }
     if i >= r.rows.len() { return move out }
     let row = r.rows[i].clone()
     out.ticks = row.ticks
+    out.restarts = row.restarts
     let failed = false
     if row.end is .Some(end) {
         out.reason = .Some(rendition_reason(end))
@@ -538,6 +567,7 @@ priv fn rendition_rung_report(r: RenditionRun, i: u64) -> RenditionRungReport {
         .Draining => if failed { "failed" } else { "draining" },
         .Ended => if row.complete || (!failed && row.ticks == 0) { "finished" } else { "failed" },
     }
+    if row.returning { out.state = "returning" }
     if row.sink is .Some(st) {
         if row.phase == .Live && st.phase == .Stalled { out.state = "congested" }
         out.queued = st.queued_frames
@@ -597,6 +627,14 @@ priv fn rendition_destinations(desk: RenditionDesk) -> Vec<DestinationStatus> {
         if rendition_wants(r) && !r.published.is_empty() && r.free_bytes is .Some(free) {
             d.local = .Some(freemix.protocol.StreamLocalStatus {
                 segments: r.segments.to_u32(), target_duration_ms: r.target_ms.to_u32(), free_bytes: free,
+            })
+        }
+        for i in 0..r.plan.ladder.rungs.len() {
+            let rung = rendition_rung_report(r, i)
+            d.renditions.push(freemix.protocol.StreamRendition {
+                rung: i.to_u32(), width: rung.width.to_u32(), height: rung.height.to_u32(),
+                state: freemix.protocol.StreamRenditionState.from_token(rung.state) ?? .Failed, published: rung.published,
+                bandwidth_bps: rung.bandwidth_bps, average_bps: rung.average_bps, restarts: rung.restarts.to_u32(),
             })
         }
         out.push(move d)

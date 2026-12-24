@@ -1,0 +1,182 @@
+namespace freemix.browser
+
+// The DevTools protocol over a pipe: JSON messages that each end in a zero
+// byte. Pages choose much of what is inside them, such as addresses, so every
+// message is bounded before it is kept and read with a depth limit. Anything
+// malformed ends the engine; anything merely unknown is passed over.
+
+/// What Chromium said, reduced to what the engine acts on.
+@derive(Eq)
+priv enum CdpNote {
+    /// The answer to command `id`. `failed` when Chromium refused it.
+    Answer { id: u64, failed: bool, target: str, session: str, loader: str, script: str, error: str }
+    /// A request held before it is sent, or a document's response when `status` is given.
+    Paused { request: str, url: str, frame: str, document: bool, redirected: bool, status: Option<u64> }
+    /// `data` is a range of the message: base64 of a PNG.
+    Screen { ack: u64, from: u64, to: u64 }
+    Navigated { frame: str, loader: str, url: str }
+    Loaded { session: str }
+    /// A frame or worker of the page in another process.
+    Attached { session: str, target: str, kind: str }
+    TargetSeen { target: str, kind: str }
+    Dialog { session: str, before_unload: bool }
+    Crashed { target: str }
+    Other
+}
+
+priv const CDP_MESSAGE_BYTES: u64 = 4_194_304
+priv const CDP_DEPTH: u64 = 64
+/// The longest address the host would take, and what Chromium puts around it.
+priv const CDP_TEXT_BYTES: u64 = 16_384
+
+/// Splits the pipe into messages.
+priv struct CdpInbox {
+    bytes: Vec<u8> = []
+    /// Bytes of the unfinished message that hold no zero byte.
+    seen: u64 = 0
+    /// Longest message kept. A picture needs more than the rest.
+    limit: u64 = CDP_MESSAGE_BYTES
+    /// The rest of a message that was too long.
+    skipping: bool = false
+    dropped: u64 = 0
+}
+
+/// A picture of `width` x `height` as base64 is never larger than this.
+priv fn cdp_limit(width: u64, height: u64) -> u64 { CDP_MESSAGE_BYTES + (width * height * 4 + height) / 3 * 4 }
+
+priv fn cdp_push(mut box: CdpInbox, bytes: [u8]) {
+    let from: u64 = 0
+    if box.skipping {
+        let end = std.bytes.find(bytes, 0, bytes.len(), b"\0")
+        if end == bytes.len() { return }
+        box.skipping = false
+        from = end + 1
+    }
+    box.bytes.push_bytes(bytes[from..])
+}
+
+/// The next whole message without its zero byte.
+priv fn cdp_next(mut box: CdpInbox) -> Option<Vec<u8>> {
+    let end = std.bytes.find(box.bytes, box.seen, box.bytes.len(), b"\0")
+    if end < box.bytes.len() {
+        let whole = box.bytes[0..end].to_vec()
+        box.bytes.consume(end + 1)
+        box.seen = 0
+        if whole.len() > box.limit {
+            box.dropped += 1
+            return .Some([])
+        }
+        return .Some(move whole)
+    }
+    box.seen = box.bytes.len()
+    if box.seen > box.limit {
+        box.bytes.clear()
+        box.seen = 0
+        box.skipping = true
+        box.dropped += 1
+        return .Some([])
+    }
+    .None
+}
+
+priv fn cdp_text(n: std.json.DocNode, key: str) -> str {
+    let .Some(v) = n.get(key) else { return "" }
+    let text = v.as_str() ?? ""
+    if text.len() > CDP_TEXT_BYTES { "" } else { text }
+}
+
+priv fn cdp_flag(n: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = n.get(key) else { return false }
+    v.as_bool() ?? false
+}
+
+priv fn cdp_number(n: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(v) = n.get(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn cdp_answer(root: std.json.DocNode, id: u64) -> CdpNote {
+    let failed = root.get("error").is_some()
+    let .Some(r) = root.get("result") else {
+        return .Answer { id, failed: true, target: "", session: "", loader: "", script: "", error: "" }
+    }
+    .Answer {
+        id, failed, target: cdp_text(r, "targetId"), session: cdp_text(r, "sessionId"), loader: cdp_text(r, "loaderId"),
+        script: cdp_text(r, "identifier"), error: cdp_text(r, "errorText"),
+    }
+}
+
+/// Where `part` lies in `whole`, of which it is a view.
+priv fn cdp_picture(message: [u8], root: std.json.DocNode) -> Option<(u64, u64)> {
+    let .Some(data) = root.get("data") else { return .None }
+    let raw = data.raw_bytes()
+    // The value is the message's own text. Base64 needs no escapes.
+    let at = std.bytes.find(message, 0, message.len(), b"\"data\":\"")
+    if at == message.len() || raw.len() < 2 { return .None }
+    let from = at + 8
+    let to = from + raw.len() - 2
+    if to >= message.len() || message[to] != '"' { return .None }
+    .Some((from, to))
+}
+
+priv fn cdp_note(message: [u8]) -> CdpNote fails { BrowserFault } {
+    let options = std.json.ParseOptions { max_depth: CDP_DEPTH }
+    let doc = std.json.Doc.parse_bytes_with(message, options) catch { _ => fail BrowserFault.Protocol }
+    let root = doc.root()
+    if !root.is_object() { fail BrowserFault.Protocol }
+    if cdp_number(root, "id") is .Some(id) { return cdp_answer(root, id) }
+    let method = cdp_text(root, "method")
+    let session = cdp_text(root, "sessionId")
+    let .Some(p) = root.get("params") else { return .Other }
+    match method {
+        "Page.screencastFrame" => {
+            let .Some(ack) = cdp_number(p, "sessionId") else { return .Other }
+            let .Some((from, to)) = cdp_picture(message, p) else { return .Other }
+            .Screen { ack, from, to }
+        }
+        "Fetch.requestPaused" => {
+            let request = cdp_text(p, "requestId")
+            if request.is_empty() { fail BrowserFault.Protocol }
+            // An address too long to keep is empty here, and refused later.
+            let url = match p.get("request") { .Some(r) => cdp_text(r, "url"), .None => "" }
+            let kind = cdp_text(p, "resourceType")
+            let status = cdp_number(p, "responseStatusCode")
+            // A failed response has a reason and no status.
+            if status.is_none() && p.get("responseErrorReason").is_some() { status = .Some(0) }
+            .Paused {
+                request, url, frame: cdp_text(p, "frameId"), document: kind == "Document",
+                redirected: p.get("redirectedRequestId").is_some(), status,
+            }
+        }
+        "Page.frameNavigated" => {
+            let .Some(f) = p.get("frame") else { return .Other }
+            if f.get("parentId").is_some() { return .Other }
+            .Navigated { frame: cdp_text(f, "id"), loader: cdp_text(f, "loaderId"), url: cdp_text(f, "url") }
+        }
+        "Page.loadEventFired" => .Loaded { session },
+        "Target.attachedToTarget" => {
+            let .Some(t) = p.get("targetInfo") else { return .Other }
+            .Attached { session: cdp_text(p, "sessionId"), target: cdp_text(t, "targetId"), kind: cdp_text(t, "type") }
+        }
+        "Target.targetCreated" => {
+            let .Some(t) = p.get("targetInfo") else { return .Other }
+            .TargetSeen { target: cdp_text(t, "targetId"), kind: cdp_text(t, "type") }
+        }
+        "Target.targetCrashed" => .Crashed { target: cdp_text(p, "targetId") },
+        "Page.javascriptDialogOpening" => .Dialog { session, before_unload: cdp_text(p, "type") == "beforeunload" },
+        _ => .Other,
+    }
+}
+
+/// One command. `params` is JSON text of our own making.
+priv fn cdp_command(id: u64, method: str, params: str, session: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("{\"id\":${id},\"method\":\"${method}\",\"params\":")
+    out.push_str(if params.is_empty() { "{}" } else { params })
+    if !session.is_empty() { out.push_str(",\"sessionId\":${std.json.encode(session.clone())}") }
+    out.push_str("}")
+    out.push_byte(0)
+    out
+}
+
+priv fn cdp_quote(text: str) -> str { std.json.encode(text.clone()) }

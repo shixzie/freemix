@@ -40,7 +40,7 @@ priv fn prior_bus(bank: BusPictures, frame: u64) -> [HeldBus] from { bank } {
     bank.current[0..0]
 }
 
-priv fn bus_picture(bank: BusPictures, c: Canvas, feed: freemix.model.MixFeed) -> freemix.types.RawVideo fails { VideoError } {
+priv fn bus_picture(bank: BusPictures, c: Canvas, feed: freemix.model.MixFeed) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     for held in prior_bus(bank, c.frame) {
         if held.feed == feed { return held_codes(c, held.picture)? }
     }
@@ -56,7 +56,7 @@ priv fn bus_bytes(bank: BusPictures) -> u64 {
 priv fn capture_bus(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], feed: freemix.model.MixFeed,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let d = project.settings.video.dims
     let c = begin(mut cache, show, project, d.width, d.height)?
     let .Some(main) = show.switcher.mix(1) else { fail VideoError.MissingBus }
@@ -77,7 +77,7 @@ priv fn capture_bus(
 priv fn capture_feed(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], feed: freemix.model.MixFeed, deep: bool,
-) -> HeldImage needs { Raster } fails { VideoError } {
+) -> HeldImage needs { Raster, Bands } fails { VideoError } {
     if capture_held(mut cache, show, project, sources, .Feed(feed), deep)? is .Some(image) { return move image }
     .Codes(capture_bus(mut cache, show, project, sources, feed)?)
 }
@@ -124,7 +124,7 @@ priv fn mark_bus_feeds(
 priv fn keep_buses(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
-) needs { Raster } {
+) needs { Raster, Bands } {
     let wanted: Vec<freemix.model.MixFeed> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }

@@ -10,6 +10,17 @@ pub fn is_operator_file(path: str) -> bool {
     true
 }
 
+/// Whether `file`, which `path` led to, is still that place and `opened`
+/// stands under `name` beside it. Checked through the open file, so that a
+/// folder or link exchanged after the first look is noticed.
+priv fn still_operator_place(path: str, file: str, name: str, opened: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let .Ok(again) = (try operator_file_path(path)) else { return false }
+    let .Ok(own) = (try std.sys.Fs.stat_fd(opened)) else { return false }
+    let .Ok(named) = (try std.sys.Fs.lstat(name)) else { return false }
+    // Without identities, as on some network disks, the names have to do.
+    again == file && own.kind == .File && named.kind == .File && own.file_id() == named.file_id() && own.dev == named.dev
+}
+
 /// Resolve the directory once. Never follow a link at the destination itself.
 /// A renamed project can still be recognized by its document.
 pub fn operator_file_path(path: str) -> str needs { std.sys.Fs } fails { WorkflowFault } {

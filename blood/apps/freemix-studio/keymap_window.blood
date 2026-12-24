@@ -37,7 +37,7 @@ priv struct KeymapPage {
 }
 
 /// `extra` adds menu keys that `keymap_menus` does not know.
-priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> KeymapPage needs { OutputKit } {
+priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> KeymapPage needs { OutputKit, StudioWords } {
     let made: Vec<(i64, Ref, str)> = []
     let faces: Vec<Face> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
@@ -129,7 +129,7 @@ priv fn read_keymap(mut p: KeymapPage) needs { OutputKit } {
 }
 
 // Popup choices follow the form, so filling one never changes a choice.
-priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit } {
+priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit, StudioWords } {
     let d = p.form.draft.clone()
     put_field(p.name, d.name)
     OutputKit.set_state(p.enabled, if d.enabled { 1 } else { 0 })
@@ -164,7 +164,7 @@ priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit } {
     put_field(p.script, a.script)
 }
 
-priv fn retitle(mut p: KeymapPage, tag: i64, english: str) needs { OutputKit } {
+priv fn retitle(mut p: KeymapPage, tag: i64, english: str) needs { OutputKit, StudioWords } {
     let title = guide_label(english, p.lang)
     let i = (tag - KM_FIRST).to_u64()
     if p.titles[i] == title { return }
@@ -172,7 +172,7 @@ priv fn retitle(mut p: KeymapPage, tag: i64, english: str) needs { OutputKit } {
     OutputKit.title(p.buttons[i], words(title))
 }
 
-priv fn paint_keymap_rows(mut p: KeymapPage, s: KeymapSource) needs { OutputKit } {
+priv fn paint_keymap_rows(mut p: KeymapPage, s: KeymapSource) needs { OutputKit, StudioWords } {
     tool_line(mut p.summary, keymap_summary(s))
     for i in 0..KM_ROWS {
         let row = row_on_line(p.form, s, i)
@@ -206,7 +206,7 @@ priv fn paint_keymap_rows(mut p: KeymapPage, s: KeymapSource) needs { OutputKit 
 }
 
 /// Call each pass while the page is visible.
-priv fn paint_keymap(mut p: KeymapPage, s: KeymapSource, now: u64) needs { OutputKit } {
+priv fn paint_keymap(mut p: KeymapPage, s: KeymapSource, now: u64) needs { OutputKit, StudioWords } {
     read_keymap(mut p)
     sync_form(mut p.form, s, now)
     write_keymap(mut p, s)
@@ -251,7 +251,7 @@ priv fn paint_keymap(mut p: KeymapPage, s: KeymapSource, now: u64) needs { Outpu
 }
 
 /// For every tag from KM_FIRST to KM_LAST while the page is visible.
-priv fn keymap_button(mut p: KeymapPage, s: KeymapSource, tag: i64, now: u64) -> Option<KeymapRequest> needs { OutputKit } {
+priv fn keymap_button(mut p: KeymapPage, s: KeymapSource, tag: i64, now: u64) -> Option<KeymapRequest> needs { OutputKit, StudioWords } {
     read_keymap(mut p)
     let request = press_form(mut p.form, s, tag, now, p.menus)
     write_keymap(mut p, s)
@@ -260,7 +260,7 @@ priv fn keymap_button(mut p: KeymapPage, s: KeymapSource, tag: i64, now: u64) ->
 
 /// Give this every key-down and extra mouse button of the window before
 /// `sendEvent:`, on every page. Send the event on only for `Pass`.
-priv fn keymap_key(mut p: KeymapPage, s: KeymapSource, press: KeyPress, scope: Option<str>, now: u64) -> KeyAnswer needs { OutputKit } {
+priv fn keymap_key(mut p: KeymapPage, s: KeymapSource, press: KeyPress, scope: Option<str>, now: u64) -> KeyAnswer needs { OutputKit, StudioWords } {
     let recording = p.form.recording_until > 0
     if recording { read_keymap(mut p) }
     let answer = key_form(mut p.form, s, press, scope, now, p.menus)

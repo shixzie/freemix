@@ -16,6 +16,10 @@ pub struct Config {
     /// instead authenticates each request using Authorization: Bearer.
     /// Never an Admin, which no unauthenticated connection may be.
     pub trusted_vmix: Option<freemix.ingress.CallerContext> = .None
+    /// A second role of the same listener, asked only for a function that the
+    /// first may not carry out. The authority checks each on its own, so
+    /// together they may no more than either. Never an Admin.
+    pub trusted_vmix_also: Option<freemix.ingress.CallerContext> = .None
     pub max_connections: u64 = 64
     pub max_pending_bytes: u64 = 4_194_304
 }
@@ -50,7 +54,8 @@ priv fn offer_status(link: ControlLink, message: freemix.protocol.ServerMessage,
 /// poll_once returns the number of remaining sockets across all listeners.
 /// Control clients send `Bearer <token>\n` (1–256 graphic ASCII bytes)
 /// before their normal protocol handshake. No extra success line is sent.
-/// Status exposes GET /health and /ready; vMix HTTP exposes GET /api/.
+/// Status exposes GET /health and /ready, with the role of vMix TCP clients;
+/// vMix HTTP exposes GET /api/.
 ///
 /// WebSocket control sessions arrive from the host's own HTTP listener:
 /// `upgrade` authorizes the request and admits the session, then exactly one
@@ -69,6 +74,10 @@ pub service SessionIo {
     /// Takes the socket in every case, closing it if the ticket is unknown.
     /// `early` is whatever the client sent behind its upgrade request.
     fn adopt(ticket: u64, move socket: std.os.Fd, early: [u8], now_ms: u64) -> bool
+    /// Opens the session of a client from `ControlDoor`; see `seat_callers`.
+    fn seat(caller: DoorCaller, now_ms: u64) -> Seating
+    /// How many more WebSocket sessions there is room for.
+    fn web_room() -> u64
     /// False when the ticket is unknown: the host closes its stream.
     fn attach(ticket: u64, early: [u8], now_ms: u64) -> bool
     /// Delivers bytes read from an attached stream, and returns how many more
@@ -136,6 +145,18 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
         if !started { close_socket(raw) }
         started
     }
+
+    fn seat(caller: DoorCaller, now_ms: u64) -> Seating {
+        // One blocking read would stop every session.
+        let socket = std.os.from_raw(caller.raw)
+        let ready = try std.sys.Net.set_nonblocking(socket, true)
+        let raw = std.os.into_raw(move socket)
+        let seating = if ready.is_ok() { state.with { mut s => seat_web(mut s, caller, now_ms) } } else { Seating.Refused }
+        if seating == .Refused { close_socket(raw) }
+        seating
+    }
+
+    fn web_room() -> u64 { state.with { s => web_room_of(s) } }
 
     fn attach(ticket: u64, early: [u8], now_ms: u64) -> bool {
         state.with { mut s => start_web(mut s, ticket, .None, early, now_ms) }
@@ -209,6 +230,7 @@ priv fn mount(mut s: LoopState, kind: Kind, requested: Option<u16>) -> Option<u1
 }
 
 priv fn vmix_trust(config: Config) -> bool {
+    if config.trusted_vmix_also is .Some(other) && other.role == .Admin { return false }
     match config.trusted_vmix {
         .Some(caller) => caller.role != .Admin,
         .None => false,
@@ -278,6 +300,12 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     // Process all commands before broadcasting so earlier readers see
     // changes from later sockets during the same poll.
     for peer in mut s.peers {
+        // As from vMix, the greeting comes alone. Clients such as Companion
+        // throw away whatever arrives in one piece with it.
+        if peer.kind == .Vmix && !peer.greeted {
+            peer.greeted = true
+            continue
+        }
         if !peer.closing && !receive(mut peer, config, mut s.vmix, mut s.sequence, now) {
             peer.drop_now = true
         }
@@ -287,7 +315,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     let cache = PageCache { after: 0, page: .None }
     let shared = VmixShared { state: .None }
     while s.peers.try_remove(0) is .Some(peer) {
-        if !peer.drop_now && publish(mut peer, now, config.trusted_vmix, mut cache, mut s.vmix, mut shared) && flush(mut peer, now) {
+        if !peer.drop_now && publish(mut peer, now, config, mut cache, mut s.vmix, mut shared) && flush(mut peer, now) {
             kept.push(peer)
         } else {
             release(peer, peer.reason)

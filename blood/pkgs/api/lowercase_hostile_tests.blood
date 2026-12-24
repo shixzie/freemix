@@ -1,0 +1,20 @@
+namespace freemix.api
+
+// These names come from whoever connects, before any sign-in, and were once put together from single
+// bytes by something that takes ASCII only: one accent ended the daemon.
+
+test "hostile: a web request may name a header in any script" {
+    let .Some(r) = parse_gateway_request("GET /health HTTP/1.1\r\nX-Café: Olé\r\nHOST: a\r\n\r\n") else { assert false; return }
+    assert r.headers[0].name == "x-café" && r.headers[0].value == "Olé" && r.headers[1].name == "host"
+}
+
+test "hostile: vMix arguments in any script are read or refused" {
+    assert vmix_ascii_lower("C:\\Vidéos\\Año.MP4") == "c:\\vidéos\\año.mp4"
+    assert vmix_parse_transition_effect("Fundido é") is .None && vmix_parse_transition_effect("Alpha_Fade") is .Some(_)
+    assert (try vmix_bus_of("É")).is_err()
+}
+
+test "hostile: a certificate may name a host in any script" {
+    let leaf = CertLeafNames { dns_names: ["Estación.Example.", "*.Example"], addresses: [], not_before_ms: 0, not_after_ms: 0 }
+    assert !cert_host_covers(leaf, "studio") && cert_host_covers(leaf, "ESTACIóN.example")
+}

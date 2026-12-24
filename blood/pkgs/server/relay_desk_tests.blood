@@ -1,0 +1,33 @@
+namespace freemix.server
+
+priv const RDS_CODE: str = "01234567-89abcdef-01234567-89abcdef-01234567-89abcdef-01234567-89abcdef"
+
+priv layer RelayDeskFake: ProductionHost needs { ProductionHost } {
+    fn relay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.RelayDeskRequest)
+        -> Option<Result<freemix.protocol.RelayDeskMessage, freemix.protocol.CommandResult>> {
+        assert !caller.web && caller.role == .Admin
+        .Some(.Ok(freemix.protocol.RelayDeskMessage { server: pds_server(request.request_id), request_id: request.request_id.clone(), code: RDS_CODE }))
+    }
+    ..
+}
+
+test "relay desk: only a native administrator reaches it, and no other session is ever sent its list" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } { provide { RelayDeskFake } {
+        for web in [false, true] {
+            for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Audio, .Replay, .Viewer] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                core.sessions[0].web = web
+                let _ = take_outbound(mut core, id)
+                let ok = !web && role == .Admin
+                for action in [freemix.protocol.RelayDeskAction.List, .Revoke { node: "edit", code: RDS_CODE }] {
+                    let ask: freemix.protocol.ClientMessage = .RelayDeskRequest(freemix.protocol.RelayDeskRequest { request_id: "q", action: action.clone() })
+                    assert (dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1).outcome == .Handled) == ok
+                    assert take_outbound(mut core, id).lines[0].contains(RDS_CODE) == ok
+                }
+                let page = freemix.protocol.RelayDeskMessage { server: pds_server("q"), request_id: "q", code: RDS_CODE }
+                assert (try session_record(.RelayDesk(page), role, web)).is_ok() == ok
+            }
+        }
+    } }
+}

@@ -131,8 +131,9 @@ priv fn play(p: Plan) needs { freemix.live_source.Sources, std.sys.Clock, std.sy
         let word = state_word(b.state)
         if word != before {
             let gap = if b.state == .Playing && lost_at is .Some(at) { " after=${(std.sys.Clock.now() - at) / MS}ms" } else { "" }
-            // Every second tick may wait in a stream that comes in bursts; that is no news.
-            if !(before == "Buffering" && ticks > 0 && gap.is_empty()) || word.starts_with("Fail") { say("t=${ms}ms ${word}${gap}") }
+            // A short wait is an underrun, which the last line counts.
+            let brief = ticks > 0 && (word == "Buffering" || b.state == .Playing && lost_at is .Some(at) && std.sys.Clock.now() - at < 300 * MS)
+            if !brief { say("t=${ms}ms ${word}${gap}") }
             lost_at = if b.state == .Playing { .None } else { .Some(lost_at ?? std.sys.Clock.now()) }
             before = word
         }

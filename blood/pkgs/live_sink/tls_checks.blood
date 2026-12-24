@@ -1,0 +1,80 @@
+namespace freemix.live_sink
+
+// What the installed FFmpeg really checks of a TLS server. `tls_verify` alone
+// says little:
+//
+// - Up to 7.1 the rtsp reader opens its connection without any TLS option, so
+//   an `rtsps://` source may have any certificate (`ff_rtsp_connect` in
+//   rtsp.c). FFmpeg 8.0 declares the options on the reader and hands them on.
+// - Up to 7.1 a build with OpenSSL checks who signed the certificate but not
+//   whose it is, for every protocol (`tls_open` in tls_openssl.c). 8.0 does.
+//
+// Both are read from what FFmpeg says of itself, so a newer one needs no
+// change here, and an answer that is not understood counts as unchecked.
+
+@derive(Copy, Eq, Show)
+pub struct TlsChecks {
+    /// The certificate must belong to the host that was asked for.
+    pub names: bool = false
+    /// `rtsps://` honours `tls_verify` at all.
+    pub rtsps: bool = false
+}
+
+/// The first number after `libavformat` in the version text.
+priv fn avformat_major(version: str) -> u64 {
+    let at = std.text.find(version, "libavformat") ?? version.len()
+    let n = 0u64
+    let digits = 0u64
+    for i in at..version.len() {
+        let b = version.byte(i)
+        if b == '\n' || digits > 5 { break }
+        if b >= '0' && b <= '9' {
+            n = n * 10 + (b - '0').to_u64()
+            digits += 1
+        } else if digits > 0 { break }
+    }
+    n
+}
+
+/// From `ffmpeg -version` and `ffmpeg -h demuxer=rtsp`.
+priv fn tls_checks_of(version: str, rtsp_help: str) -> TlsChecks {
+    let major = avformat_major(version)
+    let names = major > 0 && (!version.contains("--enable-openssl") || major >= 62)
+    TlsChecks { names, rtsps: names && listed_option(rtsp_help, "-tls_verify") }
+}
+
+/// Whether a line of an option listing starts with `name`.
+priv fn listed_option(text: str, name: str) -> bool {
+    for line in std.text.split(text, "\n") {
+        let words = std.text.split(std.text.trim(line), " ")
+        if words.len() > 1 && words[0] == name { return true }
+    }
+    false
+}
+
+/// Whether a direct copy may open this address. One without TLS promises
+/// nothing and is not refused here.
+pub fn TlsChecks.allows(c: TlsChecks, url: str) -> bool {
+    if url.starts_with("rtsps://") { return c.names && c.rtsps }
+    if url.starts_with("https://") {
+        // The hls reader hands no TLS option to its requests for segments, in 8.1 either.
+        let path = std.text.ascii_lower_str(url)
+        return c.names && !path.contains(".m3u")
+    }
+    if url.starts_with("rtmps://") { return c.names }
+    true
+}
+
+/// Never holds the address.
+pub fn tls_refusal(url: str) -> str {
+    if url.starts_with("rtsps://") { "an FFmpeg that checks rtsps certificates (8.0 or newer)" }
+    else { "an FFmpeg that checks the server's name in its certificate (8.0 or newer, or built with GnuTLS)" }
+}
+
+/// Runs FFmpeg twice, each for at most ten seconds.
+priv fn probe_tls(ffmpeg: str) -> TlsChecks
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { SinkError } {
+    let version = query(ffmpeg, ["-hide_banner", "-version"])?
+    let help = query(ffmpeg, ["-hide_banner", "-h", "demuxer=rtsp"])?
+    if version.ok && help.ok { tls_checks_of(version.text, help.text) } else { TlsChecks {} }
+}

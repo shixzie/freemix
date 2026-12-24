@@ -159,6 +159,7 @@ priv struct WebrtcTrack {
 /// No `Show`: it holds keys.
 pub struct WebrtcSession {
     priv answer: str
+    priv offered_at: Vec<WebrtcHostAddress>
     priv ice: IceLiteAgent
     priv dtls: DtlsServer
     priv dtls_peer: Option<RtcAddress>
@@ -179,7 +180,8 @@ pub struct WebrtcSession {
 pub fn WebrtcSession.accept(
     offer: str, config: WebrtcSessionConfig, secrets: WebrtcSessionSecrets, move identity: DtlsIdentity, move entropy: DtlsEntropy, now_ms: u64,
 ) -> WebrtcSession fails { WebrtcSdpError } {
-    let offered = WebrtcSdp.parse(offer)?
+    let (usable, offered_at) = webrtc_usable_offer(offer)
+    let offered = WebrtcSdp.parse(usable)?
     // The guest must open the handshake: this side has no DTLS client.
     if offered.media[0].setup == .Passive { fail WebrtcSdpError.InvalidAnswerSetup }
     if config.addresses.is_empty() || config.addresses.len() > WEBRTC_MAX_CANDIDATES_PER_SECTION { fail WebrtcSdpError.InvalidCandidate }
@@ -221,12 +223,35 @@ pub fn WebrtcSession.accept(
     WebrtcSession {
         // RFC 8839 §5.3. The description type has no field for it, since no guest may be lite.
         answer: answer.render().replace("a=ice-options:trickle\r\n", "a=ice-lite\r\na=ice-options:trickle\r\n"),
-        ice: IceLiteAgent.new(secrets.ice, offered.ice().ufrag),
+        offered_at, ice: IceLiteAgent.new(secrets.ice, offered.ice().ufrag),
         dtls: DtlsServer.new(move identity, offered.fingerprint(), move entropy),
         dtls_peer: .None, contexts: [], bundle, tracks, receptions: [], unix_ms_at_zero: config.unix_ms_at_zero,
         give_up_at: now_ms + WEBRTC_CONNECT_MS, heard_ms: now_ms, report_at: 0, ended: .None, stats: WebrtcSessionStats {},
     }
 }
+
+/// Leaves out candidates this side cannot use, as RFC 8839 §5.1 asks, instead of refusing the offer:
+/// TCP, component 2, unknown extensions, and any beyond the limit. Gives the others' addresses too.
+priv fn webrtc_usable_offer(offer: str) -> (str, Vec<WebrtcHostAddress>) {
+    let out = std.bytes.Bytes.with_capacity(offer.len())
+    let found: Vec<WebrtcHostAddress> = []
+    let lines = offer.split("\n")
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i])
+        if line.starts_with("a=candidate:") {
+            let read: Option<WebrtcSdpCandidate> = try { Option.Some(WebrtcSdpCandidate.parse(line[2..])?) } catch { _ => Option.None }
+            let .Some(c) = read else { continue }
+            if found.len() >= WEBRTC_MAX_CANDIDATES_PER_SECTION { continue }
+            found.push(WebrtcHostAddress { address: c.address.clone(), port: c.port })
+        }
+        out.push_str(lines[i])
+        if i + 1 < lines.len() { out.push_byte(10) }
+    }
+    (out.to_str() ?? "", found)
+}
+
+/// Where the guest's browser said it may be. Not proven; some are names only it can resolve.
+pub fn WebrtcSession.offered_at(s: WebrtcSession) -> Vec<WebrtcHostAddress> { s.offered_at.clone() }
 
 /// Agreeing to feedback this session cannot give would stop a browser from raising its bitrate.
 priv fn webrtc_own_feedback(wanted: Vec<WebrtcCodecPreference>) -> Vec<WebrtcCodecPreference> {

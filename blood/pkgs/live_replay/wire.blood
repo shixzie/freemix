@@ -145,6 +145,10 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u
         },
         .PlaylistNext { input } => .StepPlaylist { deck: wire_deck(w, input)?, forward: true },
         .PlaylistPrev { input } => .StepPlaylist { deck: wire_deck(w, input)?, forward: false },
+        .Library { change } => {
+            if !change.is_valid() { refuse("the change is not valid")? }
+            .Library { change: change.clone() }
+        }
     }
     ReplayDesk.submit(action)?
 }
@@ -165,7 +169,6 @@ priv fn wire_export_path(dir: str, destination: str) -> str fails { LiveReplayEr
 
 priv fn wire_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec) -> freemix.replay.ReelTimeline fails { LiveReplayError } {
     if spec.id == 0 { refuse("the reel id must not be zero")? }
-    if spec.music is .Some(_) { refuse("music under a reel is not supported")? }
     if (try freemix.protocol.ReelSpec.validate(spec.clone())) is .Err(_) { refuse("the reel's name or a clip is not valid")? }
     let rate = wire_rate(w)?
     // Refused here rather than in the middle of building.
@@ -196,9 +199,12 @@ priv fn build_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec, rate: TickR
 /// Like `submit_replay`, for reels and their exports.
 pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 needs { ReplayDesk } fails { LiveReplayError } {
     let action: ReplayAction = match op {
-        .Set { spec } => .SetReel {
-            id: freemix.replay.ReelId { value: spec.id }, name: spec.name.clone(), timeline: wire_reel(w, spec)?
-        },
+        .Set { spec } => {
+            let id = freemix.replay.ReelId { value: spec.id }
+            if spec.music is .Some(music) {
+                .SetReelMusic { id, name: spec.name.clone(), timeline: wire_reel(w, spec)?, music: music.clone() }
+            } else { .SetReel { id, name: spec.name.clone(), timeline: wire_reel(w, spec)? } }
+        }
         // Only the worker can tell whether the reel is still the one that was read.
         .Edit { edit } => .EditReel {
             id: freemix.replay.ReelId { value: edit.reel }, base: edit.base, name: edit.name.clone(), timeline: wire_reel(w, edit.spec())?
@@ -206,6 +212,11 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
         .Clip { edit } => {
             if edit.change is .Replace { clip } { let _ = wire_angle(w, clip.angle)? }
             .EditClip { edit }
+        }
+        .Music { edit } => .ReelMusic { edit: edit.clone() },
+        .Build { build } => {
+            if !build.is_valid() { refuse("the reel's name, filter or speed is not valid")? }
+            .BuildReel { build: build.clone() }
         }
         .Undo => .ReelHistory { forward: false },
         .Redo => .ReelHistory { forward: true },
@@ -388,19 +399,12 @@ pub fn replay_status(
     for i in skip..library.events.len() {
         let e = library.events[i].clone()
         if !fits_u32(e.id.value) { continue }
-        let angles: Vec<freemix.protocol.WireInputId> = []
-        for a in e.angles { angles.push(wire_input(a)) }
-        let (from, end) = frames_of(r, e.timeline)
-        events.push(freemix.protocol.ReplayEventStatus {
-            id: e.id.value.to_u32()
-            name: if freemix.protocol.replay_event_name_is_valid(e.name) { e.name.clone() } else { "Event ${e.id.value}" }
-            in_frame: from, out_frame: end, angles, complete: !library.incomplete.contains(e.id)
-            recorded: recorded_range(library.recordings, e)
-        })
+        events.push(event_row(r, e, library.recordings, !library.incomplete.contains(e.id)))
     }
 
     let lists: Vec<freemix.protocol.ReplayListStatus> = []
-    let used: u64 = 0
+    // Bins and marks are always listed, so lists get what is left.
+    let used = library_size(library.events, library.bins, library.reels)
     for l in library.lists {
         let .Some(status) = wire_list(r, l, library.list_overrides) else { continue }
         let size = std.json.encode<freemix.protocol.ReplayListStatus>(status).len() + 1
@@ -425,6 +429,7 @@ pub fn replay_status(
         server: server.clone(), sequence, request_id: good_request(request_id), feed: .Recorded, settings, root: "replay"
         live_frame: frame_option(r, v.live_edge_ns), mark_in: frame_option(r, v.marks.mark_in_ns)
         mark_out: frame_option(r, v.marks.mark_out_ns), recorded, events, lists, players, storage
+        bins: library.bins.map { b => freemix.protocol.ReplayBin { id: b.id.value.to_u32(), name: b.name.clone() } }
     }
 }
 
@@ -450,7 +455,7 @@ priv fn reel_spec(r: TickRate, reel: freemix.replay.NamedReel) -> Option<freemix
         let .Some(clip) = reel_wire_clip(r, c) else { return .None }
         clips.push(clip)
     }
-    let spec = freemix.protocol.ReelSpec { id: reel.id.value, name: reel.name.clone(), clips, music: .None }
+    let spec = freemix.protocol.ReelSpec { id: reel.id.value, name: reel.name.clone(), clips, music: wire_music(reel.music) }
     if (try freemix.protocol.ReelSpec.validate(spec.clone())) is .Err(_) { return .None }
     .Some(spec)
 }
@@ -465,7 +470,8 @@ priv fn wire_destination(dir: str, path: str) -> str {
 priv fn failure_text(f: freemix.replay.RecordExportFailure) -> str {
     match f {
         // The detail may hold FFmpeg's log, which names files.
-        .Sink { detail } => if detail == "output already exists" { "the file already exists" } else { "the encoder or its file failed" },
+        .Sink { detail } => if detail == "output already exists" { "the file already exists" }
+            else if detail.contains("music: ") { "the music file cannot be read, or ends before its out point" } else { "the encoder or its file failed" },
         .Unresolved { output_frame, .. } => "frame ${output_frame} is not recorded",
         .UnplannedSegment { output_frame, .. } => "the recording changed at frame ${output_frame}",
         _ => "recorded media is no longer available",
@@ -508,7 +514,7 @@ pub fn reel_status(
     let used: u64 = 0
     for reel in library.reels {
         let .Some(spec) = reel_spec(r, reel) else { continue }
-        let status = freemix.protocol.ReelStatus { id: reel.id.value, spec, total_frames: .None, error: .None }
+        let status = freemix.protocol.ReelStatus { id: reel.id.value, spec, total_frames: .None, error: .None, bins: bin_ids(reel.folders) }
         match (try freemix.replay.ReelTimeline.compile(reel.timeline, events)) {
             .Ok(c) => { status.total_frames = .Some(c.total_frames) }
             .Err(e) => { status.error = .Some(wire_text(reel_text(e))) }

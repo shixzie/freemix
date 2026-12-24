@@ -1,0 +1,285 @@
+namespace freemix.live_source
+
+// Real files from FFmpeg. Every picture carries its own number as eight black or white bars, and the sound
+// clicks at 0.2 s and again every 1.2 s, so what comes out says exactly which frame and sample it is.
+
+priv const COUNTED: u64 = 50
+priv const CLICK: str = "aevalsrc='0.7*cos(2*PI*1000*t)*between(mod(t,1.2),0.2,0.24)'"
+
+/// What this FFmpeg can write, asked once per test.
+priv struct Writer { encoders: str, muxers: str, missing: Vec<str> = [] }
+
+priv fn output_of(args: Vec<str>) -> str needs { freemix.process.Processes } {
+    let out: Vec<u8> = []
+    try {
+        let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args: args.clone(), stdout: true })?
+        let buf: [u8; 16384] = [0u8; 16384]
+        for _ in 0..20_000 {
+            match freemix.process.Processes.read(id, .Stdout, mut buf)? {
+                .Moved { bytes } => out.push_bytes(buf[0..bytes]),
+                .Closed => break,
+                .Blocked => { let _ = freemix.process.Processes.wait(id, false, 5)? },
+            }
+        }
+        freemix.process.Processes.abort(id)?
+    } catch { _ => () }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn writer() -> Writer needs { freemix.process.Processes } {
+    Writer { encoders: output_of(["-hide_banner", "-encoders"]), muxers: output_of(["-hide_banner", "-muxers"]) }
+}
+
+/// Names what is missing, so that a skipped file is never taken for a tested one.
+priv fn can_write(mut w: Writer, names: Vec<str>) -> bool {
+    let all = true
+    for name in names {
+        if w.encoders.contains(" ${name} ") || w.muxers.contains(" ${name} ") { continue }
+        if !w.missing.contains(name) { w.missing.push(name.clone()) }
+        all = false
+    }
+    all
+}
+
+priv fn say_missing(w: Writer) needs { std.sys.Env, std.os.Libc, std.test.Asserts } {
+    if !w.missing.is_empty() { let _ = try std.os.print("SKIPPED without ${w.missing}\n") }
+    assert w.missing.is_empty() || std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+}
+
+/// `more` holds the encoders and the muxer's options; `filter` changes the numbered pictures.
+priv fn make_counted(path: str, more: str, filter: str = "null", sound: bool = true) -> bool
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+        "nullsrc=256x256:r=25:d=2,format=gray,geq='if(mod(floor(N/pow(2,floor(X/32))),2),235,16)',format=yuv420p,${filter}"]
+    if sound { for a in ["-f", "lavfi", "-i", "${CLICK}:s=48000:d=2"] { args.push(a.clone()) } }
+    for a in more.split(" ") { args.push(a.clone()) }
+    args.push(path.clone())
+    run("ffmpeg", args)?
+}
+
+/// The numbers of the pictures and where the first click is, up to `limit` ticks.
+priv struct Seen { frames: Vec<u64> = [], click: Option<u64> = .None, samples: u64 = 0, padded: u64 = 0, state: SourceState = .Buffering }
+
+priv fn number_of(p: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..8u64 { if p[(32 * 64 + 4 + i * 8) * 4] > 128 { n += 1 << i } }
+    n
+}
+
+priv fn see(id: u64, limit: u64) -> Seen needs { Sources, std.sys.Clock } fails { SourceError } {
+    let out = Seen {}
+    let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
+    while out.frames.len() < limit && std.sys.Clock.now() < until {
+        Sources.poll(20)
+        let b = Sources.read(id, 1920)?
+        out.state = b.state
+        if b.state is .Ended || b.state is .Failed { .. } { break }
+        if b.state != .Playing { continue }
+        if b.image is .Some(f) { out.frames.push(number_of(f.data)) }
+        if b.audio is .Some(xs) {
+            if out.click is .None { for i in 0..1920u64 { if std.f32.abs(xs[i * 2]) > 0.2 { out.click = .Some(out.samples + i); break } } }
+            out.samples += 1920
+        }
+        out.padded += b.padded
+    }
+    out
+}
+
+priv fn numbers(from: u64, to: u64, stuck: u64 = 0) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..to { out.push(if i < stuck { 0 } else { i - stuck }) }
+    out
+}
+
+priv fn close_to(at: Option<u64>, want: u64, slack: u64) -> bool { at is .Some(a) && a + slack >= want && a <= want + slack }
+
+/// Everything one file has to do right. Returns what went wrong.
+/// `stuck` is how many more frames the file itself shows its first picture.
+priv fn judge(path: str, slack: u64, stuck: u64 = 0) -> Vec<str> needs { Sources, std.sys.Clock } fails { SourceError } {
+    let bad: Vec<str> = []
+    let spec = SourceSpec { input: clips([path.clone()], false), video: .Some(SMALL), audio: true }
+    let id = Sources.open(spec)?
+    let all = see(id, 500)?
+    // Encoded sound may end up to two frames after the pictures.
+    let whole = all.frames.len() >= COUNTED && all.frames.len() <= COUNTED + 2 && all.frames[0..COUNTED].to_vec() == numbers(0, COUNTED, stuck)
+    if !whole || !(all.state is .Ended) { bad.push("play ${all.frames} ${all.state}") }
+    if !close_to(all.click, 9_600, slack) { bad.push("click ${all.click}") }
+    Sources.seek(id, 0, 1_200)?
+    let later = see(id, 15)?
+    if later.frames != numbers(30, 45, stuck) { bad.push("seek ${later.frames}") }
+    if !close_to(later.click, 9_600, slack) { bad.push("click after seek ${later.click}") }
+    Sources.restart(id)?
+    let again = see(id, 4)?
+    if again.frames != numbers(45, 49, stuck) { bad.push("restart ${again.frames}") }
+    Sources.close(id)?
+    spec.input = .Clips { clips: [Clip { path: path.clone(), start_ms: 400, end_ms: .Some(1_600) }], repeat: true }
+    let looped = Sources.open(spec)?
+    let round = see(looped, 65)?
+    let want = numbers(10, 40, stuck)
+    for n in numbers(10, 40, stuck) { want.push(n) }
+    for n in numbers(10, 15, stuck) { want.push(n) }
+    if round.frames != want { bad.push("loop ${round.frames}") }
+    if !close_to(round.click, 48_000, slack) { bad.push("click in loop ${round.click}") }
+    Sources.close(looped)?
+    bad
+}
+
+/// (name with its extension, needed encoders and muxer, options, samples a click may be off)
+priv struct Golden { name: str, needs_: str, options: str, slack: u64, stuck: u64 }
+
+priv fn golden(name: str, wants: str, options: str, slack: u64, stuck: u64 = 0) -> Golden {
+    Golden { name: name.clone(), needs_: wants.clone(), options: options.clone(), slack, stuck }
+}
+
+/// PCM is exact; coded sound may smear a click by a few milliseconds.
+priv const EXACT: u64 = 1
+priv const CODED: u64 = 240
+
+priv fn judge_all(goldens: Vec<Golden>) needs { freemix.process.Processes, Sources, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.test.Asserts }
+    fails { freemix.process.ProcError, SourceError, std.sys.IoError } {
+    let w = writer()
+    if w.encoders.is_empty() { assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None; return }
+    let dir = std.test.TempDir.with_prefix("fmcont")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let bad: Vec<str> = []
+    for g in goldens {
+        if !can_write(mut w, g.needs_.split(" ")) { continue }
+        let path = std.path.join(std.test.TempDir.path(dir), g.name)
+        if !make_counted(path, g.options)? { bad.push("${g.name}: not written"); continue }
+        for fault in judge(path, g.slack, g.stuck)? { bad.push("${g.name}: ${fault}") }
+    }
+    for fault in bad { let _ = try std.os.print("WRONG ${fault}\n") }
+    assert bad.is_empty()
+    say_missing(w)
+}
+
+test "frame accuracy: broadcast containers play, seek, trim, loop and restart on the exact frame" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        judge_all([
+            golden("op1a.mxf", "mpeg2video pcm_s16le mxf", "-c:v mpeg2video -q:v 2 -bf 2 -c:a pcm_s16le", EXACT)
+            golden("dnx.mxf", "dnxhd pcm_s24le mxf", "-c:v dnxhd -profile:v dnxhr_lb -pix_fmt yuv422p -c:a pcm_s24le", EXACT)
+            golden("dnx.mov", "dnxhd pcm_s16le mov", "-c:v dnxhd -profile:v dnxhr_hq -pix_fmt yuv422p -c:a pcm_s16le", EXACT)
+            golden("prores.mov", "prores_ks pcm_s24le mov", "-c:v prores_ks -profile:v 2 -pix_fmt yuv422p10le -c:a pcm_s24le", EXACT)
+            golden("timecode.mov", "prores_ks pcm_s16le mov", "-c:v prores_ks -profile:v 0 -timecode 10:00:00:00 -c:a pcm_s16le", EXACT)
+        ])?
+    } } }
+}
+
+test "frame accuracy: MPEG-TS and AVI play, seek, trim, loop and restart on the exact frame" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        judge_all([
+            golden("h264.ts", "libx264 aac mpegts", "-c:v libx264 -g 12 -bf 2 -c:a aac -b:a 192k", CODED)
+            golden("late.ts", "libx264 aac mpegts", "-c:v libx264 -g 25 -bf 2 -c:a aac -b:a 192k -mpegts_flags +resend_headers -pat_period 0.1 -output_ts_offset 3600", CODED)
+            golden("hevc.ts", "libx265 aac mpegts", "-c:v libx265 -x265-params log-level=none:keyint=25:bframes=2 -c:a aac -b:a 192k", CODED)
+            golden("mjpeg.avi", "mjpeg pcm_s16le avi", "-c:v mjpeg -q:v 2 -pix_fmt yuvj420p -c:a pcm_s16le", EXACT)
+            // Here MP3's own delay of 1105 samples pushes the pictures, whose first then lasts two frames.
+            golden("mpeg4.avi", "mpeg4 libmp3lame avi", "-c:v mpeg4 -q:v 2 -g 12 -c:a libmp3lame -b:a 192k", CODED + 1105, 1)
+        ])?
+    } } }
+}
+
+test "frame accuracy: MP4, Matroska and WebM play, seek, trim, loop and restart on the exact frame" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        judge_all([
+            golden("h264.mkv", "libx264 aac matroska", "-c:v libx264 -g 50 -bf 3 -c:a aac -b:a 192k", CODED)
+            golden("mp3.mkv", "libx264 libmp3lame matroska", "-c:v libx264 -g 50 -bf 3 -c:a libmp3lame -b:a 192k", CODED)
+            golden("h264.mp4", "libx264 aac mp4", "-c:v libx264 -g 50 -bf 3 -c:a aac -b:a 192k", CODED)
+            golden("hevc.mp4", "libx265 aac mp4", "-c:v libx265 -x265-params log-level=none:keyint=50:bframes=3 -tag:v hvc1 -c:a aac -b:a 192k", CODED)
+            golden("hevc.mkv", "libx265 flac matroska", "-c:v libx265 -x265-params log-level=none:keyint=50:bframes=3 -c:a flac", EXACT + 48)
+            golden("vp9.webm", "libvpx-vp9 libopus webm", "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 50 -c:a libopus -b:a 192k", CODED)
+            golden("vp9.mkv", "libvpx-vp9 libvorbis matroska", "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 50 -c:a libvorbis -q:a 6", CODED)
+            golden("av1.webm", "libsvtav1 libopus webm", "-c:v libsvtav1 -preset 12 -g 50 -c:a libopus -b:a 192k", CODED)
+            golden("av1.mkv", "libsvtav1 pcm_s16le matroska", "-c:v libsvtav1 -preset 12 -g 50 -c:a pcm_s16le", EXACT + 48)
+        ])?
+    } } }
+}
+
+test "containers: alpha of ProRes 4444 arrives as alpha" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if can_write(mut w, ["prores_ks", "mov"]) {
+            let dir = std.test.TempDir.with_prefix("fmalpha")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let path = std.path.join(std.test.TempDir.path(dir), "a.mov")
+            // Clear on the left, half in the middle, solid on the right; red under all of it.
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=red:s=256x256:r=25:d=1,format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lt(X,96),0,if(lt(X,160),512,1023))'",
+                "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", path.clone()])?
+            for deep in [false, true] {
+                let canvas = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25, deep }
+                let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(canvas) })?
+                let found: Option<Vec<u8>> = .None
+                for _ in 0..1000 {
+                    Sources.poll(20)
+                    if Sources.read(id, 0)?.image is .Some(f) {
+                        // Alpha is the last of four in both packings; the high byte of a deep one says enough.
+                        let step: u64 = if deep { 8 } else { 4 }
+                        found = .Some([8u64, 32, 56].to_vec().map { x => if deep && f.format.pixel == .Ayuv64 { f.data[(32 * 64 + x) * step + 1] } else { f.data[(32 * 64 + x) * step + step - 1] } })
+                        break
+                    }
+                }
+                let .Some(a) = found else { assert false; return }
+                assert a[0] <= 2 && a[1] >= 124 && a[1] <= 132 && a[2] >= 253
+                Sources.close(id)?
+            }
+        }
+        say_missing(w)
+    } } }
+}
+
+test "containers: odd clocks, edit lists, variable rate and a lost index keep every frame in its place" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let w = writer()
+        if can_write(mut w, ["libx264", "aac", "mjpeg", "pcm_s16le", "mp4", "avi", "matroska"]) {
+            let dir = std.test.TempDir.with_prefix("fmodd")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let at = std.test.TempDir.path(dir)
+            // An index lost with the end of the recording.
+            let avi = std.path.join(at, "whole.avi")
+            assert make_counted(avi, "-c:v mjpeg -q:v 2 -pix_fmt yuvj420p -c:a pcm_s16le")?
+            let bytes = std.sys.Fs.read(avi)?
+            let cut = bytes.len()
+            while cut > 4 && !(bytes[cut - 4] == 'i' && bytes[cut - 3] == 'd' && bytes[cut - 2] == 'x' && bytes[cut - 1] == '1') { cut -= 1 }
+            assert cut > 4
+            let torn = std.path.join(at, "torn.avi")
+            std.sys.Fs.write(torn, bytes[0..cut - 4].to_vec())?
+            assert "${judge(torn, EXACT)?}" == "[]"
+
+            // A cut without encoding: the file still holds frame 0, its edit list starts at frame 10.
+            let whole = std.path.join(at, "whole.mp4")
+            assert make_counted(whole, "-c:v libx264 -g 50 -bf 3 -c:a aac -b:a 192k")?
+            let edited = std.path.join(at, "edited.mp4")
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-ss", "0.4", "-i", whole.clone(), "-c", "copy", edited.clone()])?
+            let id = Sources.open(SourceSpec { input: clips([edited.clone()], false), video: .Some(SMALL), audio: true })?
+            let cutted = see(id, 40)?
+            assert "${cutted.frames}" == "${numbers(10, 50)}" && close_to(cutted.click, 48_000, CODED)
+            Sources.seek(id, 0, 400)?
+            assert see(id, 5)?.frames == numbers(20, 25)
+            Sources.close(id)?
+
+            // Presentation that begins below zero.
+            let early = std.path.join(at, "early.mkv")
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", avi.clone(), "-c", "copy", "-avoid_negative_ts", "disabled", "-output_ts_offset", "-0.2", early.clone()])?
+            let below = Sources.open(SourceSpec { input: clips([early.clone()], false), video: .Some(SMALL), audio: true })?
+            let first = see(below, 45)?
+            assert "${first.frames == numbers(0, 45) || first.frames == numbers(5, 50)} ${first.frames[0]} ${first.click}" == "true ${first.frames[0]} ${first.click}"
+            let from = first.frames[0]
+            assert close_to(first.click, 9_600 - from * 1_920, 96)
+            Sources.close(below)?
+
+            // Frames 10 to 19 were never recorded: 9 stands until 20 comes.
+            let vfr = std.path.join(at, "vfr.mp4")
+            assert make_counted(vfr, "-fps_mode vfr -c:v libx264 -g 50 -bf 3 -c:a aac -b:a 192k", "select='not(between(n,10,19))'")?
+            let gap = Sources.open(SourceSpec { input: clips([vfr.clone()], false), video: .Some(SMALL), audio: true })?
+            let held = see(gap, 50)?
+            let want = numbers(0, 10)
+            for _ in 0..10 { want.push(9) }
+            for n in numbers(20, 50) { want.push(n) }
+            assert "${held.frames}" == "${want}" && close_to(held.click, 9_600, CODED)
+            Sources.seek(gap, 0, 600)?
+            let inside = see(gap, 7)?
+            assert "${inside.frames}" == "[9, 9, 9, 9, 9, 20, 21]"
+            Sources.close(gap)?
+        }
+        say_missing(w)
+    } } }
+}

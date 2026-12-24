@@ -10,6 +10,12 @@ pub struct OmtApproval {
     pub name: Option<str> = .None
 }
 
+/// libomtnet lists an IPv4 address in its IPv6 form, ::ffff:10.0.0.4.
+priv fn omt_plain_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    if ip is .V6(six) && six.hi == 0 && six.lo >> 32 == 0xffff { return .V4(std.sys.Ipv4Addr { addr: (six.lo & 0xffff_ffff).to_u32() }) }
+    ip
+}
+
 /// The approved endpoint, if it is known. A listing under the approved name at
 /// any other address does not count.
 pub fn OmtApproval.resolve(a: OmtApproval, listed: Vec<OmtAddress>) -> Option<std.sys.SocketAddr> {
@@ -18,7 +24,7 @@ pub fn OmtApproval.resolve(a: OmtApproval, listed: Vec<OmtAddress>) -> Option<st
     for row in listed {
         if row.name != name || row.removed || row.port == 0 { continue }
         for text in row.addresses {
-            if (try std.sys.IpAddr.parse(text)) is .Ok(ip) && ip == a.ip {
+            if (try std.sys.IpAddr.parse(text)) is .Ok(ip) && omt_plain_ip(ip) == a.ip {
                 return .Some(std.sys.SocketAddr.from_ip(a.ip, row.port))
             }
         }
@@ -226,6 +232,12 @@ pub fn OmtIntake.close(mut r: OmtIntake) needs { OmtLink } {
 // ---------------------------------------------------------------- directory
 
 pub const OMT_MAX_LISTED: u64 = 256
+/// The first and the longest wait before asking a server for its list again.
+priv const OMT_ASK_MS: u64 = 5_000
+priv const OMT_ASK_MAX_MS: u64 = 60_000
+/// How often a new connection is looked at before the next pump: about a
+/// millisecond in all.
+priv const OMT_ASK_LOOKS: u64 = 200
 
 /// A client of one approved discovery server. It announces our outlets and
 /// lists everyone else's. Being listed grants nothing.
@@ -233,6 +245,8 @@ pub struct OmtDirectory {
     priv wire: OmtWire
     priv ours: Vec<OmtAddress> = []
     priv listed: Vec<OmtAddress> = []
+    priv opened_ms: u64 = 0
+    priv patience_ms: u64 = OMT_ASK_MS
 }
 
 pub fn OmtDirectory.new(server: std.sys.SocketAddr, retry: OmtRetry) -> OmtDirectory fails { OmtPeerFault } {
@@ -266,9 +280,22 @@ priv fn omt_directory_note(mut d: OmtDirectory, entry: OmtAddress) {
 
 pub fn OmtDirectory.pump(mut d: OmtDirectory, now_ms: u64) needs { OmtLink } {
     let frames: Vec<Vec<u8>> = []
+    let idle = d.wire.phase == .Waiting
     let event = omt_wire_step(mut d.wire, now_ms, mut frames)
+    // libomtnet's server gives its list once, as soon as it accepts, and only
+    // to those who have subscribed by then. So this must be quick.
+    if idle {
+        for _ in 0..OMT_ASK_LOOKS {
+            if event != .None || d.wire.phase != .Connecting { break }
+            event = omt_wire_step(mut d.wire, now_ms, mut frames)
+        }
+    }
     if event == .Opened {
+        d.opened_ms = now_ms
+        let _ = omt_wire_say(mut d.wire, OMT_SUBSCRIBE_METADATA)
         for entry in d.ours { let _ = omt_wire_say(mut d.wire, entry.to_xml()) }
+        // A failure shows in the next step.
+        if d.wire.conn is .Some(id) { let _ = try omt_wire_flush(mut d.wire, id, now_ms) }
     }
     for bytes in frames {
         if omt_frame_text(bytes.view_of()) is .Some(xml) {
@@ -277,6 +304,18 @@ pub fn OmtDirectory.pump(mut d: OmtDirectory, now_ms: u64) needs { OmtLink } {
     }
     // The server repeats its whole list to a new client.
     if event == .Lost { d.listed.clear() }
+}
+
+/// For an approved name that is still not listed: the server may have given its
+/// list before it knew that we wanted one, and only a new connection makes it
+/// do so again. Call at every pump. Mostly it does nothing.
+pub fn OmtDirectory.ask_again(mut d: OmtDirectory, now_ms: u64) needs { OmtLink } {
+    if d.wire.phase != .Connected || now_ms.saturating_sub(d.opened_ms) < d.patience_ms { return }
+    d.patience_ms = std.num.min<u64>(d.patience_ms * 2, OMT_ASK_MAX_MS)
+    omt_wire_drop(mut d.wire)
+    d.wire.phase = .Waiting
+    d.wire.until_ms = now_ms
+    d.listed.clear()
 }
 
 pub fn OmtDirectory.sources(d: OmtDirectory) -> Vec<OmtAddress> { d.listed.clone() }

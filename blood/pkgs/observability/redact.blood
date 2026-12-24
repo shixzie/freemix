@@ -127,7 +127,13 @@ priv fn replace_ranges(value: str, mut ranges: Vec<(u64, u64)>, marker: str) -> 
     while i < ranges.len() {
         let start = ranges[i].0
         let end = ranges[i].1
-        if start < copied || start >= end || end > n {
+        if start >= end || end > n {
+            i += 1
+            continue
+        }
+        if start < copied {
+            // Overlaps the one before: its marker stands for both.
+            copied = std.num.max<u64>(copied, end)
             i += 1
             continue
         }

@@ -106,7 +106,7 @@ priv layer OmtCabled: freemix.network.OmtLink needs { OmtCables } {
 }
 
 test "omt peer: the live layer carries Program back into an input with sound and tally" {
-    provide { OmtCables.Memory, OmtWork.Off, freemix.metal.MetalCompositor.Unavailable } {
+    provide { OmtCables.Memory, OmtWork.Off, OmtCameras.Off, freemix.metal.MetalCompositor.Unavailable } {
         provide { OmtCabled, PictureRenderer.Local } {
             provide { OmtPeers.Live("studio", false) } {
                 let p = iso_project()?
@@ -144,7 +144,7 @@ test "omt peer: the live layer carries Program back into an input with sound and
 }
 
 test "omt peer: one refused listener closes the others" {
-    provide { OmtCables.Memory, OmtWork.Off } { provide { OmtCabled } { provide { OmtPeers.Live("studio", false) } {
+    provide { OmtCables.Memory, OmtWork.Off, OmtCameras.Off } { provide { OmtCabled } { provide { OmtPeers.Live("studio", false) } {
         let .Ok(launch) = omt_args(["--omt-output", "1=127.0.0.1:6400", "--omt-output", "2=127.0.0.1:6401"]) else { assert false; return }
         OmtCables.block(6_401)
         assert (try OmtPeers.start(launch)) is .Err(.Listen)
@@ -192,7 +192,7 @@ priv fn omt_around(mode: str) -> Option<freemix.types.RawVideo>
 }
 
 test "omt peer: VMX pictures go out and come in through the workers" {
-    provide { OmtCables.Memory, OmtWork.Live, std.tasks.PoolTasks } { provide { OmtCabled } { provide { OmtPeers.Live("studio", true) } {
+    provide { OmtCables.Memory, OmtWork.Live, OmtCameras.Off, std.tasks.PoolTasks } { provide { OmtCabled } { provide { OmtPeers.Live("studio", true) } {
         let .Some(p) = omt_around("vmx")? else { assert false; return }
         assert p.format.dims.width == 64 && p.data.len() == 64 * 48 * 4
         for i in 0..p.data.len() { assert p.data[i] >= (if i % 4 == 3 { 255u8 } else { 88 }) && (i % 4 == 3 || p.data[i] <= 92) }
@@ -204,7 +204,7 @@ test "omt peer: VMX pictures go out and come in through the workers" {
 }
 
 test "omt peer: a 10-bit picture reaches the show with all of its bits" {
-    provide { OmtCables.Memory, OmtWork.Live, std.tasks.PoolTasks } { provide { OmtCabled } { provide { OmtPeers.Live("studio", true) } {
+    provide { OmtCables.Memory, OmtWork.Live, OmtCameras.Off, std.tasks.PoolTasks } { provide { OmtCabled } { provide { OmtPeers.Live("studio", true) } {
         let .Some(p) = omt_around("vmx10-alpha")? else { assert false; return }
         assert p.format.pixel == .Ayuv64 && p.data.len() == 64 * 48 * 8
         // The rest of the show may still ask for 8 bits.
@@ -218,5 +218,33 @@ test "omt peer: a 10-bit picture reaches the show with all of its bits" {
         deliver_picture(mut queue, mut frames, show.inputs[2], p.clone())?
         assert frames.len() == 1 && frames[0].frame.format.pixel == .Ayuv64
         OmtPeers.close()
+    } } }
+}
+
+/// A controller that asks once to count from zero and keeps the answers.
+priv layer OmtController: OmtCameras {
+    let said: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new<Vec<Vec<u8>>>([])
+    fn open(input: u64, port: u16) fails { OmtStartError } { assert input == 3 && port == 52_381 }
+    fn hear(_input: u64) -> Option<Vec<u8>> {
+        said.with { rows => if rows.is_empty() { Option.Some([2, 0, 0, 1, 0, 0, 0, 0, 1]) } else { Option.None } }
+    }
+    fn answer(_input: u64, bytes: [u8]) {
+        assert bytes == [2, 1, 0, 1, 0, 0, 0, 0, 1]
+        said.with { mut rows => rows.push(bytes.to_vec()) }
+    }
+}
+
+test "omt cameras: a source that is there answers, and stays until the last stop" {
+    provide { OmtCables.Memory, OmtWork.Off, OmtController } { provide { OmtCabled } { provide { OmtPeers.Live("studio", false) } {
+        let .Ok(launch) = omt_args([
+            "--omt-input", "3=127.0.0.1:6400", "--omt-input-ptz", "3=52381", "--omt-output", "program=127.0.0.1:6400",
+        ]) else { assert false; return }
+        OmtPeers.start(launch)?
+        for now in 0..6 { OmtPeers.pump_once(now) }
+        assert OmtCameras.hear(3) is .None && OmtPeers.input_health(3).connected
+        OmtPeers.close()
+        assert OmtCables.open() != (0, 0) && OmtPeers.output_health(0).port == 0
+        OmtPeers.close()
+        assert OmtCables.open() == (0, 0)
     } } }
 }

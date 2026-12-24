@@ -103,6 +103,8 @@ pub struct MixStatusMessage {
     pub main_stinger: Option<WireStingerSlotId> = .None
     pub states: Vec<WireSecondaryMixState>
     pub stingers: Vec<StingerStatus>
+    /// Only in a show with timed starts.
+    @std.Json(omit_empty: true) pub starts: Option<TimedStartsNow> = .None
 }
 
 priv fn bad_bank() -> WireError {
@@ -274,6 +276,9 @@ priv fn validate_stinger_list(slots: [StingerStatus]) fails { WireError } {
 }
 
 pub fn MixStatusMessage.validate(m: MixStatusMessage) fails { WireError } {
+    if m.starts is .Some(s) && s.missed.len() > MAX_TIMED_STARTS {
+        fail WireError.TooManyItems { field: "starts.missed", count: s.missed.len(), maximum: MAX_TIMED_STARTS }
+    }
     if m.main_stinger is .Some(slot) && (!m.main_busy ||
         !(m.stingers.any { row => row.slot == slot && row.readiness == .Ready })) { fail bad_bank() }
     validate_states(m.states)?

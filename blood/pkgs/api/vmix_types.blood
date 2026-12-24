@@ -70,11 +70,36 @@ pub struct VmixListEntry {
     pub selected: bool = false
 }
 
-/// A layer that shows an input. `index` counts from 0.
+/// Where a layer stands, as vMix states it. Pans and zooms are in millionths.
+@derive(Copy, Eq, Show)
+pub struct VmixLayerPosition {
+    pub pan_x: i64
+    pub pan_y: i64
+    pub zoom_x: i64
+    pub zoom_y: i64
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+/// The edges of a crop, in millionths of the picture.
+@derive(Copy, Eq, Show)
+pub struct VmixLayerCrop {
+    pub x1: i64
+    pub y1: i64
+    pub x2: i64
+    pub y2: i64
+}
+
+/// A layer that shows an input. `index` counts from 0. One that fills the
+/// frame has no position.
 @derive(Copy, Eq, Show)
 pub struct VmixInputLayer {
     pub index: u64
     pub input: freemix.protocol.WireInputId
+    pub position: Option<VmixLayerPosition> = .None
+    pub crop: Option<VmixLayerCrop> = .None
 }
 
 /// What the replay deck of one input does. Cameras count from 1.
@@ -104,6 +129,9 @@ pub struct VmixCompatInput {
     pub text_fields: Vec<VmixTextField> = [],
     pub layers: Vec<VmixInputLayer> = [],
     pub items: Vec<VmixListEntry> = [],
+    /// Over the whole list, of the items whose time is known.
+    pub total_position_ms: u64 = 0,
+    pub total_duration_ms: u64 = 0,
     pub replay: Option<VmixReplayDeck> = .None,
 }
 

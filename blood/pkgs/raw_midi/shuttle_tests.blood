@@ -1,0 +1,65 @@
+namespace freemix.raw_midi
+
+// The shuttle's reports, written from public descriptions of the product. The
+// FIFO stands in for the device; the kernel's own node was never read.
+
+/// Five bytes: ring, jog and a spare as eight-bit fields, then sixteen buttons.
+priv const HT_DESCRIPTOR: [u8; 42] = [0x05, 0x01, 0x09, 0x00, 0xA1, 0x01, 0x15, 0x80, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x09, 0x37, 0x81, 0x02,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x26, 0xFF, 0x00, 0x91, 0x02, 0xB1, 0x02, 0xC0]
+
+priv const HT_UEVENT: str = "DRIVER=hid-generic\nHID_ID=0003:00000B33:00000030\nHID_NAME=Contour Design ShuttlePRO v2\nHID_PHYS=usb-1\n"
+
+test "raw hid: a report descriptor is measured, and a broken or numbered one is refused" {
+    assert hid_input_bits(HT_DESCRIPTOR) == .Some(40)
+    // Every cut inside an item, and any bytes at all, end without a trap.
+    for end in 0..HT_DESCRIPTOR.len { let _ = hid_input_bits(HT_DESCRIPTOR[0..end]) }
+    assert hid_input_bits([0x75u8]).is_none() && hid_input_bits([]).is_none() && hid_input_bits([0xFEu8, 1, 1, 0]).is_none()
+    assert hid_input_bits([0x85u8, 1, 0x75, 8, 0x95, 5, 0x81, 2]).is_none()
+    assert hid_input_bits([0x77u8, 255, 255, 255, 255, 0x97, 255, 255, 255, 255, 0x81, 2]).is_none()
+    let seed: u64 = 41
+    for _ in 0..400 {
+        let any: Vec<u8> = []
+        for _ in 0..rt_next(mut seed) % 90 { any.push((rt_next(mut seed) & 0xFF).to_u8()) }
+        assert !(hid_input_bits(any.view_of()) is .Some(bits) && bits > 65_536)
+    }
+}
+
+test "raw hid: ring, jog and buttons become the notes and controllers that a binding names" {
+    let s = HidShuttle {}
+    let queue: Vec<RawEvent> = []
+    // The first report only tells where the counter is, in any cut of the bytes.
+    for b in [0u8, 254, 0, 0, 0] { assert hid_feed(mut s, 9, [b], mut queue) == 0 }
+    assert queue.is_empty()
+    assert hid_feed(mut s, 9, [0u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0x01, 0x40, 0xF9, 0, 0, 0, 0x40, 0, 0, 0, 0, 0], mut queue) == 0
+    assert rt_shorts(queue.view_of()) == [(0xB0u8, 1u8, 3u8), (0xB0u8, 1u8, 127u8), (0xB0u8, 2u8, 127u8), (0x90u8, 1u8, 127u8), (0x90u8, 15u8, 127u8),
+        (0xB0u8, 2u8, 1u8), (0x90u8, 1u8, 0u8), (0xB0u8, 2u8, 64u8), (0x90u8, 15u8, 0u8)].to_vec()
+    // A far jump is split, and a ring that is nowhere is no report.
+    queue.clear()
+    assert hid_feed(mut s, 9, [0u8, 100, 0, 0, 0, 60, 100, 0, 0, 0], mut queue) == 5
+    assert rt_shorts(queue.view_of()) == [(0xB0u8, 1u8, 63u8), (0xB0u8, 1u8, 37u8)].to_vec()
+}
+
+test "raw hid: only a shuttle is listed, never a keyboard, and its reports come through a FIFO" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = "${std.sys.temp_dir()}/fm-raw-hid-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for (node, event) in [("hidraw0", "HID_ID=0003:0000046D:0000C31C\nHID_NAME=Keyboard\n"), ("hidraw3", HT_UEVENT), ("hidraw64", HT_UEVENT), ("hidrawx", HT_UEVENT)] {
+            std.sys.Fs.make_dir_all("${root}/s/${node}/device")?
+            std.sys.Fs.write("${root}/s/${node}/device/uevent", std.bytes.of_str(event))?
+            std.sys.Fs.write("${root}/s/${node}/device/report_descriptor", HT_DESCRIPTOR.to_vec())?
+        }
+        std.sys.Fs.make_dir_all("${root}/d")?
+        let path = "${root}/d/hidraw3"
+        rt_run("mkfifo", [path.clone(), "${root}/d/hidraw0"])
+        let ports = RawPorts.new(RawPlace { devices: "${root}/none", cards: "${root}/none", hid: "${root}/s", nodes: "${root}/d" })
+        assert ports.scan() == [RawEndpoint { id: 10_004, name: "Contour Design ShuttlePRO v2", input: true, path: path.clone() }].to_vec()
+        let writer = std.os.Libc.open(path, 2 | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+        assert ports.connect(10_004, 5) && ports.take().is_empty() && !ports.connect(10_001, 6)
+        let _ = std.os.Libc.write(writer, [0u8, 9, 0, 0, 0, 0, 10, 0, 0x04, 0])?
+        assert ports.take() == [RawEvent.Short { tag: 5, count: 3, first: 0xB0, second: 1, third: 1 }, RawEvent.Short { tag: 5, count: 3, first: 0x90, second: 3, third: 127 }].to_vec()
+        std.os.close_quiet(std.os.from_raw(writer))
+        assert ports.take() == [RawEvent.Changed { id: 10_004 }].to_vec()
+        ports.close()
+    }
+}

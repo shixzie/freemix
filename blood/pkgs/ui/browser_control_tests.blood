@@ -11,7 +11,7 @@ priv fn bdt_data(role: freemix.protocol.Role) -> BrowserDeskData {
         revision: 5, run: 77, pages: [bdt_row(2), bdt_row(4)] }) }
 }
 
-priv const BDT_ACTS: [BrowserDeskAct; 18] = [.Open, .Save, .Reload, .Back, .Forward, .Home, .Click, .Up, .Down, .Top, .Bottom, .Type, .Enter, .Tab, .Escape, .ZoomOut, .ZoomIn, .Mute]
+priv const BDT_ACTS: [BrowserDeskAct; 19] = [.Open, .Save, .Reload, .Back, .Forward, .Home, .Click, .Up, .Down, .Top, .Bottom, .Type, .Enter, .Tab, .Escape, .ZoomOut, .ZoomIn, .Mute, .Forget]
 
 test "browser control: the desk binds every order to the page on screen and drops typed text once sent" {
     let s = BrowserDeskState {}

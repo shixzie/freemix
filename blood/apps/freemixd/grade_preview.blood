@@ -138,7 +138,7 @@ priv fn guest_grade_loans(pictures: GuestPictures) -> Vec<GradePreviewLoan> {
     let out: Vec<GradePreviewLoan> = []
     for place in pictures.places {
         for photo in pictures.photos {
-            if photo.guest == place.guest {
+            if photo.guest == place.guest && photo.share == place.share {
                 out.push(GradePreviewLoan { guest: photo.guest, generation: photo.generation, term: photo.term, input: place.input })
             }
         }
@@ -228,9 +228,10 @@ priv fn wire_grade_preview(made: freemix.live_video.GradePreview, ticket: GradeP
         head: freemix.protocol.GradePreviewHead {
             target: ticket.request.target, values: ticket.request.values, revision: ticket.revision,
             width: made.width.to_u16(), height: made.height.to_u16(), graded: made.graded, approximate: made.approximate,
+            wipe: ticket.request.wipe, detail: ticket.request.detail,
             before: wire_grade_levels(made.before), after: wire_grade_levels(made.after), png_bytes: made.png.len().to_u32(),
         },
-        png: made.png.clone(), scopes: made.scopes.clone(),
+        png: made.png.clone(), scopes: made.scopes.clone(), detail: made.detail.clone(),
     }
 }
 
@@ -258,7 +259,8 @@ priv fn finish_grade_previews(state: std.sync.Mutex<freemix.control.ControlCore>
 priv fn grade_preview_step() -> bool needs { GradePreviewQueue } {
     let .Some(work) = GradePreviewQueue.next() else { return false }
     let ticket = move work.ticket
-    let result = try freemix.live_video.GradePreviewSnapshot.finish(move work.snapshot)
+    let style = freemix.live_video.GradePreviewStyle { wipe: ticket.request.wipe, detail: ticket.request.detail }
+    let result = try freemix.live_video.GradePreviewSnapshot.finish(move work.snapshot, style)
     GradePreviewQueue.finish(GradePreviewDone { ticket: move ticket, result: move result })
 }
 

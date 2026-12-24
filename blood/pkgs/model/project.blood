@@ -232,6 +232,12 @@ pub struct Project {
     @std.Json(omit_empty: true) pub mixer_state: Option<MixerState> = Option.None
     /// Microphone gain sharing. `automix` above is audio-follow-video.
     @std.Json(omit_empty: true) pub mic_automix: Option<MicAutomix> = Option.None
+    /// Absent when the contents tell the highest numbers themselves.
+    @std.Json(omit_empty: true) pub id_marks: Option<IdMarks> = Option.None
+    /// Named talkback channels, by number.
+    @std.Json(omit_empty: true) pub intercom: Vec<IntercomChannel> = []
+    /// What a multichannel playback device carries.
+    @std.Json(omit_empty: true) pub audio_patch: Option<AudioPatch> = Option.None
 }
 
 /// The journal watermark is published atomically with the corresponding project.
@@ -489,6 +495,7 @@ pub fn Project.remove_input(mut project: Project, id: freemix.types.InputId) -> 
         let config = saved.clone()
         if config.remove_input(id) { project.mic_automix = .Some(move config) }
     }
+    project.intercom = project.intercom.map { c => c.without_input(id) }
     let m = 0
     while m < project.media_lists.len() {
         if project.media_lists[m].input == id { let _ = project.media_lists.try_remove(m) }

@@ -30,6 +30,9 @@ priv fn publish_new(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.F
     true
 }
 
+/// A new file for a person, durably. False if the name is taken by now.
+pub fn create_new_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { PersistenceError } { publish_new(path, bytes, 0o644)? }
+
 /// Never opens a file that exists either, but others can see this one before
 /// it is complete.
 priv fn create_exclusive(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } fails { PersistenceError } {

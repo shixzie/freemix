@@ -31,6 +31,8 @@ priv struct LobbyTerms {
     video: u64 = 1
     back: u64 = 1
     screen: u64 = 1
+    shares: Option<freemix.types.InputId> = .None
+    share: u64 = 1
 }
 
 priv struct LobbyMember {
@@ -165,6 +167,7 @@ priv fn lobby_reset_media(mut m: LobbyMember) {
     m.terms.video = 1
     m.terms.back = 1
     m.terms.screen = 1
+    m.terms.share = 1
     m.to_guest = []
     m.to_host = []
 }
@@ -407,6 +410,10 @@ priv fn lobby_renew(mut s: LobbyCore, i: u64) {
     if terms.sees && !sees { terms.video += 1 }
     if terms.return_audio != session.return_audio { terms.back += 1 }
     if terms.return_video != session.return_video { terms.screen += 1 }
+    // Another input is another permission: a screen meant for one never shows on the other.
+    let shares = s.members[i].allows.screen
+    if terms.shares is .Some(_) && terms.shares != shares { terms.share += 1 }
+    terms.shares = shares
     terms.hears = hears
     terms.sees = sees
     terms.return_audio = session.return_audio
@@ -417,7 +424,7 @@ priv fn lobby_renew(mut s: LobbyCore, i: u64) {
 /// Out of numbers, the media path ends. The guest may open another.
 priv fn lobby_set_terms(mut s: LobbyCore, i: u64, terms: LobbyTerms) {
     s.members[i].terms = terms
-    let most = std.num.max(std.num.max(terms.audio, terms.video), std.num.max(terms.back, terms.screen))
+    let most = std.num.max(std.num.max(terms.audio, terms.video), std.num.max(std.num.max(terms.back, terms.screen), terms.share))
     if most > MAX_MEDIA_TERM { lobby_reset_media(mut s.members[i]) }
 }
 
@@ -427,6 +434,13 @@ priv fn lobby_withdraw(mut s: LobbyCore, i: u64, audio: bool, video: bool) {
     let terms = s.members[i].terms
     if audio { terms.audio += 1 }
     if video { terms.video += 1 }
+    lobby_set_terms(mut s, i, terms)
+}
+
+/// The same for a shared screen.
+priv fn lobby_withdraw_share(mut s: LobbyCore, i: u64) {
+    let terms = s.members[i].terms
+    terms.share += 1
     lobby_set_terms(mut s, i, terms)
 }
 
@@ -540,6 +554,7 @@ priv fn lobby_media_of(s: LobbyCore, i: u64) -> LobbyMedia fails { LobbyRefusal 
         audio_in: lobby_hears(s.members[i]), video_in: lobby_sees(s.members[i]),
         return_video: session.return_video, return_audio: session.return_audio, talkback: session.talkback,
         audio_term: terms.audio, video_term: terms.video, return_audio_term: terms.back, return_video_term: terms.screen,
+        share_in: s.members[i].allows.screen, share_term: terms.share,
     }
 }
 

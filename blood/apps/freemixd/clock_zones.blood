@@ -6,6 +6,11 @@ namespace freemixd_main
 /// Where Linux and macOS keep the zone files.
 priv const ZONE_ROOT: str = "/usr/share/zoneinfo"
 
+/// `TZDIR` names another zone directory, as for the system's own C library.
+priv fn zone_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TZDIR") is .Some(dir) && dir.starts_with("/") && dir.len() <= 1_024 { dir.clone() } else { ZONE_ROOT.clone() }
+}
+
 /// Reads one zone file, whole. A name can only be a path below the root.
 pub service ZoneFiles default ZoneFiles.Off {
     fn read(name: str) -> Result<Vec<u8>, freemix.control.ClockZoneFault>

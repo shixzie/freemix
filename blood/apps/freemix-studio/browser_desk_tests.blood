@@ -108,3 +108,44 @@ test "browser control: Studio's page has a tag, title, help and reason for every
     for row in browser_desk_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
     assert t_options(["--project", "a.freemix", "--browser"].to_vec())?.page == .Browser
 }
+
+test "browser control: a click on the page's picture sends one order for the page it shows" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = bwt_open(.Operator)?
+        // A small red picture, as the daemon sends it.
+        let red: Vec<u8> = []
+        for _ in 0..144u64 { red.push_bytes([255u8, 0, 0, 255]) }
+        let sent = image.qoi_encode(image.Image { w: 16, h: 9, pixels: red })?
+        let jobs = std.sync.Channel.new<BrowserLinkJob>(2)
+        let asks = std.sync.Channel.new<BrowserViewAsk>(2)
+        let shots = std.sync.Channel.new<BrowserViewShot>(1)
+        browser_view_pull(mut r.page.view, 2, 0, asks, shots)
+        assert asks.try_recv() is .Ok(ask) && ask.input == 2 && r.page.view.shot.is_none()
+        assert shots.try_send(browser_view_read(2, 200, .Some("4"), sent)) is .Ok(_)
+        browser_view_pull(mut r.page.view, 2, 10, asks, shots)
+        assert r.page.view.shot is .Some(s) && s.page == 4 && s.width == 16 && !r.page.view.bitmap.is_empty() && asks.try_recv().is_err()
+        // The middle of the view is the middle of the 640 by 360 page.
+        r.page.view.aim = .Some((BROWSER_VIEW_W / 2.0, BROWSER_VIEW_H / 2.0))
+        browser_view_click(mut r.page, r.now, jobs)
+        assert jobs.try_recv() is .Ok(job) && job is .Send { operation, .. } && operation.work is .Order(o) && o.order == .Click { x: 320, y: 180, button: .Left } && o.page == .Some(4) && o.input.value == 2
+        assert r.page.view.aim.is_none() && r.page.state.x == "320" && r.page.state.y == "180"
+        // Too old a picture is taken away, and nothing can be clicked in it.
+        browser_view_pull(mut r.page.view, 2, 10 + BROWSER_VIEW_STALE_MS, asks, shots)
+        assert r.page.view.shot.is_none() && r.page.view.bitmap.is_empty()
+        r.page.view.aim = .Some((10.0, 10.0))
+        browser_view_click(mut r.page, r.now, jobs)
+        assert jobs.try_recv().is_err()
+        assert browser_view_read(2, 202, .Some("4"), sent).bitmap.is_empty() && browser_view_read(2, 200, .None, sent).bitmap.is_empty()
+        assert browser_view_read(2, 200, .Some("4"), sent[0..20]).bitmap.is_empty()
+        // A size that no page's small picture has.
+        let huge = sent.clone()
+        huge[4] = 255u8
+        assert browser_view_read(2, 200, .Some("4"), huge).bitmap.is_empty()
+        // The hidden page asks for nothing.
+        browser_view_pull(mut r.page.view, 0, 20, asks, shots)
+        assert asks.try_recv() is .Ok(ask) && ask.input == 0
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move shots)
+    }
+}

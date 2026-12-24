@@ -1,11 +1,12 @@
 """What a camera operator's phone shows on /tally/<input>, in a real Chromium."""
 import os, random, re, statistics, sys, time
-from web_cdp import Failed, Page, Probe, check, story, wait
+from web_cdp import Failed, Page, check, server, story, wait
 
 CUTS = 60
 SILENCE = 4.0      # TALLY_PAGE_SILENCE_MS
 BACKOFF = 12.5     # TALLY_MAX_BACKOFF_MS with its spread
 PAGES = 32         # MAX_TALLY_VIEWERS
+CONFIRM = 2.5      # TALLY_CUT_CONFIRM_MS
 PER_SIGN_IN = 4    # MAX_TALLY_PAGES
 RED, GREEN, OFF = "rgb(196, 0, 29)", "rgb(0, 112, 47)", "rgb(21, 31, 46)"
 
@@ -75,7 +76,7 @@ def latency(probe, page, cuts):
 
 
 def run(browser, held):
-    probe = Probe()
+    probe = server()
     held.append(lambda: probe.stop())
     phone = browser.context()
     page = browser.page(phone)
@@ -123,6 +124,13 @@ def run(browser, held):
         statistics.median(ms), ordered[int(len(ms) * 0.95) - 1], ordered[-1], len(ms))
     check("every cut shows within a quarter second", ordered[-1] < 250, numbers)
     page.clean("healthy phone")
+
+    if probe.kind == "daemon":
+        probe.ask("preview 1")
+        expect(page, "preview", "ready for a cut from the command line")
+        probe.cut()
+        expect(page, "program", "freemix-cli's Cut turns the phone red")
+        probe.ask("cut 2")
 
     print("full screen")
     probe.ask("cut 1")
@@ -173,11 +181,12 @@ def run(browser, held):
     page.resize(390, 844)
     check("no red after the kill", not [s for s in page.seen if s.get("cards") and s["cards"][0]["kind"] == "program"])
     probe.start()
+    start = time.monotonic()
+    wait("the restarted server's light", BACKOFF + 3, lambda: is_kind(page, "program"))
+    check("a paired phone finds the restarted server by itself", True, "%.2f s, red again" % (time.monotonic() - start))
     probe.ask("cut 2")
     probe.ask("preview 1")
-    start = time.monotonic()
-    wait("the new server's light", BACKOFF + 3, lambda: is_kind(page, "preview"))
-    check("a paired phone finds the restarted server by itself", True, "%.2f s, now green" % (time.monotonic() - start))
+    expect(page, "preview", "and follows it")
     page.clean("killed server", faults=True)
 
     print("a revoked sign-in")
@@ -206,6 +215,53 @@ def run(browser, held):
     es.clean("Spanish")
     es.close()
 
+    print("shortcuts")
+    probe.ask("cut 2")
+    probe.ask("preview 1")
+    mixer = browser.page(browser.context(), 1024, 700, False)
+    probe.enter(mixer, probe.url + "/tally/3?lang=en", "operator")
+    mixer.open(probe.url + "/tally/3?lang=en")
+    expect(mixer, "idle", "an operator's page")
+    revision = probe.ask("state")["revision"]
+    mixer.type("c")
+    wait("the question", 1, lambda: "again" in mixer.run("document.getElementById('ask').textContent"))
+    time.sleep(CONFIRM + 0.3)
+    check("one press of C only asks, and the question expires", mixer.run("document.getElementById('ask').textContent") == "" and probe.ask("state")["revision"] == revision)
+    mixer.type("p")
+    expect(mixer, "preview", "P puts this input on Preview")
+    mixer.type("c")
+    time.sleep(0.1)
+    mixer.type("c")
+    expect(mixer, "program", "C twice cuts it to Program")
+    order = []
+    mixer.run("document.activeElement.blur()")
+    for _ in range(25):
+        mixer.key("Tab")
+        at = mixer.run("document.activeElement===document.body?'':document.activeElement.id||document.activeElement.textContent.trim().slice(0,30)")
+        order.append(at)
+        # Firefox would go on into its own toolbar.
+        if at == "full":
+            break
+    check("Tab reaches every control, in the order they are seen", [i for i in order if i in ("pvw", "cut", "full")] == ["pvw", "cut", "full"], " > ".join(order))
+    mixer.run("document.getElementById('cut').focus()")
+    probe.ask("preview 2")
+    for _ in range(2):
+        mixer.key("Enter")
+        time.sleep(0.1)
+    wait("the cut by keyboard", 2, lambda: probe.ask("state")["program"] == 2)
+    check("Enter twice on the Cut button cuts", True)
+    mixer.clean("shortcuts")
+    mixer.close()
+    watcher = browser.page(browser.context())
+    watcher.sign_in(probe.url + "/tally/3?lang=en", probe.hello["viewer"])
+    watcher.open(probe.url + "/tally/3?lang=en")
+    revision = probe.ask("state")["revision"]
+    watcher.type("pcc")
+    time.sleep(0.3)
+    check("a viewer has no such buttons or keys", watcher.run("!document.getElementById('cut')&&!document.getElementById('pvw')") and probe.ask("state")["revision"] == revision)
+    watcher.close()
+    probe.ask("cut 1") if probe.ask("state")["program"] != 1 else None
+
     print("a desktop window")
     desk = browser.context()
     wide = browser.page(desk, 1440, 900, False)
@@ -214,8 +270,8 @@ def run(browser, held):
     expect(wide, "program", "red on a desktop")
     fits(wide, "desktop 1440x900")
     wide.open(probe.url + "/tally?lang=en")
-    wait("the board", 3, lambda: wide.run("document.querySelectorAll('.tally.program').length===1&&document.querySelectorAll('.tally').length===4"))
-    check("the board shows all four inputs and one red", True)
+    wait("the board", 3, lambda: wide.run("document.querySelectorAll('.tally.program').length===1&&document.querySelectorAll('.tally').length===%d" % probe.inputs))
+    check("the board shows every input and one red", True)
     wide.clean("desktop")
     wide.close()
 
@@ -251,4 +307,5 @@ def run(browser, held):
     return numbers
 
 
-story(run)
+if __name__ == "__main__":
+    story(run)

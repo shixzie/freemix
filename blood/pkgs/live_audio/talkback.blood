@@ -17,7 +17,8 @@ namespace freemix.live_audio
 // reading. So they cannot reach Program, a bus, an output, a recording or
 // another line. The groups are extra copies; group 0 never changes.
 
-pub const MAX_RETURN_LINES: u64 = 12
+/// Eight guests, the producer and eight intercom channels, with room to spare.
+pub const MAX_RETURN_LINES: u64 = 20
 /// Talkers one line can hear at once.
 pub const MAX_LINE_TALKERS: u64 = 12
 

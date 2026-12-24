@@ -126,7 +126,12 @@ pub struct ScriptDeskRow {
     /// Whether the script says so itself in its `needs` line. Without one,
     /// `capabilities` is what its text calls.
     pub declared: bool = false
+    /// The WebAssembly module that it runs in place of text.
+    @std.Json(omit_empty: true) pub module: Option<ScriptDeskModule> = .None
 }
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptDeskModule { pub sha256: str, pub bytes: u64 }
 
 @derive(Eq, Show, std.Json)
 pub enum ScriptDeskValue {
@@ -232,6 +237,9 @@ pub fn ScriptDeskRow.validate(row: ScriptDeskRow) fails { WireError } {
     for i in 0..row.capabilities.len() {
         if !script_desk_token(row.capabilities[i]) { fail bad_script_desk("capabilities") }
         for j in 0..i { if row.capabilities[j] == row.capabilities[i] { fail bad_script_desk("capabilities") } }
+    }
+    if row.module is .Some(module) && (row.missing || !script_module_digest(module.sha256) || module.bytes > MAX_SCRIPT_MODULE_BYTES) {
+        fail bad_script_desk("module")
     }
     if (row.missing || row.syntax.is_some()) && (row.declared || !row.capabilities.is_empty()) { fail bad_script_desk("capabilities") }
 }

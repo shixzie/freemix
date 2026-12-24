@@ -12,7 +12,7 @@ namespace freemix.live_video
 priv fn packed_deep(p: freemix.types.PixelFormat) -> bool { p is .Rgba64 | .Ayuv64 }
 
 /// A provider's picture as straight, full-range RGBA8 of the canvas size.
-priv fn provided_codes(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
+priv fn provided_codes(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     if f.format.pixel == .Rgba8 { return scaled(c, f)? }
     let light = float_decode(float_run(live_float()), f, .None, c.width, c.height, false)?
     float_write(c, live_float(), light)?
@@ -25,7 +25,7 @@ pub fn frame_codes(move f: freemix.types.RawVideo) -> freemix.types.RawVideo fai
     let d = f.format.dims
     if !valid_size(d.width, d.height) || f.format.rate.num == 0 || f.format.rate.den == 0 { fail VideoError.InvalidCanvas }
     let c = Canvas { width: d.width, height: d.height, design: d, rate: f.format.rate, frame: 0 }
-    let out = provided_codes(c, f)?
+    let out = provide { Bands.Inline } { provided_codes(c, f)? }
     out.pts_ns = f.pts_ns
     out.duration_ns = f.duration_ns
     move out

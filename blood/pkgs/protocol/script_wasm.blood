@@ -36,12 +36,14 @@ pub struct ScriptModuleState {
 
 @derive(Eq, Show, std.Json)
 pub struct ScriptLogLine {
-    /// Counts up by one for each line since the daemon started.
+    /// Counts up by one for each line, over restarts too.
     pub line: u64
     pub run: u64
     pub script: u64
     pub frame: u64
-    /// `started`, `said`, `acted`, `waits`, `retry`, `done`, `failed` or `stopped`.
+    /// `started`, `said`, `acted`, `waits`, `retry`, `done`, `failed` or
+    /// `stopped`. After a restart `held`, for a run that can be resumed, or
+    /// `interrupted`.
     pub kind: str
     pub text: str
 }

@@ -45,6 +45,7 @@ priv fn aut_calls() -> Vec<(str, str)> {
         ("grades.layers", "{'scene':'9','offset':2,'at':'7'}"),
         ("grades.library", "{}"),
         ("grades.luts", "{}"),
+        ("grades.preview", "{'target':'program',${AUT_VALUES},'wipe':250,'width':200,'scopes':'saved'}"),
         ("grades.set", "{'target':'layer','scene':'9','layer':'2',${AUT_VALUES}}"),
         ("grades.applyPreset", "{'target':'input','input':'3','preset':'bw'}"),
         ("grades.use", "{'target':'program','grade':'5'}"),
@@ -82,6 +83,12 @@ priv fn aut_calls() -> Vec<(str, str)> {
         ("dsp.setLimiter", "{${AUT_GUARD},'enabled':true,'ceilingMillidb':-1000,'releaseUs':50000}"),
         ("dsp.setRack", "{${AUT_GUARD},'rack':${aut_rack_text(freemix.protocol.DspDeskRack.neutral())}}"),
         ("dsp.reset", "{${AUT_GUARD}}"),
+        ("audioRoutes.get", "{}"),
+        ("audioRoutes.putChannel", "{'channel':2,'name':'Cameras','feed':'aux3','feedGainMillidb':-6000,'talkGainMillidb':0,'dim':true,'members':[{'input':'4','muted':false}],'output':'6','page':true}"),
+        ("audioRoutes.removeChannel", "{'channel':2}"),
+        ("audioRoutes.key", "{'channel':2,'input':'4','generation':'0','down':true,'holdMs':1500}"),
+        ("audioRoutes.setPatch", "{'channels':8,'routes':[{'bus':'program','side':'left','channel':6,'gainMillidb':0}]}"),
+        ("audioRoutes.clearPatch", "{}"),
     ]
 }
 
@@ -92,6 +99,7 @@ priv fn aut_scope(payload: freemix.protocol.CommandPayload) -> (freemix.protocol
     match payload {
         .OverlayDesk { operation } => if operation.operation.is_live() { (.Operator, "switch") } else { (.Graphics, "edit") },
         .Dsp { .. } => (.Audio, "edit"),
+        .AudioRoute { operation } => (.Audio, if operation.is_live() { "audio" } else { "edit" }),
         _ => (.Graphics, "edit"),
     }
 }
@@ -116,7 +124,9 @@ test "agent author: every method is described once and plans what it describes" 
             },
             .Change(payload) => {
                 let (role, grant) = aut_scope(payload)
-                assert s.write && s.role == role && s.grant == grant && payload.needs_revision()
+                assert s.write && s.role == role && s.grant == grant
+                // Only a talk key, which is live, names no revision.
+                assert payload.needs_revision() == !(payload is .AudioRoute { operation } && operation.is_live())
                 let command: freemix.protocol.ClientMessage = .Command(freemix.protocol.CommandMessage {
                     protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: .Some(4),
                     deadline_ms: .None, payload: payload.clone(),
@@ -152,6 +162,7 @@ test "agent author: a missing, mistyped or out of range argument is refused" {
                 .Text { bytes } => ["1", "null", "''", "'${std.text.repeat("n", bytes + 1)}'"],
                 .Flag => ["0", "'true'", "null"],
                 .Choice(_) => ["'z'", "1", "null"],
+                .Array { .. } => ["{}", "null", "1"],
                 _ => ["[]", "null", "1"],
             }
             for bad in wrong {

@@ -1,0 +1,12 @@
+namespace freemix.devices
+
+/// A PulseAudio or PipeWire source by its exact name, without asking the
+/// server whether it is there. A name that ends in `.monitor` is what an
+/// output plays.
+pub fn pulse_device(name: str) -> Option<Device> {
+    if !pulse_name(name) { return .None }
+    .Some(Device {
+        backend: .Pulse, kind: if name.ends_with(".monitor") { .SystemAudio } else { .Microphone },
+        key: "pulse:${name}", label: name.clone(), source: name.clone(),
+    })
+}

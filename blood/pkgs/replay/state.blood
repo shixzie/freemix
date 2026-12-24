@@ -10,6 +10,8 @@ pub struct NamedReel {
     pub id: ReelId,
     pub name: str,
     pub timeline: ReelTimeline,
+    @std.Json(omit_empty: true) pub folders: Vec<FolderId> = [],
+    @std.Json(omit_empty: true) pub music: Option<MusicCue> = .None,
 }
 
 @derive(Eq, Show)
@@ -25,6 +27,9 @@ pub struct ReplayState {
     /// The newest IDs ever given out, so that none is used again.
     pub last_event: u64 = 0,
     pub last_clip: u64 = 0,
+    pub last_bin: u64 = 0,
+    pub last_cue: u64 = 0,
+    pub history: LibraryHistory = LibraryHistory {},
 }
 
 @derive(Eq, Show, std.Json)
@@ -40,6 +45,9 @@ priv struct ReplayDocument {
     @std.Json(omit_empty: true) recordings: Vec<RecordingRef> = [],
     @std.Json(omit_empty: true) last_event: Option<u64> = .None,
     @std.Json(omit_empty: true) last_clip: Option<u64> = .None,
+    @std.Json(omit_empty: true) last_bin: Option<u64> = .None,
+    @std.Json(omit_empty: true) last_cue: Option<u64> = .None,
+    @std.Json(omit_empty: true) history: Option<LibraryHistory> = .None,
 }
 
 /// Read ahead of the document so another version is reported as such.
@@ -100,6 +108,7 @@ priv fn check_named_reel(reel: NamedReel) -> () fails { ReplayError, ReelError }
     let _id = ReelId.from_u64(reel.id.value)?
     validate_name_bytes(reel.name)?
     ReelTimeline.validate(reel.timeline)?
+    if reel.music is .Some(cue) { if !cue.is_valid() { fail ReplayError.InvalidId { kind: 0, value: cue.id } } }
 }
 
 /// Checks every section and that each protection has a living owner; a dangling
@@ -114,11 +123,16 @@ pub fn ReplayState.validate(
     for reel in state.reels {
         check_named_reel(reel)?
         if !reels.insert(reel.id.value) { fail ReplayError.DuplicateReel(reel.id) }
+        for i in 0..reel.folders.len() {
+            if EventDatabase.folder(state.events, reel.folders[i]) is .None { fail ReplayError.UnknownFolder(reel.folders[i]) }
+            for j in 0..i { if reel.folders[i] == reel.folders[j] { fail ReplayError.DuplicateFolder(reel.folders[i]) } }
+        }
     }
     RecordExportQueue.validate(state.exports)?
     if state.controllers is .Some(surface) { ControllerSurface.validate(surface)? }
     let owners = Set.new<ProtectionRef>()
     for event in state.events.events { let _ = owners.insert(ProtectionRef.Event(event.id)) }
+    for event in ReplayState.deleted_events(state) { let _ = owners.insert(ProtectionRef.Event(event.id)) }
     for item in state.playlist.items { let _ = owners.insert(ProtectionRef.Highlight(item.id)) }
     for job in state.exports.jobs {
         if !RecordExportState.is_terminal(job.state) { let _ = owners.insert(ProtectionRef.Export(job.id)) }
@@ -160,6 +174,9 @@ pub fn save_replay_state(
         recordings: state.recordings.clone(),
         last_event: some_id(state.last_event),
         last_clip: some_id(state.last_clip),
+        last_bin: some_id(state.last_bin),
+        last_cue: some_id(state.last_cue),
+        history: if state.history.done.is_empty() && state.history.undone.is_empty() { .None } else { .Some(state.history.clone()) },
     }
     let _catalog = CatalogDocument.to_catalog(document.catalog)?
     let text = std.json.encode<ReplayDocument>(document)
@@ -191,6 +208,9 @@ pub fn load_replay_state(
         recordings: document.recordings.clone(),
         last_event: document.last_event ?? 0,
         last_clip: document.last_clip ?? 0,
+        last_bin: document.last_bin ?? 0,
+        last_cue: document.last_cue ?? 0,
+        history: document.history.clone() ?? LibraryHistory {},
     }
     ReplayState.validate(state)?
     state
@@ -235,6 +255,7 @@ pub fn ReplayState.recover(mut state: ReplayState, observed: Vec<ObservedFile>) 
             ProtectionRef.Highlight(item.id),
         )
     }
+    ReplayState.hold_deleted(mut state)
     let failed = RecordExportQueue.recover(mut state.exports, mut state.catalog)
     ReplayRecoveryReport {
         catalog: catalog_report,

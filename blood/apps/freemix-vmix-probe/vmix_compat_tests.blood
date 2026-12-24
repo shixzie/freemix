@@ -54,7 +54,13 @@ priv fn vp_opposite(op: freemix.api.VmixOp) -> Option<freemix.api.VmixOp> {
         .Script(.Stop) | .Script(.StopAll) => .Some(.Script(.Start)), .GradeReset => .Some(.Grade(.Saturation)),
         .Mark(.Reset) | .Mark(.ResetIn) => .Some(.Mark(.In)), .Mark(.ResetOut) => .Some(.Mark(.Out)), .Mark(_) => .Some(.Position),
         .Page(.Previous) => .Some(.Page(.Next)), .Undo => .Some(.RenameInput), .Pause => .Some(.Play), .Restart => .Some(.Position),
-        .Replay(.Live(.On)) => .Some(.Replay(.Live(.Off))),
+        .Replay(.Live(.On)) | .Replay(.Speed) | .Replay(.SpeedChange) | .SlowMotion => .Some(.Replay(.Live(.Off))),
+        .Replay(.Event(.Selected, _)) | .Replay(.Delete(true)) | .Replay(.Name(true)) | .Replay(.Append(true)) | .Replay(.MainCamera(true))
+            | .Replay(.JumpIn) | .Replay(.JumpOut) | .Replay(.Pick(.Previous)) | .Replay(.Pick(.Scroll)) => .Some(.Replay(.Pick(.Last))),
+        .Replay(.Pick(.Next)) => .Some(.Replay(.Pick(.First))), .Replay(.Channel(0)) => .Some(.Replay(.Channel(1))),
+        .Replay(.FastJumps(false)) => .Some(.Replay(.FastJumps(true))), .Replay(.Next) => .Some(.Replay(.Event(.Number, false))),
+        .Replay(.Previous) => .Some(.Replay(.Event(.Last, false))),
+        .LayerPlace(0, _) => .Some(.DynamicValue(1)), .Plugin(.On) => .Some(.Plugin(.Off)),
         _ => .None,
     }
 }
@@ -67,6 +73,8 @@ priv fn vp_sample(op: freemix.api.VmixOp) -> str {
         .Rate => "Input=3&Value=0.5",
         .ActiveInput | .CutDirect | .PreviewInput => "Input=5",
         .TransitionEffect(_) => "Value=Slide", .TransitionDuration(_) => "Value=777",
+        .Plugin(_) => "Input=1&Value=1", .ChannelVolume(0) => "Input=2&Value=3,50", .ChannelVolume(_) => "Input=2&Value=50",
+        .SlowMotion => "Input=9&Value=0.5", .SaveDelay => "Input=1&Duration=1000",
         .Overlay(_, .Toggle) | .Overlay(_, .In) => "Input=5",
         .Page(.Select) => "Input=4&Value=2", .Page(_) => "Input=4",
         .List(.Add) => "Input=4&Value=asset://media/four.mp4", .List(.Remove) => "Input=4&Value=2", .List(_) => "Input=4",
@@ -83,15 +91,16 @@ priv fn vp_sample(op: freemix.api.VmixOp) -> str {
         .LayerSource => "Input=7&Value=1,3", .LayerMove => "Input=7&Value=1,2", .LayerShow(_) => "Input=7&Value=1",
         .LayerPlace(_, .Rectangle) => "Input=7&Value=1,2,300,200", .LayerPlace(_, .X) | .LayerPlace(_, .Y) | .LayerPlace(_, .Width)
             | .LayerPlace(_, .Height) => "Input=7&Value=10",
-        .LayerPlace(_, _) => "Input=7&Value=0.5",
+        .LayerPlace(_, .Crop) => "Input=7&Value=0.1,0.2,0.9,0.8", .LayerPlace(_, _) => "Input=7&Value=0.5",
         .Grade(_) => "Input=2&Value=0.5", .GradeReset => "Input=2",
         .Script(.StopAll) => "", .Script(_) => "Value=Startup",
         .DataRow(.Select) => "Value=scores,Sheet1,3", .DataRow(_) => "Value=scores,Sheet1",
         .Browser(.Navigate) => "Input=8&Value=https://example.test/", .Browser(_) => "Input=8",
         .PtzRecall => "Input=1&Value=2", .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzStop => "Input=1",
-        .Replay(.CaptureLast) => "Value=10", .Replay(.PlayEvent) => "Value=1", .Replay(.Speed) => "Value=0.5", .Replay(.Step) => "Value=5",
-        .Replay(.NameLast) => "Value=Goal",
-        .KeyPress => "Value=F5", .DynamicInput(_) => "Value=3", .DynamicValue(_) => "Value=abc",
+        .Replay(.CaptureLast) => "Value=10", .Replay(.Event(.Number, _)) => "Value=1", .Replay(.Event(.Ids, _)) => "Value=2,1",
+        .Replay(.Speed) => "Value=0.5", .Replay(.SpeedChange) => "Value=-0.25", .Replay(.Step) => "Value=5",
+        .Replay(.Name(_)) | .Replay(.Append(_)) => "Value=Goal", .Replay(.MainCamera(_)) => "Value=1", .Replay(.Pick(.Scroll)) => "Value=-1",
+        .KeyPress => "Value=F5", .DynamicInput(_) => "Value=3", .DynamicValue(_) => "Value=1",
         _ => "",
     }
 }
@@ -153,7 +162,7 @@ test "vmix compat: every mapped switching and overlay function changes the show 
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.Transition, .Overlay])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 82
+        assert failures.len() == 0 && tried == 90
     } }
 }
 
@@ -161,7 +170,7 @@ test "vmix compat: every mapped audio function changes the show or gives its des
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.Audio])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 43
+        assert failures.len() == 0 && tried == 65
     } }
 }
 
@@ -177,7 +186,7 @@ test "vmix compat: every mapped replay and PTZ function changes the show or give
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.Replay, .Ptz])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 61
+        assert failures.len() == 0 && tried == 91
     } }
 }
 
@@ -185,7 +194,7 @@ test "vmix compat: every mapped input, title and list function changes the show 
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
         let (tried, failures) = vp_failures([.General, .Title, .Input, .PlayList, .Scripting, .DataSources, .Browser, .Preset, .Ndi, .Omt])
         provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
-        assert failures.len() == 0 && tried == 169
+        assert failures.len() == 0 && tried == 234
     } }
 }
 
@@ -195,4 +204,176 @@ test "vmix compat: the demo project is valid and its show loads" {
     let _ = freemix.engine.from_project(project)?
     let _ = vp_player()?
     let _ = freemix.titles.TitleRuntime.load(vp_title(), freemix.titles.TitleId.new(1))?
+}
+
+test "vmix compat: a viewer is refused every function and changes nothing" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        vp_prepare()?
+        let presets = freemix.api.VmixPresets.new()
+        let before = vp_look(vp_caller(3, .Operator), presets)?
+        let allowed: Vec<str> = []
+        for row in freemix.api.VMIX_FUNCTIONS {
+            let .Mapped(op) = row.support else { continue }
+            if vp_as(vp_caller(1, .Viewer), "Function=${row.name}&${vp_sample(op)}", "viewer-${row.name}", mut presets) is .None { allowed.push(row.name.clone()) }
+        }
+        assert std.text.join(allowed, " ") == ""
+        assert vp_look(vp_caller(3, .Operator), presets)? == before
+    } } }
+}
+
+test "vmix compat: what an operator, as whom the TCP listener acts, may not do is known" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        vp_prepare()?
+        let presets = freemix.api.VmixPresets.new()
+        let refused: Vec<str> = []
+        for row in freemix.api.VMIX_FUNCTIONS {
+            let .Mapped(op) = row.support else { continue }
+            if vp_as(vp_caller(3, .Operator), "Function=${row.name}&${vp_sample(op)}", "operator-${row.name}", mut presets) is .Some(why) {
+                if why.contains("authorized") { refused.push(row.name.clone()) }
+            }
+        }
+        // Titles, lists, layers and the project itself belong to other roles.
+        assert refused.len() == 204
+        for name in ["SetText", "SetCountdown", "SetLayer", "AddInput", "SetOutput2", "MarkIn", "SetLayer1Crop", "SetVolumeChannel1", "OverlayInput1Zoom"] { assert refused.contains(name) }
+        for name in ["Cut", "Fade", "PreviewInput", "OverlayInput1In", "Play", "SetVolume", "StartRecording", "ReplayMarkIn", "FadeToBlack",
+            "AudioPluginOn", "ReplayPlayAllEventsToOutput", "ReplaySelectLastEvent"] {
+            assert !refused.contains(name)
+        }
+    } } }
+}
+
+test "vmix compat: a direct cut on another mix leaves its Preview alone" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        vp_prepare()?
+        let presets = freemix.api.VmixPresets.new()
+        for (i, query, program, preview) in [
+            (0u64, "Function=PreviewInput&Mix=1&Input=5", 1u64, 5u64), (1, "Function=ActiveInput&Mix=1&Input=2", 2, 5),
+            (2, "Function=ActiveInput&Mix=1&Input=2", 2, 5), (3, "Function=ActiveInput&Mix=1&Input=5", 5, 2), (4, "Function=Cut&Mix=1", 2, 5),
+        ] {
+            assert "${vp_as(vp_caller(3, .Operator), query, "mix-${i}", mut presets)}" == "Option.None"
+            let mix = freemix.api.snapshot_compat_state(freemix.ingress.Authority.snapshot()?).mixes[0]
+            assert (mix.program, mix.preview) == (.Some(vp_wire(program)), .Some(vp_wire(preview)))
+        }
+    } } }
+}
+
+/// The layer rows of the document for input 7, and the revision.
+priv fn vp_first_layer() -> freemix.api.VmixInputLayer needs { freemix.api.VmixHost } fails { freemix.ingress.AuthorityError } {
+    let desks = freemix.api.VmixDesks {}
+    let snapshot = freemix.ingress.Authority.snapshot()?
+    let state = freemix.api.vmix_state(vp_caller(2, .Admin), snapshot, mut desks, freemix.api.VmixLive {}, freemix.api.VmixPresets.new(), true)
+    state.inputs[LAYERS - 1].layers[0]
+}
+
+test "vmix compat: a cropped layer keeps its place, and the document says how it is cropped" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let editor = vp_caller(2, .Graphics)
+        for (i, query) in [(0u64, "SetLayer1Zoom&Input=7&Value=0.5"), (1, "SetLayer1PanX&Input=7&Value=0.5"), (2, "SetLayer1Crop&Input=7&Value=0.25,0,0.75,0.5")] {
+            assert "${vp_as(editor, "Function=${query}", "crop-${i}", mut presets)}" == "Option.None"
+        }
+        let cropped = vp_first_layer()?
+        assert cropped.crop == .Some(freemix.api.VmixLayerCrop { x1: 250_000, y1: 0, x2: 750_000, y2: 500_000 })
+        let .Some(place) = cropped.position else { assert false }
+        // The crop hides edges and neither moves nor scales what is left.
+        assert (place.pan_x, place.pan_y, place.zoom_x, place.zoom_y) == (500_000, 0, 500_000, 500_000)
+        // One edge leaves the others, and a whole picture has no crop.
+        assert vp_as(editor, "Function=SetLayer1CropX1&Input=7&Value=0.5", "crop-3", mut presets) is .None
+        assert vp_first_layer()?.crop == .Some(freemix.api.VmixLayerCrop { x1: 500_000, y1: 0, x2: 750_000, y2: 500_000 })
+        assert vp_as(editor, "Function=SetLayer1CropX2&Input=7&Value=0.4", "crop-4", mut presets) == .Some("the crop would leave nothing of the layer")
+        assert vp_as(editor, "Function=SetLayer1Crop&Input=7&Value=0,0,1,1", "crop-5", mut presets) is .None
+        assert vp_first_layer()?.crop is .None && vp_first_layer()?.position == .Some(place)
+        // A dynamic layer is the one that dynamic value 1 names.
+        assert vp_as(editor, "Function=SetLayerDynamicPanX&Input=7&Value=0", "crop-6", mut presets) is .Some(_)
+        presets.values[0] = "1"
+        assert vp_as(editor, "Function=SetLayerDynamicPanX&Input=7&Value=0", "crop-7", mut presets) is .None
+        assert vp_first_layer()?.position.map({ move p => p.pan_x }) == .Some(0)
+    } } }
+}
+
+/// What the desk was asked by one call.
+priv fn vp_asked(query: str, mut presets: freemix.api.VmixPresets) -> str needs { freemix.api.VmixHost, Gear } {
+    let before = Gear.orders().len()
+    let refused = vp_as(vp_caller(3, .Operator), "Function=${query}", "asked-${before}-${query.len()}", mut presets)
+    let all = Gear.orders()
+    let out: Vec<str> = []
+    if refused is .Some(why) { out.push(why) }
+    for i in before..all.len() { out.push(all[i].clone()) }
+    std.text.join(out, "; ")
+}
+
+priv fn vp_cue(input: freemix.protocol.WireInputId, event: u32) -> str { "${freemix.protocol.ReplayOperation.Cue { input, event, angle: .None }}" }
+priv fn vp_play(input: freemix.protocol.WireInputId) -> str { "${freemix.protocol.ReplayOperation.Play { input, speed: .Full }}" }
+
+test "vmix compat: replay functions act on the selected event and the selected channel" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let (a, b) = (vp_wire(DECK), vp_wire(SPARE))
+        assert vp_asked("ReplayDeleteSelectedEvent", mut presets) == "no replay event is selected"
+        assert vp_asked("ReplaySelectFirstEvent", mut presets) == "" && presets.replay_events == [1, 0]
+        assert vp_asked("ReplaySelectPreviousEvent", mut presets) == "there is no further replay event"
+        assert vp_asked("ReplayPlaySelectedEvent", mut presets) == "${vp_cue(a, 1)}; ${vp_play(a)}"
+        assert vp_asked("ReplayPlayLastEvent&Channel=B", mut presets) == "${vp_cue(b, 2)}; ${vp_play(b)}"
+        assert vp_asked("ReplaySelectChannelAB", mut presets) == ""
+        assert vp_asked("ReplaySelectLastEvent", mut presets) == "" && presets.replay_events == [2, 2]
+        assert vp_asked("ReplayPlaySelectedEvent&Channel=Current", mut presets) == "${vp_cue(a, 2)}; ${vp_play(a)}; ${vp_cue(b, 2)}; ${vp_play(b)}"
+        assert vp_asked("ReplayJumpToSelectedOutPoint&Channel=A", mut presets) ==
+            "${vp_cue(a, 2)}; ${freemix.protocol.ReplayOperation.Step { input: a, frames: 49 }}"
+        assert vp_asked("ReplayAppendSelectedEventText&Value= wide", mut presets) ==
+            "${freemix.protocol.ReplayOperation.RenameEvent { event: 2, name: "Event 2 wide" }}"
+        // A selected event that is gone is never replaced by another one.
+        assert vp_asked("ReplayDeleteSelectedEvent&Channel=A", mut presets) == "${freemix.protocol.ReplayOperation.DeleteEvent { event: 2 }}"
+        assert vp_asked("ReplayDeleteSelectedEvent&Channel=A", mut presets) == "the selected replay event is gone"
+        assert vp_asked("ReplaySetSpeed&Channel=A&Value=0.5", mut presets) == "the replay channel shows the live picture"
+        assert vp_asked("ReplayPlay&Channel=C", mut presets) == "a replay channel is A, B or AB"
+    } } }
+}
+
+test "vmix compat: replay events go to Program one after the other, and a jump counts seconds if asked to" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let input = vp_wire(DECK)
+        let entries = [freemix.protocol.ReplayPlaylistEntry { event: 1, angle: .None, speed: .Full }, freemix.protocol.ReplayPlaylistEntry { event: 2, angle: .None, speed: .Full }].to_vec()
+        assert vp_asked("ReplayPlayAllEventsToOutput", mut presets).starts_with("${freemix.protocol.ReplayOperation.PlaylistSet { input, entries }}; ")
+        assert freemix.ingress.Authority.snapshot()?.desired_program == input
+        // The playlist is dropped for a single event, which is in it too.
+        assert vp_asked("ReplayPlayEvent&Value=1", mut presets).starts_with("${freemix.protocol.ReplayOperation.PlaylistSet { input, entries: [] }}; ")
+        let rate = freemix.ingress.Authority.snapshot()?.frame_rate
+        let second = ((rate.num + rate.den / 2) / rate.den).to_i32()
+        assert vp_asked("ReplayJumpFrames&Value=-2", mut presets) == "${freemix.protocol.ReplayOperation.Step { input, frames: -2 }}"
+        assert vp_asked("ReplayJumpFramesFastOn", mut presets) == ""
+        assert vp_asked("ReplayJumpFrames&Value=-2", mut presets) == "${freemix.protocol.ReplayOperation.Step { input, frames: -2 * second }}"
+        // A replay operator may not switch Program, so the deck stays too.
+        let before = Gear.orders().len()
+        assert vp_as(vp_caller(4, .Replay), "Function=ReplayPlayLastEventToOutput", "air", mut presets) is .Some(_)
+        assert Gear.orders().len() == before
+    } } }
+}
+
+test "vmix compat: a channel level, a plugin and an overlay's place change where they are saved" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let editor = vp_caller(2, .Graphics)
+        assert vp_as(editor, "Function=SetVolumeChannelMixer&Input=2&Value=3,50", "level", mut presets) is .None
+        let request = freemix.protocol.MixerDeskRequest { request_id: "probe", query: .Patch { input: vp_wire(2) } }
+        let .Some(page) = freemix.ingress.Editors.mixer_desk(editor, request) else { assert false }
+        let .Patch { state } = page.reply else { assert false }
+        let .Some(map) = state.map else { assert false }
+        for route in map.routes { assert route.gain_millidb == if route.source == 2 { -24_082 } else { 0 } }
+        // A strip that goes by its source has no channel levels.
+        assert vp_as(editor, "Function=SetVolumeChannel1&Input=1&Value=50", "plain", mut presets) is .Some(_)
+
+        assert vp_as(vp_caller(3, .Operator), "Function=AudioPluginOnOff&Input=1&Value=2", "plugin", mut presets) is .None
+        let chains = freemix.protocol.PluginDeskRequest { request_id: "probe", query: .Chains { offset: 0 } }
+        let .Some(plugins) = freemix.server.ProductionHost.plugin_desk(vp_caller(3, .Operator), chains) else { assert false }
+        let .Chains { chains: rows, .. } = plugins.reply else { assert false }
+        assert !rows[0].slots[0].bypassed && rows[0].slots[1].bypassed
+        assert vp_as(vp_caller(3, .Operator), "Function=AudioPluginOn&Input=1&Value=3", "third", mut presets) == .Some("the input has no audio plugin 3")
+
+        for (i, want) in [(0u64, "FullFrame"), (1, "TopLeft")] {
+            assert vp_as(editor, "Function=OverlayInput3Zoom", "zoom-${i}", mut presets) is .None
+            assert "${freemix.ingress.Authority.snapshot()?.overlays[2].position}".ends_with(want)
+        }
+        assert vp_as(vp_caller(3, .Operator), "Function=SaveVideoDelay&Input=1&Duration=60000", "delay", mut presets) == .Some("the live delay holds only 300 frames")
+    } } }
 }

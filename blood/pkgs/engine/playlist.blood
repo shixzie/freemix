@@ -146,7 +146,8 @@ priv fn navigate_playlist(mut at: PlaylistCursor, p: freemix.model.Playlist, op:
     cue_entry(mut at, p, target, cycle, frame, paused)
 }
 
-priv fn step_playlist(p: freemix.model.Playlist, operation: PlaylistOperation, frame: u64)
+/// `plan` is `p` with the lengths of its movies, for a start that joins late.
+priv fn step_playlist(p: freemix.model.Playlist, operation: PlaylistOperation, frame: u64, plan: Option<freemix.model.Playlist> = .None)
     -> Result<PlaylistCursor, freemix.command.Rejection> {
     if frame < p.observed_frame || frame > freemix.model.MAX_PLAYLIST_FRAME {
         return .Err(reject_invalid("frame", "playlist_frame", "playlist time is outside the show timeline"))
@@ -171,7 +172,7 @@ priv fn step_playlist(p: freemix.model.Playlist, operation: PlaylistOperation, f
         .Stop => at.state = .Stopped,
         // Nothing but the row changes: see `mark_timed_start`.
         .TimedWait { .. } => (),
-        .TimedStart { start, late_frames, .. } => join_playlist(mut at, p, start, frame, late_frames)?,
+        .TimedStart { start, late_frames, .. } => join_playlist(mut at, plan ?? p, start, frame, late_frames)?,
         .Advance => {
             if !(p.due_frame() is .Some(due) && frame >= due) {
                 return .Err(reject_conflict("frame", "not_due", "no playlist boundary is due"))
@@ -256,8 +257,13 @@ priv fn playlist_movie(show: ShowState, at: PlaylistCursor) -> Result<Option<(u6
     }
     let slot = show.media[index].clone()
     if at.cue.is_some() {
-        let start = slot.playback.trim_in
         let into = if at.joined is .Some(j) && at.state is .Playing { take, .. } && j.take == take { joined_movie_frames(slot.playback, j.frames) } else { 0u64 }
+        // It waits there already: seeking again would show its old picture.
+        if into == 0 && movie_waits(show, input).is_some() && movie_first_frame(show, slot, show.inputs[row]) == movie_waits(show, input) {
+            slot.playback.play()
+            return .Ok(.Some((index, move slot)))
+        }
+        let start = slot.playback.trim_in
         if show.inputs[row].playback is .Some(settings) {
             if slot.provider_clock && media_reload_required(slot, settings) {
                 return .Err(reject_conflict("input", "movie_reloading", "wait for the movie decoder to apply its settings"))
@@ -278,7 +284,8 @@ priv fn playlist_movie(show: ShowState, at: PlaylistCursor) -> Result<Option<(u6
 
 priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation, frame: u64, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
-    let at = step_playlist(show.playlist, operation, frame)?
+    let at = step_playlist(show.playlist, operation, frame,
+        if operation is .TimedStart { late_frames, .. } && late_frames > 0 { .Some(timed_lengths(show)) } else { .None })?
     let movie = playlist_movie(show, at)?
     if at.cue is .Some(i) {
         let row = show.playlist.entries[i]

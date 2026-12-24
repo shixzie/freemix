@@ -1,0 +1,166 @@
+namespace freemix_cli_main
+
+// `remote ... surface` and the `surfaces.` agent methods against a daemon in
+// memory that keeps its bindings in a real control surface document.
+
+priv struct SfState {
+    version: u64 = 1
+    rows: Vec<freemix.protocol.SurfaceDeskRow> = []
+    learning: Option<str> = .None
+    actions: Vec<freemix.protocol.SurfaceDeskAction> = []
+    role: freemix.protocol.Role = .Viewer
+    rx: freemix.transport.TcpLineSplitter
+    out: std.bytes.Bytes
+    lines: u64 = 0
+    lose: bool = false
+    ended: bool = false
+    dials: u64 = 0
+}
+
+priv shareable service SfDesk {
+    fn lose()
+    fn actions() -> Vec<freemix.protocol.SurfaceDeskAction>
+}
+
+priv fn sf_answer(mut s: SfState, core: freemix.control.ControlCore, line: str) -> str {
+    let .Ok(message) = (try freemix.protocol.decode_client_line(line)) else { return "" }
+    let server = freemix.control.ControlConfig.default_server()
+    match message {
+        .Handshake(hello) => {
+            s.role = hello.desired_role
+            let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
+                capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+                server: server.clone(), current_revision: 5, outcome: .Snapshot { reason: .NoCursor },
+            }))
+            "${hi}${dt_line(.Snapshot(freemix.control.snapshot_from_show(core.show(), 5, server.engine_identity())))}"
+        }
+        .SurfaceDeskRequest(req) => {
+            let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role }
+            let refused = provide { freemix.auth.AuthGate.Memory } { freemix.control.authorize_surface_desk(core, caller, req) }
+            if refused is .Some(result) { return pt_result(result) }
+            s.actions.push(req.action.clone())
+            match req.action {
+                .Learn { midi } => s.learning = .Some(midi.clone())
+                .LearnEnd => s.learning = .None
+                .Bind { version, row } => {
+                    if version != "v${s.version}" { return pt_result(freemix.control.surface_desk_refused(core, req.request_id, "surface_changed", "changed", true)) }
+                    if row.target == "strip.0" { return pt_result(freemix.control.surface_desk_refused(core, req.request_id, "invalid_surface", "control surface fader 1: the target is not valid", false)) }
+                    s.version += 1
+                    s.rows.push(row.clone())
+                }
+                _ => ()
+            }
+            if s.lose {
+                s.lose = false
+                s.ended = true
+                return ""
+            }
+            let from: u32 = if req.action is .List { from } { from } else { 0 }
+            let page = freemix.protocol.SurfaceDeskMessage { server, request_id: req.request_id.clone(), version: "v${s.version}", file: "saved", running: true,
+                devices: [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: "audio", connected: true }], from, total: s.rows.len().to_u32(),
+                ports: .Some(["X-Touch"]), profiles: ["x-touch"], learning: s.learning.clone() }
+            // Two rows on a page, to see that every page is read.
+            for i in 0..s.rows.len() { if i >= from.to_u64() && page.rows.len() < 2 { page.rows.push(s.rows[i].clone()) } }
+            if s.learning.is_some() { page.heard.push(freemix.protocol.SurfaceDeskHeard { control: "cc.1.16", kind: "encoder", sure: false, seen: 3 }) }
+            dt_line(.SurfaceDesk(page))
+        }
+        _ => "",
+    }
+}
+
+priv fn sf_state() -> std.sync.Mutex<SfState> {
+    std.sync.Mutex.new(SfState { rx: freemix.transport.TcpLineSplitter.new(), out: std.bytes.Bytes.new() })
+}
+
+priv layer SfMemory(core: freemix.control.ControlCore): DtDaemon, SfDesk {
+    let state: std.sync.Mutex<SfState> = sf_state()
+    fn dial() {
+        state.with { mut s =>
+            s.dials += 1
+            s.lines = 0
+            s.ended = false
+            s.rx = freemix.transport.TcpLineSplitter.new()
+            s.out = std.bytes.Bytes.new()
+        }
+    }
+    fn hear(bytes: [u8]) {
+        state.with { mut s =>
+            let lines = s.rx.feed(bytes) ?? []
+            for line in lines {
+                s.lines += 1
+                if s.lines == 1 { continue }
+                let reply = sf_answer(mut s, core, line)
+                s.out.push_str(reply)
+            }
+        }
+    }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            let n = std.num.min(max, s.out.len())
+            if n == 0 { return if s.ended { .Some([]) } else { .None } }
+            let got = s.out.view_range(0, n).to_vec()
+            s.out.consume(n)
+            .Some(got)
+        }
+    }
+    fn close() { () }
+    fn lose() { state.with { mut s => s.lose = true } }
+    fn actions() -> Vec<freemix.protocol.SurfaceDeskAction> { state.with { s => s.actions.clone() } }
+    fn set(_change: DtSet) { () }
+    fn commands() -> Vec<freemix.protocol.CommandMessage> { [] }
+    fn role() -> freemix.protocol.Role { state.with { s => s.role } }
+    fn revision() -> u64 { 5 }
+    fn counts() -> (u64, u64) { state.with { s => (s.dials, s.dials) } }
+    fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { [] }
+    fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { (0, .Off) }
+    fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { [] }
+    fn ptz() -> ZtState { ZtState {} }
+    fn delay() -> LtState { LtState {} }
+    fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { [] }
+    fn guests() -> GtState { GtState {} }
+}
+
+test "surface profiles: the command line has one form for each edit and needs an operator" {
+    let bound = parse_surface_words(["bind", "desk", "fader", "bend.1", "strip.1", "touch=note.1.104", "motor"])?
+    assert bound is .Edit(.Bind { row, .. }) && row.touch == "note.1.104" && row.motor && row.control == "bend.1"
+    assert parse_surface_words(["profile", "x-touch", "desk", "X-Touch INT", "operator", "skip=8"])? is .Edit(.Profile { operator, skip, midi, .. }) && operator && skip == 8 && midi == "X-Touch INT"
+    assert parse_surface_words(["learn", "X-Touch"])? == .Learn { midi: "X-Touch", seconds: 5 } && parse_surface_words([])? == .List
+    for bad in ["bind desk fader bend.1", "bind desk fader bend.1 strip.1 loud", "learn", "learn a 0", "learn a 61", "device desk name", "remove", "profile x desk", "unbind desk fader", "dance"] {
+        assert (try parse_surface_words(bad.split(" "))).is_err()
+    }
+    assert remote_role(remote_parsed("127.0.0.1:9 surface")?.action) == .Operator
+    assert remote_refused("127.0.0.1:9 surface --expect 5") && remote_refused("127.0.0.1:9 surface learn a 9 --timeout-ms 5000")
+    assert remote_help().contains(SURFACE_USAGE)
+}
+
+test "surface profiles: the command line reads every page, edits what it read and says when an answer was lost" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        provide { SfMemory(bt_core()?) } { provide { DtNet } {
+            for i in 1..4u64 { assert dt_run("surface bind desk fader bend.${i} strip.${i}")?.stdout == "accepted version=v${i + 1} devices=1 bindings=${i}\n" }
+            let listed = dt_run("surface")?
+            assert listed.stderr.is_empty() && listed.stdout.contains("desk fader bend.3 -> strip.3") && listed.stdout.contains("plugged in: \"X-Touch\"")
+            assert dt_run("surface bind desk fader bend.4 strip.0")?.stderr.contains("the target is not valid")
+            let learned = dt_run("surface learn X-Touch 1")?
+            assert learned.stdout == "encoder cc.1.16 unsure; turn it both ways\n" && SfDesk.actions().contains(.LearnEnd)
+        } }
+    }
+}
+
+test "surface profiles: agents list, learn and bind under the media grant, and a repeat binds nothing twice" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { SfMemory(bt_core()?) } {
+        let listed = agt_ok(agt_call("surfaces.list")?)?
+        assert agent_text(listed, "version")? == "v1" && listed.get("ports")?.len() == 1
+        let guard = r#""project":"1","log":"log-1","revision":"5""#
+        let _ = agt_ok(agt_call("surfaces.learn", "{${guard},\"retryKey\":\"l1\",\"midi\":\"X-Touch\"}", "media")?)?
+        assert agent_text(agt_ok(agt_call("surfaces.list")?)?.get("heard")?.at(0)?, "control")? == "cc.1.16"
+        let bind = "{${guard},\"retryKey\":\"b1\",\"version\":\"v1\",\"device\":\"desk\",\"kind\":\"fader\",\"control\":\"bend.1\",\"target\":\"strip.1\"}"
+        let _ = agt_err(agt_call("surfaces.bind", bind, "edit")?, "grant_required")?
+        assert agent_text(agt_ok(agt_call("surfaces.bind", bind, "media")?)?, "version")? == "v2"
+        let _ = agt_err(agt_call("surfaces.bind", bind, "media")?, "conflict")?
+        let _ = agt_err(agt_call("surfaces.bind", bind.replace("v1", "v2").replace("strip.1", "strip.0"), "media")?, "invalid_argument")?
+        SfDesk.lose()
+        let _ = agt_err(agt_call("surfaces.bind", bind.replace("v1", "v2"), "media")?, "outcome_unknown")?
+        assert DtDaemon.role() == .Operator
+    } }
+}

@@ -1,0 +1,231 @@
+namespace freemix_studio_main
+
+// The Data Feeds page: which title follows which source, what its next row
+// would write, and how every source is doing. What a control means and why it
+// is off is decided here, without AppKit and without a connection. The session
+// is in `feed_page_link.blood`. Nothing on this page is saved in the project.
+
+priv const DF_FIRST: i64 = 3201
+priv const DF_REFRESH: i64 = 3201
+priv const DF_FETCH: i64 = 3202
+priv const DF_TOP: i64 = 3203
+priv const DF_BACK: i64 = 3204
+priv const DF_NEXT: i64 = 3205
+priv const DF_END: i64 = 3206
+priv const DF_ROW: i64 = 3207
+priv const DF_KEY: i64 = 3208
+priv const DF_LOOK: i64 = 3209
+priv const DF_LOOK_NOW: i64 = 3210
+priv const DF_RESUME: i64 = 3211
+priv const DF_LAST: i64 = 3299
+
+/// Resume must be pressed again within this time.
+priv const FEED_PAGE_CONFIRM_MS: u64 = 4_000
+/// An order whose end the server does not tell is given up after this long.
+priv const FEED_PAGE_FOLLOW_MS: u64 = 10_000
+priv const FEED_PAGE_FIELDS: u64 = 8
+priv const FEED_PAGE_SOURCES: u64 = 6
+
+/// What the page knows of its session. `current` is false until the first
+/// answer, and after an order until the next one.
+priv struct FeedPageData {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    current: bool = false
+    run: u64 = 0
+    mappings: Vec<freemix.protocol.FeedDeskMapping> = []
+    sources: Vec<freemix.protocol.FeedDeskSource> = []
+    preview: Option<freemix.protocol.FeedDeskPreview> = .None
+}
+
+/// Which row the page wants to look at.
+@derive(Eq)
+priv struct FeedPageLook { mapping: str, row: Option<u64> }
+
+priv enum FeedPageOutcome {
+    /// The server took the order and will run it as `serial`.
+    Taken { serial: u64 }
+    Refused { fault: freemix.protocol.FeedDeskFault }
+    /// It never left this computer.
+    Unsent
+    /// It may or may not have been done.
+    Unknown
+}
+
+priv struct FeedPageOrder { token: u64, order: freemix.protocol.FeedDeskOrder }
+
+priv struct FeedPageFollow { mapping: str, run: u64, serial: u64, until_ms: u64 }
+
+priv struct FeedPageState {
+    mapping: str = ""
+    row: str = ""
+    value: str = ""
+    look: Option<u64> = .None
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    token: u64 = 0
+    out: Option<u64> = .None
+    follow: Option<FeedPageFollow> = .None
+    epoch: u64 = 0
+    // The title revision that the first press of Resume was made on.
+    sure: Option<(u64, u64)> = .None
+}
+
+// ---- What is there -------------------------------------------------------
+
+priv fn feed_page_mapping(s: FeedPageState, d: FeedPageData) -> Option<freemix.protocol.FeedDeskMapping> {
+    for row in d.mappings { if row.id == s.mapping { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn feed_page_editor(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_edit() } else { false } }
+
+priv fn feed_page_wanted(s: FeedPageState, d: FeedPageData) -> Option<FeedPageLook> {
+    if s.mapping.is_empty() || !feed_page_editor(d.role) { return .None }
+    .Some(FeedPageLook { mapping: s.mapping.clone(), row: s.look })
+}
+
+priv fn feed_page_choose(mut s: FeedPageState, mapping: str) {
+    if s.mapping == mapping { return }
+    s.mapping = mapping.clone()
+    // What was typed belongs to the other source's rows.
+    s.row = ""
+    s.value = ""
+    s.look = .None
+    s.sure = .None
+    s.note = freemix.ui.guide_text("", "")
+}
+
+/// Follows what the session brought. Call after every change and once a pass.
+priv fn feed_page_sync(mut s: FeedPageState, d: FeedPageData, now_ms: u64) {
+    if s.epoch != d.epoch {
+        s.epoch = d.epoch
+        if s.out.is_some() || s.follow.is_some() { feed_page_uncertain(mut s) }
+        s.sure = .None
+    }
+    let follow = s.follow.clone()
+    if follow is .Some(f) {
+        if d.current && d.run != 0 && d.run != f.run { feed_page_uncertain(mut s) } else {
+            for row in d.mappings {
+                if row.id != f.mapping { continue }
+                let .Some(detail) = row.detail else { continue }
+                let .Some(last) = detail.last else { continue }
+                if last.serial == f.serial {
+                    s.follow = .None
+                    s.note = feed_page_result(last.result)
+                } else if last.serial > f.serial {
+                    s.follow = .None
+                    s.note = freemix.ui.guide_text("Done, and another change came after it.", "Hecho, y después llegó otro cambio.")
+                }
+            }
+            if s.follow.is_some() && now_ms >= f.until_ms { feed_page_uncertain(mut s) }
+        }
+    }
+    if s.sure is .Some(sure) && now_ms >= sure.1 { s.sure = .None }
+    if !d.current { return }
+    if feed_page_mapping(s, d).is_none() { feed_page_choose(mut s, if d.mappings.is_empty() { "" } else { d.mappings[0].id.clone() }) }
+}
+
+priv fn feed_page_uncertain(mut s: FeedPageState) {
+    s.out = .None
+    s.follow = .None
+    s.note = freemix.ui.guide_text("The change may have been done. Check the row below.", "Puede que el cambio se haya hecho. Comprueba la fila abajo.")
+}
+
+// ---- Presses -------------------------------------------------------------
+
+priv fn feed_page_number(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text.trim()) catch { _ => return .None }
+    if n > freemix.protocol.MAX_FEED_ROW { .None } else { .Some(n) }
+}
+
+/// Why nothing of the chosen mapping can be read or changed, or empty text.
+priv fn feed_page_blocked(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideText {
+    if !d.online { return if d.problem.en.is_empty() { freemix.ui.guide_text("Not connected to the server yet.", "Todavía sin conexión con el servidor.") } else { d.problem.clone() } }
+    if !feed_page_editor(d.role) { return freemix.ui.guide_text("Needs a graphics or administrator key.", "Requiere una clave de gráficos o de administrador.") }
+    if d.run != 0 && d.mappings.is_empty() || (d.current && d.mappings.is_empty()) {
+        return freemix.ui.guide_text("No data feeds were granted when the server started.", "No se concedieron fuentes de datos al arrancar el servidor.")
+    }
+    if feed_page_mapping(s, d).is_none() { return freemix.ui.guide_text("Reading the data feeds.", "Leyendo las fuentes de datos.") }
+    freemix.ui.guide_text("", "")
+}
+
+/// Why a control is off, or empty text while it may be pressed.
+priv fn feed_page_off(s: FeedPageState, d: FeedPageData, tag: i64) -> freemix.ui.GuideText {
+    if tag == DF_REFRESH { return freemix.ui.guide_text("", "") }
+    let why = feed_page_blocked(s, d)
+    if !why.en.is_empty() { return why }
+    if tag == DF_LOOK_NOW { return freemix.ui.guide_text("", "") }
+    let number = feed_page_number(s.row)
+    if (tag == DF_LOOK || tag == DF_ROW) && number.is_none() {
+        return freemix.ui.guide_text("Type a row number from 0 to 9999.", "Escribe un número de fila de 0 a 9999.")
+    }
+    if tag == DF_LOOK { return freemix.ui.guide_text("", "") }
+    if s.out.is_some() || s.follow.is_some() || !d.current { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    let .Some(row) = feed_page_mapping(s, d) else { return why }
+    if row.state == .Detached { return feed_page_fault(.Detached) }
+    let .Some(detail) = row.detail else { return feed_page_fault(.NotReady) }
+    if detail.generation.is_none() { return feed_page_fault(.NotReady) }
+    if detail.waiting { return feed_page_fault(.Busy) }
+    if tag == DF_RESUME && (!row.state.held() || detail.title_revision.is_none()) { return feed_page_fault(.NotHeld) }
+    if tag == DF_KEY {
+        let change = freemix.protocol.FeedDeskChange.Key { column: .None, value: s.value.clone() }
+        if (try change.validate()).is_err() { return freemix.ui.guide_text("Type the value that the row must have.", "Escribe el valor que debe tener la fila.") }
+    }
+    freemix.ui.guide_text("", "")
+}
+
+/// One press. `Some`: send this once.
+priv fn feed_page_press(mut s: FeedPageState, d: FeedPageData, tag: i64, now_ms: u64) -> Option<FeedPageOrder> {
+    let why = feed_page_off(s, d, tag)
+    if !why.en.is_empty() {
+        s.note = why
+        return .None
+    }
+    let number = feed_page_number(s.row)
+    if tag == DF_LOOK || tag == DF_LOOK_NOW {
+        s.look = if tag == DF_LOOK { number } else { .None }
+        return .None
+    }
+    let .Some(row) = feed_page_mapping(s, d) else { return .None }
+    let .Some(detail) = row.detail else { return .None }
+    let .Some(generation) = detail.generation else { return .None }
+    let change: freemix.protocol.FeedDeskChange = match tag {
+        DF_FETCH => .Refresh, DF_TOP => .Move { to: .First }, DF_BACK => .Move { to: .Previous }, DF_NEXT => .Move { to: .Next }, DF_END => .Move { to: .Last },
+        DF_ROW => .Row { row: number ?? 0 },
+        DF_KEY => .Key { column: .None, value: s.value.clone() },
+        DF_RESUME => {
+            let revision = detail.title_revision ?? 0
+            // An edit after the first press needs a new look at the title.
+            if !(s.sure is .Some(sure) && sure.0 == revision && now_ms < sure.1) {
+                s.sure = .Some((revision, now_ms.saturating_add(FEED_PAGE_CONFIRM_MS)))
+                s.note = freemix.ui.guide_text("The feed will replace what was typed on the title. Press Resume again.", "La fuente reemplazará lo escrito en el título. Pulsa Reanudar otra vez.")
+                return .None
+            }
+            .Resume { title_revision: revision }
+        },
+        _ => return .None,
+    }
+    s.sure = .None
+    s.token += 1
+    s.out = .Some(s.token)
+    // The preview goes on with the row that the title is on.
+    if tag != DF_FETCH { s.look = .None }
+    s.note = freemix.ui.guide_text("Sent. Waiting for the server.", "Enviado. Esperando al servidor.")
+    .Some(FeedPageOrder { token: s.token, order: freemix.protocol.FeedDeskOrder { run: d.run, mapping: row.id.clone(), input: row.input, generation, serial: detail.serial, change } })
+}
+
+priv fn feed_page_answer(mut s: FeedPageState, d: FeedPageData, token: u64, outcome: FeedPageOutcome, now_ms: u64) {
+    if s.out != .Some(token) { return }
+    s.out = .None
+    match outcome {
+        .Taken { serial } => s.follow = .Some(FeedPageFollow { mapping: s.mapping.clone(), run: d.run, serial, until_ms: now_ms.saturating_add(FEED_PAGE_FOLLOW_MS) }),
+        .Refused { fault } => s.note = feed_page_fault(fault),
+        .Unsent => s.note = freemix.ui.guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
+        .Unknown => feed_page_uncertain(mut s),
+    }
+}
+
+/// Whether an order is out whose end is not known yet.
+priv fn feed_page_open(s: FeedPageState) -> bool { s.out.is_some() || s.follow.is_some() }

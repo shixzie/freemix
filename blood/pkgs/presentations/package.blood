@@ -1,9 +1,11 @@
 Package {
     name: "freemix.presentations"
+    ffi: Ffi {}
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.model" }
         Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.process", allow_ffi: true }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

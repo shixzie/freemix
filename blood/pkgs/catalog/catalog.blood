@@ -84,6 +84,17 @@ priv struct CatalogRule {
     id: str
     source: Vec<CatalogPart>
     text: Vec<CatalogPart>
+    /// The other texts of a counting message, one for each plural form. The
+    /// first slot of `source` is the count.
+    forms: Vec<Vec<CatalogPart>> = []
+}
+
+/// The words of a rule for these values.
+priv fn catalog_form(tag: str, text: Vec<CatalogPart>, forms: Vec<Vec<CatalogPart>>, values: [(str, str)]) -> Vec<CatalogPart> {
+    if forms.is_empty() || values.len == 0 { return text.clone() }
+    // A broken number such as 1.5 takes the form of the largest numbers.
+    let at = if catalog_count_of(values[0].1) is .Some(n) { catalog_plural(tag, n) } else { forms.len() - 1 }
+    forms[if at < forms.len() { at } else { forms.len() - 1 }].clone()
 }
 
 pub struct Catalog {
@@ -92,6 +103,8 @@ pub struct Catalog {
     pub count: u64 = 0
     /// ID to text, for messages without slots.
     plain: std.Map<str, str> = std.Map.new()
+    /// Surface, English and text of the same messages, see `catalog_speech`.
+    spoken: Vec<(str, str, str)> = []
     rules: Vec<CatalogRule> = []
 }
 
@@ -136,9 +149,20 @@ pub fn catalog_from_po(name: str, tag: str, text: str) -> (Option<Catalog>, Vec<
             bad.push(problem)
             continue
         }
-        if e.plural.is_some() {
-            problem.detail = "no message of this program has plural forms"
-            bad.push(problem)
+        if e.plural is .Some(many) {
+            if e.fuzzy { continue }
+            if catalog_forms_refusal(tag, e.en, many, e.texts.view_of()) is .Some(why) {
+                problem.detail = why
+                bad.push(problem)
+                continue
+            }
+            if e.texts.is_empty() || e.texts[0].is_empty() { continue }
+            out.count += 1
+            let forms: Vec<Vec<CatalogPart>> = []
+            for text in e.texts { forms.push(catalog_parts(text) ?? []) }
+            for source in [e.en.clone(), many.clone()] {
+                out.rules.push(CatalogRule { surface: e.id.split(".")[0].clone(), id: e.id.clone(), source: catalog_parts(source) ?? [], text: forms[0].clone(), forms: forms.clone() })
+            }
             continue
         }
         // A fuzzy text is a guess that a person has not confirmed.
@@ -152,7 +176,9 @@ pub fn catalog_from_po(name: str, tag: str, text: str) -> (Option<Catalog>, Vec<
         let parts = catalog_parts(e.texts[0]) ?? []
         out.count += 1
         if catalog_slots(source.view_of()).is_empty() {
-            let _ = out.plain.insert(e.id.clone(), catalog_fill(parts.view_of(), [], false))
+            let words = catalog_fill(parts.view_of(), [], false)
+            out.spoken.push((e.id.split(".")[0].clone(), catalog_fill(source.view_of(), [], false), words.clone()))
+            let _ = out.plain.insert(e.id.clone(), words)
         } else {
             out.rules.push(CatalogRule { surface: e.id.split(".")[0].clone(), id: e.id.clone(), source, text: parts })
         }
@@ -171,7 +197,7 @@ pub fn Catalog.find(c: Catalog, surface: str, en: str, es: str) -> Option<str> {
     for rule in c.rules {
         if rule.surface != surface || catalog_weight(rule.source.view_of()) < best { continue }
         let .Some(values) = catalog_match(rule.source.view_of(), en) else { continue }
-        let text = catalog_fill(rule.text.view_of(), values.view_of(), c.rtl)
+        let text = catalog_fill(catalog_form(c.tag, rule.text, rule.forms, values.view_of()).view_of(), values.view_of(), c.rtl)
         let weight = catalog_weight(rule.source.view_of())
         // Two patterns that fit equally well, and say different things: no guess.
         if weight == best && found is .Some(first) && first != text { return .None }
@@ -227,6 +253,15 @@ priv fn catalog_choose(tags: [str], wanted: str) -> Option<str> {
     .None
 }
 
+/// The text in `tag` from these files, or a built-in one.
+pub fn catalog_said(files: [Catalog], tag: str, surface: str, en: str, es: str) -> str {
+    if en.is_empty() { return "" }
+    for name in [tag.clone(), catalog_language(tag)] {
+        for c in files { if c.tag == name && c.find(surface, en, es) is .Some(text) { return text } }
+    }
+    catalog_built_in(tag, en, es)
+}
+
 pub layer Catalogs.BuiltIn: Catalogs {
     fn resolve(wanted: str) -> Option<str> { catalog_choose([], wanted) }
     fn text(tag: str, surface: str, en: str, es: str) -> str { catalog_built_in(tag, en, es) }
@@ -240,11 +275,7 @@ pub layer Catalogs.Loaded(move files: Vec<Catalog>): Catalogs {
         catalog_choose(tags.view_of(), wanted)
     }
     fn text(tag: str, surface: str, en: str, es: str) -> str {
-        if en.is_empty() { return "" }
-        for name in [tag.clone(), catalog_language(tag)] {
-            for c in files { if c.tag == name && c.find(surface, en, es) is .Some(text) { return text } }
-        }
-        catalog_built_in(tag, en, es)
+        catalog_said(files.view_of(), tag, surface, en, es)
     }
     fn loaded() -> Vec<str> {
         let tags: Vec<str> = []

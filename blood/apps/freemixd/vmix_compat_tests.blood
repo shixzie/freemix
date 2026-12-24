@@ -1,0 +1,168 @@
+namespace freemixd_main
+
+priv fn dv_call(query: str, id: str, mut presets: freemix.api.VmixPresets) -> Option<str> needs { freemix.api.VmixHost } {
+    let trusted = socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) }).trusted_vmix
+    let .Some(caller) = trusted else { return .Some("nobody is trusted") }
+    let translated = freemix.api.parse_http_query(query) catch { why => return .Some("${why}") }
+    let .Call(call) = translated else { return .Some("unsupported") }
+    let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return .Some("no authority") }
+    let state = dv_state(caller, snapshot, presets)
+    match (try freemix.api.vmix_execute(caller, snapshot, state, call, id, 1_000, mut presets)) {
+        .Ok(_) => .None,
+        .Err(why) => .Some(why.message()),
+    }
+}
+
+priv fn dv_state(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, presets: freemix.api.VmixPresets)
+    -> freemix.api.VmixCompatState needs { freemix.api.VmixHost } {
+    let desks = freemix.api.VmixDesks {}
+    freemix.api.vmix_state(caller, snapshot, mut desks, freemix.api.VmixLive {}, presets, true)
+}
+
+test "vmix compat: the daemon's own show answers vMix functions and fills the state document" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let ready = ensure_daemon_bundle("show.freemix")?
+        let config = control_config_for(daemon_options("show.freemix")?, ready.project.clone())
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "show.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let presets = freemix.api.VmixPresets.new()
+                let answers = ""
+                for (i, query) in [(0u64, "Function=PreviewInput&Input=3"), (1, "Function=Cut"), (2, "Function=OverlayInput2In&Input=4"),
+                    (3, "Function=AudioOff&Input=1"), (4, "Function=SetDynamicValue1&Value=here")] {
+                    if dv_call(query, "vmix-${i}", mut presets) is .Some(why) { answers.push("${query}: ${why}; ") }
+                }
+                assert answers == ""
+                assert dv_call("Function=PreviewInput&Input=77", "vmix-bad", mut presets) is .Some(_)
+                let viewer = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Viewer }
+                let state = dv_state(viewer, freemix.ingress.Authority.snapshot()?, presets)
+                assert state.tally() == "2011"
+                assert state.xml_text("vmix/active")? == "3"
+                assert state.xml_text("vmix/dynamic/value1")? == "here"
+                assert state.xml_text("vmix/overlays/overlay[2]")? == "4"
+                assert state.xml_text("vmix/inputs/input[1]/@type")? == "Colour"
+                assert freemix.ingress.Authority.snapshot()?.revision == 4
+            }
+        }
+    }
+}
+
+priv const DV_FORBIDDEN: str = "FUNCTION ER forbidden: caller role is not authorized for this command\r\n"
+
+priv fn dv_roles(role: VmixTcpRole) -> str {
+    let config = socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) }, role)
+    let out: str = ""
+    for who in [config.trusted_vmix, config.trusted_vmix_also] {
+        if who is .Some(caller) { out.push("${caller.principal_id}/${caller.session_id}:${caller.role.token()} ") }
+    }
+    out
+}
+
+test "vmix compat: the launch names the role of the TCP listener, which is never admin" {
+    let base = opt_strings(["serve", "show.freemix", "--port", "8123", "--vmix-listen", "127.0.0.1:0"])
+    assert opt_serve(base)?.vmix_role == .Operator
+    for (word, role, who) in [("viewer", VmixTcpRole.Viewer, "3/3:viewer "), ("graphics", VmixTcpRole.Graphics, "8/8:graphics "),
+        ("operator", VmixTcpRole.Operator, "3/3:operator "), ("operator+graphics", VmixTcpRole.OperatorGraphics, "3/3:operator 8/8:graphics ")] {
+        for joined in [false, true] {
+            let args = base.clone()
+            if joined { args.push("--vmix-tcp-role=${word}") } else { args.push("--vmix-tcp-role"); args.push(word.clone()) }
+            assert opt_serve(args)?.vmix_role == role && role.word() == word
+            args.push("--vmix-tcp-role=operator")
+            assert opt_error(args) == "duplicate option `--vmix-tcp-role`"
+        }
+        assert dv_roles(role) == who
+    }
+    for word in ["Operator", "operator,graphics", "graphics+operator", "operator+admin", "admin+operator", "all", " admin", "4"] {
+        let args = base.clone()
+        args.push("--vmix-tcp-role=${word}")
+        assert opt_error(args) == "--vmix-tcp-role expects viewer, operator, graphics or operator+graphics"
+    }
+    for (tail, why) in [("--vmix-tcp-role=admin", "--vmix-tcp-role never grants admin; operator+graphics both cuts and edits"),
+        ("--vmix-tcp-role=", "missing value for --vmix-tcp-role"), ("--vmix-tcp-role", "missing value for --vmix-tcp-role")] {
+        let args = base.clone()
+        args.push(tail.clone())
+        assert opt_error(args) == why
+    }
+    // Only this computer reaches the listener, whatever its role.
+    assert opt_error(opt_strings(["serve", "show.freemix", "--port", "8123", "--vmix-tcp-role=operator+graphics", "--vmix-listen", "0.0.0.0:8099"])).contains("loopback")
+    assert opt_error(opt_strings(["serve", "show.freemix", "--port", "8123", "--vmix-tcp-role=operator+graphics", "--vmix-http-listen=127.0.0.1:0"]))
+        == "--vmix-tcp-role requires --vmix-listen or --vmix-port"
+    assert vmix_trust_words(8099, .Operator) == "freemixd: vMix TCP 127.0.0.1:8099 trusts all local processes as operators"
+    assert vmix_trust_words(8099, .OperatorGraphics).ends_with("as operator+graphics (--vmix-tcp-role)")
+    assert daemon_help_text().contains("--vmix-tcp-role ROLE")
+    assert socket_config(freemix.session_io.Ports { vmix_http: .Some(0) }, .OperatorGraphics).trusted_vmix is .None
+}
+
+/// The daemon's own show with a title, as input 4.
+priv fn dv_titled() -> freemix.control.ControlCore needs { std.sys.Fs, std.sys.Random, std.test.Asserts } fails {
+    BootError, freemix.daemon_arguments.ArgError, freemix.engine.EngineLoadError, freemix.titles.InstantiateError,
+} {
+    let ready = ensure_daemon_bundle("show.freemix")?
+    let config = control_config_for(daemon_options("show.freemix")?, ready.project.clone())
+    let show = freemix.engine.from_project(ready.project)?
+    let id = freemix.types.InputId { value: 4 }
+    let field = freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Name", .Text("Ana"))
+    field.exposed = true
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 64u32, 32u32, freemix.titles.COLOR_BLACK)
+    template.fields = [field]
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+    for row in mut show.inputs { if row.id == id {
+        row.source = .Title
+        row.saved_kind = .None
+    } }
+    show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 1, on_air_channel: .None })
+    freemix.control.ControlCore.new(show, ready.project, config)
+}
+
+/// Sends `text` and returns what comes back until `count` lines are there.
+priv fn dv_talk(port: u16, text: str, count: u64) -> str
+    needs { std.sys.Net, freemix.session_io.SessionIo, std.test.Asserts } fails { std.sys.IoError, Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    std.sys.Net.send(fd, out.view_of())?
+    let got = std.bytes.Bytes.new()
+    for now in 0..2_000 {
+        let _ = freemix.session_io.SessionIo.poll_once(now / 100)
+        let _ = try std.sys.Net.recv_upto(fd, mut got, 4096)
+        let lines: u64 = 0
+        for b in got.view_of() { if b == '\n' { lines += 1 } }
+        if lines >= count { break }
+    }
+    got.to_str()?
+}
+
+test "vmix compat: SetText over the daemon's TCP listener needs the grant, a cut does not" {
+    for role in [VmixTcpRole.Operator, .OperatorGraphics] {
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Net.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = dv_titled()?
+            let options = daemon_options("show.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                StaticTokens(options.keys), freemix.session_io.BearerRoles } {
+                provide { freemix.server.SessionServer.Memory } {
+                    let ports = freemix.session_io.Ports { vmix_tcp: .Some(0), vmix_http: .Some(0) }
+                    provide { freemix.session_io.SessionIo.Live(socket_config(ports, role)) } {
+                        let bound = freemix.session_io.SessionIo.open()?
+                        defer freemix.session_io.SessionIo.close()
+                        let hello = "VERSION OK ${freemix.api.VMIX_COMPAT_VERSION}\r\n"
+                        let done = "FUNCTION OK Completed\r\n"
+                        let edit = if role is .Operator { DV_FORBIDDEN } else { done }
+                        let name = if role is .Operator { "Ana" } else { "Bo" }
+                        assert dv_talk(bound.vmix_tcp ?? 0, "FUNCTION SetText Input=4&SelectedName=Name.Text&Value=Bo\r\nFUNCTION Cut\r\nXMLTEXT vmix/inputs/input[4]/text[1]\r\n", 4)?
+                            == "${hello}${edit}${done}XMLTEXT OK ${name}\r\n"
+                        assert freemix.ingress.Authority.snapshot()?.revision == (if role is .Operator { 1 } else { 2 })
+                        // Over HTTP a token keeps the role that it has.
+                        for token in [DEFAULT_VIEWER_TOKEN, DEFAULT_OPERATOR_TOKEN] {
+                            let refused = dv_talk(bound.vmix_http ?? 0,
+                                "GET /api/?Function=SetText&Input=4&SelectedName=Name.Text&Value=Cy HTTP/1.1\r\nAuthorization: Bearer ${token}\r\n\r\n", 40)?
+                            assert refused.starts_with("HTTP/1.1 500 ") && refused.contains("forbidden")
+                        }
+                        assert freemix.ingress.Authority.snapshot()?.revision == (if role is .Operator { 1 } else { 2 })
+                    }
+                }
+            }
+        }
+    }
+}

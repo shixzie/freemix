@@ -1,0 +1,281 @@
+namespace freemix.live_video
+
+// Who does the pixel work of the linear renderer, and in which memory.
+//
+// A picture is worked on in fixed bands of rows. Every kind of work gives each
+// row the same bits whichever band it is in, so one thread and a pool of them
+// draw the same picture. A step has a fixed number of bands and returns when
+// the last one is done: nothing here waits for a source, a lock or a clock.
+//
+// A 1080p picture of light is 33 MB. Asking the system for that much for every
+// step costs more than the steps do, so `Pooled` keeps a few of them. A buffer
+// is owned by one picture from `take` to `give`, and never seen by two.
+
+/// What is done to the rows of a picture of light.
+priv enum BandWork {
+    Fill([f32; 4])
+    Copy(view freemix.compositor.FloatPicture)
+    Resize { from: view freemix.compositor.FloatPicture, area: freemix.compositor.CropRect, height: u64 }
+    Read { job: view ReadJob, frame: view freemix.types.RawVideo }
+    Paint { layer: freemix.compositor.LayerSpec, from: view freemix.compositor.FloatPicture, gain: f32, height: u64 }
+    Under { color: [f32; 4], gain: f32 }
+    Opaque
+    Dim(f32)
+    ToSignal(freemix.color.FloatSignal)
+    ToLight(freemix.color.FloatSignal)
+    Grade { by: view freemix.color.CompiledGrade, signal: freemix.color.FloatSignal }
+    DeepGrade { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, signal: freemix.color.FloatSignal }
+    Mix { plan: freemix.compositor.TransitionPlan, to: view freemix.compositor.FloatPicture }
+    Slide { plan: freemix.compositor.TransitionPlan, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture }
+    Move { kind: freemix.compositor.FloatMove, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture, num: u32, den: u32 }
+    Set { plan: view freemix.virtualset.LightPlan, sources: view Vec<freemix.virtualset.LightSource> }
+}
+
+/// What is done to the bytes of an output.
+priv enum CodeWork {
+    /// Packed pixels.
+    Packed { job: view WriteJob, from: view freemix.compositor.FloatPicture }
+    /// Two lines of luma and their line of chroma, one after the other.
+    Pairs { job: view WriteJob, from: view freemix.compositor.FloatPicture }
+    /// The luma, or the chroma, of such pairs.
+    Luma { pairs: view Vec<u8>, line: u64, chroma: u64 }
+    Chroma { pairs: view Vec<u8>, line: u64, chroma: u64 }
+}
+
+/// Provide `Pooled` once for as long as the show runs, or `Inline`.
+pub service Bands {
+    /// Samples with anything in them.
+    fn take(samples: u64) -> Vec<f32>
+    fn give(move samples: Vec<f32>)
+    /// False if a row could not be worked on; the picture is then unfinished.
+    fn rows(mut out: [f32], width: u64, work: BandWork) -> bool
+    /// `line` is the bytes of the smallest piece that can be done alone.
+    fn codes(mut out: [u8], line: u64, work: CodeWork) -> bool
+}
+
+/// The calling thread, with no authority and no kept memory.
+pub layer Bands.Inline: Bands {
+    fn take(samples: u64) -> Vec<f32> { Vec.filled(samples, 0.0f32) }
+    fn give(move samples: Vec<f32>) {}
+    fn rows(mut out: [f32], width: u64, work: BandWork) -> bool { band_rows(work, width, 0, mut out) }
+    fn codes(mut out: [u8], line: u64, work: CodeWork) -> bool { band_codes(work, line, 0, mut out) }
+}
+
+/// The task pool. The caller works too.
+pub layer Bands.Pooled: Bands needs { std.tasks.Tasks } {
+    let spare: std.sync.Mutex<Vec<Vec<f32>>> = std.sync.Mutex.new<Vec<Vec<f32>>>([])
+    fn take(samples: u64) -> Vec<f32> {
+        if spare_take(spare, samples) is .Some(v) { move v } else { Vec.filled(samples, 0.0f32) }
+    }
+    fn give(move samples: Vec<f32>) { spare_give(spare, move samples) }
+    fn rows(mut out: [f32], width: u64, work: BandWork) -> bool {
+        let line = width * 4
+        let rows = band_height(out.len() / line)
+        let failed = std.sync.Atomic.new<bool>(false)
+        std.tasks.par_for_chunks_mut<f32>(mut out, rows * line) { n, mut band =>
+            if !band_rows(work, width, n * rows, mut band) { failed.store(true, std.sync.Ordering.Release) }
+        }
+        !failed.load(std.sync.Ordering.Acquire)
+    }
+    fn codes(mut out: [u8], line: u64, work: CodeWork) -> bool {
+        let rows = band_height(out.len() / line)
+        let failed = std.sync.Atomic.new<bool>(false)
+        std.tasks.par_for_chunks_mut<u8>(mut out, rows * line) { n, mut band =>
+            if !band_codes(work, line, n * rows, mut band) { failed.store(true, std.sync.Ordering.Release) }
+        }
+        !failed.load(std.sync.Ordering.Acquire)
+    }
+}
+
+/// At most 64 bands, and none so thin that handing it out costs more than it.
+priv fn band_height(rows: u64) -> u64 { std.num.max(8u64, (rows + 63) / 64) }
+
+priv const SPARE_PICTURES: u64 = 12
+priv const SPARE_SAMPLES: u64 = 128 * 1024 * 1024
+/// Smaller buffers are cheap to ask for.
+priv const SPARE_LEAST: u64 = 16_384
+
+priv fn spare_take(spare: std.sync.Mutex<Vec<Vec<f32>>>, samples: u64) -> Option<Vec<f32>> {
+    if samples < SPARE_LEAST { return .None }
+    spare.with { mut rows =>
+        let found: Option<u64> = .None
+        for i in 0..rows.len() { if rows[i].len() == samples { found = .Some(i) } }
+        if found is .Some(i) { rows.try_remove(i) } else { .None }
+    }
+}
+
+/// The oldest go first, which is what is left of a size no longer drawn.
+priv fn spare_give(spare: std.sync.Mutex<Vec<Vec<f32>>>, move samples: Vec<f32>) {
+    if samples.len() < SPARE_LEAST { return }
+    let given: Option<Vec<f32>> = .Some(move samples)
+    spare.with { mut rows =>
+        if given.take() is .Some(v) { rows.push(move v) }
+        loop {
+            let held: u64 = 0
+            for row in rows { held += row.len() }
+            if rows.len() <= SPARE_PICTURES && held <= SPARE_SAMPLES { break }
+            let _ = rows.try_remove(0)
+        }
+    }
+}
+
+priv fn band_rows(work: BandWork, width: u64, row: u64, mut band: [f32]) -> bool {
+    let line = width * 4
+    match work {
+        .Fill(color) => freemix.compositor.float_fill(mut band, color)
+        .Copy(from) => {
+            let base = row * line
+            for i in 0..band.len() { band[i] = from.data[base + i] }
+        }
+        .Resize { from, area, height } => resize_rows(from, area, width, height, row, mut band)
+        .Read { job, frame } => return (try read_rows(job, frame, row, mut band)).is_ok()
+        .Paint { layer, from, gain, height } =>
+            return (try freemix.compositor.paint_float_layer(mut band, width, height, row, layer, from, gain)).is_ok()
+        .Under { color, gain } => freemix.compositor.float_under(mut band, color, gain)
+        .Opaque => freemix.compositor.float_opaque(mut band)
+        .Dim(keep) => freemix.compositor.float_dim(mut band, keep)
+        // Line by line, so that a pixel's place in the vectors is the same in every band.
+        .ToSignal(signal) => for y in 0..band.len() / line { signal.encode_row(mut band[y * line..(y + 1) * line]) }
+        .ToLight(signal) => for y in 0..band.len() / line { signal.decode_row(mut band[y * line..(y + 1) * line]) }
+        .Grade { by, signal } => for y in 0..band.len() / line { by.apply_working_row(signal, mut band[y * line..(y + 1) * line]) }
+        .DeepGrade { by, lut, signal } => for y in 0..band.len() / line { by.apply_working_row(lut, signal, mut band[y * line..(y + 1) * line]) }
+        .Mix { plan, to } => freemix.compositor.float_mix_band(plan, to, mut band, row)
+        .Slide { plan, from, to } => freemix.compositor.float_slide_band(plan, from, to, mut band, row)
+        .Move { kind, from, to, num, den } =>
+            return (try freemix.compositor.float_move_band(kind, from, to, num, den, mut band, row)).is_ok()
+        .Set { plan, sources } => plan.draw(sources.view_of(), row, mut band)
+    }
+    true
+}
+
+priv fn resize_rows(
+    p: freemix.compositor.FloatPicture, r: freemix.compositor.CropRect, width: u64, height: u64, row: u64, mut band: [f32],
+) {
+    for line in 0..band.len() / (width * 4) {
+        let sy = r.y + std.num.min((row + line) * r.height / height, r.height - 1)
+        for x in 0..width {
+            let from = (sy * p.width + r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
+            std.simd.f32x4.load_slice(p.data, from).store_slice(mut band, (line * width + x) * 4)
+        }
+    }
+}
+
+/// How the lines of a stored frame are read; the same for all of them.
+priv struct ReadJob {
+    options: FloatOptions
+    area: freemix.compositor.CropRect
+    width: u64
+    height: u64
+    range: freemix.types.SignalRange
+    signal: freemix.color.FloatSignal
+    curve: freemix.color.ToneMapPolicy
+    /// Byte order and the light of each code, for packed 8-bit RGB.
+    order: Option<[u64; 4]>
+    table: Vec<f64>
+    deep: Option<freemix.color.DeepReader>
+}
+
+/// Decodes canvas lines from `row` on, picking the pixels that
+/// `scale_nearest_rgba8` picks.
+priv fn read_rows(job: ReadJob, f: freemix.types.RawVideo, row: u64, mut band: [f32]) fails { VideoError } {
+    let format = f.format
+    let (sw, r) = (format.dims.width, job.area)
+    let stride = job.width * 4
+    let picked: Vec<u8> = if job.order is .Some(_) { Vec.filled(stride, 0u8) } else { [] }
+    let line: Vec<f32> = if job.order is .None && job.deep is .None { Vec.filled(sw * 4, 0.0f32) } else { [] }
+    let last: Option<u64> = .None
+    for n in 0..band.len() / stride {
+        let sy = r.y + std.num.min((row + n) * r.height / job.height, r.height - 1)
+        let at = n * stride
+        if last == .Some(sy) {
+            for i in 0..stride { band[at + i] = band[at - stride + i] }
+            continue
+        }
+        last = .Some(sy)
+        if job.deep is .Some(reader) {
+            reader.read_row(f.data[sy * sw * 8..(sy + 1) * sw * 8], r.x, r.width, mut band[at..at + stride])
+        } else if job.order is .Some(bytes) {
+            for x in 0..job.width {
+                let from = (sy * sw + r.x + std.num.min(x * r.width / job.width, r.width - 1)) * 4
+                for k in 0..4 { picked[x * 4 + k] = f.data[from + k] }
+            }
+            job.signal.decode_codes(job.table, picked, bytes, mut band[at..at + stride])
+        } else {
+            freemix.video.float_signal_row(f, sy, job.range, job.options.siting, mut line) catch { e => fail float_video_failure(e) }
+            for x in 0..job.width {
+                let from = (r.x + std.num.min(x * r.width / job.width, r.width - 1)) * 4
+                for k in 0..4 { band[at + x * 4 + k] = line[from + k] }
+            }
+            if freemix.video.float_is_ycbcr(format.pixel) {
+                freemix.color.ycbcr_row_to_rgb(mut band[at..at + stride], format.color.matrix)
+            }
+            job.signal.decode_row(mut band[at..at + stride])
+        }
+        if !(job.curve is .None) {
+            freemix.color.tone_map_working_row(job.curve, mut band[at..at + stride]) catch { _ => fail VideoError.Encode }
+        }
+    }
+}
+
+priv struct WriteJob {
+    writer: freemix.color.LightWriter
+    tone_map: freemix.color.ToneMapPolicy
+}
+
+/// One line of the picture, through the tone map if there is one.
+priv fn write_line(job: WriteJob, p: freemix.compositor.FloatPicture, y: u64, mut line: [f32]) -> bool {
+    for i in 0..line.len() { line[i] = p.data[y * line.len() + i] }
+    (try freemix.color.tone_map_working_row(job.tone_map, mut line)).is_ok()
+}
+
+priv fn band_codes(work: CodeWork, piece: u64, first: u64, mut band: [u8]) -> bool {
+    match work {
+        .Packed { job, from } => {
+            let stride = from.width * 4
+            let mapped = !(job.tone_map is .None)
+            let line: Vec<f32> = if mapped { Vec.filled(stride, 0.0f32) } else { [] }
+            for n in 0..band.len() / piece {
+                let y = first + n
+                if mapped {
+                    if !write_line(job, from, y, mut line) { return false }
+                    job.writer.packed_row(line, y, mut band[n * piece..(n + 1) * piece])
+                } else { job.writer.packed_row(from.data[y * stride..(y + 1) * stride], y, mut band[n * piece..(n + 1) * piece]) }
+            }
+        }
+        .Pairs { job, from } => {
+            let stride = from.width * 4
+            let luma = from.width * 2
+            let mapped = !(job.tone_map is .None)
+            let line: Vec<f32> = if mapped { Vec.filled(stride, 0.0f32) } else { [] }
+            let upper: Vec<f32> = Vec.filled(stride, 0.0f32)
+            let lower: Vec<f32> = Vec.filled(stride, 0.0f32)
+            for n in 0..band.len() / piece {
+                let at = n * piece
+                for k in 0..2u64 {
+                    let y = (first + n) * 2 + k
+                    if y >= from.height {
+                        // The last line of an odd picture is its own pair.
+                        for i in 0..stride { lower[i] = upper[i] }
+                        continue
+                    }
+                    if mapped && !write_line(job, from, y, mut line) { return false }
+                    let light = if mapped { line.view_of() } else { from.data[y * stride..(y + 1) * stride] }
+                    if k == 0 { job.writer.luma_row(light, y, mut band[at..at + luma], mut upper) }
+                    else { job.writer.luma_row(light, y, mut band[at + luma..at + luma * 2], mut lower) }
+                }
+                job.writer.chroma_row(upper, lower, mut band[at + luma * 2..at + piece])
+            }
+        }
+        .Luma { pairs, line, chroma } => for n in 0..band.len() / piece {
+            let y = first + n
+            copy_bytes(pairs[y / 2 * (line * 2 + chroma) + y % 2 * line..y / 2 * (line * 2 + chroma) + y % 2 * line + line], mut band[n * piece..(n + 1) * piece])
+        }
+        .Chroma { pairs, line, chroma } => for n in 0..band.len() / piece {
+            let from = (first + n) * (line * 2 + chroma) + line * 2
+            copy_bytes(pairs[from..from + chroma], mut band[n * piece..(n + 1) * piece])
+        }
+    }
+    true
+}
+
+priv fn copy_bytes(from: [u8], mut to: [u8]) { for i in 0..to.len() { to[i] = from[i] } }

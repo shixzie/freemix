@@ -84,11 +84,14 @@ test "title warnings: a cached title repeats its drawing warnings and reads its 
         freemix.titles.Bounds.new(0, 0, 32, 32), "<svg viewBox='0 0 20 20'><text>Hi</text><rect width='5' height='5'/></svg>")]
     let scene = template.instantiate(freemix.titles.TitleId.new(7))?
     let cache = TitleRenderCache.new()
+    // A slide gives every time its own picture.
+    scene.animation = freemix.titles.TitleAnimation { in_duration_ms: 2_000, out_duration_ms: 0, stagger_ms: 0,
+        tracks: [freemix.titles.AnimationTrack.slide_x(freemix.titles.ElementId.new(3), -30, 0, 2_000, .Linear)] }
     let bare = freemix.titles.TitleAssets.empty()
     let (first, _) = render_title_cached_with(mut cache, scene, bare, 1, 0, .Hold, 64, 32)?
     let (again, warm) = render_title_cached_with(mut cache, scene, bare, 1, 0, .Hold, 64, 32)?
     assert warm && first.drawing_warnings.len() == 1 && again.drawing_warnings == first.drawing_warnings
     // Frames at other times are drawn anew from the drawing already read.
-    for ms in 1..30u64 { let _ = render_title_cached_with(mut cache, scene, bare, 1, ms * 33, .Hold, 64, 32)? }
+    for ms in 1..30u64 { let _ = render_title_cached_with(mut cache, scene, bare, 1, ms * 33, .In, 64, 32)? }
     assert cache.renders == 30 && cache.drawings.reads == 1 && cache.drawings.flattened == 1
 }

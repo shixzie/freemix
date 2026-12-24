@@ -343,15 +343,7 @@ pub fn dispatch_managed_line(
         .InputThumbnailSubscription(_) => {
             refuse_unsupported(mut core, index, session_id, Option.None, now_ms)
         }
-        .PagedPageRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
-        }
+        .PagedPageRequest(request) => dispatch_paged_page(mut core, index, session_id, request, now_ms),
         .SlideshowSlidesRequest(request) => {
             refuse_unsupported(
                 mut core,
@@ -421,6 +413,7 @@ pub fn dispatch_managed_line(
         .DrawOrderRequest(request) => dispatch_draw_order(mut core, index, session_id, request, now_ms),
         .StatisticsRequest(request) => dispatch_statistics(mut core, index, session_id, request, now_ms),
         .SurfaceDeskRequest(request) => dispatch_surface_desk(mut core, index, session_id, request, now_ms),
+        .RelayDeskRequest(request) => dispatch_relay_desk(mut core, index, session_id, request, now_ms),
         .GuestLobby(request) => dispatch_guest_lobby(mut core, index, session_id, request, now_ms),
         .Talkback(request) => dispatch_talkback(mut core, index, session_id, request, now_ms),
         .AnimationRequest(request) => dispatch_animation(mut core, index, session_id, request, now_ms),
@@ -429,6 +422,7 @@ pub fn dispatch_managed_line(
         .PluginRestartRequest(request) => dispatch_plugin_restart(mut core, index, session_id, request, now_ms),
         .GradeDeskRequest(request) => dispatch_authoring(mut core, index, session_id, .Grade(request), now_ms),
         .DspDeskRequest(request) => dispatch_authoring(mut core, index, session_id, .Dsp(request), now_ms),
+        .AudioRoutesRequest(request) => dispatch_authoring(mut core, index, session_id, .Routes(request), now_ms),
         .TriggerEditRequest(request) => dispatch_authoring(mut core, index, session_id, .Trigger(request), now_ms),
         .CueEditRequest(request) => dispatch_authoring(mut core, index, session_id, .Cue(request), now_ms),
         .ListEditRequest(request) => dispatch_authoring(mut core, index, session_id, .List(request), now_ms),

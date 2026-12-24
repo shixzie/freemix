@@ -55,7 +55,7 @@ test "agent session: catalogue has one schema and one grant per method, with no 
         assert !seen.contains(spec.path) && agent_identifier(spec.path) && spec.path.split(".").len() == 2
         seen.insert(spec.path.clone(), true)
         names.insert(spec.grant.clone(), true)
-        assert spec.role != .Admin && agent_enabled(all, spec)
+        assert (spec.role != .Admin || spec.grant == "pairing") && agent_enabled(all, spec)
         let fields: Vec<str> = []
         for field in agent_parameters(spec) {
             assert !fields.contains(field.name) && !(field.name is "role" | "token" | "endpoint" | "grant")

@@ -1,0 +1,89 @@
+namespace freemix.live_video
+
+// Color and test pattern inputs change little or nothing between frames. A scene only reads its layers, so it gives such
+// a raster back after drawing, and the next frame takes it again instead of painting or copying it.
+// A bus that shows the input directly hands its raster on to the outputs and needs a new one.
+
+/// A raster that was given back. `color` is None for the test pattern, whose marker then stands at `x`, `y`.
+priv struct GeneratedPicture { color: Option<[u8; 4]>, x: u64, y: u64, frame: freemix.types.RawVideo }
+
+/// Each consumer keeps at most this many, and drops the oldest past this many bytes.
+priv const GENERATED_KEPT: u64 = 8
+priv const GENERATED_KEPT_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn generated_size(c: Canvas, f: freemix.types.RawVideo) -> bool {
+    f.format.dims.width == c.width && f.format.dims.height == c.height && f.data.len() == c.width * c.height * 4
+}
+
+priv fn take_generated(mut cache: Cache, c: Canvas, color: Option<[u8; 4]>) -> Option<GeneratedPicture> {
+    for i in 0..cache.generated.len() {
+        if cache.generated[i].color != color || !generated_size(c, cache.generated[i].frame) { continue }
+        let out = cache.generated.remove(i) catch { _ => return .None }
+        out.frame.format = freemix.sim.sim_video_format(c.width, c.height, c.rate)
+        out.frame.pts_ns = c.rate.pts_ns(c.frame)
+        out.frame.duration_ns = freemix.sim.sim_frame_duration_ns(c.rate, c.frame)
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn color_picture(mut cache: Cache, c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.types.RawVideo {
+    if take_generated(mut cache, c, .Some([r, g, b, a])) is .Some(kept) { return move kept.frame }
+    solid(c, r, g, b, a)
+}
+
+/// The test pattern in a raster that was given back: only the counters and the marker change.
+priv fn bars_again(mut cache: Cache, c: Canvas, id: u64) -> Option<freemix.types.RawVideo> fails { VideoError } {
+    let .Some(last) = take_generated(mut cache, c, .None) else { return .None }
+    let tag = try { freemix.sim.sim_render_video_sized(c.frame, c.rate, 32, 8, id)? }
+        catch { _ => fail VideoError.InvalidCanvas }
+    let row_bytes = c.width * 4
+    let wide = freemix.sim.SIM_MARKER_WIDTH * 4
+    // The bars are vertical, so any row without a mark repairs the others.
+    let clean = (if last.y == 2 { c.height - 1 } else { 2u64 }) * row_bytes + last.x * 4
+    for row in 0..freemix.sim.SIM_MARKER_HEIGHT {
+        let start = (last.y + row) * row_bytes + last.x * 4
+        for i in 0..wide { last.frame.data[start + i] = last.frame.data[clean + i] }
+    }
+    for i in 0..128 {
+        last.frame.data[i] = tag.data[i]
+        last.frame.data[row_bytes + i] = tag.data[128 + i]
+    }
+    let (x, y) = freemix.sim.sim_marker_origin(c.frame, c.width, c.height)
+    for row in 0..freemix.sim.SIM_MARKER_HEIGHT {
+        let start = (y + row) * row_bytes + x * 4
+        for i in 0..wide { last.frame.data[start + i] = 255 }
+    }
+    .Some(move last.frame)
+}
+
+/// Whether nothing between the generator and the scene can have changed or replaced this layer's pixels.
+priv fn gives_back(cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, layer: freemix.model.Layer) -> bool {
+    let .Input { id } = layer.source else { return false }
+    let .Some(index) = show.input_index(id) else { return false }
+    let row = show.inputs[index]
+    // The marks of the smallest pattern overlap, and a declared solid is no pattern.
+    let pattern = row.source is .Bars && c.width >= 64 && c.height >= 32 && !project.inputs.any({ p => p.id == id })
+    (row.source is .Color { .. } || pattern) && !is_alias(row) && !row.lifecycle.closed && !row.lifecycle.paused &&
+        !cache.providers.contains(id) && !sources.any({ s => s.input == id.value }) &&
+        layer.key is .None && layer.matte is .None && layer.effects.is_empty() &&
+        !show.grading.inputs.any({ g => g.input == id }) &&
+        !show.grading.layers.any({ g => g.target.scene == scene && g.target.layer == layer.id })
+}
+
+/// Keeps the raster of an input for the next frame. The caller checked `gives_back`.
+priv fn give_back(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, id: freemix.types.InputId,
+    move frame: freemix.types.RawVideo) {
+    let .Some(index) = show.input_index(id) else { return }
+    if !generated_size(c, frame) { return }
+    let color: Option<[u8; 4]> = if show.inputs[index].source is .Color { r, g, b, a } { .Some([r, g, b, a]) } else { .None }
+    let (x, y) = freemix.sim.sim_marker_origin(c.frame, c.width, c.height)
+    let held = frame.data.len()
+    for one in cache.generated { held += one.frame.data.len() }
+    while cache.generated.len() > 0 && (cache.generated.len() >= GENERATED_KEPT || held > GENERATED_KEPT_BYTES) {
+        held -= cache.generated[0].frame.data.len()
+        let _ = cache.generated.remove(0) catch { _ => return }
+    }
+    cache.generated.push(GeneratedPicture { color, x, y, frame: move frame })
+}

@@ -30,7 +30,7 @@ priv fn new_scene(c: Canvas, color: freemix.compositor.Rgba8) -> freemix.composi
 
 priv fn compose(
     spec: freemix.compositor.SceneSpec, frames: [freemix.types.RawVideo],
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     try {
         let (plan, _) = freemix.compositor.compile_scene(spec, .Program, .OperatorOnly)?
         Raster.compose(plan, frames)?
@@ -120,7 +120,7 @@ priv fn cropped_owned(move f: freemix.types.RawVideo, crop: Option<freemix.compo
 priv fn prepared_layer(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, source: freemix.types.RawVideo, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let area = layer_area(c, show, layer)?
     let crop = crop_rect(area, layer)?
     prepared_pixels(mut cache, c, show, project, sources, layer, area, crop, cropped(source, crop), depth)?
@@ -129,7 +129,7 @@ priv fn prepared_layer(
 priv fn prepared_owned(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, move source: freemix.types.RawVideo, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let area = layer_area(c, show, layer)?
     let crop = crop_rect(area, layer)?
     prepared_pixels(mut cache, c, show, project, sources, layer, area, crop, cropped_owned(move source, crop), depth)?
@@ -143,7 +143,7 @@ priv fn prepared_pixels(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, area: Canvas,
     crop: Option<freemix.compositor.CropRect>, move f: freemix.types.RawVideo, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let w = f.format.dims.width
     let h = f.format.dims.height
     let mask = mask_rect(area, layer)
@@ -203,12 +203,13 @@ priv fn prepared_pixels(
 
 priv fn graded_layer(
     mut cache: Cache, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId,
-    move f: freemix.types.RawVideo,
+    move f: freemix.types.RawVideo, now: Option<Canvas> = .None,
 ) -> freemix.types.RawVideo fails { VideoError } {
     for item in show.grading.layers {
         if item.target.scene == id && item.target.layer == layer {
             let owner = id.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value
-            return graded(mut cache, show.grading, GRADE_LAYER, owner, resolve_grade(show.grading, item.source)?, move f)?
+            let source = if now is .Some(c) { keyed_layer_grade(c, show, id, layer, item.source)? } else { item.source }
+            return graded(mut cache, show.grading, GRADE_LAYER, owner, resolve_grade(show.grading, source)?, move f)?
         }
     }
     move f
@@ -234,7 +235,7 @@ priv fn draw_order(layers: [freemix.model.Layer]) -> Vec<u64> {
 priv fn wrap_layer(
     c: Canvas, move below: freemix.types.RawVideo, layer: freemix.compositor.LayerSpec,
     move frame: freemix.types.RawVideo, amount: u8, width: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let alone = new_scene(c, freemix.compositor.Rgba8.transparent())?
     let spec = layer
     spec.source_slot = 0
@@ -247,10 +248,24 @@ priv fn wrap_layer(
     move out
 }
 
+/// Whether an input shows its title's picture as it was drawn.
+priv fn plain_title(show: freemix.engine.ShowState, id: freemix.types.InputId) -> bool {
+    let .Some(index) = show.input_index(id) else { return false }
+    let row = show.inputs[index]
+    row.source is .Title && !is_alias(row) && !show.grading.inputs.any({ g => g.input == id })
+}
+
+/// Whether the layer's frame is a title's own picture, with nothing done to it.
+priv fn shows_title(show: freemix.engine.ShowState, scene: freemix.types.SceneId, layer: freemix.model.Layer) -> bool {
+    let .Input { id } = layer.source else { return false }
+    plain_title(show, id) && layer.key is .None && layer.matte is .None && layer.effects.is_empty() &&
+        !show.grading.layers.any({ g => g.target.scene == scene && g.target.layer == layer.id })
+}
+
 priv fn scene_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if active_set(show.virtual_sets, id) is .Some(n) {
         return virtual_set_frame(mut cache, c, show, project, sources, show.virtual_sets[n], show.virtual_cameras, depth)?
     }
@@ -259,24 +274,30 @@ priv fn scene_frame(
     let bg = show.scenes[index].background
     let scene = new_scene(c, freemix.compositor.Rgba8.new(bg.red, bg.green, bg.blue, bg.alpha))?
     let frames: Vec<freemix.types.RawVideo> = []
+    let lent: Vec<(u64, freemix.types.InputId)> = []
+    let titles: Vec<(u64, freemix.compositor.PictureKey)> = []
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
     for n in draw_order(show.scenes[index].layers) {
         if !show.scenes[index].layers[n].enabled { continue }
         let area = layer_area(c, show, show.scenes[index].layers[n])?
         let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let title = shows_title(show, id, layer)
+        cache.titles.picture_key = .None
+        cache.titles.lend = title
         let f = match layer.source {
             .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1)?
             .Scene { id: child } => scene_frame(mut cache, c, show, project, sources, child, depth + 1)?
         }
         let spec = layer_spec(c, frames.len(), layer)
+        spec.content = if title { cache.titles.picture_key } else { .None }
         if layer.key is .None && layer.matte is .None && layer.effects.is_empty() {
             spec.crop = crop_rect(area, layer)?
             spec.mask = mask_rect(area, layer)
         } else {
             f = prepared_owned(mut cache, c, show, project, sources, layer, move f, depth)?
         }
-        f = graded_layer(mut cache, show, id, layer.id, move f)?
+        f = graded_layer(mut cache, show, id, layer.id, move f, .Some(c))?
         if layer.key is .Some(key) {
             let r = key.refinement()
             if r.light_wrap > 0 {
@@ -289,14 +310,29 @@ priv fn scene_frame(
                     scale_width: c.width, scale_height: c.height, alpha_mode: .Premultiplied
                 })
                 frames = []
+                lent.clear()
+                titles.clear()
                 frames.push(move base)
                 continue
             }
         }
         scene.push_layer(spec)
+        if layer.source is .Input { id: input } && gives_back(cache, c, show, project, sources, id, layer) {
+            lent.push((frames.len(), input))
+        }
+        if spec.content is .Some(known) { titles.push((frames.len(), known)) }
         frames.push(move f)
     }
     let result = compose(scene, frames)?
+    for (place, known) in titles {
+        let empty: Vec<u8> = []
+        cache.titles.give_back(known, freemix.types.RawVideo { data: std.mem.replace(mut frames[place].data, move empty), ..frames[place] })
+    }
+    // From the end, so that the earlier places stay right.
+    for i in 0..lent.len() {
+        let (place, input) = lent[lent.len() - 1 - i]
+        if (try frames.remove(place)) is .Ok(frame) { give_back(mut cache, c, show, input, move frame) }
+    }
     // The compositor returns premultiplied pixels. Sources and grades
     // consume straight RGBA, including when this is another scene's layer.
     if bg.alpha != 255 {

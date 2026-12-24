@@ -12,6 +12,7 @@ priv struct AuGradeValues {
     tint: i32
     @std.Json(omit_empty: true) wheels: Option<freemix.color.GradeWheels> = .None
     @std.Json(omit_empty: true) curves: Option<freemix.color.GradeCurveSet> = .None
+    @std.Json(omit_empty: true) hueCurves: Option<freemix.color.GradeHueCurves> = .None
     @std.Json(omit_empty: true) lut: Option<str> = .None
     @std.Json(omit_empty: true) lutMix: Option<u32> = .None
 }
@@ -49,7 +50,38 @@ priv struct AuLut { lut: str, name: str, kind: str, size: u32 }
 @derive(std.Json)
 priv struct AuLuts { offset: u32, total: u32, next: Option<u32>, luts: Vec<AuLut> }
 
-priv const AU_GRADE_FIELDS: [str; 10] = ["exposure", "contrast", "saturation", "temperature", "tint", "wheels", "cdl", "curves", "lut", "lutMix"]
+@derive(std.Json)
+priv struct AuPreviewPicture { format: str, width: u16, height: u16, wipe: u16, base64: str }
+
+@derive(std.Json)
+priv struct AuPreviewBars { luma: Vec<u8>, red: Vec<u8>, green: Vec<u8>, blue: Vec<u8> }
+
+/// Every scope but the histogram is base64 of one byte a bin, row by row from
+/// level (or V) 0 up.
+@derive(std.Json)
+priv struct AuPreviewScopes {
+    side: str
+    levels: u64
+    waveformColumns: u64
+    waveform: str
+    paradeColumns: u64
+    parade: str
+    vectorscopeSide: u64
+    vectorscope: str
+    histogram: AuPreviewBars
+}
+
+@derive(std.Json)
+priv struct AuPreview {
+    graded: bool
+    approximate: bool
+    picture: AuPreviewPicture
+    saved: freemix.protocol.GradePreviewLevels
+    draft: freemix.protocol.GradePreviewLevels
+    scopes: AuPreviewScopes
+}
+
+priv const AU_GRADE_FIELDS: [str; 11] = ["exposure", "contrast", "saturation", "temperature", "tint", "wheels", "cdl", "curves", "hueCurves", "lut", "lutMix"]
 
 /// The XML of one correction, with room for descriptions.
 priv const AU_CDL_BYTES: u64 = 8_192
@@ -68,6 +100,7 @@ priv fn au_grade_value_params(optional: bool) -> Vec<AgentParam> {
         agent_param("wheels", .Object, "{lift, power, gain, offset: each {master, red, green, blue}, saturation}, all in millionths. Neutral is 0 for lift and offset and 1000000 for the others. As an ASC CDL: slope = gain - lift, offset = lift + offset, power = power (1/gamma). Left out: neutral.", true),
         agent_param("cdl", .Text { bytes: AU_CDL_BYTES }, "Instead of wheels: the XML of a .cc, .ccc or .cdl file with one correction.", true),
         agent_param("curves", .Object, "{master, red, green, blue}, each left out or 2 to 16 points as '0,0 5000,6000 10000,10000': input,output in hundredths of a percent, input rising from 0 to 10000.", true),
+        agent_param("hueCurves", .Object, "{hue_hue, hue_saturation, luma_saturation}, each left out or 1 to 16 points as '0,0 1200,-500 2400,0'. First a hue in tenths of a degree (0 red, 1200 green, 2400 blue, up to 3599), or for luma_saturation a luma from 0 to 10000. Then the change: for hue_hue a turn of -1800 to 1800 tenths of a degree, else saturation from -1000 (grey) to 1000 (double). Luma is kept. Applied after curves.", true),
         agent_param("lut", .Id, "LUT ID from grades.luts. Applied last.", true),
         agent_param("lutMix", .Int { low: 0, high: freemix.color.MAX_DEPTH_LUT_MIX.to_i64() }, "Thousandths of the LUT's effect; 1000 if left out. Only with lut.", true),
     ]
@@ -100,6 +133,13 @@ priv fn au_grade_specs(mut out: Vec<AgentSpec>) {
         .Graphics, GX_READ, false, gx_page_params([])))
     out.push(agent_spec("grades.luts", "Lists the LUTs the show keeps, for lut in a grade. Their files are not shown.",
         .Graphics, GX_READ, false, gx_page_params([])))
+    let look = au_with(au_grade_target_params(), au_grade_value_params(false))
+    out.push(agent_spec("grades.preview", "Draws a still of a target as a PNG: its saved grade left of the wipe, these values right of it. Adds waveform, RGB parade, vectorscope and histogram of one side. Nothing in the show changes. At most ten stills a second are drawn for everyone together.",
+        .Graphics, GX_READ, false, au_with(look, [
+            agent_param("wipe", .Int { low: 0, high: freemix.protocol.MAX_GRADE_PREVIEW_WIPE.to_i64() }, "Thousandths of the width that show the saved grade; 500 if left out.", true),
+            agent_param("width", .Int { low: freemix.protocol.MIN_GRADE_PREVIEW_SIDE.to_i64(), high: freemix.protocol.MAX_GRADE_PREVIEW_WIDTH.to_i64() },
+                "Widest picture; 160 if left out. A detailed one above 200 can be too large to return.", true),
+            agent_param("scopes", .Choice(["draft", "saved"]), "Which side the scopes measure, always as a whole picture; draft if left out.", true)])))
     out.push(agent_spec("grades.set", "Gives a target grade values of its own, in place of all it had. ${live}",
         .Graphics, GX_EDIT, true, au_with(au_grade_target_params(), au_grade_value_params(false))))
     out.push(agent_spec("grades.applyPreset", "Copies the values of a built-in look to a target. ${live}", .Graphics, GX_EDIT, true,
@@ -152,6 +192,7 @@ priv fn au_grade_depth(args: std.json.Value) -> Option<freemix.color.GradeDepth>
     let out = freemix.color.GradeDepth {
         wheels: au_grade_part<freemix.color.GradeWheels>(args, "wheels", ["lift", "power", "gain", "offset", "saturation"])?,
         curves: au_grade_part<freemix.color.GradeCurveSet>(args, "curves", ["master", "red", "green", "blue"])?,
+        hues: au_grade_part<freemix.color.GradeHueCurves>(args, "hueCurves", ["hue_hue", "hue_saturation", "luma_saturation"])?,
     }
     if agent_has(args, "cdl") {
         if out.wheels.is_some() { fail agent_bad("cdl") }
@@ -186,6 +227,7 @@ priv fn au_grade_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fai
         "grades.layers" => return au_grade_ask(id, .Layers { scene: agent_id(args, "scene")? }, args)?,
         "grades.library" => return au_grade_ask(id, .Library, args)?,
         "grades.luts" => return au_grade_ask(id, .Luts, args)?,
+        "grades.preview" => return au_grade_preview(args, id)?,
         "grades.set" => .Set { target: au_grade_target(args)?, values: au_grade_values(args)? },
         "grades.applyPreset" => .Preset { target: au_grade_target(args)?, preset: au_grade_preset(args)? },
         "grades.use" => .Use { target: au_grade_target(args)?, grade: agent_id(args, "grade")? },
@@ -212,6 +254,18 @@ priv fn au_grade_ask(id: str, part: freemix.protocol.GradeDeskPart, args: std.js
     .Ask(.GradeDeskRequest(request))
 }
 
+priv fn au_grade_preview(args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    let wide = if agent_has(args, "width") { au_u32(args, "width")?.to_u16() } else { 160u16 }
+    let wipe = if agent_has(args, "wipe") { au_u32(args, "wipe")?.to_u16() } else { 500u16 }
+    if !(au_optional_text(args, "scopes")? is .None | .Some("draft") | .Some("saved")) { fail agent_bad("scopes") }
+    let request = freemix.protocol.GradePreviewRequest {
+        request_id: id.clone(), target: au_grade_target(args)?, values: au_grade_values(args)?, wipe: .Some(wipe), detail: true,
+        size: freemix.protocol.GradePreviewBox { width: wide, height: std.num.min(wide, freemix.protocol.MAX_GRADE_PREVIEW_HEIGHT) },
+    }
+    request.validate() catch { e => fail gx_wire(e) }
+    .Ask(.GradePreviewRequest(request))
+}
+
 // ---- Answers -------------------------------------------------------------
 
 priv fn au_grade_shown(v: freemix.protocol.GradeDeskValues) -> AuGradeValues {
@@ -219,6 +273,7 @@ priv fn au_grade_shown(v: freemix.protocol.GradeDeskValues) -> AuGradeValues {
     if v.depth is .Some(depth) {
         out.wheels = depth.wheels
         out.curves = depth.curves
+        out.hueCurves = depth.hues
         if depth.lut is .Some(chosen) {
             out.lut = .Some("${chosen.lut}")
             out.lutMix = .Some(chosen.mix)
@@ -291,4 +346,40 @@ priv fn au_grade_data(reply: freemix.protocol.GradeDeskReply) -> std.json.Value 
         },
         .UnknownScene { .. } => fail gx_missing("scene"),
     }
+}
+
+priv fn au_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// A preview once all its parts are in.
+priv fn au_preview_data(args: std.json.Value, picture: freemix.protocol.GradePreviewPicture) -> std.json.Value fails { AgentError } {
+    let saved = au_optional_text(args, "scopes")? == .Some("saved")
+    let (columns, levels) = (freemix.protocol.GRADE_PREVIEW_COLUMNS, freemix.protocol.GRADE_PREVIEW_LEVELS)
+    let (across, bins) = (freemix.protocol.GRADE_PREVIEW_PARADE, freemix.protocol.GRADE_PREVIEW_HISTOGRAM)
+    let (whole, more) = (freemix.protocol.GRADE_PREVIEW_SCOPE_BYTES, freemix.protocol.GRADE_PREVIEW_DETAIL_BYTES)
+    if picture.scopes.len() != 2 * whole || picture.detail.len() != 2 * more { fail gx_mismatch() }
+    let from = if saved { 0 } else { whole }
+    let at = if saved { 0 } else { more }
+    let bars = at + 3 * across * levels
+    agent_value(AuPreview {
+        graded: picture.head.graded, approximate: picture.head.approximate, saved: picture.head.before, draft: picture.head.after,
+        picture: AuPreviewPicture { format: "png", width: picture.head.width, height: picture.head.rows(), wipe: picture.head.wipe.unwrap_or(0),
+            base64: au_base64(picture.png) },
+        scopes: AuPreviewScopes {
+            side: if saved { "saved" } else { "draft" }, levels, waveformColumns: columns, paradeColumns: across,
+            vectorscopeSide: freemix.protocol.GRADE_PREVIEW_CHROMA,
+            waveform: au_base64(picture.scopes[from..from + columns * levels]), vectorscope: au_base64(picture.scopes[from + columns * levels..from + whole]),
+            parade: au_base64(picture.detail[at..bars]),
+            histogram: AuPreviewBars { luma: picture.detail[bars..bars + bins].to_vec(), red: picture.detail[bars + bins..bars + 2 * bins].to_vec(),
+                green: picture.detail[bars + 2 * bins..bars + 3 * bins].to_vec(), blue: picture.detail[bars + 3 * bins..bars + 4 * bins].to_vec() },
+        },
+    })?
+}
+
+/// Takes one part. The answer comes with the last one.
+priv fn au_preview_part(mut join: freemix.protocol.GradePreviewAssembly, args: std.json.Value, part: freemix.protocol.GradePreviewPart)
+    -> Option<AgentReply> fails { AgentError } {
+    if !join.expects(part) { return .None }
+    let added = join.add(part) catch { _ => fail gx_mismatch() }
+    let .Some(picture) = added else { return .None }
+    .Some(AgentReply { revision: picture.head.revision, data: au_preview_data(args, picture)? })
 }

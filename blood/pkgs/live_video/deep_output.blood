@@ -32,10 +32,10 @@ priv fn shows_wall(project: freemix.model.Project, id: freemix.types.OutputId) -
 
 /// Finished full-range RGBA8 codes of this package as `options` asks.
 priv fn codes_to_deep(show: freemix.engine.ShowState, f: freemix.types.RawVideo, options: FloatOptions)
-    -> freemix.types.RawVideo fails { VideoError } {
+    -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     let d = f.format.dims
     let c = Canvas { width: d.width, height: d.height, design: d, rate: show.frame_rate, frame: show.current_frame }
-    float_write(c, options, float_decode(float_run(options), f, .None, d.width, d.height, true)?)?
+    float_written(c, options, float_decode(float_run(options), f, .None, d.width, d.height, true)?)?
 }
 
 /// One route for a deep encoder. Only a `Cache` with `linear.enabled` belongs
@@ -50,12 +50,20 @@ pub fn render_deep(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], route: DeepRoute, width: u64, height: u64, options: FloatOptions,
 ) -> freemix.types.RawVideo fails { VideoError } {
+    provide { Bands.Inline } { render_deep_on(mut cache, show, project, sources, route, width, height, options)? }
+}
+
+/// `render_deep` with the pixel work wherever `Bands` puts it.
+pub fn render_deep_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], route: DeepRoute, width: u64, height: u64, options: FloatOptions,
+) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     if route is .Output(id) && shows_wall(project, id) {
-        return codes_to_deep(show, render_output(mut cache, show, project, sources, id, width, height)?, options)?
+        return codes_to_deep(show, provide { Raster.Cpu } { output_frame(mut cache, show, project, sources, id, [], width, height)? }, options)?
     }
     let drawn = match route {
-        .Bus(bus) => try render_float(mut cache, show, project, sources, bus, width, height, options)
-        .Output(id) => try render_output_float(mut cache, show, project, sources, id, width, height, options)
+        .Bus(bus) => try render_float_on(mut cache, show, project, sources, bus, width, height, options)
+        .Output(id) => try render_output_float_on(mut cache, show, project, sources, id, width, height, options)
     }
     match drawn {
         .Ok(frame) => {
@@ -67,9 +75,11 @@ pub fn render_deep(
     // The fallback is counted; do not try, and count, the same draw again.
     let counted = cache.linear
     cache.linear.enabled = false
-    let flat = match route {
-        .Bus(bus) => try render(mut cache, show, project, sources, bus, width, height)
-        .Output(id) => try render_output(mut cache, show, project, sources, id, width, height)
+    let flat = provide { Raster.Cpu } {
+        match route {
+            .Bus(bus) => try render_on(mut cache, show, project, sources, bus, width, height)
+            .Output(id) => try output_frame(mut cache, show, project, sources, id, [], width, height)
+        }
     }
     cache.linear = counted
     match flat { .Ok(frame) => codes_to_deep(show, frame, options)?, .Err(error) => fail error.clone() }

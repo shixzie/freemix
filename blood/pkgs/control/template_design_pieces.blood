@@ -1,0 +1,71 @@
+namespace freemix.control
+
+// Edits of a title design that are too large for one message, such as a large
+// SVG drawing. The list is put together here and waits for the `EditSent` that
+// names it. It is in no show, no file and no journal: the edit itself is
+// planned, saved and undone like one that came in a single message.
+
+/// Lists held at once, over all sessions. A further one takes the place of the
+/// one that has waited longest.
+priv const MAX_DESIGN_LISTS: u64 = 4
+
+priv struct DesignList { sha256: str, bytes: u64, data: Vec<u8> }
+
+pub struct DesignFiles { priv lists: Vec<DesignList> = [] }
+
+priv fn design_not_sent() -> ControlRefusal {
+    title_refusal(.NotFound, "edits", "edits_not_sent", "the edits are not here; send their pieces first")
+}
+
+/// Takes one piece and tells how much of the list is here. A piece that came
+/// twice or too early changes nothing; one that starts at 0 starts over.
+priv fn take_design_piece(mut core: ControlCore, request: freemix.protocol.TitleDesignRequest, piece: freemix.protocol.DesignPiece)
+    -> Result<freemix.protocol.TitleDesignMessage, ControlRefusal> {
+    if (try request.validate()).is_err() { return .Err(ControlRefusal.invalid("piece", "invalid_piece", "the piece is invalid")) }
+    let .Ok(data) = (try std.enc.base64_decode_vec(piece.data, .Standard)) else {
+        return .Err(ControlRefusal.invalid("piece", "invalid_piece", "the piece is not base64"))
+    }
+    if data.is_empty() || data.len() > freemix.protocol.MAX_DESIGN_PIECE || data.len() > piece.bytes - piece.offset {
+        return .Err(ControlRefusal.invalid("piece", "invalid_piece", "the piece does not fit the edits"))
+    }
+    let have = design_piece_kept(mut core.design_files, piece, data)
+    .Ok(freemix.protocol.TitleDesignMessage { request_id: request.request_id.clone(), server: core.server.clone(),
+        input: request.query.input, revision: core.revision(), reply: .Received { bytes: have } })
+}
+
+priv fn design_piece_kept(mut files: DesignFiles, piece: freemix.protocol.DesignPiece, data: Vec<u8>) -> u64 {
+    let list = DesignList { sha256: piece.sha256.clone(), bytes: piece.bytes, data: [] }
+    let at: Option<u64> = .None
+    for i in 0..files.lists.len() { if files.lists[i].sha256 == piece.sha256 && files.lists[i].bytes == piece.bytes { at = .Some(i) } }
+    if at is .Some(i) {
+        let have = files.lists[i].data.len()
+        // A whole list is checked already, so it need not come again.
+        if have == piece.bytes || (piece.offset != 0 && have != piece.offset) { return have }
+        if piece.offset != 0 { list = std.mem.replace(mut files.lists[i], DesignList { sha256: "", bytes: 0, data: [] }) }
+        let _ = files.lists.try_remove(i)
+    }
+    if list.data.len() != piece.offset { return 0 }
+    for b in data { list.data.push(b) }
+    let have = list.data.len()
+    if have == list.bytes {
+        let text = std.text.from_utf8_slice(list.data) catch { _ => return 0 }
+        if freemix.persistence.sha256_text(text) != list.sha256 { return 0 }
+    }
+    if files.lists.len() >= MAX_DESIGN_LISTS { let _ = files.lists.try_remove(0) }
+    files.lists.push(list)
+    have
+}
+
+/// The command with the edits it names in it. Others come back as they are.
+priv fn sent_design(files: DesignFiles, command: freemix.protocol.TitleDesignCommand)
+    -> Result<freemix.protocol.TitleDesignCommand, ControlRefusal> {
+    let .EditSent { input, sha256, bytes } = command else { return .Ok(command.clone()) }
+    for list in files.lists {
+        if list.sha256 != sha256 || list.bytes != bytes || list.data.len() != bytes { continue }
+        let text = std.text.from_utf8_slice(list.data) catch { _ => return .Err(design_not_sent()) }
+        let edits = std.json.decode<Vec<freemix.protocol.WireDesignEdit>>(text) catch { _ =>
+            return .Err(ControlRefusal.invalid("edits", "invalid_design_command", "the edits cannot be read")) }
+        return .Ok(.Edit { input, edits })
+    }
+    .Err(design_not_sent())
+}

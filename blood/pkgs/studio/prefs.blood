@@ -366,13 +366,15 @@ pub fn studio_load_preferences(path: str) -> StudioPreferences needs { std.sys.F
     decoded.clamped()
 }
 
+/// What a preferences file holds.
+pub fn studio_preferences_text(prefs: StudioPreferences) -> str { std.json.encode<StudioPreferences>(prefs.clamped()) }
+
 /// Saves preferences atomically, creating the parent directory. The file is
 /// replaced completely, so a shorter document never keeps stale tail bytes.
 pub fn studio_save_preferences(path: str, prefs: StudioPreferences) -> () needs { std.sys.Fs } fails { StudioPrefsError } {
     if path.trim().len() == 0 {
         fail StudioPrefsError.Io { detail: "preferences path must not be empty" }
     }
-    let normalized = prefs.clamped()
     let parent = freemix.preset.path_parent(path.clone())
     if parent != "." && parent.len() > 0 {
         try {
@@ -381,9 +383,9 @@ pub fn studio_save_preferences(path: str, prefs: StudioPreferences) -> () needs 
             error => fail studio_prefs_io_fail(std.text.show(error))
         }
     }
-    let text = std.json.encode<StudioPreferences>(normalized)
+    let text = studio_preferences_text(prefs)
     try {
-        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text))?
+        std.sys.Fs.write_durable(path.clone(), std.bytes.of_str(text), .Ordered)?
     } catch {
         error => fail studio_prefs_io_fail(std.text.show(error))
     }

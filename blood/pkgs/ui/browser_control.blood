@@ -13,7 +13,7 @@ priv const BROWSER_DESK_AGAIN_MS: u64 = 4_000
 pub const BROWSER_DESK_WAIT_MS: u64 = 10_000
 
 @derive(Copy, Eq, Show)
-pub enum BrowserDeskAct { Open, Save, Reload, Back, Forward, Home, Click, Up, Down, Top, Bottom, Type, Enter, Tab, Escape, ZoomOut, ZoomIn, Mute }
+pub enum BrowserDeskAct { Open, Save, Reload, Back, Forward, Home, Click, Up, Down, Top, Bottom, Type, Enter, Tab, Escape, ZoomOut, ZoomIn, Mute, Forget }
 
 /// What the page's session knows. `current` is false until this connection
 /// has read the pages.
@@ -54,7 +54,7 @@ pub struct BrowserDeskState {
     epoch: u64 = 0
     tokens: u64 = 0
     flight: Option<BrowserDeskFlight> = .None
-    /// The input and address that a second press of Save would save.
+    /// The input and address that a second press of Save would save; no address for Forget.
     again: Option<(u64, str)> = .None
     again_until: u64 = 0
 }
@@ -119,6 +119,7 @@ priv fn browser_desk_order(s: BrowserDeskState, row: freemix.protocol.BrowserPag
         .Back => if row.back { .Back } else { return .Err(guide_text("There is no address before this one.", "No hay ninguna dirección anterior.")) },
         .Forward => if row.forward { .Forward } else { return .Err(guide_text("There is no address after this one.", "No hay ninguna dirección posterior.")) },
         .Home => .Action { action: .Home },
+        .Forget => .Action { action: .Forget },
         .Click => {
             let place = guide_text("Type a place inside the page: X below ${row.width}, Y below ${row.height}.", "Escribe un punto de la página: X menor que ${row.width}, Y menor que ${row.height}.")
             let .Some(x) = browser_desk_number(s.x) else { return .Err(place) }
@@ -210,6 +211,13 @@ pub fn browser_desk_press(mut s: BrowserDeskState, data: BrowserDeskData, act: B
         s.again_until = now_ms.saturating_add(BROWSER_DESK_AGAIN_MS)
         s.note = guide_text("This ends the live page until the server starts again. Press Save again to go on.",
             "Esto termina la página en vivo hasta reiniciar el servidor. Pulsa Guardar otra vez para seguir.")
+        return .None
+    }
+    if act == .Forget && again != .Some((s.input, "")) {
+        s.again = .Some((s.input, ""))
+        s.again_until = now_ms.saturating_add(BROWSER_DESK_AGAIN_MS)
+        s.note = guide_text("This signs the page out and loads it anew. Press Sign page out again to go on.",
+            "Esto cierra la sesión de la página y la carga de nuevo. Pulsa Cerrar sesión otra vez para seguir.")
         return .None
     }
     s.tokens += 1

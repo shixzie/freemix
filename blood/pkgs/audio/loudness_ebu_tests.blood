@@ -1,0 +1,111 @@
+namespace freemix.audio
+
+// The synthetic signals of EBU Tech 3341 (table 1) and Tech 3342 (table 1).
+// Cases 7 and 8 of 3341 and 5 and 6 of 3342 are recorded programmes and are
+// not here. Every tone is 1 kHz at 48 kHz on both channels unless said.
+
+/// (level of the sine's peak in dBFS, tenths of a second)
+priv fn ebu_play(mut m: LoudnessMeter, parts: [(f64, u64)], mut at: u64) {
+    for (level, tenths) in parts {
+        let gain = std.f64.pow(10.0, level / 20.0)
+        for _ in 0..tenths * 4_800 {
+            let v = (gain * std.f64.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)).to_f32()
+            m.push_frame([v, v])
+            at += 1
+        }
+    }
+}
+
+priv fn ebu_near(v: Option<f64>, want: f64, down: f64 = 0.1, up: f64 = 0.1) -> bool {
+    v is .Some(x) && x >= want - down && x <= want + up
+}
+
+test "loudness: EBU 3341 cases 1 to 5, steady tones and gating, within 0.1 LU" {
+    for level in [-23.0f64, -33.0] {
+        let m = LoudnessMeter.new(48_000, .Stereo, 2)?
+        let at = 0u64
+        ebu_play(mut m, [(level, 200u64)], mut at)
+        let r = m.reading()
+        assert ebu_near(r.integrated_lufs, level) && ebu_near(r.momentary_lufs, level) && ebu_near(r.short_term_lufs, level)
+    }
+    let programmes: Vec<Vec<(f64, u64)>> = [
+        [(-36.0, 100u64), (-23.0, 600u64), (-36.0, 100u64)],
+        [(-72.0, 100u64), (-36.0, 100u64), (-23.0, 600u64), (-36.0, 100u64), (-72.0, 100u64)],
+        [(-26.0, 200u64), (-20.0, 201u64), (-26.0, 200u64)],
+    ]
+    for parts in programmes {
+        let m = LoudnessMeter.new(48_000, .Stereo, 2)?
+        let at = 0u64
+        ebu_play(mut m, parts, mut at)
+        assert ebu_near(m.reading().integrated_lufs, -23.0)
+    }
+}
+
+test "loudness: EBU 3341 case 6, five channels with their weights" {
+    let m = LoudnessMeter.new_with_weights(48_000, [1.0, 1.0, 1.0, 1.41, 1.41])?
+    for at in 0..960_000u64 {
+        let s = std.f64.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)
+        let front = (s * std.f64.pow(10.0, -28.0 / 20.0)).to_f32()
+        let middle = (s * std.f64.pow(10.0, -24.0 / 20.0)).to_f32()
+        let rear = (s * std.f64.pow(10.0, -30.0 / 20.0)).to_f32()
+        m.push_frame([front, front, middle, rear, rear])
+    }
+    assert ebu_near(m.reading().integrated_lufs, -23.0)
+}
+
+test "loudness: EBU 3341 cases 9 and 12, short-term and momentary hold still on pulsed tones" {
+    // Read after every 100 ms, once the window is full.
+    let short = LoudnessMeter.new(48_000, .Stereo, 2)?
+    let at = 0u64
+    let samples: Vec<f64> = []
+    for _ in 0..5 { for t in 0..300u64 { samples.push(if t < 134 { -20.0 } else { -30.0 }) } }
+    for i in 0..samples.len() {
+        let gain = std.f64.pow(10.0, samples[i] / 20.0)
+        for _ in 0..480 {
+            let v = (gain * std.f64.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)).to_f32()
+            short.push_frame([v, v])
+            at += 1
+        }
+        if i >= 300 && (i + 1) % 10 == 0 { assert ebu_near(short.reading().short_term_lufs, -23.0) }
+    }
+    let fast = LoudnessMeter.new(48_000, .Stereo, 2)?
+    at = 0
+    for i in 0..1_000u64 {
+        let gain = std.f64.pow(10.0, (if i % 40 < 18 { -20.0 } else { -30.0 }) / 20.0)
+        for _ in 0..480 {
+            let v = (gain * std.f64.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)).to_f32()
+            fast.push_frame([v, v])
+            at += 1
+        }
+        if i >= 100 && (i + 1) % 10 == 0 { assert ebu_near(fast.reading().momentary_lufs, -23.0) }
+    }
+}
+
+test "loudness: EBU 3341 cases 15 to 19, the true peak between samples within +0.2 and -0.4 dB" {
+    let cases: Vec<(f64, f64, f64, f64)> = [(4.0, 0.0, 0.5, -6.0), (4.0, 45.0, 0.5, -6.0), (6.0, 60.0, 0.5, -6.0), (8.0, 67.5, 0.5, -6.0), (4.0, 45.0, 1.41, 3.0)]
+    for (divisor, degrees, amplitude, want) in cases {
+        let m = LoudnessMeter.new(48_000, .Stereo, 2)?
+        // The signals have ramps, so that their start is no peak of its own.
+        for i in 0..48_000u64 {
+            let ramp = std.f64.min(1.0, std.f64.min(i.to_f64(), (47_999 - i).to_f64()) / 4_800.0)
+            let v = (ramp * amplitude * std.f64.sin(std.f64.TAU * i.to_f64() / divisor + degrees * std.f64.PI / 180.0)).to_f32()
+            m.push_frame([v, v])
+        }
+        assert ebu_near(m.reading().max_true_peak_dbtp, want, 0.4, 0.2)
+    }
+}
+
+test "loudness: EBU 3342 cases 1 to 4, the loudness range within 1 LU" {
+    let cases: Vec<(Vec<(f64, u64)>, f64)> = [
+        ([(-20.0, 200u64), (-30.0, 200u64)], 10.0),
+        ([(-20.0, 200u64), (-15.0, 200u64)], 5.0),
+        ([(-40.0, 200u64), (-20.0, 200u64)], 20.0),
+        ([(-50.0, 200u64), (-35.0, 200u64), (-20.0, 200u64), (-35.0, 200u64), (-50.0, 200u64)], 15.0),
+    ]
+    for (parts, want) in cases {
+        let m = LoudnessMeter.new(48_000, .Stereo, 2)?
+        let at = 0u64
+        ebu_play(mut m, parts, mut at)
+        assert ebu_near(m.reading().lra_lu, want, 1.0, 1.0)
+    }
+}

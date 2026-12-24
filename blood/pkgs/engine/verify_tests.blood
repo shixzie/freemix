@@ -591,7 +591,7 @@ priv fn v_random_command(mut t: std.Tape, index: u64) -> EngineCommand {
     }
 }
 
-test "random command sequences preserve switcher invariants and monotonic revision" (seed: u64, mut t: std.Tape) {
+priv fn v_sequence_holds(mut t: std.Tape) -> bool {
     for trial in 0..8u64 {
         let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
         for i in 0..80u64 {
@@ -607,33 +607,38 @@ test "random command sequences preserve switcher invariants and monotonic revisi
             )
             let outcome = apply(mut authority, env, 0)
             let next_rev = authority_revision(authority)
-            assert next_rev >= before_rev
-            assert next_rev <= before_rev + 1
+            if !(next_rev >= before_rev) { return false }
+            if !(next_rev <= before_rev + 1) { return false }
             let outcome_accepted = match outcome.receipt {
                 .Accepted { .. } => true
                 .Rejected { .. } => false
             }
             if outcome_accepted {
-                assert next_rev == before_rev + 1
+                if !(next_rev == before_rev + 1) { return false }
             } else {
-                assert next_rev == before_rev
-                assert outcome.events.len() == 0
+                if !(next_rev == before_rev) { return false }
+                if !(outcome.events.len() == 0) { return false }
                 let after_refused = authority_show(authority)
-                assert after_refused == before_show
+                if !(after_refused == before_show) { return false }
             }
             let show = authority_show(authority)
-            assert freemix.switcher.invariant_violations(show.switcher.clone()).len() == 0
-            assert show.history.undo.len() <= MAX_EDIT_HISTORY
-            assert show.history.redo.len() <= MAX_EDIT_HISTORY
+            if !(freemix.switcher.invariant_violations(show.switcher.clone()).len() == 0) { return false }
+            if !(show.history.undo.len() <= MAX_EDIT_HISTORY) { return false }
+            if !(show.history.redo.len() <= MAX_EDIT_HISTORY) { return false }
             if outcome_accepted == false {
-                assert show.history.undo.len() == before_depth
-                assert show.history.redo.len() == before_redo
+                if !(show.history.undo.len() == before_depth) { return false }
+                if !(show.history.redo.len() == before_redo) { return false }
             }
         }
     }
+    true
 }
 
-test "random refused commands never mutate state or history" (seed: u64, mut t: std.Tape) {
+test "random command sequences preserve switcher invariants and monotonic revision" (seed: u64) {
+    verify.property(.{ seed, trials: 8 }) { mut t => v_sequence_holds(mut t) }
+}
+
+priv fn v_refusals_hold(mut t: std.Tape) -> bool {
     let show = ShowState.demo()
     for i in 0..40u64 {
         let choice = t.uint_span(0, 6)
@@ -653,16 +658,21 @@ test "random refused commands never mutate state or history" (seed: u64, mut t: 
         }
         let out = step(show.clone(), command)
         if out.outcome is .None {
-            assert out.show == show
-            assert out.events.len() == 0
-            assert out.show.history.undo.len() == 0
-            assert out.show.history.redo.len() == 0
+            if !(out.show == show) { return false }
+            if !(out.events.len() == 0) { return false }
+            if !(out.show.history.undo.len() == 0) { return false }
+            if !(out.show.history.redo.len() == 0) { return false }
         }
         let _ = i
     }
+    true
 }
 
-test "duplicate idempotency keys never emit events or bump revision under random commands" (seed: u64, mut t: std.Tape) {
+test "random refused commands never mutate state or history" (seed: u64) {
+    verify.property(.{ seed, trials: 16 }) { mut t => v_refusals_hold(mut t) }
+}
+
+priv fn v_duplicate_holds(mut t: std.Tape) -> bool {
     for _ in 0..16u64 {
         let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(2))
         let command = v_random_command(mut t, 0)
@@ -682,11 +692,16 @@ test "duplicate idempotency keys never emit events or bump revision under random
             other,
         )
         let replay = apply(mut authority, duplicate_env, 0)
-        assert replay.replayed
-        assert replay.receipt == first.receipt
-        assert replay.events.len() == 0
-        assert authority_revision(authority) == after_first_rev
-        assert authority_event_sequence(authority) == after_first_seq
-        assert authority_show(authority) == after_first_show
+        if !(replay.replayed) { return false }
+        if !(replay.receipt == first.receipt) { return false }
+        if !(replay.events.len() == 0) { return false }
+        if !(authority_revision(authority) == after_first_rev) { return false }
+        if !(authority_event_sequence(authority) == after_first_seq) { return false }
+        if !(authority_show(authority) == after_first_show) { return false }
     }
+    true
+}
+
+test "duplicate idempotency keys never emit events or bump revision under random commands" (seed: u64) {
+    verify.property(.{ seed, trials: 32 }) { mut t => v_duplicate_holds(mut t) }
 }

@@ -127,12 +127,14 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .DrawOrderRequest(req) => req.validate()?,
         .StatisticsRequest(req) => req.validate()?,
         .SurfaceDeskRequest(req) => req.validate()?,
+        .RelayDeskRequest(req) => req.validate()?,
         .GuestLobby(req) => req.validate()?,
         .Talkback(req) => req.validate()?,
         .AnimationRequest(req) => req.validate()?,
         .VirtualDeskRequest(req) => req.validate()?,
         .GradeDeskRequest(req) => req.validate()?,
         .DspDeskRequest(req) => req.validate()?,
+        .AudioRoutesRequest(req) => req.validate()?,
         .TriggerEditRequest(req) => req.validate()?,
         .CueEditRequest(req) => req.validate()?,
         .ListEditRequest(req) => req.validate()?,
@@ -165,7 +167,7 @@ pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> 
         .MixerChanged { history, .. } | .MicAutomixChanged { history, .. } |
         .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } |
         .VirtualSetChanged { history, .. } | .SceneLifecycleChanged { history, .. } |
-        .GradeChanged { history, .. } | .DspChanged { history, .. } |
+        .GradeChanged { history, .. } | .DspChanged { history, .. } | .AudioRoutesChanged { history, .. } |
         .TriggerEditChanged { history, .. } | .DrawDeskChanged { history, .. } => .Some(history),
         _ => .None,
     }
@@ -183,6 +185,7 @@ priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { Wire
         .SceneLifecycleChanged { change, .. } => change.validate()?,
         .GradeChanged { change, .. } => change.validate()?,
         .DspChanged { change, .. } => change.validate()?,
+        .AudioRoutesChanged { change, .. } => change.validate()?,
         .TriggerEditChanged { change, .. } => change.validate()?,
         .DrawDeskChanged { change, .. } => change.validate()?,
         .CueChanged { status: .Some(row), .. } => row.validate()?,
@@ -248,12 +251,14 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .DrawBoards(msg) => msg.validate()?,
         .Statistics(msg) => msg.validate()?,
         .SurfaceDesk(msg) => msg.validate()?,
+        .RelayDesk(msg) => msg.validate()?,
         .GuestLobby(msg) => msg.validate()?,
         .Talkback(msg) => msg.validate()?,
         .Animation(msg) => msg.validate()?,
         .VirtualDesk(msg) => msg.validate()?,
         .GradeDesk(msg) => msg.validate()?,
         .DspDesk(msg) => msg.validate()?,
+        .AudioRoutes(msg) => msg.validate()?,
         .TriggerEdit(msg) => msg.validate()?,
         .CueEdit(msg) => msg.validate()?,
         .ListEdit(msg) => msg.validate()?,
