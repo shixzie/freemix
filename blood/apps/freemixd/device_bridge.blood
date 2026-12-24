@@ -448,7 +448,7 @@ priv fn offer_device_output(
             mark = .Some(t)
         }
         if host.in_flight() == 0 { b.lanes[i].progress_ms = now }
-        let media = freemix.io.BridgeMedia { frame: tick, picture: picture.clone(), sound: move sound, timecode: mark }
+        let media = freemix.io.BridgeMedia { frame: tick, picture: move picture, sound: move sound, timecode: mark }
         result = match (try host.offer(move media)) { .Ok(.Queued) => .Queued, .Ok(.Dropped) => .Dropped, .Err(_) => .Refused }
     } else { result = .Refused }
     b.lanes[i].host = .Some(move host)

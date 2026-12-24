@@ -1,0 +1,304 @@
+namespace freemixd_main
+
+// Received buffers move into the show and composed frames are lent to the
+// peers. These hold the bytes, times and faults still. All in memory.
+
+priv const OWNED_OMT_REFUSES: u64 = 6
+priv const OWNED_OMT_IDLE: u64 = 3
+
+priv fn owned_omt_picture(width: u64, height: u64, salt: u64) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    for i in 0..width * height * 4 { data.push(((i * 7 + salt * 31) % 256).to_u8()) }
+    freemix.types.RawVideo {
+        data: move data, format: freemix.sim.sim_video_format(width, height, freemix.types.FPS_30),
+        pts_ns: 777 + salt.to_i64(), duration_ns: 33, keyframe: false,
+    }
+}
+
+/// Left and right differ, and so does every sample from its neighbours.
+priv fn owned_omt_sound(n: u64) -> freemix.types.RawAudio {
+    let samples: Vec<f32> = []
+    for i in 0..1_600 {
+        let v = ((n * 1_600 + i) % 97).to_f64().to_f32() / 128.0
+        samples.push(v)
+        samples.push(0.0 - v / 2.0)
+    }
+    freemix.types.RawAudio { samples: move samples, channels: 2, sample_rate: 48_000, pts_ns: (n * 33_333_333).to_i64() }
+}
+
+priv struct OwnedOmtLog {
+    shown: Vec<(u64, freemix.types.RawVideo)> = []
+    drawn: u64 = 0
+}
+
+priv service OwnedOmtTape {
+    fn note(output: u64, picture: freemix.types.RawVideo)
+    fn shown() -> Vec<(u64, freemix.types.RawVideo)>
+    fn draw()
+    fn drawn() -> u64
+}
+
+priv layer OwnedOmtTape.Memory: OwnedOmtTape {
+    let state: std.sync.Mutex<OwnedOmtLog> = std.sync.Mutex.new(OwnedOmtLog {})
+    fn note(output: u64, picture: freemix.types.RawVideo) { state.with { mut s => s.shown.push((output, picture.clone())) } }
+    fn shown() -> Vec<(u64, freemix.types.RawVideo)> { state.with { mut s => std.mem.take(mut s.shown) } }
+    fn draw() { state.with { mut s => s.drawn += 1 } }
+    fn drawn() -> u64 { state.with { s => s.drawn } }
+}
+
+/// Every output but one has a receiver; another refuses what it is shown.
+priv layer OwnedOmtPeers: OmtPeers needs { OwnedOmtTape } {
+    fn start(_launch: OmtLaunch) fails { OmtStartError } {}
+    fn pump_once(_now_ms: u64) {}
+    fn picture(_input: u64) -> Option<freemix.types.RawVideo> { .None }
+    fn sound(_input: u64) -> Option<freemix.types.RawAudio> { .None }
+    fn tally(_input: u64, _preview: bool, _program: bool) {}
+    fn revoke(_input: u64) {}
+    fn wanted(output: u64) -> (bool, bool) { (output != OWNED_OMT_IDLE, true) }
+    fn show(output: u64, picture: freemix.types.RawVideo) -> bool {
+        OwnedOmtTape.note(output, picture)
+        output != OWNED_OMT_REFUSES
+    }
+    fn play(_output: u64, _samples: [f32], _pts_ns: i64) -> bool { true }
+    fn input_health(_input: u64) -> OmtInputHealth { OmtInputHealth {} }
+    fn output_health(_output: u64) -> OmtOutputHealth { OmtOutputHealth {} }
+    fn close() {}
+}
+
+/// Program and Preview have different pixels. No project output has a source.
+priv layer OwnedOmtRenderer: PictureRenderer needs { OwnedOmtTape } {
+    fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
+        project: freemix.model.Project, frames: [freemix.render.SourceFrame]) {}
+    fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        OwnedOmtTape.draw()
+        fail freemix.live_video.VideoError.ProviderRequired(id.value)
+    }
+    fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        OwnedOmtTape.draw()
+        owned_omt_picture(width, height, if bus == .Program { 1 } else { 2 })
+    }
+    fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
+        fail freemix.live_video.MultiviewRenderError.EmptySlot(0)
+    }
+    fn gpu_composites() -> u64 { 0 }
+}
+
+priv fn owned_omt_sends() -> OmtDesk {
+    let lost: PictureRoute = .Output(freemix.types.OutputId { value: 5 })
+    OmtDesk {
+        sends: [
+            OmtSend { output: 0, route: .Bus(.Program), mode: .Opaque },
+            OmtSend { output: 1, route: .Bus(.Program), mode: .Alpha },
+            OmtSend { output: 2, route: .Bus(.Program), mode: .Audio },
+            OmtSend { output: OWNED_OMT_IDLE, route: .Bus(.Program), mode: .Opaque },
+            OmtSend { output: 4, route: .Bus(.Preview), mode: .Opaque },
+            OmtSend { output: 5, route: lost, mode: .Opaque },
+            OmtSend { output: OWNED_OMT_REFUSES, route: .Bus(.Program), mode: .Opaque },
+        ],
+        // Three seconds and one frame at 30 fps.
+        samples: 145_600,
+    }
+}
+
+priv fn owned_omt_faults(desk: OmtDesk) -> Vec<Option<str>> { desk.sends.map { s => s.fault.clone() } }
+
+test "owned omt: received pictures and sound reach the show byte for byte" {
+    provide { SimulatedOmt } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id
+        let .Ok(launch) = omt_args(["--omt-input", "${id.value}=10.0.0.4:6400"]) else { assert false; return }
+        let desk = prepare_omt(launch, show, p, .Some(omt_native(p)))?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        // The same clock, fed by hand.
+        let twin: Option<OmtClock> = .None
+        let heard: u64 = 0
+        for n in 0..10 {
+            OmtBook.picture(id.value, owned_omt_picture(16, 16, n))
+            OmtBook.sound(id.value, owned_omt_sound(n))
+            let blocks: Vec<freemix.live_audio.SourceBlock> = []
+            omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+            assert frames.len() == 1 && frames[0].input == id.value && frames[0].frame == owned_omt_picture(16, 16, n)
+            omt_push(mut twin, owned_omt_sound(n), show.frame_rate)
+            if omt_pull(mut twin, 1_600) is .Some(expected) {
+                assert blocks.len() == 1 && blocks[0].input == id && blocks[0].channels == 2 && blocks[0].samples == expected
+                heard += 1
+            } else { assert blocks.is_empty() }
+        }
+        assert heard >= 6 && desk.feeds[0].fault is .None
+        // A tick without a new picture keeps the last one.
+        let quiet: Vec<freemix.live_audio.SourceBlock> = []
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
+        assert frames[0].frame == owned_omt_picture(16, 16, 9)
+    }
+}
+
+test "owned omt: a frozen or paused input holds its picture and drains what arrives" {
+    provide { SimulatedOmt } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id
+        let .Ok(launch) = omt_args(["--omt-input", "${id.value}=10.0.0.4:6400"]) else { assert false; return }
+        let desk = prepare_omt(launch, show, p, .Some(omt_native(p)))?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        OmtBook.health(OmtInputHealth { connected: true, generation: 1, pictures: 1, sounds: 1 })
+        OmtBook.picture(id.value, owned_omt_picture(16, 16, 1))
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+
+        // A freeze stops the picture only.
+        show.inputs[2].frozen = true
+        for n in 0..8 {
+            OmtBook.picture(id.value, owned_omt_picture(16, 16, 20 + n))
+            OmtBook.sound(id.value, owned_omt_sound(n))
+            omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+            assert frames.len() == 1 && frames[0].frame == owned_omt_picture(16, 16, 1)
+        }
+        assert !blocks.is_empty() && desk.feeds[0].state == "playing" && desk.feeds[0].queue.pending.is_empty()
+
+        // A pause stops both.
+        show.inputs[2].frozen = false
+        show.inputs[2].lifecycle.paused = true
+        blocks.clear()
+        for n in 8..12 {
+            OmtBook.picture(id.value, owned_omt_picture(16, 16, 20 + n))
+            OmtBook.sound(id.value, owned_omt_sound(n))
+            omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+            assert blocks.is_empty() && desk.feeds[0].state == "paused"
+            assert frames.len() == 1 && frames[0].frame == owned_omt_picture(16, 16, 1)
+        }
+
+        // Nothing from either hold is left to appear late.
+        show.inputs[2].lifecycle.paused = false
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert frames[0].frame == owned_omt_picture(16, 16, 1) && desk.feeds[0].state == "playing"
+        OmtBook.picture(id.value, owned_omt_picture(16, 16, 2))
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert frames[0].frame == owned_omt_picture(16, 16, 2)
+    }
+}
+
+test "owned omt: a running alias keeps the delayed pictures of a held input in order" {
+    provide { SimulatedOmt } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id
+        let .Ok(launch) = omt_args(["--omt-input", "${id.value}=10.0.0.4:6400"]) else { assert false; return }
+        let desk = prepare_omt(launch, show, p, .Some(omt_native(p)))?
+        add_alias(mut show, 900, id.value)
+        show.inputs[2].frozen = true
+        show.inputs[2].lifecycle.paused = true
+        show.inputs[2].video_delay_frames = 2
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        for n in 0..6 {
+            OmtBook.picture(id.value, owned_omt_picture(16, 16, n))
+            omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+            if n < 2 { assert frames.is_empty() } else { assert frames.len() == 1 && frames[0].frame == owned_omt_picture(16, 16, n - 2) }
+        }
+        // With the alias paused too, the waiting pictures wait.
+        let alias = row_at(show, 900)
+        show.inputs[alias].lifecycle.paused = true
+        OmtBook.picture(id.value, owned_omt_picture(16, 16, 50))
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert desk.feeds[0].state == "paused" && desk.feeds[0].queue.pending.len() == 2
+        assert frames[0].frame == owned_omt_picture(16, 16, 3)
+        show.inputs[alias].lifecycle.paused = false
+        for n in 6..9 {
+            OmtBook.picture(id.value, owned_omt_picture(16, 16, n))
+            omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+            assert frames.len() == 1 && frames[0].frame == owned_omt_picture(16, 16, n - 2)
+        }
+        // A delay over the limit is refused without touching the shown picture.
+        show.inputs[2].video_delay_frames = freemix.engine.MAX_VIDEO_DELAY_FRAMES + 1
+        OmtBook.picture(id.value, owned_omt_picture(16, 16, 60))
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert desk.feeds[0].fault == .Some("delay_capacity") && desk.feeds[0].state == "failed"
+        assert desk.feeds[0].queue.pending.is_empty() && frames[0].frame == owned_omt_picture(16, 16, 6)
+        show.inputs[2].video_delay_frames = 0
+        OmtBook.picture(id.value, owned_omt_picture(16, 16, 61))
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+        assert desk.feeds[0].fault is .None && frames[0].frame == owned_omt_picture(16, 16, 61)
+    }
+}
+
+test "owned omt: peers on one route get the same pixels at the outputs' own time" {
+    provide { OwnedOmtTape.Memory } { provide { OwnedOmtPeers, OwnedOmtRenderer } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = new_media()
+        let desk = owned_omt_sends()
+        let program = owned_omt_picture(16, 16, 1)
+        let preview = owned_omt_picture(16, 16, 2)
+        for pts in [3_033_333_333i64, 3_066_666_666] {
+            omt_send_tick(mut desk, mut live, show, p)
+            program.pts_ns = pts
+            preview.pts_ns = pts
+            let shown = OwnedOmtTape.shown()
+            assert shown.map { row => row.0 } == [0u64, 1, OWNED_OMT_REFUSES, 4]
+            for i in 0..3 { assert shown[i].1 == program }
+            assert shown[3].1 == preview
+            assert freemix.network.omt_from_picture(shown[0].1, false)?.timestamp == pts / 100
+            assert owned_omt_faults(desk) ==
+                [.None, .None, .None, .None, .None, .Some("waiting_for_source"), .Some("picture_refused")]
+        }
+        // Three routes for seven outputs, twice.
+        assert OwnedOmtTape.drawn() == 6 && desk.samples == 148_800
+    } }
+}
+
+test "owned omt: a lent frame returns with its own time and a failed route with its error" {
+    provide { OwnedOmtTape.Memory } { provide { OwnedOmtPeers } {
+        let desk = owned_omt_sends()
+        let result = omt_send_route(mut desk, .Bus(.Preview), .Ok(owned_omt_picture(16, 16, 8)), -5)
+        assert result is .Ok(back) && back == owned_omt_picture(16, 16, 8)
+        let shown = OwnedOmtTape.shown()
+        assert shown.len() == 1 && shown[0].0 == 4 && shown[0].1.pts_ns == -5
+        assert shown[0].1.data == owned_omt_picture(16, 16, 8).data
+
+        // A route nobody here has passes through untouched.
+        result = omt_send_route(mut desk, .Bus(.Mix(2)), move result, 9)
+        assert result is .Ok(same) && same == owned_omt_picture(16, 16, 8) && OwnedOmtTape.shown().is_empty()
+
+        // Only outputs whose receiver waits for that picture report a failure.
+        result = omt_send_route(mut desk, .Bus(.Program), .Err(freemix.live_video.VideoError.ProviderRequired(3)), 9)
+        assert result is .Err(.ProviderRequired(id)) && id == 3
+        let waiting: Option<str> = .Some("waiting_for_source")
+        assert owned_omt_faults(desk) == [waiting.clone(), waiting.clone(), .None, .None, .None, .None, waiting]
+        assert OwnedOmtTape.shown().is_empty()
+    } }
+}
+
+test "owned omt: a device lane carries every pixel it was given and the caller keeps its frame" {
+    let rate = freemix.types.FPS_50
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open(["16x8@50:bgra:alpha=straight", "16x8@50:rgba"], .None, rate)?
+        pump_device_bridge(mut b, 0)
+        let fill = rig_picture(rate, 0, 5)
+        for i in 0..fill.data.len() { fill.data[i] = ((i * 7 + 3) % 256).to_u8() }
+        let key = rig_grey(rate, 0, 5)
+        for i in 0..128 { for c in 0..3 { key.data[i * 4 + c] = i.to_u8() } }
+        let before = fill.clone()
+        assert offer_device_output(mut b, 1, 5, fill, .Some(key), [], 0) == .Queued
+        assert offer_device_output(mut b, 2, 5, fill, .None, [], 0) == .Queued
+        assert fill == before
+        pump_device_bridge(mut b, 1)
+        for id in 1..3 { BridgeRig.tick(id) }
+        let keyed = BridgeRig.shown(1)[0].picture.clone()
+        let plain = BridgeRig.shown(2)[0].picture.clone()
+        assert keyed.len() == 512 && plain.len() == 512
+        for i in 0..128 {
+            let at = i * 4
+            assert keyed[at] == fill.data[at + 2] && keyed[at + 1] == fill.data[at + 1] && keyed[at + 2] == fill.data[at]
+            assert keyed[at + 3] == i.to_u8()
+            assert plain[at..at + 3].to_vec() == fill.data[at..at + 3].to_vec() && plain[at + 3] == 255
+        }
+        assert stop_device_bridge(mut b)
+    }
+}

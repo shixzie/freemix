@@ -250,10 +250,10 @@ priv fn omt_feed_tick(
         feed.state = "paused"
         return
     }
-    if sound is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: pcm.clone() }) }
+    if sound.take() is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move pcm }) }
     if freezes_slot(show, input) { return }
-    if picture is .Some(p) {
-        if (try deliver_picture(mut feed.queue, mut frames, input, p.clone())).is_err() {
+    if picture.take() is .Some(p) {
+        if (try deliver_picture(mut feed.queue, mut frames, input, move p)).is_err() {
             feed.fault = .Some("delay_capacity")
             feed.state = "failed"
         }
@@ -298,36 +298,68 @@ priv fn omt_send_sound(mut send: OmtSend, live: MediaState, pts_ns: i64) -> u64 
     samples.len() / 2
 }
 
-/// Once per show frame, after the mix: renders and queues only what a
-/// receiver has asked for. Each distinct route is rendered once.
-pub fn omt_send_tick(mut desk: OmtDesk, mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
-    needs { OmtPeers, PictureRenderer } {
-    if desk.sends.is_empty() { return }
-    let pts_ns = (desk.samples / 48_000 * 1_000_000_000 + desk.samples % 48_000 * 1_000_000_000 / 48_000).to_i64()
-    let routes: Vec<PictureRoute> = []
+/// What one show frame still owes the OMT receivers after its sound.
+priv struct OmtTurn {
+    /// The outputs' own clock, which is not the show's.
+    pts_ns: i64 = 0
+    /// The pictures somebody wants, each once.
+    routes: Vec<PictureRoute> = []
+}
+
+/// Once per show frame, after the mix: sends the sound, moves the outputs'
+/// clock and says which routes to render for `omt_send_route`.
+priv fn omt_begin_send(mut desk: OmtDesk, live: MediaState, show: freemix.engine.ShowState) -> OmtTurn needs { OmtPeers } {
+    let turn = OmtTurn {}
+    if desk.sends.is_empty() { return move turn }
+    turn.pts_ns = (desk.samples / 48_000 * 1_000_000_000 + desk.samples % 48_000 * 1_000_000_000 / 48_000).to_i64()
     let advance: u64 = 0
     for send in mut desk.sends {
         send.fault = .None
-        advance = std.num.max<u64>(advance, omt_send_sound(mut send, live, pts_ns))
-        if send.mode != .Audio && OmtPeers.wanted(send.output).0 && !routes.contains(send.route) { routes.push(send.route) }
-    }
-    for route in routes {
-        let result = try render_route(mut live, show, project, route)
-        for send in mut desk.sends {
-            if send.route != route || send.mode == .Audio || !OmtPeers.wanted(send.output).0 { continue }
-            match result {
-                .Ok(frame) => {
-                    let stamped = frame.clone()
-                    stamped.pts_ns = pts_ns
-                    if !OmtPeers.show(send.output, stamped) { send.fault = .Some("picture_refused") }
-                }
-                .Err(_) => send.fault = .Some("waiting_for_source"),
-            }
-        }
+        advance = std.num.max<u64>(advance, omt_send_sound(mut send, live, turn.pts_ns))
+        if send.mode != .Audio && OmtPeers.wanted(send.output).0 && !turn.routes.contains(send.route) { turn.routes.push(send.route) }
     }
     let rate = show.frame_rate
     // Without a mixer the pictures still need a moving clock.
     desk.samples += if advance > 0 || rate.num == 0 { advance } else { 48_000 * rate.den / rate.num }
+    move turn
+}
+
+/// Shows one composed picture to every output on its route. The frame carries
+/// the outputs' time only during the call and comes back as it was, so sinks
+/// on the show's clock can borrow the same pixels.
+priv fn omt_send_route(
+    mut desk: OmtDesk, route: PictureRoute, move drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError>, pts_ns: i64,
+) -> Result<freemix.types.RawVideo, freemix.live_video.VideoError> needs { OmtPeers } {
+    match move drawn {
+        .Ok(frame) => {
+            let own = frame.pts_ns
+            frame.pts_ns = pts_ns
+            for send in mut desk.sends {
+                if send.route != route || send.mode == .Audio || !OmtPeers.wanted(send.output).0 { continue }
+                if !OmtPeers.show(send.output, frame) { send.fault = .Some("picture_refused") }
+            }
+            frame.pts_ns = own
+            .Ok(move frame)
+        },
+        .Err(error) => {
+            for send in mut desk.sends {
+                if send.route != route || send.mode == .Audio || !OmtPeers.wanted(send.output).0 { continue }
+                send.fault = .Some("waiting_for_source")
+            }
+            .Err(move error)
+        },
+    }
+}
+
+/// Once per show frame, after the mix: renders and queues only what a
+/// receiver has asked for. Each distinct route is rendered once.
+pub fn omt_send_tick(mut desk: OmtDesk, mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    needs { OmtPeers, PictureRenderer } {
+    let turn = omt_begin_send(mut desk, live, show)
+    for route in turn.routes {
+        let drawn = try render_route(mut live, show, project, route)
+        let _ = omt_send_route(mut desk, route, move drawn, turn.pts_ns)
+    }
 }
 
 // ---------------------------------------------------------------- DNS-SD
