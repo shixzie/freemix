@@ -1,0 +1,53 @@
+namespace freemixd_main
+
+/// A single scripted sample. The source monitor and the production clock
+/// must agree even when the reader has moved by the next observation.
+priv layer ListClockReader: freemix.live_source.Sources needs { freemix.live_source.Sources } {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn status(id: u64) -> freemix.live_source.SourceStatus fails { freemix.live_source.SourceError } {
+        let n = calls.with { mut count => { count += 1; count } }
+        if n > 1 { fail freemix.live_source.SourceError.InvalidSpec }
+        let result = freemix.live_source.Sources.status(id)?
+        result.position_ms = 2_345
+        result.duration_ms = .Some(30_000)
+        move result
+    }
+    ..
+}
+
+test "list clock: one observation feeds the monitor and timer, and reader failure clears the timing" {
+    let p = test_list_project()?
+    let show = freemix.engine.from_project(p)?
+    let ticket = input_ticket(show.inputs[0])
+    let id = ticket.input
+    show.clocks = freemix.engine.restore_production_clocks([
+        freemix.model.ProductionClock { id: 1, name: "Remaining", kind: .MediaRemaining { input: .Some(id) } },
+    ], [])
+    show.media_lists[0].provider = true
+    let slot = show.media_lists[0].clone()
+    let reader = ListReader { canvas: native_canvas(p)?, clips: [], active: slot.list.active, cycle: slot.list.cycle,
+        position: 0, next: .None }
+    let frames: Vec<freemix.render.SourceFrame> = []
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    let steps: Vec<MediaStep> = []
+    provide { CountedReader } { provide { ListClockReader } {
+        let feed = Feed { id, owner: ticket.generation, list: .Some(reader), handle: 1, cue: slot.cue_generation,
+            status: FeedStatus { input: id.value, kind: "list" }, video: true, paused: false }
+        receive(mut feed, show, 1_600, mut frames, mut blocks, mut steps)?
+        assert feed.status.duration_ms == .Some(30_000) && feed.status.position_ms == 2_345
+        assert steps.len() == 1
+        let .ListTimed { ticket: owner, timing } = steps[0] else { assert false; return }
+        assert ticket == owner
+        apply_list_timing(mut show, owner, timing)
+        let .Some(read) = freemix.engine.read_production_clock(show, "Remaining", .None) else { assert false; return }
+        assert read.value_ms == .Some(27_655) && read.phase == .Running
+        steps.clear()
+        assert (try receive(mut feed, show, 1_600, mut frames, mut blocks, mut steps)).is_err()
+        assert steps.len() == 1 && steps[0] is .ListTimed { timing: .None, .. }
+        apply_list_timing(mut show, ticket, .None)
+        assert show.media_lists[0].timing.is_none()
+        show.inputs[0].generation += 1
+        apply_list_timing(mut show, ticket, timing)
+        assert show.media_lists[0].timing.is_none()
+    } }
+}

@@ -18,6 +18,13 @@ priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types
     result is .Ok(.Accepted { .. }) && core.revision() > before
 }
 
+priv fn apply_list_timing(mut show: freemix.engine.ShowState, ticket: InputTicket,
+    timing: Option<freemix.engine.MediaListTiming>) {
+    if owns_input(show, ticket) && show.media_list_index(ticket.input) is .Some(i) {
+        freemix.engine.observe_list_timing(mut show.media_lists[i], timing)
+    }
+}
+
 priv fn commit_media_steps(
     mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, steps: [MediaStep],
 ) -> u64 needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
@@ -52,6 +59,7 @@ priv fn commit_media_steps(
                         freemix.engine.observe_playlist_media(mut show, input, cue, events)
                     }
                 },
+                .ListTimed { ticket, timing } => apply_list_timing(mut show, ticket, timing),
                 .ListEnded(id) => {
                     if show.media_list_index(id) is .Some(i) { show.media_lists[i].ended = true }
                 },

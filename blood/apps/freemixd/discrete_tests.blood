@@ -172,7 +172,7 @@ priv fn reel_turn(mut live: MediaState, mut show: freemix.engine.ShowState, p: f
     let block = if live.feeds[0].list.take() is .Some(reader) {
         let result = try list_block(mut reader, mut live.feeds[0], show, false, REEL_TICK, live.frames.view_of(), mut steps)
         live.feeds[0].list = .Some(move reader)
-        match result { .Ok(value) => value, .Err(error) => fail error }
+        match result { .Ok((value, _)) => value, .Err(error) => fail error }
     } else {
         sync_reader(mut live.feeds[0], show, input, mut steps)?
         freemix.live_source.Sources.read(live.feeds[0].handle, REEL_TICK)?

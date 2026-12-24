@@ -118,6 +118,7 @@ pub enum MediaStep {
     Reloaded { input: freemix.types.InputId, cue: u64, playback: freemix.playback.MediaPlayback }
     Measured { input: freemix.types.InputId, cue: u64, available: u64, complete: bool }
     Advance { input: freemix.types.InputId, from: u32 }
+    ListTimed { ticket: InputTicket, timing: Option<freemix.engine.MediaListTiming> }
     ListEnded(freemix.types.InputId)
 }
 
@@ -393,18 +394,23 @@ priv fn receive(
         feed.status.state = "ended"
         return
     }
-    let block = if feed.list.take() is .Some(reader) {
+    let (block, status) = if feed.list.take() is .Some(reader) {
         let result = try list_block(mut reader, mut feed, show, paused, samples, frames.view_of(), mut delivered)
         feed.list = .Some(move reader)
         match result {
             .Ok(value) => value,
-            .Err(error) => fail error,
+            .Err(error) => {
+                delivered.push(.ListTimed { ticket: input_ticket(input), timing: .None })
+                fail error
+            },
         }
-    } else { freemix.live_source.Sources.read(feed.handle, samples)? }
-    let status = freemix.live_source.Sources.status(feed.handle)?
+    } else {
+        let read = freemix.live_source.Sources.read(feed.handle, samples)?
+        (move read, freemix.live_source.Sources.status(feed.handle)?)
+    }
     source_state(mut feed.status, block.state)
     feed.status.generation = block.generation
-    feed.status.position_ms = block.position_ms
+    feed.status.position_ms = if feed.list.is_some() { status.position_ms } else { block.position_ms }
     feed.status.clip = block.clip
     feed.status.duration_ms = status.duration_ms
     feed.status.buffered = status.buffered_frames

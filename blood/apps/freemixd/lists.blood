@@ -158,7 +158,8 @@ priv fn list_due(
 priv fn list_block(
     mut reader: ListReader, mut feed: Feed, show: freemix.engine.ShowState, input_paused: bool, samples: u64,
     frames: [freemix.render.SourceFrame], mut feedback: Vec<MediaStep>,
-) -> freemix.live_source.Block needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+) -> (freemix.live_source.Block, freemix.live_source.SourceStatus)
+    needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
     let .Some(i) = show.media_list_index(feed.id) else { fail freemix.live_source.SourceError.InvalidSpec }
     let slot = show.media_lists[i]
     let paused = input_paused || !slot.playing
@@ -179,8 +180,19 @@ priv fn list_block(
     block.generation = reader.generation
     feed.status.item = .Some(reader.active)
     feed.status.transition_step = reader.step
+    // One observation drives the operator's clock, transport and input
+    // monitor, even when pre-roll has already opened a different reader.
+    let status = freemix.live_source.Sources.status(feed.handle)?
+    let timing: Option<freemix.engine.MediaListTiming> = .None
+    if !(status.state is .Failed { .. } | .Recovering { .. }) {
+        timing = .Some(freemix.engine.MediaListTiming {
+            cue: feed.cue, item: reader.active, cycle: reader.cycle,
+            position_ms: status.position_ms, duration_ms: status.duration_ms,
+        })
+    }
+    let ticket = InputTicket { input: feed.id, generation: feed.owner }
+    if timing != slot.timing { feedback.push(.ListTimed { ticket, timing }) }
     if !paused && !slot.ended && show.current_frame >= reader.retry_frame {
-        let status = freemix.live_source.Sources.status(feed.handle)?
         if list_due(reader, status, transition) {
             feedback.push(.Advance { input: feed.id, from: reader.active })
             // A failed append leaves the current item active. Avoid retrying
@@ -190,5 +202,5 @@ priv fn list_block(
             feedback.push(.ListEnded(feed.id))
         }
     }
-    move block
+    (move block, move status)
 }
