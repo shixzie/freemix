@@ -43,6 +43,7 @@ pub fn Action.role(action: Action) -> freemix.protocol.Role {
         .Playlist(.Set { .. }) => .Graphics,
         .Playlist(_) => .Operator,
         .Bank(op) if op.action() != .Edit => .Operator,
+        .Inputs(op) if op.is_live() => .Operator,
         _ => .Graphics,
     }
 }

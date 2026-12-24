@@ -8,6 +8,8 @@ pub fn Replica.apply_availability(mut replica: Replica, msg: freemix.protocol.In
     if !msg.matches(replica.revision, replica.availability_frame, open) { return false }
     let next = snapshot.clone()
     for row in mut next.inputs { msg.apply_row(row.input, mut row.lifecycle) }
+    next.freeze_states = msg.freezes.clone()
+    next.freeze_states.retain { row => snapshot.frozen_inputs.contains(row.input) }
     replica.snapshot = .Some(move next)
     replica.availability_frame = msg.frame
     true
@@ -35,8 +37,10 @@ priv fn order_delays(mut snapshot: freemix.protocol.SnapshotMessage) {
     snapshot.input_video_delays = move ordered
 }
 
-priv fn update_input(mut snapshot: freemix.protocol.SnapshotMessage, update: freemix.protocol.InputUpdate) {
+priv fn update_input(mut snapshot: freemix.protocol.SnapshotMessage, update: freemix.protocol.InputUpdate, replaced: bool = false) {
     let id = update.row.input
+    // A freeze that starts here has not been tried yet.
+    if replaced || !update.frozen || !snapshot.frozen_inputs.contains(id) { snapshot.freeze_states.retain { row => row.input != id } }
     snapshot.input_video_delays.retain { d => d.input != id }
     snapshot.input_video_delays.push(freemix.protocol.WireInputVideoDelay { input: id, frames: update.delay })
     snapshot.frozen_inputs.retain { input => input != id }
@@ -59,7 +63,7 @@ priv fn apply_catalogue(mut replica: Replica, mut snapshot: freemix.protocol.Sna
     match change {
         .Added { rows, .. } => for row in rows { update_input(mut snapshot, row) },
         .Updated { row, replaced } => {
-            update_input(mut snapshot, row)
+            update_input(mut snapshot, row, replaced)
             order_delays(mut snapshot)
             if replaced || row.row.lifecycle.closed {
                 snapshot.media_reload.retain { id => id != row.row.input }
@@ -77,6 +81,7 @@ priv fn apply_catalogue(mut replica: Replica, mut snapshot: freemix.protocol.Sna
             }
             snapshot.input_video_delays.retain { d => !inputs.contains(d.input) }
             snapshot.frozen_inputs.retain { id => !inputs.contains(id) }
+            snapshot.freeze_states.retain { row => !inputs.contains(row.input) }
             snapshot.media_reload.retain { id => !inputs.contains(id) }
             snapshot.edit_locks.inputs.retain { id => !inputs.contains(id) }
             for input in inputs { forget_source(mut replica, input, true) }

@@ -5,7 +5,7 @@ pub const MAX_WEB_SESSIONS: u64 = 16
 
 /// Pictures are never relayed to browsers.
 priv fn web_receives(message: freemix.protocol.ServerMessage) -> bool {
-    !(message is .MonitorFrame(_) | .InputThumbnail(_) | .MultiviewFrame(_) | .TitlePreviewPart(_))
+    !(message is .MonitorFrame(_) | .InputThumbnail(_) | .MultiviewFrame(_) | .TitlePreviewPart(_) | .GradePreviewPart(_))
 }
 
 /// Filtering is per recipient at enqueue, including handshake replay. Keep
@@ -20,9 +20,15 @@ priv fn visible_payload(payload: freemix.protocol.EventPayload, role: freemix.pr
                 input: change.input, field_revision: change.field_revision, state: .None,
             }, history },
         .TitleChanged { change, history } if web || !role.allows_edit() => .TitleChanged { change: change.for_web(), history },
-        .SceneLayoutChanged { change, history } if !role.allows_edit() =>
+        // The layout and an added layer hold layer names.
+        .SceneLayoutChanged { change, history } if web || !role.allows_edit() =>
             .SceneLayoutChanged { change: freemix.protocol.SceneLayoutChange {
                 scene: change.scene, layer: .None, layout: .None, edit: .None,
+            }, history },
+        // The record must have a name, so it gets one that says nothing.
+        .SceneLifecycleChanged { change, history } if (web || !role.allows_edit()) && change.name.is_some() =>
+            .SceneLifecycleChanged { change: freemix.protocol.SceneLifecycleRecord {
+                kind: change.kind, scene: change.scene, name: .Some("Scene ${change.scene.value}"), source: change.source,
             }, history },
         .MixerChanged { change: .Strip { state }, .. } if !role.allows_audio() =>
             .InputAudioChanged { input: state.input, gain_millidb: state.gain_millidb, muted: state.muted, soloed: state.soloed },
@@ -44,6 +50,13 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
         .VirtualDesk(page) => if !page.safe_for(role, web) { fail denied },
         .DiagnosticsResponse(_) | .HealthStatus(_) => if web { fail denied },
         .PluginDesk(_) => if web || !role.allows_audio() { fail denied },
+        .GradeDesk(page) => if !page.safe_for(role, web) { fail denied },
+        .DspDesk(_) => if !freemix.protocol.dsp_desk_allowed(role, web) { fail denied },
+        .TriggerEdit(page) => if !page.safe_for(role, web) { fail denied },
+        .CueEdit(page) => if !page.safe_for(role, web) { fail denied },
+        .ListEdit(page) => if !page.safe_for(role, web) { fail denied },
+        .TitleDesign(_) => if web || !role.allows_edit() { fail denied },
+        .OverlayDesk(page) => if !page.safe_for(role, web) { fail denied },
         .AudioMeters(sample) if web || !role.allows_audio() => {
             // Master is part of the public Program monitor. Local cueing
             // belongs to the native mixer; off-air strips need audio access.
@@ -52,7 +65,18 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
             if !role.allows_audio() { visible.inputs = [] }
             return freemix.protocol.encode_server_line(.AudioMeters(move visible))?
         },
+        .InputAvailability(sample) if web && !sample.freezes.is_empty() => {
+            let visible = sample.clone()
+            visible.freezes = freemix.protocol.public_freezes(sample.freezes)
+            return freemix.protocol.encode_server_line(.InputAvailability(move visible))?
+        },
+        .Snapshot(snapshot) if web && !snapshot.freeze_states.is_empty() => {
+            let visible = snapshot.clone()
+            visible.freeze_states = freemix.protocol.public_freezes(snapshot.freeze_states)
+            return freemix.protocol.encode_server_line(.Snapshot(move visible))?
+        },
         .TitlePreviewPart(_) => if web || (!role.allows_edit() && !role.allows_transition()) { fail denied },
+        .GradePreviewPart(part) => if !part.safe_for(role, web) { fail denied },
         .IsoDesk(page) => if !(role is .Operator | .Admin) && (page.lanes.any { lane => lane.space.is_some() }) { fail denied },
         .TitleDesk(page) => {
             if !role.allows_edit() && !role.allows_transition() { fail denied }
@@ -61,7 +85,7 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
             if (web || !role.allows_edit()) && page.reply is .Title { state } &&
                 (state.fields.any { field => !field.exposed }) { fail denied }
         },
-        .SceneLayout(_) => if !role.allows_edit() { fail denied },
+        .SceneLayout(_) => if web || !role.allows_edit() { fail denied },
         .MixerDesk(page) => if !role.allows_audio() {
             if !role.allows_edit() || !(page.reply is .Patch { .. }) || !page.auxiliary.is_empty() ||
                 page.master.gain_millidb != 0 || page.master.muted { fail denied }
@@ -81,7 +105,8 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
             let copy = batch.clone()
             for event in mut copy.events {
                 if event.event_type != "script_changed" && event.event_type != "title_changed" &&
-                    event.event_type != "scene_layout_changed" && event.event_type != "mixer_changed" { continue }
+                    event.event_type != "scene_layout_changed" && event.event_type != "mixer_changed" &&
+                    event.event_type != "scene_lifecycle_changed" { continue }
                 let .Ok(payload) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { fail denied }
                 if event.event_type != payload.kind() { fail denied }
                 let public = visible_payload(payload, role, web)

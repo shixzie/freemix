@@ -1,0 +1,19 @@
+namespace freemix.server
+
+test "freeze state: browsers learn that a picture is not held, and only native clients learn why" {
+    let input = freemix.protocol.WireInputId { value: 7 }
+    let freezes = [freemix.protocol.InputFreezeStatus { input, refusal: .Some(.Revoked) }].to_vec()
+    let sample = freemix.protocol.InputAvailabilityMessage { server: test_server_identity(), revision: 7, frame: 1, issues: [], freezes: freezes.clone() }
+    let snapshot = test_snapshot()
+    snapshot.frozen_inputs = [input]
+    snapshot.freeze_states = freezes.clone()
+    for role in [freemix.protocol.Role.Operator, .Admin] {
+        for web in [false, true] {
+            let hidden: freemix.protocol.FreezeRefusal = if web { .NotHeld } else { .Revoked }
+            let first = freemix.protocol.decode_server_line(session_record(.InputAvailability(sample.clone()), role, web)?)?
+            assert first is .InputAvailability(got) && got.freezes[0].refusal == .Some(hidden) && got.freezes[0].input == input
+            let second = freemix.protocol.decode_server_line(session_record(.Snapshot(snapshot.clone()), role, web)?)?
+            assert second is .Snapshot(got) && got.freeze_states[0].refusal == .Some(hidden) && got.frozen_inputs == [input].to_vec()
+        }
+    }
+}

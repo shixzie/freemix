@@ -1,0 +1,108 @@
+namespace freemix.server
+
+// `pd_session` is of the title preview's own tests.
+
+priv fn gph_request(id: str) -> freemix.protocol.GradePreviewRequest {
+    freemix.protocol.GradePreviewRequest {
+        request_id: id.clone(), target: .Program, size: freemix.protocol.GradePreviewBox { width: 64, height: 36 },
+        values: freemix.protocol.GradeDeskValues { exposure: 0, contrast: 1_000, saturation: 1_000, temperature: 6_500, tint: 0 },
+    }
+}
+
+/// `bytes` that start like a PNG of two 64 by 36 pictures.
+priv fn gph_picture(bytes: u64) -> freemix.protocol.GradePreviewPicture {
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 64, 0, 0, 0, 72]
+    while png.len() < bytes { png.push((png.len() % 251).to_u8()) }
+    let levels = freemix.protocol.GradePreviewLevels {}
+    freemix.protocol.GradePreviewPicture {
+        head: freemix.protocol.GradePreviewHead { target: gph_request("a").target, values: gph_request("a").values, revision: 7, width: 64, height: 36,
+            graded: false, approximate: false, before: levels, after: levels, png_bytes: png.len().to_u32() },
+        png: move png, scopes: Vec.filled(2 * freemix.protocol.GRADE_PREVIEW_SCOPE_BYTES, 0u8),
+    }
+}
+
+priv fn gph_answer(core: ServerCore, index: u64, id: str, bytes: u64) -> GradePreviewAnswer {
+    let caller = core.sessions[index].caller ?? freemix.ingress.CallerContext { principal_id: 0, session_id: 0, role: .Viewer }
+    GradePreviewAnswer { caller, request_id: id.clone(), result: .Ok(gph_picture(bytes)) }
+}
+
+/// Accepts everything but the request "busy".
+priv layer GradeHostStub: GradePreviewHost {
+    fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
+        -> Option<freemix.protocol.GradePreviewFault> {
+        if request.request_id == "busy" { .Some(.Busy) } else { .None }
+    }
+    fn finished_grade_previews() -> Vec<GradePreviewAnswer> { [] }
+}
+
+test "grade preview: a request line reaches the host only from a native grade session" {
+    let core = ready_core(test_config())?
+    let admin = pd_session(mut core, .Admin, false)?
+    let web = pd_session(mut core, .Admin, true)?
+    let viewer = pd_session(mut core, .Viewer, false)?
+    let line = freemix.protocol.encode_client_line(.GradePreviewRequest(gph_request("mine")))?
+    let id = core.sessions[admin].id
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { GradeHostStub } {
+            assert dispatch_managed_line(mut core, id, line, 5).authority_invoked && take_outbound(mut core, id).lines.is_empty()
+            for index in [web, viewer] {
+                let other = core.sessions[index].id
+                assert !dispatch_managed_line(mut core, other, line, 5).authority_invoked
+                let .Error(why) = freemix.protocol.decode_server_line(take_outbound(mut core, other).lines[0])? else { assert false; return }
+                assert why.request_id == .Some("mine") && why.error.code == "permission_denied" && !why.error.retryable
+            }
+            assert dispatch_grade_preview(mut core, admin, id, gph_request("busy"), 6).outcome == .Refused { code: "resource_exhausted" }
+            let .Error(busy) = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? else { assert false; return }
+            assert busy.request_id == .Some("busy") && busy.error.retryable
+        }
+        assert dispatch_managed_line(mut core, id, line, 7).outcome == .Refused { code: "unavailable" }
+    }
+}
+
+test "grade preview: an answer reaches only the session that asked, whole, and never singly" {
+    let core = ready_core(test_config())?
+    let one = pd_session(mut core, .Graphics, false)?
+    let two = pd_session(mut core, .Admin, false)?
+    let web = pd_session(mut core, .Admin, true)?
+    let picture = gph_picture(100_000)
+    let changed = gph_answer(core, one, "p2", 100)
+    changed.caller.role = .Operator
+    let browser = gph_answer(core, web, "p3", 100)
+    deliver_grade_previews(mut core, [gph_answer(core, one, "p1", 100_000), move changed, move browser], 3)
+    assert core.sessions[two].outbound.is_empty() && core.sessions[web].outbound.is_empty()
+    let id = core.sessions[one].id
+    let join = freemix.protocol.GradePreviewAssembly.new(gph_request("p1"), test_server_identity())
+    let done: Option<freemix.protocol.GradePreviewPicture> = .None
+    let lines = take_outbound(mut core, id).lines
+    for line in lines {
+        let .GradePreviewPart(part) = freemix.protocol.decode_server_line(line)? else { assert false; return }
+        done = join.add(part)?
+    }
+    assert done == .Some(picture.clone())
+    let part = picture.parts(test_server_identity(), "p1")?[0]
+    for index in [one, web] { assert enqueue_server_message_at(mut core, index, .GradePreviewPart(part.clone()), 4) == .InvalidMessage }
+    assert (try session_record(.GradePreviewPart(part.clone()), .Graphics, false)).is_ok()
+    assert (try session_record(.GradePreviewPart(part.clone()), .Graphics, true)).is_err() && (try session_record(.GradePreviewPart(part.clone()), .Viewer, false)).is_err()
+}
+
+test "grade preview: a slow session is refused the picture and stays connected" {
+    let core = ready_core(test_config())?
+    let index = pd_session(mut core, .Admin, false)?
+    let full = freemix.protocol.MAX_GRADE_PREVIEW_PNG_BYTES
+    deliver_grade_previews(mut core, [gph_answer(core, index, "p1", full), gph_answer(core, index, "p2", full)], 3)
+    assert core.sessions[index].state is .Active && !core.sessions[index].overflowed_durable
+    let id = core.sessions[index].id
+    let lines = take_outbound(mut core, id).lines
+    assert lines.len() == 34
+    let .Error(busy) = freemix.protocol.decode_server_line(lines[33])? else { assert false; return }
+    assert busy.request_id == .Some("p2") && busy.error.retryable
+    core.config.max_outbound_messages = 8
+    let stale = gph_answer(core, index, "p4", 100)
+    stale.result = .Err(.Stale)
+    deliver_grade_previews(mut core, [gph_answer(core, index, "p3", full), move stale], 4)
+    let refused = take_outbound(mut core, id).lines
+    assert refused.len() == 2
+    let .Error(large) = freemix.protocol.decode_server_line(refused[0])? else { assert false; return }
+    let .Error(again) = freemix.protocol.decode_server_line(refused[1])? else { assert false; return }
+    assert !large.error.retryable && again.error.code == "revision_conflict" && again.error.retryable
+}

@@ -1,0 +1,534 @@
+namespace freemix.server
+
+priv const AUS_EDIT: [freemix.protocol.Role; 2] = [.Graphics, .Admin]
+priv const AUS_PLAY: [freemix.protocol.Role; 2] = [.Operator, .Admin]
+priv const AUS_SOUND: [freemix.protocol.Role; 3] = [.Audio, .Operator, .Admin]
+priv const AUS_BOTH: [freemix.protocol.Role; 3] = [.Graphics, .Operator, .Admin]
+priv const AUS_ROLES: [freemix.protocol.Role; 6] = [.Admin, .Operator, .Graphics, .Audio, .Replay, .Viewer]
+
+priv fn aus_input() -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: 5 } }
+
+priv fn aus_server(id: str) -> freemix.protocol.ServerIdentity {
+    let server = test_server_identity()
+    if id == "server" { server.log_id = "another" }
+    server
+}
+
+priv fn aus_echo(id: str) -> str { if id == "echo" { "other" } else { id.clone() } }
+
+/// The input an answer is about. One request id gets another one's.
+priv fn aus_about(id: str) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value: if id == "subject" { 99 } else { 5 } }
+}
+
+priv fn aus_refusal(id: str) -> Option<freemix.protocol.CommandResult> {
+    match id {
+        "refused" => .Some(rejected_command_result("refused", "invalid_argument", "no", 20, false, .Some(.InvalidCommand))),
+        "misaddressed" => .Some(rejected_command_result("other", "invalid_argument", "no", 20, false, .Some(.InvalidCommand))),
+        "accepted" => .Some(.Accepted { id: "accepted", revision: 20, scheduled_frame: .None }),
+        _ => .None,
+    }
+}
+
+/// Answers like the authority. Some request ids ask for a faulty answer.
+priv layer AuthorDesks: ProductionHost needs { ProductionHost } {
+    fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+        -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> {
+        assert freemix.protocol.grade_desk_allowed(caller.role, caller.web)
+        let id = request.request_id
+        if id == "gone" { return .None }
+        if aus_refusal(id) is .Some(result) { return .Some(.Err(result)) }
+        .Some(.Ok(freemix.protocol.GradeDeskMessage { request_id: aus_echo(id), server: aus_server(id), revision: 20,
+            reply: if id == "subject" { .Luts { offset: 0, total: 0, luts: [] } } else { .Targets { offset: 0, total: 0, rows: [] } } }))
+    }
+    fn dsp_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
+        -> Option<Result<freemix.protocol.DspDeskMessage, freemix.protocol.CommandResult>> {
+        assert freemix.protocol.dsp_desk_allowed(caller.role, caller.web)
+        let id = request.request_id
+        if id == "gone" { return .None }
+        if aus_refusal(id) is .Some(result) { return .Some(.Err(result)) }
+        .Some(.Ok(freemix.protocol.DspDeskMessage { request_id: aus_echo(id), server: aus_server(id), revision: 20,
+            state: freemix.protocol.DspDeskState { input: aus_about(id), name: "Desk", generation: 1, fingerprint: 2,
+                locked: false, switched_live: false, rack: freemix.protocol.DspDeskRack.neutral() } }))
+    }
+    fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest)
+        -> Option<freemix.protocol.TriggerEditMessage> {
+        assert request.action.allowed(caller.role, caller.web)
+        let id = request.request_id
+        if id == "gone" { return .None }
+        let reply: freemix.protocol.TriggerEditReply = match request.action {
+            .Overview | .DisarmAll => .Overview { inputs: [] },
+            .Arm { .. } => .Refused { issue: "changed" },
+            .Input { .. } | .Disarm { .. } => .UnknownInput { input: aus_about(id).value },
+        }
+        .Some(freemix.protocol.TriggerEditMessage { request_id: aus_echo(id), server: aus_server(id), revision: 20, reply })
+    }
+    fn cue_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueEditRequest)
+        -> Option<freemix.protocol.CueEditMessage> {
+        assert freemix.protocol.cue_edit_allows(caller.role, caller.web)
+        let id = request.request_id
+        if id == "gone" { return .None }
+        .Some(freemix.protocol.CueEditMessage { request_id: aus_echo(id), server: aus_server(id), revision: 20,
+            reply: .Unknown { list: aus_about(id).value } })
+    }
+    fn list_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
+        -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>> {
+        assert request.part.allowed(caller.role, caller.web)
+        let id = request.request_id
+        if id == "gone" { return .None }
+        if aus_refusal(id) is .Some(result) { return .Some(.Err(result)) }
+        let reply: freemix.protocol.ListEditReply = match request.part {
+            .Lists => .Lists { offset: 0, total: 0, lists: [] },
+            .Items { .. } => .NoList { input: aus_about(id).value },
+            .M3u { .. } => .M3u { input: aus_about(id).value, text: "a.mp4" },
+        }
+        .Some(.Ok(freemix.protocol.ListEditMessage { request_id: aus_echo(id), server: aus_server(id), revision: 20, reply }))
+    }
+    fn title_design(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
+        -> Option<Result<freemix.protocol.TitleDesignMessage, freemix.protocol.CommandResult>> {
+        assert !caller.web && caller.role.allows_edit()
+        let id = request.request_id
+        if id == "gone" { return .None }
+        if aus_refusal(id) is .Some(result) { return .Some(.Err(result)) }
+        .Some(.Ok(freemix.protocol.TitleDesignMessage { request_id: aus_echo(id), server: aus_server(id), input: aus_about(id),
+            revision: 20, reply: .UnknownTitle }))
+    }
+    fn overlay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.OverlayDeskRequest)
+        -> Option<Result<freemix.protocol.OverlayDeskMessage, freemix.protocol.CommandResult>> {
+        assert freemix.protocol.overlay_desk_readable(caller.role, caller.web)
+        let id = request.request_id
+        if id == "gone" { return .None }
+        if aus_refusal(id) is .Some(result) { return .Some(.Err(result)) }
+        let reply: freemix.protocol.OverlayDeskReply = if id == "subject" {
+            .Queue { channel: freemix.protocol.WireOverlayChannelId { number: 2 }, offset: 0, total: 0, inputs: [] }
+        } else { .Sources { offset: 0, total: 0, inputs: [] } }
+        .Some(.Ok(freemix.protocol.OverlayDeskMessage { request_id: aus_echo(id), server: aus_server(id), revision: 20, reply }))
+    }
+    ..
+}
+
+/// One read of every desk, then the parts with rights of their own.
+priv fn aus_reads(id: str) -> Vec<(freemix.protocol.ClientMessage, Vec<freemix.protocol.Role>)> {
+    let input = aus_input()
+    [
+        (.GradeDeskRequest(freemix.protocol.GradeDeskRequest { request_id: id.clone(),
+            query: freemix.protocol.GradeDeskQuery { part: .Targets, offset: 0 } }), AUS_BOTH.to_vec()),
+        (.DspDeskRequest(freemix.protocol.DspDeskRequest { request_id: id.clone(), query: freemix.protocol.DspDeskQuery { input } }), AUS_SOUND.to_vec()),
+        (.ListEditRequest(freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Items { input: 5, search: "" } }), AUS_BOTH.to_vec()),
+        (.TitleDesignRequest(freemix.protocol.TitleDesignRequest { request_id: id.clone(),
+            query: freemix.protocol.TitleDesignQuery { input, part: .Overview, offset: 0 } }), AUS_EDIT.to_vec()),
+        (.OverlayDeskRequest(freemix.protocol.OverlayDeskRequest { request_id: id.clone(),
+            query: freemix.protocol.OverlayDeskQuery { part: .Sources, offset: 0 } }), AUS_BOTH.to_vec()),
+        (.TriggerEditRequest(freemix.protocol.TriggerEditRequest { request_id: id.clone(), action: .Input { input: 5 } }), AUS_BOTH.to_vec()),
+        (.CueEditRequest(freemix.protocol.CueEditRequest { request_id: id.clone(), list: 5 }), AUS_EDIT.to_vec()),
+        (.ListEditRequest(freemix.protocol.ListEditRequest { request_id: id.clone(), part: .M3u { input: 5 } }), AUS_EDIT.to_vec()),
+        (.TriggerEditRequest(freemix.protocol.TriggerEditRequest { request_id: id.clone(), action: .Arm { input: 5, generation: 1,
+            fingerprint: 2, revision: 7, server: test_server_identity() } }), AUS_PLAY.to_vec()),
+        (.TriggerEditRequest(freemix.protocol.TriggerEditRequest { request_id: id.clone(), action: .DisarmAll }), AUS_PLAY.to_vec()),
+    ]
+}
+
+/// Every authoring command, and who may send it.
+priv fn aus_commands() -> Vec<(freemix.protocol.CommandPayload, Vec<freemix.protocol.Role>)> {
+    let input = aus_input()
+    let channel = freemix.protocol.WireOverlayChannelId { number: 2 }
+    [
+        (.SceneLifecycle { request: .Create { name: .Some("secret-name") } }, AUS_EDIT.to_vec()),
+        (.Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Clear { target: .Program } } }, AUS_BOTH.to_vec()),
+        (.Dsp { operation: freemix.protocol.DspDeskCommand { input, generation: 1, fingerprint: 2, operation: .Bypass { bypass: true } } },
+            AUS_SOUND.to_vec()),
+        (.TriggerEdit { operation: freemix.protocol.TriggerEditCommand { input: 5, generation: 1, fingerprint: 2, operation: .Remove { rule: 3 } } },
+            AUS_EDIT.to_vec()),
+        (.CueEdit { operation: .Rename { list: 3, name: "secret-name" } }, AUS_EDIT.to_vec()),
+        (.ListEdit { operation: freemix.protocol.ListEditCommand { input: 5, operation: .Remove { items: [1] } } }, AUS_EDIT.to_vec()),
+        (.ListEdit { operation: freemix.protocol.ListEditCommand { input: 5, operation: .Select { item: 1 } } }, AUS_PLAY.to_vec()),
+        (.TitleDesign { operation: .Edit { input, edits: [.RemoveElement { id: 1 }] } }, AUS_EDIT.to_vec()),
+        (.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation: .Off { cut: true } } }, AUS_PLAY.to_vec()),
+        (.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel,
+            operation: .Appearance { position: .TopLeft, border: .None } } }, AUS_EDIT.to_vec()),
+    ]
+}
+
+priv fn aus_core(role: freemix.protocol.Role, web: bool) -> (ServerCore, u64) fails { ConfigError, StatusTransitionError, AdmissionError } {
+    let core = ready_core(test_config())?
+    let id = admit_and_activate(mut core, role, role, 0)?
+    core.sessions[0].web = web
+    let _ = take_outbound(mut core, id)
+    (core, id)
+}
+
+priv fn aus_command_line(id: str, payload: freemix.protocol.CommandPayload, deadline_ms: Option<u64>) -> str {
+    let command = test_command(id)
+    command.expected_revision = .Some(7)
+    command.deadline_ms = deadline_ms
+    command.payload = payload.clone()
+    encode_client_or_fail(.Command(command))
+}
+
+test "authoring server: each desk is read by its own native roles without moving the cursor" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { AuthorDesks } {
+            for web in [false, true] {
+                for role in AUS_ROLES {
+                    let (core, id) = aus_core(role, web)?
+                    for (ask, roles) in aus_reads("read") {
+                        let allowed = !web && (roles.any { r => r == role })
+                        let report = dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1)
+                        assert report.outcome == (if allowed { .Handled } else { .Refused { code: "permission_denied" } })
+                        assert report.authority_invoked == allowed && core.sessions[0].current_revision == 7
+                        let reply = decode_server_message_line(take_outbound(mut core, id).lines[0])
+                        assert (reply is .Error(e) && e.request_id == .Some("read")) == !allowed
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "authoring server: answers about something else are dropped and refusals are passed on" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { AuthorDesks } {
+            for name in ["server", "echo", "subject", "gone"] {
+                let (core, id) = aus_core(.Admin, false)?
+                let asks = aus_reads(name)
+                for i in 0..8 {
+                    let code = if name == "gone" { "unavailable" } else { "internal" }
+                    assert dispatch_managed_line(mut core, id, encode_client_or_fail(asks[i].0), 1).outcome == .Refused { code }
+                    assert decode_server_message_line(take_outbound(mut core, id).lines[0]) is .Error(_)
+                }
+            }
+            // The first five desks can refuse in the words of a command.
+            for name in ["refused", "misaddressed", "accepted"] {
+                let (core, id) = aus_core(.Admin, false)?
+                let asks = aus_reads(name)
+                for i in 0..5 {
+                    let outcome = dispatch_managed_line(mut core, id, encode_client_or_fail(asks[i].0), 1).outcome
+                    let line = take_outbound(mut core, id).lines[0].clone()
+                    if name == "refused" {
+                        assert outcome == .Handled && decode_command_result_line(line) is .Rejected { id: "refused", code: "invalid_argument", .. }
+                    } else { assert outcome == .Refused { code: "internal" } && decode_server_message_line(line) is .Error(_) }
+                }
+            }
+        }
+        let (core, id) = aus_core(.Admin, false)?
+        for (ask, _) in aus_reads("bare") {
+            assert dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1).outcome == .Refused { code: "unavailable" }
+        }
+    }
+}
+
+test "authoring server: a page must start where it was asked to, or over at a newer revision" {
+    let server = test_server_identity()
+    let list = freemix.protocol.ListEditMessage { request_id: "p", server: server.clone(), revision: 20,
+        reply: .Lists { offset: 3, total: 3, lists: [] } }
+    let ask = freemix.protocol.ListEditRequest { request_id: "p", part: .Lists, offset: 3, at: .Some(20) }
+    assert list_page_fits(list, ask)
+    ask.at = .Some(19)
+    assert !list_page_fits(list, ask)
+    list.reply = .Lists { offset: 0, total: 3, lists: [] }
+    assert list_page_fits(list, ask)
+    ask.part = .M3u { input: 5 }
+    assert !list_page_fits(list, ask)
+    let design = freemix.protocol.TitleDesignMessage { request_id: "p", server: server.clone(), input: aus_input(), revision: 20,
+        reply: .Fields { offset: 2, rows: [] } }
+    let query = freemix.protocol.TitleDesignQuery { input: aus_input(), part: .Fields, offset: 2, at: .Some(20) }
+    assert design_page_fits(design, freemix.protocol.TitleDesignRequest { request_id: "p", query })
+    query.part = .Groups
+    assert !design_page_fits(design, freemix.protocol.TitleDesignRequest { request_id: "p", query })
+    query.part = .Fields
+    query.at = .Some(19)
+    assert !design_page_fits(design, freemix.protocol.TitleDesignRequest { request_id: "p", query })
+    let sheet = freemix.protocol.CueEditSheet { list: 5, name: "Open", total: 4, first: 4, cues: [], unavailable: .None, busy: .None }
+    let cues = freemix.protocol.CueEditMessage { request_id: "p", server, revision: 20, reply: .Sheet { sheet } }
+    assert cue_page_fits(cues, freemix.protocol.CueEditRequest { request_id: "p", list: 5, first: 4 })
+    assert !cue_page_fits(cues, freemix.protocol.CueEditRequest { request_id: "p", list: 5, first: 3 })
+}
+
+test "authoring server: commands reach the authority only from the right native role, also when late" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        for web in [false, true] {
+            for role in AUS_ROLES {
+                let (core, id) = aus_core(role, web)?
+                for (payload, roles) in aus_commands() {
+                    let allowed = !web && (roles.any { r => r == role })
+                    let report = dispatch_managed_line(mut core, id, aus_command_line("edit", payload, .None), 5)
+                    let line = take_outbound(mut core, id).lines[0].clone()
+                    assert report.authority_invoked == allowed && !line.contains("secret-name")
+                    let code = if allowed { "unavailable" } else { "permission_denied" }
+                    assert decode_command_result_line(line) is .Rejected { id: "edit", code: found, .. } && found == code
+                    // A receipt is not for them either.
+                    let late = dispatch_managed_line(mut core, id, aus_command_line("late", payload, .Some(1)), 5)
+                    assert late.outcome == .Refused { code: if allowed { "deadline_exceeded" } else { "permission_denied" } }
+                    let _ = take_outbound(mut core, id)
+                }
+                // Holding a picture is like a cut: the authority decides.
+                let freeze: freemix.protocol.CommandPayload = .Inputs { operation: .Freeze { input: aus_input(), frozen: true } }
+                assert dispatch_managed_line(mut core, id, aus_command_line("hold", freeze, .None), 5).authority_invoked
+            }
+        }
+    }
+}
+
+/// Answers "stray" for another command.
+priv layer AuthorAuthority: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        .Accepted { id: if cmd.id == "stray" { "other" } else { cmd.id.clone() }, revision: 8, scheduled_frame: .None }
+    }
+    ..
+}
+
+test "authoring server: only the answer to the command itself is passed on" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { AuthorAuthority } {
+            let (core, id) = aus_core(.Admin, false)?
+            for (payload, _) in aus_commands() {
+                assert dispatch_managed_line(mut core, id, aus_command_line("stray", payload, .None), 1).authority_invoked
+                assert decode_command_result_line(take_outbound(mut core, id).lines[0])
+                    is .Rejected { id: "stray", code: "internal", retryable: false, .. }
+                assert core.sessions[0].current_revision == 7
+            }
+            for (payload, _) in aus_commands() {
+                assert dispatch_managed_line(mut core, id, aus_command_line("edit", payload, .None), 1).outcome == .Handled
+                assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Accepted { id: "edit", revision: 8, .. }
+            }
+        }
+    }
+}
+
+test "authoring server: reads and commands share one budget, whoever sends them" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { AuthorDesks } {
+            for role in [freemix.protocol.Role.Admin, .Viewer] {
+                for (ask, _) in aus_reads("read") {
+                    let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 1 }, ..test_config() })?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    let line = encode_client_or_fail(ask)
+                    assert !(dispatch_managed_line(mut core, id, line, 1).outcome is .RateLimited { .. })
+                    assert dispatch_managed_line(mut core, id, line, 1).outcome is .RateLimited { .. }
+                    let edit = aus_command_line("edit", aus_commands()[0].0, .None)
+                    assert dispatch_managed_line(mut core, id, edit, 1).outcome is .RateLimited { .. }
+                }
+            }
+        }
+    }
+}
+
+test "authoring server: a private page is not written for a session that may not have it" {
+    let server = test_server_identity()
+    let options = freemix.protocol.MediaListOptionsSpec { auto_next: true, auto_first: false, loop_list: false, shuffle_seed: .None,
+        transition: freemix.protocol.MediaListTransitionSpec { kind: .Cut, duration_frames: 1 } }
+    let row = freemix.protocol.ListEditRow { item: 1, index: 0, order: 0, label: "Clip", title: .None, uri: .Some("asset://private.mp4"),
+        mark_in: 0, mark_out: .None, length: .None, played_ms: .None }
+    let sheet = freemix.protocol.ListEditSheet { input: 5, name: "List", total: 1, matches: 1, offset: 0, rows: [row], options, active: 1,
+        cycle: 0, playing: false, ended: false, ready: false, on_air: false, locked: false, clock: .None, known_ms: 0, unknown: 1 }
+    let addressed = freemix.protocol.ListEditMessage { request_id: "p", server: server.clone(), revision: 8, reply: .Items { sheet: sheet.clone() } }
+    let plain = addressed.clone()
+    sheet.rows[0].uri = .None
+    plain.reply = .Items { sheet }
+    let state = freemix.protocol.DspDeskState { input: aus_input(), name: "Desk", generation: 1, fingerprint: 2, locked: false,
+        switched_live: false, rack: freemix.protocol.DspDeskRack.neutral() }
+    let pages: Vec<(freemix.protocol.ServerMessage, Vec<freemix.protocol.Role>)> = [
+        (.ListEdit(addressed), AUS_EDIT.to_vec()),
+        (.ListEdit(plain), AUS_BOTH.to_vec()),
+        (.GradeDesk(freemix.protocol.GradeDeskMessage { request_id: "p", server: server.clone(), revision: 8, reply: .UnknownScene { scene: 5 } }), AUS_BOTH.to_vec()),
+        (.DspDesk(freemix.protocol.DspDeskMessage { request_id: "p", server: server.clone(), revision: 8, state }), AUS_SOUND.to_vec()),
+        (.TriggerEdit(freemix.protocol.TriggerEditMessage { request_id: "p", server: server.clone(), revision: 8, reply: .Overview { inputs: [] } }), AUS_BOTH.to_vec()),
+        (.CueEdit(freemix.protocol.CueEditMessage { request_id: "p", server: server.clone(), revision: 8, reply: .Unknown { list: 5 } }), AUS_EDIT.to_vec()),
+        (.TitleDesign(freemix.protocol.TitleDesignMessage { request_id: "p", server: server.clone(), input: aus_input(), revision: 8, reply: .UnknownTitle }),
+            AUS_EDIT.to_vec()),
+        (.OverlayDesk(freemix.protocol.OverlayDeskMessage { request_id: "p", server: server.clone(), revision: 8,
+            reply: .Sources { offset: 0, total: 0, inputs: [] } }), AUS_BOTH.to_vec()),
+    ]
+    for (page, roles) in pages {
+        assert classify_server_message(page) == .Durable
+        for web in [false, true] {
+            for role in AUS_ROLES {
+                assert (try session_record(page, role, web)).is_ok() == (!web && (roles.any { r => r == role }))
+            }
+        }
+    }
+}
+
+priv fn aus_scene_event(kind: freemix.protocol.SceneLifecycleKind) -> freemix.protocol.EventPayload {
+    .SceneLifecycleChanged { change: freemix.protocol.SceneLifecycleRecord { kind, scene: freemix.protocol.WireSceneId { value: 5 },
+        name: if kind is .Removed { .None } else { .Some("private-scene") },
+        source: if kind is .Duplicated { .Some(freemix.protocol.WireSceneId { value: 4 }) } else { .None },
+    }, history: freemix.protocol.EditHistoryStatus.empty() }
+}
+
+priv fn aus_batch(payload: freemix.protocol.EventPayload) -> freemix.protocol.DurableEventBatch {
+    freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: test_server_identity(), revision: 8 },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: payload.kind(), payload: std.json.encode(payload) }],
+    }
+}
+
+test "authoring server: scene names stay with native editors in every kind of delivery" {
+    let server = test_server_identity()
+    for kind in [freemix.protocol.SceneLifecycleKind.Created, .Renamed, .Duplicated, .Removed, .Restored] {
+        let payload = aus_scene_event(kind)
+        let event = freemix.protocol.EventMessage {
+            cursor: freemix.protocol.EventCursor { engine: server.engine_identity(), revision: 8 },
+            payload: payload.clone(), edit_history: freemix.protocol.EditHistoryStatus.empty() }
+        let delta = freemix.protocol.RevisionDelta { server: server.clone(), from_revision: 7, to_revision: 8, events: [event.clone()] }
+        for web in [false, true] {
+            for role in AUS_ROLES {
+                let editor = !web && role.allows_edit()
+                let named = editor && !(kind is .Removed)
+                let shown = visible_payload(payload, role, web)
+                assert shown is .SceneLifecycleChanged { change, .. } && change.kind == kind && change.scene.value == 5 &&
+                    change.source.is_some() == (kind is .Duplicated)
+                if editor { assert shown == payload }
+                for record in [freemix.protocol.ServerMessage.Event(event.clone()), .RevisionDelta(delta.clone()),
+                    .DurableEventBatch(aus_batch(payload))] {
+                    let line = session_record(record, role, web)?
+                    assert line.contains("private-scene") == named
+                    // What is left must still be a valid record.
+                    let _ = freemix.protocol.decode_server_line(line)?
+                }
+            }
+        }
+    }
+}
+
+test "authoring server: a resumed session gets no more than a live one, and the retained batch stays whole" {
+    let server = test_server_identity()
+    let kept = aus_batch(aus_scene_event(.Renamed))
+    let response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: .Admin, permissions: [], capabilities: test_caps(),
+        server: server.clone(), current_revision: 8,
+        outcome: .Resume { cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision: 7 } },
+    }
+    for web in [true, false] {
+        for role in AUS_ROLES {
+            let core = ready_core(test_config())?
+            let grant = Option<RoleGrant>.Some(RoleGrant.new(9, role))
+            let entry = if web { admit_web_session(mut core, grant, 0)? } else { admit_session(mut core, grant, 0)? }
+            let _ = prepare_handshake(mut core, 0, test_handshake_request(role), 1)
+            let reply = freemix.ingress.HandshakeReply { response: freemix.protocol.HandshakeResponse { granted_role: role, ..response.clone() },
+                initial: .Some(.ResumeBatches([kept.clone()])) }
+            assert complete_handshake(mut core, 0, reply, 2) == .Active
+            let lines = take_outbound(mut core, entry.session_id).lines
+            assert lines.len() == 2 && lines[1].contains("private-scene") == (!web && role.allows_edit())
+            assert lines[1].contains("scene_lifecycle_changed") && lines[1].contains("private-scene") != lines[1].contains("Scene 5")
+        }
+    }
+    assert kept.events[0].payload.contains("private-scene")
+}
+
+test "authoring server: the other authoring events name what changed and nothing else" {
+    let history = freemix.protocol.EditHistoryStatus.empty()
+    let events: Vec<freemix.protocol.EventPayload> = [
+        .GradeChanged { change: freemix.protocol.GradeDeskChange { target: .Program }, history },
+        .DspChanged { change: freemix.protocol.DspDeskChange { input: aus_input() }, history },
+        .TriggerEditChanged { change: freemix.protocol.TriggerEditChange { input: 5 }, history },
+    ]
+    for payload in events {
+        for web in [false, true] {
+            for role in AUS_ROLES {
+                assert visible_payload(payload, role, web) == payload
+                let _ = freemix.protocol.decode_server_line(session_record(.DurableEventBatch(aus_batch(payload)), role, web)?)?
+            }
+        }
+    }
+}
+
+priv fn aus_scene_page(reply: freemix.protocol.SceneReply) -> freemix.protocol.ServerMessage {
+    .SceneLayout(freemix.protocol.SceneLayoutMessage { request_id: "p", server: test_server_identity(), revision: 8, reply: reply.clone() })
+}
+
+test "authoring server: browsers get no scene layouts, and keep the pages of their own controls" {
+    let scene = freemix.protocol.WireSceneId { value: 5 }
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { DeliveryEditors } {
+            for web in [false, true] {
+                for role in AUS_ROLES {
+                    let (core, id) = aus_core(role, web)?
+                    let queries: Vec<freemix.protocol.SceneQuery> = [.Index { offset: 0 }, .Layout { scene }]
+                    for query in queries {
+                        let ask: freemix.protocol.ClientMessage = .SceneLayoutRequest(
+                            freemix.protocol.SceneLayoutRequest { request_id: "scene", query })
+                        let allowed = !web && role.allows_edit()
+                        let report = dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1)
+                        assert report.outcome == (if allowed { .Handled } else { .Refused { code: "permission_denied" } })
+                        assert report.authority_invoked == allowed
+                        assert (decode_server_message_line(take_outbound(mut core, id).lines[0]) is .SceneLayout(_)) == allowed
+                    }
+                    let asks: Vec<(freemix.protocol.ClientMessage, bool)> = [
+                        (.TitleDeskRequest(freemix.protocol.TitleDeskRequest { request_id: "title", query: .Index { offset: 0 } }),
+                            role.allows_edit() || role.allows_transition()),
+                        (.MixerDeskRequest(freemix.protocol.MixerDeskRequest { request_id: "mixer", query: .Strips { offset: 0 } }),
+                            role.allows_audio()),
+                        (.CueDeskRequest(freemix.protocol.CueDeskRequest { request_id: "cues", query: .Index }), true),
+                    ]
+                    for (ask, allowed) in asks {
+                        let report = dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1)
+                        assert report.outcome == (if allowed { .Handled } else { .Refused { code: "permission_denied" } })
+                        let _ = take_outbound(mut core, id)
+                    }
+                    // Nor if a host sent a page without being asked.
+                    let named = aus_scene_page(.Index { offset: 0, total: 1, scenes: [
+                        freemix.protocol.SceneSummary { scene, name: "private-scene", layers: 0, inputs: [] }] })
+                    let status = enqueue_server_message_at(mut core, 0, named, 2)
+                    assert status == (if !web && role.allows_edit() { EnqueueStatus.Queued } else { .InvalidMessage })
+                }
+            }
+        }
+    }
+}
+
+test "authoring server: layer names stay with native editors in live, delta, batch and resumed layouts" {
+    let server = test_server_identity()
+    let scene = freemix.protocol.WireSceneId { value: 5 }
+    let id = freemix.protocol.WireSceneLayerId { value: 1 }
+    let layer = freemix.protocol.WireSceneLayer {
+        id, name: "private-layer", source: .Input { input: aus_input() }, enabled: true, opacity: 255, z_order: 0,
+        geometry: freemix.protocol.WireLayerGeometry { x: 0, y: 0, width: 640, height: 360, quarter_turns: 0, tilt_millidegrees: 0,
+            anchor_x: 0, anchor_y: 0 },
+        crop: .None, mask: .None, key: .None, effects: [],
+    }
+    let layers: Vec<freemix.protocol.WireSceneLayer> = [layer.clone()]
+    let layout = freemix.protocol.SceneLayout.pack(scene, 1920, 1080, .Auto, layers.view_of())?
+    let edit = freemix.protocol.SceneEdit { scene, operation: .Layer { layer: id, change: .Add { index: 0, layer }, continues: false, gesture: 0 } }
+    let history = freemix.protocol.EditHistoryStatus.empty()
+    let payload: freemix.protocol.EventPayload = .SceneLayoutChanged { change: freemix.protocol.SceneLayoutChange {
+        scene, layer: .Some(id), edit: .Some(edit), layout: .Some(layout.clone()) }, history }
+    let event = freemix.protocol.EventMessage { cursor: freemix.protocol.EventCursor { engine: server.engine_identity(), revision: 8 },
+        payload: payload.clone(), edit_history: history }
+    let delta = freemix.protocol.RevisionDelta { server: server.clone(), from_revision: 7, to_revision: 8, events: [event.clone()] }
+    let kept = aus_batch(payload)
+    let response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: .Admin, permissions: [], capabilities: test_caps(),
+        server: server.clone(), current_revision: 8,
+        outcome: .Resume { cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision: 7 } },
+    }
+    for web in [false, true] {
+        for role in AUS_ROLES {
+            let editor = !web && role.allows_edit()
+            let shown = visible_payload(payload, role, web)
+            // Whoever loses the layout still learns which scene to drop.
+            assert shown is .SceneLayoutChanged { change, .. } && change.scene == scene && change.layout.is_some() == editor &&
+                change.edit.is_some() == editor && change.layer.is_some() == editor
+            let lines: Vec<str> = []
+            for record in [freemix.protocol.ServerMessage.Event(event.clone()), .RevisionDelta(delta.clone()), .DurableEventBatch(kept.clone())] {
+                lines.push(session_record(record, role, web)?)
+            }
+            let core = ready_core(test_config())?
+            let grant = Option<RoleGrant>.Some(RoleGrant.new(9, role))
+            let entry = if web { admit_web_session(mut core, grant, 0)? } else { admit_session(mut core, grant, 0)? }
+            let _ = prepare_handshake(mut core, 0, test_handshake_request(role), 1)
+            let reply = freemix.ingress.HandshakeReply { response: freemix.protocol.HandshakeResponse { granted_role: role, ..response.clone() },
+                initial: .Some(.ResumeBatches([kept.clone()])) }
+            assert complete_handshake(mut core, 0, reply, 2) == .Active
+            let resumed = take_outbound(mut core, entry.session_id).lines
+            assert resumed.len() == 2
+            lines.push(resumed[1].clone())
+            for line in lines {
+                assert line.contains("private-layer") == editor && line.contains(layout.packed) == editor
+                let _ = freemix.protocol.decode_server_line(line)?
+            }
+        }
+    }
+    assert kept.events[0].payload.contains("private-layer")
+}

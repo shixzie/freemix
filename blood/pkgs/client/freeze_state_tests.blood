@@ -1,0 +1,37 @@
+namespace freemix.client
+
+priv fn fsc_state(s: ClientSession, id: u64) -> freemix.protocol.InputFreeze {
+    let .Some(v) = s.replica.snapshot else { return .Live }
+    freemix.protocol.input_freeze(v.frozen_inputs.contains(ts_id(id)), v.freeze_states, ts_id(id))
+}
+
+priv fn fsc_update(s: ClientSession, id: u64, frozen: bool, replaced: bool = false) -> freemix.protocol.EventPayload {
+    let row = ts_input_status(id, "Input ${id}")
+    if s.replica.snapshot is .Some(v) { for old in v.inputs { if old.input == ts_id(id) { row = old.clone() } } }
+    change_payload(.Updated { row: freemix.protocol.InputUpdate { row, frozen }, replaced })
+}
+
+test "freeze state: a replica waits for the report, follows it both ways and forgets it with the freeze" {
+    let s = ts_ready_session(7)?
+    let .Some(server) = s.replica.server.clone() else { assert false; return }
+    s.replica.apply_event(ts_event(8, fsc_update(s, 2, true)))?
+    assert fsc_state(s, 2) == .Requested && fsc_state(s, 1) == .Live
+    let report = freemix.protocol.InputAvailabilityMessage { server, revision: 8, frame: 42, issues: [], freezes: [
+        freemix.protocol.InputFreezeStatus { input: ts_id(2), refusal: .Some(.OverBudget) },
+        // Not frozen here, so there is nothing to say about it.
+        freemix.protocol.InputFreezeStatus { input: ts_id(1) },
+    ] }
+    assert s.replica.apply_availability(report)
+    assert fsc_state(s, 2) == .Declined(.OverBudget) && fsc_state(s, 1) == .Live
+    assert s.replica.snapshot is .Some(v) && v.freeze_states.len() == 1
+    report.frame = 43
+    report.freezes = [freemix.protocol.InputFreezeStatus { input: ts_id(2) }]
+    assert s.replica.apply_availability(report) && fsc_state(s, 2) == .Held
+    // Another edit of the same input leaves the report; a new freeze does not.
+    s.replica.apply_event(ts_event(9, fsc_update(s, 2, true)))?
+    assert fsc_state(s, 2) == .Held
+    s.replica.apply_event(ts_event(10, fsc_update(s, 2, false)))?
+    assert fsc_state(s, 2) == .Live && s.replica.snapshot is .Some(v) && v.freeze_states.is_empty()
+    s.replica.apply_event(ts_event(11, fsc_update(s, 2, true)))?
+    assert fsc_state(s, 2) == .Requested
+}

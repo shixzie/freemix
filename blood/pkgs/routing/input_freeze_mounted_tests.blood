@@ -1,0 +1,7 @@
+namespace freemix.routing
+
+// Needs the live guard in `Action.role`.
+test "input freeze: the console asks for an operator while pause stays with graphics" {
+    for verb in ["freeze", "unfreeze"] { assert parse(["input", verb.clone(), "3"])?.role() == .Operator }
+    for verb in ["pause", "resume", "close", "reopen"] { assert parse(["input", verb.clone(), "3"])?.role() == .Graphics }
+}

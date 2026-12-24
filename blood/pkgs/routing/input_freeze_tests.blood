@@ -1,0 +1,27 @@
+namespace freemix.routing
+
+test "input freeze: console verbs name one input and are distinct from pause and resume" {
+    let input = freemix.protocol.WireInputId { value: 4294967301 }
+    assert parse(["input", "freeze", "4294967301"])? == .Inputs(.Freeze { input, frozen: true })
+    assert parse(["input", "unfreeze", "4294967301"])? == .Inputs(.Freeze { input, frozen: false })
+    assert parse(["input", "resume", "4294967301"])? == .Inputs(.Pause { input, paused: false })
+    for bad in ["freeze", "freeze 0", "unfreeze 1 2", "freeze x", "unfreeze -1"] {
+        assert (try parse(std.text.split_whitespace("input ${bad}"))).is_err()
+    }
+}
+
+test "input freeze: the listing marks frozen rows beside their lifecycle state" {
+    let rows: Vec<freemix.protocol.InputStatus> = []
+    for n in 1..=2 {
+        rows.push(freemix.protocol.InputStatus {
+            input: freemix.protocol.WireInputId { value: n }, name: "Cam ${n}",
+            lifecycle: freemix.protocol.InputLifecycleStatus {
+                category: "", color_label: "none", paused: n == 2, closed: false, offline: .None,
+            },
+        })
+    }
+    assert !catalogue_text(rows, []).contains("frozen")
+    let lines = catalogue_text(rows, [], [rows[1].input]).split("\n")
+    assert !lines[0].contains("frozen")
+    assert lines[1].contains("state=paused") && lines[1].contains(" frozen=true")
+}

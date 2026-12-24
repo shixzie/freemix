@@ -1,0 +1,82 @@
+namespace freemix.server
+
+/// A finished preview, for the session that asked. It may be gone by now.
+pub struct GradePreviewAnswer {
+    pub caller: freemix.ingress.CallerContext
+    pub request_id: str
+    pub result: Result<freemix.protocol.GradePreviewPicture, freemix.protocol.GradePreviewFault>
+}
+
+/// Draws grade previews away from the session thread.
+pub service GradePreviewHost default GradePreviewHost.Unavailable {
+    /// None means a worker has the request, and `finished_grade_previews` will
+    /// answer it exactly once. The host checks the caller's rights and the draft.
+    fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
+        -> Option<freemix.protocol.GradePreviewFault>
+    /// Never waits for a drawing. Each picture may still be shown.
+    fn finished_grade_previews() -> Vec<GradePreviewAnswer>
+}
+
+pub layer GradePreviewHost.Unavailable: GradePreviewHost {
+    fn begin_grade_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradePreviewRequest, now_ms: u64)
+        -> Option<freemix.protocol.GradePreviewFault> { .Some(.Unavailable) }
+    fn finished_grade_previews() -> Vec<GradePreviewAnswer> { [] }
+}
+
+priv fn grade_preview_lines(picture: freemix.protocol.GradePreviewPicture, server: freemix.protocol.ServerIdentity, id: str)
+    -> Vec<str> fails { freemix.protocol.WireError } {
+    let out: Vec<str> = []
+    let parts = picture.parts(server, id)?
+    for part in move parts { out.push(freemix.protocol.encode_server_line(.GradePreviewPart(part))?) }
+    move out
+}
+
+priv fn refuse_grade_preview(mut core: ServerCore, index: u64, id: str, fault: freemix.protocol.GradePreviewFault, now_ms: u64) {
+    enqueue_error_message(mut core, index, .Some(id.clone()), fault.code().token(), fault.message(), fault.retryable(), now_ms)
+}
+
+/// Costs one command of the session's budget. Browsers are always refused.
+priv fn dispatch_grade_preview(mut core: ServerCore, index: u64, session_id: u64,
+    request: freemix.protocol.GradePreviewRequest, now_ms: u64) -> SubmitReport needs { GradePreviewHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session_id, outcome, false)
+    }
+    let fault: Option<freemix.protocol.GradePreviewFault> = .Some(.Denied)
+    if core.sessions[index].caller is .Some(caller) && !core.sessions[index].web &&
+        freemix.protocol.grade_desk_allowed(caller.role, caller.web) {
+        fault = GradePreviewHost.begin_grade_preview(caller, request, now_ms)
+    }
+    let .Some(why) = fault else { return dispatch_report(core, session_id, .Handled, true) }
+    refuse_grade_preview(mut core, index, id, why, now_ms)
+    dispatch_report(core, session_id, .Refused { code: why.code().token() }, false)
+}
+
+/// Sends each answer whole or not at all, and only to the very session, with
+/// the very rights, that asked. A picture may fill as much of the queue as a
+/// title preview may.
+priv fn deliver_grade_previews(mut core: ServerCore, answers: [GradePreviewAnswer], now_ms: u64) {
+    for answer in answers {
+        let .Some(i) = find_session_index(core, answer.caller.session_id) else { continue }
+        if !core.sessions[i].state.accepts_commands() || core.sessions[i].web ||
+            core.sessions[i].caller != .Some(answer.caller) { continue }
+        let .Some(server) = core.sessions[i].server.clone() else { continue }
+        let picture = match answer.result {
+            .Ok(picture) => picture,
+            .Err(why) => {
+                refuse_grade_preview(mut core, i, answer.request_id, why, now_ms)
+                continue
+            },
+        }
+        let .Ok(lines) = (try grade_preview_lines(picture, server, answer.request_id)) else {
+            refuse_grade_preview(mut core, i, answer.request_id, .Internal, now_ms)
+            continue
+        }
+        if preview_room(core, i, lines) is .Some(full) {
+            let why: freemix.protocol.GradePreviewFault = if full is .Busy { .Busy } else { .TooLarge }
+            refuse_grade_preview(mut core, i, answer.request_id, why, now_ms)
+            continue
+        }
+        for line in lines { let _ = enqueue_encoded_at(mut core, i, .Durable, line) }
+    }
+}

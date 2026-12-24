@@ -1,0 +1,44 @@
+namespace freemix.client
+
+priv fn bh_batch(history: Option<freemix.protocol.EditHistoryStatus>) -> freemix.protocol.DurableEventBatch {
+    let batch = ac_batch(8, .CueChanged { status: .None, frame: 73 })
+    batch.edit_history = history
+    batch
+}
+
+test "authoring client: a batch with only a cue change brings the undo history of its revision" {
+    let s = ts_ready_session(7)?
+    let frame = decode_inbound_line(freemix.protocol.encode_server_line(.DurableEventBatch(bh_batch(.Some(ac_history()))))?)?
+    assert s.intake_frame(frame, 10)? == .BatchApplied
+    assert s.state == .Ready && s.replica.revision == 8 && s.replica.last_event_kind == .Some("cue_changed")
+    assert s.replica.last_edit_history == .Some(ac_history())
+    let expected = ts_snapshot(8)
+    expected.edit_history = ac_history()
+    assert s.replica.snapshot == .Some(expected)
+}
+
+test "authoring client: a batch without a history keeps the one known or takes its event's" {
+    let s = ts_ready_session(7)?
+    s.apply_durable_batch(bh_batch(.None), 10)?
+    assert s.replica.snapshot == .Some(ts_snapshot(8)) && s.replica.last_edit_history == .Some(freemix.protocol.EditHistoryStatus.empty())
+    s.apply_durable_batch(ac_batch(9, ac_dsp(2)), 11)?
+    let later = bh_batch(.None)
+    later.cursor.revision = 10
+    s.apply_durable_batch(later, 12)?
+    assert s.replica.revision == 10 && s.replica.last_edit_history == .Some(ac_history())
+    assert s.replica.snapshot is .Some(shown) && shown.edit_history == ac_history()
+}
+
+test "authoring client: a refused batch leaks no history, and a cue change is checked against its kind" {
+    let late = bh_batch(.Some(ac_history()))
+    late.events.push(freemix.protocol.DurableEvent { sequence: 1, event_type: "input_renamed",
+        payload: std.json.encode(freemix.protocol.EventPayload.InputRenamed { input: ts_id(99), name: "Nobody" }) })
+    let other = bh_batch(.Some(ac_history()))
+    other.events[0].payload = std.json.encode(freemix.protocol.EventPayload.InputRenamed { input: ts_id(1), name: "Other" })
+    for batch in [late, other].to_vec() {
+        let s = ts_ready_session(7)?
+        assert (try s.replica.apply_durable_batch(batch)).is_err()
+        assert s.replica.revision == 7 && s.replica.snapshot == .Some(ts_snapshot(7))
+        assert s.replica.last_edit_history == .Some(freemix.protocol.EditHistoryStatus.empty())
+    }
+}

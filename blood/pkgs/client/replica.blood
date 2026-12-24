@@ -280,7 +280,8 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
         }
         .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } | .MicAutomixChanged { history, .. }
         | .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. }
-        | .VirtualSetChanged { history, .. } => {
+        | .VirtualSetChanged { history, .. } | .SceneLifecycleChanged { history, .. } | .GradeChanged { history, .. }
+        | .DspChanged { history, .. } | .TriggerEditChanged { history, .. } => {
             snapshot.edit_history = history
             replica.last_edit_history = .Some(history)
         }
@@ -385,6 +386,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 }
             }
             snapshot.frozen_inputs = frozen
+            snapshot.freeze_states.retain { row => row.input != input }
             let locked: Vec<freemix.protocol.WireInputId> = Vec.new()
             for item in snapshot.edit_locks.inputs {
                 if item != input {
@@ -601,6 +603,7 @@ priv fn is_projection(kind: str) -> bool {
         "input_order_changed" | "input_renamed" | "input_added" | "input_removed" | "input_lifecycle_changed"
         | "shortcut_changed" | "scene_layout_changed" | "title_changed" | "mixer_changed" | "mic_automix_changed"
         | "plugin_desk_changed" | "animation_changed" | "virtual_set_changed"
+        | "scene_lifecycle_changed" | "grade_changed" | "dsp_changed" | "trigger_edit_changed" | "cue_changed"
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
@@ -657,6 +660,11 @@ pub fn Replica.apply_durable_batch(
             fail ClientError.InvalidBatch { reason: "event kind does not match payload" }
         }
         apply_payload(mut next, mut snapshot, payload)?
+    }
+    // Speaks for the whole revision, also when no event in it has a history.
+    if batch.edit_history is .Some(history) {
+        snapshot.edit_history = history
+        next.last_edit_history = .Some(history)
     }
     snapshot.revision = received_revision
     next.snapshot = .Some(move snapshot)

@@ -39,6 +39,22 @@ pub service ProductionHost default ProductionHost.Unavailable {
     /// The answer is the whole health after the change.
     fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>>
+    fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+        -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>>
+    fn dsp_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
+        -> Option<Result<freemix.protocol.DspDeskMessage, freemix.protocol.CommandResult>>
+    fn list_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
+        -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>>
+    fn title_design(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
+        -> Option<Result<freemix.protocol.TitleDesignMessage, freemix.protocol.CommandResult>>
+    fn overlay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.OverlayDeskRequest)
+        -> Option<Result<freemix.protocol.OverlayDeskMessage, freemix.protocol.CommandResult>>
+    /// `None` also for a request that the desk cannot read. Arming is live and
+    /// is answered here too.
+    fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest)
+        -> Option<freemix.protocol.TriggerEditMessage>
+    fn cue_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueEditRequest)
+        -> Option<freemix.protocol.CueEditMessage>
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {
@@ -72,6 +88,20 @@ pub layer ProductionHost.Unavailable: ProductionHost {
         -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>> { .None }
     fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>> { .None }
+    fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+        -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> { .None }
+    fn dsp_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
+        -> Option<Result<freemix.protocol.DspDeskMessage, freemix.protocol.CommandResult>> { .None }
+    fn list_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
+        -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>> { .None }
+    fn title_design(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
+        -> Option<Result<freemix.protocol.TitleDesignMessage, freemix.protocol.CommandResult>> { .None }
+    fn overlay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.OverlayDeskRequest)
+        -> Option<Result<freemix.protocol.OverlayDeskMessage, freemix.protocol.CommandResult>> { .None }
+    fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest)
+        -> Option<freemix.protocol.TriggerEditMessage> { .None }
+    fn cue_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueEditRequest)
+        -> Option<freemix.protocol.CueEditMessage> { .None }
 }
 
 priv fn dispatch_mics(mut core: ServerCore, index: u64, session: u64,

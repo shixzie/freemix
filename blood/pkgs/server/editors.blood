@@ -25,7 +25,8 @@ priv fn dispatch_editor(mut core: ServerCore, index: u64, session_id: u64, page:
     }
     caller.web = caller.web || core.sessions[index].web
     let allowed = match page {
-        .Scene(_) => caller.role.allows_edit(),
+        // Scene and layer names are for native editors. No browser page asks.
+        .Scene(_) => !caller.web && caller.role.allows_edit(),
         .Title(_) => caller.role.allows_edit() || caller.role.allows_transition(),
         .Mixer(req) => caller.role.allows_audio() || (caller.role.allows_edit() && req.query is .Patch { .. }),
         .Cue(_) => true,

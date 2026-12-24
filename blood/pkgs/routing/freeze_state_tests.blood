@@ -1,0 +1,17 @@
+namespace freemix.routing
+
+test "freeze state: the listing says whether a frozen input is held, refused or not yet reported" {
+    let rows: Vec<freemix.protocol.InputStatus> = []
+    let frozen: Vec<freemix.protocol.WireInputId> = []
+    for n in 1..=4 {
+        let input = freemix.protocol.WireInputId { value: n }
+        if n < 4 { frozen.push(input) }
+        rows.push(freemix.protocol.InputStatus { input, name: "Cam ${n}", lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "", color_label: "none", paused: false, closed: false, offline: .None } })
+    }
+    let states = [freemix.protocol.InputFreezeStatus { input: frozen[0] },
+        freemix.protocol.InputFreezeStatus { input: frozen[1], refusal: .Some(.OverBudget) }].to_vec()
+    let lines = catalogue_text(rows, [], frozen, states).split("\n")
+    assert lines[0].contains(" freeze=held") && lines[1].contains(" freeze=over_budget") && lines[2].contains(" freeze=requested")
+    assert !lines[3].contains("freeze=")
+}

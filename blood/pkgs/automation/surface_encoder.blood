@@ -1,0 +1,366 @@
+namespace freemix.automation
+
+// Endless encoders of a control surface. They report turns, not positions, so
+// each frame's turns are added to the level the show really has. Nothing is
+// taken over, and a level set by someone else is where the next turn begins.
+// Their file entries are read here; the rest of the file is `parse_surface`'s.
+
+/// The smallest and largest change one step may make.
+pub const SURFACE_MIN_STEP_MILLIDB: u64 = 10
+pub const SURFACE_MAX_STEP_MILLIDB: u64 = 3_000
+/// Turns that wait for one encoder. More than this changes nothing further.
+priv const SURFACE_MAX_STEPS: i32 = 512
+/// Turns older than this were made without seeing their effect.
+priv const SURFACE_TURN_MS: u64 = 1_000
+/// How long a device may repeat a value sent to the controller of an encoder.
+priv const SURFACE_RING_ECHO_MS: u64 = 250
+priv const SURFACE_RING_ECHOES: u64 = 32
+
+/// How a controller value says which way and how far. Devices differ, and a
+/// wrong guess would make large jumps, so the file must name it.
+@derive(Copy, Eq, Show)
+pub enum SurfaceTurnStyle {
+    /// 1 to 63 up, 127 down to 64 is -1 to -64.
+    TwosComplement
+    /// 64 is no turn, 65 is one up, 63 is one down.
+    Offset
+    /// 1 to 63 up, 65 to 127 is -1 to -63.
+    SignBit
+}
+
+/// The signed steps in one controller value.
+pub fn SurfaceTurnStyle.steps(style: SurfaceTurnStyle, value: u8) -> i32 {
+    let raw = (value & 0x7F).to_i32()
+    match style {
+        .TwosComplement => if raw < 64 { raw } else { raw - 128 }
+        .Offset => raw - 64
+        .SignBit => if raw < 64 { raw } else { 64 - raw }
+    }
+}
+
+pub struct SurfaceEncoderRow {
+    pub device: u64
+    /// Always a 7-bit controller.
+    pub control: ControlId
+    pub target: SurfaceFader
+    pub style: SurfaceTurnStyle
+    pub step_millidb: i32
+    pub low_millidb: i32
+    pub high_millidb: i32
+}
+
+/// The whole control surface file.
+pub struct SurfacePlan {
+    pub layout: SurfaceLayout
+    pub encoders: Vec<SurfaceEncoderRow> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfacePlanError {
+    File(SurfaceConfigError)
+    Encoder { row: u64, problem: SurfaceProblem }
+    Style { row: u64 }
+    Step { row: u64 }
+}
+
+pub fn SurfacePlanError.message(e: SurfacePlanError) -> str {
+    match e {
+        .File(why) => why.message()
+        .Encoder { row, problem } => "control surface encoder ${row}: ${problem.message()}"
+        .Style { row } => "control surface encoder ${row}: the style must be twos-complement, offset or sign-bit"
+        .Step { row } => "control surface encoder ${row}: the step must be from 10 to 3000 thousandths of a dB"
+    }
+}
+
+// ---------------------------------------------------------------- the file
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileEncoder {
+    device: str
+    control: str
+    target: str
+    style: str
+    step_millidb: u64 = 500
+    low_millidb: i32 = -60_000
+    high_millidb: i32 = 12_000
+}
+
+priv fn surface_style(text: str) -> Option<SurfaceTurnStyle> {
+    match text {
+        "twos-complement" => .Some(.TwosComplement)
+        "offset" => .Some(.Offset)
+        "sign-bit" => .Some(.SignBit)
+        _ => .None
+    }
+}
+
+/// The devices of a file whose only controls are encoders, which
+/// `parse_surface` calls empty.
+priv fn surface_only_devices(file: SurfaceFile) -> SurfaceLayout fails { SurfacePlanError } {
+    if file.devices.is_empty() { fail SurfacePlanError.File(.Empty) }
+    if file.devices.len() > SURFACE_MAX_DEVICES { fail SurfacePlanError.File(.TooMany) }
+    let layout = SurfaceLayout { devices: [], faders: [], buttons: [], lamps: [] }
+    for i in 0..file.devices.len() {
+        let row = i + 1
+        for j in 0..i { if file.devices[j].id == file.devices[i].id { fail SurfacePlanError.File(.Device { row, problem: .Id }) } }
+        match surface_device(file.devices[i]) {
+            .Err(problem) => fail SurfacePlanError.File(.Device { row, problem })
+            .Ok(device) => {
+                for other in layout.devices {
+                    if surface_same_link(other.link, device.link) { fail SurfacePlanError.File(.Device { row, problem: .Link }) }
+                }
+                layout.devices.push(move device)
+            }
+        }
+    }
+    layout
+}
+
+priv fn surface_used_by_layout(layout: SurfaceLayout, device: u64, control: ControlId) -> bool {
+    for row in layout.faders {
+        if row.device != device { continue }
+        if surface_same_control(row.control, control) { return true }
+        if row.touch is .Some(touch) && surface_same_control(touch, control) { return true }
+    }
+    for row in layout.buttons { if row.device == device && surface_same_control(row.control, control) { return true } }
+    false
+}
+
+priv fn surface_encoder(saved: SurfaceFileEncoder, row: u64, devices: [SurfaceFileDevice], plan: SurfacePlan)
+    -> SurfaceEncoderRow fails { SurfacePlanError } {
+    let .Some(device) = surface_device_index(devices, saved.device) else { fail SurfacePlanError.Encoder { row, problem: .Device } }
+    if plan.layout.devices[device].link is .Osc { .. } { fail SurfacePlanError.Encoder { row, problem: .Device } }
+    let .Some(control) = surface_control(saved.control) else { fail SurfacePlanError.Encoder { row, problem: .Control } }
+    if !(control is .MidiCc { .. }) { fail SurfacePlanError.Encoder { row, problem: .Control } }
+    if surface_used_by_layout(plan.layout, device, control) { fail SurfacePlanError.Encoder { row, problem: .Taken } }
+    for other in plan.encoders { if other.device == device && other.control == control { fail SurfacePlanError.Encoder { row, problem: .Taken } } }
+    let .Some(target) = surface_fader(std.text.split(saved.target, ".").view_of()) else { fail SurfacePlanError.Encoder { row, problem: .Target } }
+    let .Some(style) = surface_style(saved.style) else { fail SurfacePlanError.Style { row } }
+    if saved.step_millidb < SURFACE_MIN_STEP_MILLIDB || saved.step_millidb > SURFACE_MAX_STEP_MILLIDB { fail SurfacePlanError.Step { row } }
+    if !surface_range_ok(saved.low_millidb, saved.high_millidb) { fail SurfacePlanError.Encoder { row, problem: .Range } }
+    SurfaceEncoderRow {
+        device, control, target, style, step_millidb: saved.step_millidb.to_i32(),
+        low_millidb: saved.low_millidb, high_millidb: saved.high_millidb,
+    }
+}
+
+/// Reads the whole file with its optional `encoders`, or refuses it. A file
+/// without them means exactly what it does to `parse_surface`.
+pub fn parse_surface_plan(text: str) -> SurfacePlan fails { SurfacePlanError } {
+    if text.len() > SURFACE_MAX_CONFIG_BYTES { fail SurfacePlanError.File(.TooLarge) }
+    let tree = std.json.decode<std.json.Value>(text) catch { _ => fail SurfacePlanError.File(.Invalid) }
+    if surface_repeats_name(tree) { fail SurfacePlanError.File(.Invalid) }
+    // Everything else, for `parse_surface`, never longer than the file.
+    let rest: Vec<str> = []
+    let named = false
+    let saved: Vec<SurfaceFileEncoder> = []
+    if tree is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "encoders" {
+                rest.push("${std.json.encode(keys[i])}:${std.json.encode(values[i])}")
+                continue
+            }
+            named = true
+            saved = std.json.decode<Vec<SurfaceFileEncoder>>(std.json.encode(values[i])) catch { _ => fail SurfacePlanError.File(.Invalid) }
+        }
+    }
+    let base: str = if named { "{${std.text.join(rest, ",")}}" } else { text.clone() }
+    if saved.is_empty() {
+        let layout = parse_surface(base) catch { why => fail SurfacePlanError.File(why) }
+        return SurfacePlan { layout }
+    }
+    let file = std.json.decode<SurfaceFile>(base) catch { _ => fail SurfacePlanError.File(.Invalid) }
+    if file.version != 1 { fail SurfacePlanError.File(.Version) }
+    if file.faders.len() + file.buttons.len() + saved.len() > SURFACE_MAX_CONTROLS { fail SurfacePlanError.File(.TooMany) }
+    let plan = SurfacePlan { layout: SurfaceLayout { devices: [], faders: [], buttons: [], lamps: [] } }
+    if file.faders.is_empty() && file.buttons.is_empty() && file.lamps.is_empty() {
+        plan.layout = surface_only_devices(file)?
+    } else {
+        plan.layout = parse_surface(base) catch { why => fail SurfacePlanError.File(why) }
+    }
+    for i in 0..saved.len() {
+        let made = surface_encoder(saved[i], i + 1, file.devices, plan)?
+        plan.encoders.push(move made)
+    }
+    plan
+}
+
+// -------------------------------------------------------------------- state
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceKnobStats {
+    pub events: u64 = 0
+    /// A device repeating a value it was sent.
+    pub suppressed: u64 = 0
+    /// Turns that were too old, or made for another show.
+    pub dropped: u64 = 0
+    pub unknown: u64 = 0
+    pub refused: u64 = 0
+}
+
+priv struct SurfaceKnobState {
+    steps: i32 = 0
+    since_ms: u64 = 0
+    /// Values sent to the same controller, oldest first, with when they expire.
+    echoes: Vec<(u8, u64)> = []
+}
+
+priv struct SurfaceKnobDevice { generation: Option<u64> = .None, parser: MidiParser }
+
+pub struct SurfaceKnobs {
+    priv rows: Vec<SurfaceEncoderRow>
+    priv states: Vec<SurfaceKnobState>
+    priv devices: Vec<SurfaceKnobDevice>
+    priv show: Option<str> = .None
+    /// The encoder whose turn is first, so that a full frame starves nobody.
+    priv next: u64 = 0
+    priv stats: SurfaceKnobStats = SurfaceKnobStats {}
+}
+
+/// `plan` must come from `parse_surface_plan`.
+pub fn SurfaceKnobs.new(plan: SurfacePlan) -> SurfaceKnobs {
+    let states: Vec<SurfaceKnobState> = []
+    for _ in 0..plan.encoders.len() { states.push(SurfaceKnobState {}) }
+    let devices: Vec<SurfaceKnobDevice> = []
+    for _ in 0..plan.layout.devices.len() { devices.push(SurfaceKnobDevice { parser: MidiParser.default_parser() }) }
+    SurfaceKnobs { rows: plan.encoders.clone(), states, devices }
+}
+
+pub fn SurfaceKnobs.stats(k: SurfaceKnobs) -> SurfaceKnobStats { k.stats }
+
+/// Adds the mixer controls the host must also put into every view.
+pub fn SurfaceKnobs.add_targets(k: SurfaceKnobs, mut out: Vec<SurfaceFader>) {
+    for row in k.rows { if !out.contains(row.target) { out.push(row.target) } }
+}
+
+pub fn SurfaceKnobs.waiting(k: SurfaceKnobs) -> bool {
+    for state in k.states { if state.steps != 0 { return true } }
+    false
+}
+
+/// Call before every read. Nothing from an earlier connection is kept.
+pub fn SurfaceKnobs.connection(mut k: SurfaceKnobs, device: u64, generation: Option<u64>) {
+    if device >= k.devices.len() || k.devices[device].generation == generation { return }
+    k.devices[device].generation = generation
+    k.devices[device].parser.reset()
+    for i in 0..k.rows.len() { if k.rows[i].device == device { k.states[i] = SurfaceKnobState {} } }
+}
+
+/// Tell the encoders what was sent. The ring of an encoder often listens to
+/// the encoder's own controller, and a device that repeats the value back
+/// would otherwise turn it.
+pub fn SurfaceKnobs.sent(mut k: SurfaceKnobs, message: SurfaceMessage, now_ms: u64) {
+    let bytes = message.bytes.view_of()
+    if bytes.len() != 3 || (bytes[0] & 0xF0) != 0xB0 { return }
+    let control = ControlId.MidiCc { channel: MidiChannel { index: bytes[0] & 0x0F }, controller: bytes[1] }
+    for i in 0..k.rows.len() {
+        if k.rows[i].device != message.device || k.rows[i].control != control { continue }
+        if k.states[i].echoes.len() >= SURFACE_RING_ECHOES { k.states[i].echoes.drop_front(1) }
+        k.states[i].echoes.push((bytes[2], now_ms.saturating_add(SURFACE_RING_ECHO_MS)))
+    }
+}
+
+/// Whether this repeats a value that was sent. Echoes come in order, so those
+/// before the one that is found are not awaited any more.
+priv fn surface_ring_echo(mut state: SurfaceKnobState, value: u8, now_ms: u64) -> bool {
+    state.echoes.retain { row => row.1 > now_ms }
+    let .Some(at) = state.echoes.find_index({ row => row.0 == value }) else { return false }
+    state.echoes.drop_front(at + 1)
+    true
+}
+
+/// Takes the same bytes as `SurfaceDesk.receive`.
+pub fn SurfaceKnobs.receive(mut k: SurfaceKnobs, device: u64, generation: u64, bytes: [u8], now_ms: u64) {
+    if k.rows.is_empty() || device >= k.devices.len() || k.devices[device].generation != .Some(generation) { return }
+    for item in k.devices[device].parser.feed(bytes) {
+        let .Ok(message) = item else { continue }
+        let .ControlChange { channel, controller, value } = message else { continue }
+        let control = ControlId.MidiCc { channel, controller }
+        for i in 0..k.rows.len() {
+            if k.rows[i].device != device || k.rows[i].control != control { continue }
+            k.stats.events += 1
+            if surface_ring_echo(mut k.states[i], value, now_ms) {
+                k.stats.suppressed += 1
+                break
+            }
+            if k.states[i].steps == 0 { k.states[i].since_ms = now_ms }
+            let sum = k.states[i].steps + k.rows[i].style.steps(value)
+            k.states[i].steps = std.num.max(0 - SURFACE_MAX_STEPS, std.num.min(sum, SURFACE_MAX_STEPS))
+            break
+        }
+    }
+}
+
+/// The level after some turns. Up never lowers a level that is above the
+/// range. Down rests at the bottom of the range, and from there is silence.
+pub fn surface_turned(gain: i32, steps: i32, step: i32, low: i32, high: i32) -> i32 {
+    if steps == 0 { return gain }
+    let change = steps.to_i64() * step.to_i64()
+    if steps > 0 {
+        if gain >= high { return gain }
+        // From silence, the first step reaches the bottom of the range.
+        let from = if gain < low { low.to_i64() - step.to_i64() } else { gain.to_i64() }
+        return std.num.min(high.to_i64(), from + change).to_i32()
+    }
+    if gain <= low { return SURFACE_OFF_MILLIDB }
+    std.num.max(low.to_i64(), gain.to_i64() + change).to_i32()
+}
+
+/// At most `room` levels, computed from `view`. The host must submit each only
+/// at the revision of that view, or a turn could undo another caller's change.
+/// Two encoders for one level take turns, a frame each. Call it in every
+/// frame: turns are dropped when the show is not the one of the last call.
+pub fn SurfaceKnobs.orders(mut k: SurfaceKnobs, layout: SurfaceLayout, view: SurfaceView, now_ms: u64, late: bool, room: u64) -> Vec<SurfaceOrder> {
+    let out: Vec<SurfaceOrder> = []
+    let other = k.show != .Some(view.show.clone())
+    if other { k.show = .Some(view.show.clone()) }
+    let used: Vec<SurfaceFader> = []
+    let count = k.rows.len()
+    let first = k.next
+    for step in 0..count {
+        let i = (first + step) % count
+        let steps = k.states[i].steps
+        if steps == 0 { continue }
+        if other || late || now_ms.saturating_sub(k.states[i].since_ms) >= SURFACE_TURN_MS {
+            k.states[i].steps = 0
+            k.stats.dropped += 1
+            continue
+        }
+        let row = k.rows[i]
+        let .Some(level) = view.level(row.target) else {
+            k.states[i].steps = 0
+            k.stats.unknown += 1
+            continue
+        }
+        if out.len() >= room || used.contains(row.target) { continue }
+        k.states[i].steps = 0
+        let gain_millidb = surface_turned(level.gain_millidb, steps, row.step_millidb, row.low_millidb, row.high_millidb)
+        if gain_millidb == level.gain_millidb { continue }
+        used.push(row.target)
+        k.next = (i + 1) % count
+        out.push(SurfaceOrder { device: row.device, operator: layout.devices[row.device].operator, command: .Gain { target: row.target, gain_millidb } })
+    }
+    out
+}
+
+/// A refused turn is not tried again: the operator sees the level and turns on.
+pub fn SurfaceKnobs.answered(mut k: SurfaceKnobs, accepted: bool) { if !accepted { k.stats.refused += 1 } }
+
+// ------------------------------------------------------------------ closing
+
+/// Messages that put out every tally, output and mute lamp on the present
+/// connections, for a host that stops: a lamp that stays lit would say that
+/// something is still on air. Nothing that could be a motor is moved, so
+/// levels and 14-bit outputs keep their last value.
+pub fn SurfaceDesk.dark(d: SurfaceDesk) -> Vec<SurfaceMessage> {
+    let out: Vec<SurfaceMessage> = []
+    for row in d.layout.lamps {
+        if row.sign is .Level(_) || row.output is .MidiCc14 { .. } | .MidiPitchBend { .. } { continue }
+        let .Some(generation) = d.devices[row.device].generation else { continue }
+        let .Ok(payload) = (try encode_feedback(row.output, 0.0)) else { continue }
+        let bytes = match payload { .Midi(raw) | .Osc(raw) => raw.clone() }
+        out.push(SurfaceMessage { device: row.device, generation, bytes })
+    }
+    out
+}

@@ -1,8 +1,8 @@
 namespace freemix.routing
 
-pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID"
+pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID | freeze ID | unfreeze ID"
 pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - | category ID CATEGORY_ID|- | color ID red|orange|yellow|green|teal|blue|purple|pink|- | import ID~NAME_OR_DASH~URI..."
-pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
+pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | scene:SCENE_ID (add only) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
 
 priv fn nibble(byte: u8) -> u8 fails { Usage } {
     if byte >= '0' && byte <= '9' { return byte - '0' }
@@ -37,6 +37,8 @@ pub fn input_source(text: str) -> freemix.protocol.WireInputSource fails { Usage
     }
     let pair = std.text.split_once(text, ":") catch { _ => fail problem(SOURCE_USAGE) }
     let value = pair.after.clone()
+    // Before the shared check below, which asks whether it can replace.
+    if pair.before == "scene" { return .Scene { scene: freemix.protocol.WireSceneId { value: positive(value, "scene ID")? } } }
     let src: freemix.protocol.WireInputSource = match pair.before {
         "media" => .Media { uri: value },
         "image" => .Image { uri: value },
@@ -118,12 +120,17 @@ priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fail
         "duplicate" if count == 2 || count == 3 => .Duplicate { source: input, input: input_id(args[1])?,
             name: if count == 3 { optional_label(args[2]) } else { .None } },
         "rename" if count == 2 => .Rename { input, name: args[1].clone() },
-        "replace" if count == 2 => .Replace { input, source: input_source(args[1])? },
+        "replace" if count == 2 => {
+            let source = input_source(args[1])?
+            if source is .Scene { .. } { fail problem("a scene cannot replace an input; use input add ID NAME scene:SCENE_ID") }
+            .Replace { input, source }
+        },
         "category" if count == 2 => .Category { input,
             category: if args[1] == "-" { .None } else { .Some(positive(args[1], "category ID")?) } },
         "color" if count == 2 => .Color { input, color: input_color(args[1])? },
         "pause" | "resume" if count == 1 => .Pause { input, paused: verb == "pause" },
         "close" | "reopen" if count == 1 => .Close { input, closed: verb == "close" },
+        "freeze" | "unfreeze" if count == 1 => .Freeze { input, frozen: verb == "freeze" },
         _ => fail problem(INPUT_USAGE),
     }
 }
@@ -136,7 +143,10 @@ priv fn parse_input(words: [str]) -> Action fails { Usage } {
     .Inputs(move operation)
 }
 
-pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus]) -> str {
+/// `frozen` is the snapshot's `frozen_inputs`; a freeze is not a lifecycle state.
+/// `states` tells which of those the daemon holds, and why it does not.
+pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus],
+    frozen: Vec<freemix.protocol.WireInputId> = [], states: Vec<freemix.protocol.InputFreezeStatus> = []) -> str {
     let out = ""
     for group in groups { out.push("category id=${group.id} name=${std.json.encode(group.name)}\n") }
     for row in inputs {
@@ -145,6 +155,9 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         let state = if s.closed { "closed" } else if s.paused { "paused" } else { "open" }
         out.push("input id=${row.input.value} name=${std.json.encode(row.name)} state=${state}")
         out.push(" category=${group} color=${s.color_label} movie=${row.movie}")
+        if frozen.contains(row.input) {
+            out.push(" frozen=true freeze=${freemix.protocol.input_freeze(true, states, row.input).token()}")
+        }
         if s.offline is .Some(reason) { out.push(" offline=${reason}") }
         if s.preparing { out.push(" preparing=true") }
         out.push("\n")

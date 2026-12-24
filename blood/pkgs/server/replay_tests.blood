@@ -66,6 +66,12 @@ test "replay permissions distinguish deck, project and Program changes before in
                     (.Replay { operation: .Return { input: freemix.protocol.WireInputId { value: 1 },
                         to: freemix.protocol.WireInputId { value: 2 } } }, role.allows_transition()),
                     (.Reel { operation: .Delete { reel: 7 } }, role.allows_edit()),
+                    (.Reel { operation: .Edit { edit: freemix.protocol.ReelEdit {
+                        reel: 7, base: .New, name: "R", clips: [freemix.protocol.ReelClip {
+                            event: 1, angle: freemix.protocol.WireInputId { value: 1 }, trim_in_frames: 0, trim_out_frames: 0,
+                            speed_percent: 100, reverse: false, dissolve_frames: 0,
+                        }],
+                    } } }, role.allows_edit()),
                     (.Reel { operation: .CancelExport { job: 2 } }, role.allows_replay()),
                 ]
                 for (cmd, allowed) in commands {

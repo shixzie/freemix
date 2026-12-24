@@ -1,0 +1,192 @@
+namespace freemix.server
+
+// The authoring desks: grades, strip processing, input triggers, cue lists,
+// media lists, title designs, overlays and scenes. Only native sessions reach
+// them. Each page goes to the session that asked, is checked against its
+// request, and never moves the session's event cursor.
+
+// ------------------------------- commands -------------------------------
+
+/// `None` for the commands of other desks. The authority decides again.
+priv fn authoring_allows(payload: freemix.protocol.CommandPayload, role: freemix.protocol.Role, web: bool) -> Option<bool> {
+    match payload {
+        .SceneLifecycle { .. } | .TitleDesign { .. } => .Some(!web && role.allows_edit()),
+        .Grade { .. } => .Some(freemix.protocol.grade_desk_allowed(role, web)),
+        .Dsp { .. } => .Some(freemix.protocol.dsp_desk_allowed(role, web)),
+        .TriggerEdit { .. } => .Some(freemix.protocol.trigger_edit_allows(role, web)),
+        .CueEdit { .. } => .Some(freemix.protocol.cue_edit_allows(role, web)),
+        .ListEdit { operation } => .Some(operation.allowed(role, web)),
+        .OverlayDesk { operation } => .Some(operation.operation.allowed(role, web)),
+        _ => .None,
+    }
+}
+
+/// Says nothing of the payload: it may hold private names or addresses.
+priv fn refuse_authoring(mut core: ServerCore, index: u64, command: freemix.protocol.CommandMessage, now_ms: u64) -> SubmitReport {
+    let session = core.sessions[index].id
+    let result = rejected_command_result(command.id, "permission_denied", "this edit needs a native session with the right role",
+        core.sessions[index].current_revision, false, .Some(.PermissionDenied))
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, session, .Refused { code: "permission_denied" }, false)
+}
+
+/// The edit may have been made, so this must not invite a retry.
+priv fn foreign_authoring_result(id: str, revision: u64) -> freemix.protocol.CommandResult {
+    rejected_command_result(id, "internal", "the outcome of the edit is unknown; read the project again", revision, false, .Some(.Internal))
+}
+
+// ------------------------------- pages -------------------------------
+
+priv enum AuthorAsk {
+    Grade(freemix.protocol.GradeDeskRequest)
+    Dsp(freemix.protocol.DspDeskRequest)
+    Trigger(freemix.protocol.TriggerEditRequest)
+    Cue(freemix.protocol.CueEditRequest)
+    List(freemix.protocol.ListEditRequest)
+    Design(freemix.protocol.TitleDesignRequest)
+    Overlay(freemix.protocol.OverlayDeskRequest)
+}
+
+priv enum AuthorAnswer {
+    Page(freemix.protocol.ServerMessage)
+    Refusal(freemix.protocol.CommandResult)
+    Missing
+    /// For another request, another project or another reader.
+    Wrong
+}
+
+priv fn author_id(ask: AuthorAsk) -> str {
+    match ask {
+        .Grade(req) => req.request_id.clone(),
+        .Dsp(req) => req.request_id.clone(),
+        .Trigger(req) => req.request_id.clone(),
+        .Cue(req) => req.request_id.clone(),
+        .List(req) => req.request_id.clone(),
+        .Design(req) => req.request_id.clone(),
+        .Overlay(req) => req.request_id.clone(),
+    }
+}
+
+priv fn author_allowed(ask: AuthorAsk, role: freemix.protocol.Role, web: bool) -> bool {
+    match ask {
+        .Grade(_) => freemix.protocol.grade_desk_allowed(role, web),
+        .Dsp(_) => freemix.protocol.dsp_desk_allowed(role, web),
+        .Trigger(req) => req.action.allowed(role, web),
+        .Cue(_) => freemix.protocol.cue_edit_allows(role, web),
+        .List(req) => req.part.allowed(role, web),
+        .Design(_) => !web && role.allows_edit(),
+        .Overlay(_) => freemix.protocol.overlay_desk_readable(role, web),
+    }
+}
+
+priv fn cue_page_fits(page: freemix.protocol.CueEditMessage, request: freemix.protocol.CueEditRequest) -> bool {
+    page.request_id == request.request_id && match page.reply {
+        .Sheet { sheet } => sheet.list == request.list && sheet.first == request.first,
+        .Unknown { list } => list == request.list,
+    }
+}
+
+/// A page asked for at a revision that has passed starts over.
+priv fn list_page_fits(page: freemix.protocol.ListEditMessage, request: freemix.protocol.ListEditRequest) -> bool {
+    if page.request_id != request.request_id { return false }
+    let start: u32 = if request.at == .Some(page.revision) { request.offset } else { 0 }
+    let input: Option<u64> = match request.part {
+        .Lists => .None,
+        .Items { input, .. } | .M3u { input } => .Some(input),
+    }
+    match page.reply {
+        .Lists { offset, .. } => input.is_none() && offset == start,
+        .Items { sheet } => request.part is .Items { .. } && input == .Some(sheet.input) && sheet.offset == start,
+        .M3u { input: found, .. } => request.part is .M3u { .. } && input == .Some(found),
+        .NoList { input: found } => input == .Some(found),
+    }
+}
+
+/// Every part of a design starts over with the overview.
+priv fn design_page_fits(page: freemix.protocol.TitleDesignMessage, request: freemix.protocol.TitleDesignRequest) -> bool {
+    let query = request.query
+    if page.request_id != request.request_id || page.input != query.input { return false }
+    let same = query.at == .Some(page.revision)
+    match page.reply {
+        .UnknownTitle | .NotDesigned => true,
+        .Overview { .. } => query.part == .Overview || !same,
+        .Elements { offset, .. } => same && query.part == .Elements && offset == query.offset,
+        .Fields { offset, .. } => same && query.part == .Fields && offset == query.offset,
+        .Groups { offset, .. } => same && query.part == .Groups && offset == query.offset,
+    }
+}
+
+priv fn author_refusal(result: freemix.protocol.CommandResult, id: str) -> AuthorAnswer {
+    if result is .Rejected { .. } && result_answers(result, id) { .Refusal(result.clone()) } else { .Wrong }
+}
+
+/// `server` is the project the session opened. Whether its reader may have
+/// the page is checked once more when it is written.
+priv fn ask_author(ask: AuthorAsk, caller: freemix.ingress.CallerContext, server: freemix.protocol.ServerIdentity) -> AuthorAnswer
+    needs { ProductionHost } {
+    match ask {
+        .Grade(req) => match ProductionHost.grade_desk(caller, req) {
+            .None => .Missing,
+            .Some(.Err(result)) => author_refusal(result, req.request_id),
+            .Some(.Ok(page)) => if page.server == server && page.answers(req) { .Page(.GradeDesk(page.clone())) } else { .Wrong },
+        },
+        .Dsp(req) => match ProductionHost.dsp_desk(caller, req) {
+            .None => .Missing,
+            .Some(.Err(result)) => author_refusal(result, req.request_id),
+            .Some(.Ok(page)) => if page.server == server && page.request_id == req.request_id && page.state.input == req.query.input {
+                .Page(.DspDesk(page.clone()))
+            } else { .Wrong },
+        },
+        .Trigger(req) => match ProductionHost.trigger_edit(caller, req) {
+            .None => .Missing,
+            .Some(page) => if page.server == server && page.answers(req) { .Page(.TriggerEdit(page.clone())) } else { .Wrong },
+        },
+        .Cue(req) => match ProductionHost.cue_edit(caller, req) {
+            .None => .Missing,
+            .Some(page) => if page.server == server && cue_page_fits(page, req) { .Page(.CueEdit(page.clone())) } else { .Wrong },
+        },
+        .List(req) => match ProductionHost.list_edit(caller, req) {
+            .None => .Missing,
+            .Some(.Err(result)) => author_refusal(result, req.request_id),
+            .Some(.Ok(page)) => if page.server == server && list_page_fits(page, req) { .Page(.ListEdit(page.clone())) } else { .Wrong },
+        },
+        .Design(req) => match ProductionHost.title_design(caller, req) {
+            .None => .Missing,
+            .Some(.Err(result)) => author_refusal(result, req.request_id),
+            .Some(.Ok(page)) => if page.server == server && design_page_fits(page, req) { .Page(.TitleDesign(page.clone())) } else { .Wrong },
+        },
+        .Overlay(req) => match ProductionHost.overlay_desk(caller, req) {
+            .None => .Missing,
+            .Some(.Err(result)) => author_refusal(result, req.request_id),
+            .Some(.Ok(page)) => if page.server == server && page.answers(req) { .Page(.OverlayDesk(page.clone())) } else { .Wrong },
+        },
+    }
+}
+
+priv fn dispatch_authoring(mut core: ServerCore, index: u64, session: u64, ask: AuthorAsk, now_ms: u64) -> SubmitReport
+    needs { ProductionHost } {
+    let id = author_id(ask)
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    let .Some(server) = core.sessions[index].server.clone() else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no project", now_ms)
+    }
+    if !author_allowed(ask, caller.role, caller.web) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "authoring desk denied", now_ms)
+    }
+    match ask_author(ask, caller, server) {
+        .Missing => return media_refusal(mut core, index, session, id, "unavailable", "no authoring service", now_ms),
+        .Wrong => return media_refusal(mut core, index, session, id, "internal", "invalid authoring answer", now_ms),
+        .Refusal(result) => {
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+        .Page(message) => if enqueue_server_message_at(mut core, index, message, now_ms) is .InvalidMessage {
+            return media_refusal(mut core, index, session, id, "internal", "invalid authoring page", now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}

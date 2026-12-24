@@ -1,0 +1,14 @@
+namespace freemix.routing
+
+test "scene input: the command line adds a scene by its number and says why it cannot replace" {
+    let cmd = parse(["input", "add", "5", "Inner view", "scene:4294967301"])?
+    assert cmd.role() == .Graphics && cmd.payload() == .Some(.Inputs { operation: .Create {
+        input: freemix.protocol.WireInputId { value: 5 }, name: "Inner view",
+        source: .Scene { scene: freemix.protocol.WireSceneId { value: 4_294_967_301 } },
+    } })
+    let .Err(why) = (try parse(["input", "replace", "5", "scene:2"])) else { assert false; return }
+    assert why.message.contains("cannot replace")
+    for bad in ["scene", "scene:", "scene:0", "scene:-1", "scene:Main", "scene:2:3"] {
+        assert (try parse(["input", "add", "5", "Inner view", bad.clone()])).is_err()
+    }
+}

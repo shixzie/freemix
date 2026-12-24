@@ -400,6 +400,8 @@ pub fn enqueue_server_message_at(
     // A title draft is private to its requesting session. Only the complete
     // answer path may enqueue one after checking the caller and queue budget.
     if message is .TitlePreviewPart(_) { return .InvalidMessage }
+    // So is a grade draft.
+    if message is .GradePreviewPart(_) { return .InvalidMessage }
     let kind = classify_server_message(message)
     let web = index < core.sessions.len() && core.sessions[index].web
     if web && !web_receives(message) { return .TelemetryDropped }

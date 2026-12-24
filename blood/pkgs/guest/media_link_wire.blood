@@ -4,10 +4,11 @@ namespace freemix.guest
 // or picture and its answer the studio's. Numbers are little endian.
 //
 //   request:  1, cut, u16 term, u32 sequence, then s16 mono or a JPEG
-//   answer:   1, flags, u16 term, u32 length, u64 number, then s16 stereo or a JPEG
+//   answer:   1, flags, u16 term, u32 length, u48 number, u16 mark, then s16 stereo or a JPEG
 //
 // `length` counts stereo frames, or JPEG bytes. `number` is the position of
-// the first frame in the return, or the picture's number.
+// the first frame in the return, or the picture's number. With another `mark`
+// than the last answer of its kind, the page drops the return it still has.
 //
 // `term` is `audio_term` for sound and `video_term` for pictures. The answer
 // says which one it is now, and the page sends what it captured after that
@@ -66,18 +67,20 @@ pub fn media_samples(bytes: [u8]) -> Option<Vec<f32>> {
     .Some(move out)
 }
 
-priv fn media_answer(flags: u8, term: u64, length: u64, number: u64, room: u64) -> std.bytes.Bytes {
+priv fn media_answer(flags: u8, term: u64, length: u64, number: u64, mark: u64, room: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(MEDIA_ANSWER_HEAD + room)
     out.push_byte(1)
     out.push_byte(flags)
     out.push_u16_le(term.to_u16())
     out.push_u32_le(length.to_u32())
-    out.push_u64_le(number)
+    out.push_u32_le((number % 4_294_967_296).to_u32())
+    out.push_u16_le((number / 4_294_967_296 % 65_536).to_u16())
+    out.push_u16_le((mark % 65_536).to_u16())
     out
 }
 
 pub fn media_sound_answer(sound: MediaSound) -> Vec<u8> {
-    let out = media_answer(media_flags(sound.media), sound.media.audio_term, sound.samples.len() / 2, sound.first_frame, sound.samples.len() * 2)
+    let out = media_answer(media_flags(sound.media), sound.media.audio_term, sound.samples.len() / 2, sound.first_frame, sound.mark, sound.samples.len() * 2)
     for v in sound.samples {
         let held: f32 = if !std.f32.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
         let n = (held * 32_767.0).to_i64()
@@ -88,7 +91,8 @@ pub fn media_sound_answer(sound: MediaSound) -> Vec<u8> {
 }
 
 pub fn media_picture_answer(picture: MediaPicture) -> Vec<u8> {
-    let out = media_answer(media_flags(picture.media), picture.media.video_term, picture.jpeg.len(), picture.number, picture.jpeg.len())
+    let out = media_answer(media_flags(picture.media), picture.media.video_term, picture.jpeg.len(), picture.number,
+        picture.media.return_video_term, picture.jpeg.len())
     out.push_bytes(picture.jpeg.view_of())
     std.bytes.Bytes.into_vec(move out)
 }

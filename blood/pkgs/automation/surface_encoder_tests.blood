@@ -1,0 +1,183 @@
+namespace freemix.automation
+
+/// Two encoders for one strip, one for Master with its ring on the same
+/// controller, a motor fader for Master, and an OSC display.
+priv const SE_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\"},{\"id\":\"wall\",\"osc\":\"127.0.0.1:9001\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"bend.1\",\"target\":\"master\",\"motor\":true}],\"encoders\":[{\"device\":\"desk\",\"control\":\"cc.1.16\",\"target\":\"strip.1\",\"style\":\"sign-bit\"},{\"device\":\"desk\",\"control\":\"cc.1.17\",\"target\":\"master\",\"style\":\"twos-complement\",\"step_millidb\":1000},{\"device\":\"desk\",\"control\":\"cc.1.18\",\"target\":\"strip.1\",\"style\":\"offset\"}],\"lamps\":[{\"device\":\"desk\",\"output\":\"cc.1.17\",\"shows\":\"level.master\"},{\"device\":\"desk\",\"output\":\"note.1.60\",\"shows\":\"program.1\"},{\"device\":\"wall\",\"output\":\"/program/1\",\"shows\":\"program.1\"}]}"
+
+priv fn se_problem(text: str) -> Option<SurfacePlanError> {
+    match (try parse_surface_plan(text)) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+priv fn se_edit(from: str, to: str) -> Option<SurfacePlanError> { se_problem(std.text.replace(SE_FILE, from, to)) }
+
+priv fn se_strip() -> SurfaceFader { .Strip(freemix.types.InputId { value: 1 }) }
+
+priv fn se_view(strip: i32, master: i32) -> SurfaceView {
+    SurfaceView {
+        show: "a", revision: 1, frame: 1,
+        levels: [
+            SurfaceLevel { target: se_strip(), gain_millidb: strip, muted: false },
+            SurfaceLevel { target: .Master, gain_millidb: master, muted: false },
+        ].to_vec(),
+    }
+}
+
+priv fn se_gain(target: SurfaceFader, gain_millidb: i32) -> SurfaceOrder {
+    SurfaceOrder { device: 0, operator: false, command: .Gain { target, gain_millidb } }
+}
+
+priv fn se_none() -> Vec<SurfaceOrder> { [] }
+
+test "surface feedback: every relative style gives signed steps" {
+    assert SurfaceTurnStyle.TwosComplement.steps(1) == 1 && SurfaceTurnStyle.TwosComplement.steps(127) == -1
+    assert SurfaceTurnStyle.TwosComplement.steps(63) == 63 && SurfaceTurnStyle.TwosComplement.steps(64) == -64
+    assert SurfaceTurnStyle.Offset.steps(65) == 1 && SurfaceTurnStyle.Offset.steps(63) == -1 && SurfaceTurnStyle.Offset.steps(64) == 0
+    assert SurfaceTurnStyle.SignBit.steps(2) == 2 && SurfaceTurnStyle.SignBit.steps(66) == -2 && SurfaceTurnStyle.SignBit.steps(64) == 0
+}
+
+test "surface feedback: a turn never jumps, leaves the range or lowers on the way up" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let low = t.int_span(-96_000, -12_000).to_i32()
+        let high = t.int_span(low.to_i64() + 24_000, 12_000).to_i32()
+        let gain = t.int_span(-96_000, 24_000).to_i32()
+        let steps = t.int_span(-512, 512).to_i32()
+        let step = t.int_span(10, 3_000).to_i32()
+        let after = surface_turned(gain, steps, step, low, high)
+        if steps == 0 { assert after == gain }
+        if steps > 0 {
+            assert after >= gain && after <= std.num.max(gain, high)
+            assert after.to_i64() <= std.num.max(gain, low).to_i64() + steps.to_i64() * step.to_i64()
+        }
+        if steps < 0 { assert after <= gain && (after >= low || after == SURFACE_OFF_MILLIDB) }
+    }
+    assert surface_turned(-96_000, 1, 500, -60_000, 12_000) == -60_000
+    assert surface_turned(-59_900, -4, 500, -60_000, 12_000) == -60_000
+    assert surface_turned(-60_000, -1, 500, -60_000, 12_000) == SURFACE_OFF_MILLIDB
+}
+
+test "surface feedback: encoder entries are exact and share the file's limits" {
+    let plan = parse_surface_plan(SE_FILE)?
+    assert plan.encoders.len() == 3 && plan.layout.faders.len() == 1 && plan.layout.lamps.len() == 3
+    assert plan.encoders[0].step_millidb == 500 && plan.encoders[1].step_millidb == 1_000 && plan.encoders[2].style == .Offset
+    // `parse_surface` itself still refuses what it does not know.
+    assert (try parse_surface(SE_FILE)) is .Err(.Invalid)
+
+    assert se_edit("\"sign-bit\"", "\"guess\"") == .Some(.Style { row: 1 })
+    assert se_edit(",\"style\":\"sign-bit\"", "") == .Some(.File(.Invalid))
+    assert se_edit("\"step_millidb\":1000", "\"step_millidb\":9") == .Some(.Step { row: 2 })
+    assert se_edit("\"step_millidb\":1000", "\"step_millidb\":3001") == .Some(.Step { row: 2 })
+    assert se_edit("\"step_millidb\":1000", "\"low_millidb\":0") == .Some(.Encoder { row: 2, problem: .Range })
+    assert se_edit("cc.1.18", "cc.1.16") == .Some(.Encoder { row: 3, problem: .Taken })
+    assert se_edit("cc.1.18", "note.1.18") == .Some(.Encoder { row: 3, problem: .Control })
+    assert se_edit("cc.1.18", "cc14.1.18") == .Some(.Encoder { row: 3, problem: .Control })
+    assert se_edit("\"control\":\"bend.1\"", "\"control\":\"cc14.1.18\"") == .Some(.Encoder { row: 3, problem: .Taken })
+    assert se_edit("\"device\":\"desk\",\"control\":\"cc.1.18\"", "\"device\":\"wall\",\"control\":\"cc.1.18\"") == .Some(.Encoder { row: 3, problem: .Device })
+    assert se_edit("\"target\":\"strip.1\",\"style\":\"offset\"", "\"target\":\"aux.8\",\"style\":\"offset\"") == .Some(.Encoder { row: 3, problem: .Target })
+    assert se_edit("\"version\":1", "\"version\":1,\"encoders\":[]") == .Some(.File(.Invalid))
+    assert se_edit("\"version\":1", "\"version\":2") == .Some(.File(.Version))
+
+    let head = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\"}],\"encoders\":["
+    let one = "{\"device\":\"desk\",\"control\":\"cc.1.1\",\"target\":\"master\",\"style\":\"offset\"}"
+    let only = parse_surface_plan("${head}${one}]}")?
+    assert only.encoders.len() == 1 && only.layout.devices.len() == 1 && only.layout.faders.is_empty()
+    assert se_problem("${head}]}") == .Some(.File(.Empty))
+    let many = one.clone()
+    for _ in 0..128 { many = "${many},${one}" }
+    assert se_problem("${head}${many}]}") == .Some(.File(.TooMany))
+}
+
+test "surface feedback: turns of a frame add up on the realized level" {
+    let plan = parse_surface_plan(SE_FILE)?
+    let k = SurfaceKnobs.new(plan)
+    let targets: Vec<SurfaceFader> = [SurfaceFader.Master].to_vec()
+    k.add_targets(mut targets)
+    assert targets == [SurfaceFader.Master, se_strip()].to_vec()
+    k.receive(0, 1, b"\xB0\x10\x01", 0)
+    assert !k.waiting()
+    k.connection(0, .Some(1))
+    let _ = k.orders(plan.layout, se_view(0, 0), 0, false, 32)
+
+    // Running status, a clock byte between, and one step back.
+    k.receive(0, 1, b"\xB0\x10\x03\x10\xF8\x02\x10\x41\x11\x7E", 100)
+    assert k.orders(plan.layout, se_view(-10_000, -20_000), 110, false, 32) == [se_gain(se_strip(), -8_000), se_gain(.Master, -22_000)].to_vec()
+    assert !k.waiting()
+
+    // Another caller has moved the level: the next step begins there.
+    k.receive(0, 1, b"\xB0\x10\x01", 200)
+    assert k.orders(plan.layout, se_view(-40_000, 0), 200, false, 32) == [se_gain(se_strip(), -39_500)].to_vec()
+
+    // Two encoders for one strip act in turn, each on the result of the other.
+    k.receive(0, 1, b"\xB0\x10\x01\x12\x42", 300)
+    let once = k.orders(plan.layout, se_view(0, 0), 300, false, 32)
+    assert once.len() == 1 && k.waiting()
+    let .Gain { gain_millidb, .. } = once[0].command else { assert false; return }
+    assert k.orders(plan.layout, se_view(gain_millidb, 0), 333, false, 32) == [se_gain(se_strip(), 1_500)].to_vec()
+
+    // No room in this frame loses nothing.
+    k.receive(0, 1, b"\xB0\x11\x01", 400)
+    assert k.orders(plan.layout, se_view(0, 0), 400, false, 0) == se_none() && k.waiting()
+    assert k.orders(plan.layout, se_view(0, 0), 433, false, 1) == [se_gain(.Master, 1_000)].to_vec()
+    // At the top there is nothing to order.
+    k.receive(0, 1, b"\xB0\x11\x01", 500)
+    assert k.orders(plan.layout, se_view(0, 12_000), 500, false, 32) == se_none() && !k.waiting()
+    k.answered(false)
+    assert k.stats().refused == 1
+}
+
+test "surface feedback: old turns and those of another connection or show are dropped" {
+    let plan = parse_surface_plan(SE_FILE)?
+    let k = SurfaceKnobs.new(plan)
+    let view = se_view(0, 0)
+    k.connection(0, .Some(1))
+    let _ = k.orders(plan.layout, view, 0, false, 32)
+    k.receive(0, 1, b"\xB0\x10\x01", 100)
+    assert k.orders(plan.layout, view, 100, true, 32) == se_none() && !k.waiting()
+    // The show stood still while the operator kept turning.
+    k.receive(0, 1, b"\xB0\x10\x01", 200)
+    k.receive(0, 1, b"\xB0\x10\x01", 1_190)
+    assert k.orders(plan.layout, view, 1_200, false, 32) == se_none() && k.stats().dropped == 2
+    // Half a message must not join the next connection's bytes.
+    k.receive(0, 1, b"\xB0\x10\x01\x10", 2_000)
+    k.connection(0, .Some(2))
+    k.receive(0, 1, b"\x01", 2_001)
+    k.receive(0, 2, b"\x01", 2_001)
+    assert !k.waiting()
+    k.receive(0, 2, b"\xB0\x10\x01", 2_002)
+    view.show = "b"
+    assert k.orders(plan.layout, view, 2_010, false, 32) == se_none() && k.stats().dropped == 3
+    k.receive(0, 2, b"\xB0\x10\x01", 2_020)
+    let missing = SurfaceView { show: "b", revision: 1, frame: 2 }
+    assert k.orders(plan.layout, missing, 2_020, false, 32) == se_none() && k.stats().unknown == 1
+}
+
+test "surface feedback: a ring that repeats what it was sent does not turn its encoder" {
+    let plan = parse_surface_plan(SE_FILE)?
+    let k = SurfaceKnobs.new(plan)
+    k.connection(0, .Some(1))
+    for value in [100u8, 101, 102] { k.sent(SurfaceMessage { device: 0, generation: 1, bytes: [0xB0u8, 17, value].to_vec() }, 1_000) }
+    // One repeat got lost; a turn between them counts.
+    k.receive(0, 1, b"\xB0\x11\x65\x11\x01\x11\x66", 1_020)
+    assert k.stats().suppressed == 2
+    assert k.orders(plan.layout, se_view(0, 0), 1_030, false, 32).is_empty()
+    k.receive(0, 1, b"\xB0\x11\x01", 1_040)
+    assert k.orders(plan.layout, se_view(0, 0), 1_040, false, 32) == [se_gain(.Master, 1_000)].to_vec()
+    // Each repeat is expected once, and not for long.
+    k.sent(SurfaceMessage { device: 0, generation: 1, bytes: [0xB0u8, 17, 1].to_vec() }, 2_000)
+    k.receive(0, 1, b"\xB0\x11\x01", 2_300)
+    assert k.orders(plan.layout, se_view(0, 0), 2_300, false, 32).len() == 1
+    // Lamps elsewhere on the device are not about an encoder.
+    k.sent(SurfaceMessage { device: 0, generation: 1, bytes: [0x90u8, 17, 1].to_vec() }, 3_000)
+    k.receive(0, 1, b"\xB0\x11\x01", 3_001)
+    assert k.orders(plan.layout, se_view(0, 0), 3_002, false, 32).len() == 1
+}
+
+test "surface feedback: closing puts out signs and moves no level" {
+    let plan = parse_surface_plan(SE_FILE)?
+    let d = SurfaceDesk.new(plan.layout)?
+    assert d.dark().is_empty()
+    d.connection(0, .Some(4), 0)
+    let dark = d.dark()
+    assert dark.len() == 1 && dark[0].generation == 4 && dark[0].bytes == b"\x90\x3C\x00".to_vec()
+    d.connection(1, .Some(1), 0)
+    assert d.dark().len() == 2
+}

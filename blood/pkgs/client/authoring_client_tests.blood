@@ -1,0 +1,185 @@
+namespace freemix.client
+
+priv fn ac_scene(value: u64) -> freemix.protocol.WireSceneId { freemix.protocol.WireSceneId { value } }
+
+priv fn ac_history() -> freemix.protocol.EditHistoryStatus {
+    freemix.protocol.EditHistoryStatus { undo_depth: 2, next_undo: .Some(6), redo_depth: 1, next_redo: .Some(5) }
+}
+
+priv fn ac_record(kind: freemix.protocol.SceneLifecycleKind, name: Option<str>, source: Option<u64>) -> freemix.protocol.EventPayload {
+    let from: Option<freemix.protocol.WireSceneId> = match source {
+        .Some(id) => .Some(ac_scene(id)),
+        .None => .None,
+    }
+    .SceneLifecycleChanged {
+        change: freemix.protocol.SceneLifecycleRecord { kind, scene: ac_scene(5), name: name.clone(), source: from }, history: ac_history(),
+    }
+}
+
+priv fn ac_grade(target: freemix.protocol.GradeDeskTarget) -> freemix.protocol.EventPayload {
+    .GradeChanged { change: freemix.protocol.GradeDeskChange { target }, history: ac_history() }
+}
+
+priv fn ac_dsp(input: u64) -> freemix.protocol.EventPayload {
+    .DspChanged { change: freemix.protocol.DspDeskChange { input: ts_id(input) }, history: ac_history() }
+}
+
+priv fn ac_trigger(input: u64) -> freemix.protocol.EventPayload {
+    .TriggerEditChanged { change: freemix.protocol.TriggerEditChange { input }, history: ac_history() }
+}
+
+priv fn ac_changes() -> Vec<freemix.protocol.EventPayload> {
+    let name: Option<str> = .Some("Wide")
+    [ac_record(.Created, name, .None), ac_record(.Renamed, name, .None), ac_record(.Duplicated, name, .Some(4)),
+        ac_record(.Removed, .None, .None), ac_record(.Restored, name, .None), ac_grade(.Program), ac_grade(.Input { input: 2 }),
+        ac_grade(.Layer { scene: 5, layer: 3 }), ac_dsp(2), ac_trigger(2)]
+}
+
+priv fn ac_event(revision: u64, payload: freemix.protocol.EventPayload) -> freemix.protocol.EventMessage {
+    let event = ts_event(revision, payload)
+    event.edit_history = ac_history()
+    event
+}
+
+priv fn ac_batch(revision: u64, payload: freemix.protocol.EventPayload) -> freemix.protocol.DurableEventBatch {
+    let batch = ts_batch(revision, payload.kind())
+    batch.events[0].payload = std.json.encode(payload)
+    batch
+}
+
+test "authoring client: every authoring change moves the replica and its undo history, live or in a batch" {
+    let changes = ac_changes()
+    assert changes.len() == 10
+    for payload in changes {
+        let s = ts_ready_session(7)?
+        s.apply_event(ac_event(8, payload), 10)?
+        assert s.state == .Ready && s.replica.revision == 8 && s.replica.last_event_kind == .Some(payload.kind())
+        assert s.replica.last_edit_history == .Some(ac_history())
+        assert s.replica.snapshot is .Some(live) && live.revision == 8 && live.edit_history == ac_history()
+
+        let b = ts_ready_session(7)?
+        b.apply_durable_batch(ac_batch(8, payload), 10)?
+        assert b.state == .Ready && b.replica.revision == 8 && b.replica.last_event_kind == .Some(payload.kind())
+        assert b.replica.last_edit_history == .Some(ac_history())
+        // Nothing but the cursor and the history may differ from before.
+        let expected = ts_snapshot(8)
+        expected.edit_history = ac_history()
+        assert b.replica.snapshot == .Some(expected)
+    }
+}
+
+test "authoring client: an invalid change alters nothing and asks for a fresh snapshot" {
+    let bad: Vec<freemix.protocol.EventPayload> = [ac_record(.Created, .None, .None), ac_record(.Removed, .Some("Wide"), .None),
+        ac_record(.Duplicated, .Some("Wide"), .Some(5)), ac_grade(.Input { input: 0 }), ac_grade(.Layer { scene: 5, layer: 0 }),
+        ac_dsp(0), ac_trigger(0)]
+    for payload in bad {
+        let s = ts_ready_session(7)?
+        assert (try s.apply_event(ac_event(8, payload), 10)).is_err()
+        assert s.state is .ResyncRequired { .. } && s.force_snapshot && s.replica.snapshot == .Some(ts_snapshot(7))
+        let b = ts_ready_session(7)?
+        assert (try b.apply_durable_batch(ac_batch(8, payload), 10)).is_err()
+        assert b.replica.revision == 7 && b.replica.snapshot == .Some(ts_snapshot(7))
+    }
+    // The history inside the change must be the one that carries it.
+    let split = ts_event(8, ac_dsp(2))
+    let s = ts_ready_session(7)?
+    assert (try s.apply_event(split, 10)).is_err() && s.replica.revision == 7
+    for payload in [ac_record(.Removed, .None, .None), ac_grade(.Program), ac_dsp(2), ac_trigger(2)] {
+        let empty = ts_batch(8, payload.kind())
+        assert (try s.replica.apply_durable_batch(empty)).is_err() && s.replica.revision == 7
+        let other = ac_batch(8, payload)
+        other.events[0].payload = std.json.encode(freemix.protocol.EventPayload.InputRenamed { input: ts_id(1), name: "Other" })
+        assert (try s.replica.apply_durable_batch(other)).is_err() && s.replica.snapshot == .Some(ts_snapshot(7))
+    }
+}
+
+test "authoring client: late changes are dropped, skipped ones resync and a batch applies whole or not at all" {
+    for payload in ac_changes() {
+        let s = ts_ready_session(7)?
+        assert (try s.apply_event(ac_event(7, payload), 10)) is .Err(.StaleEvent { .. })
+        assert (try s.apply_durable_batch(ac_batch(7, payload), 10)) is .Err(.StaleBatch { .. })
+        assert s.state == .Ready && s.replica.snapshot == .Some(ts_snapshot(7))
+        let batch = ac_batch(8, payload)
+        batch.events.push(freemix.protocol.DurableEvent { sequence: 1, event_type: "input_renamed",
+            payload: std.json.encode(freemix.protocol.EventPayload.InputRenamed { input: ts_id(99), name: "Nobody" }) })
+        assert (try s.replica.apply_durable_batch(batch)).is_err()
+        assert s.replica.revision == 7 && s.replica.snapshot == .Some(ts_snapshot(7))
+        assert (try s.apply_event(ac_event(9, payload), 10)) is .Err(.ResyncRequired { expected_revision: 8, received_revision: 9 })
+        assert s.state is .ResyncRequired { .. } && s.force_snapshot
+    }
+}
+
+priv fn ac_commands(input: u64) -> Vec<freemix.protocol.CommandPayload> {
+    let rule = freemix.protocol.TriggerEditRule { rule: 1, event: .PlaybackTime { frames: 5 }, shortcut: 3 }
+    let channel = freemix.protocol.WireOverlayChannelId { number: if input == 0 { 9 } else { 2 } }
+    [.SceneLifecycle { request: .Remove { scene: ac_scene(input) } },
+        .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Clear { target: .Input { input } } } },
+        .Dsp { operation: freemix.protocol.DspDeskCommand { input: ts_id(input), generation: 1, fingerprint: 2, operation: .Eq { enabled: true } } },
+        .TriggerEdit { operation: freemix.protocol.TriggerEditCommand { input, generation: 1, fingerprint: 2,
+            operation: .Add { rule, index: .None } } },
+        .CueEdit { operation: .Remove { list: input } },
+        .ListEdit { operation: freemix.protocol.ListEditCommand { input, operation: .Select { item: 1 } } },
+        .TitleDesign { operation: .Edit { input: ts_id(input), edits: [.Rename { name: "Lower third" }] } },
+        .OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation: .Off { cut: true } } }]
+}
+
+test "authoring client: a command is refused before it is pending and keeps the revision it was planned at" {
+    let good = ac_commands(2)
+    assert good.len() == 8
+    for payload in good {
+        let s = ts_ready_session(7)?
+        assert (try s.queue_command(payload.clone(), .None, .None, 10)) is .Err(.Wire { .. })
+        assert s.pending_count() == 0 && s.outbound_len() == 0 && s.issued_command_count() == 0
+        let sent = s.queue_command(payload.clone(), .Some(7), .None, 10)?
+        assert s.pending_count() == 1 && s.replica.optimistic_command_id.is_none() && s.replica.snapshot == .Some(ts_snapshot(7))
+        // Somebody removes a scene first: the authority must see the old revision.
+        s.apply_event(ac_event(8, ac_record(.Removed, .None, .None)), 11)?
+        assert s.pop_outbound(12) is .Some(.Command(first)) && first == sent && first.expected_revision == .Some(7)
+        let _ = s.transport_disconnected(13)
+        s.start_connect(500)?
+        let _ = s.transport_connected(501)?
+        s.accept_handshake(ts_handshake_resume(8, ts_cursor(8)), 502)?
+        assert s.pop_outbound(503) is .Some(.Command(again)) && again == sent
+        let refusal = ts_rejected(sent.id, "revision_conflict", 8)
+        assert s.reconcile_result(refusal.clone(), 504)? == .ResultReconciled && s.reconcile_result(refusal, 505)? == .DuplicateResult
+        assert s.pending_count() == 0 && s.replica.revision == 8
+    }
+    for payload in ac_commands(0) {
+        let s = ts_ready_session(7)?
+        assert (try s.queue_command(payload.clone(), .Some(7), .None, 10)) is .Err(.Wire { .. })
+        assert s.pending_count() == 0 && s.retained_command_count() == 0
+    }
+}
+
+priv fn ac_replies(server: freemix.protocol.ServerIdentity, revision: u64) -> Vec<freemix.protocol.ServerMessage> {
+    let state = freemix.protocol.DspDeskState { input: ts_id(2), name: "SECRET", generation: 1, fingerprint: 2, locked: false,
+        switched_live: false, rack: freemix.protocol.DspDeskRack.neutral() }
+    [.GradeDesk(freemix.protocol.GradeDeskMessage { request_id: "r", server: server.clone(), revision, reply: .UnknownScene { scene: 5 } }),
+        .DspDesk(freemix.protocol.DspDeskMessage { request_id: "r", server: server.clone(), revision, state }),
+        .TriggerEdit(freemix.protocol.TriggerEditMessage { request_id: "r", server: server.clone(), revision,
+            reply: .UnknownInput { input: 2 } }),
+        .CueEdit(freemix.protocol.CueEditMessage { request_id: "r", server: server.clone(), revision, reply: .Unknown { list: 3 } }),
+        .ListEdit(freemix.protocol.ListEditMessage { request_id: "r", server: server.clone(), revision,
+            reply: .M3u { input: 2, text: "SECRET.mov" } }),
+        .TitleDesign(freemix.protocol.TitleDesignMessage { request_id: "r", server: server.clone(), input: ts_id(2), revision,
+            reply: .UnknownTitle }),
+        .OverlayDesk(freemix.protocol.OverlayDeskMessage { request_id: "r", server: server.clone(), revision,
+            reply: .Queue { channel: freemix.protocol.WireOverlayChannelId { number: 2 }, offset: 0, total: 0, inputs: [] } })]
+}
+
+test "authoring client: private replies reach their desk and never the replica, whatever their age or server" {
+    for (server, revision) in [(ts_server(), 3u64), (ts_server(), 7u64), (ts_server(), 99u64), (ts_other_server(), 7u64)].to_vec() {
+        let s = ts_ready_session(7)?
+        let _ = s.queue_command(.CueEdit { operation: .Remove { list: 3 } }, .Some(7), .None, 10)?
+        let replies = ac_replies(server, revision)
+        assert replies.len() == 7
+        for reply in replies {
+            let frame = decode_inbound_line(freemix.protocol.encode_server_line(reply)?)?
+            assert frame is .Server(message) && message == reply
+            assert s.intake_frame(frame, 20)? == .Telemetry
+            assert s.state == .Ready && s.replica.revision == 7 && s.replica.snapshot == .Some(ts_snapshot(7))
+            assert s.replica.applied_event_count == 0 && s.replica.last_event_kind.is_none() && s.last_error.is_none()
+            assert s.pending_count() == 1
+        }
+    }
+}

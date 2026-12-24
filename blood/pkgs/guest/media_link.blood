@@ -38,6 +38,28 @@ pub struct MediaSound {
     /// It jumps where sound was dropped.
     pub first_frame: u64
     pub samples: Vec<f32>
+    /// Another number than last time: the page must also drop what it still
+    /// has to play. See `media_cut`.
+    pub mark: u64 = 0
+}
+
+/// A guest's microphone in the mix, in the `audio_term` it was sent in.
+@derive(Copy, Eq, Show)
+pub struct MediaVoice {
+    pub guest: GuestId
+    pub generation: u64
+    pub term: u64
+}
+
+/// What the host may still give of the returns it holds.
+@derive(Copy, Eq, Show)
+pub enum MediaAir {
+    /// All of it.
+    Same
+    /// Only the present mix. Before that somebody was heard who left it.
+    Newest
+    /// Nothing: somebody in the present mix may no longer be heard.
+    Nothing
 }
 
 /// Empty when there is no new picture.
@@ -98,6 +120,8 @@ priv struct MediaRow {
     photo: Option<Vec<u8>> = .None
     back: Vec<f32> = []
     back_first: u64 = 0
+    /// Rises whenever sound already given may no longer be heard.
+    mark: u64 = 1
     screen: Vec<u8> = []
     samples: u64 = 0
     pictures: u64 = 0
@@ -107,7 +131,13 @@ priv struct MediaRow {
     gaps: u64 = 0
 }
 
-priv struct MediaCore { rows: Vec<MediaRow> = [] }
+priv struct MediaCore {
+    rows: Vec<MediaRow> = []
+    /// Whose voices are in the returns given so far.
+    voices: Vec<MediaVoice> = []
+    /// One of them ended, and the host does not know yet.
+    ended: bool = false
+}
 
 priv fn media_core() -> MediaCore { MediaCore {} }
 
@@ -142,6 +172,24 @@ priv fn media_quiet(mut row: MediaRow) {
     row.playing = false
 }
 
+/// Drops the return that waits here, and has the page drop what it has.
+priv fn media_cut(mut row: MediaRow) {
+    row.back_first += row.back.len() / 2
+    row.back.clear()
+    row.mark += 1
+}
+
+/// These voices are no longer in the mix. Everybody else's return may hold
+/// them; the guest's own never did. What was dealt with before is skipped.
+priv fn media_silence(mut s: MediaCore, gone: [MediaVoice]) {
+    for voice in gone {
+        if !s.voices.contains(voice) { continue }
+        s.voices.retain { v => v != voice }
+        s.ended = true
+        for row in mut s.rows { if row.media.guest != voice.guest { media_cut(mut row) } }
+    }
+}
+
 /// Takes over what the lobby says now, and drops what it no longer allows or
 /// did not allow all the time since. Terms only grow, so an answer with an
 /// older one was overtaken.
@@ -151,10 +199,7 @@ priv fn media_apply(mut row: MediaRow, now: LobbyMedia) {
         || now.return_video_term < old.return_video_term { return }
     if !now.audio_in || now.audio_term != old.audio_term { media_quiet(mut row) }
     if !now.video_in || now.video_term != old.video_term { row.photo = .None }
-    if now.return_audio_term != old.return_audio_term {
-        row.back_first += row.back.len() / 2
-        row.back.clear()
-    }
+    if now.return_audio_term != old.return_audio_term { media_cut(mut row) }
     if now.return_video_term != old.return_video_term { row.screen = [] }
     row.media = now
 }
@@ -211,7 +256,7 @@ priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f3
     let first_frame = row.back_first
     let back = std.mem.replace(mut row.back, [])
     row.back_first += back.len() / 2
-    MediaSound { media: row.media, first_frame, samples: move back }
+    MediaSound { media: row.media, first_frame, samples: move back, mark: row.mark }
 }
 
 priv fn media_picture(mut row: MediaRow, seq: u64, term: Option<u64>, jpeg: [u8], now: u64) -> MediaPicture fails { LobbyRefusal } {
@@ -290,6 +335,9 @@ pub service MediaLinks default MediaLinks.Off {
     fn sound(token: str, seq: u64, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal }
     fn picture(token: str, seq: u64, jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal }
     fn close(token: str)
+    /// Whether a key opens anything, without using it. A request with another
+    /// one can be refused before its body is read. The other calls check again.
+    fn known(token: str) -> bool
 
     // For the media host. `false`, `None` and empty also mean not allowed.
 
@@ -303,6 +351,10 @@ pub service MediaLinks default MediaLinks.Off {
     /// Interleaved stereo at 48 kHz, already without the guest's own voice.
     /// `term` is the `return_audio_term` it was mixed in.
     fn give_sound(guest: GuestId, generation: u64, term: u64, samples: Vec<f32>) -> bool
+    /// Tell every tick, before `give_sound`, whose voices the present mix has.
+    /// Once one of them ends or is gone, all other returns are cut, also when
+    /// a page asks before the next tick.
+    fn air(voices: Vec<MediaVoice>) -> MediaAir
     /// Refused unless `source` is what this guest may see now, and was since
     /// the picture was drawn, in the `return_video_term` given here.
     fn give_screen(guest: GuestId, generation: u64, term: u64, source: ReturnVideoSelection, jpeg: Vec<u8>) -> bool
@@ -317,6 +369,9 @@ pub layer MediaLinks.Off: MediaLinks {
     fn sound(_token: str, _seq: u64, _samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn picture(_token: str, _seq: u64, _jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn close(_token: str) {}
+    /// So that the routes themselves say that there are no guests.
+    fn known(_token: str) -> bool { true }
+    fn air(_voices: Vec<MediaVoice>) -> MediaAir { .Nothing }
     fn lines() -> Vec<LobbyMedia> { [] }
     fn renewed(_guest: GuestId, _generation: u64) -> MediaRenewed { MediaRenewed { voice: true, back: true } }
     fn take_voice(_guest: GuestId, _generation: u64, _frames: u64) -> Vec<f32> { [] }
@@ -337,6 +392,20 @@ priv fn media_check(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation
         }
     }
     state.with { mut s => if media_row(s, guest, generation) is .Some(i) { media_apply(mut s.rows[i], now) } }
+}
+
+/// Asks the lobby about every voice in the returns given so far.
+priv fn media_listen(state: std.sync.Mutex<MediaCore>) needs { GuestLobby } {
+    let voices = state.with { s => s.voices.clone() }
+    let gone: Vec<MediaVoice> = []
+    for v in voices {
+        let stays = match (try GuestLobby.media(v.guest, v.generation)) {
+            .Ok(now) => now.audio_in && now.audio_term == v.term,
+            .Err(_) => false,
+        }
+        if !stays { gone.push(v) }
+    }
+    if !gone.is_empty() { state.with { mut s => media_silence(mut s, gone) } }
 }
 
 priv fn media_allowed(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64) -> bool needs { GuestLobby } {
@@ -387,6 +456,7 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
 
     fn receive_sound(token: str, stamp: MediaStamp, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } {
         let (guest, generation) = media_caller(state, token, stamp, true)?
+        media_listen(state)
         let now = lobby_now()
         state.with_try { mut s =>
             let i = media_need(s, guest, generation)?
@@ -406,6 +476,7 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
     fn sound(token: str, seq: u64, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } {
         let (guest, generation) = state.with_try { s => media_find(s, token)? }
         media_check(state, guest, generation)?
+        media_listen(state)
         let now = lobby_now()
         state.with_try { mut s =>
             let i = media_need(s, guest, generation)?
@@ -427,6 +498,23 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         state.with { mut s =>
             if (try media_find(s, token)) is .Ok((guest, generation)) { media_drop(mut s, guest, generation) }
         }
+    }
+
+    fn known(token: str) -> bool { state.with { s => (try media_find(s, token)).is_ok() } }
+
+    fn air(voices: Vec<MediaVoice>) -> MediaAir {
+        media_listen(state)
+        let older = state.with { mut s =>
+            let gone = s.voices.clone()
+            gone.retain { v => !voices.contains(v) }
+            media_silence(mut s, gone)
+            s.voices = voices.clone()
+            std.mem.replace(mut s.ended, false)
+        }
+        // A permission may have ended after this mix was begun.
+        media_listen(state)
+        let present = state.with { mut s => std.mem.replace(mut s.ended, false) }
+        if present { .Nothing } else if older { .Newest } else { .Same }
     }
 
     fn lines() -> Vec<LobbyMedia> {
@@ -487,7 +575,13 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         } } }
     }
 
-    fn shut() { state.with { mut s => s.rows.clear() } }
+    fn shut() {
+        state.with { mut s =>
+            s.rows.clear()
+            s.voices.clear()
+            s.ended = false
+        }
+    }
 }
 
 /// Opens a guest's line in the return mix for a connection whose ticket was
