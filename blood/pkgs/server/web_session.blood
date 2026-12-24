@@ -42,6 +42,7 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
         .Talkback(_) => if web || !role.allows_transition() { fail denied },
         .Animation(_) => if web || !role.allows_edit() { fail denied },
         .VirtualDesk(page) => if !page.safe_for(role, web) { fail denied },
+        .DiagnosticsResponse(_) | .HealthStatus(_) => if web { fail denied },
         .PluginDesk(_) => if web || !role.allows_audio() { fail denied },
         .AudioMeters(sample) if web || !role.allows_audio() => {
             // Master is part of the public Program monitor. Local cueing

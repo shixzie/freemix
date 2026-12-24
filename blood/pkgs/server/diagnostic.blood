@@ -1,0 +1,80 @@
+namespace freemix.server
+
+// Diagnostics and health alerts, for native sessions only. Reading them needs
+// no more than any other status page; operators and administrators also hold
+// alerts back. No answer moves the session's event cursor.
+
+/// Only this server knows its sessions, so the host's numbers are replaced.
+priv fn count_subscribers(core: ServerCore, mut page: freemix.protocol.DiagnosticsResponse) {
+    let most = std.u32.MAX.to_u64()
+    page.subscriber_count = std.num.min<u64>(core.active_session_count(), most).to_u32()
+    page.subscriber_limit = std.num.min<u64>(core.config.max_sessions, most).to_u32()
+    page.subscriber_queue_limit = std.num.min<u64>(core.config.max_outbound_messages, most).to_u32()
+}
+
+priv fn dispatch_diagnostics(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.DiagnosticsRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.web {
+        return media_refusal(mut core, index, session, id, "permission_denied", "diagnostics need a native session", now_ms)
+    }
+    let .Some(answer) = ProductionHost.diagnostics(caller, request, now_ms) else {
+        return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
+    }
+    match answer {
+        .Ok(found) => {
+            let page = found.clone()
+            count_subscribers(core, mut page)
+            let ours = core.sessions[index].server is .Some(server) && page.engine.matches_server(server)
+            if page.request_id != id || !ours ||
+                enqueue_server_message_at(mut core, index, .DiagnosticsResponse(page), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid diagnostics answer", now_ms)
+            }
+        },
+        .Err(result) => {
+            if !result_answers(result, id) {
+                return media_refusal(mut core, index, session, id, "internal", "invalid diagnostics refusal", now_ms)
+            }
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+priv fn dispatch_health_alert(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.HealthAlertRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.web || !caller.role.allows_transition() {
+        return media_refusal(mut core, index, session, id, "permission_denied", "health alert control denied", now_ms)
+    }
+    let .Some(answer) = ProductionHost.health_alert(caller, request, now_ms) else {
+        return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
+    }
+    match answer {
+        .Ok(status) => {
+            if status.request_id != .Some(id.clone()) || core.sessions[index].server != .Some(status.server.clone()) ||
+                enqueue_server_message_at(mut core, index, .HealthStatus(status), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid health answer", now_ms)
+            }
+        },
+        .Err(result) => {
+            if !result_answers(result, id) {
+                return media_refusal(mut core, index, session, id, "internal", "invalid health refusal", now_ms)
+            }
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}

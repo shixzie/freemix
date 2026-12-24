@@ -33,6 +33,12 @@ pub service ProductionHost default ProductionHost.Unavailable {
         -> Option<freemix.protocol.PluginDeskMessage>
     fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult>
+    /// `None` when this daemon keeps no health desk.
+    fn diagnostics(caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>>
+    /// The answer is the whole health after the change.
+    fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>>
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {
@@ -62,6 +68,10 @@ pub layer ProductionHost.Unavailable: ProductionHost {
         -> Option<freemix.protocol.PluginDeskMessage> { .None }
     fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult> { .None }
+    fn diagnostics(caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>> { .None }
+    fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>> { .None }
 }
 
 priv fn dispatch_mics(mut core: ServerCore, index: u64, session: u64,

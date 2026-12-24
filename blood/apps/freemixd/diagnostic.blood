@@ -1,0 +1,221 @@
+namespace freemixd_main
+
+// What the running daemon measures about itself for the health desk: its own
+// frame pacing, the outputs, the free space and the live sources' clocks. The
+// ticker reports every wake; the media state is read once a second. Nothing
+// here is text from a provider, and no sample names a device or a place.
+//
+// The media and this watch are never locked together. The core may be held
+// around either, and is never taken from here.
+
+/// Counters of one source clock at the last measurement.
+@derive(Copy)
+priv struct SyncMark {
+    input: u64
+    kind: freemix.protocol.SourceSyncKind
+    generation: u64
+    faults: u64
+}
+
+@derive(Copy)
+priv struct SyncReading {
+    sample: freemix.protocol.SourceSyncSample
+    generation: u64
+    /// The loop corrects as much as it may and still cannot follow.
+    limited: bool
+}
+
+priv struct DiagnosticWatch {
+    begun: bool = false
+    desk: freemix.control.HealthDesk
+    /// Frames of this run, as the cadence counts them.
+    last_frame: u64 = 0
+    ran: u64 = 0
+    late: u64 = 0
+    skipped: u64 = 0
+    sampled_ms: Option<u64> = .None
+    marks: Vec<SyncMark> = []
+}
+
+priv fn new_diagnostics() -> DiagnosticWatch {
+    DiagnosticWatch { desk: freemix.control.HealthDesk.new(0) }
+}
+
+/// The desk's time starts at the first wake or the first request, whichever
+/// the server handles first. Nothing has been recorded before either.
+priv fn begin_health(mut watch: DiagnosticWatch, now_ms: u64) {
+    if watch.begun { return }
+    watch.begun = true
+    watch.desk = freemix.control.HealthDesk.new(now_ms)
+}
+
+/// One wake ran the frames `first..=last`; (0, 0) is a wake between frames.
+/// All but the last were late, since the next one was already due.
+priv fn note_frames(mut watch: DiagnosticWatch, first: u64, last: u64) {
+    if first <= watch.last_frame || last < first { return }
+    watch.skipped += first - watch.last_frame - 1
+    watch.ran += last - first + 1
+    watch.late += last - first
+    watch.last_frame = last
+}
+
+priv fn health_due(watch: DiagnosticWatch, now_ms: u64) -> bool {
+    match watch.sampled_ms { .Some(last) => now_ms.saturating_sub(last) >= freemix.control.HEALTH_SAMPLE_MS, .None => true }
+}
+
+priv fn milli_of(value: u64) -> i64 {
+    std.num.min<u64>(value.saturating_mul(1_000), std.i64.MAX.to_u64()).to_i64()
+}
+
+priv fn sync_faults(s: freemix.protocol.SourceSyncSample) -> u64 {
+    s.resyncs.saturating_add(s.underruns).saturating_add(s.overruns)
+}
+
+priv fn sync_reading(status: FeedStatus, kind: freemix.protocol.SourceSyncKind, clock: freemix.audio.SourceSyncState) -> SyncReading {
+    let c = clock.config
+    let t = clock.telemetry()
+    let ppm = clock.correction_ppm()
+    let hz = std.num.max<u64>(c.input_rate_hz, 1)
+    let sample = freemix.protocol.SourceSyncSample {
+        input: freemix.protocol.WireInputId { value: status.input }, kind,
+        state: if clock.is_primed() { .Running } else { .Priming },
+        input_rate_hz: std.num.min<u64>(c.input_rate_hz, std.u32.MAX.to_u64()).to_u32(),
+        output_rate_hz: std.num.min<u64>(c.output_rate_hz, std.u32.MAX.to_u64()).to_u32(),
+        // The loop settles where its correction equals the source's drift. It
+        // has no other measure of it.
+        drift_mppm: ppm * 1_000, correction_mppm: ppm * 1_000,
+        buffer_us: clock.fill_frames() * 1_000_000 / hz, target_us: c.target_fill_frames * 1_000_000 / hz,
+        resyncs: t.resyncs, underruns: t.underruns, overruns: t.overruns,
+        picture_drops: status.dropped, picture_repeats: 0, restarts: status.generation.saturating_sub(1),
+    }
+    SyncReading { sample, generation: status.generation,
+        limited: c.drift_limit_ppm > 0 && (ppm >= c.drift_limit_ppm || ppm <= -c.drift_limit_ppm) }
+}
+
+/// Only sources that follow a clock of their own have a loop to report.
+priv fn sync_readings(live: MediaState) -> Vec<SyncReading> {
+    let out: Vec<SyncReading> = []
+    for camera in live.cameras.tracks {
+        if camera.helper is .Some(source) && source.mic is .Some(mic) {
+            out.push(sync_reading(camera.status, .Capture, mic.clock.left))
+        }
+    }
+    if live.relay is .Some(host) {
+        for bind in host.binds {
+            if bind.clock is .Some(clock) { out.push(sync_reading(bind.status, .Capture, clock.left)) }
+        }
+    }
+    for feed in live.omt.feeds {
+        if feed.clock is .Some(clock) {
+            let status = FeedStatus { input: feed.id.value, kind: "network", generation: feed.generation }
+            out.push(sync_reading(status, .Stream, clock.left))
+        }
+    }
+    out
+}
+
+/// Whether the loop lost its place since the mark. A new generation or a
+/// counter that went back is another clock, with nothing to compare.
+priv fn sync_slipped(marks: [SyncMark], r: SyncReading) -> bool {
+    for m in marks {
+        if m.input == r.sample.input.value && m.kind == r.sample.kind && m.generation == r.generation {
+            return sync_faults(r.sample) > m.faults
+        }
+    }
+    false
+}
+
+priv fn sync_samples(marks: [SyncMark], readings: [SyncReading]) -> Vec<freemix.protocol.SourceSyncSample> {
+    let out: Vec<freemix.protocol.SourceSyncSample> = []
+    for r in readings {
+        let sample = r.sample
+        if sync_slipped(marks, r) { sample.state = .Recovering }
+        out.push(sample)
+    }
+    out
+}
+
+/// Without any output nothing failed. An encoder counts as saturated while
+/// its queue is full; the queue lengths are not part of its status.
+priv fn output_readings(outputs: [DestinationStatus], mut out: Vec<freemix.control.HealthReading>) {
+    let failed: u64 = 0
+    let reconnecting: u64 = 0
+    let congested = false
+    for d in outputs {
+        if d.state == "failed" { failed += 1 }
+        if d.kind == "stream" && d.state == "waiting_to_reconnect" { reconnecting += 1 }
+        if d.state == "congested" { congested = true }
+    }
+    out.push(freemix.control.HealthReading { rule: .OutputFailed, milli: milli_of(failed) })
+    out.push(freemix.control.HealthReading { rule: .StreamReconnecting, milli: milli_of(reconnecting) })
+    out.push(freemix.control.HealthReading { rule: .EncoderSaturated, milli: if congested { 1_000 } else { 0 } })
+}
+
+/// Rates cover exactly the time since the last measurement; the first one
+/// has none. Processor and graphics load are not measured by this daemon.
+priv fn measure_health(mut watch: DiagnosticWatch, outputs: [DestinationStatus], free_bytes: Option<u64>,
+    sync: [SyncReading], now_ms: u64) {
+    let sample = freemix.control.HealthSample {}
+    output_readings(outputs, mut sample.readings)
+    if free_bytes is .Some(free) { sample.readings.push(freemix.control.HealthReading { rule: .DiskLow, milli: milli_of(free) }) }
+    if watch.sampled_ms is .Some(last) && now_ms > last {
+        let due = watch.ran + watch.skipped
+        if due > 0 {
+            let missed = watch.late + watch.skipped
+            sample.readings.push(freemix.control.HealthReading { rule: .FrameLate, milli: (missed.saturating_mul(1_000) / due).to_i64() })
+        }
+        sample.readings.push(freemix.control.HealthReading { rule: .FramesDropped,
+            milli: milli_of(watch.skipped.saturating_mul(1_000)) / (now_ms - last).to_i64() })
+        let degraded: u64 = 0
+        for r in sync { if r.limited || sync_slipped(watch.marks, r) { degraded += 1 } }
+        sample.readings.push(freemix.control.HealthReading { rule: .SyncDegraded, milli: milli_of(degraded) })
+    }
+    watch.desk.observe(sample, now_ms)
+    watch.sampled_ms = .Some(now_ms)
+    watch.ran = 0
+    watch.late = 0
+    watch.skipped = 0
+    watch.marks.clear()
+    for r in sync {
+        watch.marks.push(SyncMark { input: r.sample.input.value, kind: r.sample.kind, generation: r.generation, faults: sync_faults(r.sample) })
+    }
+}
+
+/// Every wake of the ticker, after its frames. Takes the media lock only when
+/// a measurement is due, and never the core's.
+priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, first: u64, last: u64, now_ms: u64) {
+    let due = health.with { mut watch =>
+        begin_health(mut watch, now_ms)
+        note_frames(mut watch, first, last)
+        health_due(watch, now_ms)
+    }
+    if !due { return }
+    let (outputs, sync, free) = media.with { live =>
+        (describe_media(live).destinations, sync_readings(live), live.disk.available)
+    }
+    health.with { mut watch => measure_health(mut watch, outputs, free, sync, now_ms) }
+}
+
+priv fn read_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
+    -> Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let (outputs, sync) = media.with { live => (describe_media(live).destinations, sync_readings(live)) }
+    health.with { mut watch =>
+        begin_health(mut watch, now_ms)
+        let sample = freemix.control.DiagnosticMedia { sync: sync_samples(watch.marks, sync) }
+        for d in outputs {
+            if d.kind == "stream" { sample.streams.push(stream_sample(d)) }
+            if d.kind == "recorder" { sample.recorders.push(recorder_sample(d)) }
+        }
+        freemix.control.read_diagnostics(core, watch.desk, caller, request, sample, now_ms)
+    }
+}
+
+priv fn change_health(health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
+    -> Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    health.with { mut watch =>
+        begin_health(mut watch, now_ms)
+        freemix.control.submit_health_alert(core, mut watch.desk, caller, request, now_ms)
+    }
+}

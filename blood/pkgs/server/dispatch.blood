@@ -359,22 +359,10 @@ pub fn dispatch_managed_line(
             dispatch_replay_status(mut core, index, session_id, request.request_id, true, now_ms)
         }
         .DiagnosticsRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            dispatch_diagnostics(mut core, index, session_id, request, now_ms)
         }
         .HealthAlertRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            dispatch_health_alert(mut core, index, session_id, request, now_ms)
         }
         .TitleRowSourceRequest(request) => {
             refuse_unsupported(

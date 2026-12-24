@@ -1,0 +1,84 @@
+namespace freemix.control
+
+// Who may read the diagnostics or hold an alert back, and the page itself.
+
+/// Leaves room for the rest of the page in one wire line.
+priv const DIAGNOSTIC_CLOCK_BYTES: u64 = 28 * 1024
+
+priv fn diagnostic_denied(core: ControlCore, id: str, message: str) -> freemix.protocol.CommandResult {
+    simple_rejected(id, "forbidden", message, core.revision(), false, .Some(.PermissionDenied))
+}
+
+/// The gate decides, and cannot widen this to the web.
+priv fn authorize_diagnostic(core: ControlCore, caller: freemix.ingress.CallerContext, id: str, action: freemix.auth.Action)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if caller.principal_id == 0 || caller.session_id == 0 {
+        return .Some(diagnostic_denied(core, id, "caller identity is invalid"))
+    }
+    if caller.web { return .Some(diagnostic_denied(core, id, "diagnostics need a native session")) }
+    if authorize_action(caller, action) is .Err(refusal) { return .Some(refused_result(id, refusal, core.revision())) }
+    .None
+}
+
+/// What the daemon's media reports at this moment, in numbers only.
+@derive(Eq, Show)
+pub struct DiagnosticMedia {
+    pub sync: Vec<freemix.protocol.SourceSyncSample> = []
+    pub recorders: Vec<freemix.protocol.RecorderStatusSample> = []
+    pub streams: Vec<freemix.protocol.StreamStatusSample> = []
+}
+
+priv fn fitting_clocks(rows: [freemix.protocol.ProductionClockStatus]) -> Vec<freemix.protocol.ProductionClockStatus> {
+    let out: Vec<freemix.protocol.ProductionClockStatus> = []
+    let bytes: u64 = 0
+    for row in rows {
+        bytes += std.json.encode(row).len() + 1
+        if bytes > DIAGNOSTIC_CLOCK_BYTES { break }
+        out.push(row.clone())
+    }
+    out
+}
+
+/// The server fills in its own subscriber numbers.
+pub fn read_diagnostics(core: ControlCore, desk: HealthDesk, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.DiagnosticsRequest, media: DiagnosticMedia, now_ms: u64)
+    -> Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if authorize_diagnostic(core, caller, request.request_id, .ViewStatus) is .Some(refusal) { return .Err(refusal) }
+    let sync: Vec<freemix.protocol.SourceSyncSample> = []
+    for row in media.sync {
+        if row.is_valid() && sync.len() < freemix.protocol.MAX_SOURCE_SYNC_SAMPLES { sync.push(row) }
+    }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let clocks = diagnostic_clock_statuses(show, show.utc_ms, media.recorders, media.streams)
+    let count = core.batches.len()
+    let page = freemix.protocol.DiagnosticsResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: request.request_id.clone(),
+        engine: core.engine_identity(), current_revision: core.revision(),
+        oldest_retained_revision: if count > 0 { .Some(core.batches[0].cursor.revision) } else { .None },
+        newest_retained_revision: if count > 0 { .Some(core.batches[count - 1].cursor.revision) } else { .None },
+        subscriber_count: 0, retained_events_limit: std.num.min<u64>(core.retained_limit, std.u32.MAX.to_u64()).to_u32(),
+        subscriber_limit: 0, subscriber_queue_limit: 0,
+        source_sync: sync, health: desk.health(now_ms), production_clocks: fitting_clocks(clocks),
+    }
+    if (try page.validate()).is_err() {
+        return .Err(simple_rejected(request.request_id, "internal", "diagnostics are inconsistent", core.revision(), true, .Some(.Internal)))
+    }
+    .Ok(page)
+}
+
+pub fn submit_health_alert(core: ControlCore, mut desk: HealthDesk, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.HealthAlertRequest, now_ms: u64)
+    -> Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let id = request.request_id
+    if authorize_diagnostic(core, caller, id, .Transition) is .Some(refusal) { return .Err(refusal) }
+    if !(caller.role is .Operator | .Admin) {
+        return .Err(diagnostic_denied(core, id, "caller role is not authorized for this command"))
+    }
+    if (try request.validate()).is_err() {
+        return .Err(simple_rejected(id, "invalid_command", "invalid health alert request", core.revision(), false, .Some(.InvalidCommand)))
+    }
+    if !desk.act(request.rule, request.action, now_ms) {
+        return .Err(simple_rejected(id, "conflict", "only a firing alert can be acknowledged", core.revision(), false, .Some(.Conflict)))
+    }
+    .Ok(desk.report(core.server, .Some(id.clone()), now_ms))
+}

@@ -1,0 +1,233 @@
+namespace freemix.control
+
+// The daemon's health alerts (RC-015). One desk per daemon run, beside the
+// core: nothing here is saved, moves the project revision or names a device,
+// an address or a path. Times inside are milliseconds since the desk opened.
+
+/// How often the daemon measures.
+pub const HEALTH_SAMPLE_MS: u64 = 1_000
+/// A reading older than this is not shown, and does not count towards a hold.
+pub const HEALTH_FRESH_MS: u64 = 5_000
+
+/// In thousandths of the rule's unit: a share of 1, bytes, events a second or
+/// a count.
+@derive(Copy, Eq, Show)
+pub struct HealthReading {
+    pub rule: freemix.protocol.HealthAlertRule
+    pub milli: i64
+}
+
+/// One measurement. A rule without a reading could not be measured.
+@derive(Eq, Show)
+pub struct HealthSample {
+    pub cpu_permille: Option<u16> = .None
+    pub gpu_permille: Option<u16> = .None
+    pub readings: Vec<HealthReading> = []
+}
+
+@derive(Copy)
+priv struct HealthPolicy {
+    severity: freemix.protocol.HealthSeverity
+    trigger: i64
+    clear: i64
+    hold_ms: u64
+}
+
+/// The defaults of `freemix.observability`, which this package cannot reach.
+priv fn health_policy(rule: freemix.protocol.HealthAlertRule) -> HealthPolicy {
+    let gib: i64 = 1_073_741_824_000
+    match rule {
+        .CpuSaturated => HealthPolicy { severity: .Warning, trigger: 900, clear: 750, hold_ms: 10_000 },
+        .DiskLow => HealthPolicy { severity: .Critical, trigger: gib, clear: 2 * gib, hold_ms: 0 },
+        .FrameLate => HealthPolicy { severity: .Warning, trigger: 250, clear: 50, hold_ms: 5_000 },
+        .FramesDropped => HealthPolicy { severity: .Warning, trigger: 1_000, clear: 0, hold_ms: 3_000 },
+        .GpuSaturated => HealthPolicy { severity: .Warning, trigger: 900, clear: 700, hold_ms: 5_000 },
+        .OutputFailed => HealthPolicy { severity: .Critical, trigger: 1_000, clear: 0, hold_ms: 0 },
+        .EncoderSaturated => HealthPolicy { severity: .Warning, trigger: 900, clear: 600, hold_ms: 5_000 },
+        .StreamReconnecting => HealthPolicy { severity: .Warning, trigger: 1_000, clear: 0, hold_ms: 10_000 },
+        .SyncDegraded => HealthPolicy { severity: .Warning, trigger: 1_000, clear: 0, hold_ms: 10_000 },
+    }
+}
+
+priv fn HealthPolicy.fires(p: HealthPolicy, milli: i64) -> bool {
+    if p.clear > p.trigger { milli <= p.trigger } else { milli >= p.trigger }
+}
+
+priv fn HealthPolicy.clears(p: HealthPolicy, milli: i64) -> bool {
+    if p.clear > p.trigger { milli >= p.clear } else { milli <= p.clear }
+}
+
+@derive(Copy, Eq)
+priv enum HealthPhase {
+    Quiet
+    Pending(u64)
+    Firing(u64)
+}
+
+@derive(Copy)
+priv struct HealthRow {
+    rule: freemix.protocol.HealthAlertRule
+    phase: HealthPhase = .Quiet
+    milli: Option<i64> = .None
+    /// The present alert has been announced.
+    told: bool = false
+    acknowledged: Option<u64> = .None
+    silenced: Option<u64> = .None
+}
+
+pub struct HealthDesk {
+    priv started_ms: u64
+    priv at: u64 = 0
+    priv sampled: Option<u64> = .None
+    priv cpu: Option<u16> = .None
+    priv gpu: Option<u16> = .None
+    priv rows: Vec<HealthRow>
+    priv notices: Vec<freemix.protocol.HealthNotification> = []
+    priv next_notice: u64 = 1
+    priv reports: u64 = 0
+}
+
+/// `started_ms` and every later `now_ms` are the daemon's monotonic clock.
+pub fn HealthDesk.new(started_ms: u64) -> HealthDesk {
+    let rows: Vec<HealthRow> = []
+    for rule in freemix.protocol.HealthAlertRule.all() { rows.push(HealthRow { rule }) }
+    HealthDesk { started_ms, rows }
+}
+
+/// A frame's deadline may lie before a request that was already answered, so
+/// the desk's time never goes back.
+priv fn HealthDesk.time(desk: HealthDesk, now_ms: u64) -> u64 {
+    std.num.max<u64>(now_ms.saturating_sub(desk.started_ms), desk.at)
+}
+
+priv fn HealthDesk.fresh(desk: HealthDesk, at: u64) -> bool {
+    desk.sampled is .Some(last) && at - last <= HEALTH_FRESH_MS
+}
+
+priv fn notify(mut desk: HealthDesk, row: HealthRow, kind: freemix.protocol.HealthNotificationKind) {
+    if desk.notices.len() >= freemix.protocol.MAX_HEALTH_NOTIFICATIONS { let _ = desk.notices.try_remove(0) }
+    desk.notices.push(freemix.protocol.HealthNotification {
+        sequence: desk.next_notice, rule: row.rule, severity: health_policy(row.rule).severity, kind,
+        at_ms: desk.at, value_milli: row.milli,
+    })
+    desk.next_notice += 1
+}
+
+/// Ends holds that ran out and announces what they kept quiet.
+priv fn settle(mut desk: HealthDesk) {
+    for i in 0..desk.rows.len() {
+        let row = desk.rows[i]
+        let remind = false
+        if row.silenced is .Some(until) && until <= desk.at { row.silenced = .None }
+        if row.acknowledged is .Some(until) && until <= desk.at {
+            row.acknowledged = .None
+            remind = row.told
+        }
+        if row.phase is .Firing(_) && row.silenced.is_none() {
+            if !row.told {
+                row.told = true
+                notify(mut desk, row, .Firing)
+            } else if remind { notify(mut desk, row, .Reminder) }
+        }
+        desk.rows[i] = row
+    }
+}
+
+/// Takes one measurement. An alert whose reading is missing stays as it was,
+/// without a value: losing sight of a full disk does not empty it.
+pub fn HealthDesk.observe(mut desk: HealthDesk, sample: HealthSample, now_ms: u64) {
+    let at = desk.time(now_ms)
+    let continuous = desk.fresh(at)
+    desk.at = at
+    desk.sampled = .Some(at)
+    desk.cpu = known_share(sample.cpu_permille)
+    desk.gpu = known_share(sample.gpu_permille)
+    for i in 0..desk.rows.len() {
+        let row = desk.rows[i]
+        let policy = health_policy(row.rule)
+        row.milli = .None
+        for reading in sample.readings { if reading.rule == row.rule { row.milli = .Some(reading.milli) } }
+        // A hold is only proven by readings without a gap.
+        if row.phase is .Pending(_) && !continuous { row.phase = .Quiet }
+        if row.milli is .Some(milli) {
+            match row.phase {
+                .Quiet | .Pending(_) => {
+                    if policy.fires(milli) {
+                        let since = if row.phase is .Pending(t) { t } else { at }
+                        row.phase = if at - since >= policy.hold_ms { .Firing(at) } else { .Pending(since) }
+                    } else { row.phase = .Quiet }
+                },
+                .Firing(_) => if policy.clears(milli) {
+                    if row.told { notify(mut desk, row, .Resolved) }
+                    row.phase = .Quiet
+                    row.told = false
+                    row.acknowledged = .None
+                },
+            }
+        } else if row.phase is .Pending(_) { row.phase = .Quiet }
+        desk.rows[i] = row
+    }
+    settle(mut desk)
+}
+
+priv fn known_share(value: Option<u16>) -> Option<u16> {
+    if value is .Some(n) && n <= freemix.protocol.MAX_UTILIZATION_PERMILLE { value } else { .None }
+}
+
+/// `false` for acknowledging an alert that is not firing. Repeating a request
+/// only renews its hold, so a retry needs no receipt. Checks no permission:
+/// `submit_health_alert` is the way in for a session.
+pub fn HealthDesk.act(mut desk: HealthDesk, rule: freemix.protocol.HealthAlertRule,
+    action: freemix.protocol.HealthAlertAction, now_ms: u64) -> bool {
+    desk.at = desk.time(now_ms)
+    settle(mut desk)
+    for i in 0..desk.rows.len() {
+        let row = desk.rows[i]
+        if row.rule != rule { continue }
+        match action {
+            .Acknowledge { duration_ms } => {
+                if !(row.phase is .Firing(_)) { return false }
+                row.acknowledged = .Some(desk.at.saturating_add(duration_ms))
+            },
+            .Silence { duration_ms } => row.silenced = .Some(desk.at.saturating_add(duration_ms)),
+            .Unsilence => row.silenced = .None,
+        }
+        desk.rows[i] = row
+    }
+    settle(mut desk)
+    true
+}
+
+/// What the desk knows now. Readings that are no longer fresh are left out,
+/// and so are holds which ran out since the last measurement.
+pub fn HealthDesk.health(desk: HealthDesk, now_ms: u64) -> freemix.protocol.DaemonHealth {
+    let at = desk.time(now_ms)
+    let fresh = desk.fresh(at)
+    let alerts: Vec<freemix.protocol.HealthAlert> = []
+    let silences: Vec<freemix.protocol.HealthSilence> = []
+    for row in desk.rows {
+        if row.silenced is .Some(until_ms) && until_ms > at {
+            silences.push(freemix.protocol.HealthSilence { rule: row.rule, until_ms })
+        }
+        let .Firing(since_ms) = row.phase else { continue }
+        let held: Option<u64> = if row.acknowledged is .Some(until) && until > at { .Some(until) } else { .None }
+        alerts.push(freemix.protocol.HealthAlert {
+            rule: row.rule, severity: health_policy(row.rule).severity, since_ms,
+            value_milli: if fresh { row.milli } else { .None }, acknowledged_until_ms: held,
+        })
+    }
+    freemix.protocol.DaemonHealth {
+        uptime_ms: at, cpu_permille: if fresh { desk.cpu } else { .None }, gpu_permille: if fresh { desk.gpu } else { .None },
+        alerts, notifications: desk.notices.clone(), silences,
+    }
+}
+
+/// A status message, either broadcast or the answer to one request. Both
+/// count up the same sequence.
+pub fn HealthDesk.report(mut desk: HealthDesk, server: freemix.protocol.ServerIdentity, request: Option<str>, now_ms: u64)
+    -> freemix.protocol.HealthStatusMessage {
+    desk.reports += 1
+    freemix.protocol.HealthStatusMessage {
+        server: server.clone(), sequence: desk.reports, request_id: request.clone(), health: desk.health(now_ms),
+    }
+}

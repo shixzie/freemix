@@ -1,0 +1,139 @@
+namespace freemix.server
+
+priv fn dgs_health() -> freemix.protocol.DaemonHealth {
+    freemix.protocol.DaemonHealth { uptime_ms: 5_000, cpu_permille: .None, gpu_permille: .None,
+        alerts: [freemix.protocol.HealthAlert { rule: .DiskLow, severity: .Critical, since_ms: 1_000,
+            value_milli: .Some(500), acknowledged_until_ms: .None }],
+        notifications: [], silences: [] }
+}
+
+priv layer DiagnosticRig: ProductionHost needs { ProductionHost } {
+    fn diagnostics(caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>> {
+        assert !caller.web && caller.session_id != 0
+        let id = request.request_id.clone()
+        if id == "refused" { return .Some(.Err(rejected_command_result(id, "forbidden", "no", 7, false, .Some(.PermissionDenied)))) }
+        if id == "stray" { return .Some(.Err(rejected_command_result("other", "forbidden", "no", 7, false, .Some(.PermissionDenied)))) }
+        let engine = test_engine_identity()
+        if id == "foreign" { engine.log_id = "another" }
+        .Some(.Ok(freemix.protocol.DiagnosticsResponse {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: if id == "wrong" { "other" } else { id.clone() },
+            engine, current_revision: 40, oldest_retained_revision: .Some(3), newest_retained_revision: .Some(40),
+            subscriber_count: 900, retained_events_limit: 512, subscriber_limit: 900, subscriber_queue_limit: 900,
+            source_sync: [], health: dgs_health(), production_clocks: [],
+        }))
+    }
+    fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>> {
+        assert !caller.web && caller.role.allows_transition()
+        let id = request.request_id.clone()
+        if id == "refused" { return .Some(.Err(rejected_command_result(id, "conflict", "no", 7, false, .Some(.Conflict)))) }
+        let server = test_server_identity()
+        if id == "foreign" { server.log_id = "another" }
+        .Some(.Ok(freemix.protocol.HealthStatusMessage { server, sequence: 1,
+            request_id: if id == "wrong" { .None } else { .Some(id.clone()) }, health: dgs_health() }))
+    }
+    ..
+}
+
+priv fn dgs_core(role: freemix.protocol.Role, web: bool) -> (ServerCore, u64)
+    fails { ConfigError, StatusTransitionError, AdmissionError } {
+    let core = ready_core(test_config())?
+    let id = admit_and_activate(mut core, role, role, 0)?
+    core.sessions[0].web = web
+    let _ = take_outbound(mut core, id)
+    (core, id)
+}
+
+priv fn dgs_read(mut core: ServerCore, session: u64, id: str) -> SubmitReport needs { ProductionHost } {
+    dispatch_diagnostics(mut core, 0, session, freemix.protocol.DiagnosticsRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone() }, 1)
+}
+
+priv fn dgs_hold(mut core: ServerCore, session: u64, id: str) -> SubmitReport needs { ProductionHost } {
+    dispatch_health_alert(mut core, 0, session, freemix.protocol.HealthAlertRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), rule: .DiskLow,
+        action: .Silence { duration_ms: 1_000 } }, 1)
+}
+
+test "diagnostic desk: every native role reads, only operators and administrators hold alerts back" {
+    provide { ProductionHost.Unavailable, DiagnosticRig } {
+        for web in [false, true] {
+            for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Audio, .Replay, .Viewer] {
+                let (core, id) = dgs_core(role, web)?
+                let read = dgs_read(mut core, id, "read")
+                let line = take_outbound(mut core, id).lines[0].clone()
+                assert read.authority_invoked == !web
+                if web { assert read.outcome == .Refused { code: "permission_denied" } } else {
+                    let .DiagnosticsResponse(page) = decode_server_message_line(line) else { assert false; return }
+                    assert page.request_id == "read" && page.current_revision == 40 && page.health == dgs_health()
+                    // The host cannot know these and its answers are not used.
+                    assert page.subscriber_count == 1 && page.subscriber_limit == 4
+                    assert page.subscriber_queue_limit.to_u64() == core.config.max_outbound_messages
+                }
+                let may = !web && role.allows_transition()
+                let hold = dgs_hold(mut core, id, "hold")
+                let reply = decode_server_message_line(take_outbound(mut core, id).lines[0])
+                assert hold.authority_invoked == may
+                if may { assert reply is .HealthStatus(status) && status.request_id == .Some("hold") }
+                else { assert hold.outcome == .Refused { code: "permission_denied" } && reply is .Error(_) }
+                assert core.sessions[0].current_revision == 7
+            }
+        }
+    }
+}
+
+test "diagnostic desk: answers for another request or engine never reach the session" {
+    provide { ProductionHost.Unavailable, DiagnosticRig } {
+        let (core, id) = dgs_core(.Operator, false)?
+        for name in ["wrong", "foreign", "stray"] {
+            assert dgs_read(mut core, id, name).outcome == .Refused { code: "internal" }
+            assert decode_server_message_line(take_outbound(mut core, id).lines[0]) is .Error(_)
+        }
+        for name in ["wrong", "foreign"] {
+            assert dgs_hold(mut core, id, name).outcome == .Refused { code: "internal" }
+            assert decode_server_message_line(take_outbound(mut core, id).lines[0]) is .Error(_)
+        }
+        assert dgs_read(mut core, id, "refused").outcome == .Handled
+        assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Rejected { id: "refused", code: "forbidden", .. }
+        assert dgs_hold(mut core, id, "refused").outcome == .Handled
+        assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Rejected { id: "refused", code: "conflict", .. }
+    }
+}
+
+test "diagnostic desk: requests spend the command budget and an unmounted desk says so after the role check" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 2 }, ..test_config() })?
+        let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+        let _ = take_outbound(mut core, id)
+        assert dispatch_managed_line(mut core, id, diagnostics_line("one"), 1).outcome == .Refused { code: "unsupported" }
+        assert dispatch_managed_line(mut core, id, health_alert_line("two", .Unsilence), 1).outcome == .Refused { code: "unsupported" }
+        assert dispatch_managed_line(mut core, id, diagnostics_line("three"), 1).outcome is .RateLimited { .. }
+        assert dispatch_managed_line(mut core, id, health_alert_line("four", .Unsilence), 1).outcome is .RateLimited { .. }
+        for web in [false, true] {
+            let (other, session) = dgs_core(if web { .Admin } else { .Viewer }, web)?
+            let report = dispatch_managed_line(mut other, session, health_alert_line("hold", .Silence { duration_ms: 5 }), 1)
+            assert report.outcome == .Refused { code: "permission_denied" } && !report.authority_invoked
+            assert take_outbound(mut other, session).lines[0].contains("hold")
+        }
+    }
+}
+
+test "diagnostic mount: session lines reach the host, and no page is ever written for the web" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { DiagnosticRig } {
+            let (core, id) = dgs_core(.Operator, false)?
+            assert dispatch_managed_line(mut core, id, diagnostics_line("one"), 1).outcome == .Handled
+            let .DiagnosticsResponse(page) = decode_server_message_line(take_outbound(mut core, id).lines[0]) else { assert false; return }
+            assert page.request_id == "one" && page.subscriber_count == 1
+            assert dispatch_managed_line(mut core, id, health_alert_line("two", .Unsilence), 1).outcome == .Handled
+            let .HealthStatus(status) = decode_server_message_line(take_outbound(mut core, id).lines[0]) else { assert false; return }
+            assert status.request_id == .Some("two") && core.sessions[0].current_revision == 7
+            for role in [freemix.protocol.Role.Admin, .Viewer] {
+                assert (try session_record(.DiagnosticsResponse(page.clone()), role, false)).is_ok()
+                assert (try session_record(.DiagnosticsResponse(page.clone()), role, true)).is_err()
+                assert (try session_record(.HealthStatus(status.clone()), role, true)).is_err()
+            }
+        }
+    }
+}

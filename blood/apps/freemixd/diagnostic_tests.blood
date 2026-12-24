@@ -1,0 +1,148 @@
+namespace freemixd_main
+
+priv fn dgd_output(kind: str, id: u64, state: str) -> DestinationStatus {
+    DestinationStatus { kind: kind.clone(), id, output: .None, state: state.clone(), desired: true, elapsed_ms: 4_000,
+        fault: .Some("rtmp://203.0.113.9/live/secret-key /Users/ana/show.mp4") }
+}
+
+priv fn dgd_value(watch: DiagnosticWatch, rule: freemix.protocol.HealthAlertRule, now: u64) -> Option<i64> {
+    let health = watch.desk.health(now)
+    assert health.is_valid()
+    let .Some(alert) = health.alert(rule) else { return .None }
+    alert.value_milli
+}
+
+priv fn dgd_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role }
+}
+
+test "diagnostic desk: late and skipped frames become rates over one window" {
+    let watch = new_diagnostics()
+    measure_health(mut watch, [], .None, [], 0)
+    let frame: u64 = 0
+    // Every second 30 frames are due: 12 are skipped, 8 run in one late batch.
+    for second in 1..=6 {
+        note_frames(mut watch, 0, 0)
+        for _ in 0..10 {
+            frame += 1
+            note_frames(mut watch, frame, frame)
+        }
+        note_frames(mut watch, frame + 13, frame + 20)
+        frame += 20
+        assert !health_due(watch, second * 1_000 - 1) && health_due(watch, second * 1_000)
+        measure_health(mut watch, [], .None, [], second * 1_000)
+    }
+    assert dgd_value(watch, .FramesDropped, 6_000) == .Some(12_000)
+    assert dgd_value(watch, .FrameLate, 6_000) == .Some(633)
+    // The window starts afresh, so an old stall does not linger.
+    note_frames(mut watch, frame + 1, frame + 1)
+    note_frames(mut watch, frame + 1, frame + 1)
+    assert watch.ran == 1
+    measure_health(mut watch, [], .None, [], 7_000)
+    assert watch.desk.health(7_000).alerts.is_empty()
+}
+
+test "diagnostic desk: outputs and free space raise and clear their alerts" {
+    let watch = new_diagnostics()
+    let bad = [dgd_output("recorder", 1, "failed"), dgd_output("stream", 4, "waiting_to_reconnect"), dgd_output("stream", 5, "congested")]
+    for t in 0..=10 { measure_health(mut watch, bad, .Some(1_000), [], t * 1_000) }
+    assert dgd_value(watch, .OutputFailed, 10_000) == .Some(1_000) && dgd_value(watch, .DiskLow, 10_000) == .Some(1_000_000)
+    assert dgd_value(watch, .StreamReconnecting, 10_000) == .Some(1_000) && dgd_value(watch, .EncoderSaturated, 10_000) == .Some(1_000)
+    measure_health(mut watch, [dgd_output("stream", 5, "live")], .None, [], 11_000)
+    let after = watch.desk.health(11_000)
+    assert after.alerts.len() == 1 && after.alerts[0].rule == .DiskLow && after.alerts[0].value_milli.is_none()
+    measure_health(mut watch, [], .Some(std.u64.MAX), [], 12_000)
+    assert watch.desk.health(12_000).alerts.is_empty()
+}
+
+test "diagnostic desk: source clocks are read from the running loops and a replaced one starts over" {
+    let clock = mic_clock(freemix.io.MacAudioFormat { sample_rate: 44_100, channels: 1 }, freemix.types.FPS_2997, 1)?
+    let status = FeedStatus { input: 3, kind: "camera_helper", generation: 2, dropped: 5 }
+    let first = sync_reading(status, .Capture, clock.left)
+    assert first.sample.is_valid() && first.sample.state == .Priming && first.sample.input_rate_hz == 44_100
+    assert first.sample.output_rate_hz == 48_000 && first.sample.target_us > 33_000 && first.sample.buffer_us == 0
+    assert first.sample.picture_drops == 5 && first.sample.restarts == 1 && !first.limited
+    let _ = clock.left.push_stamped(Vec.filled(4_410, 0.0f32), 0)
+    let filled = sync_reading(status, .Capture, clock.left)
+    assert filled.sample.buffer_us == 100_000
+    let watch = new_diagnostics()
+    measure_health(mut watch, [], .None, [filled], 0)
+    let slipped = filled
+    slipped.sample.resyncs += 1
+    assert sync_samples(watch.marks, [slipped])[0].state == .Recovering
+    assert sync_samples(watch.marks, [filled])[0].state == filled.sample.state
+    let replaced = slipped
+    replaced.generation += 1
+    assert !sync_slipped(watch.marks, replaced)
+    let stuck = filled
+    stuck.limited = true
+    for t in 1..=11 { measure_health(mut watch, [], .None, [stuck], t * 1_000) }
+    assert dgd_value(watch, .SyncDegraded, 11_000) == .Some(1_000)
+}
+
+test "diagnostic desk: the daemon answers from its own state without any provider text" {
+    provide { freemix.auth.AuthGate.Memory } {
+        let core = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo())
+        let live = new_media()
+        live.disk.available = .Some(1_000)
+        let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+        defer { let _ = std.sync.Mutex.into_inner(move health) }
+        watch_health(media, health, 1, 1, 1_000)
+        // Not due again yet, but the frames still count.
+        watch_health(media, health, 2, 4, 1_100)
+        assert (health.with { w => w.ran }) == 3
+        let ask = freemix.protocol.DiagnosticsRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "read" }
+        let .Ok(page) = read_health(media, health, core, dgd_caller(.Viewer), ask, 1_200) else { assert false; return }
+        assert page.health.uptime_ms == 200 && page.health.alerts.len() == 1 && page.health.alerts[0].rule == .DiskLow
+        let web = freemix.ingress.CallerContext { web: true, ..dgd_caller(.Admin) }
+        assert read_health(media, health, core, web, ask, 1_200) is .Err(.Rejected { code: "forbidden", .. })
+        let hold = freemix.protocol.HealthAlertRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "hold",
+            rule: .DiskLow, action: .Silence { duration_ms: 60_000 } }
+        assert change_health(health, core, dgd_caller(.Viewer), hold, 1_300).is_err()
+        assert change_health(health, core, dgd_caller(.Operator), hold, 1_300) is .Ok(s) && s.health.silences.len() == 1
+        let sample = freemix.control.DiagnosticMedia {
+            streams: [stream_sample(dgd_output("stream", 4, "live"))], recorders: [recorder_sample(dgd_output("recorder", 1, "failed"))] }
+        let desk = freemix.control.HealthDesk.new(0)
+        let .Ok(full) = freemix.control.read_diagnostics(core, desk, dgd_caller(.Viewer), ask, sample, 5) else { assert false; return }
+        let line = freemix.protocol.encode_server_line(.DiagnosticsResponse(full))?
+        assert line.contains("stream-4") && line.contains("recorder-1")
+        for secret in ["203.0", "secret", "rtmp", "/Users"] { assert !line.contains(secret) }
+    }
+}
+
+test "diagnostic mount: the serving ticker measures and the mounted desk answers with live state" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        let live = new_media()
+        live.disk.available = .Some(1_000)
+        let ask = freemix.protocol.DiagnosticsRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "read" }
+        let hold = freemix.protocol.HealthAlertRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "hold",
+            rule: .DiskLow, action: .Acknowledge { duration_ms: 60_000 } }
+        provide { DaemonControlLayer(core, move live), ProgressQueue.Live, DaemonTicker(timeline.Timebase.new(30, 1)?, 5_000, 0, 0) } {
+            let viewer = dgd_caller(.Viewer)
+            // Nothing is measured before the first wake.
+            let .Some(.Ok(before)) = freemix.server.ProductionHost.diagnostics(viewer, ask, 5_000) else { return assert false }
+            assert before.health.alerts.is_empty() && before.health.uptime_ms == 0
+            let revision = DaemonMaintenance.revision()
+            assert http.Ticker.on_tick(5_034) is .Continue
+            let .Some(.Ok(page)) = freemix.server.ProductionHost.diagnostics(viewer, ask, 5_040) else { return assert false }
+            assert page.health.uptime_ms == 40 && page.health.alerts.len() == 1 && page.health.alerts[0].rule == .DiskLow
+            assert page.engine == core.engine_identity() && page.current_revision == revision
+            assert freemix.server.ProductionHost.health_alert(viewer, hold, 5_050) is .Some(.Err(.Rejected { code: "forbidden", .. }))
+            let web = freemix.ingress.CallerContext { web: true, ..dgd_caller(.Admin) }
+            assert freemix.server.ProductionHost.diagnostics(web, ask, 5_050) is .Some(.Err(.Rejected { code: "forbidden", .. }))
+            assert freemix.server.ProductionHost.health_alert(web, hold, 5_050) is .Some(.Err(.Rejected { code: "forbidden", .. }))
+            let .Some(.Ok(held)) = freemix.server.ProductionHost.health_alert(dgd_caller(.Operator), hold, 5_050) else { return assert false }
+            assert held.server == core.server && held.health.alerts[0].acknowledged_until_ms == .Some(60_050)
+            // Wakes between frames keep measuring too.
+            assert http.Ticker.on_tick(6_034) is .Continue
+            assert http.Ticker.on_tick(6_035) is .Continue
+            let .Some(.Ok(later)) = freemix.server.ProductionHost.diagnostics(viewer, ask, 6_040) else { return assert false }
+            assert later.health.alerts.any { a => a.rule == .DiskLow && a.value_milli == .Some(1_000_000) }
+            assert DaemonMaintenance.revision() == revision
+        }
+    }
+}

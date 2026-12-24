@@ -292,6 +292,17 @@ priv fn diagnostics_line(request_id: str) -> str {
     ))
 }
 
+priv fn health_alert_line(request_id: str, action: freemix.protocol.HealthAlertAction) -> str {
+    encode_client_or_fail(freemix.protocol.ClientMessage.HealthAlertRequest(
+        freemix.protocol.HealthAlertRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            rule: .DiskLow,
+            action,
+        },
+    ))
+}
+
 priv fn thumbnail_subscription_line() -> str {
     encode_client_or_fail(freemix.protocol.ClientMessage.InputThumbnailSubscription(
         freemix.protocol.InputThumbnailSubscription { enabled: true },

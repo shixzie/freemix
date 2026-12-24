@@ -1,0 +1,139 @@
+namespace freemix.control
+
+priv fn dgc_sample(rule: freemix.protocol.HealthAlertRule, milli: i64) -> HealthSample {
+    HealthSample { cpu_permille: .Some(300), readings: [HealthReading { rule, milli }] }
+}
+
+priv fn dgc_kinds(desk: HealthDesk, now: u64) -> Vec<freemix.protocol.HealthNotificationKind> {
+    let health = desk.health(now)
+    assert health.is_valid()
+    health.notifications.map { n => n.kind }
+}
+
+priv fn dgc_ask(id: str) -> freemix.protocol.DiagnosticsRequest {
+    freemix.protocol.DiagnosticsRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone() }
+}
+
+priv fn dgc_alert(action: freemix.protocol.HealthAlertAction) -> freemix.protocol.HealthAlertRequest {
+    freemix.protocol.HealthAlertRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "alert",
+        rule: .DiskLow, action }
+}
+
+test "diagnostic desk: a rule fires after its hold and clears only past its band" {
+    let desk = HealthDesk.new(1_000)
+    for t in 0..5 { desk.observe(dgc_sample(.FrameLate, 300), 1_000 + t * 1_000) }
+    assert desk.health(5_000).alerts.is_empty()
+    desk.observe(dgc_sample(.FrameLate, 260), 6_000)
+    let alert = desk.health(6_000).alerts[0]
+    assert alert.rule == .FrameLate && alert.since_ms == 5_000 && alert.value_milli == .Some(260)
+    desk.observe(dgc_sample(.FrameLate, 100), 7_000)
+    assert desk.health(7_000).alerts.len() == 1
+    desk.observe(dgc_sample(.FrameLate, 50), 8_000)
+    assert desk.health(8_000).alerts.is_empty()
+    assert dgc_kinds(desk, 8_000) == [freemix.protocol.HealthNotificationKind.Firing, .Resolved]
+}
+
+test "diagnostic desk: a gap restarts a hold, and stale readings vanish while the alert stays" {
+    let desk = HealthDesk.new(0)
+    desk.observe(dgc_sample(.FramesDropped, 2_000), 0)
+    desk.observe(dgc_sample(.FramesDropped, 2_000), 60_000)
+    assert desk.health(60_000).alerts.is_empty()
+    // A reading that is missing cannot prove the hold either.
+    desk.observe(HealthSample {}, 61_000)
+    desk.observe(dgc_sample(.FramesDropped, 2_000), 63_500)
+    assert desk.health(63_500).alerts.is_empty()
+    desk.observe(dgc_sample(.DiskLow, 5), 64_000)
+    let now = desk.health(69_000)
+    assert now.alerts[0].value_milli == .Some(5) && now.cpu_permille == .Some(300) && now.gpu_permille.is_none()
+    let later = desk.health(69_001)
+    assert later.alerts.len() == 1 && later.alerts[0].value_milli.is_none() && later.cpu_permille.is_none()
+    desk.observe(HealthSample { cpu_permille: .Some(1_001) }, 70_000)
+    let blind = desk.health(70_000)
+    assert blind.is_valid() && blind.alerts.len() == 1 && blind.alerts[0].value_milli.is_none() && blind.cpu_permille.is_none()
+}
+
+test "diagnostic desk: silences hold announcements back and acknowledgements end in a reminder" {
+    let desk = HealthDesk.new(0)
+    assert !desk.act(.DiskLow, .Acknowledge { duration_ms: 10 }, 0)
+    assert desk.act(.DiskLow, .Silence { duration_ms: 2_000 }, 0)
+    desk.observe(dgc_sample(.DiskLow, 5), 1_000)
+    assert desk.health(1_000).silences.len() == 1 && desk.health(1_000).alerts.len() == 1 && dgc_kinds(desk, 1_000).is_empty()
+    // It ran out, though nothing has been measured since.
+    assert desk.health(2_000).silences.is_empty() && desk.health(2_000).is_valid()
+    desk.observe(dgc_sample(.DiskLow, 5), 2_000)
+    assert dgc_kinds(desk, 2_000) == [freemix.protocol.HealthNotificationKind.Firing]
+    assert desk.act(.DiskLow, .Acknowledge { duration_ms: 1_000 }, 2_500)
+    assert desk.health(2_500).alerts[0].acknowledged_until_ms == .Some(3_500)
+    assert desk.health(3_500).alerts[0].acknowledged_until_ms.is_none() && desk.health(3_500).is_valid()
+    desk.observe(dgc_sample(.DiskLow, 5), 4_000)
+    assert dgc_kinds(desk, 4_000) == [freemix.protocol.HealthNotificationKind.Firing, .Reminder]
+    // Unsilencing announces at once. A clock that steps back changes nothing.
+    desk.observe(dgc_sample(.DiskLow, 5_000_000_000_000), 5_000)
+    assert desk.act(.DiskLow, .Silence { duration_ms: 86_400_000 }, 5_000)
+    desk.observe(dgc_sample(.DiskLow, 5), 4_500)
+    assert desk.act(.DiskLow, .Unsilence, 5_000) && desk.act(.DiskLow, .Unsilence, 5_000)
+    assert dgc_kinds(desk, 0) == [freemix.protocol.HealthNotificationKind.Firing, .Reminder, .Resolved, .Firing]
+}
+
+test "diagnostic desk: the record of notifications is bounded and stays in order" {
+    let desk = HealthDesk.new(0)
+    for t in 0..40 { desk.observe(dgc_sample(.OutputFailed, if t % 2 == 0 { 1_000 } else { 0 }), t * 1_000) }
+    let health = desk.health(39_000)
+    assert health.is_valid() && health.notifications.len() == freemix.protocol.MAX_HEALTH_NOTIFICATIONS
+    assert health.notifications[15].sequence == 40 && health.notifications[15].kind == .Resolved
+}
+
+test "diagnostic desk: native roles read the page and only operators and administrators change alerts" {
+    provide { freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_config(ControlConfig.demo())
+        let desk = HealthDesk.new(0)
+        desk.observe(dgc_sample(.DiskLow, 5), 1_000)
+        let media = DiagnosticMedia { recorders: [co_recorder(1, .Recording, 3_000)], streams: [co_stream(4, .Live, 5_000)] }
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin] {
+            let caller = pc_caller(role)
+            let .Ok(page) = read_diagnostics(core, desk, caller, dgc_ask("read"), media, 1_500) else { assert false; return }
+            assert (try page.validate()).is_ok() && page.request_id == "read" && page.health.uptime_ms == 1_500
+            assert page.engine == core.engine_identity() && page.oldest_retained_revision.is_none()
+            assert (page.production_clocks.any { c => c.name == "recorder-1" && c.value_ms == .Some(3_000) })
+            assert (page.production_clocks.any { c => c.name == "stream-4" && c.state == .Live })
+            let changed = submit_health_alert(core, mut desk, caller, dgc_alert(.Acknowledge { duration_ms: 500 }), 1_500)
+            if role is .Operator | .Admin {
+                assert changed is .Ok(status) && status.request_id == .Some("alert") && (try status.validate()).is_ok()
+            } else { assert changed is .Err(.Rejected { id: "alert", code: "forbidden", .. }) }
+        }
+        let op = pc_caller(.Admin)
+        for caller in [freemix.ingress.CallerContext { web: true, ..op }, freemix.ingress.CallerContext { principal_id: 0, ..op },
+            freemix.ingress.CallerContext { session_id: 0, ..op }] {
+            assert read_diagnostics(core, desk, caller, dgc_ask("read"), media, 1_500) is .Err(.Rejected { code: "forbidden", .. })
+            assert submit_health_alert(core, mut desk, caller, dgc_alert(.Unsilence), 1_500) is .Err(.Rejected { code: "forbidden", .. })
+        }
+        assert submit_health_alert(core, mut desk, op, dgc_alert(.Silence { duration_ms: 0 }), 1_500) is .Err(.Rejected { code: "invalid_command", .. })
+        let quiet = HealthDesk.new(0)
+        assert submit_health_alert(core, mut quiet, op, dgc_alert(.Acknowledge { duration_ms: 5 }), 1) is .Err(.Rejected { code: "conflict", .. })
+        assert core.revision() == 0
+    }
+}
+
+test "diagnostic desk: the largest page still fits one line" {
+    provide { freemix.auth.AuthGate.Memory } {
+        let show = freemix.engine.ShowState.demo()
+        let ids: Vec<u64> = []
+        for id in 1..=255 { ids.push(id) }
+        let long = "n".repeat(56)
+        let saved = ids.map { id => freemix.model.ProductionClock { id, name: "${long}${id}", kind: .ShowElapsed } }
+        show.clocks = freemix.engine.restore_production_clocks(saved, [])
+        let core = ControlCore.from_config(ControlConfig.demo().with_initial_show(show))
+        let row = freemix.protocol.SourceSyncSample { input: freemix.protocol.WireInputId { value: std.u64.MAX }, kind: .ScreenCapture,
+            state: .Recovering, input_rate_hz: 768_000, output_rate_hz: 768_000, drift_mppm: -1_000_000_000, correction_mppm: -1_000_000_000,
+            buffer_us: std.u64.MAX, target_us: std.u64.MAX, resyncs: std.u64.MAX, underruns: std.u64.MAX, overruns: std.u64.MAX,
+            picture_drops: std.u64.MAX, picture_repeats: std.u64.MAX, restarts: std.u64.MAX }
+        let sync = ids.map { _ => row }
+        sync.push(freemix.protocol.SourceSyncSample { input_rate_hz: 0, ..row })
+        let .Ok(page) = read_diagnostics(core, HealthDesk.new(0), pc_caller(.Viewer), dgc_ask("big"), DiagnosticMedia { sync }, 1) else {
+            assert false
+            return
+        }
+        assert page.source_sync.len() == freemix.protocol.MAX_SOURCE_SYNC_SAMPLES && page.production_clocks.len() > 100
+        assert (try freemix.protocol.encode_server_line(.DiagnosticsResponse(page))).is_ok()
+    }
+}

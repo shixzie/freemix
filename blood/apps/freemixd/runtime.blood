@@ -41,6 +41,8 @@ pub service DaemonMaintenance {
     fn meter_sample() -> Option<freemix.protocol.ServerMessage>
     fn availability_sample() -> Option<freemix.protocol.ServerMessage>
     fn service_media(draining: bool) -> bool
+    /// Every wake, after the frames `first..=last` it ran; (0, 0) for none.
+    fn observe_health(first: u64, last: u64, now_ms: u64)
 }
 
 /// Production single-writer authority layer over a recovered/created
@@ -55,6 +57,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     let delay_answers: std.sync.Mutex<freemix.control.LiveDelayReceipts> = delay_receipts(initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
+    let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
 
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
@@ -172,6 +175,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult> {
         state.with { core => .Some(restart_processor_show(media, core, caller, request)) }
+    }
+
+    fn diagnostics(caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>> {
+        state.with { core => .Some(read_health(media, health, core, caller, request, now_ms)) }
+    }
+
+    fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>> {
+        state.with { core => .Some(change_health(health, core, caller, request, now_ms)) }
     }
 
     fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
@@ -397,6 +410,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn service_media(draining: bool) -> bool {
         media.with { mut live => MediaDriver.service_io(mut live, draining) }
     }
+
+    fn observe_health(first: u64, last: u64, now_ms: u64) { watch_health(media, health, first, last, now_ms) }
 }
 
 @derive(Copy, Eq)
@@ -570,6 +585,7 @@ pub layer DaemonTicker(
             }
             if DaemonMaintenance.progress() is .Some(work) { ProgressQueue.offer(work) }
         }
+        DaemonMaintenance.observe_health(first, last, now_ms)
         if tick_should_stop(elapsed, stop_after_ms) { .Stop } else { .Continue }
     }
 }
