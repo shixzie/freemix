@@ -1,0 +1,444 @@
+namespace freemix.titles
+
+// Syllables of the other scripts that descend from Brahmi: six of India, then
+// Khmer and Myanmar. Every glyph gets a place in its syllable and the glyphs
+// are sorted by it, before the face's own rules choose their forms.
+
+const MODEL_NONE: u8 = 0
+/// Devanagari, Gujarati, and Tamil, in `shape_indic.blood`.
+const MODEL_FIRST: u8 = 1
+const MODEL_INDIC: u8 = 2
+const MODEL_KHMER: u8 = 3
+const MODEL_MYANMAR: u8 = 4
+
+// Places in a syllable, in written order.
+const PLACE_REPH: u8 = 1
+const PLACE_PRE_VOWEL: u8 = 2
+const PLACE_PRE: u8 = 3
+const PLACE_BASE: u8 = 4
+const PLACE_AFTER_MAIN: u8 = 5
+const PLACE_BEFORE_SUB: u8 = 7
+const PLACE_BELOW: u8 = 8
+const PLACE_AFTER_SUB: u8 = 9
+const PLACE_POST: u8 = 11
+const PLACE_AFTER_POST: u8 = 12
+const PLACE_SIGN: u8 = 14
+
+const KHMER_RO: u32 = 0x179A
+const MALAYALAM_REPH: u32 = 0xD4E
+
+fn syllable_model(script: u64) -> u8 {
+    if is_syllabic(script) { return MODEL_FIRST }
+    if script == layout_tag("khmr") { return MODEL_KHMER }
+    if script == layout_tag("mymr") { return MODEL_MYANMAR }
+    if modern_tag(script) != 0 { MODEL_INDIC } else { MODEL_NONE }
+}
+
+/// The tag of rules written for the current shaping model. Faces that only
+/// have the older kind expect another glyph order, so they are left alone.
+fn modern_tag(script: u64) -> u64 {
+    if script == layout_tag("beng") { return layout_tag("bng2") }
+    if script == layout_tag("guru") { return layout_tag("gur2") }
+    if script == layout_tag("orya") { return layout_tag("ory2") }
+    if script == layout_tag("telu") { return layout_tag("tel2") }
+    if script == layout_tag("knda") { return layout_tag("knd2") }
+    if script == layout_tag("mlym") { return layout_tag("mlm2") }
+    if script == layout_tag("mymr") { return layout_tag("mym2") }
+    0
+}
+
+/// What a character does in a syllable, and its place when that is fixed.
+fn brahmic_part(ch: u32) -> (u8, u8) {
+    let other = (ROLE_NONE, 0u8)
+    // The dotted circle carries signs that have no letter.
+    if ch == 0x25CC { return (ROLE_LETTER, 0u8) }
+    if ch >= 0x1780 && ch <= 0x17DD {
+        if ch <= 0x17A2 { return (ROLE_CONSONANT, 0u8) }
+        if ch <= 0x17B3 { return (ROLE_LETTER, 0u8) }
+        if ch >= 0x17C1 && ch <= 0x17C3 { return (ROLE_PRE_VOWEL, PLACE_PRE_VOWEL) }
+        return if ch == 0x17D2 { (ROLE_VIRAMA, 0u8) } else { other }
+    }
+    if ch >= 0x1000 && ch <= 0x109F { return (myanmar_role(ch), 0u8) }
+    let block = ch / 128 * 128
+    let at = ch % 128
+    let beng = block == 0x980
+    let guru = block == 0xA00
+    let orya = block == 0xB00
+    let telu = block == 0xC00
+    let knda = block == 0xC80
+    let mlym = block == 0xD00
+    if !beng && !guru && !orya && !telu && !knda && !mlym { return other }
+    if ch == MALAYALAM_REPH { return (ROLE_REPH, PLACE_REPH) }
+    if ch == 0x980 || ch == 0x9CE || ch == 0x9FC || ch == 0xA72 || ch == 0xA73 || ch == 0xCF1 || ch == 0xCF2 { return (ROLE_LETTER, 0u8) }
+    if mlym && ((at >= 0x54 && at <= 0x56) || at == 0x5F || (at >= 0x7A && at <= 0x7F)) { return (ROLE_LETTER, 0u8) }
+    if at <= 3 || ch == 0xC04 || ch == 0x9FE || ch == 0xA51 || ch == 0xA70 || ch == 0xA71 { return (ROLE_MODIFIER, PLACE_SIGN) }
+    if (at >= 0x05 && at <= 0x14) || at == 0x60 || at == 0x61 { return (ROLE_LETTER, 0u8) }
+    if (at >= 0x15 && at <= 0x39) || ch == 0xD3A || (!mlym && at >= 0x58 && at <= 0x5F) { return (ROLE_CONSONANT, 0u8) }
+    if ch == 0x9F0 || ch == 0x9F1 || ch == 0xB71 { return (ROLE_CONSONANT, 0u8) }
+    if at == 0x4D { return (ROLE_VIRAMA, 0u8) }
+    let leads = ((beng || guru) && at == 0x3F) || (beng && at == 0x48) || ((beng || orya) && at == 0x47) || (mlym && at >= 0x46 && at <= 0x48)
+    if leads { return (ROLE_PRE_VOWEL, PLACE_PRE_VOWEL) }
+    if !((at >= 0x3E && at <= 0x4C) || (at >= 0x55 && at <= 0x57) || at == 0x62 || at == 0x63) { return other }
+    let below = (at >= 0x41 && at <= 0x44) || at == 0x62 || at == 0x63
+    let place = PLACE_AFTER_POST
+    if (beng || orya) && below { place = PLACE_AFTER_SUB }
+    if orya && (at == 0x3F || at == 0x55 || at == 0x56) { place = PLACE_AFTER_MAIN }
+    if telu { place = if at == 0x43 || at == 0x44 { PLACE_AFTER_SUB } else { PLACE_BEFORE_SUB } }
+    if knda { place = if at == 0x43 || at == 0x44 || at == 0x55 || at == 0x56 { PLACE_AFTER_SUB } else { PLACE_BEFORE_SUB } }
+    (ROLE_VOWEL, place)
+}
+
+fn myanmar_role(ch: u32) -> u8 {
+    if ch <= 0x1020 || ch == 0x103F || ch == 0x1050 || ch == 0x1051 || (ch >= 0x105A && ch <= 0x105D) || ch == 0x1061
+        || ch == 0x1065 || ch == 0x1066 || (ch >= 0x106E && ch <= 0x1070) || (ch >= 0x1075 && ch <= 0x1081) || ch == 0x108E {
+        return ROLE_CONSONANT
+    }
+    if ch <= 0x102A || (ch >= 0x1052 && ch <= 0x1055) { return ROLE_LETTER }
+    if ch == 0x1031 || ch == 0x1084 { return ROLE_PRE_VOWEL }
+    if ch == 0x1039 { ROLE_VIRAMA } else { ROLE_NONE }
+}
+
+fn role_in(model: u8, ch: u32) -> u8 {
+    if model == MODEL_NONE { return ROLE_NONE }
+    if model == MODEL_FIRST { syllable_role(ch) } else { brahmic_part(ch).0 }
+}
+
+/// Whether two clusters belong to one syllable, `joiner` standing between them.
+fn cluster_continues(model: u8, before: TextCluster, after: TextCluster, joiner: u8) -> bool {
+    if model == MODEL_NONE || joiner == ZWNJ_BEFORE { return false }
+    if model == MODEL_FIRST { return syllable_continues(before, after) }
+    if script_of(before.base) != script_of(after.base) { return false }
+    let next = brahmic_part(after.base).0
+    if before.base == MALAYALAM_REPH { return before.marks.is_empty() && next == ROLE_CONSONANT }
+    // A joiner before the virama keeps a leading ra from turning into a reph.
+    if next == ROLE_VIRAMA { return joiner == ZWJ_BEFORE && brahmic_part(before.base).0 == ROLE_CONSONANT }
+    let last = if before.marks.is_empty() { before.base } else { before.marks[before.marks.len() - 1] }
+    if brahmic_part(last).0 != ROLE_VIRAMA { return false }
+    next == ROLE_CONSONANT || (next == ROLE_LETTER && model == MODEL_KHMER)
+}
+
+/// Vowel signs written on more than one side of a letter, as their parts.
+fn split_signs(model: u8, cluster: TextCluster) -> TextCluster {
+    if model == MODEL_FIRST { return split_vowels(cluster) }
+    let out = cluster.clone()
+    out.marks = []
+    for mark in cluster.marks {
+        if model == MODEL_KHMER && ((mark >= 0x17BE && mark <= 0x17C0) || mark == 0x17C4 || mark == 0x17C5) {
+            // The face turns the sign itself into what stays on the right.
+            out.marks.push(0x17C1)
+            out.marks.push(mark)
+            continue
+        }
+        let left = mark
+        let right: Vec<u32> = []
+        while model == MODEL_INDIC && canonical_step(left) is .Some(step) {
+            if step.1 == 0 { break }
+            left = step.0
+            right.push(step.1)
+        }
+        out.marks.push(left)
+        for i in 0..right.len() { out.marks.push(right[right.len() - 1 - i]) }
+    }
+    out
+}
+
+fn SubstRun.open_model(mut r: SubstRun, data: [u8], face: LayoutFace, plan: ShapePlan) {
+    if plan.model == MODEL_FIRST {
+        r.open_syllables(data, face, plan)
+        return
+    }
+    if plan.model == MODEL_NONE || !r.spend(r.items.len()) { return }
+    let out: Vec<ShapeItem> = Vec.with_capacity<ShapeItem>(r.items.len())
+    let at: u64 = 0
+    while at < r.items.len() {
+        let end = group_end(r.items, at)
+        if plan.model == MODEL_KHMER { r.open_khmer(at, end, mut out) }
+        else if plan.model == MODEL_MYANMAR { r.open_myanmar(at, end, mut out) }
+        else { r.open_indic(data, face, plan, at, end, mut out) }
+        at = end
+    }
+    r.items = move out
+}
+
+/// Adds the glyphs from `at` to `end` in the order of their places.
+fn SubstRun.sort_places(r: SubstRun, at: u64, end: u64, mut out: Vec<ShapeItem>) {
+    let ranked: Vec<(u64, ShapeItem)> = Vec.with_capacity<(u64, ShapeItem)>(end - at)
+    for i in at..end { ranked.push((r.items[i].place.to_u64() * 65_536 + i - at, r.items[i])) }
+    ranked.sort_by_key { x => x.0 }
+    for x in ranked { out.push(x.1) }
+}
+
+/// Finds the main consonant from the end: the last one that the face does not
+/// hang below or put after another.
+fn SubstRun.open_indic(
+    mut r: SubstRun, data: [u8], face: LayoutFace, plan: ShapePlan, at: u64, end: u64, mut out: Vec<ShapeItem>,
+) {
+    let telugu = plan.script == layout_tag("telu")
+    let start = at
+    if r.items[at].ch == MALAYALAM_REPH && end - at > 1 {
+        start = at + 1
+    } else if end - at > 2 && plan.script != layout_tag("mlym") {
+        let ra = r.items[at]
+        let virama = r.items[at + 1]
+        let next = r.items[at + 2]
+        // Telugu writes its reph only where a joiner asks for it.
+        let asked: u8 = if telugu { ZWJ_BEFORE } else { 0 }
+        let leads = ra.role == ROLE_CONSONANT && (ra.ch % 128 == 0x30 || ra.ch == 0x9F0) && virama.role == ROLE_VIRAMA
+            && virama.joiner == 0 && next.role == ROLE_CONSONANT && next.joiner == asked
+        if leads && r.pair_joins(data, face, plan.reph, ra, virama) { start = at + 2 }
+    }
+    let main: Option<u64> = .None
+    let below = false
+    let i = end
+    while i > start {
+        i -= 1
+        let item = r.items[i]
+        if item.role != ROLE_CONSONANT && item.role != ROLE_LETTER { continue }
+        main = .Some(i)
+        if i == start || item.role == ROLE_LETTER || r.items[i - 1].role != ROLE_VIRAMA { break }
+        let virama = r.items[i - 1]
+        let place: u8 = 0
+        if r.pair_joins(data, face, plan.below, virama, item) || r.pair_joins(data, face, plan.vatu, virama, item) {
+            place = PLACE_BELOW
+        } else if r.pair_joins(data, face, plan.post, virama, item) || r.pair_joins(data, face, plan.pre, virama, item) {
+            place = PLACE_POST
+        }
+        // Letters after the main one stand after those below it.
+        if place == 0 || (place == PLACE_POST && below) { break }
+        r.items[i].place = place
+        below = below || place == PLACE_BELOW
+        if item.joiner == ZWJ_BEFORE { break }
+    }
+    let .Some(found) = main else {
+        for k in at..end { out.push(r.items[k]) }
+        return
+    }
+    for k in at..start { r.items[k].place = PLACE_REPH }
+    let last: u8 = 0
+    // The last place that is not a leading vowel's, for a virama typed after one.
+    let body: u8 = 0
+    let settled = found
+    for k in start..end {
+        let role = r.items[k].role
+        let place = r.items[k].place
+        if k == found { place = PLACE_BASE }
+        else if role == ROLE_CONSONANT || role == ROLE_LETTER {
+            if k < found { place = PLACE_PRE }
+        } else if role == ROLE_VOWEL || role == ROLE_PRE_VOWEL || role == ROLE_MODIFIER {
+            place = brahmic_part(r.items[k].ch).1
+            if k < found { place = std.num.min(place, PLACE_PRE) }
+        } else { place = if role == ROLE_VIRAMA && last == PLACE_PRE_VOWEL { body } else { last } }
+        r.items[k].place = place
+        if place != PLACE_SIGN {
+            last = place
+            if place != PLACE_PRE_VOWEL { body = place }
+        }
+        // What stands before a later consonant, such as its virama, goes with it.
+        if k > found && role == ROLE_CONSONANT {
+            for j in settled + 1..k { if r.items[j].place < PLACE_SIGN { r.items[j].place = place } }
+            settled = k
+        } else if k > found && (role == ROLE_VOWEL || role == ROLE_PRE_VOWEL) { settled = k }
+    }
+    let first = out.len()
+    r.sort_places(at, end, mut out)
+    let half = if telugu || plan.script == layout_tag("knda") { MASK_HALF } else { MASK_HALF | MASK_BELOW }
+    let passed = false
+    let moved = false
+    for k in first..out.len() {
+        let place = out[k].place
+        if place == PLACE_REPH { out[k].mask = out[k].mask | MASK_REPH }
+        else if place == PLACE_BASE && !passed { passed = true }
+        else if !passed { out[k].mask = out[k].mask | half }
+        else {
+            out[k].mask = out[k].mask | MASK_BELOW | MASK_ABOVE | MASK_POST
+            if !moved && k + 1 < out.len() && out[k].role == ROLE_VIRAMA && out[k + 1].role == ROLE_CONSONANT {
+                let virama = out[k]
+                let next = out[k + 1]
+                if r.pair_joins(data, face, plan.pre, virama, next) {
+                    moved = true
+                    out[k].mask = out[k].mask | MASK_PREBASE
+                    out[k + 1].mask = out[k + 1].mask | MASK_PREBASE
+                }
+            }
+        }
+    }
+}
+
+/// Moves leading vowels, and a ro below the letter, to the front.
+fn SubstRun.open_khmer(r: SubstRun, at: u64, end: u64, mut out: Vec<ShapeItem>) {
+    if r.items[at].role != ROLE_CONSONANT && r.items[at].role != ROLE_LETTER {
+        for i in at..end { out.push(r.items[i]) }
+        return
+    }
+    let after = MASK_BELOW | MASK_ABOVE | MASK_POST
+    let ro: Vec<ShapeItem> = []
+    let rest: Vec<ShapeItem> = [r.items[at]].to_vec()
+    let below: u64 = 0
+    let i = at + 1
+    while i < end {
+        let item = r.items[i]
+        item.mask = item.mask | after | (if ro.is_empty() { 0u64 } else { MASK_AFTER_RO })
+        if item.role == ROLE_PRE_VOWEL {
+            out.push(item)
+            i += 1
+            continue
+        }
+        if item.role == ROLE_VIRAMA && i + 1 < end && below < 3 {
+            below += 1
+            if r.items[i + 1].ch == KHMER_RO && ro.is_empty() {
+                let next = r.items[i + 1]
+                ro.push(ShapeItem { mask: item.mask | MASK_PREBASE, ..item })
+                ro.push(ShapeItem { mask: next.mask | after | MASK_PREBASE, ..next })
+                below = 3
+                i += 2
+                continue
+            }
+        }
+        rest.push(item)
+        i += 1
+    }
+    for item in ro { out.push(item) }
+    for item in rest { out.push(item) }
+}
+
+/// Puts the vowel e and the ra that wraps its letter first, and a kinzi after
+/// the letter it sits on.
+fn SubstRun.open_myanmar(mut r: SubstRun, at: u64, end: u64, mut out: Vec<ShapeItem>) {
+    let first = r.items[at].ch
+    let kinzi = end - at > 3 && (first == 0x1004 || first == 0x101B || first == 0x105A) && r.items[at + 1].ch == 0x103A
+        && r.items[at + 2].role == ROLE_VIRAMA && r.items[at + 3].role == ROLE_CONSONANT
+    let base = if kinzi { at + 3 } else { at }
+    if r.items[base].role != ROLE_CONSONANT && r.items[base].role != ROLE_LETTER {
+        for i in at..end { out.push(r.items[i]) }
+        return
+    }
+    for i in at..base { r.items[i].place = PLACE_AFTER_MAIN }
+    r.items[base].place = PLACE_BASE
+    let place = PLACE_AFTER_MAIN
+    for i in base + 1..end {
+        let ch = r.items[i].ch
+        let under = ch == 0x102F || ch == 0x1030 || ch == 0x1058 || ch == 0x1059
+        let nasal = ch == 0x1032 || ch == 0x1036
+        if ch == 0x103C { r.items[i].place = PLACE_PRE }
+        else if r.items[i].role == ROLE_PRE_VOWEL { r.items[i].place = PLACE_PRE_VOWEL }
+        else if nasal && place == PLACE_BELOW { r.items[i].place = PLACE_BEFORE_SUB }
+        else {
+            if place == PLACE_AFTER_MAIN && under { place = PLACE_BELOW }
+            else if place == PLACE_BELOW && !under { place = PLACE_AFTER_SUB }
+            r.items[i].place = place
+        }
+    }
+    r.sort_places(at, end, mut out)
+}
+
+/// Moves one glyph to position `to`, counted without it.
+fn move_item(mut v: Vec<ShapeItem>, from: u64, to: u64) {
+    let item = v[from]
+    let i = from
+    while i < to {
+        v[i] = v[i + 1]
+        i += 1
+    }
+    while i > to {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[to] = item
+}
+
+/// Settles the leading vowel, the reph, and a ra written first, once the face
+/// has chosen its forms and it is known which viramas still show.
+fn SubstRun.close_model(mut r: SubstRun, plan: ShapePlan) {
+    if plan.model == MODEL_FIRST { r.close_syllables(plan.script) }
+    if plan.model != MODEL_INDIC || !r.spend(r.items.len()) { return }
+    let out: Vec<ShapeItem> = Vec.with_capacity<ShapeItem>(r.items.len())
+    let at: u64 = 0
+    while at < r.items.len() {
+        let end = group_end(r.items, at)
+        let v: Vec<ShapeItem> = []
+        for i in at..end { v.push(r.items[i]) }
+        close_indic(mut v, plan.script)
+        let opens = if at == 0 { r.opens } else { script_of(r.items[at - 1].ch) == 0 }
+        if opens && v[0].role == ROLE_PRE_VOWEL { v[0].mask = v[0].mask | MASK_INITIAL }
+        for item in v { out.push(item) }
+        at = end
+    }
+    r.items = move out
+}
+
+fn close_indic(mut v: Vec<ShapeItem>, script: u64) {
+    let n = v.len()
+    let base: u64 = 0
+    while base < n && v[base].place < PLACE_BASE { base += 1 }
+    if base == n { return }
+    let malayalam = script == layout_tag("mlym")
+    // A ra that was to go first but found no form stays, and is the base.
+    let p = base + 1
+    while p < n && (v[p].mask & MASK_PREBASE) == 0 { p += 1 }
+    if p < n && v[p].parts < 2 {
+        while p < n && v[p].role == ROLE_VIRAMA { p += 1 }
+        if p < n {
+            v[p].place = PLACE_BASE
+            base = p
+        }
+    }
+    if base > 0 && v[base].place > PLACE_BASE { base -= 1 }
+    // Leading vowels go after the last virama that shows before the base.
+    let from: u64 = 0
+    while from < base && v[from].place != PLACE_PRE_VOWEL { from += 1 }
+    let body = from
+    while body < base && v[body].place == PLACE_PRE_VOWEL { body += 1 }
+    if body > from && body < base {
+        let to = body
+        if malayalam { to = base } else {
+            let k = base
+            while k > body {
+                k -= 1
+                if v[k].role == ROLE_VIRAMA {
+                    to = k + 1
+                    break
+                }
+                if v[k].role == ROLE_VOWEL || v[k].role == ROLE_PRE_VOWEL { break }
+            }
+        }
+        if to > body {
+            let turned: Vec<ShapeItem> = []
+            for i in body..to { turned.push(v[i]) }
+            for i in from..body { turned.push(v[i]) }
+            for i in 0..turned.len() { v[from + i] = turned[i] }
+        }
+    }
+    if base > 0 && v[0].place == PLACE_REPH && (v[0].parts > 1 || v[0].ch == MALAYALAM_REPH) {
+        let to: u64 = 1
+        while to < base && v[to].role != ROLE_VIRAMA { to += 1 }
+        if to == base {
+            if malayalam || script == layout_tag("orya") {
+                while to + 1 < n && v[to + 1].place <= PLACE_AFTER_MAIN { to += 1 }
+            } else if script == layout_tag("beng") {
+                while to + 1 < n && v[to + 1].place < PLACE_POST { to += 1 }
+            } else {
+                to = n - 1
+                while to > base && v[to].place == PLACE_SIGN { to -= 1 }
+                // Before a virama that follows a vowel, so that the two can meet.
+                if v[to].role == ROLE_VIRAMA {
+                    for i in base + 1..to {
+                        if v[i].role != ROLE_VOWEL { continue }
+                        to -= 1
+                        break
+                    }
+                }
+            }
+        }
+        move_item(mut v, 0, to)
+        if to >= base { base -= 1 }
+    }
+    p = base + 1
+    while p < n && ((v[p].mask & MASK_PREBASE) == 0 || v[p].parts < 2) { p += 1 }
+    if p < n {
+        let to = base
+        if !malayalam {
+            while to > 0 && v[to - 1].role != ROLE_VIRAMA && v[to - 1].role != ROLE_VOWEL && v[to - 1].role != ROLE_PRE_VOWEL { to -= 1 }
+        }
+        move_item(mut v, p, to)
+    }
+}

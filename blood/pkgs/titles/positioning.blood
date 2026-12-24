@@ -58,6 +58,21 @@ fn gpos_subtables(data: [u8], face: u64, tag: u64, kind: u64) -> Vec<LayoutSubta
     out
 }
 
+/// Pair subtables of `kern`, and of the spacing `dist` that a script always
+/// needs. A face whose kerning is in its old table keeps to that one.
+fn pair_spacing(data: [u8], face: u64, alone: bool) -> Vec<LayoutSubtable> {
+    let out = gpos_subtables(data, face, 0x6B65726E, 2)
+    if out.is_empty() && !alone { return out }
+    let kerned = out.len()
+    for found in gpos_subtables(data, face, 0x64697374, 2) {
+        if out.len() >= MAX_LAYOUT_SUBTABLES { break }
+        let known = false
+        for i in 0..kerned { known = known || out[i].lookup == found.lookup }
+        if !known { out.push(found) }
+    }
+    out
+}
+
 /// Horizontal format 0 subtables of a Microsoft or Apple `kern` table.
 fn kern_tables(data: [u8], face: u64) -> Vec<KernPairs> {
     let out: Vec<KernPairs> = []

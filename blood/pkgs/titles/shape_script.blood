@@ -99,6 +99,10 @@ const MASK_INITIAL: u64 = 16
 const MASK_REPH: u64 = 32
 const MASK_HALF: u64 = 64
 const MASK_BELOW: u64 = 128
+const MASK_PREBASE: u64 = 256
+const MASK_POST: u64 = 512
+const MASK_ABOVE: u64 = 1_024
+const MASK_AFTER_RO: u64 = 2_048
 
 /// Notes on every letter which joined form its neighbours ask for. Marks sit
 /// inside clusters, so they never come between two letters.
@@ -130,14 +134,21 @@ struct ShapePlan {
     script: u64
     /// The face forms joined letters itself.
     joining: bool
-    /// Syllables are reordered around the stages.
-    syllables: bool
-    /// Stages before the final reordering, and after it.
+    /// Letters stack by the face's rules and keep their order.
+    stacking: bool
+    /// Which `MODEL_*` reorders its syllables around the stages.
+    model: u8
+    /// Stages before the first reordering, before the final one, and after it.
+    first: Vec<Vec<PlanLookup>>
     early: Vec<Vec<PlanLookup>>
     late: Vec<Vec<PlanLookup>>
-    /// Rules that make a reph, or a below-base ra; also among the stages.
+    /// Rules that make a reph, or letters below, after, or before the base;
+    /// also among the stages.
     reph: Vec<PlanLookup>
     below: Vec<PlanLookup>
+    vatu: Vec<PlanLookup>
+    post: Vec<PlanLookup>
+    pre: Vec<PlanLookup>
     damaged: bool
     budget: PlanBudget
     /// Feature records read.
@@ -149,24 +160,26 @@ fn is_syllabic(script: u64) -> bool {
     script == layout_tag("deva") || script == layout_tag("gujr") || script == layout_tag("taml")
 }
 
-/// Scripts that read wrongly unless a face supplies their shaping rules.
-fn needs_shaping(script: u64) -> bool {
-    if is_syllabic(script) || is_unsupported(script) { return true }
+/// Scripts whose letters change shape beside each other.
+fn is_joining(script: u64) -> bool {
     for name in ["arab", "syrc", "nko ", "mand", "adlm"] {
         if script == layout_tag(name) { return true }
     }
     false
 }
 
-/// Scripts that need reordering this shaper does not do.
-fn is_unsupported(script: u64) -> bool {
-    for name in ["beng", "guru", "orya", "telu", "knda", "mlym", "sinh", "tibt", "mymr", "khmr"] {
-        if script == layout_tag(name) { return true }
-    }
-    false
+/// Scripts that read wrongly unless a face supplies their shaping rules.
+/// Sinhala also needs reordering that nothing here does.
+fn needs_shaping(script: u64) -> bool {
+    is_joining(script) || syllable_model(script) != MODEL_NONE || script == layout_tag("tibt") || script == layout_tag("sinh")
 }
 
-fn ShapePlan.is_empty(plan: ShapePlan) -> bool { plan.early.is_empty() && plan.late.is_empty() }
+fn ShapePlan.is_empty(plan: ShapePlan) -> bool {
+    plan.first.is_empty() && plan.early.is_empty() && plan.late.is_empty()
+}
+
+/// Whether the face's rules shape the script and not only its details.
+fn ShapePlan.shapes(plan: ShapePlan) -> bool { plan.model != MODEL_NONE || plan.joining || plan.stacking }
 
 fn ShapePlan.stage(
     mut plan: ShapePlan, data: [u8], face: LayoutFace, language: u64, names: [str], mask: u64, local: bool, late: bool,
@@ -184,12 +197,70 @@ fn ShapePlan.stage(
     count
 }
 
+/// One stage of features that each have a mask and a reach of their own.
+fn ShapePlan.mixed(mut plan: ShapePlan, data: [u8], face: LayoutFace, language: u64, parts: [(str, u64, bool)]) -> Vec<PlanLookup> {
+    let stage: Vec<PlanLookup> = []
+    for part in parts {
+        if !face.add_tag(data, language, layout_tag(part.0), part.1, part.2, mut stage, mut plan.budget) { plan.damaged = true }
+    }
+    plan.scanned += parts.len() * std.num.min(be16(data, language + 4), MAX_LAYOUT_FEATURES)
+    stage.sort_by_key { x => x.index }
+    stage
+}
+
+/// A stage before the final reordering, and its rules again to try pairs on.
+fn ShapePlan.probe(mut plan: ShapePlan, data: [u8], face: LayoutFace, language: u64, name: str, mask: u64) -> Vec<PlanLookup> {
+    if plan.stage(data, face, language, [name.clone()], mask, true, false) == 0 { return [] }
+    plan.early[plan.early.len() - 1].clone()
+}
+
+/// The stages of the scripts that `shape_brahmic.blood` reorders.
+fn ShapePlan.read_brahmic(mut plan: ShapePlan, data: [u8], face: LayoutFace, language: u64) {
+    if plan.model == MODEL_KHMER {
+        // All forms are chosen in one pass, in the order of the face's rules.
+        let forms = plan.mixed(data, face, language, [
+            ("locl", MASK_ALL, false), ("ccmp", MASK_ALL, false), ("pref", MASK_PREBASE, true), ("blwf", MASK_BELOW, true),
+            ("abvf", MASK_ABOVE, true), ("pstf", MASK_POST, true), ("cfar", MASK_AFTER_RO, true),
+        ])
+        if forms.len() > 0 { plan.early.push(move forms) }
+    } else {
+        let start = plan.mixed(data, face, language, [("locl", MASK_ALL, false), ("ccmp", MASK_ALL, false)])
+        if start.len() > 0 { plan.first.push(move start) }
+    }
+    if plan.model == MODEL_MYANMAR {
+        let _ = plan.stage(data, face, language, ["rphf"], MASK_ALL, true, false)
+        let _ = plan.stage(data, face, language, ["pref"], MASK_ALL, true, false)
+        let _ = plan.stage(data, face, language, ["blwf"], MASK_ALL, true, false)
+        let _ = plan.stage(data, face, language, ["pstf"], MASK_ALL, true, false)
+    }
+    if plan.model == MODEL_INDIC {
+        let _ = plan.stage(data, face, language, ["nukt"], MASK_ALL, true, false)
+        let _ = plan.stage(data, face, language, ["akhn"], MASK_ALL, true, false)
+        plan.reph = plan.probe(data, face, language, "rphf", MASK_REPH)
+        let _ = plan.stage(data, face, language, ["rkrf"], MASK_ALL, true, false)
+        plan.pre = plan.probe(data, face, language, "pref", MASK_PREBASE)
+        plan.below = plan.probe(data, face, language, "blwf", MASK_BELOW)
+        let _ = plan.stage(data, face, language, ["abvf"], MASK_ABOVE, true, false)
+        let _ = plan.stage(data, face, language, ["half"], MASK_HALF, true, false)
+        plan.post = plan.probe(data, face, language, "pstf", MASK_POST)
+        plan.vatu = plan.probe(data, face, language, "vatu", MASK_ALL)
+        let _ = plan.stage(data, face, language, ["cjct"], MASK_ALL, true, false)
+    }
+    let last = plan.mixed(data, face, language, [
+        ("init", MASK_INITIAL, true), ("pres", MASK_ALL, true), ("abvs", MASK_ALL, true), ("blws", MASK_ALL, true),
+        ("psts", MASK_ALL, true), ("haln", MASK_ALL, true), ("rlig", MASK_ALL, false), ("rclt", MASK_ALL, false),
+        ("calt", MASK_ALL, false), ("clig", MASK_ALL, false),
+    ])
+    if last.len() > 0 { plan.late.push(move last) }
+}
+
 /// Rule lookups that reading the plan was worth.
 fn ShapePlan.cost(plan: ShapePlan) -> u64 { plan.scanned / 8 + MAX_PLAN_REFERENCES - plan.budget.left }
 
 fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> ShapePlan {
     let plan = ShapePlan {
-        face: number, script, joining: false, syllables: false, early: [], late: [], reph: [], below: [], damaged: false,
+        face: number, script, joining: false, stacking: false, model: MODEL_NONE, first: [], early: [], late: [],
+        reph: [], below: [], vatu: [], post: [], pre: [], damaged: false,
         budget: PlanBudget { left: MAX_PLAN_REFERENCES }, scanned: 0,
     }
     if face.gsub == 0 { return plan }
@@ -197,6 +268,8 @@ fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> Sha
     if script == layout_tag("deva") { tags.push(layout_tag("dev2")) }
     if script == layout_tag("gujr") { tags.push(layout_tag("gjr2")) }
     if script == layout_tag("taml") { tags.push(layout_tag("tml2")) }
+    if modern_tag(script) != 0 { tags.push(modern_tag(script)) }
+    let modern = tags.len()
     if script != 0 { tags.push(script) }
     let own = tags.len()
     for name in ["DFLT", "dflt", "latn"] { tags.push(layout_tag(name)) }
@@ -210,7 +283,7 @@ fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> Sha
         if stage.len() > 0 { plan.early.push(move stage) }
     }
     if is_syllabic(script) && which < own {
-        plan.syllables = true
+        plan.model = MODEL_FIRST
         let _ = plan.stage(data, face, language, ["locl", "ccmp"], MASK_ALL, false, false)
         let _ = plan.stage(data, face, language, ["nukt"], MASK_ALL, true, false)
         let _ = plan.stage(data, face, language, ["akhn"], MASK_ALL, true, false)
@@ -228,7 +301,20 @@ fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> Sha
         let _ = plan.stage(data, face, language, names, MASK_ALL, true, true)
         return plan
     }
-    if !needs_shaping(script) || is_unsupported(script) || is_syllabic(script) {
+    let model = syllable_model(script)
+    if (model == MODEL_KHMER && which < own) || ((model == MODEL_INDIC || model == MODEL_MYANMAR) && which < modern) {
+        plan.model = model
+        plan.read_brahmic(data, face, language)
+        return plan
+    }
+    if script == layout_tag("tibt") && which < own {
+        let _ = plan.stage(data, face, language, ["ccmp", "locl"], MASK_ALL, false, false)
+        let forms = plan.stage(data, face, language, ["abvf", "blwf", "pstf"], MASK_ALL, false, false)
+        forms += plan.stage(data, face, language, ["abvs", "blws", "pres", "psts", "rlig", "calt", "liga", "clig"], MASK_ALL, false, false)
+        plan.stacking = forms > 0
+        return plan
+    }
+    if !is_joining(script) {
         let names = ["ccmp", "locl", "rlig", "rclt", "calt", "liga", "clig"]
         let _ = plan.stage(data, face, language, names, MASK_ALL, false, false)
         return plan

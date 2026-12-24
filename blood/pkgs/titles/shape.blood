@@ -17,6 +17,10 @@ struct TextCluster {
     kind: GlyphKind
     level: u8
     paragraph: u8
+    /// Belongs to the emoji before it.
+    follows: bool = false
+    /// Invisible letters that spell out a flag's region.
+    tags: Vec<u32> = []
 }
 
 /// One glyph chosen from one face, before a size is known. Lengths are units of
@@ -79,6 +83,9 @@ fn read_clusters(text: str) -> (Vec<TextCluster>, bool) {
             else if is_layout_control(ch) { .Hidden }
             else { .Ink }
         if kind == .Ink {
+            if is_flag_tag(ch) && out.len() > 0 && out[out.len() - 1].base == BLACK_FLAG && out[out.len() - 1].marks.is_empty() {
+                out[out.len() - 1].tags.push(ch)
+            }
             if is_invisible(ch) { continue }
             if out.len() > 0 && out[out.len() - 1].kind == .Ink {
                 let last = out.len() - 1
@@ -575,8 +582,8 @@ fn Shaper.check_script(mut s: Shaper, assets: TitleAssets, face: u64, chosen: u6
     let script = script_of(cluster.base)
     // Presentation forms are shaped already.
     if !needs_shaping(script) || (cluster.base >= 0xFB50 && cluster.base < 0xFF00) { return }
-    let formed = s.plans[chosen].syllables || s.plans[chosen].joining
-    if !is_syllabic(script) && !is_unsupported(script) {
+    let formed = s.plans[chosen].shapes()
+    if is_joining(script) {
         // A letter that joins nothing keeps its plain shape.
         formed = formed || cluster.join == 0 || cluster.join == MASK_ISOLATED
             || (cluster.form != 0 && face_glyph(assets, face, cluster.form) != 0)
@@ -604,13 +611,16 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         if clusters[look].kind == .Ink { script = script_of(clusters[look].base) }
     }
     let chosen = s.plan(assets, face, script)
-    if s.plans[chosen].is_empty() && !s.plans[chosen].syllables {
+    if s.plans[chosen].is_empty() && s.plans[chosen].model == MODEL_NONE {
         s.check_script(assets, face, chosen, start)
         return 0
     }
     let run = SubstRun {
         items: [], steps: s.steps, room: s.room, next_ligature: s.next_ligature, damaged: false, exhausted: false,
+        opens: before == 0 || script_of(before) == 0,
     }
+    let model = s.plans[chosen].model
+    let plain_flag = false
     let breaks: Vec<bool> = []
     let previous = before
     let joiner: u8 = 0
@@ -621,7 +631,13 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
     while at < clusters.len() {
         if clusters[at].kind == .Hidden {
             if clusters[at].base == 0x200C { joiner = ZWNJ_BEFORE }
-            if clusters[at].base == 0x200D && joiner == 0 { joiner = ZWJ_BEFORE }
+            if clusters[at].base == 0x200D && joiner == 0 {
+                // Rules for a joined emoji may name the joiner itself.
+                let quiet: u64 = if at + 1 < clusters.len() && clusters[at + 1].follows { face_glyph(assets, face, 0x200D) } else { 0 }
+                if quiet != 0 && last.is_some() {
+                    run.items.push(quiet_item(assets.fonts[face].face.layout, assets.fonts[face].face.data, quiet, 0x200D, group, at))
+                } else { joiner = ZWJ_BEFORE }
+            }
             breaks.push(false)
             at += 1
             continue
@@ -637,12 +653,12 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         s.check_script(assets, face, chosen, cluster)
         // Rules start from the plain letter and choose its form themselves.
         if s.plans[chosen].joining && cluster.form != 0 { cluster.form = 0 }
-        let found = if s.plans[chosen].syllables { resolve_cluster(assets, face, split_vowels(cluster)) } else { Option<ClusterGlyphs>.None }
+        let found = if model != MODEL_NONE { resolve_cluster(assets, face, split_signs(model, cluster)) } else { Option<ClusterGlyphs>.None }
         if found is .None { found = resolve_cluster(assets, face, cluster) }
         let .Some(glyphs) = found else { break }
         let continues = false
-        if s.plans[chosen].syllables && joiner != ZWNJ_BEFORE && grouped < MAX_SYLLABLE_CLUSTERS {
-            if last is .Some(k) { continues = syllable_continues(clusters[k], cluster) }
+        if last is .Some(k) {
+            continues = cluster.follows || (grouped < MAX_SYLLABLE_CLUSTERS && cluster_continues(model, clusters[k], cluster, joiner))
         }
         if continues { grouped += 1 } else {
             group = at
@@ -650,18 +666,24 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         }
         breaks.push(previous != 0 && breaks_between(previous, clusters[at].base))
         let class = assets.fonts[face].face.layout.class_of(assets.fonts[face].face.data, glyphs.base, false)
-        let role = if s.plans[chosen].syllables { syllable_role(cluster.base) } else { ROLE_NONE }
+        let role = role_in(model, cluster.base)
         run.items.push(ShapeItem {
             glyph: glyphs.base, ch: cluster.base, group, mark: false, class, mask: MASK_ALL | cluster.join,
-            ligature: 0, part: 0, parts: 1, joiner, role, main: false,
+            ligature: 0, part: 0, parts: 1, joiner, role, main: false, source: at,
         })
+        for tag in cluster.tags {
+            let quiet = face_glyph(assets, face, tag)
+            if quiet == 0 { plain_flag = true } else {
+                run.items.push(quiet_item(assets.fonts[face].face.layout, assets.fonts[face].face.data, quiet, tag, group, at))
+            }
+        }
         for mark in glyphs.marks {
             let over = mark_class(mark.0) != .Some(255)
             run.items.push(ShapeItem {
                 glyph: mark.1, ch: mark.0, group, mark: over,
                 class: assets.fonts[face].face.layout.class_of(assets.fonts[face].face.data, mark.1, over), mask: MASK_ALL,
                 ligature: 0, part: 0, parts: 1, joiner: 0,
-                role: if s.plans[chosen].syllables { syllable_role(mark.0) } else { ROLE_NONE }, main: false,
+                role: role_in(model, mark.0), main: false, source: at,
             })
         }
         joiner = 0
@@ -671,17 +693,20 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
     }
     if run.items.is_empty() { return 0 }
     s.shape_run(assets, face, chosen, mut run)
+    if run.drop_quiet() || plain_flag { s.report(TextShapeIssue.UnshapedScript { scalar: BLACK_FLAG }) }
     s.push_items(assets, face, clusters, from, run.items, breaks)
     at - from
 }
 
 fn Shaper.shape_run(mut s: Shaper, assets: TitleAssets, face: u64, chosen: u64, mut run: SubstRun) {
-    let syllables = s.plans[chosen].syllables
-    if syllables { run.open_syllables(assets.fonts[face].face.data, assets.fonts[face].face.layout, s.plans[chosen]) }
+    for i in 0..s.plans[chosen].first.len() {
+        run.apply(assets.fonts[face].face.data, assets.fonts[face].face.layout, s.plans[chosen].first[i])
+    }
+    run.open_model(assets.fonts[face].face.data, assets.fonts[face].face.layout, s.plans[chosen])
     for i in 0..s.plans[chosen].early.len() {
         run.apply(assets.fonts[face].face.data, assets.fonts[face].face.layout, s.plans[chosen].early[i])
     }
-    if syllables { run.close_syllables(s.plans[chosen].script) }
+    run.close_model(s.plans[chosen])
     for i in 0..s.plans[chosen].late.len() {
         run.apply(assets.fonts[face].face.data, assets.fonts[face].face.layout, s.plans[chosen].late[i])
     }
@@ -706,6 +731,10 @@ fn Shaper.push_items(
             s.attach_mark(assets, face, item.glyph, item.ch, 0, (item.ligature, item.part))
             continue
         }
+        // Another part of an emoji that no rule merged into the first.
+        if !fresh && clusters[item.source].follows {
+            s.report(TextShapeIssue.UnshapedScript { scalar: clusters[item.group].base })
+        }
         s.push_base(assets, face, item.glyph, item.ch, clusters[item.group])
         s.ligature = item.ligature
         s.parts = item.parts
@@ -724,6 +753,7 @@ fn Shaper.push_items(
 fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str) -> bool {
     let (clusters, truncated) = read_clusters(text)
     join_arabic(mut clusters, assets, faces)
+    link_emoji(mut clusters)
     set_levels(mut clusters)
     let previous: u32 = 0
     s.base = .None
@@ -742,15 +772,18 @@ fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str)
             previous = 0
             continue
         }
+        let at = s.out.len()
         let drawn = s.push_run(assets, faces, clusters, next - 1, previous)
+        if cluster.follows { s.report(TextShapeIssue.UnshapedScript { scalar: cluster.base }) }
         if drawn > 0 {
+            if cluster.follows && cluster.level % 2 == 0 && at < s.out.len() { s.out[at].joined = true }
             next += drawn - 1
             for k in next - drawn..next {
                 if clusters[k].kind == .Ink { previous = clusters[k].base }
             }
             continue
         }
-        let at = s.out.len()
+        if !cluster.tags.is_empty() { s.report(TextShapeIssue.UnshapedScript { scalar: cluster.base }) }
         if is_fixed_space(cluster.base) && face_glyph(assets, faces[0], cluster.base) == 0 {
             s.push_base(assets, faces[0], face_glyph(assets, faces[0], 32), 32, cluster)
         } else if cluster.level % 2 == 1 {
@@ -759,6 +792,7 @@ fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str)
             s.push_cluster(assets, faces, cluster)
         }
         s.out[at].breaks = previous != 0 && breaks_between(previous, cluster.base)
+        if cluster.follows && cluster.level % 2 == 0 { s.out[at].joined = true }
         previous = cluster.base
     }
     truncated

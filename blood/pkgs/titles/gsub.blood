@@ -13,6 +13,8 @@ const ROLE_PRE_VOWEL: u8 = 3
 const ROLE_VOWEL: u8 = 4
 const ROLE_MODIFIER: u8 = 5
 const ROLE_REPH: u8 = 6
+/// A letter that can carry signs but cannot be joined to the one before it.
+const ROLE_LETTER: u8 = 7
 
 /// A glyph while its run is being shaped.
 @derive(Copy)
@@ -34,6 +36,12 @@ struct ShapeItem {
     role: u8
     /// The consonant an Indic syllable is built around.
     main: bool
+    /// Where it goes in a syllable; 0 is not yet known.
+    place: u8 = 0
+    /// Cluster its character came from.
+    source: u64 = 0
+    /// Rules may name it or look past it, and it is never drawn.
+    quiet: bool = false
 }
 
 /// A run and what remains of the limits it shares with the rest of its text.
@@ -47,6 +55,8 @@ struct SubstRun {
     damaged: bool
     /// A limit was reached; the glyphs so far stand.
     exhausted: bool
+    /// Nothing of its script stands right before it.
+    opens: bool = true
 }
 
 /// How the values of a rule name glyphs.
@@ -257,6 +267,21 @@ fn SubstRun.seek(
     .None
 }
 
+/// `seek` for a glyph that fits `value`. An invisible one that does not fit is
+/// looked past.
+fn SubstRun.seek_fit(
+    mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, from: u64, first: u64, input: bool, strict: bool,
+    mode: u64, table: u64, value: u64,
+) -> Option<u64> {
+    let next = from
+    while r.seek(data, face, lookup, next, first, input, strict) is .Some(j) {
+        if value_matches(data, mode, table, value, r.items[j].glyph) { return .Some(j) }
+        if !r.items[j].quiet { return .None }
+        next = j + 1
+    }
+    .None
+}
+
 fn SubstRun.ligature(
     mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, at: u64, i: u64,
 ) -> Option<u64> {
@@ -275,8 +300,8 @@ fn SubstRun.ligature(
         positions.push(i)
         while positions.len() < count {
             let last = positions[positions.len() - 1]
-            let .Some(j) = r.seek(data, face, lookup, last + 1, i, true, true) else { break }
-            if r.items[j].glyph != be16(data, rule + 2 + positions.len() * 2) { break }
+            let wanted = be16(data, rule + 2 + positions.len() * 2)
+            let .Some(j) = r.seek_fit(data, face, lookup, last + 1, i, true, true, 0, 0, wanted) else { break }
             positions.push(j)
         }
         if r.exhausted { return .None }
@@ -422,14 +447,16 @@ fn SubstRun.context(
 fn SubstRun.behind(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, rule: ContextRule, i: u64) -> bool {
     let j = i
     for k in 0..rule.back {
+        let value = be16(data, rule.back_at + k * 2)
         let found = false
         while j > 0 && !found {
             if !r.spend(1) { return false }
             j -= 1
-            found = !face.skips(data, r.items[j].glyph, r.items[j].class, lookup)
+            if face.skips(data, r.items[j].glyph, r.items[j].class, lookup) { continue }
+            found = value_matches(data, rule.mode, rule.back_table, value, r.items[j].glyph)
+            if !found && !r.items[j].quiet { return false }
         }
         if !found { return false }
-        if !value_matches(data, rule.mode, rule.back_table, be16(data, rule.back_at + k * 2), r.items[j].glyph) { return false }
     }
     true
 }
@@ -438,8 +465,8 @@ fn SubstRun.behind(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLo
 fn SubstRun.beyond(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, rule: ContextRule, from: u64) -> bool {
     let next = from
     for k in 0..rule.ahead {
-        let .Some(j) = r.seek(data, face, lookup, next, from, false, false) else { return false }
-        if !value_matches(data, rule.mode, rule.ahead_table, be16(data, rule.ahead_at + k * 2), r.items[j].glyph) { return false }
+        let value = be16(data, rule.ahead_at + k * 2)
+        let .Some(j) = r.seek_fit(data, face, lookup, next, from, false, false, rule.mode, rule.ahead_table, value) else { return false }
         next = j + 1
     }
     true
@@ -458,9 +485,9 @@ fn SubstRun.follow(
     let positions: Vec<u64> = [i].to_vec()
     while positions.len() < rule.count {
         let n = positions.len()
-        let .Some(j) = r.seek(data, face, lookup, positions[n - 1] + 1, i, true, false) else { return .None }
         let value = be16(data, rule.input_at + (n - 1) * 2)
-        if !value_matches(data, rule.mode, rule.input_table, value, r.items[j].glyph) { return .None }
+        let next = positions[n - 1] + 1
+        let .Some(j) = r.seek_fit(data, face, lookup, next, i, true, false, rule.mode, rule.input_table, value) else { return .None }
         positions.push(j)
     }
     let end = positions[positions.len() - 1] + 1

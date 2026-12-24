@@ -1,0 +1,245 @@
+namespace freemix.titles
+
+// Faces and rules come from the builders of `layout_tests` and `shape_tests`.
+
+test "complex text: Bengali reph, below and after forms, and vowels on both sides" {
+    // ka, ya, ra, aa, i, e, o, virama; then reph, ya and ra after ka, half ka,
+    // and the e that opens a word.
+    let assets = rule_face([0x995u32, 0x9AF, 0x9B0, 0x9BE, 0x9BF, 0x9C7, 0x9CB, 0x9CD], 5, [rules_of("bng2", [
+        ("rphf", 4u64, 0u64, join_rule([3, 8], 9)), ("pstf", 4u64, 0u64, join_rule([8, 2], 10)),
+        ("blwf", 4u64, 0u64, join_rule([8, 3], 11)), ("half", 4u64, 0u64, join_rule([1, 8], 12)),
+        ("init", 1u64, 0u64, swap_rule([(6, 13)])),
+    ])].to_vec())?
+    assert shaped_glyphs(assets, "\u{995}\u{9bf}") == [5u64, 1].to_vec()
+    assert shaped_glyphs(assets, "\u{995}\u{9cb}") == [13u64, 1, 4].to_vec()
+    assert shaped_glyphs(assets, "\u{995}\u{995}\u{9cb}") == [1u64, 6, 1, 4].to_vec()
+    assert shaped_glyphs(assets, "\u{9b0}\u{9cd}\u{995}\u{9bf}") == [5u64, 1, 9].to_vec()
+    // The reph stays before what follows the letter.
+    assert shaped_glyphs(assets, "\u{9b0}\u{9cd}\u{995}\u{9cd}\u{9af}\u{9be}") == [1u64, 9, 10, 4].to_vec()
+    assert shaped_glyphs(assets, "\u{995}\u{9cd}\u{9b0}\u{9bf}") == [5u64, 1, 11].to_vec()
+    assert shaped_glyphs(assets, "\u{995}\u{9cd}\u{995}\u{9bf}") == [5u64, 12, 1].to_vec()
+    // A virama that shows holds the vowel after it.
+    assert shaped_glyphs(assets, "\u{9af}\u{9cd}\u{995}\u{9bf}") == [2u64, 8, 5, 1].to_vec()
+    // A joiner keeps the ra whole, a non-joiner the virama.
+    assert shaped_glyphs(assets, "\u{9b0}\u{200d}\u{9cd}\u{9af}\u{9be}") == [3u64, 10, 4].to_vec()
+    assert shaped_glyphs(assets, "\u{995}\u{9cd}\u{200c}\u{9b0}") == [1u64, 8, 3].to_vec()
+    assert issues_of(assets, "\u{995}\u{9cb}").is_empty()
+    let whole = shape_text(assets, [0u64], "\u{995}\u{9cd}\u{995}\u{9bf}\u{995}", "")
+    assert !whole.glyphs[0].joined && whole.glyphs[1].joined && whole.glyphs[2].joined && !whole.glyphs[3].joined
+    // Rules for the older model expect another order: keep it and say so.
+    let older = rule_face([0x995u32, 0x9BF], 0, [rules_of("beng", [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
+    assert shaped_glyphs(older, "\u{995}\u{9bf}") == [1u64, 2].to_vec()
+    assert issues_of(older, "\u{995}\u{9bf}") == [TextShapeIssue.UnshapedScript { scalar: 0x995 }].to_vec()
+}
+
+test "complex text: Gurmukhi, Odia, Telugu, Kannada, and Malayalam each place their signs" {
+    let gurmukhi = rule_face([0xA15u32, 0xA30, 0xA3F, 0xA4D, 0xA70], 1, [rules_of("gur2", [
+        ("blwf", 4u64, 0u64, join_rule([4, 2], 6)),
+    ])].to_vec())?
+    assert shaped_glyphs(gurmukhi, "\u{a15}\u{a4d}\u{a30}\u{a3f}\u{a70}") == [3u64, 1, 6, 5].to_vec()
+    // ka, ra, i, e, ai, virama, ai's upper part.
+    let odia = rule_face([0xB15u32, 0xB30, 0xB3F, 0xB47, 0xB48, 0xB4D, 0xB56], 2, [rules_of("ory2", [
+        ("blwf", 4u64, 0u64, join_rule([6, 1], 8)), ("rphf", 4u64, 0u64, join_rule([2, 6], 9)),
+    ])].to_vec())?
+    assert shaped_glyphs(odia, "\u{b15}\u{b4d}\u{b15}\u{b3f}") == [1u64, 3, 8].to_vec()
+    assert shaped_glyphs(odia, "\u{b30}\u{b4d}\u{b15}\u{b3f}") == [1u64, 3, 9].to_vec()
+    assert shaped_glyphs(odia, "\u{b15}\u{b48}") == [4u64, 1, 7].to_vec()
+    let telugu = rule_face([0xC15u32, 0xC3F, 0xC4D], 1, [rules_of("tel2", [("blwf", 4u64, 0u64, join_rule([3, 1], 4))])].to_vec())?
+    assert shaped_glyphs(telugu, "\u{c15}\u{c4d}\u{c15}\u{c3f}") == [1u64, 2, 4].to_vec()
+    // ka, ra, i, uu, e, o, virama.
+    let kannada = rule_face([0xC95u32, 0xCB0, 0xCBF, 0xCC2, 0xCC6, 0xCCA, 0xCCD], 2, [rules_of("knd2", [
+        ("blwf", 4u64, 0u64, join_rule([7, 1], 8)), ("rphf", 4u64, 0u64, join_rule([2, 7], 9)),
+    ])].to_vec())?
+    assert shaped_glyphs(kannada, "\u{c95}\u{ccd}\u{c95}\u{cbf}") == [1u64, 3, 8].to_vec()
+    assert shaped_glyphs(kannada, "\u{cb0}\u{ccd}\u{c95}\u{cbf}") == [1u64, 3, 9].to_vec()
+    assert shaped_glyphs(kannada, "\u{c95}\u{cca}") == [1u64, 5, 4].to_vec()
+    // ka, ya, ra, aa, e, o, virama, and the dotted reph.
+    let malayalam = rule_face([0xD15u32, 0xD2F, 0xD30, 0xD3E, 0xD46, 0xD4A, 0xD4D, 0xD4E], 2, [rules_of("mlm2", [
+        ("pref", 4u64, 0u64, join_rule([7, 3], 9)), ("pstf", 4u64, 0u64, join_rule([7, 2], 10)),
+    ])].to_vec())?
+    assert shaped_glyphs(malayalam, "\u{d15}\u{d4d}\u{d30}\u{d46}") == [5u64, 9, 1].to_vec()
+    assert shaped_glyphs(malayalam, "\u{d15}\u{d4d}\u{d2f}\u{d4a}") == [5u64, 1, 10, 4].to_vec()
+    assert shaped_glyphs(malayalam, "\u{d4e}\u{d15}") == [1u64, 8].to_vec()
+    // Ra and a virama are no reph here.
+    assert shaped_glyphs(malayalam, "\u{d30}\u{d4d}\u{d15}\u{d46}") == [3u64, 7, 5, 1].to_vec()
+    for text in ["\u{d15}\u{d46}", "\u{d4e}\u{d15}"] { assert issues_of(malayalam, text).is_empty() }
+}
+
+test "complex text: Khmer, Myanmar, and Tibetan stacks" {
+    // ka, ro, aa, e, oo, coeng; then ro and ka below, and what is left of oo.
+    let khmer = rule_face([0x1780u32, 0x179A, 0x17B6, 0x17C1, 0x17C4, 0x17D2], 3, [rules_of("khmr", [
+        ("pref", 4u64, 0u64, join_rule([6, 2], 7)), ("blwf", 4u64, 0u64, join_rule([6, 1], 8)),
+        ("pstf", 1u64, 0u64, swap_rule([(5, 9)])),
+    ])].to_vec())?
+    assert shaped_glyphs(khmer, "\u{1780}\u{17c1}") == [4u64, 1].to_vec()
+    assert shaped_glyphs(khmer, "\u{1780}\u{17d2}\u{179a}\u{17c1}") == [4u64, 7, 1].to_vec()
+    assert shaped_glyphs(khmer, "\u{1780}\u{17d2}\u{1780}\u{17b6}") == [1u64, 8, 3].to_vec()
+    assert shaped_glyphs(khmer, "\u{1780}\u{17c4}") == [4u64, 1, 9].to_vec()
+    assert issues_of(khmer, "\u{1780}\u{17c4}").is_empty()
+    // ka, nga, u, e, anusvara, virama, asat, medial ra; then a kinzi and ka below.
+    let myanmar = rule_face([0x1000u32, 0x1004, 0x102F, 0x1031, 0x1036, 0x1039, 0x103A, 0x103C], 2, [rules_of("mym2", [
+        ("rphf", 4u64, 0u64, join_rule([2, 7, 6], 9)), ("blwf", 4u64, 0u64, join_rule([6, 1], 10)),
+    ])].to_vec())?
+    assert shaped_glyphs(myanmar, "\u{1000}\u{103c}\u{1031}") == [4u64, 8, 1].to_vec()
+    assert shaped_glyphs(myanmar, "\u{1004}\u{103a}\u{1039}\u{1000}") == [1u64, 9].to_vec()
+    assert shaped_glyphs(myanmar, "\u{1000}\u{1039}\u{1000}\u{1031}") == [4u64, 1, 10].to_vec()
+    assert shaped_glyphs(myanmar, "\u{1000}\u{102f}\u{1036}") == [1u64, 5, 3].to_vec()
+    assert issues_of(myanmar, "\u{1000}\u{1031}").is_empty()
+    let tibetan = rule_face([0xF40u32, 0xF72, 0xF90], 1, [rules_of("tibt", [("blws", 1u64, 0u64, swap_rule([(3, 4)]))])].to_vec())?
+    assert shaped_glyphs(tibetan, "\u{f40}\u{f90}") == [1u64, 4].to_vec() && issues_of(tibetan, "\u{f40}\u{f90}").is_empty()
+    let sinhala = rule_face([0xD9Au32, 0xDD9], 0, [rules_of("sinh", [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
+    assert shaped_glyphs(sinhala, "\u{d9a}\u{dd9}") == [1u64, 2].to_vec()
+    assert issues_of(sinhala, "\u{d9a}\u{dd9}") == [TextShapeIssue.UnshapedScript { scalar: 0xD9A }].to_vec()
+}
+
+test "complex text: emoji sequences form one picture, or stay together and say so" {
+    // joiner, heart, U, S, black flag, skin tone, hand, man, woman, fire, two tags.
+    let chars = [0x200Du32, 0x2764, 0x1F1F8, 0x1F1FA, 0x1F3F4, 0x1F3FD, 0x1F44B, 0x1F468, 0x1F469, 0x1F525, 0xE0067, 0xE007F]
+    let assets = rule_face(chars, 5, [rules_of("DFLT", [
+        ("ccmp", 4u64, 0u64, join_rule([8, 1, 9], 13)), ("ccmp", 4u64, 0u64, join_rule([4, 3], 14)),
+        ("ccmp", 4u64, 0u64, join_rule([7, 6], 15)), ("ccmp", 4u64, 0u64, join_rule([5, 11, 12], 16)),
+        ("ccmp", 4u64, 0u64, join_rule([2, 10], 17)),
+    ])].to_vec())?
+    let us = "\u{1f1fa}\u{1f1f8}"
+    let whole = [("\u{1f468}\u{200d}\u{1f469}", 13u64), (us.clone(), 14), ("\u{1f44b}\u{1f3fd}", 15), ("\u{1f3f4}\u{e0067}\u{e007f}", 16),
+        // Rules may leave the joiner out, and a variation selector is no part of it.
+        ("\u{2764}\u{fe0f}\u{200d}\u{1f525}", 17)]
+    for item in whole {
+        assert shaped_glyphs(assets, item.0) == [item.1].to_vec()
+        assert issues_of(assets, item.0).is_empty()
+    }
+    // Letters pair off from the start; a third begins another flag.
+    let three = shape_text(assets, [0u64], "${us}\u{1f1fa}", "")
+    assert three.glyphs.len() == 2 && three.glyphs[1].glyph == 4 && !three.glyphs[1].joined
+    // No rule joins these two, and the joiner is never drawn.
+    let apart = shape_text(assets, [0u64], "\u{1f469}\u{200d}\u{1f468}", "")
+    assert apart.glyphs.len() == 2 && apart.glyphs[0].glyph == 9 && apart.glyphs[1].glyph == 8 && apart.glyphs[1].joined
+    assert apart.issues == [TextShapeIssue.UnshapedScript { scalar: 0x1F469 }].to_vec()
+    // Neighbours without a joiner have nothing to do with each other.
+    let beside = shape_text(assets, [0u64], "\u{1f469}\u{1f468}", "")
+    assert beside.glyphs.len() == 2 && !beside.glyphs[1].joined && beside.issues.is_empty()
+    // A joined emoji beside other rules of the text, and a face with no rules.
+    assert shaped_glyphs(assets, "\u{2764}\u{1f468}\u{200d}\u{1f469}\u{2764}") == [2u64, 13, 2].to_vec()
+    let bare = rule_face(chars, 0, [])?
+    let plain = shape_text(bare, [0u64], us, "")
+    assert plain.glyphs.len() == 2 && plain.glyphs[1].joined && plain.issues.len() == 1
+    let flag = shape_text(bare, [0u64], "\u{1f3f4}\u{e0067}\u{e007f}", "")
+    assert flag.glyphs.len() == 1 && flag.issues == [TextShapeIssue.UnshapedScript { scalar: BLACK_FLAG }].to_vec()
+    assert issues_of(bare, "\u{1f3f4}").is_empty()
+}
+
+test "complex text: script spacing adds to kerning once and leaves an old table alone" {
+    let dist = layout_tag("dist")
+    let blocks = [block(600, 0, 500, 500), block(600, 0, 500, 500)]
+    let only = face_assets(block_font(blocks, map_of([65, 86]), [(TAG_GPOS, gpos_of([(dist, 2, pair_list())]))].to_vec()))?
+    assert width_of(only, "AV") == 20
+    let both = [(TAG_GPOS, gpos_of([(TAG_KERN, 2, pair_list()), (dist, 2, pair_list())]))].to_vec()
+    assert width_of(face_assets(block_font(blocks, map_of([65, 86]), both))?, "AV") == 16
+    let old = [(TAG_GPOS, gpos_of([(dist, 2, pair_list())])), (TAG_KERN, old_kern(300))].to_vec()
+    assert width_of(face_assets(block_font(blocks, map_of([65, 86]), old))?, "AV") == 30
+}
+
+/// Letters, signs, and joiners of one script, in ascending order.
+priv fn script_sample(script: str) -> Vec<u32> {
+    let out: Vec<u32> = (match script {
+        "bng2" => [0x982u32, 0x995, 0x9AF, 0x9B0, 0x9BC, 0x9BE, 0x9BF, 0x9C1, 0x9C7, 0x9CB, 0x9CD],
+        "gur2" => [0xA02u32, 0xA15, 0xA2F, 0xA30, 0xA3C, 0xA3E, 0xA3F, 0xA41, 0xA47, 0xA4B, 0xA4D],
+        "ory2" => [0xB02u32, 0xB15, 0xB2F, 0xB30, 0xB3C, 0xB3E, 0xB3F, 0xB41, 0xB47, 0xB4B, 0xB4D],
+        "tel2" => [0xC02u32, 0xC15, 0xC2F, 0xC30, 0xC3E, 0xC3F, 0xC41, 0xC43, 0xC46, 0xC4A, 0xC4D],
+        "knd2" => [0xC82u32, 0xC95, 0xCAF, 0xCB0, 0xCBC, 0xCBE, 0xCBF, 0xCC2, 0xCC6, 0xCCA, 0xCCD],
+        "mlm2" => [0xD02u32, 0xD15, 0xD2F, 0xD30, 0xD3E, 0xD3F, 0xD41, 0xD46, 0xD4A, 0xD4E, 0xD4D],
+        "khmr" => [0x1780u32, 0x1799, 0x179A, 0x17A5, 0x17B6, 0x17B7, 0x17BB, 0x17C1, 0x17C4, 0x17C6, 0x17D2],
+        _ => [0x1000u32, 0x1004, 0x101B, 0x102D, 0x102F, 0x1031, 0x1036, 0x1037, 0x1039, 0x103A, 0x103C],
+    }).to_vec()
+    out.sort_by_key { c => c }
+    out
+}
+
+test "complex text: any order of letters keeps every glyph, and damaged rules never trap" {
+    let state: u64 = 23
+    let drawn: u64 = 0
+    for script in ["bng2", "gur2", "ory2", "tel2", "knd2", "mlm2", "khmr", "mym2"] {
+        let chars = script_sample(script)
+        // Where the sorted samples keep their ra.
+        let ra: u64 = if script == "khmr" || script == "mym2" { 3 } else { 4 }
+        let still = rule_face(chars, 0, [rules_of(script, [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
+        let virama: u64 = if script == "mym2" { 9 } else if script == "mlm2" { 10 } else { 11 }
+        let rules = rules_of(script, [
+            ("rphf", 4u64, 0u64, join_rule([ra, virama], 12)), ("blwf", 4u64, 0u64, join_rule([virama, 2], 13)),
+            ("pstf", 4u64, 0u64, join_rule([virama, 3], 14)), ("pref", 4u64, 0u64, join_rule([virama, ra], 15)),
+            ("half", 4u64, 0u64, join_rule([2, virama], 16)), ("ccmp", 2u64, 0u64, words([1, 14, 1, 8, 2, 6, 7, 1, 1, 6])),
+        ])
+        let blocks: Vec<Block> = Vec.filled(16, block(600, 0, 500, 500))
+        let size = rules.1.len()
+        let good = block_font(blocks, map_of(chars), [rules].to_vec())
+        for round in 0..60 {
+            let text = std.bytes.Bytes.new()
+            for _ in 0..1 + round % 30 {
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                let pick = state / 65_536 % 14
+                let _ = text.push_scalar(if pick < 11 { chars[pick] } else if pick == 11 { 0x200Du32 } else if pick == 12 { 0x200C } else { 0x25CC })
+            }
+            let line = text.to_str()?
+            // Without forms, shaping only moves glyphs: compare with the parts typed.
+            let moved = shaped_glyphs(still, line)
+            let typed: Vec<u64> = []
+            for cluster in read_clusters(line).0 {
+                if cluster.kind == .Hidden { continue }
+                let parts = split_signs(syllable_model(script_of(chars[1])), cluster)
+                let whole = resolve_cluster(still, 0, parts)
+                if whole is .None { whole = resolve_cluster(still, 0, cluster) }
+                if whole is .Some(found) {
+                    typed.push(found.base)
+                    for mark in found.marks { typed.push(mark.1) }
+                } else {
+                    // The face lacks the circle but still draws its signs.
+                    typed.push(0)
+                    for mark in cluster.marks { typed.push(face_glyph(still, 0, mark)) }
+                }
+            }
+            moved.sort_by_key { g => g }
+            typed.sort_by_key { g => g }
+            assert moved == typed
+
+            let bytes = good.clone()
+            for _ in 0..round % 4 {
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                let at = bytes.len() - 1 - state / 256 % size
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                bytes[at] = if state / 256 % 3 == 0 { 255u8 } else { (state / 1_024 % 256).to_u8() }
+            }
+            let damaged = TitleAssets.empty()
+            damaged.add_font("Test", .Regular, move bytes)?
+            let scene = text_scene(line, TextStyle.new("Test", 20, COLOR_WHITE), Bounds.new(0, 0, 64, 32))?
+            let copy = damaged.snapshot_for(scene, RenderOptions.hold(0), 1_000_000, 65_536)?
+            let whole = render_scene_with(scene, damaged, RenderOptions.hold(0))?
+            let small = render_scene_with(scene, copy, RenderOptions.hold(0))?
+            assert whole.video.data == small.video.data && whole.shape_warnings == small.shape_warnings
+            drawn += 1
+        }
+    }
+    assert drawn == 480
+}
+
+test "complex text: endless syllables and emoji chains stay bounded" {
+    let assets = rule_face([0x995u32, 0x9BF, 0x9CD], 1, [rules_of("bng2", [("blwf", 4u64, 0u64, join_rule([3, 1], 4))])].to_vec())?
+    let stack = shape_text(assets, [0u64], repeated("\u{995}\u{9cd}", 2_000), "")
+    assert stack.work < MAX_SHAPE_STEPS && stack.issues.is_empty() && stack.glyphs.len() < 4_000
+    // One letter with thousands of leading vowels, all of which move.
+    let vowels = shape_text(assets, [0u64], "\u{995}${repeated_i()}", "")
+    assert vowels.glyphs.len() == 4_001 && vowels.glyphs[4_000].glyph == 1 && vowels.work < MAX_SHAPE_STEPS
+    // With no steps left the text is drawn as typed.
+    let short = shape_text_within(assets, [0u64], "\u{995}\u{9bf}", "", 0)
+    assert short.glyphs.len() == 2 && short.glyphs[0].glyph == 1 && short.issues == [TextShapeIssue.TooComplex].to_vec()
+    let men = rule_face([0x200Du32, 0x1F468], 0, [])?
+    let chain = shape_text(men, [0u64], repeated("\u{1f468}\u{200d}", 1_000), "")
+    let run: u64 = 0
+    let longest: u64 = 0
+    for g in chain.glyphs {
+        run = if g.joined { run + 1 } else { 1 }
+        longest = std.num.max(longest, run)
+    }
+    assert chain.glyphs.len() == 1_000 && longest == MAX_EMOJI_PARTS
+}
+
+priv fn repeated_i() -> str { repeated("\u{9bf}", 4_000) }

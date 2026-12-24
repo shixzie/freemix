@@ -59,7 +59,7 @@ fn SubstRun.pair_joins(
     if stage.is_empty() { return false }
     let allowed = std.num.min(r.steps, 4_096)
     let trial = SubstRun { items: [], steps: allowed, room: 0, next_ligature: 1, damaged: false, exhausted: false }
-    let mask = MASK_ALL | MASK_REPH | MASK_BELOW
+    let mask = MASK_ALL | MASK_REPH | MASK_BELOW | MASK_POST | MASK_PREBASE
     trial.items.push(ShapeItem { mask, group: 0, joiner: 0, ..first })
     trial.items.push(ShapeItem { mask, group: 0, joiner: 0, ..second })
     trial.apply(data, face, stage)

@@ -1,0 +1,70 @@
+namespace freemix.titles
+
+// Emoji written with several characters: joined people and signs, skin tones,
+// flags of two letters, and flags spelled with tags. A sequence is one group,
+// which wraps as one, and the face's rules may turn it into one picture.
+
+const BLACK_FLAG: u32 = 0x1F3F4
+const MAX_EMOJI_PARTS: u64 = 16
+
+fn is_flag_letter(ch: u32) -> bool { ch >= 0x1F1E6 && ch <= 0x1F1FF }
+fn is_skin_tone(ch: u32) -> bool { ch >= 0x1F3FB && ch <= 0x1F3FF }
+/// Invisible letters that spell a region after the black flag.
+fn is_flag_tag(ch: u32) -> bool { ch >= 0xE0020 && ch <= 0xE007F }
+
+/// Characters that may take part in a joined emoji.
+fn is_pictograph(ch: u32) -> bool {
+    if ch >= 0x1F000 { return ch <= 0x1FAFF && !is_flag_letter(ch) && !is_skin_tone(ch) }
+    ch == 0xA9 || ch == 0xAE || ch == 0x203C || ch == 0x2049 || ch == 0x2122 || ch == 0x2139 || (ch >= 0x2194 && ch <= 0x21AA)
+        || (ch >= 0x231A && ch <= 0x23FF) || ch == 0x24C2 || (ch >= 0x25AA && ch <= 0x25FE && ch != 0x25CC) || (ch >= 0x2600 && ch <= 0x27BF)
+        || ch == 0x2934 || ch == 0x2935 || (ch >= 0x2B05 && ch <= 0x2B55) || ch == 0x3030 || ch == 0x303D || ch == 0x3297 || ch == 0x3299
+}
+
+/// Marks every cluster that belongs to the emoji before it.
+fn link_emoji(mut clusters: Vec<TextCluster>) {
+    let before: Option<u64> = .None
+    let joined = false
+    let parts: u64 = 1
+    for i in 0..clusters.len() {
+        if clusters[i].kind != .Ink {
+            joined = clusters[i].kind == .Hidden && clusters[i].base == 0x200D
+            if !joined { before = .None }
+            continue
+        }
+        let ch = clusters[i].base
+        let follows = false
+        if before is .Some(k) {
+            let last = clusters[k].base
+            follows = if joined { is_pictograph(ch) && (is_pictograph(last) || is_skin_tone(last)) }
+                else if is_flag_letter(ch) { is_flag_letter(last) && !clusters[k].follows }
+                else { is_skin_tone(ch) && is_pictograph(last) }
+        }
+        parts = if follows { parts + 1 } else { 1 }
+        clusters[i].follows = follows && parts <= MAX_EMOJI_PARTS
+        if !clusters[i].follows { parts = 1 }
+        before = .Some(i)
+        joined = false
+    }
+}
+
+/// A glyph that rules may name but that is never drawn.
+fn quiet_item(face: LayoutFace, data: [u8], glyph: u64, ch: u32, group: u64, source: u64) -> ShapeItem {
+    ShapeItem {
+        glyph, ch, group, mark: false, class: face.class_of(data, glyph, false), mask: MASK_ALL, ligature: 0, part: 0, parts: 1,
+        joiner: 0, role: ROLE_NONE, main: false, source, quiet: true,
+    }
+}
+
+/// Drops the invisible glyphs that no rule used. True when a flag's tags were
+/// among them, so that the plain black flag is all there is.
+fn SubstRun.drop_quiet(mut r: SubstRun) -> bool {
+    let any = false
+    let tags = false
+    for item in r.items {
+        if !item.quiet { continue }
+        any = true
+        if is_flag_tag(item.ch) { tags = true }
+    }
+    if any { r.items.retain { x => !x.quiet } }
+    tags
+}

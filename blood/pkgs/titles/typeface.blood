@@ -143,6 +143,8 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
     if chosen_format == 0 {
         fail TitleAssetError.FontUnsupported { reason: "no Unicode format 4, 6, or 12 cmap" }
     }
+    let kern_pairs = kern_tables(bytes, face)
+    let pair_subtables = pair_spacing(bytes, face, kern_pairs.is_empty())
     TitleFont {
         ascent,
         descent,
@@ -157,8 +159,8 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
         cmap: chosen,
         cmap_format: chosen_format,
         cmap_symbol: chosen_rank == 1,
-        kern_pairs: kern_tables(bytes, face),
-        pair_subtables: gpos_subtables(bytes, face, 0x6B65726E, 2),
+        kern_pairs: move kern_pairs,
+        pair_subtables: move pair_subtables,
         mark_base_subtables: gpos_subtables(bytes, face, 0x6D61726B, 4),
         mark_mark_subtables: gpos_subtables(bytes, face, 0x6D6B6D6B, 6),
         layout: LayoutFace.read(bytes, face, glyph_count),
